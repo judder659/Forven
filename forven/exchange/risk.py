@@ -2310,18 +2310,15 @@ def can_open(
             }
             max_concurrent_positions = _get_max_concurrent_positions(settings)
 
-        # NETTING-1: with the engine on, the exchange holds one position per COIN
-        # however many strategies trade it, so the cap counts coins, and an entry
-        # on a coin that is already held adds no position.
+        # NETTING-1: with the engine on, live entries are limited by SLOTS (from
+        # this install's balance and the live cohort's history, checked by
+        # live_netting.slot_admission below) and by the portfolio risk budget.
+        # The fixed position count (setting default 5, mainnet ceiling 10) does
+        # not apply: it counted coins and refused entries with most slots free.
         netting_on = (not is_paper_scope) and order_addr is None and _live_netting_on()
         if netting_on:
-            _held_coins = {str(pos["asset"]).upper() for pos in positions.values()}
-            _at_cap = (
-                max_concurrent_positions is not None
-                and asset not in _held_coins
-                and len(_held_coins) >= max_concurrent_positions
-            )
-            _held_count = len(_held_coins)
+            _at_cap = False
+            _held_count = len({str(pos["asset"]).upper() for pos in positions.values()})
         else:
             _at_cap = max_concurrent_positions is not None and len(positions) >= max_concurrent_positions
             _held_count = len(positions)

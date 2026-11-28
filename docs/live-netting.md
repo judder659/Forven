@@ -124,7 +124,8 @@ the rest out without an order.
   between the strategies' trades, so per-trade PnL excludes it.
 - **The account limits still apply**: per-trade risk, the open-risk budget, the
   per-coin and per-group exposure caps, the daily loss limit and the kill
-  switch. The position cap counts coins.
+  switch. The old fixed position cap (Max concurrent positions) does not apply:
+  slots decide how many live trades can be open.
 - **Main wallet only.** Sub-account (direction book) trading keeps the old rules.
 
 ## API
