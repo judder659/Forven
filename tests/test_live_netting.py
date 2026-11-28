@@ -709,7 +709,7 @@ def test_live_sizing_uses_a_slot_not_an_equal_share(ex):
     assert legacy == pytest.approx(500.0) and "netting" not in legacy_meta  # equity / 2 strategies
 
 
-def test_two_strategies_may_hold_one_coin_and_the_position_cap_counts_coins(ex, monkeypatch):
+def test_two_strategies_may_hold_one_coin_and_the_position_cap_does_not_apply(ex, monkeypatch):
     from forven import config as cfg
     from forven.exchange import risk
 
@@ -723,8 +723,9 @@ def test_two_strategies_may_hold_one_coin_and_the_position_cap_counts_coins(ex, 
 
     allowed, _, why = risk.can_open("SOL", "short", "S2", execution_type="live", enforce_risk_caps=False)
     assert allowed, why
-    blocked, _, why = risk.can_open("ETH", "long", "S2", execution_type="live", enforce_risk_caps=False)
-    assert not blocked and "Max concurrent positions" in why  # a second COIN is a second position
+    second_coin, _, why = risk.can_open("ETH", "long", "S2", execution_type="live", enforce_risk_caps=False)
+    assert "Max concurrent positions" not in why  # slots limit live entries, not a position count
+    assert second_coin, why
     same, _, why = risk.can_open("SOL", "long", "S1", execution_type="live", enforce_risk_caps=False)
     assert not same and "already has an open" in why
 
