@@ -69,7 +69,7 @@
 	function togglePopup(category: NotificationCategory, on: boolean): void {
 		const key = category.popup?.key;
 		if (!key) return;
-		void save({ [key]: on }, `${category.label} pop-ups ${on ? 'on' : 'off'}`);
+		void save({ [key]: on }, `${category.label} in-app notifications ${on ? 'on' : 'off'}`);
 	}
 
 	function toggleDiscord(category: NotificationCategory, on: boolean): void {
@@ -100,7 +100,7 @@
 			await sendNotificationTest('notification_test');
 			status = {
 				kind: 'saved',
-				text: discordConnected && !discordMuted ? 'Test sent: watch for a pop-up here and a message in Discord' : 'Test sent: watch for a pop-up here',
+				text: discordConnected && !discordMuted ? 'Test sent: check the top-right notification icon and Discord' : 'Test sent: check the top-right notification icon',
 			};
 		} catch (err) {
 			const message = err instanceof Error ? err.message : 'unknown error';
@@ -160,8 +160,8 @@
 	<div class="space-y-4 p-4">
 		<div class="flex flex-wrap items-start justify-between gap-3">
 			<p class="max-w-2xl text-xs text-sc-ink2">
-				For each kind of event, choose whether it pops up in the bottom-right corner and whether it goes to
-				Discord. Changes save as you make them. {popupsOn} of {popupsTotal} pop-ups are on.
+				For each kind of event, choose whether it appears in the top-right notification center and whether it goes to
+				Discord. Changes save as you make them. {popupsOn} of {popupsTotal} in-app notifications are on.
 			</p>
 			{#if status.text}
 				<p
@@ -196,7 +196,7 @@
 				<thead>
 					<tr class="border-b border-sc-line font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">
 						<th class="py-2 pr-4 font-medium">Event</th>
-						<th class="w-24 py-2 text-center font-medium">Pop-up</th>
+						<th class="w-24 py-2 text-center font-medium">In-app</th>
 						<th class="w-24 py-2 text-center font-medium">Discord</th>
 					</tr>
 				</thead>
@@ -213,13 +213,13 @@
 								</td>
 								<td class="py-2 text-center">
 									{#if !category.popup}
-										<span class="text-sc-ink4" title="This event never pops up">—</span>
+										<span class="text-sc-ink4" title="This event is not sent to the notification center">—</span>
 									{:else if category.popup.locked}
-										{@render locked('Always', 'A safety alert: it always pops up, even while pop-ups are paused.')}
+										{@render locked('Always', 'A safety alert: it always appears in the notification center, even while paused.')}
 									{:else}
 										{@render toggle(
 											popupEnabled($notificationPrefs, category.id),
-											`${category.label} pop-ups`,
+											`${category.label} in-app notifications`,
 											(next) => togglePopup(category, next),
 											false,
 										)}

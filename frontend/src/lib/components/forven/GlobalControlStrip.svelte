@@ -21,6 +21,7 @@
 	import LivePnlTicker from '$lib/components/forven/LivePnlTicker.svelte';
 	import RegimeChip from '$lib/components/regime/RegimeChip.svelte';
 	import UpdatePill from '$lib/components/updates/UpdatePill.svelte';
+	import NotificationCenter from '$lib/components/NotificationCenter.svelte';
 
 	type ModalAction = 'mode-toggle' | 'emergency-halt' | 'trading-reset' | 'system-mode-change' | null;
 	type ExecutionMode = 'paper' | 'live';
@@ -390,6 +391,7 @@
 		>
 			Emergency Halt
 		</button>
+		<NotificationCenter />
 	</div>
 </header>
 

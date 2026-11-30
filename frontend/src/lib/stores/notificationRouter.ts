@@ -212,6 +212,7 @@ function handleBackendNotification(data: BackendNotification): void {
 		href: CATEGORY_ROUTE[category] ?? '/diagnostics',
 		// A critical alert in a safety category gets through a snooze.
 		critical: severity === 'critical' && (category === 'live_order_failure' || category === 'risk_alerts' || category === 'system_critical'),
+		backendId: typeof data.id === 'number' ? data.id : undefined,
 	});
 }
 

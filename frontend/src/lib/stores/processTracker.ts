@@ -19,6 +19,7 @@ import { notify } from '$lib/stores/toasts';
 export {
 	addToast,
 	clearSnooze,
+	dismissAll,
 	dismissToast,
 	getSnoozeOptions,
 	snoozeNotifications,
