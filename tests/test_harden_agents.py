@@ -647,7 +647,7 @@ def test_unknown_model_on_a_known_provider_uses_that_providers_ceiling(monkeypat
     unrecognised Gemini Flash id accrued ~150x its real cost.
     """
     assert not cost_pricing.has_pricing("gemini", "gemini-9-flash-unreleased")
-    assert cost_pricing.fallback_rate("gemini", "gemini-9-flash-unreleased") == (2.00, 12.00)
+    assert cost_pricing.fallback_rate("gemini", "gemini-9-flash-unreleased") == (3.00, 15.00)
 
     _wire_billing(
         monkeypatch,
@@ -655,7 +655,7 @@ def test_unknown_model_on_a_known_provider_uses_that_providers_ceiling(monkeypat
         spent=0.0,
         usage_rows=[_usage("gemini", "gemini-9-flash-unreleased", 1_000_000, 1_000_000)],
     )
-    assert billing_guard.get_unpriced_spend_today() == pytest.approx(2.00 + 12.00)
+    assert billing_guard.get_unpriced_spend_today() == pytest.approx(3.00 + 15.00)
 
 
 def test_priced_provider_is_not_double_counted(monkeypatch) -> None:

@@ -17,7 +17,7 @@ def test_first_configured_provider_prefers_credentialed(monkeypatch):
     from forven.agents import runner
 
     monkeypatch.setattr(runner, "_provider_has_credentials", lambda p: p == "minimax")
-    assert runner._first_configured_provider() == ("minimax", "MiniMax-M2.5")
+    assert runner._first_configured_provider() == ("minimax", "MiniMax-M3.1-Flash")
 
 
 def test_first_configured_provider_none_when_nothing_configured(monkeypatch):

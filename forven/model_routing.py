@@ -81,7 +81,7 @@ _DEFAULT_AUXILIARY_ROUTING: dict[str, dict[str, str | None]] = {
     },
     "skill_extraction": {
         "provider": "openrouter",
-        "model_id": "anthropic/claude-sonnet-5",
+        "model_id": "anthropic/claude-sonnet-5.5",
         "base_url": None,
         "api_key": None,
     },
@@ -101,24 +101,24 @@ _DEFAULT_MODEL_ROUTING = {
     "provider_priority": list(_ZAI_PRIMARY_PROVIDER_PRIORITY),
     "default_models": {
         "openai": "gpt-5.2",
-        "minimax": "MiniMax-M2.5",
+        "minimax": "MiniMax-M3.1-Flash",
         "lmstudio": "local-model",
         "zai": "glm-5.1",
         "openrouter": "openai/gpt-4o-mini",
         "anthropic": "claude-sonnet-4-6",
         "deepseek": "deepseek-flash",
-        "groq": "llama-3.3-70b-versatile",
+        "groq": "openai/gpt-oss-120b",
         # Google's recommended low-cost model for new projects (~$0.30/$2.50
-        # per 1M tokens, free tier available); 2.5 models are closed to new
-        # accounts. Step up to gemini-3.8-flash if strategy quality looks weak.
+        # per 1M tokens, free tier available); step up to gemini-3.8-flash or
+        # Gemini 4 (carbon/argon/neon) if strategy quality looks weak.
         "gemini": "gemini-3.5-flash-lite",
         "cerebras": "gpt-oss-120b",
         "mistral": "mistral-small-latest",
         "xai": "grok-4.3",
         "together": "meta-llama/Llama-3.3-70B-Instruct-Turbo",
-        "nvidia": "meta/llama-3.3-70b-instruct",
+        "nvidia": "nvidia/nemotron-3.5-super-vl-120b-a12b",
         "opencode-zen": "big-pickle",
-        "opencode-go": "glm-5.2",
+        "opencode-go": "glm-5.3",
         "claude-code": "sonnet",
     },
     # Every default chain is SELF-ONLY (fail-closed): a slot NEVER silently falls
@@ -130,7 +130,7 @@ _DEFAULT_MODEL_ROUTING = {
             {"provider": "openai", "model_id": "gpt-5.2"},
         ],
         "minimax": [
-            {"provider": "minimax", "model_id": "MiniMax-M2.5"},
+            {"provider": "minimax", "model_id": "MiniMax-M3.1-Flash"},
         ],
         "lmstudio": [
             {"provider": "lmstudio", "model_id": "local-model"},
@@ -148,7 +148,7 @@ _DEFAULT_MODEL_ROUTING = {
             {"provider": "deepseek", "model_id": "deepseek-flash"},
         ],
         "groq": [
-            {"provider": "groq", "model_id": "llama-3.3-70b-versatile"},
+            {"provider": "groq", "model_id": "openai/gpt-oss-120b"},
         ],
         "gemini": [
             {"provider": "gemini", "model_id": "gemini-3.5-flash-lite"},
@@ -166,13 +166,13 @@ _DEFAULT_MODEL_ROUTING = {
             {"provider": "together", "model_id": "meta-llama/Llama-3.3-70B-Instruct-Turbo"},
         ],
         "nvidia": [
-            {"provider": "nvidia", "model_id": "meta/llama-3.3-70b-instruct"},
+            {"provider": "nvidia", "model_id": "nvidia/nemotron-3.5-super-vl-120b-a12b"},
         ],
         "opencode-zen": [
             {"provider": "opencode-zen", "model_id": "big-pickle"},
         ],
         "opencode-go": [
-            {"provider": "opencode-go", "model_id": "glm-5.2"},
+            {"provider": "opencode-go", "model_id": "glm-5.3"},
         ],
         "claude-code": [
             {"provider": "claude-code", "model_id": "sonnet"},
