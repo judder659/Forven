@@ -189,14 +189,15 @@ kill_port_listener() {
 
 # A backend worker whose uvicorn parent is gone (reparented to init, systemd
 # --user or launchd) serves nothing and runs old code. Stop any from this
-# checkout. Only multiprocessing spawn children qualify: sandbox strategy
-# workers and bot runners are started with -m and are left alone.
+# checkout. Only multiprocessing spawn children and the runtime process
+# (forven.runtime_host, which normally exits with its API worker) qualify:
+# sandbox strategy workers and bot runners are started with -m and are left alone.
 stop_orphaned_backend_workers() {
 	local pid ppid cmd parent_name cwd orphans=""
 	while read -r pid ppid cmd; do
 		[[ -z "$pid" ]] && continue
 		case "$cmd" in
-			*"multiprocessing.spawn import spawn_main"*) ;;
+			*"multiprocessing.spawn import spawn_main"* | *"-m forven.runtime_host"*) ;;
 			*) continue ;;
 		esac
 		if [[ "$ppid" != "1" ]]; then

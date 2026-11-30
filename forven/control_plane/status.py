@@ -1,6 +1,5 @@
 import os
 import sqlite3
-import sys
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -63,9 +62,14 @@ def _runtime_health_summary(connection: sqlite3.Connection | None = None) -> dic
 
     runtime_threads = runtime_thread_health()
     details["runtime_threads"] = runtime_threads
-    details["execution_runtime_revision"] = getattr(
-        sys.modules.get("forven.scanner"), "EXECUTION_RUNTIME_REVISION", None,
-    )
+    # The scanner runs in the runtime process, so read the revision from its
+    # source module rather than this process's loaded scanner.
+    try:
+        from forven.strategies.execution_contract import EXECUTION_RUNTIME_REVISION
+
+        details["execution_runtime_revision"] = EXECUTION_RUNTIME_REVISION
+    except Exception:  # noqa: BLE001
+        details["execution_runtime_revision"] = None
     for thread in runtime_threads:
         if not thread["alive"] and not thread["expected_stop"]:
             issues.append(f"runtime thread stopped unexpectedly: {thread['name']}")
