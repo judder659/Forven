@@ -20,8 +20,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 pytestmark = pytest.mark.skipif(
     not sys.platform.startswith("linux")
-    or not all(shutil.which(t) for t in ("lsof", "curl", "setsid", "pgrep")),
-    reason="launcher.sh is Linux-only and needs lsof, curl, setsid and pgrep",
+    or not all(shutil.which(t) for t in ("curl", "setsid", "pgrep"))
+    or not (shutil.which("ss") or shutil.which("lsof")),
+    reason="launcher.sh is Linux-only and needs ss or lsof, curl, setsid and pgrep",
 )
 
 FAKE_SUPERVISOR = r"""#!/usr/bin/env bash

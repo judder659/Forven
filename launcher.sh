@@ -18,7 +18,7 @@
 #   ./launcher.sh autostart        say whether it is on
 #
 # Add -y to skip the confirmation before stop/restart. Needs nothing beyond
-# what start_all.sh already uses (bash, curl, lsof).
+# what start_all.sh already uses (bash, curl, and ss on Linux or lsof elsewhere).
 
 if [ -z "${BASH_VERSION:-}" ]; then
 	exec /usr/bin/env bash "$0" "$@"
@@ -55,6 +55,19 @@ ASSUME_YES=0
 
 info() { echo "[launcher] $*"; }
 warn() { echo "[launcher][warn] $*" >&2; }
+
+# Process lookups without lsof on Linux. lsof stats every mount at startup,
+# so one frozen FUSE mount (gvfs, 2026-11-28 and 11-30) blocks every call
+# forever and with it restart/status. ss and /proc never touch other mounts.
+# Other systems (macOS) keep using lsof.
+listener_pids() {
+	local port="$1"
+	if [[ -d /proc/self/fd ]] && command -v ss >/dev/null 2>&1; then
+		ss -Hltnp "sport = :$port" 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u || true
+	else
+		lsof -t -nP -iTCP:"$port" -sTCP:LISTEN 2>/dev/null || true
+	fi
+}
 
 # --- Probes -----------------------------------------------------------------
 
@@ -100,7 +113,7 @@ supervisor_pids() {
 # inside it). A foreign listener is reported, never stopped.
 owned_listeners() {
 	local port="$1" pid cwd
-	for pid in $(lsof -t -nP -iTCP:"$port" -sTCP:LISTEN 2>/dev/null); do
+	for pid in $(listener_pids "$port"); do
 		cwd="$(proc_cwd "$pid")"
 		if [[ "$cwd" == "$DIR" || "$cwd" == "$DIR/"* ]]; then
 			echo "$pid"
@@ -110,7 +123,7 @@ owned_listeners() {
 
 foreign_listeners() {
 	local port="$1" pid cwd
-	for pid in $(lsof -t -nP -iTCP:"$port" -sTCP:LISTEN 2>/dev/null); do
+	for pid in $(listener_pids "$port"); do
 		cwd="$(proc_cwd "$pid")"
 		if [[ "$cwd" != "$DIR" && "$cwd" != "$DIR/"* ]]; then
 			echo "$pid"
@@ -145,12 +158,12 @@ cmd_status() {
 	frontend="stopped"
 	if backend_up; then
 		backend="healthy"
-	elif [[ -n "$(lsof -t -nP -iTCP:"$BACKEND_PORT" -sTCP:LISTEN 2>/dev/null)" ]]; then
+	elif [[ -n "$(listener_pids "$BACKEND_PORT")" ]]; then
 		backend="starting / not answering"
 	fi
 	if frontend_up; then
 		frontend="healthy"
-	elif [[ -n "$(lsof -t -nP -iTCP:"$FRONTEND_PORT" -sTCP:LISTEN 2>/dev/null)" ]]; then
+	elif [[ -n "$(listener_pids "$FRONTEND_PORT")" ]]; then
 		frontend="starting / not answering"
 	fi
 	echo "Forven at $DIR"
