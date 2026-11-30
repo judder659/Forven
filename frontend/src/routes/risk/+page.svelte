@@ -13,6 +13,7 @@
 	import LiveNettingPanel from '$lib/components/risk/LiveNettingPanel.svelte';
 	import RegimeGatePanel from '$lib/components/risk/RegimeGatePanel.svelte';
 	import { createRealtimeRefresh, type RealtimeRefreshController } from '$lib/utils/realtime';
+	import { setPageContext } from '$lib/stores/pageContext';
 
 	let dashboard: ForvenDashboardResponse | null = null;
 	let risk: ForvenRiskStatus | null = null;
@@ -71,6 +72,19 @@
 				? 'System Paused'
 				: 'Trading Halted';
 	$: dailyPnlUsd = dailyStartEquity > 0 ? accountValue - dailyStartEquity : 0;
+	$: if (!loading) {
+		setPageContext({
+			summary: `Risk Command (${tradingAllowed ? 'Trading OK' : haltBannerTitle}, drawdown ${(currentDrawdown * 100).toFixed(1)}%)`,
+			data: {
+				trading_allowed: tradingAllowed,
+				kill_switch_active: killSwitchActive,
+				daily_loss_halt: dailyLossHalt,
+				drawdown_pct: Number((currentDrawdown * 100).toFixed(2)),
+				daily_loss_pct: Number((dailyLoss * 100).toFixed(2)),
+				open_positions: scopedOpenPositions,
+			},
+		});
+	}
 
 	$: recovery = dashboard?.recovery ?? null;
 	$: recoveryActive = Boolean(recovery?.active || risk?.recovery_active);

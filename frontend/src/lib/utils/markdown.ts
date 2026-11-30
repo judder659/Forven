@@ -88,8 +88,57 @@ function sanitizeHtml(html: string): string {
 	return sanitizeFallback(html);
 }
 
-export function renderMarkdown(src: string): string {
-	const raw = src ?? '';
+const KNOWN_INTERNAL_ROUTES = [
+	'/lab/strategy/[A-Za-z0-9_-]+',
+	'/lab/backtests',
+	'/lab',
+	'/strategy-creator',
+	'/backtest/new',
+	'/paper-trades',
+	'/live-trades',
+	'/all-trades',
+	'/bot-factory/editor',
+	'/bot-factory/[A-Za-z0-9_-]+',
+	'/bot-factory',
+	'/agents/toolsets',
+	'/agents',
+	'/integrations/mcp',
+	'/integrations',
+	'/diagnostics',
+	'/pipeline',
+	'/settings',
+	'/tasks/[A-Za-z0-9_-]+',
+	'/tasks',
+	'/brain',
+	'/data',
+	'/risk',
+].join('|');
+
+const ROUTE_REF_RE = new RegExp(`(^|[\\s(\\[])(${KNOWN_INTERNAL_ROUTES})(?=$|[\\s),.;:!?\\]])`, 'g');
+const STRATEGY_ID_RE = /(^|[\s(\[])(S\d{4,6})(?=$|[\s),.;:!?\]]|\b)/g;
+
+/**
+ * Turn standalone Forven strategy IDs (e.g. S01234) and known in-app routes
+ * (e.g. /risk, /lab) into markdown links, skipping fenced code blocks, inline
+ * code spans, and existing markdown links.
+ */
+export function linkifyForvenRefs(src: string): string {
+	if (!src) return '';
+	// Split out fenced code blocks, inline code, and existing markdown links [text](url).
+	const tokenRe = /(```[\s\S]*?```|`[^`\n]+`|\[[^\]]+\]\([^)]+\))/g;
+	const parts = src.split(tokenRe);
+	for (let i = 0; i < parts.length; i += 2) {
+		let seg = parts[i];
+		if (!seg) continue;
+		seg = seg.replace(ROUTE_REF_RE, '$1[$2]($2)');
+		seg = seg.replace(STRATEGY_ID_RE, '$1[$2](/lab/strategy/$2)');
+		parts[i] = seg;
+	}
+	return parts.join('');
+}
+
+export function renderMarkdown(src: string, options?: { linkifyAppRefs?: boolean }): string {
+	const raw = options?.linkifyAppRefs ? linkifyForvenRefs(src ?? '') : (src ?? '');
 	let html: string;
 	try {
 		html = marked.parse(raw, { async: false }) as string;

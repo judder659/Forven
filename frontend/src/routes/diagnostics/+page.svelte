@@ -12,6 +12,7 @@
 	import ErrorBanner from '$lib/components/ErrorBanner.svelte';
 	import LoadingState from '$lib/components/LoadingState.svelte';
 	import NotificationsInbox from '$lib/components/diagnostics/NotificationsInbox.svelte';
+	import { setPageContext } from '$lib/stores/pageContext';
 
 	// Task types that place orders / mutate external state. As of commit b008c12 these
 	// are deliberately NOT auto-resumed without a checkpoint, so a manual resume can
@@ -29,6 +30,20 @@
 	let resumingId: number | null = null;
 	let refreshTimer: ReturnType<typeof setInterval> | null = null;
 	let expanded = new Set<string>();
+
+	$: if (snapshot) {
+		const failing = (snapshot.checks ?? []).filter((c) => c.status === 'fail').map((c) => c.name);
+		const warning = (snapshot.checks ?? []).filter((c) => c.status === 'warn').map((c) => c.name);
+		setPageContext({
+			summary: `Diagnostics (${overallTitle(snapshot.overall)}${failing.length ? `, ${failing.length} failing` : ''}${warning.length ? `, ${warning.length} warning` : ''})`,
+			data: {
+				overall: snapshot.overall,
+				failing_checks: failing,
+				warning_checks: warning,
+				resumable_tasks: resumable.length,
+			},
+		});
+	}
 
 	const STATUS_LABEL: Record<CheckStatus, string> = {
 		pass: 'Pass',

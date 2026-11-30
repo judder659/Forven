@@ -9,12 +9,14 @@ from pydantic import BaseModel
 
 from forven.api_security import require_operator_access
 from forven.assistant_db import (
+    activate_thread,
     archive_thread,
     create_or_get_active_thread,
     get_thread,
     list_messages,
+    list_threads,
 )
-from forven.assistant_session import confirm_action, run_turn
+from forven.assistant_session import confirm_action, get_assistant_status, run_turn
 
 router = APIRouter(tags=["assistant"], dependencies=[Depends(require_operator_access)])
 
@@ -23,6 +25,16 @@ class CreateThreadBody(BaseModel):
     scope_kind: str | None = "global"
     scope_id: str | None = None
     page_route: str | None = None
+
+
+@router.get("/api/assistant/status")
+def status(thread_id: str | None = None):
+    return get_assistant_status(thread_id=thread_id)
+
+
+@router.get("/api/assistant/threads")
+def threads(scope_kind: str = "global", limit: int = 20):
+    return {"threads": list_threads(scope_kind=scope_kind, limit=limit)}
 
 
 @router.post("/api/assistant/threads")
@@ -38,6 +50,14 @@ def create_or_get(body: CreateThreadBody):
         if not row:
             raise HTTPException(status_code=404, detail=f"strategy {sid} not found")
     return create_or_get_active_thread(kind, body.scope_id, page_route=body.page_route)
+
+
+@router.post("/api/assistant/threads/{thread_id}/activate")
+def activate(thread_id: str):
+    activated = activate_thread(thread_id)
+    if not activated:
+        raise HTTPException(status_code=404, detail="thread not found")
+    return activated
 
 
 @router.post("/api/assistant/threads/{thread_id}/archive")

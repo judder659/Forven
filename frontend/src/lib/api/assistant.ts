@@ -10,6 +10,17 @@ export type AssistantThread = {
 	created_at: string;
 	updated_at: string;
 	archived_at: string | null;
+	message_count?: number;
+	cost_usd?: number;
+};
+
+export type AssistantStatus = {
+	provider: string;
+	model: string;
+	ready: boolean;
+	reason: string;
+	cap_usd: number;
+	thread_cost_usd: number;
 };
 
 export type AssistantMessageRole = 'user' | 'assistant' | 'tool' | 'action';
@@ -51,6 +62,24 @@ export type AssistantConfirmResult = {
 	message: string;
 	output?: string;
 };
+
+export async function getAssistantStatus(threadId?: string | null): Promise<AssistantStatus> {
+	const qs = threadId ? `?thread_id=${encodeURIComponent(threadId)}` : '';
+	return fetchApi<AssistantStatus>(`/assistant/status${qs}`);
+}
+
+export async function listAssistantThreads(limit = 20): Promise<AssistantThread[]> {
+	const resp = await fetchApi<{ threads: AssistantThread[] }>(
+		`/assistant/threads?limit=${encodeURIComponent(String(limit))}`,
+	);
+	return resp.threads ?? [];
+}
+
+export async function activateAssistantThread(threadId: string): Promise<AssistantThread> {
+	return fetchApi<AssistantThread>(`/assistant/threads/${encodeURIComponent(threadId)}/activate`, {
+		method: 'POST',
+	});
+}
 
 export async function createOrGetAssistantThread(
 	scope?: { kind?: string; id?: string; pageRoute?: string },
@@ -108,6 +137,7 @@ export async function streamAssistantSend(
 	pageContext: PageContext | null,
 	onEvent: (event: AssistantStreamEvent) => void,
 	allowActions = true,
+	signal?: AbortSignal,
 ): Promise<void> {
 	const r = await fetchApiStream(`/assistant/threads/${encodeURIComponent(threadId)}/send`, {
 		method: 'POST',
@@ -116,6 +146,7 @@ export async function streamAssistantSend(
 			page_context: pageContext ?? null,
 			allow_actions: allowActions,
 		}),
+		...(signal ? { signal } : {}),
 	});
 	if (!r.body) {
 		throw new Error('assistant send failed: response stream missing');
@@ -123,23 +154,31 @@ export async function streamAssistantSend(
 	const reader = r.body.getReader();
 	const decoder = new TextDecoder();
 	let buffer = '';
-	while (true) {
-		const { value, done } = await reader.read();
-		if (done) break;
-		buffer += decoder.decode(value, { stream: true });
-		let sepIdx = buffer.indexOf('\n\n');
-		while (sepIdx !== -1) {
-			const block = buffer.slice(0, sepIdx);
-			buffer = buffer.slice(sepIdx + 2);
-			const dataLine = block.split('\n').find((line) => line.startsWith('data: '));
-			if (dataLine) {
-				try {
-					onEvent(JSON.parse(dataLine.slice('data: '.length)) as AssistantStreamEvent);
-				} catch {
-					// malformed event — ignore
+	try {
+		while (true) {
+			const { value, done } = await reader.read();
+			if (done) break;
+			buffer += decoder.decode(value, { stream: true });
+			let sepIdx = buffer.indexOf('\n\n');
+			while (sepIdx !== -1) {
+				const block = buffer.slice(0, sepIdx);
+				buffer = buffer.slice(sepIdx + 2);
+				const dataLine = block.split('\n').find((line) => line.startsWith('data: '));
+				if (dataLine) {
+					try {
+						onEvent(JSON.parse(dataLine.slice('data: '.length)) as AssistantStreamEvent);
+					} catch {
+						// malformed event — ignore
+					}
 				}
+				sepIdx = buffer.indexOf('\n\n');
 			}
-			sepIdx = buffer.indexOf('\n\n');
+		}
+	} finally {
+		try {
+			reader.releaseLock();
+		} catch {
+			// ignore
 		}
 	}
 }
