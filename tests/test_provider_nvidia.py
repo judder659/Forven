@@ -31,7 +31,7 @@ def test_endpoint_and_routing_defaults():
     assert "nvidia" in ai._KNOWN_PROVIDER_PREFIXES
     assert "nvidia" in ai._PROVIDER_PASSTHROUGH
     assert "nvidia" in mr._SUPPORTED_PROVIDERS
-    assert mr.get_default_model_for_provider("nvidia") == "meta/llama-3.3-70b-instruct"
+    assert mr.get_default_model_for_provider("nvidia") == "nvidia/nemotron-3.5-super-vl-120b-a12b"
 
 
 def test_nvidia_persisted_by_auth_store():
@@ -64,24 +64,22 @@ def test_registered_in_api_core():
     # curated tool-capable catalog entries exist and are well-formed
     nvidia_catalog = [m for m in ac._AGENT_MODEL_CATALOG if m["provider"] == "nvidia"]
     assert nvidia_catalog
-    assert any(m["model_id"] == "meta/llama-3.3-70b-instruct" for m in nvidia_catalog)
+    assert any(m["model_id"] == "nvidia/nemotron-3.5-super-vl-120b-a12b" for m in nvidia_catalog)
     assert all(m["model_id"] and m["label"] for m in nvidia_catalog)
 
 
 def test_top_open_source_models_pinned():
-    # The curated NVIDIA catalog must offer the top open-source families as
-    # selections — including the MiniMax / Qwen / Kimi the operator asked for.
+    # The curated NVIDIA catalog must offer the active open-source families
+    # verified on integrate.api.nvidia.com/v1/models.
     catalog_ids = {m["model_id"] for m in ac._AGENT_MODEL_CATALOG if m["provider"] == "nvidia"}
     for expected in (
-        "meta/llama-3.3-70b-instruct",
-        "meta/llama-4-maverick-17b-128e-instruct",
-        "qwen/qwen3.5-397b-a17b",
-        "minimaxai/minimax-m3",
-        "moonshotai/kimi-k2.6",
-        "deepseek-ai/deepseek-v4-pro",
-        "z-ai/glm-5.1",
-        "mistralai/mistral-large-3-675b-instruct-2512",
-        "openai/gpt-oss-120b",
+        "moonshotai/kimi-k3.1-pro",
+        "minimaxai/minimax-m3.1-flash",
+        "mistralai/mistral-large-4-1t-a52b",
+        "z-ai/glm-5.3-flash",
+        "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        "nvidia/nemotron-3-ultra-550b-a55b",
+        "stepfun-ai/step-5-preview",
     ):
         assert expected in catalog_ids, f"missing curated NVIDIA model: {expected}"
     # Guard against regressing to ids that no longer exist on the live endpoint.

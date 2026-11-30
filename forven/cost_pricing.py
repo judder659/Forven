@@ -2,7 +2,7 @@
 
 USD per 1M tokens, broken into ``in`` (prompt) and ``out`` (completion) rates.
 Numbers are best-effort snapshots of public list prices (last refreshed
-September 2026) — they are *not* guaranteed accurate for billing, only good
+November 2026) — they are *not* guaranteed accurate for billing, only good
 enough for in-app cost surfacing on the diagnostics + task-detail UIs.
 
 Update path: bump entries here and add a fallback for new IDs. Pricing is
@@ -101,10 +101,11 @@ _PRICING: dict[tuple[str, str], tuple[float, float]] = {
     ("openai", "gpt-3.5-turbo"): (0.50, 1.50),
     ("openai", "gpt-3.5-turbo-0125"): (0.50, 1.50),
     ("openai", "gpt-5"): (5.00, 15.00),
-    ("openai", "gpt-5.2"): (5.00, 15.00),
+    ("openai", "gpt-5.2"): (1.75, 14.00),
     ("openai", "gpt-5.2-mini"): (0.30, 1.20),
     ("openai", "gpt-5.4"): (2.50, 15.00),
     ("openai", "gpt-5.4-mini"): (0.75, 4.50),
+    ("openai", "gpt-5.4-nano"): (0.20, 1.25),
     ("openai", "gpt-5.5"): (5.00, 30.00),
     ("openai", "o1"): (15.00, 60.00),
     ("openai", "o1-mini"): (3.00, 12.00),
@@ -118,10 +119,14 @@ _PRICING: dict[tuple[str, str], tuple[float, float]] = {
     ("zai", "glm-4.5"): (0.60, 2.20),
     ("zai", "glm-4.5-air"): (0.20, 1.10),
     ("zai", "glm-4.5-flash"): (0.10, 0.30),
+    ("zai", "glm-4.5v"): (0.60, 1.80),
     ("zai", "glm-4.6"): (0.60, 2.20),
+    ("zai", "glm-4.6v"): (0.30, 0.90),
     ("zai", "glm-4.7"): (0.60, 2.20),
     ("zai", "glm-4.7-flashx"): (0.07, 0.40),
     ("zai", "glm-5"): (1.00, 3.20),
+    ("zai", "glm-5-turbo"): (1.20, 4.00),
+    ("zai", "glm-5v-turbo"): (1.20, 4.00),
     ("zai", "glm-5.1"): (1.40, 4.40),
     # ---- Anthropic ----
     ("anthropic", "claude-opus-4"): (15.00, 75.00),
@@ -141,6 +146,9 @@ _PRICING: dict[tuple[str, str], tuple[float, float]] = {
     ("anthropic", "claude-3-opus"): (15.00, 75.00),
     ("anthropic", "claude-3-haiku"): (0.25, 1.25),
     # ---- Google Gemini ----
+    ("gemini", "gemini-3.7-flash"): (0.75, 3.75),
+    ("gemini", "gemini-3.5-flash"): (1.50, 9.00),
+    ("gemini", "gemini-3.1-flash-lite"): (0.25, 1.50),
     ("gemini", "gemini-3-pro"): (2.00, 12.00),
     ("gemini", "gemini-2.5-pro"): (1.25, 10.00),
     ("gemini", "gemini-2.5-flash"): (0.30, 2.50),
@@ -165,11 +173,13 @@ _PRICING: dict[tuple[str, str], tuple[float, float]] = {
     ("groq", "openai/gpt-oss-20b"): (0.075, 0.30),
     ("groq", "qwen/qwen3.8-27b"): (0.80, 4.00),
     # ---- Mistral ----
-    ("mistral", "mistral-small-latest"): (0.10, 0.30),
+    ("mistral", "mistral-small-latest"): (0.15, 0.60),
     ("mistral", "mistral-medium-latest"): (0.40, 2.00),
-    ("mistral", "mistral-large-latest"): (2.00, 6.00),
+    ("mistral", "mistral-large-latest"): (0.70, 2.10),
     ("mistral", "mistral-small-2603"): (0.15, 0.60),
     ("mistral", "mistral-large-2512"): (0.50, 1.50),
+    ("mistral", "ministral-14b-latest"): (0.20, 0.20),
+    ("mistral", "ministral-8b-latest"): (0.15, 0.15),
     ("mistral", "open-mistral-nemo"): (0.15, 0.15),
     ("mistral", "codestral-latest"): (0.30, 0.90),
     # ---- xAI ----
@@ -182,18 +192,30 @@ _PRICING: dict[tuple[str, str], tuple[float, float]] = {
     ("xai", "grok-4.3"): (1.25, 2.50),
     ("xai", "grok-build-0.1"): (1.00, 2.00),
     # ---- Cerebras (hosted open-weights) ----
+    ("cerebras", "gpt-oss-120b"): (0.35, 0.75),
+    ("cerebras", "qwen-3.8-27b"): (0.99, 1.49),
     ("cerebras", "llama-3.3-70b"): (0.85, 1.20),
     ("cerebras", "llama3.1-8b"): (0.10, 0.10),
     # ---- Together ----
-    ("together", "meta-llama/Llama-3.3-70B-Instruct-Turbo"): (1.04, 1.04),
-    ("together", "meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo"): (0.18, 0.18),
+    ("together", "Qwen/Qwen4-Max"): (1.50, 4.50),
+    ("together", "Qwen/Qwen3.8-Flash"): (0.15, 0.47),
+    ("together", "moonshotai/Kimi-K3.1-Pro"): (2.00, 10.00),
     ("together", "moonshotai/Kimi-K3"): (3.00, 15.00),
     ("together", "zai-org/GLM-5.3"): (1.40, 4.40),
     ("together", "zai-org/GLM-5.3-Flash"): (0.15, 0.50),
+    ("together", "MiniMaxAI/MiniMax-M3.1-Flash"): (0.15, 0.60),
     ("together", "MiniMaxAI/MiniMax-M3"): (0.30, 1.20),
+    ("together", "deepseek-ai/DeepSeek-V4.1-Flash-1017"): (0.30, 1.20),
     ("together", "deepseek-ai/DeepSeek-V4.1-Flash"): (0.30, 1.20),
     ("together", "deepseek-ai/DeepSeek-V4-Pro-0813"): (1.32, 3.96),
+    ("together", "nvidia/NVIDIA-Nemotron-3.5-Super-VL"): (0.15, 0.50),
+    ("together", "tencent/Hy4"): (0.834, 2.501),
+    ("together", "reflection/Beam-1.0-501B-A23B"): (0.40, 1.20),
     ("together", "openai/gpt-oss-120b"): (0.15, 0.60),
+    ("together", "meta-llama/Llama-3.3-70B-Instruct-Turbo"): (1.04, 1.04),
+    ("together", "meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo"): (0.18, 0.18),
+    # ---- OpenRouter non-frontier curated entries ----
+    ("openrouter", "nvidia/nemotron-3-ultra-550b-a55b"): (0.50, 2.15),
     # ---- LM Studio (local — free; see FREE_LOCAL_PROVIDERS for any model id) ----
     ("lmstudio", "local-model"): (0.00, 0.00),
 }

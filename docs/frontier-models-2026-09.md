@@ -170,3 +170,58 @@ Sources: [OpenAI models](https://developers.openai.com/api/docs/models),
 [Together models](https://docs.together.ai/docs/serverless-models);
 [OpenCode Zen](https://opencode.ai/docs/zen/) and [GO](https://opencode.ai/docs/go/);
 [OpenRouter catalog](https://openrouter.ai/api/v1/models).
+
+## November 30 refresh
+
+Every change below was checked against provider documentation, `models.dev`,
+the live OpenRouter catalog, OpenCode Zen `/v1/models`, and NVIDIA NIM
+`/v1/models` on November 30, 2026. Restart the backend to load it.
+
+| Provider | Added choices |
+| --- | --- |
+| OpenAI | GPT-6.2 Astra and Sol; GPT-6.1 Sol and Terra; GPT-5.2 Pro |
+| Anthropic | Claude Fable 5.2, Sonnet 5.5, and Haiku 5.5 |
+| Google | Gemini 4 Neon, Hydrogen, Carbon, and Argon |
+| MiniMax | MiniMax M3.1 Flash |
+| Z.AI | GLM-5.3 Prime |
+| Mistral | Mistral Large 4 (`mistral-large-4`); Ministral 14B and 8B |
+| Together | Qwen4 Max and Qwen3.8 Flash; Kimi K3.1 Pro; MiniMax M3.1 Flash; DeepSeek V4.1 Flash (1017); Nemotron 3.5 Super VL; Hy4; Beam 1.0 501B |
+| NVIDIA NIM | Kimi K3.1 Pro; MiniMax M3.1 Flash; Mistral Large 4 1T; Nemotron 3.5 Super VL 120B, Lightning 30B, and Nano Omni 30B; Step 5 Preview; Laguna XS 2.1 |
+| OpenCode Zen | Kimi K3.1 Pro; Qwen3.8 Max; free chat-completions models (Beam, DeepSeek V4.1 Flash, MiMo V2.6 Flash, Nemotron 3.5 Super VL/Lightning, Hy4 Flash) |
+| OpenCode GO | Kimi K3.1 Pro; MiniMax M3.1 Flash; Step 5; Hy4 and Hy4 Flash; LongCat 2.5; Beam (free); GPT-6 Luna; GPT-5.6 Luna; Grok 4.7 (chat-completions only) |
+| OpenRouter | GPT-6.2 Astra/Sol; GPT-6.1 Sol/Terra; Claude Fable 5.2, Sonnet 5.5, Haiku 5.5; Gemini 4 Neon/Hydrogen/Carbon/Argon; Mistral Large 4; Qwen4 Max; Kimi K3.1 Pro; MiniMax M3.1 Flash; GLM-5.3 Prime; Nemotron 3.5 Super VL; MiMo V2.6 Flash |
+
+Deprecated or retired seeds dropped from the curated catalog (saved selections
+still surface as `(configured)`, and historical price rows stay in
+`cost_pricing.py`):
+
+- OpenAI: `gpt-3.5-turbo`, `gpt-3.5-turbo-0125`, `gpt-4-turbo`, `gpt-4o`,
+  `gpt-4o-mini`, `gpt-4.1`, `gpt-4.1-mini`, `gpt-4.1-nano`, `gpt-5`,
+  `gpt-5.4-nano`, and `o1`.
+- Anthropic: `claude-opus-4-5` and `claude-sonnet-4-5`.
+- Google: `gemini-2.5-pro`, `gemini-2.5-flash`, `gemini-3.5-flash`,
+  `gemini-3.7-flash`, and `gemini-3.1-flash-lite`.
+- MiniMax: legacy `MiniMax-M2*` series (`M2`, `M2.1`, `M2.5`, `M2.7` and
+  `-highspeed` variants).
+- Groq: enterprise-only `llama-3.3-70b-versatile` and `llama-3.1-8b-instant`.
+- Mistral: `mistral-large-2512`, `mistral-medium-latest`, and
+  `codestral-latest`.
+- Together: `deepseek-ai/DeepSeek-V4-Pro-0813`, `openai/gpt-oss-120b`, and
+  `MiniMaxAI/MiniMax-M3`.
+- NVIDIA NIM: pruned models removed from the live `/v1/models` catalog and
+  tightened discovery filtering to exclude safety/PII/video-detector models.
+- OpenCode GO: `glm-5.2`, `glm-5.1`, `kimi-k2.6`, `deepseek-v4-flash`,
+  `minimax-m2.7`, `mimo-v2.5-pro`, `mimo-v2.5`, and Anthropic-endpoint-only
+  `minimax-m3`/`qwen3.7-*`.
+- OpenCode Zen discovery filter now excludes embeddings, image/video,
+  transcription, and live/omni models.
+
+Built-in defaults updated where the previous default was deprecated or removed:
+
+| Default | Was | Now |
+| --- | --- | --- |
+| MiniMax | `MiniMax-M2.5` | `MiniMax-M3.1-Flash` |
+| Groq | `llama-3.3-70b-versatile` | `openai/gpt-oss-120b` |
+| NVIDIA NIM | `meta/llama-3.3-70b-instruct` | `nvidia/nemotron-3.5-super-vl-120b-a12b` |
+| OpenCode GO | `glm-5.2` | `glm-5.3` |
+| Skill extraction (OpenRouter) | `anthropic/claude-sonnet-5` | `anthropic/claude-sonnet-5.5` |
