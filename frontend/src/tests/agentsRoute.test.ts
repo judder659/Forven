@@ -156,6 +156,19 @@ describe('Agents page', () => {
 		expect(hub.setAgentEnabled).toHaveBeenCalledWith('simulation-agent', false);
 	});
 
+	it('defaults Runs to All in the first position with status buckets in lifecycle order', async () => {
+		appState.url = new URL('http://localhost/agents?tab=tasks');
+		instance = mount(AgentsPage, { target });
+		await flush();
+
+		expect(target.querySelector('[data-testid="agents-runs"]')).not.toBeNull();
+		expect(hub.listAgentRuns).toHaveBeenCalledWith({ statuses: [], agentId: undefined, limit: 400 });
+		const buttons = [...target.querySelectorAll('[aria-label="Run status"] button')];
+		const labels = buttons.map((button) => button.textContent?.replace(/\s*\d[\d,]*$/, '').trim());
+		expect(labels).toEqual(['All', 'Running', 'Queued', 'Needs a look', 'Blocked', 'Failed', 'Done', 'Cancelled']);
+		expect(buttons[0]?.getAttribute('aria-pressed')).toBe('true');
+	});
+
 	it('keeps the old Task Manager links: ?tab=tasks&status=failed lists failed runs', async () => {
 		appState.url = new URL('http://localhost/agents?tab=tasks&status=failed');
 		instance = mount(AgentsPage, { target });

@@ -22,22 +22,22 @@
 
 	const dispatch = createEventDispatcher<{ changed: void }>();
 
-	type Bucket = 'attention' | 'blocked' | 'failed' | 'running' | 'pending' | 'done' | 'stopped' | 'all';
+	type Bucket = 'all' | 'running' | 'pending' | 'attention' | 'blocked' | 'failed' | 'done' | 'stopped';
 	const BUCKETS: Array<{ id: Bucket; label: string; statuses: string[] }> = [
+		{ id: 'all', label: 'All', statuses: [] },
+		{ id: 'running', label: 'Running', statuses: ['running'] },
+		{ id: 'pending', label: 'Queued', statuses: ['pending', 'paused_manual'] },
 		{ id: 'attention', label: 'Needs a look', statuses: ['blocked', 'failed', 'error'] },
 		{ id: 'blocked', label: 'Blocked', statuses: ['blocked'] },
 		{ id: 'failed', label: 'Failed', statuses: ['failed', 'error'] },
-		{ id: 'running', label: 'Running', statuses: ['running'] },
-		{ id: 'pending', label: 'Queued', statuses: ['pending', 'paused_manual'] },
 		{ id: 'done', label: 'Done', statuses: ['done', 'completed', 'reviewed'] },
 		{ id: 'stopped', label: 'Cancelled', statuses: ['cancelled', 'rejected'] },
-		{ id: 'all', label: 'All', statuses: [] },
 	];
 	// Old deep links (?status=failed from the dashboard, the Brain page, the roster).
 	const STATUS_ALIASES: Record<string, Bucket> = { error: 'failed', paused_manual: 'pending', reviewed: 'done', cancelled: 'stopped', rejected: 'stopped' };
 	const DISMISSIBLE = new Set(['failed', 'error', 'cancelled', 'blocked', 'rejected']);
 
-	let bucket: Bucket = 'attention';
+	let bucket: Bucket = 'all';
 	let agentFilter = '';
 	let search = '';
 	let rows: TaskContainer[] = [];
@@ -52,7 +52,7 @@
 		const status = (params.get('status') || '').trim().toLowerCase();
 		const fromStatus = (BUCKETS.find((item) => item.id === status)?.id ?? STATUS_ALIASES[status]) as Bucket | undefined;
 		if (fromStatus) bucket = fromStatus;
-		else if (!status) bucket = 'attention';
+		else if (!status) bucket = 'all';
 		agentFilter = (params.get('agent') || '').trim();
 		const model = (params.get('model') || '').trim();
 		const role = (params.get('role') || '').trim();
@@ -62,7 +62,7 @@
 	function syncUrl() {
 		const url = new URL($page.url);
 		url.searchParams.set('tab', 'tasks');
-		if (bucket === 'attention') url.searchParams.delete('status');
+		if (bucket === 'all') url.searchParams.delete('status');
 		else url.searchParams.set('status', bucket);
 		if (agentFilter) url.searchParams.set('agent', agentFilter);
 		else url.searchParams.delete('agent');
