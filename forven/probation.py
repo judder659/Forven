@@ -359,12 +359,17 @@ REFERENCE_MISS_CACHE_SECONDS = 15.0
 _reference_cache: dict[str, tuple[float, list[float], dict]] = {}
 
 
+_edge_cache: dict[str, tuple[float, dict]] = {}
+
+
 def invalidate_reference_cache(strategy_id: str | None = None) -> None:
     """Drop cached backtest reference returns (all strategies when ``strategy_id`` is None)."""
     if strategy_id is None:
         _reference_cache.clear()
+        _edge_cache.clear()
     else:
         _reference_cache.pop(strategy_id, None)
+        _edge_cache.pop(strategy_id, None)
 
 
 def _reference_candidates(strategy_id: str) -> list:
@@ -404,6 +409,76 @@ def _reference_candidates(strategy_id: str) -> list:
     out = [pinned] if pinned is not None else []
     out += [row for row in rows if row["result_id"] != pinned_id and same_params(row)]
     return out
+
+
+def _whole_trades(metrics: dict) -> float:
+    try:
+        return float(_mod("forven.quick_screen_rule").whole_window_trades(metrics) or 0.0)
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def _trade_moves(trades: object) -> list[float]:
+    """Unlevered price move of each backtest trade, before fees (the paper-fill basis)."""
+    moves: list[float] = []
+    for t in trades if isinstance(trades, list) else []:
+        if not isinstance(t, dict):
+            continue
+        try:
+            entry, exit_ = float(t.get("entry_price")), float(t.get("exit_price"))
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(entry) and math.isfinite(exit_)) or entry <= 0 or exit_ <= 0:
+            continue
+        sign = -1.0 if str(t.get("direction") or "").lower() == "short" else 1.0
+        moves.append(sign * (exit_ / entry - 1.0))
+    return moves
+
+
+def reference_edge(strategy_id: str) -> dict[str, Any]:
+    """The backtest the edge and pace checks read: one run with the strategy's CURRENT params.
+
+    The strategy row's stored metrics can be the quick screen's, from before the
+    gauntlet re-optimised the params and added stops and targets, so judging the
+    edge on them judges a strategy that no longer trades. This picks the pinned
+    backtest, else the matching run with the most trades (newest on a tie), and
+    measures its average trade as the unlevered price move per trade, the same
+    basis the paper-fill check uses. A sized-down run's per-trade equity return
+    would understate it. ``metrics`` is None when no matching run exists.
+    """
+    now = time.time()
+    hit = _edge_cache.get(strategy_id)
+    if hit and now - hit[0] < REFERENCE_CACHE_SECONDS:
+        return dict(hit[1])
+    out: dict[str, Any] = {"metrics": None, "result_id": None, "moves": []}
+    try:
+        candidates = _reference_candidates(strategy_id)
+    except Exception as exc:  # noqa: BLE001 — fall back to the stored metrics
+        log.debug("Reference backtest unavailable for %s: %s", strategy_id, exc)
+        candidates = []
+    pinned_id = _pinned_backtest_id(strategy_id) if candidates else ""
+    best = None
+    best_trades = 0.0
+    for row in candidates:
+        metrics = _json(row["metrics_json"], {})
+        if not isinstance(metrics, dict) or not metrics:
+            continue
+        if pinned_id and str(row["result_id"]) == pinned_id:
+            best = (row, metrics)
+            break
+        trades = _whole_trades(metrics)
+        if trades > best_trades:
+            best, best_trades = (row, metrics), trades
+    if best is not None:
+        row, metrics = best
+        out["metrics"], out["result_id"] = metrics, str(row["result_id"])
+        try:
+            detail = _mod("forven.api_core").get_backtest_result(str(row["result_id"]), remote_skip=True)
+            out["moves"] = _trade_moves(detail.get("trades") if isinstance(detail, dict) else None)
+        except Exception as exc:  # noqa: BLE001 — trades file gone: the metrics still count
+            log.debug("Backtest trades unreadable for %s (%s): %s", strategy_id, row["result_id"], exc)
+    _edge_cache[strategy_id] = (now, out)
+    return dict(out)
 
 
 def _pinned_backtest_id(strategy_id: str) -> str:
@@ -677,7 +752,8 @@ def entry_check(
     since = str(row["stage_changed_at"] or "").strip() or None
     started = _parse_ts(since)
     paper_days = (_now() - started).days if started else 0
-    metrics = _json(row["metrics"], {})
+    ref = reference_edge(strategy_id)
+    metrics = ref["metrics"] if ref["metrics"] else _json(row["metrics"], {})
     pace, avg_trade = policy._backtest_pace(metrics)
     slow = pace is not None and pace < float(k["slow_pace_per_month"])
     confirmation = paper_confirmation(strategy_id, since)
@@ -709,11 +785,15 @@ def entry_check(
         checks.append(_check("paper_breakeven", "Paper at breakeven or better", False, f"paper result unavailable: {exc}"))
 
     paper_pool = _mod("forven.paper_pool")
-    coverage = paper_pool.cost_coverage(avg_trade)
+    round_trip = float(getattr(paper_pool, "DEFAULT_ROUND_TRIP_COST", 0.0013))
+    moves = ref["moves"]
+    if moves and round_trip > 0:
+        coverage = (sum(moves) / len(moves)) / round_trip
+    else:
+        coverage = paper_pool.cost_coverage(avg_trade)
     want = float(k["min_cost_coverage"])
     paper_edge = _paper_cost_coverage(
-        strategy_id, since, _home_coin(policy, strategy_id, row["symbol"]),
-        float(getattr(paper_pool, "DEFAULT_ROUND_TRIP_COST", 0.0013)),
+        strategy_id, since, _home_coin(policy, strategy_id, row["symbol"]), round_trip,
     )
     min_paper = int(k["paper_edge_min_trades"])
     paper_ok = bool(
