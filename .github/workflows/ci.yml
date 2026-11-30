@@ -312,6 +312,7 @@ jobs:
             tests/test_daemon_startup_recovery.py \
             tests/test_watchdog_owner.py \
             tests/test_runtime_health.py \
+            tests/test_runtime_host.py \
             tests/test_selfheal.py \
             tests/test_no_console_window_spawns.py \
             tests/test_workspace_path_safety.py \

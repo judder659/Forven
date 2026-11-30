@@ -86,6 +86,7 @@ from forven.routers.health import router as health_router
 from forven.routers.ideas import router as ideas_router
 from forven.lab_dormancy import quiesce_regime_lab
 from forven.lab_features import regime_lab_enabled
+from forven.runtime_host import runtime_process_enabled, start_runtime_process_supervisor
 from forven.runtime_worker import (
     acquire_runtime_worker_lock,
     run_headless_brain_loop,
@@ -135,75 +136,16 @@ def _env_float(name: str, default: float, *, minimum: float = 0.0, maximum: floa
     return value
 
 
-async def _supervise_background_loop(
-    name: str,
-    factory: Callable[[], Awaitable[object]],
-    *,
-    restart_seconds: float = 5.0,
-) -> None:
-    """Restart critical API-owned loops if one exits unexpectedly.
-
-    A factory may decline to run for a stable, expected reason (e.g. the daemon
-    singleton lock is already held by another instance) by returning a value
-    whose ``stop_supervision`` attribute is truthy. That is NOT a crash: the
-    supervisor stops instead of hot-restarting, which previously produced an
-    endless ~5s respawn + log-spam loop.
-    """
-    while True:
-        try:
-            result = await factory()
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            log.exception("%s crashed; restarting in %.1fs", name, restart_seconds)
-        else:
-            if getattr(result, "stop_supervision", False):
-                log.info("%s declined to start (%s); not supervising", name, result)
-                return
-            log.warning("%s exited; restarting in %.1fs", name, restart_seconds)
-        await asyncio.sleep(max(1.0, float(restart_seconds)))
+# The runtime loop helpers live in forven.runtime_stack so the separate runtime
+# process (forven.runtime_host) runs the identical stack; re-exported here.
+from forven.runtime_stack import (  # noqa: E402
+    spawn_supervised_runtime_thread as _spawn_supervised_runtime_thread,
+    supervise_background_loop as _supervise_background_loop,
+)
 
 
 def _spawn_supervised_loop(name: str, factory: Callable[[], Awaitable[object]]) -> asyncio.Task:
     return spawn(_supervise_background_loop(name, factory), name=name)
-
-
-def _spawn_supervised_runtime_thread(
-    name: str,
-    factory: Callable[[], Awaitable[object]],
-    *,
-    initial_delay_seconds: float = 0.0,
-    cpu_tier: str | None = None,
-) -> threading.Thread:
-    """Run a long-lived runtime coroutine away from uvicorn's request loop.
-
-    The scheduler, headless workers, and market daemon perform DB, exchange, and
-    model-provider work. Even when individual jobs try to offload blocking work,
-    one missed synchronous path can starve the event loop. Keeping these loops
-    on their own event loops preserves HTTP and websocket liveness.
-    """
-    from forven.control_plane.runtime_diagnostics import (
-        mark_runtime_thread_declined, track_runtime_thread,
-    )
-
-    def _runner() -> None:
-        try:
-            if cpu_tier:
-                # forven.cpu_priority: research loops yield to the live scanner.
-                from forven.cpu_priority import lower_thread_priority
-
-                lower_thread_priority(cpu_tier)
-            if initial_delay_seconds > 0:
-                threading.Event().wait(initial_delay_seconds)
-            asyncio.run(_supervise_background_loop(name, factory))
-            mark_runtime_thread_declined(threading.current_thread())
-        except BaseException:
-            log.exception("%s runtime thread crashed", name)
-
-    thread = threading.Thread(target=_runner, name=f"forven-{name}", daemon=True)
-    track_runtime_thread(thread)
-    thread.start()
-    return thread
 
 
 _zombie_reaper_started = False
@@ -335,6 +277,7 @@ async def lifespan(_app: FastAPI):
     _daemon_task: asyncio.Task | None = None
     _runtime_threads: list[threading.Thread] = []
     _api_runtime_lock_held = False
+    _runtime_supervisor = None
 
     assert_auth_keys_configured()
 
@@ -507,6 +450,11 @@ async def lifespan(_app: FastAPI):
         # startup branch so the deferred-acquisition retry thread below can start
         # the identical stack when the lock frees late.
         nonlocal _scheduler_task, _agent_worker_task, _brain_worker_task, _daemon_task
+        if _env_bool("FORVEN_API_RUNTIME_THREAD_MODE", True):
+            from forven.runtime_stack import start_runtime_threads
+
+            _runtime_threads.extend(start_runtime_threads(where="API"))
+            return
         from forven.scheduler import reset_scheduler_job_locks, run_scheduler_loop
 
         recovered_job_locks = reset_scheduler_job_locks()
@@ -642,6 +590,11 @@ async def lifespan(_app: FastAPI):
                 "FORVEN_API_CONTROL_PLANE_ONLY=1: skipping in-process runtime "
                 "workers (scheduler/agent/brain/daemon loops)"
             )
+        elif runtime_process_enabled():
+            # The runtime runs in its own process so scans and research jobs
+            # never compete with web requests for this worker's GIL. One API
+            # worker supervises it; the others retry in case that one dies.
+            _runtime_supervisor = start_runtime_process_supervisor()
         elif acquire_runtime_worker_lock():
             _api_runtime_lock_held = True
             _start_runtime_workers()
@@ -686,10 +639,24 @@ async def lifespan(_app: FastAPI):
     # we are tearing down.
     _runtime_lock_retry_stop.set()
 
+    # Ask the runtime process to stop (it finishes its daemon shutdown and
+    # marks its in-flight agent tasks interrupted), waiting a bounded time.
+    if _runtime_supervisor is not None:
+        try:
+            await asyncio.to_thread(_runtime_supervisor.stop)
+        except Exception:
+            log.exception("Runtime process shutdown failed")
+
     # Signal the in-process daemon loop to exit so _price_consumer /
     # async_market_loop break out of their `while not shutdown.is_set()` waits
     # before we cancel the task. Without this the cancel races with in-flight
     # HyperLiquid awaits and can print noisy CancelledError tracebacks.
+    try:
+        from forven.runtime_stack import STOPPING as _runtime_stopping
+
+        _runtime_stopping.set()  # in-process runtime loops must not restart now
+    except Exception:
+        pass
     try:
         from forven.daemon import shutdown as _daemon_shutdown_event
         _daemon_shutdown_event.set()
