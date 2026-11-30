@@ -6,9 +6,9 @@ permission-gated tool registry (as the ``brain`` agent in the ``interactive``
 context), and it gates higher-risk write actions behind an operator confirm
 card. It reuses the deepdive SSE event contract so the UI renders tool activity.
 
-Streaming note: providers return a full message per round (no token deltas yet),
-so ``assistant_token`` carries the round's full text — same as deepdive. The
-per-tool-call ``tool_call`` / ``tool_result`` events are the real-time progress.
+Streaming note: ``assistant_token`` streams incremental text deltas as the
+provider produces them, and ``tool_call`` / ``tool_result`` events provide
+real-time progress between rounds.
 
 Event protocol (SSE ``data:`` JSON objects):
     {"type": "user_persisted"}
@@ -31,6 +31,7 @@ from forven.assistant_db import (
     append_message,
     get_thread,
     list_messages,
+    set_thread_title_if_empty,
     thread_cost_total,
 )
 # Reuse the provider-format converters (pure functions) and the shared
@@ -67,10 +68,39 @@ def _cost_cap_usd() -> float:
         return 5.0
 
 
+def get_assistant_status(thread_id: str | None = None) -> dict:
+    """Return provider/model readiness, cost cap, and active thread spend."""
+    from forven.agents.runner import _provider_has_credentials
+    from forven.brain import resolve_brain_provider_model
+
+    provider = ""
+    model = ""
+    ready = False
+    reason = ""
+    try:
+        provider, model = resolve_brain_provider_model()
+        ready = bool(_provider_has_credentials(provider))
+        if not ready:
+            reason = f"No credentials configured for provider '{provider}'. Configure a model or API key in Agents."
+    except Exception as exc:
+        reason = f"Assistant model unavailable: {exc}"
+
+    cap_usd = _cost_cap_usd()
+    spent = thread_cost_total(thread_id) if thread_id else 0.0
+    return {
+        "provider": provider,
+        "model": model,
+        "ready": ready,
+        "reason": reason,
+        "cap_usd": cap_usd,
+        "thread_cost_usd": round(spent, 6),
+    }
+
+
 def _build_assistant_tools(allow_actions: bool) -> list[dict]:
     """Anthropic-shaped tool defs for the assistant, gated by the chat tiers."""
     from forven.agents.tool_definitions import (
-        CHAT_AUTO_TOOL_NAMES,
+        CHAT_AUTO_READONLY_TOOL_NAMES,
         CHAT_ASSISTANT_TOOL_NAMES,
         _ensure_tools_imported,
     )
@@ -78,11 +108,10 @@ def _build_assistant_tools(allow_actions: bool) -> list[dict]:
     _ensure_tools_imported()
     from forven.agents.tool_registry import _REGISTRY
 
-    # When actions are off, only the auto-tier (read + draft create/backtest) is
-    # offered. assistant_register_strategy_file is no longer in the auto tier
-    # (moved to confirm-gated, audit 2026-06-22 H2), so it is excluded here and
-    # only surfaces — behind a confirm card — when allow_actions is True.
-    allowed = CHAT_ASSISTANT_TOOL_NAMES if allow_actions else CHAT_AUTO_TOOL_NAMES
+    # When actions are off (Ask mode), strictly limit to read-only grounding +
+    # browser navigation so the assistant cannot create, backtest, enqueue, or
+    # propose mutations.
+    allowed = CHAT_ASSISTANT_TOOL_NAMES if allow_actions else CHAT_AUTO_READONLY_TOOL_NAMES
     out: list[dict] = []
     for tool in _REGISTRY.values():
         if tool.name in allowed:
@@ -286,6 +315,7 @@ async def run_turn(
         return
 
     append_message(thread_id, role="user", content=user_text)
+    set_thread_title_if_empty(thread_id, user_text)
     yield {"type": "user_persisted"}
 
     from forven.assistant_context import build_assistant_context

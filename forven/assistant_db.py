@@ -123,6 +123,79 @@ def archive_thread(thread_id: str) -> None:
         conn.commit()
 
 
+def set_thread_title_if_empty(thread_id: str, raw_title: str) -> None:
+    """Populate a thread's title from the first user message if not yet set."""
+    cleaned = " ".join(str(raw_title or "").split()).strip()
+    if not cleaned:
+        return
+    title = cleaned[:64] + ("…" if len(cleaned) > 64 else "")
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE assistant_threads SET title = ? WHERE id = ? AND (title IS NULL OR TRIM(title) = '')",
+            (title, thread_id),
+        )
+        conn.commit()
+
+
+def list_threads(scope_kind: str = "global", limit: int = 20) -> list[dict[str, Any]]:
+    """Return recent threads (active + archived) with message counts and spend."""
+    kind = (scope_kind or "global").strip() or "global"
+    capped = max(1, min(int(limit or 20), 100))
+    with get_db() as conn:
+        rows = conn.execute(
+            "SELECT t.id, t.scope_kind, t.scope_id, t.page_route, t.title, "
+            "       t.created_at, t.updated_at, t.archived_at, "
+            "       COUNT(m.id) AS message_count, "
+            "       COALESCE(SUM(m.cost_usd), 0) AS cost_usd "
+            "FROM assistant_threads t "
+            "LEFT JOIN assistant_messages m ON m.thread_id = t.id "
+            "WHERE t.scope_kind = ? "
+            "GROUP BY t.id "
+            "HAVING COUNT(m.id) > 0 OR t.archived_at IS NULL "
+            "ORDER BY (t.archived_at IS NULL) DESC, t.updated_at DESC "
+            "LIMIT ?",
+            (kind, capped),
+        ).fetchall()
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        item = _row_to_thread(row[:8])
+        item["message_count"] = int(row[8] or 0)
+        item["cost_usd"] = float(row[9] or 0.0)
+        out.append(item)
+    return out
+
+
+def activate_thread(thread_id: str) -> dict[str, Any] | None:
+    """Make an existing thread the active thread for its scope (archiving siblings)."""
+    target = get_thread(thread_id)
+    if not target:
+        return None
+    now = _now()
+    kind = target["scope_kind"] or "global"
+    sid = target["scope_id"]
+    with get_db() as conn:
+        if sid is None:
+            conn.execute(
+                "UPDATE assistant_threads SET archived_at = ?, updated_at = ? "
+                "WHERE scope_kind = ? AND scope_id IS NULL AND archived_at IS NULL AND id != ?",
+                (now, now, kind, thread_id),
+            )
+        else:
+            conn.execute(
+                "UPDATE assistant_threads SET archived_at = ?, updated_at = ? "
+                "WHERE scope_kind = ? AND scope_id = ? AND archived_at IS NULL AND id != ?",
+                (now, now, kind, sid, thread_id),
+            )
+        conn.execute(
+            "UPDATE assistant_threads SET archived_at = NULL, updated_at = ? WHERE id = ?",
+            (now, thread_id),
+        )
+        conn.commit()
+    target["archived_at"] = None
+    target["updated_at"] = now
+    return target
+
+
 def _row_to_message(row) -> dict[str, Any]:
     tool_call_json = row[5]
     return {

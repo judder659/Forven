@@ -188,11 +188,55 @@ def test_confirm_action_reject_does_not_execute(forven_db, monkeypatch):
 # ---------------------------------------------------------------------------
 
 def test_no_action_tools_when_actions_disabled(forven_db):
-    auto_only = {t["name"] for t in asess._build_assistant_tools(False)}
+    readonly_only = {t["name"] for t in asess._build_assistant_tools(False)}
     full = {t["name"] for t in asess._build_assistant_tools(True)}
     assert "promote_strategy" in full
-    assert "promote_strategy" not in auto_only
-    assert "assistant_create_strategy" in auto_only  # create is auto-tier, stays
+    assert "assistant_create_strategy" in full
+    assert "promote_strategy" not in readonly_only
+    assert "assistant_create_strategy" not in readonly_only
+    assert "assistant_run_backtest" not in readonly_only
+    assert "assistant_enqueue_candidate" not in readonly_only
+    assert "assistant_register_strategy_file" not in readonly_only
+    assert "get_portfolio_status" in readonly_only
+    assert "open_app_page" in readonly_only
+
+
+def test_thread_listing_titling_and_reactivation(forven_db):
+    t1 = adb.create_or_get_active_thread("global", None)
+    adb.append_message(t1["id"], role="user", content="How is BTC RSI doing?")
+    adb.set_thread_title_if_empty(t1["id"], "How is BTC RSI doing?")
+    adb.set_thread_title_if_empty(t1["id"], "Second message should not overwrite title")
+    assert adb.get_thread(t1["id"])["title"] == "How is BTC RSI doing?"
+
+    adb.archive_thread(t1["id"])
+    t2 = adb.create_or_get_active_thread("global", None)
+    adb.append_message(t2["id"], role="user", content="Check data gaps")
+    adb.set_thread_title_if_empty(t2["id"], "Check data gaps")
+
+    threads = adb.list_threads("global", limit=10)
+    assert [t["id"] for t in threads] == [t2["id"], t1["id"]]
+    assert threads[0]["message_count"] == 1
+    assert threads[1]["archived_at"] is not None
+
+    reactivated = adb.activate_thread(t1["id"])
+    assert reactivated is not None and reactivated["archived_at"] is None
+    assert adb.get_thread(t2["id"])["archived_at"] is not None
+
+
+def test_assistant_status_reports_provider_and_spend(forven_db, monkeypatch):
+    t = adb.create_or_get_active_thread("global", None)
+    adb.append_message(t["id"], role="assistant", content="hi", cost_usd=0.42, model="openai/gpt-4o")
+
+    monkeypatch.setattr("forven.brain.resolve_brain_provider_model", lambda: ("openai", "gpt-4o"))
+    monkeypatch.setattr("forven.agents.runner._provider_has_credentials", lambda p: False)
+
+    status = asess.get_assistant_status(t["id"])
+    assert status["provider"] == "openai"
+    assert status["model"] == "gpt-4o"
+    assert status["ready"] is False
+    assert "openai" in status["reason"]
+    assert status["thread_cost_usd"] == 0.42
+    assert status["cap_usd"] >= 0
 
 
 # ---------------------------------------------------------------------------
