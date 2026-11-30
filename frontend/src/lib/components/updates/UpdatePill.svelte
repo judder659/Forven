@@ -15,7 +15,7 @@
 {#if visible}
 	<button
 		type="button"
-		class="group inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 py-0.5 normal-case tracking-normal text-[11px] font-medium transition-colors {urgent
+		class="group inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 normal-case tracking-normal text-[11px] font-medium transition-colors {urgent
 			? 'border-amber-500/60 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20'
 			: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'}"
 		on:click={() => updatePanelOpen.set(true)}
