@@ -18,9 +18,9 @@
 	import { connectForvenWs, disconnectForvenWs, forvenWsConnected } from '$lib/stores/forvenWebSocket';
 	import { startNotificationRouter, stopNotificationRouter } from '$lib/stores/notificationRouter';
 	import { loadNotificationPrefs } from '$lib/stores/notificationPrefs';
+	import { hydrateBackendNotifications } from '$lib/stores/toasts';
 	import { shouldMarkBackendDisconnected } from '$lib/utils/connectionHealth';
 	import Sidebar from '$lib/components/Sidebar.svelte';
-	import Toast from '$lib/components/Toast.svelte';
 	import GlobalControlStrip from '$lib/components/forven/GlobalControlStrip.svelte';
 	import LaunchBanner from '$lib/components/LaunchBanner.svelte';
 	import RiskDisclaimerBanner from '$lib/components/RiskDisclaimerBanner.svelte';
@@ -231,11 +231,13 @@
 		attemptHealthCheck();
 		// The backend may have restarted with switches changed elsewhere.
 		void loadNotificationPrefs();
+		void hydrateBackendNotifications();
 	}
 
 	onMount(() => {
 		startWsChannel();
 		void loadNotificationPrefs();
+		void hydrateBackendNotifications();
 		startNotificationRouter();
 		attemptHealthCheck();
 		reloadWizardSettings().then(() => {
@@ -295,17 +297,6 @@
 			<slot />
 		</div>
 	</main>
-</div>
-
-<!-- Bottom-right pop-up stack (which events pop up: Settings → Notifications).
-     Sits above the floating chat button and shifts left of the assistant panel
-     when it's open. -->
-<div
-	class="fixed bottom-24 z-[9999] flex flex-col items-end gap-2 pointer-events-none"
-	style="transition: right 200ms ease;"
-	style:right={$assistantUI.open ? `calc(1rem + ${assistantWidthCss})` : '1rem'}
->
-	<Toast />
 </div>
 
 <!-- Floating Chat Button: slides left of the panel when it's open so it stays a toggle. -->

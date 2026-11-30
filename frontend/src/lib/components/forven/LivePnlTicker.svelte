@@ -51,11 +51,11 @@
 		return fmtUsd(bucket.pnl);
 	}
 
-	function chipClass(bucket: PnlBucket): string {
-		if (bucket.positions === 0 || bucket.priced === 0) return 'border-sc-line2 text-sc-ink3';
-		if (bucket.pnl > 0) return 'border-emerald-900 text-emerald-400';
-		if (bucket.pnl < 0) return 'border-red-900 text-red-400';
-		return 'border-sc-line2 text-sc-ink2';
+	function valueClass(bucket: PnlBucket): string {
+		if (bucket.positions === 0 || bucket.priced === 0) return 'text-sc-ink3';
+		if (bucket.pnl > 0) return 'text-emerald-400';
+		if (bucket.pnl < 0) return 'text-red-400';
+		return 'text-sc-ink2';
 	}
 
 	function chipTitle(bucket: PnlBucket, label: string): string {
@@ -67,19 +67,30 @@
 	}
 </script>
 
-<a
-	href="/live-trades"
-	data-sveltekit-preload-data="hover"
-	class={`px-2 py-1 border whitespace-nowrap font-bold transition-colors hover:bg-sc-panel2 ${chipClass(liveBucket)}`}
-	title={chipTitle(liveBucket, 'LIVE')}
+<div
+	class="inline-flex h-7 items-stretch overflow-hidden rounded-md border border-sc-line2 bg-sc-panel2/60 divide-x divide-sc-line2"
+	data-testid="live-pnl-ticker"
 >
-	LIVE {chipLabel(liveBucket)}
-</a>
-<a
-	href="/paper-trades"
-	data-sveltekit-preload-data="hover"
-	class={`px-2 py-1 border whitespace-nowrap transition-colors hover:bg-sc-panel2 ${chipClass(paperBucket)}`}
-	title={chipTitle(paperBucket, 'paper')}
->
-	SIM {chipLabel(paperBucket)}
-</a>
+	<a
+		href="/live-trades"
+		data-sveltekit-preload-data="hover"
+		class="inline-flex items-center gap-1.5 px-2.5 whitespace-nowrap transition-colors hover:bg-sc-raise"
+		title={chipTitle(liveBucket, 'LIVE')}
+	>
+		<span class="font-plex-cond text-[10px] font-semibold uppercase tracking-[0.08em] text-sc-ink3">LIVE</span>
+		<span class={`font-mono text-[11px] font-medium tabular-nums ${valueClass(liveBucket)}`}>
+			{chipLabel(liveBucket)}
+		</span>
+	</a>
+	<a
+		href="/paper-trades"
+		data-sveltekit-preload-data="hover"
+		class="inline-flex items-center gap-1.5 px-2.5 whitespace-nowrap transition-colors hover:bg-sc-raise"
+		title={chipTitle(paperBucket, 'paper')}
+	>
+		<span class="font-plex-cond text-[10px] font-semibold uppercase tracking-[0.08em] text-sc-ink3">SIM</span>
+		<span class={`font-mono text-[11px] font-medium tabular-nums ${valueClass(paperBucket)}`}>
+			{chipLabel(paperBucket)}
+		</span>
+	</a>
+</div>

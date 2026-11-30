@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onDestroy, onMount, tick } from 'svelte';
+	import { fly } from 'svelte/transition';
 	import { forvenWsConnected } from '$lib/stores/forvenWebSocket';
 	import {
 		forvenDashboard,
@@ -17,13 +18,31 @@
 		type PausedManualCounts,
 		type SystemMode,
 	} from '$lib/api';
+	import { dismissable } from '$lib/actions/dismissable';
 	import { createRealtimeRefresh, type RealtimeRefreshController } from '$lib/utils/realtime';
+	import {
+		formatRegimeLabel,
+		regimeBadgeClass,
+		regimeSwatchClass,
+		type RegimeLike,
+	} from '$lib/utils/labRegime';
 	import LivePnlTicker from '$lib/components/forven/LivePnlTicker.svelte';
-	import RegimeChip from '$lib/components/regime/RegimeChip.svelte';
 	import UpdatePill from '$lib/components/updates/UpdatePill.svelte';
+	import NotificationCenter from '$lib/components/NotificationCenter.svelte';
 
 	type ModalAction = 'mode-toggle' | 'emergency-halt' | 'trading-reset' | 'system-mode-change' | null;
 	type ExecutionMode = 'paper' | 'live';
+
+	interface RegimeSnapshot extends RegimeLike {
+		confidence?: number | null;
+		adx?: number | null;
+		ema_alignment?: string | null;
+		atr_ratio?: number | null;
+		rsi?: number | null;
+		since?: number | null;
+	}
+
+	const REGIME_ASSETS = ['BTC', 'ETH', 'SOL'] as const;
 
 	let systemPaused = false;
 	let generationPaused = false;
@@ -40,6 +59,9 @@
 	let executionMode: ExecutionMode = 'paper';
 	let modeSwitchTarget: ExecutionMode = 'live';
 	let pausedManualCounts: PausedManualCounts = emptyPausedManualCounts();
+
+	let healthOpen = false;
+	let marketOpen = false;
 
 	const SYSTEM_MODES: { value: SystemMode; label: string; short: string }[] = [
 		{ value: 'manual', label: 'Manual', short: 'MANUAL' },
@@ -79,12 +101,12 @@
 		};
 	}
 
-	function pausedManualBannerText(counts: PausedManualCounts): string {
+	function pausedManualSummary(counts: PausedManualCounts): string {
 		if (counts.total <= 0) {
-			return 'Manual mode - all background work frozen. Only direct operator actions run.';
+			return 'Manual mode — background work frozen. Only direct operator actions run.';
 		}
 		const pausedLabel = counts.total === 1 ? '1 queued run paused' : `${counts.total} queued runs paused`;
-		return `Manual mode - all background work frozen. ${pausedLabel}.`;
+		return `Manual mode — background work frozen (${pausedLabel}).`;
 	}
 
 	function normalizeMode(mode: unknown): ExecutionMode {
@@ -102,7 +124,9 @@
 		return executionMode === 'live' ? 'mainnet' : 'testnet';
 	})();
 	$: daemonStatus = $forvenDashboard ? ($forvenDashboard.daemon_running ? 'ACTIVE' : 'OFFLINE') : 'SYNCING';
-	$: sentimentScore = typeof ($forvenSentiment as Record<string, unknown> | null)?.composite === 'number' ? ($forvenSentiment as Record<string, number>).composite : null;
+	$: sentimentScore = typeof ($forvenSentiment as Record<string, unknown> | null)?.composite === 'number'
+		? ($forvenSentiment as Record<string, number>).composite
+		: null;
 	$: tradingAllowed = $forvenDashboard?.trading_allowed ?? true;
 	$: tradingReason = ($forvenDashboard as Record<string, unknown> | null)?.trading_reason as string || 'OK';
 	$: killSwitchActive = Boolean($forvenRisk?.kill_switch_active || ($forvenDashboard?.risk as Record<string, unknown> | undefined)?.kill_switch_active);
@@ -110,6 +134,42 @@
 	$: wsConnected = $forvenWsConnected;
 	$: simTimeFormatted = $simulationTime ? new Date($simulationTime).toLocaleString() : '--';
 	$: simPhase = ($simulationPhase || 'idle').toUpperCase();
+
+	$: healthState = (() => {
+		if (daemonStatus === 'OFFLINE' || !wsConnected) {
+			return {
+				label: !wsConnected && daemonStatus === 'OFFLINE' ? 'Offline' : !wsConnected ? 'WS Offline' : 'Daemon Off',
+				dot: 'bg-red-500',
+				pill: 'border-red-900/80 bg-red-500/10 text-red-300',
+			};
+		}
+		if (daemonStatus === 'SYNCING') {
+			return {
+				label: 'Syncing',
+				dot: 'bg-yellow-400 animate-pulse',
+				pill: 'border-yellow-900/70 bg-yellow-500/5 text-yellow-300',
+			};
+		}
+		return {
+			label: 'Online',
+			dot: 'bg-emerald-400',
+			pill: 'border-sc-line2 bg-sc-panel2/60 text-sc-ink2 hover:text-sc-ink hover:bg-sc-raise',
+		};
+	})();
+
+	$: regimeEntries = (() => {
+		const map = ($forvenRegime as Record<string, RegimeSnapshot> | null) ?? {};
+		return REGIME_ASSETS.map((asset) => ({
+			asset,
+			snapshot: map[asset] ?? null,
+		})).filter((entry): entry is { asset: (typeof REGIME_ASSETS)[number]; snapshot: RegimeSnapshot } => entry.snapshot !== null);
+	})();
+
+	$: primaryRegime = regimeEntries[0] ?? null;
+
+	$: modeGroupTitle = systemMode === 'manual'
+		? pausedManualSummary(pausedManualCounts)
+		: systemModeDescription(systemMode);
 
 	$: modalTitle = getModalTitle(modalAction, modeSwitchTarget);
 	$: modalMessage = getModalMessage(modalAction, executionMode, modeSwitchTarget);
@@ -149,6 +209,48 @@
 		return '';
 	}
 
+	function regimeArrow(snapshot: RegimeSnapshot): string {
+		const label = formatRegimeLabel(snapshot);
+		if (label.startsWith('TREND UP')) return '▲';
+		if (label.startsWith('TREND DOWN')) return '▼';
+		if (label.startsWith('HIGH')) return '⚡';
+		return '↔';
+	}
+
+	function sinceText(since: number | null | undefined): string {
+		if (!since || !Number.isFinite(since)) return '';
+		const seconds = Math.max(0, Date.now() / 1000 - since);
+		const days = Math.floor(seconds / 86400);
+		const hours = Math.floor((seconds % 86400) / 3600);
+		if (days > 0) return `${days}d ${hours}h`;
+		const minutes = Math.floor((seconds % 3600) / 60);
+		if (hours > 0) return `${hours}h ${minutes}m`;
+		return `${minutes}m`;
+	}
+
+	function sentimentTextClass(score: number | null): string {
+		if (score === null) return 'text-sc-ink3';
+		if (score >= 60) return 'text-emerald-400';
+		if (score >= 40) return 'text-yellow-400';
+		return 'text-red-400';
+	}
+
+	function sentimentBarClass(score: number | null): string {
+		if (score === null) return 'bg-sc-ink4';
+		if (score >= 60) return 'bg-emerald-400';
+		if (score >= 40) return 'bg-yellow-400';
+		return 'bg-red-400';
+	}
+
+	function sentimentLabel(score: number | null): string {
+		if (score === null) return 'Unavailable';
+		if (score >= 75) return 'Extreme Greed';
+		if (score >= 60) return 'Greed';
+		if (score >= 40) return 'Neutral';
+		if (score >= 25) return 'Fear';
+		return 'Extreme Fear';
+	}
+
 	async function loadSystemStatus() {
 		try {
 			const result = await getSystemStatus();
@@ -162,6 +264,8 @@
 	}
 
 	function openModal(action: ModalAction) {
+		healthOpen = false;
+		marketOpen = false;
 		actionError = '';
 		modalAction = action;
 		modalOpen = true;
@@ -223,13 +327,6 @@
 		}
 	}
 
-	function getSentimentClass(score: number | null): string {
-		if (score === null) return 'border-sc-line2 text-sc-ink3';
-		if (score >= 60) return 'border-emerald-900 text-emerald-400';
-		if (score >= 40) return 'border-yellow-900 text-yellow-400';
-		return 'border-red-900 text-red-400';
-	}
-
 	onMount(() => {
 		void loadSystemStatus();
 		realtime = createRealtimeRefresh(loadSystemStatus, {
@@ -250,152 +347,462 @@
      `<svelte:window>` cannot be nested inside a block. -->
 <svelte:window on:keydown={handleModalKeydown} />
 
-{#if systemMode === 'manual'}
-	<div class="bg-yellow-500/5 border-b border-yellow-900 px-4 py-1 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-yellow-400 font-bold flex flex-wrap items-center justify-between gap-2">
-		<span>{pausedManualBannerText(pausedManualCounts)}</span>
-		<button
-			class="rounded-md px-2 py-0.5 border border-yellow-900 text-[12px] hover:bg-yellow-500/10 transition-colors"
-			on:click={() => requestSystemMode('semi_auto')}
-		>
-			Switch to Semi
-		</button>
-	</div>
-{:else if systemMode === 'semi_auto'}
-	<div class="bg-sc-ink/5 border-b border-sc-line2 px-4 py-1 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink2 font-bold flex flex-wrap items-center justify-between gap-2">
-		<span>Semi mode - autonomous generation off; ideas you submit still run through the pipeline.</span>
-		<button
-			class="rounded-md px-2 py-0.5 border border-sc-line2 text-[12px] hover:bg-sc-ink hover:text-black transition-colors"
-			on:click={() => requestSystemMode('auto')}
-		>
-			Switch to Auto
-		</button>
-	</div>
-{/if}
-{#if !wsConnected}
-	<div class="bg-red-500/5 border-b border-red-900 px-4 py-1 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-red-400 font-bold">
-		Connection lost. Reconnecting to Forven websocket...
-	</div>
-{/if}
-{#if $simulationActive}
-	<div class="bg-sc-ink/5 border-b border-sc-line2 px-4 py-1 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink font-bold flex flex-wrap items-center justify-between gap-2">
-		<span class="flex items-center gap-2">
-			<span class="w-2 h-2 bg-sc-ink rounded-full animate-pulse"></span>
-			Simulation Active &mdash; Virtual Time: {simTimeFormatted} &mdash; {simPhase}
-		</span>
-		<a href="/lab" class="px-2 py-0.5 border border-sc-line2 text-[10px] hover:bg-sc-ink hover:text-black transition-colors">
-			Open Strategies
-		</a>
-	</div>
-{/if}
-<header class="border-b border-sc-line bg-sc-panel px-4 py-2 flex flex-wrap items-center gap-3 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em]">
-	<div class="flex min-w-0 flex-wrap items-center gap-3 lg:gap-4">
-		<div class="flex items-center gap-2 whitespace-nowrap">
-			<span class={`w-2 h-2 rounded-full ${daemonStatus === 'OFFLINE' ? 'bg-red-500' : daemonStatus === 'SYNCING' ? 'bg-yellow-400' : 'bg-emerald-400'}`}></span>
-			<span class="text-sc-ink2">Daemon {daemonStatus}</span>
-		</div>
-		<div class="flex items-center gap-2 whitespace-nowrap">
-			<span class={`w-2 h-2 rounded-full ${wsConnected ? 'bg-emerald-400' : 'bg-red-500'}`}></span>
-			<span class={wsConnected ? 'text-emerald-400' : 'text-red-400'}>{wsConnected ? 'WS Live' : 'WS Offline'}</span>
-		</div>
-		<UpdatePill />
-	</div>
+<header
+	class="relative z-30 h-[52px] shrink-0 border-b border-sc-line bg-sc-panel px-4 flex items-center justify-between gap-3 select-none"
+	data-testid="global-control-strip"
+>
+	<!-- Left Zone: System Health, Environment & Update Pill -->
+	<div class="flex min-w-0 items-center gap-2">
+		<!-- System Health Popover -->
+		<div class="relative inline-flex" use:dismissable={() => (healthOpen = false)}>
+			<button
+				type="button"
+				data-testid="system-health-trigger"
+				class={`inline-flex h-7 items-center gap-2 rounded-md border px-2.5 font-plex-cond text-[11px] font-medium uppercase tracking-[0.06em] whitespace-nowrap transition-colors ${
+					healthOpen ? 'border-sc-ink bg-sc-raise text-sc-ink' : healthState.pill
+				}`}
+				aria-expanded={healthOpen}
+				aria-haspopup="dialog"
+				title={`Daemon ${daemonStatus} · WS ${wsConnected ? 'Live' : 'Offline'}`}
+				on:click={() => {
+					healthOpen = !healthOpen;
+					if (healthOpen) marketOpen = false;
+				}}
+			>
+				<span class={`h-1.5 w-1.5 shrink-0 rounded-full ${healthState.dot}`}></span>
+				<span>{healthState.label}</span>
+				<svg
+					class={`h-3 w-3 text-sc-ink3 transition-transform ${healthOpen ? 'rotate-180' : ''}`}
+					viewBox="0 0 20 20"
+					fill="currentColor"
+					aria-hidden="true"
+				>
+					<path
+						fill-rule="evenodd"
+						d="M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z"
+						clip-rule="evenodd"
+					/>
+				</svg>
+			</button>
 
-	<div class="flex min-w-0 flex-1 flex-wrap items-center justify-center gap-2">
-		<LivePnlTicker />
+			{#if healthOpen}
+				<div
+					data-testid="system-health-popover"
+					role="dialog"
+					aria-label="System health and runtime status"
+					transition:fly={{ y: -4, duration: 130 }}
+					class="absolute left-0 top-full z-50 mt-1.5 w-72 rounded-md border border-sc-line2 bg-sc-panel p-3 shadow-2xl"
+				>
+					<div class="mb-2 flex items-center justify-between">
+						<span class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">
+							System Health
+						</span>
+						<a
+							href="/diagnostics"
+							on:click={() => (healthOpen = false)}
+							class="text-[11px] text-sc-ink3 hover:text-sc-ink transition-colors"
+						>
+							Diagnostics →
+						</a>
+					</div>
 
-		{#each ['BTC', 'ETH', 'SOL'] as regimeAsset (regimeAsset)}
-			{#if ($forvenRegime as Record<string, Record<string, unknown>> | null)?.[regimeAsset]}
-				<RegimeChip
-					asset={regimeAsset}
-					regime={($forvenRegime as Record<string, never>)[regimeAsset]}
-				/>
+					<div class="divide-y divide-sc-line rounded-md border border-sc-line bg-sc-panel2/70 text-[12px]">
+						<div class="flex items-center justify-between px-2.5 py-2">
+							<span class="text-sc-ink2">Daemon</span>
+							<span class="inline-flex items-center gap-1.5 font-plex-cond text-[11px] uppercase tracking-[0.06em]">
+								<span class={`h-1.5 w-1.5 rounded-full ${daemonStatus === 'OFFLINE' ? 'bg-red-500' : daemonStatus === 'SYNCING' ? 'bg-yellow-400' : 'bg-emerald-400'}`}></span>
+								<span class={daemonStatus === 'OFFLINE' ? 'text-red-400' : daemonStatus === 'SYNCING' ? 'text-yellow-400' : 'text-emerald-400'}>
+									{daemonStatus}
+								</span>
+							</span>
+						</div>
+						<div class="flex items-center justify-between px-2.5 py-2">
+							<span class="text-sc-ink2">Websocket</span>
+							<span class="inline-flex items-center gap-1.5 font-plex-cond text-[11px] uppercase tracking-[0.06em]">
+								<span class={`h-1.5 w-1.5 rounded-full ${wsConnected ? 'bg-emerald-400' : 'bg-red-500'}`}></span>
+								<span class={wsConnected ? 'text-emerald-400' : 'text-red-400'}>
+									{wsConnected ? 'Connected' : 'Reconnecting'}
+								</span>
+							</span>
+						</div>
+						<div class="flex items-center justify-between px-2.5 py-2">
+							<span class="text-sc-ink2">Execution</span>
+							<span class="font-plex-cond text-[11px] uppercase tracking-[0.06em] text-sc-ink">
+								{liveArmed > 0 ? `LIVE ×${liveArmed}` : executionMode.toUpperCase()}
+								{#if hlNetwork}
+									<span class={`ml-1 ${hlNetwork === 'mainnet' ? 'text-red-400' : 'text-emerald-400'}`}>
+										· {hlNetwork.toUpperCase()}
+									</span>
+								{/if}
+							</span>
+						</div>
+						<div class="flex items-center justify-between px-2.5 py-2">
+							<span class="text-sc-ink2">Trading Gate</span>
+							<a
+								href="/risk"
+								on:click={() => (healthOpen = false)}
+								class={`font-plex-cond text-[11px] uppercase tracking-[0.06em] hover:underline ${
+									tradingAllowed ? 'text-emerald-400' : 'text-red-400'
+								}`}
+							>
+								{tradingAllowed ? 'Allowed' : 'Halted'}
+							</a>
+						</div>
+					</div>
+
+					<div class="mt-2.5 rounded-md border border-sc-line bg-sc-bg/60 px-2.5 py-2">
+						<div class="flex items-center justify-between gap-2">
+							<span class="font-plex-cond text-[10px] font-medium uppercase tracking-[0.08em] text-sc-ink3">
+								Autonomy · {SYSTEM_MODES.find((m) => m.value === systemMode)?.label ?? systemMode}
+							</span>
+							{#if systemMode === 'manual'}
+								<button
+									type="button"
+									class="rounded px-1.5 py-0.5 text-[10px] font-medium text-yellow-300 border border-yellow-900/70 bg-yellow-500/10 hover:bg-yellow-500/20 transition-colors"
+									on:click={() => requestSystemMode('semi_auto')}
+								>
+									Switch to Semi
+								</button>
+							{:else if systemMode === 'semi_auto'}
+								<button
+									type="button"
+									class="rounded px-1.5 py-0.5 text-[10px] font-medium text-sc-ink2 border border-sc-line2 hover:bg-sc-raise hover:text-sc-ink transition-colors"
+									on:click={() => requestSystemMode('auto')}
+								>
+									Switch to Auto
+								</button>
+							{/if}
+						</div>
+						<p class="mt-1 text-[11px] leading-snug text-sc-ink3">
+							{#if systemMode === 'manual'}
+								{pausedManualSummary(pausedManualCounts)}
+							{:else if systemMode === 'semi_auto'}
+								Autonomous idea generation is off; submitted ideas run through the pipeline.
+							{:else}
+								Full autonomous pipeline active within daily budget.
+							{/if}
+						</p>
+					</div>
+				</div>
 			{/if}
-		{/each}
+		</div>
 
-		<!-- Display-only, with no in-app switch to live. Real orders come from
-		     strategies promoted to the live stage and live-armed bots, so the badge
-		     counts those rather than reading the global execution_mode label. -->
+		<!-- Environment / Exposure Pill -->
 		{#if liveArmed > 0}
 			<a
 				href="/live-trades"
-				class="px-2 py-1 border whitespace-nowrap font-bold border-red-900 text-red-400 bg-red-500/10"
+				class="inline-flex h-7 items-center gap-1.5 rounded-md border border-red-900/90 bg-red-500/10 px-2.5 font-plex-cond text-[11px] font-semibold uppercase tracking-[0.06em] text-red-400 whitespace-nowrap hover:bg-red-500/20 transition-colors"
 				title={`${liveArmed} live ${liveArmed === 1 ? 'strategy/bot sends' : 'strategies/bots send'} real orders`}
 			>
+				<span class="h-1.5 w-1.5 rounded-full bg-red-400 animate-pulse"></span>
 				Live ×{liveArmed}
 			</a>
-		{:else}
+		{:else if hlNetwork}
 			<span
-				class={`px-2 py-1 border whitespace-nowrap ${executionMode === 'live' ? 'border-red-900 text-red-400 bg-red-500/10' : 'border-sc-line2 text-sc-ink2'}`}
-				title={`Execution mode: ${executionMode.toUpperCase()} — no strategies or bots are trading real money`}
-			>
-				Mode: {executionMode.toUpperCase()}
-			</span>
-		{/if}
-
-		{#if hlNetwork}
-			<span
-				class={`px-2 py-1 border whitespace-nowrap font-bold ${hlNetwork === 'mainnet' ? 'border-red-900 text-red-400 bg-red-500/10' : 'border-emerald-900 text-emerald-400 bg-emerald-500/10'}`}
-				title={hlNetwork === 'mainnet' ? 'HyperLiquid MAINNET — orders use real funds' : 'HyperLiquid testnet — no real funds at risk'}
+				class={`inline-flex h-7 items-center rounded-md border px-2 font-plex-cond text-[11px] font-semibold uppercase tracking-[0.06em] whitespace-nowrap ${
+					hlNetwork === 'mainnet'
+						? 'border-red-900/80 bg-red-500/10 text-red-400'
+						: 'border-emerald-900/70 bg-emerald-500/5 text-emerald-400/90'
+				}`}
+				title={hlNetwork === 'mainnet'
+					? `HyperLiquid MAINNET (${executionMode.toUpperCase()}) — orders use real funds`
+					: `HyperLiquid testnet (${executionMode.toUpperCase()}) — no real funds at risk`}
 			>
 				{hlNetwork === 'mainnet' ? 'MAINNET' : 'TESTNET'}
 			</span>
+		{:else}
+			<span
+				class={`inline-flex h-7 items-center rounded-md border px-2 font-plex-cond text-[11px] font-medium uppercase tracking-[0.06em] whitespace-nowrap ${
+					executionMode === 'live'
+						? 'border-red-900/80 bg-red-500/10 text-red-400'
+						: 'border-sc-line2 bg-sc-panel2/40 text-sc-ink3'
+				}`}
+				title={`Execution mode: ${executionMode.toUpperCase()} — no strategies or bots are trading real money`}
+			>
+				{executionMode.toUpperCase()}
+			</span>
 		{/if}
 
-		<span class={`px-2 py-1 border whitespace-nowrap ${getSentimentClass(sentimentScore)}`}>
-			F&G: {sentimentScore !== null ? Math.round(sentimentScore) : '--'}
-		</span>
-
-		<a href="/risk" class={`px-2 py-1 border whitespace-nowrap transition-colors ${tradingAllowed ? 'border-emerald-900 text-emerald-400' : 'border-red-900 text-red-400'}`}>
-			{tradingAllowed ? 'Trading Allowed' : 'Trading Halted'}
-		</a>
-
-		{#if killSwitchActive}
-			<span class="px-2 py-1 border border-red-900 bg-red-500/10 text-red-400 whitespace-nowrap">Kill Switch Active</span>
+		<!-- Surfaced only when trading is halted or kill switch is active -->
+		{#if killSwitchActive || !tradingAllowed}
+			<a
+				href="/risk"
+				class="inline-flex h-7 items-center gap-1.5 rounded-md border border-red-900 bg-red-500/15 px-2.5 font-plex-cond text-[11px] font-semibold uppercase tracking-[0.06em] text-red-300 whitespace-nowrap hover:bg-red-500/25 transition-colors"
+				title={tradingReason}
+			>
+				<span class="h-1.5 w-1.5 rounded-full bg-red-400"></span>
+				{killSwitchActive ? 'Kill Switch' : 'Halted'}
+			</a>
 		{/if}
+
+		<UpdatePill />
 	</div>
 
-	<div class="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-2">
+	<!-- Center Zone: Live P&L & Market Telemetry Popover -->
+	<div class="flex min-w-0 items-center gap-2">
+		<LivePnlTicker />
+
+		<div class="relative inline-flex" use:dismissable={() => (marketOpen = false)}>
+			<button
+				type="button"
+				data-testid="market-telemetry-trigger"
+				class={`inline-flex h-7 items-center gap-2 rounded-md border px-2.5 whitespace-nowrap transition-colors ${
+					marketOpen
+						? 'border-sc-ink bg-sc-raise text-sc-ink'
+						: 'border-sc-line2 bg-sc-panel2/60 text-sc-ink2 hover:bg-sc-raise hover:text-sc-ink'
+				}`}
+				aria-expanded={marketOpen}
+				aria-haspopup="dialog"
+				title="Market regimes (BTC/ETH/SOL) and Fear & Greed index"
+				on:click={() => {
+					marketOpen = !marketOpen;
+					if (marketOpen) healthOpen = false;
+				}}
+			>
+				{#if regimeEntries.length > 0 && primaryRegime}
+					<span class="inline-flex items-center gap-1.5">
+						<span class="inline-flex items-center gap-1" aria-hidden="true">
+							{#each regimeEntries as entry (entry.asset)}
+								<span
+									class={`h-1.5 w-1.5 rounded-full ${regimeSwatchClass(entry.snapshot)}`}
+									title={`${entry.asset}: ${formatRegimeLabel(entry.snapshot)}`}
+								></span>
+							{/each}
+						</span>
+						<span class="hidden sm:inline font-plex-cond text-[11px] font-medium uppercase tracking-[0.06em] text-sc-ink">
+							{primaryRegime.asset} {regimeArrow(primaryRegime.snapshot)} {formatRegimeLabel(primaryRegime.snapshot)}
+						</span>
+					</span>
+					<span class="h-3.5 w-px bg-sc-line2" aria-hidden="true"></span>
+				{/if}
+
+				<span class="inline-flex items-center gap-1">
+					<span class="font-plex-cond text-[10px] font-semibold uppercase tracking-[0.08em] text-sc-ink3">F&amp;G</span>
+					<span class={`font-mono text-[11px] font-medium tabular-nums ${sentimentTextClass(sentimentScore)}`}>
+						{sentimentScore !== null ? Math.round(sentimentScore) : '--'}
+					</span>
+				</span>
+
+				<svg
+					class={`h-3 w-3 text-sc-ink3 transition-transform ${marketOpen ? 'rotate-180' : ''}`}
+					viewBox="0 0 20 20"
+					fill="currentColor"
+					aria-hidden="true"
+				>
+					<path
+						fill-rule="evenodd"
+						d="M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z"
+						clip-rule="evenodd"
+					/>
+				</svg>
+			</button>
+
+			{#if marketOpen}
+				<div
+					data-testid="market-telemetry-popover"
+					role="dialog"
+					aria-label="Market telemetry"
+					transition:fly={{ y: -4, duration: 130 }}
+					class="absolute left-1/2 top-full z-50 mt-1.5 w-80 -translate-x-1/2 rounded-md border border-sc-line2 bg-sc-panel p-3 shadow-2xl"
+				>
+					<!-- Fear & Greed Block -->
+					<div class="rounded-md border border-sc-line bg-sc-panel2/70 p-2.5">
+						<div class="flex items-baseline justify-between gap-2">
+							<span class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">
+								Fear &amp; Greed Index
+							</span>
+							<div class="flex items-baseline gap-1.5">
+								<span class={`font-mono text-sm font-semibold tabular-nums ${sentimentTextClass(sentimentScore)}`}>
+									{sentimentScore !== null ? Math.round(sentimentScore) : '--'}
+								</span>
+								<span class="text-[11px] text-sc-ink3">{sentimentLabel(sentimentScore)}</span>
+							</div>
+						</div>
+						<div class="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-sc-raise">
+							<div
+								class={`h-full rounded-full transition-all ${sentimentBarClass(sentimentScore)}`}
+								style={`width: ${sentimentScore !== null ? Math.max(0, Math.min(100, Math.round(sentimentScore))) : 0}%`}
+							></div>
+						</div>
+					</div>
+
+					<!-- Regimes Block -->
+					<div class="mt-3">
+						<div class="mb-1.5 flex items-center justify-between">
+							<span class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">
+								Market Regimes
+							</span>
+							<span class="text-[10px] text-sc-ink4">Causal classifier</span>
+						</div>
+
+						{#if regimeEntries.length === 0}
+							<div class="rounded-md border border-sc-line bg-sc-panel2/40 px-2.5 py-3 text-center text-[11px] text-sc-ink3">
+								Waiting for regime telemetry…
+							</div>
+						{:else}
+							<div class="space-y-1.5">
+								{#each regimeEntries as { asset, snapshot } (asset)}
+									<div class="rounded-md border border-sc-line bg-sc-panel2/60 p-2">
+										<div class="flex items-center justify-between gap-2">
+											<div class="flex items-center gap-2">
+												<span class="font-mono text-[11px] font-semibold text-sc-ink">{asset}</span>
+												<span
+													class={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 font-plex-cond text-[10px] font-medium uppercase tracking-[0.06em] ${regimeBadgeClass(snapshot)}`}
+												>
+													{regimeArrow(snapshot)} {formatRegimeLabel(snapshot)}
+												</span>
+											</div>
+											<div class="flex items-center gap-2 font-mono text-[10px] tabular-nums text-sc-ink3">
+												{#if typeof snapshot.confidence === 'number'}
+													<span>{Math.round(snapshot.confidence * 100)}%</span>
+												{/if}
+												{#if snapshot.since}
+													<span>{sinceText(snapshot.since)}</span>
+												{/if}
+											</div>
+										</div>
+										<div class="mt-1.5 grid grid-cols-4 gap-1 border-t border-sc-line/70 pt-1.5 text-[10px]">
+											<div>
+												<span class="block text-sc-ink4">ADX</span>
+												<span class="font-mono tabular-nums text-sc-ink2">{snapshot.adx ?? '—'}</span>
+											</div>
+											<div>
+												<span class="block text-sc-ink4">EMA</span>
+												<span class="font-mono text-sc-ink2">{snapshot.ema_alignment ?? '—'}</span>
+											</div>
+											<div>
+												<span class="block text-sc-ink4">ATR</span>
+												<span class="font-mono tabular-nums text-sc-ink2">{snapshot.atr_ratio ?? '—'}</span>
+											</div>
+											<div>
+												<span class="block text-sc-ink4">RSI</span>
+												<span class="font-mono tabular-nums text-sc-ink2">{snapshot.rsi ?? '—'}</span>
+											</div>
+										</div>
+									</div>
+								{/each}
+							</div>
+						{/if}
+					</div>
+				</div>
+			{/if}
+		</div>
+	</div>
+
+	<!-- Right Zone: System Mode, Emergency Halt & Notifications -->
+	<div class="flex min-w-0 items-center justify-end gap-2">
 		<div
-			class="inline-flex items-stretch border border-sc-line2"
+			class="inline-flex h-7 items-center rounded-md border border-sc-line2 bg-sc-bg/70 p-0.5 gap-0.5"
 			role="group"
 			aria-label="System mode"
-			title="System mode - controls whether the system runs autonomously"
+			title={modeGroupTitle}
 		>
 			{#each SYSTEM_MODES as option (option.value)}
 				<button
-					class={`px-2.5 py-1 text-[11px] font-medium transition-colors border-r border-sc-line2 last:border-r-0 ${
+					type="button"
+					class={`inline-flex h-full items-center gap-1 rounded-[4px] px-2 font-plex-cond text-[11px] font-medium uppercase tracking-[0.06em] whitespace-nowrap transition-colors ${
 						systemMode === option.value
 							? option.value === 'auto'
-								? 'bg-red-500/10 text-red-400'
+								? 'bg-red-500/15 text-red-300'
 								: option.value === 'semi_auto'
-									? 'bg-sc-ink/10 text-sc-ink'
-									: 'bg-yellow-500/10 text-yellow-400'
-							: 'text-sc-ink2 hover:bg-sc-panel2 hover:text-sc-ink'
+									? 'bg-sc-raise text-sc-ink'
+									: 'bg-yellow-500/15 text-yellow-300'
+							: 'text-sc-ink3 hover:text-sc-ink'
 					}`}
 					on:click={() => requestSystemMode(option.value)}
 					aria-pressed={systemMode === option.value}
 				>
-					{option.short}
+					<span>{option.short}</span>
+					{#if option.value === 'manual' && systemMode === 'manual' && pausedManualCounts.total > 0}
+						<span
+							class="inline-flex h-3.5 min-w-[14px] items-center justify-center rounded bg-yellow-500/20 px-1 font-mono text-[9px] tabular-nums text-yellow-300"
+							title={pausedManualSummary(pausedManualCounts)}
+						>
+							{pausedManualCounts.total}
+						</span>
+					{/if}
 				</button>
 			{/each}
 		</div>
+
+		<span class="h-4 w-px bg-sc-line" aria-hidden="true"></span>
+
 		{#if !tradingAllowed}
-			<button class="rounded-md px-2 py-1 border border-sc-line2 text-sc-ink2 hover:bg-sc-panel2 hover:text-sc-ink whitespace-nowrap transition-colors" on:click={() => openModal('trading-reset')}>
+			<button
+				type="button"
+				class="inline-flex h-7 items-center rounded-md border border-sc-line2 bg-sc-panel2/60 px-2.5 font-plex-cond text-[11px] font-medium uppercase tracking-[0.06em] text-sc-ink2 hover:bg-sc-raise hover:text-sc-ink whitespace-nowrap transition-colors"
+				on:click={() => openModal('trading-reset')}
+			>
 				Reset Halt
 			</button>
 		{/if}
+
 		<button
-			class="rounded-md px-2 py-1 border border-red-900 text-red-400 hover:bg-red-500 hover:border-red-500 hover:text-sc-ink whitespace-nowrap transition-colors"
+			type="button"
+			data-testid="emergency-halt-btn"
+			class="inline-flex h-7 items-center gap-1.5 rounded-md border border-red-900/80 bg-red-500/5 px-2.5 font-plex-cond text-[11px] font-semibold uppercase tracking-[0.06em] text-red-400 hover:bg-red-500 hover:border-red-500 hover:text-sc-ink whitespace-nowrap transition-colors"
+			title="Emergency Halt — immediately close all open positions via market orders"
 			on:click={() => openModal('emergency-halt')}
 		>
-			Emergency Halt
+			<svg class="h-3.5 w-3.5 shrink-0" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+				<path
+					fill-rule="evenodd"
+					d="M6.464 2.464A1.5 1.5 0 017.525 2h4.95a1.5 1.5 0 011.06.44l3.525 3.525a1.5 1.5 0 01.44 1.06v4.95a1.5 1.5 0 01-.44 1.06l-3.525 3.525a1.5 1.5 0 01-1.06.44h-4.95a1.5 1.5 0 01-1.06-.44L2.94 13.035a1.5 1.5 0 01-.44-1.06v-4.95a1.5 1.5 0 01.44-1.06l3.524-3.5ZM7.75 7.75a.75.75 0 00-.75.75v3c0 .414.336.75.75.75h4.5a.75.75 0 00.75-.75v-3a.75.75 0 00-.75-.75h-4.5Z"
+					clip-rule="evenodd"
+				/>
+			</svg>
+			<span><span class="hidden xl:inline">Emergency </span>Halt</span>
 		</button>
+
+		<NotificationCenter />
 	</div>
 </header>
 
+<!-- Critical Alert Strips Only (WS Offline, Trading Halted, Simulation Active) -->
+{#if !wsConnected}
+	<div
+		data-testid="ws-offline-banner"
+		class="border-b border-red-900/80 bg-red-500/10 px-4 py-1.5 flex items-center gap-2 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-red-300"
+	>
+		<span class="h-1.5 w-1.5 shrink-0 rounded-full bg-red-400 animate-pulse"></span>
+		<span>Connection lost — reconnecting to Forven websocket…</span>
+	</div>
+{/if}
+
 {#if !tradingAllowed}
-	<div class="border-b border-red-900 bg-red-500/5 px-4 py-1 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-red-400">
-		Trading halted: {tradingReason}
+	<div
+		data-testid="trading-halted-banner"
+		class="border-b border-red-900/80 bg-red-500/10 px-4 py-1.5 flex items-center justify-between gap-2 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-red-300"
+	>
+		<span class="flex items-center gap-2 min-w-0 truncate">
+			<span class="h-1.5 w-1.5 shrink-0 rounded-full bg-red-400"></span>
+			<span class="truncate">Trading halted: {tradingReason}</span>
+		</span>
+		<button
+			type="button"
+			class="shrink-0 rounded-md border border-red-900/80 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.06em] text-red-200 hover:bg-red-500/20 transition-colors"
+			on:click={() => openModal('trading-reset')}
+		>
+			Reset Halt
+		</button>
+	</div>
+{/if}
+
+{#if $simulationActive}
+	<div
+		data-testid="simulation-active-banner"
+		class="border-b border-sc-line2 bg-sc-ink/5 px-4 py-1.5 flex items-center justify-between gap-2 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink"
+	>
+		<span class="flex items-center gap-2">
+			<span class="h-1.5 w-1.5 shrink-0 rounded-full bg-sc-ink animate-pulse"></span>
+			Simulation Active &mdash; Virtual Time: {simTimeFormatted} &mdash; {simPhase}
+		</span>
+		<a
+			href="/lab"
+			class="rounded-md border border-sc-line2 px-2 py-0.5 text-[10px] hover:bg-sc-ink hover:text-black transition-colors"
+		>
+			Open Strategies
+		</a>
 	</div>
 {/if}
 
@@ -409,9 +816,9 @@
 {#if modalOpen && modalAction}
 	<!-- svelte-ignore a11y-click-events-have-key-events -->
 	<!-- svelte-ignore a11y-no-static-element-interactions -->
-	<div class="fixed inset-0 z-[10010] bg-sc-bg/80 flex items-center justify-center p-4" on:click={() => closeModal()}>
+	<div class="fixed inset-0 z-[10010] bg-sc-bg/80 backdrop-blur-[1px] flex items-center justify-center p-4" on:click={() => closeModal()}>
 		<div
-			class="rounded-md w-full max-w-md border border-sc-line bg-sc-panel p-4 space-y-3"
+			class="rounded-md w-full max-w-md border border-sc-line2 bg-sc-panel p-4 space-y-3 shadow-2xl"
 			role="dialog"
 			aria-modal="true"
 			aria-labelledby="global-control-modal-title"
@@ -421,12 +828,12 @@
 			<h3 id="global-control-modal-title" class={`text-sm font-bold uppercase tracking-wider ${modalDanger ? 'text-red-400' : 'text-sc-ink'}`}>{modalTitle}</h3>
 			<p class="text-xs text-sc-ink2 leading-relaxed">{modalMessage}</p>
 			{#if actionError}
-				<div class="text-xs border border-red-900 bg-red-500/5 text-red-400 px-2 py-1">{actionError}</div>
+				<div class="rounded-md text-xs border border-red-900 bg-red-500/5 text-red-400 px-2.5 py-1.5">{actionError}</div>
 			{/if}
 			<div class="flex justify-end gap-2 pt-1">
 				<button
 					bind:this={cancelButton}
-					class="rounded-md px-3 py-1.5 text-[12px] border border-sc-line2 text-sc-ink2 hover:text-sc-ink hover:border-sc-line2 transition-colors"
+					class="rounded-md px-3 py-1.5 text-[12px] border border-sc-line2 text-sc-ink2 hover:text-sc-ink hover:bg-sc-raise transition-colors"
 					on:click={() => closeModal()}
 				>
 					Cancel

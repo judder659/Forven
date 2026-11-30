@@ -64,7 +64,7 @@ describe('notificationRouter', () => {
 		});
 
 		const list = get(toasts);
-		expect(list.map((toast) => toast.category)).toEqual(['paper_trade_opened', 'paper_trade_closed']);
+		expect(list.map((toast) => toast.category)).toEqual(['paper_trade_closed', 'paper_trade_opened']);
 		expect(list.every((toast) => toast.href === '/paper-trades')).toBe(true);
 	});
 
@@ -133,7 +133,7 @@ describe('notificationRouter', () => {
 			data: { id: 5, event_type: 'trade_failed', category: 'live_order_failure', severity: 'warn', title: 'Trade execution failed (open)' },
 		});
 
-		expect(get(toasts).map((toast) => toast.category)).toEqual(['risk_halt', 'live_order_failure']);
+		expect(get(toasts).map((toast) => toast.category)).toEqual(['live_order_failure', 'risk_halt']);
 	});
 
 	it('pops up backend notifications by their category switch', () => {
@@ -148,7 +148,7 @@ describe('notificationRouter', () => {
 
 		const list = get(toasts);
 		expect(list).toHaveLength(1);
-		expect(list[0]).toMatchObject({ category: 'system_critical', type: 'error', message: 'CRITICAL: scanner_execution', detail: 'Scanner stalled', critical: true });
+		expect(list[0]).toMatchObject({ category: 'system_critical', type: 'error', message: 'CRITICAL: scanner_execution', detail: 'Scanner stalled', critical: true, backendId: 1 });
 	});
 
 	it('never pops up a backend row for a fact the realtime diffs already cover', () => {
