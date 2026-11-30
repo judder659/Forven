@@ -3,6 +3,7 @@
 	import { createEventDispatcher } from 'svelte';
 	import type { DeskMode } from '$lib/api/desk';
 	import type { LifecycleStrategy } from '$lib/api';
+	import { buildStrategyHref } from '$lib/utils/strategyLinks';
 	import { describeRefusal, tradeModeLabel } from '$lib/utils/tradingDesk/describe';
 	import { ago, cap1, dur, durShort, fmtDateTime, fmtDay, fmtPct, fmtPx, fmtQty, fmtTime, fmtUsd, lastBarClose, nextBarClose, toneClass } from '$lib/utils/tradingDesk/format';
 	import { legAsset } from '$lib/utils/tradingDesk/position';
@@ -37,6 +38,7 @@
 		watching: 'border-sc-line2 text-sc-ink2',
 	};
 
+	$: returnTo = mode === 'live' ? '/live-trades' : '/paper-trades';
 	$: counts = {
 		all: rows.length,
 		in_position: rows.filter((row) => row.state === 'in_position' || row.state === 'exit_blocked').length,
@@ -103,6 +105,14 @@
 		const book = perf.balance !== null ? ` Paper book ${fmtUsd(perf.balance, { digits: 0 })}, open P&L included; every paper strategy starts with ${fmtUsd(perf.capital, { digits: 0 })}.` : '';
 		return `Lifetime result. ${parts.join(', ')}.${perf.returnPct !== null ? ` Return ${fmtPct(perf.returnPct, 2)} ${perf.returnBasis}.` : ''}${book}`;
 	}
+
+	function onRowKeydown(event: KeyboardEvent, onSelect: () => void): void {
+		if (event.target !== event.currentTarget) return;
+		if (event.key === 'Enter' || event.key === ' ') {
+			event.preventDefault();
+			onSelect();
+		}
+	}
 </script>
 
 <aside class="flex min-w-0 flex-col overflow-hidden rounded-md border border-sc-line bg-sc-panel" aria-label={mode === 'live' ? 'Live strategies' : 'Paper strategies'} data-testid="desk-rail">
@@ -128,19 +138,32 @@
 				<div class="px-3 py-6 text-center text-[12px] text-sc-ink3">No archived strategies.</div>
 			{:else}
 				{#each archived as strategy (strategy.id)}
-					<button
-						type="button"
-						class={`grid w-full min-w-0 grid-cols-[minmax(0,1fr)] gap-0.5 border-b border-l-2 border-sc-line px-3 py-2 text-left hover:bg-sc-hover max-lg:min-w-[250px] ${selectedArchivedId === strategy.id ? 'border-l-sc-ink bg-sc-panel2' : 'border-l-transparent'}`}
+					{@const strategyHref = buildStrategyHref(strategy.id, { returnTo })}
+					<div
+						role="button"
+						tabindex="0"
+						class={`grid w-full min-w-0 cursor-pointer grid-cols-[minmax(0,1fr)] gap-0.5 border-b border-l-2 border-sc-line px-3 py-2 text-left hover:bg-sc-hover max-lg:min-w-[250px] ${selectedArchivedId === strategy.id ? 'border-l-sc-ink bg-sc-panel2' : 'border-l-transparent'}`}
 						aria-pressed={selectedArchivedId === strategy.id}
 						on:click={() => dispatch('selectArchived', strategy)}
+						on:keydown={(event) => onRowKeydown(event, () => dispatch('selectArchived', strategy))}
 					>
 						<div class="flex items-center justify-between gap-2">
-							<span class="font-plex-mono text-[13px] font-medium text-sc-ink">{strategy.display_id || strategy.name || strategy.id}</span>
+							{#if strategyHref}
+								<a
+									href={strategyHref}
+									class="font-plex-mono text-[13px] font-medium text-sc-ink hover:underline focus-visible:underline"
+									title={`Open ${strategy.display_id || strategy.id} strategy container`}
+									data-testid="desk-rail-strategy-link"
+									on:click|stopPropagation
+								>{strategy.display_id || strategy.name || strategy.id}</a>
+							{:else}
+								<span class="font-plex-mono text-[13px] font-medium text-sc-ink">{strategy.display_id || strategy.name || strategy.id}</span>
+							{/if}
 							<span class="font-plex-cond text-[10.5px] font-semibold uppercase tracking-[0.08em] text-[#f2956f]">{String(strategy.state || '').replace(/_/g, ' ')}</span>
 						</div>
 						<span class="text-[11.5px] text-sc-ink3">{strategy.symbol || '—'} · {fmtDateTime(strategy.updated_at)}</span>
 						<span class="truncate text-[12px] text-sc-ink2" title={strategy.blocked_reason ?? ''}>{describeRefusal(strategy.blocked_reason).short}</span>
-					</button>
+					</div>
 				{/each}
 			{/if}
 		{:else if shown.length === 0}
@@ -152,15 +175,31 @@
 				{@const why = reason(row)}
 				{@const perf = row.perf}
 				{@const open = openResult(row)}
-				<button
-					type="button"
-					class={`grid w-full min-w-0 grid-cols-[minmax(0,1fr)] gap-0.5 border-b border-l-2 border-sc-line px-3 py-2.5 text-left hover:bg-sc-hover max-lg:min-w-[250px] max-lg:border-b-0 max-lg:border-r ${selectedId === row.session.id ? 'border-l-sc-ink bg-sc-panel2' : 'border-l-transparent'}`}
+				{@const strategyHref = buildStrategyHref(row.sid, { returnTo })}
+				<div
+					role="button"
+					tabindex="0"
+					class={`grid w-full min-w-0 cursor-pointer grid-cols-[minmax(0,1fr)] gap-0.5 border-b border-l-2 border-sc-line px-3 py-2.5 text-left hover:bg-sc-hover max-lg:min-w-[250px] max-lg:border-b-0 max-lg:border-r ${selectedId === row.session.id ? 'border-l-sc-ink bg-sc-panel2' : 'border-l-transparent'}`}
 					aria-pressed={selectedId === row.session.id}
 					data-testid="desk-rail-item"
 					on:click={() => dispatch('select', row.session.id)}
+					on:keydown={(event) => onRowKeydown(event, () => dispatch('select', row.session.id))}
 				>
 					<div class="flex items-center justify-between gap-2">
-						<span class="flex min-w-0 items-center gap-1.5"><span class="font-plex-mono text-[13px] font-medium text-sc-ink">{row.sid}</span>{#if probation.get(row.sid)}{@const p = probation.get(row.sid)}<ProbationBadge state={p?.state ?? 'active'} sizePct={p?.size_pct ?? null} compact />{/if}</span>
+						<span class="flex min-w-0 items-center gap-1.5">
+							{#if strategyHref}
+								<a
+									href={strategyHref}
+									class="font-plex-mono text-[13px] font-medium text-sc-ink hover:underline focus-visible:underline"
+									title={`Open ${row.sid} strategy container`}
+									data-testid="desk-rail-strategy-link"
+									on:click|stopPropagation
+								>{row.sid}</a>
+							{:else}
+								<span class="font-plex-mono text-[13px] font-medium text-sc-ink">{row.sid}</span>
+							{/if}
+							{#if probation.get(row.sid)}{@const p = probation.get(row.sid)}<ProbationBadge state={p?.state ?? 'active'} sizePct={p?.size_pct ?? null} compact />{/if}
+						</span>
 						<span class={`inline-flex items-center gap-1 whitespace-nowrap rounded-full border px-2 font-plex-cond text-[10.5px] font-semibold uppercase tracking-[0.08em] ${CHIP[row.state]}`}>
 							<i class="inline-block h-1.5 w-1.5 rounded-full bg-current"></i>{STATE_LABEL[row.state]}
 						</span>
@@ -185,7 +224,7 @@
 						<DeskSparkline points={perf.curve.map((point) => point.value - perf.base)} label={`${row.sid} ${mode} P&L since inception`} />
 						<span class="whitespace-nowrap text-right" title={perf.trades ? `${perf.wins} winning trade${perf.wins === 1 ? '' : 's'} of ${perf.trades} closed (${fmtPct((perf.wins / perf.trades) * 100, 0, false)})` : 'No closed trades yet'}>{perf.trades ? `${perf.wins} of ${perf.trades} won` : 'No trades'}</span>
 					</div>
-				</button>
+				</div>
 			{/each}
 		{/if}
 	</div>
