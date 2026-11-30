@@ -56,6 +56,19 @@ def _patch_checklist(monkeypatch, ready: bool = True):
         policy, "check_paper_live_readiness",
         lambda sid: {"ready": ready, "steps": steps, "strategy_id": sid},
     )
+    _patch_probation(monkeypatch, eligible=True)
+
+
+def _patch_probation(monkeypatch, eligible: bool = True):
+    import forven.probation as probation
+
+    failing = [] if eligible else [
+        {"key": "edge_covers_costs", "label": "Edge covers costs", "ok": False, "detail": "1.8x (need 2x)"},
+    ]
+    monkeypatch.setattr(
+        probation, "entry_check",
+        lambda sid, *a, **kw: {"eligible": eligible, "failing": failing, "checks": failing},
+    )
 
 
 def _pending_recommendations(sid: str | None = None) -> list:
@@ -231,3 +244,62 @@ def test_scheduler_entry_ships_dark(forven_db, monkeypatch):
     result = run_live_graduation_scan()
     assert result is not None
     assert [q["strategy_id"] for q in result["queued"]] == ["s-grad"]
+
+
+# ── one path to live: probation entry checks ─────────────────────────────────
+
+
+def test_probation_entry_failure_blocks(forven_db, monkeypatch):
+    _patch_checklist(monkeypatch, ready=True)
+    _patch_probation(monkeypatch, eligible=False)
+    _insert_paper_strategy("s-thin")
+    _insert_closed_paper_trades("s-thin", 12)
+    verdict = evaluate_graduation_candidate(_strategy_row("s-thin"))
+    assert not verdict["eligible"]
+    assert any("probation entry checks failing" in r and "Edge covers costs" in r for r in verdict["reasons"])
+    assert verdict["evidence"]["probation_failing"] == ["edge_covers_costs"]
+
+
+def test_probation_check_error_fails_closed(forven_db, monkeypatch):
+    import forven.probation as probation
+
+    _patch_checklist(monkeypatch, ready=True)
+
+    def boom(*a, **kw):
+        raise RuntimeError("db locked")
+
+    monkeypatch.setattr(probation, "entry_check", boom)
+    _insert_paper_strategy("s-err")
+    _insert_closed_paper_trades("s-err", 12)
+    verdict = evaluate_graduation_candidate(_strategy_row("s-err"))
+    assert not verdict["eligible"]
+    assert any("failing closed" in r for r in verdict["reasons"])
+
+
+def test_stale_pending_recommendation_is_withdrawn(forven_db, monkeypatch):
+    _patch_checklist(monkeypatch, ready=True)
+    _insert_paper_strategy("s-grad")
+    _insert_closed_paper_trades("s-grad", 12)
+    queue_graduation_recommendations()
+    assert len(_pending_recommendations("s-grad")) == 1
+
+    _patch_probation(monkeypatch, eligible=False)
+    result = queue_graduation_recommendations()
+    assert [w["strategy_id"] for w in result["withdrawn"]] == ["s-grad"]
+    assert _pending_recommendations("s-grad") == []
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT status, feedback FROM approvals WHERE approval_type = ? AND target_id = 's-grad'",
+            (GRADUATION_APPROVAL_TYPE,),
+        ).fetchone()
+    assert row["status"] == "expired" and "no longer qualifies" in row["feedback"]
+
+
+def test_eligible_pending_recommendation_is_kept(forven_db, monkeypatch):
+    _patch_checklist(monkeypatch, ready=True)
+    _insert_paper_strategy("s-grad")
+    _insert_closed_paper_trades("s-grad", 12)
+    queue_graduation_recommendations()
+    result = queue_graduation_recommendations()
+    assert result["withdrawn"] == []
+    assert len(_pending_recommendations("s-grad")) == 1

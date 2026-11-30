@@ -238,6 +238,29 @@ def evaluate_graduation_candidate(strategy: dict, settings: dict | None = None) 
             + (", ".join(evidence["strict_checklist_failed"]) or "unknown step")
         )
 
+    # ONE PATH TO LIVE (#246): paper reaches real money only through probation,
+    # so a recommendation must clear the same entry checks the probation desk
+    # shows (edge on the home coin, held-back test, paper confirmation...).
+    # Without this the recommender could put a strategy in "Needs you" that the
+    # probation desk itself says is not ready.
+    try:
+        from forven.probation import entry_check
+
+        entry = entry_check(sid)
+        failing = [str(c.get("key") or "") for c in entry.get("failing") or []]
+        evidence["probation_ready"] = bool(entry.get("eligible"))
+        evidence["probation_failing"] = failing
+        if not entry.get("eligible"):
+            details = "; ".join(
+                f"{c.get('label') or c.get('key')}: {c.get('detail') or ''}".strip()
+                for c in entry.get("failing") or []
+            )
+            reasons.append("probation entry checks failing: " + (details or ", ".join(failing) or "pending"))
+    except Exception as exc:  # noqa: BLE001 — fail CLOSED before real money
+        evidence["probation_ready"] = False
+        evidence["probation_failing"] = ["unavailable"]
+        reasons.append(f"probation entry check unavailable ({exc}) — failing closed")
+
     cost_ok, cost_detail, cost_stats = check_measured_cost_gate(sid, settings)
     evidence["measured_cost"] = cost_stats
     evidence["measured_cost_detail"] = cost_detail
@@ -322,6 +345,47 @@ def _recently_denied(conn, strategy_id: str, cooldown_days: float) -> bool:
     return row is not None
 
 
+def _withdraw_stale_recommendations(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Expire pending recommendations whose strategy no longer qualifies.
+
+    A recommendation queued earlier (or before the probation rung existed) must
+    not sit in "Needs you" once the scan says the strategy is not ready, or the
+    operator is asked to decide on stale evidence. Strategies that left paper
+    are expired too. Only this recommender's own pending approvals are touched.
+    """
+    from forven.db import update_approval
+
+    verdicts = {c["strategy_id"]: c for c in candidates}
+    with get_db() as conn:
+        rows = conn.execute(
+            """SELECT id, target_id FROM approvals
+                WHERE approval_type = ? AND target_type = 'strategy'
+                  AND status = 'pending_approval'""",
+            (GRADUATION_APPROVAL_TYPE,),
+        ).fetchall()
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        sid = str(row["target_id"] or "")
+        verdict = verdicts.get(sid)
+        if verdict is not None and verdict["eligible"]:
+            continue
+        why = "; ".join(verdict["reasons"]) if verdict is not None else "strategy is no longer in paper"
+        try:
+            update_approval(
+                int(row["id"]),
+                status="expired",
+                actor="live_graduation_recommender",
+                feedback=f"Withdrawn: no longer qualifies ({why})"[:1000],
+                expected_current_status="pending_approval",
+            )
+        except Exception as exc:  # noqa: BLE001 — decided meanwhile, or a storage hiccup
+            log.debug("Could not withdraw graduation recommendation #%s: %s", row["id"], exc)
+            continue
+        out.append({"strategy_id": sid, "approval_id": int(row["id"]), "reason": why})
+        log.info("live-graduation recommendation #%s for %s withdrawn: %s", row["id"], sid, why)
+    return out
+
+
 def queue_graduation_recommendations(settings: dict | None = None) -> dict[str, Any]:
     """Queue operator approvals for eligible candidates (bounded per day)."""
     from forven.db import create_approval
@@ -334,6 +398,7 @@ def queue_graduation_recommendations(settings: dict | None = None) -> dict[str, 
     eligible = [c for c in candidates if c["eligible"]]
     queued: list[dict[str, Any]] = []
     skipped: list[dict[str, str]] = []
+    withdrawn = _withdraw_stale_recommendations(candidates)
 
     with get_db() as conn:
         queued_today = conn.execute(
@@ -367,13 +432,13 @@ def queue_graduation_recommendations(settings: dict | None = None) -> dict[str, 
                 f"Live-graduation recommendation: {candidate['display_id']} passed soak "
                 f"({candidate['evidence']['soak_days']}d), forward-positive paper PnL, the strict "
                 f"paper->live checklist, and the measured-cost gate. Proposed arm: "
-                f"${candidate['proposed_arm_usd']:.0f}. Approving records intent ONLY — arming goes "
-                "through the standard typed-GO-LIVE flow."
+                f"${candidate['proposed_arm_usd']:.0f}. Every probation entry check passes. Approving "
+                "records intent ONLY — start it with Start probation (or the typed GO-LIVE flow)."
             ),
             payload={
                 "recommendation": candidate,
                 "executes_nothing": True,
-                "next_step": "operator arms via the standard GO-LIVE flow with the proposed cap",
+                "next_step": "operator starts probation (or the typed GO-LIVE flow) with the proposed cap",
             },
         )
         budget -= 1
@@ -386,6 +451,7 @@ def queue_graduation_recommendations(settings: dict | None = None) -> dict[str, 
     return {
         "scanned": len(candidates),
         "eligible": len(eligible),
+        "withdrawn": withdrawn,
         "queued": queued,
         "skipped": skipped,
         "candidates": candidates,
@@ -408,6 +474,7 @@ def run_live_graduation_scan() -> dict[str, Any] | None:
         "eligible": result["eligible"],
         "queued": [q["strategy_id"] for q in result["queued"]],
         "skipped": result["skipped"],
+        "withdrawn": [w["strategy_id"] for w in result.get("withdrawn") or []],
     }
     kv_set_best_effort(GRADUATION_STATE_KV_KEY, state)
     return result

@@ -982,3 +982,61 @@ def test_held_back_check_carries_its_code(env, monkeypatch):
     )
     check = next(c for c in probation.entry_check("S1")["failing"] if c["key"] == "held_back")
     assert check["ok"] is False and check["code"] == "holdout_budget_exhausted"
+
+
+def _edge_backtest_row(sid, result_id, *, params, oos_trades, avg_trade, created_days_ago=1):
+    metrics = {
+        "scored_window": "split",
+        "in_sample": {"total_trades": oos_trades * 2, "avg_trade_pct": avg_trade,
+                      "start_date": "2024-07-01T00:00:00+00:00", "end_date": "2025-11-23T00:00:00+00:00"},
+        "out_of_sample": {"total_trades": oos_trades, "avg_trade_pct": avg_trade,
+                          "start_date": "2025-11-24T00:00:00+00:00", "end_date": "2026-06-30T00:00:00+00:00"},
+        "total_trades": oos_trades, "avg_trade_pct": avg_trade,
+    }
+    with get_db() as conn:
+        conn.execute(
+            "INSERT INTO backtest_results (result_id, strategy_id, result_type, config_json, metrics_json, created_at) "
+            "VALUES (?, ?, 'backtest', ?, ?, ?)",
+            (result_id, sid, json.dumps({"params": params}), json.dumps(metrics),
+             (NOW - timedelta(days=created_days_ago)).isoformat()),
+        )
+
+
+def test_edge_is_judged_on_the_current_params_backtest_not_stale_metrics(env, monkeypatch):
+    """S21284: the stored metrics came from the quick screen (old params, no
+    stops) and read 1.8x costs; the run with its current params is far above."""
+    from forven import probation
+
+    probation.invalidate_reference_cache()
+    env["pace"] = (2.75, 0.00116)  # the stale screen: (0.116% + 0.13%) / 0.13% = 1.8x
+    monkeypatch.setattr("forven.policy._backtest_pace", lambda metrics: (
+        (3.8, 0.00309) if metrics.get("total_trades") == 30 else env["pace"]))
+    _strategy("S1")
+    with get_db() as conn:
+        conn.execute("UPDATE strategies SET params = ? WHERE id = 'S1'", (json.dumps({"entry_window": 24, "exit_window": 8}),))
+    _edge_backtest_row("S1", "old-20-10", params={"entry_window": 20, "exit_window": 10}, oos_trades=50, avg_trade=0.00116)
+    _edge_backtest_row("S1", "cur-24-8", params={"entry_window": 24, "exit_window": 8}, oos_trades=30, avg_trade=0.00309)
+    # 20% sized trades: equity return 0.31% but the price moves 1.55% a trade.
+    trades = [{"entry_price": 100.0, "exit_price": 98.45, "direction": "short"}] * 30
+    seen = []
+
+    def fake_detail(result_id, remote_skip=False):
+        seen.append(result_id)
+        return {"trades": trades}
+
+    monkeypatch.setattr("forven.api_core.get_backtest_result", fake_detail)
+    edge = next(c for c in probation.entry_check("S1")["checks"] if c["key"] == "edge_covers_costs")
+    assert seen == ["cur-24-8"]  # the old-params run is never the reference
+    assert edge["ok"] is True and "11.9x" in edge["detail"]
+
+
+def test_edge_falls_back_to_metrics_when_trades_are_missing(env, monkeypatch):
+    from forven import probation
+
+    probation.invalidate_reference_cache()
+    _strategy("S1")
+    _edge_backtest_row("S1", "r1", params={}, oos_trades=30, avg_trade=0.0003)
+    monkeypatch.setattr("forven.policy._backtest_pace", lambda metrics: (3.0, 0.0003))
+    monkeypatch.setattr("forven.api_core.get_backtest_result", lambda rid, remote_skip=False: {"trades": []})
+    edge = next(c for c in probation.entry_check("S1")["checks"] if c["key"] == "edge_covers_costs")
+    assert edge["ok"] is False and "1.2x" in edge["detail"]  # (0.03% + 0.13%) / 0.13% = 1.23x
