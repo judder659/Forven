@@ -130,9 +130,17 @@
 	$: pageTitle = `${resolvePageTitle($page.url.pathname)} | Forven`;
 	$: pageDescription = resolvePageDescription($page.url.pathname);
 	$: unreadChatCountLabel = $chatUnreadCount > 9 ? '9+' : String($chatUnreadCount);
+	$: assistantWidthCss = `min(${$assistantUI.width}px, 92vw)`;
 	// Publish the current route (+ inferred page kind) to the assistant on every
 	// navigation. Pages enrich this with their entity/visible-data via setPageContext.
 	$: setRoute($page.url.pathname);
+
+	function handleGlobalKeydown(e: KeyboardEvent) {
+		if ((e.metaKey || e.ctrlKey) && e.key === '/') {
+			e.preventDefault();
+			toggleAssistant();
+		}
+	}
 
 	function startPollers(): void {
 		if (pollersActive) return;
@@ -237,6 +245,7 @@
 		});
 		if (typeof window !== 'undefined') {
 			window.addEventListener('forven:reconnected', handleReconnect);
+			window.addEventListener('keydown', handleGlobalKeydown);
 		}
 	});
 
@@ -250,6 +259,7 @@
 		}
 		if (typeof window !== 'undefined') {
 			window.removeEventListener('forven:reconnected', handleReconnect);
+			window.removeEventListener('keydown', handleGlobalKeydown);
 		}
 	});
 
@@ -262,11 +272,11 @@
 
 <!-- When the assistant is open, the app shell pads right by the panel width so
      the page pushes over and stays usable next to the chat (no dimming overlay).
-     min(440px, 92vw) mirrors the panel's w-[440px] max-w-[92vw]. -->
+     assistantWidthCss mirrors the panel's resizable width capped at 92vw. -->
 <div
 	class="flex h-screen bg-sc-bg text-sc-ink font-sans overflow-hidden selection:bg-sc-ink selection:text-black"
-	style="transition: padding-right 250ms ease;"
-	style:padding-right={$assistantUI.open ? 'min(440px, 92vw)' : '0px'}
+	style="transition: padding-right 200ms ease;"
+	style:padding-right={$assistantUI.open ? assistantWidthCss : '0px'}
 >
 	<Sidebar {connectionStatus} />
 
@@ -292,8 +302,8 @@
      when it's open. -->
 <div
 	class="fixed bottom-24 z-[9999] flex flex-col items-end gap-2 pointer-events-none"
-	style="transition: right 250ms ease;"
-	style:right={$assistantUI.open ? 'calc(1rem + min(440px, 92vw))' : '1rem'}
+	style="transition: right 200ms ease;"
+	style:right={$assistantUI.open ? `calc(1rem + ${assistantWidthCss})` : '1rem'}
 >
 	<Toast />
 </div>
@@ -301,10 +311,11 @@
 <!-- Floating Chat Button: slides left of the panel when it's open so it stays a toggle. -->
 <button
 	on:click={toggleAssistant}
-	class="rounded-md fixed z-50 w-14 h-14 border border-sc-line2 bg-sc-bg text-sc-ink hover:bg-sc-ink hover:text-black flex items-center justify-center relative"
-	style="position: fixed; bottom: 1.5rem; left: auto; top: auto; transition: right 250ms ease, background-color 150ms ease, color 150ms ease;"
-	style:right={$assistantUI.open ? 'calc(1.5rem + min(440px, 92vw))' : '1.5rem'}
-	aria-label="Open assistant"
+	class="rounded-md fixed z-50 w-14 h-14 border border-sc-line2 bg-sc-bg text-sc-ink hover:bg-sc-ink hover:text-black flex items-center justify-center relative shadow-lg"
+	style="position: fixed; bottom: 1.5rem; left: auto; top: auto; transition: right 200ms ease, background-color 150ms ease, color 150ms ease;"
+	style:right={$assistantUI.open ? `calc(1.5rem + ${assistantWidthCss})` : '1.5rem'}
+	aria-label={$assistantUI.open ? 'Close Forven Helper' : 'Open Forven Helper'}
+	title={$assistantUI.open ? 'Close Forven Helper (Ctrl+/)' : 'Open Forven Helper (Ctrl+/)'}
 >
 	{#if $assistantUI.open}
 		<svg xmlns="http://www.w3.org/2000/svg" class="w-6 h-6" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">

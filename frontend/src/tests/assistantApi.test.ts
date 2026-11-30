@@ -2,9 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import * as api from '../lib/api';
 import {
-	createOrGetAssistantThread,
+	activateAssistantThread,
 	confirmAssistantAction,
+	createOrGetAssistantThread,
+	getAssistantStatus,
 	listAssistantMessages,
+	listAssistantThreads,
 	streamAssistantSend,
 	type AssistantStreamEvent,
 } from '../lib/api/assistant';
@@ -105,5 +108,31 @@ describe('assistant api client', () => {
 		await expect(
 			streamAssistantSend('as_1', 'x', null, () => {}, true),
 		).rejects.toThrow();
+	});
+
+	it('getAssistantStatus, listAssistantThreads, and activateAssistantThread call expected endpoints', async () => {
+		mockFetch.mockResolvedValueOnce({
+			ok: true,
+			json: () => Promise.resolve({ provider: 'openai', model: 'gpt-4o', ready: true, reason: '', cap_usd: 5, thread_cost_usd: 0.1 }),
+		});
+		const st = await getAssistantStatus('as_1');
+		expect(st.ready).toBe(true);
+		expect(String(mockFetch.mock.calls[0][0])).toContain('/api/assistant/status?thread_id=as_1');
+
+		mockFetch.mockResolvedValueOnce({
+			ok: true,
+			json: () => Promise.resolve({ threads: [{ id: 'as_1', title: 'Hello' }] }),
+		});
+		const threads = await listAssistantThreads(15);
+		expect(threads).toHaveLength(1);
+		expect(String(mockFetch.mock.calls[1][0])).toContain('/api/assistant/threads?limit=15');
+
+		mockFetch.mockResolvedValueOnce({
+			ok: true,
+			json: () => Promise.resolve({ id: 'as_1', archived_at: null }),
+		});
+		const active = await activateAssistantThread('as_1');
+		expect(active.id).toBe('as_1');
+		expect(String(mockFetch.mock.calls[2][0])).toContain('/api/assistant/threads/as_1/activate');
 	});
 });

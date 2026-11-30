@@ -54,6 +54,7 @@
 		slaCensus,
 		type Loadable,
 	} from '$lib/stores/dataManager';
+	import { setPageContext } from '$lib/stores/pageContext';
 
 	const TONE: Record<Tone, { text: string; dot: string; box: string }> = {
 		ok: { text: 'text-emerald-400', dot: 'bg-emerald-400', box: 'border-emerald-900/70 bg-emerald-500/[0.03]' },
@@ -76,6 +77,18 @@
 	let incidents: Loadable<DataLogEntry[]> = loading();
 	let plan: Loadable<UniversePlanDiff> = loading();
 	const attentionGuard = createRequestGuard();
+
+	$: if (attention.status === 'ready' && attention.data) {
+		const rows = attention.data;
+		const count = rows.length;
+		setPageContext({
+			summary: count > 0 ? `Data Manager (${count} series need attention)` : 'Data Manager (all tracked series healthy)',
+			data: {
+				attention_count: count,
+				sample_issues: rows.slice(0, 5).map((r) => `${r.symbol} ${r.timeframe} (${r.sla.state})`),
+			},
+		});
+	}
 
 	/** Live, paper and pipeline problems come from the catalog so none is missed:
 	 * the census `worst` list ranks every tier together. */
