@@ -14,8 +14,8 @@ import pytest
 REPO = Path(__file__).resolve().parents[1]
 
 pytestmark = pytest.mark.skipif(
-    os.name == "nt" or shutil.which("bash") is None or shutil.which("lsof") is None,
-    reason="POSIX launcher; needs bash and lsof",
+    os.name == "nt" or shutil.which("bash") is None or (shutil.which("lsof") is None and not os.path.isdir("/proc/self/fd")),
+    reason="POSIX launcher; needs bash and /proc or lsof",
 )
 
 
