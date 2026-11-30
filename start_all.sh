@@ -63,6 +63,29 @@ info() { echo "[start_all] $*"; }
 warn() { echo "[start_all][warn] $*"; }
 die() { echo "[start_all][error] $*" >&2; exit 1; }
 
+# Process lookups without lsof on Linux. lsof stats every mount at startup,
+# so one frozen FUSE mount (gvfs, 2026-11-28 and 11-30) blocks every call
+# forever and with it restart/status. ss and /proc never touch other mounts.
+# Other systems (macOS) keep using lsof.
+listener_pids() {
+	local port="$1"
+	if [[ -d /proc/self/fd ]] && command -v ss >/dev/null 2>&1; then
+		ss -Hltnp "sport = :$port" 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u || true
+	else
+		lsof -t -nP -iTCP:"$port" -sTCP:LISTEN 2>/dev/null || true
+	fi
+}
+
+# PIDs with FILE open (exact path).
+file_holder_pids() {
+	local file="$1"
+	if [[ -d /proc/self/fd ]]; then
+		find /proc/[0-9]*/fd -maxdepth 1 -lname "$file" 2>/dev/null | cut -d/ -f3 | sort -u || true
+	else
+		lsof -t "$file" 2>/dev/null | sort -u || true
+	fi
+}
+
 cleanup() {
 	local pid
 	for pid in "${PIDS[@]:-}"; do
@@ -139,7 +162,7 @@ move_log_aside() {
 kill_port_listener() {
 	local port="$1"
 	local pids
-	pids="$(lsof -t -nP -iTCP:"$port" -sTCP:LISTEN 2>/dev/null || true)"
+	pids="$(listener_pids "$port")"
 	if [[ -z "$pids" ]]; then
 		return 0
 	fi
@@ -210,7 +233,11 @@ stop_orphaned_backend_workers() {
 		case "$cmd" in
 			*"$DIR/"*) ;;
 			*)
-				cwd="$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1)"
+				if [[ -d /proc/self/fd ]]; then
+					cwd="$(readlink "/proc/$pid/cwd" 2>/dev/null || true)"
+				else
+					cwd="$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1)"
+				fi
 				[[ "$cwd" == "$DIR" ]] || continue
 				;;
 		esac
@@ -231,7 +258,7 @@ stop_orphaned_backend_workers() {
 clear_stale_db_locks() {
 	[[ -f "$DB_PATH" ]] || return 0
 	local lock_pids cmd pid remaining
-	lock_pids="$(lsof -t "$DB_PATH" 2>/dev/null | sort -u || true)"
+	lock_pids="$(file_holder_pids "$DB_PATH")"
 	[[ -z "$lock_pids" ]] && return 0
 
 	for pid in $lock_pids; do
@@ -245,7 +272,7 @@ clear_stale_db_locks() {
 	done
 
 	sleep 1
-	remaining="$(lsof -t "$DB_PATH" 2>/dev/null | sort -u || true)"
+	remaining="$(file_holder_pids "$DB_PATH")"
 	for pid in $remaining; do
 		cmd="$(ps -p "$pid" -o args= 2>/dev/null || true)"
 		if [[ "$cmd" == *"uvicorn"* || "$cmd" == *"python"* ]]; then
@@ -305,8 +332,8 @@ if [[ "$FORCE_RESTART" == "1" ]]; then
 fi
 clear_stale_db_locks
 
-if [[ -n "$(lsof -t "$DB_PATH" 2>/dev/null || true)" ]]; then
-	die "SQLite lock still held at ${DB_PATH}. Run: lsof ${DB_PATH}"
+if [[ -n "$(file_holder_pids "$DB_PATH")" ]]; then
+	die "SQLite lock still held at ${DB_PATH}. Check: ls -l /proc/*/fd 2>/dev/null | grep ${DB_PATH}"
 fi
 
 info "Starting backend on port ${BACKEND_PORT}..."
