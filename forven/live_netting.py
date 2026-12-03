@@ -95,6 +95,12 @@ CREATE TABLE IF NOT EXISTS live_netting_closing (
     trade_id   TEXT PRIMARY KEY,
     at         REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS live_netting_carry (
+    coin        TEXT PRIMARY KEY,
+    units       REAL NOT NULL,
+    updated_at  TEXT,
+    note        TEXT
+);
 CREATE TABLE IF NOT EXISTS live_netting_mismatch (
     coin            TEXT PRIMARY KEY,
     book_units      REAL NOT NULL,
@@ -588,11 +594,11 @@ def book_net(coin: str, rows: list[dict] | None = None) -> float:
 
 
 def expected_position(coin: str, rows: list[dict] | None = None) -> float:
-    """What the exchange should hold now: the books, less closes that have filled
-    but whose row the caller has not closed yet."""
+    """What the exchange should hold now: the books plus the carry, less closes
+    that have filled (or were carried) but whose row the caller has not closed yet."""
     coin = coin_of(coin)
     rows = open_rows(coin) if rows is None else [r for r in rows if r["coin"] == coin]
-    net = sum(r["side"] * r["size"] for r in rows)
+    net = sum(r["side"] * r["size"] for r in rows) + carry(coin)
     open_ids = {r["trade_id"] for r in rows}
     now = time.time()
     for trade_id, (fill_coin, units, at) in list(_filled_closes.items()):
@@ -601,6 +607,53 @@ def expected_position(coin: str, rows: list[dict] | None = None) -> float:
         elif fill_coin == coin:
             net -= units
     return net
+
+
+# --- carry: closes too small to send ----------------------------------------------
+#
+# Closing one strategy's slice can need an order under the exchange's $10
+# minimum (a $9.60 probation long, say, after the price fell). When that order
+# would add to the position, or reduce only part of it, the exchange refuses
+# it. Such a close is booked at the mid without an order, and the units the
+# exchange still holds for it are carried here: the coin's expected position is
+# the books plus the carry. The carry is sent with the next close on the coin
+# that takes it past the minimum, by the sweep once it is worth $10, or as a
+# reduce-only flatten once no live trade is left on the coin.
+
+
+def carry(coin: str) -> float:
+    """Units the exchange holds on top of the books for closes too small to send."""
+    _ensure_schema()
+    with get_db() as conn:
+        row = conn.execute("SELECT units FROM live_netting_carry WHERE coin = ?", (coin_of(coin),)).fetchone()
+    return float(row["units"]) if row else 0.0
+
+
+def carries() -> dict[str, float]:
+    _ensure_schema()
+    with get_db() as conn:
+        rows = conn.execute("SELECT coin, units FROM live_netting_carry").fetchall()
+    return {str(r["coin"]): float(r["units"]) for r in rows if not _same(float(r["units"]), 0.0)}
+
+
+def _set_carry(coin: str, units: float, note: str | None = None) -> None:
+    _ensure_schema()
+    coin = coin_of(coin)
+    with get_db() as conn:
+        if _same(units, 0.0) or abs(units) < 1e-9:
+            conn.execute("DELETE FROM live_netting_carry WHERE coin = ?", (coin,))
+        else:
+            conn.execute(
+                "INSERT INTO live_netting_carry (coin, units, updated_at, note) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(coin) DO UPDATE SET units = excluded.units, updated_at = excluded.updated_at, "
+                "note = excluded.note",
+                (coin, float(units), _iso(), note),
+            )
+
+
+def _is_min_order_refusal(reason: object) -> bool:
+    text = str(reason or "").lower()
+    return "minimum value" in text or "min trade ntl" in text
 
 
 def coin_leverage(coin: str) -> float:
@@ -890,36 +943,115 @@ def close_position(
     return result
 
 
+def _carry_close(coin: str, size: float, row_side: int, held: float, mid: float, testnet: bool) -> tuple[dict, str]:
+    """Close one slice whose own order would be under the exchange minimum.
+
+    Its units join the coin's carry. When that takes the carry to the minimum
+    or past it, the whole carry is sent as one order now; otherwise the slice
+    is closed in the books at the mid and the exchange keeps the units.
+    """
+    from forven.exchange import hyperliquid as hl
+
+    before = carry(coin)
+    owed = before + row_side * size  # what the exchange holds beyond the books once this row is closed
+    base = {"requested_size": size, "netting_carry_before": before}
+    if abs(owed) * mid + 1e-9 >= MIN_ORDER_USD:
+        sign = 1 if owed > 0 else -1
+        try:
+            raw = hl.market_order(
+                coin, "sell" if sign > 0 else "buy", abs(owed),
+                idempotency_key=f"netting-carry:{coin}:{time.time_ns()}", testnet=testnet,
+            )
+        except Exception as exc:  # noqa: BLE001
+            if not _is_min_order_refusal(exc):
+                raise
+            raw = {"error": str(exc)}
+        result = _close_shape(raw, coin, held, -owed, testnet)
+        if _is_min_order_refusal(result.get("error")):
+            pass  # priced under the minimum at the venue after all: carry it below
+        elif result.get("error"):
+            return result, "carry_sent"
+        else:
+            filled = min(_float(result.get("filled_size")) or 0.0, abs(owed))
+            _set_carry(coin, owed - sign * filled, "left over from a partly filled carry order")
+            result.update(base)
+            result["filled_size"] = size  # the row is closed in full; anything unfilled stays carried
+            result["netting_carry_sent_units"] = filled
+            return result, "carry_sent"
+    _set_carry(coin, owed, f"close of {size:g} {coin} under the ${MIN_ORDER_USD:.0f} minimum")
+    log.warning(
+        "live netting: %s close of %g (about $%.2f) is under the $%.0f minimum: booked at the mid %s, "
+        "the exchange keeps it as carry (now %g)", coin, size, size * mid, MIN_ORDER_USD, mid, owed,
+    )
+    return {
+        **base, "status": "ok", "mid": mid, "exit_price": mid, "close_price": mid, "filled_size": size,
+        "netting_under_minimum_close": True, "netting_carry_after": owed, "netting_fill_price_estimated": True,
+    }, "carried"
+
+
 def _close_locked(coin: str, size: float, side: str, row_side: int, testnet: bool, close_kwargs: dict,
                   trade_id: str | None = None) -> dict:
     from forven.exchange import hyperliquid as hl
+
+    mid_cache: list[float | None] = []
+
+    def mid() -> float | None:
+        if not mid_cache:
+            mid_cache.append(_float(hl.get_all_mids(testnet).get(coin)))
+        return mid_cache[0]
+
+    def refused_ok(call, *args, **kwargs):
+        # The exchange's minimum refusal comes back raised: hand it on as an error reply.
+        try:
+            return call(*args, **kwargs)
+        except Exception as exc:  # noqa: BLE001
+            if _is_min_order_refusal(exc):
+                return {"error": str(exc)}
+            raise
+
+    def under_minimum() -> bool:
+        price = mid()
+        return bool(price) and size * price + 1e-9 < MIN_ORDER_USD
 
     with _lock(coin):
         try:
             held = exchange_positions(testnet).get(coin, 0.0)
             same_side = held * row_side
             if same_side >= size or _same(same_side, size):
-                result = hl.close_position(coin, size, side, **close_kwargs)
-                mode = "reduce"
+                whole = _same(same_side, size)
+                if not whole and under_minimum():
+                    # Part of the position, under the minimum: a reduce-only order is refused too.
+                    result, mode = _carry_close(coin, size, row_side, held, mid(), testnet)
+                else:
+                    result = refused_ok(hl.close_position, coin, size, side, **close_kwargs)
+                    mode = "reduce"
+                    if isinstance(result, dict) and _is_min_order_refusal(result.get("error")) and mid():
+                        result, mode = _carry_close(coin, size, row_side, held, mid(), testnet)
             else:
                 books = expected_position(coin)
                 if _same(held, books):
-                    raw = hl.market_order(
-                        coin, side, size, idempotency_key=f"netting-close:{coin}:{time.time_ns()}", testnet=testnet,
-                    )
-                    result = _close_shape(raw, coin, held, -row_side * size, testnet)
-                    mode = "through_zero"
+                    if under_minimum():
+                        # Taking it out adds to the other side's position: a plain order under $10.
+                        result, mode = _carry_close(coin, size, row_side, held, mid(), testnet)
+                    else:
+                        raw = refused_ok(
+                            hl.market_order, coin, side, size,
+                            idempotency_key=f"netting-close:{coin}:{time.time_ns()}", testnet=testnet,
+                        )
+                        result = _close_shape(raw, coin, held, -row_side * size, testnet)
+                        mode = "through_zero"
+                        if _is_min_order_refusal(result.get("error")) and mid():
+                            result, mode = _carry_close(coin, size, row_side, held, mid(), testnet)
                 elif coin in mismatches(confirmed_only=True):
                     reducible = max(min(same_side, size), 0.0)
                     if reducible > max(1e-9, size * 1e-6):
                         result = hl.close_position(coin, reducible, side, **close_kwargs)
                         mode = "reduce_available"
                     else:
-                        mid = _float(hl.get_all_mids(testnet).get(coin))
-                        if not mid:
+                        if not mid():
                             return {"error": f"Could not get mid price for {coin}"}
                         result = {
-                            "status": "ok", "mid": mid, "exit_price": mid, "close_price": mid,
+                            "status": "ok", "mid": mid(), "exit_price": mid(), "close_price": mid(),
                             "requested_size": size, "filled_size": size, "netting_unbacked_close": True,
                         }
                         mode = "books_only"
@@ -942,7 +1074,8 @@ def _close_locked(coin: str, size: float, side: str, row_side: int, testnet: boo
                 result["netting"] = True
                 result["netting_close_mode"] = mode
                 # Only a FULL fill: after a partial one the caller shrinks the row
-                # itself, so the books already show what is left.
+                # itself, so the books already show what is left. A carried close
+                # counts: the carry now holds its units until the row is closed.
                 if trade_id and mode != "books_only" and filled + max(1e-9, size * 1e-6) >= size:
                     _filled_closes[trade_id] = (coin, row_side * size, time.time())
             return result
@@ -1032,7 +1165,8 @@ def refresh_disaster_stop(coin: str, *, testnet: bool | None = None, open_order_
     _ensure_schema()
     with _lock(coin):
         rows = open_rows(coin)
-        net = book_net(coin, rows)
+        # What the exchange holds: the books plus any carried small closes.
+        net = book_net(coin, rows) + carry(coin)
         want = disaster_level(rows, net, settings()["live_netting_disaster_gap_pct"])
         current = _tracked_stops().get(coin)
         current_oid = str(current["oid"]) if current and current.get("oid") else None
@@ -1145,6 +1279,7 @@ def _handle_disaster_fired(coin: str, rows: list[dict], tracked: dict, testnet: 
     )
     with get_db() as conn:
         conn.execute("DELETE FROM live_netting_stops WHERE coin = ?", (coin,))
+    _set_carry(coin, 0.0)
     _clear_mismatch(coin)
     _notify(
         "live_netting_disaster_stop_fired", f"{coin}:{tracked.get('oid')}",
@@ -1195,7 +1330,7 @@ def sweep(*, positions: dict[str, float] | None = None, open_orders: list | None
     rows = open_rows()
     tracked = _tracked_stops()
     known = mismatches()
-    if not rows and not tracked and not known and positions is None:
+    if not rows and not tracked and not known and not carries() and positions is None:
         return {}
 
     testnet = _testnet() if testnet is None else testnet
@@ -1210,18 +1345,24 @@ def sweep(*, positions: dict[str, float] | None = None, open_orders: list | None
     for row in rows:
         by_coin.setdefault(row["coin"], []).append(row)
 
-    out: dict = {"coins": 0, "mismatched": [], "confirmed": [], "disaster_fired": [], "stops": {}}
+    out: dict = {"coins": 0, "mismatched": [], "confirmed": [], "disaster_fired": [], "stops": {}, "carry": {}}
+    carried = carries()
     now = time.time()
-    for coin in sorted(set(by_coin) | set(tracked) | set(known) | set(positions)):
+    for coin in sorted(set(by_coin) | set(tracked) | set(known) | set(positions) | set(carried)):
         out["coins"] += 1
         if now - _last_order_at.get(coin, 0.0) < ORDER_SETTLE_SECONDS:
             continue  # an order of ours just went through: let the read catch up
         coin_rows = by_coin.get(coin, [])
-        books = expected_position(coin, coin_rows)
         held = float(positions.get(coin, 0.0))
+        if coin in carried and not coin_rows and _same(held, 0.0):
+            _set_carry(coin, 0.0)  # closed on the exchange (by hand, or the flatten below)
+            carried.pop(coin, None)
+        books = expected_position(coin, coin_rows)
         order_ids = _open_order_ids(open_orders, coin)
 
         if _same(books, held):
+            if coin in carried:
+                out["carry"][coin] = _settle_carry(coin, coin_rows, held, testnet)
             if coin in known:
                 _clear_mismatch(coin)
             _clear_stale_pending_closes(coin_rows)
@@ -1254,6 +1395,52 @@ def sweep(*, positions: dict[str, float] | None = None, open_orders: list | None
     except Exception:  # noqa: BLE001
         pass
     return out
+
+
+_dust_flatten_tried: dict[str, float] = {}
+DUST_FLATTEN_RETRY_SECONDS = 3600.0
+
+
+def _settle_carry(coin: str, rows: list[dict], held: float, testnet: bool) -> str:
+    """Send the coin's carry once it can be: worth the minimum, or all that is left."""
+    from forven.exchange import hyperliquid as hl
+
+    owed = carry(coin)
+    if _same(owed, 0.0):
+        return "none"
+    with _lock(coin):
+        try:
+            price = _float(hl.get_all_mids(testnet).get(coin))
+            if not price:
+                return "no price"
+            side = "sell" if owed > 0 else "buy"
+            if not rows:
+                # Only the carry is left: a reduce-only flatten of the whole position,
+                # which the exchange takes under the minimum too. Tried hourly.
+                if time.time() - _dust_flatten_tried.get(coin, 0.0) < DUST_FLATTEN_RETRY_SECONDS:
+                    return "waiting"
+                _dust_flatten_tried[coin] = time.time()
+                result = hl.close_position(coin, abs(held), side, testnet=testnet)
+            elif abs(owed) * price + 1e-9 >= MIN_ORDER_USD:
+                result = hl.market_order(
+                    coin, side, abs(owed), idempotency_key=f"netting-carry:{coin}:{time.time_ns()}", testnet=testnet,
+                )
+            else:
+                return "held"
+        except Exception as exc:  # noqa: BLE001 - kept; tried again next sweep
+            log.warning("live netting: carry of %g %s not sent: %s", owed, coin, exc)
+            return f"error: {exc}"
+        finally:
+            _last_order_at[coin] = time.time()
+    if not isinstance(result, dict) or result.get("error"):
+        return f"error: {(result or {}).get('error') if isinstance(result, dict) else result}"
+    filled = min(_float(result.get("filled_size")) or 0.0, abs(owed))
+    if filled <= 0 and not result.get("fill_price_unknown"):
+        return "not filled"
+    left = owed - (1 if owed > 0 else -1) * (filled if filled > 0 else abs(owed))
+    _set_carry(coin, left, "left over from a partly filled carry order" if not _same(left, 0.0) else None)
+    _dust_flatten_tried.pop(coin, None)
+    return "sent"
 
 
 def reconcile(snapshot: dict, *, testnet: bool) -> dict:
@@ -1318,6 +1505,7 @@ def close_offset_rows_after_flatten(prices: dict[str, float] | None = None) -> l
     for coin, rows in by_coin.items():
         if not _same(float(positions.get(coin, 0.0)), 0.0):
             continue
+        _set_carry(coin, 0.0)
         price = _float((prices or {}).get(coin))
         closed += _close_rows_in_books(rows, price, "kill_switch", "kill_switch_netting_offset",
                                        {"netting_offset_close": True})
@@ -1350,7 +1538,7 @@ def resolve_mismatch(coin: str, action: str) -> dict:
         books = book_net(coin, rows)
         held = exchange_positions(testnet).get(coin, 0.0)
         mid = _float(hl.get_all_mids(testnet).get(coin))
-        if _same(books, held):
+        if _same(books + carry(coin), held):
             _clear_mismatch(coin)
             refresh_disaster_stop(coin, testnet=testnet)
             return {"ok": True, "action": "none", "detail": f"{coin} already matches."}
@@ -1362,6 +1550,7 @@ def resolve_mismatch(coin: str, action: str) -> dict:
                 )
             closed = _close_rows_in_books(rows, mid, "netting_books_closed", "netting_operator",
                                           {"netting_operator_close": True})
+            _set_carry(coin, 0.0)
             _clear_mismatch(coin)
             refresh_disaster_stop(coin, testnet=testnet)
             return {"ok": True, "action": action, "closed_trades": closed}
@@ -1391,6 +1580,7 @@ def resolve_mismatch(coin: str, action: str) -> dict:
         errors = [str(r.get("error")) for r in results if isinstance(r, dict) and r.get("error")]
         if errors:
             raise ValueError("; ".join(errors))
+        _set_carry(coin, 0.0)
         _clear_mismatch(coin)
         _last_order_at[coin] = 0.0
         refresh_disaster_stop(coin, testnet=testnet)
@@ -1576,6 +1766,7 @@ def status() -> dict:
         rows = open_rows()
         tracked = _tracked_stops()
         known = mismatches()
+        carried = carries()
         last = kv_get(SWEEP_KV_KEY, None)
         last = last if isinstance(last, dict) else {}
         held = last.get("positions") if isinstance(last.get("positions"), dict) else {}
@@ -1583,13 +1774,14 @@ def status() -> dict:
         by_coin: dict[str, list[dict]] = {}
         for row in rows:
             by_coin.setdefault(row["coin"], []).append(row)
-        for coin in sorted(set(by_coin) | set(tracked) | set(known)):
+        for coin in sorted(set(by_coin) | set(tracked) | set(known) | set(carried)):
             coin_rows = by_coin.get(coin, [])
             stop = tracked.get(coin)
             issue = known.get(coin)
             out["coins"].append({
                 "coin": coin,
                 "book_units": book_net(coin, coin_rows),
+                "carry_units": carried.get(coin, 0.0),
                 "exchange_units": held.get(coin, 0.0) if out["last_sweep_at"] else None,
                 "long_units": sum(r["size"] for r in coin_rows if r["side"] > 0),
                 "short_units": sum(r["size"] for r in coin_rows if r["side"] < 0),
