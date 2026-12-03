@@ -467,3 +467,21 @@ def test_live_fleet_clears_coin_conflicts_and_worst_case_when_netting_on(forven_
     assert len(cap_off["conflicts"]) == 1
     assert cap_off["capacity_scale"] == 0.4
     assert cap_off["wallets"][0]["over_capacity"] is True
+
+
+def test_position_cap_refusals_stop_blocking_once_coins_are_shared(forven_db, monkeypatch):
+    import forven.live_netting as netting
+
+    _strategy("S1")
+    _scan("S1", _ago(minutes=1))
+    _blocked_entry(
+        "S1", _ago(days=2),
+        "BLOCKED BTC live — Max concurrent positions reached: 5/5. Close an existing position before opening a new one.",
+    )
+
+    monkeypatch.setattr(netting, "enabled", lambda: False)
+    assert _by_id(build_live_fleet(now=NOW))["S1"]["state"] == "blocked"
+
+    monkeypatch.setattr(netting, "enabled", lambda: True)
+    row = _by_id(build_live_fleet(now=NOW))["S1"]
+    assert row["state"] == "watching" and row["blocked_entries"]["count"] == 0

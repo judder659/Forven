@@ -51,6 +51,10 @@ RECENT_FILLS_LIMIT = 10
 _NOT_BLOCKS = NOT_BLOCKS
 # Text of the exchange guard's refusal when FORVEN_ALLOW_MAINNET is unset.
 _MAINNET_UNARMED_REFUSAL = "%FORVEN_ALLOW_MAINNET is not set%"
+# The fixed live position cap. With the shared-coins engine on it no longer
+# applies (#348), so its old refusals are history, not a block: S20554 showed
+# "47 entries refused, max concurrent positions 5/5" for days after it went.
+_POSITION_CAP_REFUSAL = "%Max concurrent positions reached%"
 # The risk guard's refusal of an entry signal for a coin the strategy itself
 # already holds. The strategy is in the trade it asked for, so the refusal is
 # not a blocked entry: counting it kept strategies marked "blocked" for a week
@@ -244,6 +248,16 @@ def _mainnet_armed() -> bool:
         return False
 
 
+def _live_netting_on() -> bool:
+    try:
+        from forven import live_netting
+
+        return bool(live_netting.enabled())
+    except Exception as exc:  # noqa: BLE001 - the scorecard must not fail on a status read
+        log.debug("Live fleet: netting state unavailable: %s", exc)
+        return False
+
+
 def is_transient_refusal(reason: object) -> bool:
     """True for a refusal caused by a data outage rather than a trading rule."""
     return str(reason or "").strip().lower().startswith(TRANSIENT_REFUSAL_PREFIXES)
@@ -274,7 +288,7 @@ def recovered(reason: object, at: datetime | None, healthy_at: datetime | None) 
 
 
 def _refusals(
-    conn: Any, strategy_id: str, since: datetime, *, mainnet_armed: bool
+    conn: Any, strategy_id: str, since: datetime, *, mainnet_armed: bool, netting_on: bool = False
 ) -> dict[str, list[Any]]:
     """Refused entry and exit signals since ``since``, newest first, by signal type.
 
@@ -289,6 +303,9 @@ def _refusals(
     if mainnet_armed:
         stale_guard = "AND COALESCE(block_reason, '') NOT LIKE ?"
         params = (*params, _MAINNET_UNARMED_REFUSAL)
+    if netting_on:
+        stale_guard += " AND COALESCE(block_reason, '') NOT LIKE ?"
+        params = (*params, _POSITION_CAP_REFUSAL)
     rows = conn.execute(
         f"""
         SELECT ts, block_reason, signal_type FROM scanner_signal_results
@@ -601,6 +618,7 @@ def build_fleet(mode: str = "live", now: datetime | None = None) -> dict[str, An
         stats = _trade_stats(conn, strategy_ids, mode)
         intervals_by_strategy = _fleet_trade_intervals(conn, strategy_ids, mode)
         mainnet_armed = _mainnet_armed()
+        netting_on = _live_netting_on() if mode == "live" else False
         brake_window = _failed_open_window()
         strategies = []
         for row in strategy_rows:
@@ -609,7 +627,7 @@ def build_fleet(mode: str = "live", now: datetime | None = None) -> dict[str, An
             window_start = now - timedelta(days=BLOCK_WINDOW_DAYS)
             if stage_since and stage_since > window_start:
                 window_start = stage_since
-            refusals = _refusals(conn, sid, window_start, mainnet_armed=mainnet_armed)
+            refusals = _refusals(conn, sid, window_start, mainnet_armed=mainnet_armed, netting_on=netting_on)
             blocked = _blocked_entries(refusals["entry"], now, brake_window)
             blocked_exits = _blocked_exits(refusals["exit"], intervals_by_strategy[sid])
             last_scan = _last_scan(conn, sid)

@@ -33,6 +33,10 @@ class FakeExchange:
         self.next_oid = 1000
         self.reject_stop: str | None = None
         self.reject_order: str | None = None
+        self.min_usd: float | None = None  # the venue's minimum order value, when a test sets one
+
+    def _under_min(self, asset, size) -> bool:
+        return self.min_usd is not None and size * self.mids[asset] < self.min_usd
 
     def _oid(self) -> str:
         self.next_oid += 1
@@ -61,6 +65,8 @@ class FakeExchange:
                      idempotency_key=None, testnet=True, vault_address=None):
         if self.reject_order:
             return {"error": self.reject_order}
+        if self._under_min(asset, size):
+            raise RuntimeError("HyperLiquid refused the order: Order must have minimum value of $10. asset=1")
         buy = str(side).upper() in ("B", "BUY", "LONG")
         self.positions[asset] = self.positions.get(asset, 0.0) + (size if buy else -size)
         oid = self._oid()
@@ -80,6 +86,9 @@ class FakeExchange:
         if reducible <= 0:
             return {"error": "Reduce only order would increase position"}
         filled = min(size, reducible)
+        if self._under_min(asset, filled) and filled < abs(held) - 1e-12:
+            # Reduce-only under the minimum goes through only when it closes the whole position.
+            raise RuntimeError("HyperLiquid refused the order: Order must have minimum value of $10. asset=1")
         self.positions[asset] = held + (filled if buy else -filled)
         self.orders.append({"kind": "close", "coin": asset, "buy": buy, "size": filled, "reduce_only": True})
         return {
@@ -842,3 +851,105 @@ def test_a_live_close_through_the_engine_nets_against_the_other_side(ex, monkeyp
     assert ex.positions["SOL"] == pytest.approx(-1.0)
     stop = next(iter(ex.stops.values()))  # the disaster stop now guards the short that is left
     assert stop["direction"] == "short" and stop["price"] == pytest.approx(215.0 * 1.005)
+
+
+# --- closes under the exchange minimum ------------------------------------------
+
+
+def _doge_book(ex) -> None:
+    """The 12-03 desk: two probation longs of 174 DOGE netted against bigger shorts."""
+    ex.mids["DOGE"] = 0.0552
+    ex.min_usd = 10.0
+    _row("L1", "S19948", "long", 174.0, 0.05649, coin="DOGE", entry=0.06041)
+    _row("L2", "S19975", "long", 174.0, 0.05649, coin="DOGE", entry=0.06041)
+    _row("SH", "S9", "short", 930.0, 0.07, coin="DOGE", entry=0.06)
+    ex.positions["DOGE"] = -582.0
+
+
+def test_a_close_under_the_minimum_is_carried_not_refused(ex):
+    _doge_book(ex)
+    first = netting.close_position("DOGE", 174.0, "sell", testnet=True, trade_id="L1")
+    assert "error" not in first
+    assert first["netting_close_mode"] == "carried" and first["filled_size"] == 174.0
+    assert first["exit_price"] == pytest.approx(0.0552)
+    assert not ex.orders and ex.positions["DOGE"] == pytest.approx(-582.0)
+    assert netting.carry("DOGE") == pytest.approx(174.0)
+    _close_row("L1")
+    _settle()
+    out = netting.sweep()
+    assert out["mismatched"] == []  # books + carry match the exchange
+    assert next(iter(ex.stops.values()))["size"] == pytest.approx(582.0)
+
+    # The second slice takes the carry past $10: one order sends both.
+    second = netting.close_position("DOGE", 174.0, "sell", testnet=True, trade_id="L2")
+    assert second["netting_close_mode"] == "carry_sent" and second["filled_size"] == 174.0
+    assert len(ex.orders) == 1 and ex.orders[0]["size"] == pytest.approx(348.0) and not ex.orders[0]["buy"]
+    assert ex.positions["DOGE"] == pytest.approx(-930.0)
+    assert netting.carry("DOGE") == 0.0
+    _close_row("L2")
+    _settle()
+    assert netting.sweep()["mismatched"] == []
+
+
+def test_the_sweep_sends_the_carry_once_it_is_worth_the_minimum(ex):
+    _doge_book(ex)
+    netting.close_position("DOGE", 174.0, "sell", testnet=True, trade_id="L1")
+    _close_row("L1")
+    _settle()
+    netting.sweep()
+    assert not ex.orders  # $9.60: still too small
+    ex.mids["DOGE"] = 0.06
+    _settle()
+    out = netting.sweep()
+    assert out["carry"]["DOGE"] == "sent" and out["mismatched"] == []
+    assert ex.orders[-1]["size"] == pytest.approx(174.0) and ex.positions["DOGE"] == pytest.approx(-756.0)
+    assert netting.carry("DOGE") == 0.0
+
+
+def test_an_exchange_minimum_refusal_falls_back_to_the_carry(ex, monkeypatch):
+    # The mid says just over $10 but the venue prices it under and refuses.
+    _doge_book(ex)
+    ex.mids["DOGE"] = 0.0576  # 174 x 0.0576 = $10.02
+    real = ex.market_order
+
+    def strict(asset, side, size, **kw):
+        if size * 0.0570 < 10.0:
+            raise RuntimeError("HyperLiquid refused the order: Order must have minimum value of $10. asset=1")
+        return real(asset, side, size, **kw)
+
+    import forven.exchange.hyperliquid as hl
+
+    monkeypatch.setattr(hl, "market_order", strict)
+    result = netting.close_position("DOGE", 174.0, "sell", testnet=True, trade_id="L1")
+    assert "error" not in result and result["netting_close_mode"] == "carried"
+    assert netting.carry("DOGE") == pytest.approx(174.0)
+
+
+def test_a_carry_left_alone_on_the_coin_is_flattened_reduce_only(ex):
+    ex.mids["DOGE"] = 0.0552
+    ex.min_usd = 10.0
+    _row("L1", "S1", "long", 174.0, 0.05, coin="DOGE", entry=0.06)
+    _row("L2", "S2", "long", 100.0, 0.05, coin="DOGE", entry=0.06)
+    ex.positions["DOGE"] = 274.0
+    # Part of the position, under $10: reduce-only is refused, so it is carried.
+    result = netting.close_position("DOGE", 174.0, "sell", testnet=True, trade_id="L1")
+    assert result["netting_close_mode"] == "carried" and not ex.orders
+    _close_row("L1")
+    _close_row("L2")  # the other trade closed some other way; only the carry is left
+    ex.positions["DOGE"] = 174.0
+    _settle()
+    out = netting.sweep()
+    assert out["carry"]["DOGE"] == "sent"
+    assert ex.orders[-1]["reduce_only"] is True and ex.positions["DOGE"] == pytest.approx(0.0)
+    assert netting.carry("DOGE") == 0.0
+
+
+def test_a_carry_is_forgotten_when_the_coin_is_closed_on_the_exchange(ex):
+    _doge_book(ex)
+    netting.close_position("DOGE", 174.0, "sell", testnet=True, trade_id="L1")
+    for tid in ("L1", "L2", "SH"):
+        _close_row(tid)
+    ex.positions["DOGE"] = 0.0
+    _settle()
+    out = netting.sweep()
+    assert out["mismatched"] == [] and netting.carry("DOGE") == 0.0
