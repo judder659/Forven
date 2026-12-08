@@ -52,7 +52,7 @@ def test_probation_entry_flags_a_thin_coin(env, floor):  # noqa: F811
     _in_probation(env)
     floor["ctx"] = THIN
     probation.demote("S1", actor="api", reason="x", strike=False)
-    for _ in range(3):
+    for _ in range(5):
         _trade("S1", opened_days_ago=0)
     report = probation.entry_check("S1")
     assert [c["key"] for c in report["failing"]] == ["coin_volume"]

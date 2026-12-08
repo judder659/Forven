@@ -23,19 +23,34 @@ import random
 from statistics import median
 from typing import Any, Iterable, Mapping, Sequence
 
+ROBUSTNESS_TESTS: tuple[tuple[str, str, str], ...] = (
+    ("cost_stress", "require_cost_stress", "Cost stress"),
+    ("param_jitter", "require_param_jitter", "Parameter jitter"),
+    ("monte_carlo", "require_monte_carlo", "Monte Carlo"),
+    ("walk_forward", "require_walk_forward", "Walk-forward"),
+    ("regime_split", "require_regime_split", "Regime split"),
+)
+
 DEFAULTS: dict[str, Any] = {
     # Paper confirmation (paper -> probation).
-    "confirm_trades": 3,
+    "confirm_trades": 5,
     # A strategy whose backtest trades fewer times a month than this is "slow":
     # it needs slow_confirm_trades matching trades and slow_confirm_days in paper.
     "slow_pace_per_month": 3.0,
-    "slow_confirm_trades": 1,
+    "slow_confirm_trades": 2,
     "slow_confirm_days": 21,
     # The backtest's average trade must be at least this many round-trip costs.
     "min_cost_coverage": 2.0,
     # ...or, with at least this many matching paper trades on the home coin, the
     # real paper fills' average gross move must clear the same bar (0 = off).
     "paper_edge_min_trades": 10,
+    # Gauntlet robustness tests that must pass before probation entry (and
+    # before spending a quarterly held-back shot).
+    "require_cost_stress": True,
+    "require_param_jitter": True,
+    "require_monte_carlo": True,
+    "require_walk_forward": False,
+    "require_regime_split": False,
     # Size ladder: start_size_pct from the first live trade, step_size_pct once
     # step_trades live trades have closed, full size (graduation) at graduate_trades.
     "start_size_pct": 25.0,
@@ -105,6 +120,24 @@ IN_PROBATION = frozenset({STATE_ACTIVE, STATE_PAUSED, STATE_DEMOTING})
 NO_NEW_ENTRIES = frozenset({STATE_PAUSED, STATE_DEMOTING})
 
 
+_BOOL_KEYS: frozenset[str] = frozenset(knob for _, knob, _ in ROBUSTNESS_TESTS)
+
+
+def _as_bool(value: Any, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in {"1", "true", "yes", "on"}:
+            return True
+        if text in {"0", "false", "no", "off"}:
+            return False
+        return bool(default)
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return bool(default)
+
+
 def settings(config: Mapping[str, Any] | None) -> dict[str, Any]:
     """The probation knobs from ``config['probation']`` with defaults and bounds."""
     block = config.get("probation") if isinstance(config, Mapping) else None
@@ -115,9 +148,16 @@ def settings(config: Mapping[str, Any] | None) -> dict[str, Any]:
             out[key] = max(low, min(high, cast(block.get(key, DEFAULTS[key]))))
         except (TypeError, ValueError):
             out[key] = DEFAULTS[key]
+    for key in _BOOL_KEYS:
+        out[key] = _as_bool(block.get(key, DEFAULTS[key]), bool(DEFAULTS[key]))
     out["step_size_pct"] = max(out["step_size_pct"], out["start_size_pct"])
     out["graduate_trades"] = max(out["graduate_trades"], out["step_trades"])
     return out
+
+
+def required_robustness_tests(knobs: Mapping[str, Any]) -> list[tuple[str, str]]:
+    """(result_type, display_label) pairs for robustness tests required before probation."""
+    return [(test_type, label) for test_type, knob, label in ROBUSTNESS_TESTS if knobs.get(knob)]
 
 
 def automation(raw: Mapping[str, Any] | None) -> dict[str, bool]:

@@ -79,6 +79,7 @@ _PROBATION_CHECKS = {
     # sweep archives it once enough trades prove the loss.
     "paper_breakeven": ("evidence", "paper_losing", ("wait", "Paper is below breakeven — it waits until paper recovers or the retire sweep archives it")),
     "edge_covers_costs": ("merit", "edge_below_costs", ("review_strategy", "The backtest's average trade is too thin for costs")),
+    "robustness": ("merit", "robustness_failed", ("review_strategy", "Failed required robustness tests for probation")),
     "execution_verified": ("evidence", "execution_unverified", ("run_validation_suite", "Execution settings need fresh validation before live trading")),
     "backtest_trades": ("evidence", "missing_backtest_trades", ("run_backtest", "Re-run its backtest so probation drawdown, streak, and band limits can be measured")),
 }
@@ -116,6 +117,8 @@ def _paper_check_override(check: dict, kind: str, code: str, action: tuple[str, 
         return "merit", "holdout_reject", action
     if key == "backtest_trades" and check_code in _BACKTEST_TRADE_CASES:
         return _BACKTEST_TRADE_CASES[check_code]
+    if key == "robustness" and check_code == "robustness_missing":
+        return "evidence", "robustness_missing", ("run_validation_suite", "Run its robustness tests before probation")
     if key == "edge_covers_costs":
         if "not measured" in str(check.get("detail")):
             return "evidence", "no_metrics_error", action

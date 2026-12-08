@@ -183,6 +183,8 @@ describe('forge status', () => {
 		expect(paper('blocked_merit', ['held_back']).label).toBe('Failed held-back data');
 		expect(paper('waiting_evidence', ['backtest_trades'], { codes: { backtest_trades: 'backtest_rebuilding' } }).label).toBe('Rebuilding backtest');
 		expect(paper('blocked_merit', ['backtest_trades'], { codes: { backtest_trades: 'backtest_rebuild_failed' } }).label).toBe('Backtest trades missing');
+		expect(paper('blocked_merit', ['robustness'], { codes: { robustness: 'robustness_failed' } }).label).toBe('Failed robustness');
+		expect(paper('waiting_evidence', ['robustness'], { codes: { robustness: 'robustness_missing' } }).label).toBe('Robustness missing');
 		// No probation evidence (another stage): the plain status words.
 		expect(entryStatusMeta(explainEntry({ stage: 'gauntlet', status: 'blocked_merit' })).label).toBe('Blocked on merit');
 	});
@@ -389,7 +391,7 @@ describe('forge attention', () => {
 		const exec = { key: 'run_validation_suite', label: 'Validate' };
 		const blocker = (reason: string, kind: string, action: { key: string; label: string }, code: string) => ({ reason, code, kind, source: 'probation_gate', action });
 		const items = buildAttention({
-			activeIds: new Set(['S20', 'S21', 'S22', 'S23']),
+			activeIds: new Set(['S20', 'S21', 'S22', 'S23', 'S24', 'S25']),
 			explain: [
 				explainEntry({ id: 'S20', status: 'waiting_evidence', blockers: [blocker('Backtest trades: rebuilding', 'evidence', wait, 'backtest_rebuilding')] }),
 				explainEntry({ id: 'S21', status: 'blocked_merit', blockers: [blocker('Backtest trades: gave up', 'merit', rerun, 'backtest_rebuild_failed')] }),
@@ -398,6 +400,8 @@ describe('forge attention', () => {
 					status: 'waiting_evidence',
 					blockers: [blocker('Held-back test budget spent', 'evidence', wait, 'holdout_budget_exhausted')],
 				}),
+				explainEntry({ id: 'S24', status: 'blocked_merit', blockers: [blocker('Robustness tests: failed Cost stress', 'merit', rerun, 'robustness_failed')] }),
+				explainEntry({ id: 'S25', status: 'waiting_evidence', blockers: [blocker('Robustness tests: missing Monte Carlo', 'evidence', exec, 'robustness_missing')] }),
 				// Execution settings that need checking are still the operator's.
 				explainEntry({
 					id: 'S23',

@@ -199,7 +199,13 @@ export function buildAttention(input: AttentionInput): AttentionItem[] {
 // Blockers that keep a paper strategy out of probation but are not a decision:
 // the strategy keeps paper trading and shows under Blocked, where the strategy
 // page still offers the manual fix (re-run the backtest, or archive it).
-const BLOCKED_NOT_NEEDS_YOU = new Set(['backtest_rebuild_failed', 'backtest_too_few_trades', 'missing_backtest_trades']);
+const BLOCKED_NOT_NEEDS_YOU = new Set([
+	'backtest_rebuild_failed',
+	'backtest_too_few_trades',
+	'missing_backtest_trades',
+	'robustness_failed',
+	'robustness_missing',
+]);
 
 /**
  * The paper blockers worth the operator's time, or null when the strategy is

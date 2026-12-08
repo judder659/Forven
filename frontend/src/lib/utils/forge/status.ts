@@ -184,6 +184,22 @@ function paperHoldMeta(
 			'Probation limits come from its backtest trades, and they are not there. Re-run its backtest on the strategy page, or archive it. It keeps paper trading meanwhile.',
 		);
 	}
+	if (failing.has('robustness')) {
+		if (codes.robustness === 'robustness_missing') {
+			return pick(
+				'Robustness missing',
+				'robustness',
+				'wait',
+				'Required robustness tests have not finished for its current parameters yet.',
+			);
+		}
+		return pick(
+			'Failed robustness',
+			'robustness',
+			'fail',
+			'Failed one or more robustness tests required for probation. It keeps paper trading; you can start probation with a bypass if you trust it.',
+		);
+	}
 	if (failing.has('paper_breakeven')) {
 		return pick('Paper losing', 'losing', 'caution', 'Still paper trading. Probation needs paper at breakeven or better.');
 	}

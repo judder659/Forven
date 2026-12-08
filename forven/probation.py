@@ -45,7 +45,7 @@ READY_KV_KEY = "forven:probation:ready"
 # Bump when entry_check's checks or their sizing change, so a ready list written
 # by older code is recomputed instead of shown (after #246 a pre-restart list
 # still sized every strategy at full size and read "no room live").
-READY_FORMAT = 4
+READY_FORMAT = 5
 # A list older than this is recomputed on read (the watchdog writes it hourly).
 READY_MAX_AGE_SECONDS = 2 * 3600
 # Held-back tests the hourly watchdog may start per run for strategies that pass
@@ -950,6 +950,39 @@ def entry_check(
             "capacity", "Room in probation", in_now < cap, f"{in_now} of {cap} strategies in probation",
         ))
 
+    # Required gauntlet robustness tests run before held-back so a fragile
+    # strategy never burns a quarterly family holdout shot.
+    required_tests = rules.required_robustness_tests(k)
+    if required_tests:
+        try:
+            verdicts = robustness_verdicts(strategy_id, [t for t, _ in required_tests])
+            failed_labels = [label for t, label in required_tests if verdicts.get(t, {}).get("status") == "fail"]
+            missing_labels = [
+                label for t, label in required_tests if verdicts.get(t, {}).get("status") not in {"pass", "fail"}
+            ]
+            passed_labels = [label for t, label in required_tests if verdicts.get(t, {}).get("status") == "pass"]
+            if failed_labels or missing_labels:
+                parts = []
+                if failed_labels:
+                    parts.append("failed " + ", ".join(failed_labels))
+                if missing_labels:
+                    parts.append("missing " + ", ".join(missing_labels))
+                code = "robustness_failed" if failed_labels else "robustness_missing"
+                checks.append(_check(
+                    "robustness", "Robustness tests", False, "; ".join(parts),
+                    code=code, failed_tests=failed_labels or None, missing_tests=missing_labels or None,
+                ))
+            else:
+                checks.append(_check(
+                    "robustness", "Robustness tests", True,
+                    "passed " + ", ".join(passed_labels),
+                ))
+        except Exception as exc:  # noqa: BLE001 — fail closed before real money
+            checks.append(_check(
+                "robustness", "Robustness tests", False,
+                f"robustness results unavailable: {exc}", code="robustness_missing",
+            ))
+
     # The held-back test is a one-shot, so it runs last: only once every other
     # check passes is the shot worth spending. ``submit_holdout`` (an operator
     # start) spends it regardless; ``submit_holdout_when_clear`` (the hourly
@@ -1055,6 +1088,76 @@ def _paper_cost_coverage(strategy_id: str, since: str | None, coin: str, round_t
 def _floor_tenth(value: float) -> float:
     """Round down to one decimal, so 1.96x reads 1.9x, not a passing-looking 2.0x."""
     return math.floor(value * 10.0 + 1e-9) / 10.0
+
+
+def robustness_verdicts(
+    strategy_id: str, test_types: list[str] | tuple[str, ...] | None = None
+) -> dict[str, dict[str, Any]]:
+    """Latest non-stale robustness test verdict for each requested test type.
+
+    Prefers rows stamped with the strategy's current ``params_hash``, skips rows
+    explicitly stamped with different parameters, and ignores rows from an older
+    engine version or modified strategy source so stale passes cannot clear the
+    live probation gate.
+    """
+    wanted = [str(t).strip().lower() for t in (test_types or [t for t, _, _ in rules.ROBUSTNESS_TESTS])]
+    if not wanted:
+        return {}
+    placeholders = ",".join("?" * len(wanted))
+    with _db().get_db() as conn:
+        strat = conn.execute("SELECT params FROM strategies WHERE id = ?", (strategy_id,)).fetchone()
+        rows = conn.execute(
+            f"SELECT LOWER(TRIM(COALESCE(result_type, ''))) AS result_type, config_json, metrics_json "
+            f"FROM backtest_results "
+            f"WHERE strategy_id = ? "
+            f"  AND (deleted_at IS NULL OR TRIM(COALESCE(deleted_at, '')) = '') "
+            f"  AND LOWER(TRIM(COALESCE(result_type, ''))) IN ({placeholders}) "
+            f"ORDER BY datetime(created_at) DESC, result_id DESC",
+            (strategy_id, *wanted),
+        ).fetchall()
+
+    try:
+        current_params_hash = _mod("forven.util").params_fingerprint(strat["params"] if strat else None)
+    except Exception:  # noqa: BLE001
+        current_params_hash = None
+
+    parsed: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+    for row in rows:
+        cfg_blob = _json(row["config_json"], {})
+        met_blob = _json(row["metrics_json"], {})
+        parsed.append((str(row["result_type"]), cfg_blob, met_blob))
+
+    if current_params_hash:
+        matching = [item for item in parsed if str(item[1].get("params_hash") or "").strip() == current_params_hash]
+        others = [item for item in parsed if str(item[1].get("params_hash") or "").strip() != current_params_hash]
+        if matching:
+            parsed = matching + others
+
+    policy = _mod("forven.policy")
+    is_stale_engine = _mod("forven.engine_provenance").is_stale_engine_artifact
+    stale_source = _mod("forven.strategies.identity").stale_source_identity
+
+    out: dict[str, dict[str, Any]] = {}
+    stale_types: set[str] = set()
+    for test_type, cfg_blob, met_blob in parsed:
+        if test_type in out or test_type in stale_types:
+            continue
+        stamped_params = str(cfg_blob.get("params_hash") or "").strip()
+        if current_params_hash and stamped_params and stamped_params != current_params_hash:
+            continue
+        if is_stale_engine(cfg_blob) or stale_source(cfg_blob):
+            stale_types.add(test_type)
+            out[test_type] = {"status": "missing", "verdict": None, "stale": True}
+            continue
+        if not met_blob:
+            continue
+        failed = bool(policy._verdict_payload_failed(met_blob))
+        verdict = str(met_blob.get("verdict") or "").strip() or ("FAIL" if failed else "PASS")
+        out[test_type] = {"status": "fail" if failed else "pass", "verdict": verdict, "stale": False}
+
+    for test_type in wanted:
+        out.setdefault(test_type, {"status": "missing", "verdict": None, "stale": False})
+    return out
 
 
 def _holdout_missing(strategy_id: str) -> bool:
