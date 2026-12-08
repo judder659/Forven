@@ -1589,6 +1589,7 @@ CREATE TABLE IF NOT EXISTS backtest_runs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_backtest_results_strategy_id ON backtest_results (strategy_id);
+CREATE INDEX IF NOT EXISTS idx_backtest_results_result_type ON backtest_results (result_type);
 CREATE INDEX IF NOT EXISTS idx_backtest_results_created_at ON backtest_results (created_at);
 CREATE INDEX IF NOT EXISTS idx_backtest_results_deleted_at ON backtest_results (deleted_at);
 
@@ -1778,6 +1779,9 @@ def _create_backtest_results_table(conn: sqlite3.Connection) -> None:
     )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_backtest_results_strategy_id ON backtest_results (strategy_id)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_backtest_results_result_type ON backtest_results (result_type)"
     )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_backtest_results_created_at ON backtest_results (created_at)"

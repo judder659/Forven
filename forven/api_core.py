@@ -6217,21 +6217,29 @@ def _get_strategy_row_by_id(strategy_id: str) -> dict | None:
     if not target:
         return None
     with get_db() as conn:
+        # Fast path: exact primary-key lookup avoids a full table scan of the
+        # strategies table on every strategy_id lookup (used by breadth,
+        # paper-pool ticks, backtesting, and API handlers).
         row = conn.execute(
-            """
-            SELECT * FROM strategies
-            WHERE LOWER(TRIM(id)) = LOWER(TRIM(?))
-               OR LOWER(TRIM(COALESCE(display_id, ''))) = LOWER(TRIM(?))
-               OR LOWER(TRIM(COALESCE(name, ''))) = LOWER(TRIM(?))
-            ORDER BY CASE
-                WHEN LOWER(TRIM(id)) = LOWER(TRIM(?)) THEN 0
-                WHEN LOWER(TRIM(COALESCE(display_id, ''))) = LOWER(TRIM(?)) THEN 1
-                ELSE 2
-            END
-            LIMIT 1
-            """,
-            (target, target, target, target, target),
+            "SELECT * FROM strategies WHERE id = ? LIMIT 1",
+            (target,),
         ).fetchone()
+        if row is None:
+            row = conn.execute(
+                """
+                SELECT * FROM strategies
+                WHERE LOWER(TRIM(id)) = LOWER(TRIM(?))
+                   OR LOWER(TRIM(COALESCE(display_id, ''))) = LOWER(TRIM(?))
+                   OR LOWER(TRIM(COALESCE(name, ''))) = LOWER(TRIM(?))
+                ORDER BY CASE
+                    WHEN LOWER(TRIM(id)) = LOWER(TRIM(?)) THEN 0
+                    WHEN LOWER(TRIM(COALESCE(display_id, ''))) = LOWER(TRIM(?)) THEN 1
+                    ELSE 2
+                END
+                LIMIT 1
+                """,
+                (target, target, target, target, target),
+            ).fetchone()
     if row:
         return dict(row)
 

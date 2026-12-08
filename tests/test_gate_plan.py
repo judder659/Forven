@@ -736,3 +736,41 @@ def test_pool_tick_starts_one_breadth_run_paper_first(forven_db, monkeypatch):
     states["S-P-NEW"] = {"status": "running"}
     assert evolution.paper_breadth_tick() is None  # one at a time
     assert started == ["S-P-NEW"]
+
+
+def test_paper_pool_tick_fast_paths_pk_lookup_and_skips_budget_scan(forven_db, monkeypatch):
+    from forven.api_core import _get_strategy_row_by_id
+    from forven.robustness import engine as rob_engine
+
+    with get_db() as conn:
+        conn.execute(
+            "INSERT INTO strategies (id, display_id, name, stage, created_at) "
+            "VALUES ('S-FAST-1', 'DISP-1', 'FastStrat', 'paper', ?)",
+            (datetime.now(timezone.utc).isoformat(),),
+        )
+        idxs = {r[1] for r in conn.execute("PRAGMA index_list(backtest_results)").fetchall()}
+    assert "idx_backtest_results_result_type" in idxs
+
+    # Exact PK lookup and case-insensitive display_id / name fallback both resolve.
+    assert _get_strategy_row_by_id("S-FAST-1")["id"] == "S-FAST-1"
+    assert _get_strategy_row_by_id("disp-1")["id"] == "S-FAST-1"
+    assert _get_strategy_row_by_id("faststrat")["id"] == "S-FAST-1"
+
+    # check_budget=False must never invoke holdout_family_shots.
+    monkeypatch.setattr(
+        rob_engine,
+        "holdout_family_shots",
+        lambda *a, **k: pytest.fail("check_budget=False should not scan holdout_family_shots"),
+    )
+    cfg = {
+        "enabled": True,
+        "roll": "quarterly",
+        "lag_quarters": 1,
+        "cutoff": "2026-06-30T00:00:00+00:00",
+        "established_at": "2025-01-01T00:00:00+00:00",
+        "paper_mode": "enforce",
+        "min_trades": 5,
+        "max_family_shots": 3,
+    }
+    state = rob_engine.holdout_state("S-FAST-1", cfg, check_budget=False)
+    assert state["state"] == "missing"
