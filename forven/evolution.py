@@ -2772,6 +2772,11 @@ def paper_retire_sweep(config: dict | None = None, *, dry_run: bool = False) -> 
     if not knobs["retire_enabled"]:
         return []
     live_knobs = live_evidence.settings(config)
+    holdout_cfg = None
+    if knobs.get("retire_on_holdout_fail"):
+        from forven.robustness.engine import holdout_settings
+
+        holdout_cfg = holdout_settings()
     with get_db() as conn:
         candidates = []
         for row in paper_pool.paper_rows(conn):
@@ -2800,7 +2805,9 @@ def paper_retire_sweep(config: dict | None = None, *, dry_run: bool = False) -> 
                 expected_gap_days=expected_gap,
             )
             if verdict is None:
-                verdict = _paper_verdict_beyond_forward(strategy_id, since, knobs, config)
+                verdict = _paper_verdict_beyond_forward(
+                    strategy_id, since, knobs, config, holdout_cfg=holdout_cfg
+                )
         except Exception as exc:  # noqa: BLE001 — one unreadable strategy never stops the sweep
             log.warning("Paper retirement check failed for %s: %s", strategy_id, exc)
             continue
@@ -2815,7 +2822,12 @@ def paper_retire_sweep(config: dict | None = None, *, dry_run: bool = False) -> 
 
 
 def _paper_verdict_beyond_forward(
-    strategy_id: str, since: str | None, knobs: dict, config: dict
+    strategy_id: str,
+    since: str | None,
+    knobs: dict,
+    config: dict,
+    *,
+    holdout_cfg: dict | None = None,
 ) -> tuple[str, str] | None:
     """Retirements that need more than the forward P&L: a failed held-back test,
     or an edge that covers costs neither in the backtest nor in real paper fills.
@@ -2826,7 +2838,11 @@ def _paper_verdict_beyond_forward(
     if knobs.get("retire_on_holdout_fail"):
         from forven.robustness.engine import holdout_state
 
-        state = holdout_state(strategy_id)
+        try:
+            state = holdout_state(strategy_id, holdout_cfg, check_budget=False)
+        except TypeError:
+            # Compatibility with test monkeypatches that stub holdout_state(sid, settings=None).
+            state = holdout_state(strategy_id, holdout_cfg)
         if state.get("state") == "fail":
             reasons = "; ".join(str(r) for r in state.get("reasons") or []) or "no edge on the held-back period"
             return "holdout_fail", f"held-back test failed: {reasons}"

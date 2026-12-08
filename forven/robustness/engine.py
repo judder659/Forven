@@ -3214,11 +3214,15 @@ def holdout_family_shots(family: str, cutoff) -> int:
     return spent
 
 
-def holdout_state(strategy_id: str, settings: dict | None = None) -> dict:
+def holdout_state(
+    strategy_id: str, settings: dict | None = None, *, check_budget: bool = True
+) -> dict:
     """Where a strategy stands with its held-back test, without changing anything.
 
     ``state`` is one of: off, exempt, pass, fail, running, missing,
-    budget_exhausted, errored.
+    budget_exhausted, errored. Set ``check_budget=False`` when the caller only
+    needs the strategy's own verdict (e.g. retirement sweeps) and does not care
+    whether an unspent shot is blocked by the family budget.
     """
     from forven.research_holdout import MAX_ATTEMPTS, current_cutoff, is_contaminated
 
@@ -3255,7 +3259,7 @@ def holdout_state(strategy_id: str, settings: dict | None = None) -> dict:
         return {"state": "errored", "attempts": len(attempts)}
     family = _holdout_family(row)
     limit = int(cfg.get("max_family_shots") or 0)
-    if limit and holdout_family_shots(family, cutoff) >= limit:
+    if check_budget and limit and holdout_family_shots(family, cutoff) >= limit:
         return {"state": "budget_exhausted", "family": family, "limit": limit}
     return {"state": "missing", "family": family}
 
