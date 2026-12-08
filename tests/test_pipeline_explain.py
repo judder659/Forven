@@ -169,7 +169,7 @@ def test_paper_stage_reports_warmup_progress_not_merit_failure(forven_db):
     assert s["status"] == "waiting_evidence"
     assert s["next_transition"]["to_stage"] == "probation"
     progress = s["evidence"]["probation"]
-    assert (progress["matched"], progress["need_trades"]) == (0, 3)
+    assert (progress["matched"], progress["need_trades"]) == (0, 5)
     assert "paper_confirmation" in progress["failing"]
 
 
