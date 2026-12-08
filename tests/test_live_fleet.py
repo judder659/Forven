@@ -485,3 +485,18 @@ def test_position_cap_refusals_stop_blocking_once_coins_are_shared(forven_db, mo
     monkeypatch.setattr(netting, "enabled", lambda: True)
     row = _by_id(build_live_fleet(now=NOW))["S1"]
     assert row["state"] == "watching" and row["blocked_entries"]["count"] == 0
+
+
+def test_system_paused_refusals_stop_blocking_once_resumed(forven_db, monkeypatch):
+    import forven.exchange.risk as risk
+
+    _strategy("S1")
+    _scan("S1", _ago(minutes=1))
+    _blocked_entry("S1", _ago(days=3), "BLOCKED DOGE live — System paused by operator")
+
+    monkeypatch.setattr(risk, "is_system_paused", lambda: True)
+    assert _by_id(build_live_fleet(now=NOW))["S1"]["state"] == "blocked"
+
+    monkeypatch.setattr(risk, "is_system_paused", lambda: False)
+    row = _by_id(build_live_fleet(now=NOW))["S1"]
+    assert row["state"] == "watching" and row["blocked_entries"]["count"] == 0

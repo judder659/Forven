@@ -55,6 +55,9 @@ _MAINNET_UNARMED_REFUSAL = "%FORVEN_ALLOW_MAINNET is not set%"
 # applies (#348), so its old refusals are history, not a block: S20554 showed
 # "47 entries refused, max concurrent positions 5/5" for days after it went.
 _POSITION_CAP_REFUSAL = "%Max concurrent positions reached%"
+# Manual operator pause (exchange/risk.py is_system_paused). Once resumed,
+# refusals recorded while paused are history, not an active block.
+_SYSTEM_PAUSED_REFUSAL = "%System paused by operator%"
 # The risk guard's refusal of an entry signal for a coin the strategy itself
 # already holds. The strategy is in the trade it asked for, so the refusal is
 # not a blocked entry: counting it kept strategies marked "blocked" for a week
@@ -258,6 +261,14 @@ def _live_netting_on() -> bool:
         return False
 
 
+def _system_paused() -> bool:
+    try:
+        return bool(importlib.import_module("forven.exchange.risk").is_system_paused())
+    except Exception as exc:  # noqa: BLE001 - fail safe: keep refusals visible if pause state is unreadable
+        log.debug("Live fleet: system pause state unavailable: %s", exc)
+        return True
+
+
 def is_transient_refusal(reason: object) -> bool:
     """True for a refusal caused by a data outage rather than a trading rule."""
     return str(reason or "").strip().lower().startswith(TRANSIENT_REFUSAL_PREFIXES)
@@ -288,7 +299,13 @@ def recovered(reason: object, at: datetime | None, healthy_at: datetime | None) 
 
 
 def _refusals(
-    conn: Any, strategy_id: str, since: datetime, *, mainnet_armed: bool, netting_on: bool = False
+    conn: Any,
+    strategy_id: str,
+    since: datetime,
+    *,
+    mainnet_armed: bool,
+    netting_on: bool = False,
+    system_paused: bool = False,
 ) -> dict[str, list[Any]]:
     """Refused entry and exit signals since ``since``, newest first, by signal type.
 
@@ -306,6 +323,9 @@ def _refusals(
     if netting_on:
         stale_guard += " AND COALESCE(block_reason, '') NOT LIKE ?"
         params = (*params, _POSITION_CAP_REFUSAL)
+    if not system_paused:
+        stale_guard += " AND COALESCE(block_reason, '') NOT LIKE ?"
+        params = (*params, _SYSTEM_PAUSED_REFUSAL)
     rows = conn.execute(
         f"""
         SELECT ts, block_reason, signal_type FROM scanner_signal_results
@@ -619,6 +639,7 @@ def build_fleet(mode: str = "live", now: datetime | None = None) -> dict[str, An
         intervals_by_strategy = _fleet_trade_intervals(conn, strategy_ids, mode)
         mainnet_armed = _mainnet_armed()
         netting_on = _live_netting_on() if mode == "live" else False
+        system_paused = _system_paused()
         brake_window = _failed_open_window()
         strategies = []
         for row in strategy_rows:
@@ -627,7 +648,14 @@ def build_fleet(mode: str = "live", now: datetime | None = None) -> dict[str, An
             window_start = now - timedelta(days=BLOCK_WINDOW_DAYS)
             if stage_since and stage_since > window_start:
                 window_start = stage_since
-            refusals = _refusals(conn, sid, window_start, mainnet_armed=mainnet_armed, netting_on=netting_on)
+            refusals = _refusals(
+                conn,
+                sid,
+                window_start,
+                mainnet_armed=mainnet_armed,
+                netting_on=netting_on,
+                system_paused=system_paused,
+            )
             blocked = _blocked_entries(refusals["entry"], now, brake_window)
             blocked_exits = _blocked_exits(refusals["exit"], intervals_by_strategy[sid])
             last_scan = _last_scan(conn, sid)
