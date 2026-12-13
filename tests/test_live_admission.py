@@ -194,7 +194,7 @@ def test_opposite_sides_on_one_coin_do_not_conflict(forven_db):
         assert go_live_refusal(conn, candidate) is None
 
 
-def test_probation_entry_replaces_the_live_gate_but_keeps_admission(forven_db, monkeypatch):
+def test_probation_entry_replaces_the_live_gate_but_keeps_admission(forven_db, monkeypatch, probation_context):
     """forven.probation: its own entry check stands in for the full live gate and the
     GO LIVE approval; the live admission check (coin/side, wallet room) still runs."""
     import forven.brain as brain
@@ -213,14 +213,20 @@ def test_probation_entry_replaces_the_live_gate_but_keeps_admission(forven_db, m
         for sid in (live_btc, candidate, blocked):
             _traded_fraction(conn, sid, 0.2)
 
-    result = brain.transition_stage(candidate, "live_graduated", reason="probation", actor="probation", probation_entry=True)
+    result = brain.transition_stage(
+        candidate, "live_graduated", reason="probation", actor="probation", probation_entry=True,
+        probation_context=probation_context(candidate),
+    )
     assert result.get("to") == "live_graduated", result
     from forven import probation
 
     assert probation.order_scale(candidate)[0] == probation.knobs()["start_size_pct"] / 100
     assert probation.get_record(candidate)["history"][-1]["event"] == "started"
 
-    result = brain.transition_stage(blocked, "live_graduated", reason="probation", actor="probation", probation_entry=True)
+    result = brain.transition_stage(
+        blocked, "live_graduated", reason="probation", actor="probation", probation_entry=True,
+        probation_context=probation_context(blocked),
+    )
     assert result.get("reason_code") == "live_admission"
 
 
@@ -245,7 +251,7 @@ def test_probation_counts_at_the_size_it_trades(forven_db):
         assert go_live_refusal(conn, eth)  # at full size it still would not
 
 
-def test_probation_admission_rollback_and_concurrent_retry(forven_db, monkeypatch):
+def test_probation_admission_rollback_and_concurrent_retry(forven_db, monkeypatch, probation_context):
     """Exercise the actual lifecycle transaction and its late version check."""
     import sqlite3
     from concurrent.futures import ThreadPoolExecutor
@@ -262,8 +268,11 @@ def test_probation_admission_rollback_and_concurrent_retry(forven_db, monkeypatc
         conn.execute("CREATE TRIGGER abort_admission AFTER INSERT ON strategy_probation "
                      "BEGIN SELECT RAISE(ABORT, 'interrupted admission'); END")
 
+    context = probation_context(sid)
+
     def admit():
-        return brain.transition_stage(sid, "live_graduated", actor="probation", probation_entry=True)
+        return brain.transition_stage(sid, "live_graduated", actor="probation", probation_entry=True,
+                                      probation_context=context)
 
     with pytest.raises(sqlite3.IntegrityError, match="interrupted admission"):
         admit()
@@ -273,9 +282,10 @@ def test_probation_admission_rollback_and_concurrent_retry(forven_db, monkeypatc
     assert probation.get_record(sid) is None
     barrier = Barrier(2, timeout=10)
 
-    def concurrent_check(*args, **kwargs):
-        barrier.wait()
-        return None
+    def concurrent_check(conn, *args, **kwargs):
+        if not conn.in_transaction:
+            barrier.wait()
+        return go_live_refusal(conn, *args, **kwargs)
 
     monkeypatch.setattr("forven.exchange.risk.go_live_refusal", concurrent_check)
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -286,3 +296,49 @@ def test_probation_admission_rollback_and_concurrent_retry(forven_db, monkeypatc
     with get_db() as conn:
         assert conn.execute("SELECT COUNT(*) FROM strategy_events WHERE strategy_id=? "
                             "AND from_state='paper' AND to_state='live_graduated'", (sid,)).fetchone()[0] == 1
+
+
+def test_concurrent_probation_starts_share_one_wallet_budget(forven_db, monkeypatch, probation_context):
+    """Both candidates fit individually. Only one may commit against the same spare capacity."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from forven import brain, probation
+
+    monkeypatch.setattr(brain, "verify_backtest_exists_for_stage_transition", lambda *a: (True, "ok"))
+    monkeypatch.setattr("forven.strategies.registry.runtime_unloadable_reason", lambda *a: None)
+    # Long cap = $144. At 25% size one long uses $125, two would use $166.67.
+    _wallets(long_usd=180.0, short_usd=820.0)
+    size = probation.knobs()["start_size_pct"]
+    with get_db() as conn:
+        short = _strategy(conn, "BTC/USDT", "short_only")
+        _traded_fraction(conn, short, 0.1)
+        candidates = [_strategy(conn, symbol, "long_only", stage="paper") for symbol in ("ETH/USDT", "SOL/USDT")]
+        for sid in candidates:
+            assert go_live_refusal(conn, sid, candidate_weight=size / 100) is None
+    contexts = {sid: probation_context(sid) for sid in candidates}
+
+    both_checked = Barrier(2, timeout=10)
+
+    def check_capacity(conn, strategy_id, candidate_weight=None):
+        refusal = go_live_refusal(conn, strategy_id, candidate_weight=candidate_weight)
+        # Synchronize the preliminary reads only. Never wait while holding the writer lock.
+        if not conn.in_transaction:
+            both_checked.wait()
+        return refusal
+
+    monkeypatch.setattr("forven.exchange.risk.go_live_refusal", check_capacity)
+
+    def admit(sid):
+        return brain.transition_stage(sid, "live_graduated", actor="probation", probation_entry=True,
+                                      probation_context=contexts[sid])
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(admit, candidates))
+    assert sorted(result["to"] for result in results) == ["live_graduated", "paper"], results
+    rejected = next(result for result in results if result["to"] == "paper")
+    assert rejected["reason_code"] == "live_admission"
+    assert probation.get_record(rejected["strategy_id"]) is None
+    with get_db() as conn:
+        assert not any(w["over_capacity"] for w in capacity_report(conn)["wallets"])
+        assert conn.execute("SELECT COUNT(*) FROM strategy_probation").fetchone()[0] == 1

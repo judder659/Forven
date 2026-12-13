@@ -321,3 +321,17 @@ def forven_db(tmp_path):
         pass
 
     return db_path
+
+
+@pytest.fixture
+def probation_context(forven_db):
+    """Snapshot the paper row for tests that call the lifecycle writer directly."""
+    from forven import probation
+    from forven.db import get_db
+
+    def snapshot(sid):
+        with get_db() as conn:
+            row = conn.execute("SELECT * FROM strategies WHERE id=?", (sid,)).fetchone()
+        return {"version": probation.admission_version(row), "size": probation.knobs()["start_size_pct"], "bypassed": []}
+
+    return snapshot

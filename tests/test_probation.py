@@ -2,13 +2,14 @@
 
 forven.probation_rules holds the arithmetic (ladder, demotion triggers, the
 exchange-minimum rule); forven.probation the record, the manual actions and the
-hourly watchdog. The stage change itself (forven.brain.transition_stage) is
-stubbed here: its own admission checks have their own tests.
+hourly watchdog. Most tests stub the stage change. Admission regression tests use the
+real lifecycle transaction with isolated dependencies.
 """
 
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -163,25 +164,12 @@ def _trade(sid, *, execution_type="paper", kernel=True, status="CLOSED", pnl_usd
 
 
 @pytest.fixture
-def env(forven_db, monkeypatch):
+def admission_env(forven_db, monkeypatch):
     """Probation with the outside world stubbed: every entry check passes unless a test says otherwise."""
     import forven.policy as policy
 
     state = {"transitions": [], "refusal": None, "executable": True, "pace": (6.0, 0.01)}
 
-    def fake_transition(strategy_id, target, reason="", actor="system", force=False, probation_entry=False, **kw):
-        state["transitions"].append((strategy_id, target, actor, force, probation_entry))
-        with get_db() as conn:
-            now = datetime.now(timezone.utc).isoformat()
-            conn.execute("UPDATE strategies SET stage = ?, status = ?, stage_changed_at = ? WHERE id = ?",
-                         (target, target, now, strategy_id))
-            if probation_entry:
-                ctx = kw["probation_context"]
-                probation.record_admission(conn, strategy_id, actor=actor, entered_at=now, probation=True,
-                                           size=ctx["size"], bypassed=ctx["bypassed"])
-        return {"from": "x", "to": target}
-
-    monkeypatch.setattr("forven.brain.transition_stage", fake_transition)
     monkeypatch.setattr(policy, "evaluate_live_evidence", lambda sid, cfg=None: {"state": "continue"})
     monkeypatch.setattr(policy, "_backtest_pace", lambda metrics: state["pace"])
     monkeypatch.setattr(policy, "_check_engine_artifact_freshness", lambda sid: (True, "fresh"))
@@ -203,6 +191,26 @@ def env(forven_db, monkeypatch):
         },
     )
     monkeypatch.setattr(probation, "_notify", lambda *a, **k: None)
+    return state
+
+
+@pytest.fixture
+def env(admission_env, monkeypatch):
+    state = admission_env
+
+    def fake_transition(strategy_id, target, reason="", actor="system", force=False, probation_entry=False, **kw):
+        state["transitions"].append((strategy_id, target, actor, force, probation_entry))
+        with get_db() as conn:
+            now = datetime.now(timezone.utc).isoformat()
+            conn.execute("UPDATE strategies SET stage = ?, status = ?, stage_changed_at = ? WHERE id = ?",
+                         (target, target, now, strategy_id))
+            if probation_entry:
+                ctx = kw["probation_context"]
+                probation.record_admission(conn, strategy_id, actor=actor, entered_at=now, probation=True,
+                                           size=ctx["size"], bypassed=ctx["bypassed"])
+        return {"from": "x", "to": target}
+
+    monkeypatch.setattr("forven.brain.transition_stage", fake_transition)
     return state
 
 
@@ -1300,3 +1308,178 @@ def test_pool_weights_are_separate_from_home_evidence(env, monkeypatch):
     assert multi_coin.pool_by_day([("2026-01-05", 0.01, 0.5)] * 5) == pytest.approx([0.025])
     report = probation.status("S1")["entry"]
     assert report["home_coin"] == "BTC" and report["paper_return_pct"] is None
+
+
+@pytest.fixture
+def ready_to_graduate(env, monkeypatch):
+    monkeypatch.setattr("forven.policy.strategy_breadth", lambda sid: {"status": "done", "summary": {"verdict": "general"}})
+    monkeypatch.setattr(
+        "forven.strategies.execution_contract.execution_binding",
+        lambda row: ({"result_id": "validated", "timeframe": "4h", "trade_mode": "long_only"}, None),
+    )
+    _in_probation(env, trades=10)
+    with get_db() as conn:
+        conn.execute("UPDATE trades SET timeframe='4h' WHERE strategy_id='S1'")
+    assert probation.status("S1")["graduation"]["eligible"]
+
+
+@pytest.mark.parametrize("path", ["manual", "size_100", "watchdog", "pause_resume"])
+def test_graduation_cannot_overwrite_committed_pause(ready_to_graduate, monkeypatch, path):
+    """Commit a pause on a separate connection after the final eligibility read."""
+    check = probation.graduation_check
+    pauses = []
+    notifications = []
+    monkeypatch.setattr(probation, "_notify", lambda *args, kind, **kw: notifications.append(kind))
+
+    def check_then_pause(strategy_id, rec, cfg=None, record=None):
+        report = check(strategy_id, rec, cfg, record)
+        # The watchdog and status views also check eligibility with a cached record.
+        if record is None and report["eligible"] and not pauses:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                paused = pool.submit(probation.pause, strategy_id, True, actor="api").result(timeout=10)
+                pauses.append(paused["record"]["state"])
+                if path == "pause_resume":
+                    pool.submit(probation.pause, strategy_id, False, actor="api").result(timeout=10)
+        return report
+
+    monkeypatch.setattr(probation, "graduation_check", check_then_pause)
+    if path == "watchdog":
+        _automation(auto_graduate=True)
+        result = probation.tick()
+        assert result["graduated"] == []
+    else:
+        with pytest.raises(probation.ProbationError):
+            if path in {"manual", "pause_resume"}:
+                probation.graduate("S1", actor="api", confirm="GO LIVE")
+            else:
+                probation.set_size("S1", 100, actor="api", confirm="GO LIVE")
+
+    assert pauses == [rules.STATE_PAUSED]
+    rec = probation.get_record("S1")
+    assert rec["size_pct"] == 25
+    if path == "pause_resume":
+        assert rec["state"] == rules.STATE_ACTIVE
+        assert probation.order_scale("S1")[0] == 0.25
+    else:
+        assert rec["state"] == rules.STATE_PAUSED
+        assert probation.order_scale("S1") == (0.0, None)
+        assert probation.blocks_new_entries("S1")
+    assert "graduated" not in notifications
+    assert all(event["event"] != "graduated" for event in rec["history"])
+
+
+@pytest.mark.parametrize("change", ["unchanged", "loss", "incomplete", "validation", "missing_context"])
+def test_admission_rechecks_paper_evidence_at_commit(admission_env, monkeypatch, change):
+    """Exercise the real writer after a correction to the already checked sample."""
+    from forven import brain
+
+    monkeypatch.setattr(brain, "verify_backtest_exists_for_stage_transition", lambda *a: (True, "ok"))
+    monkeypatch.setattr("forven.strategies.registry.runtime_unloadable_reason", lambda *a: None)
+    _strategy()
+    for i in range(5):
+        _trade("S1", tid=f"paper-{i}")
+    checked = probation.entry_check("S1")
+    assert checked["eligible"], checked["failing"]
+    context = {"version": checked["version"], "size": probation.knobs()["start_size_pct"], "bypassed": []}
+
+    with get_db() as conn:
+        if change == "loss":
+            conn.execute("UPDATE trades SET pnl_pct=-0.01, pnl_usd=-1 WHERE strategy_id='S1'")
+        elif change == "incomplete":
+            conn.execute("UPDATE trades SET signal_data=json_set(signal_data, '$.close_incomplete', 1) WHERE id='paper-0'")
+        elif change == "validation":
+            conn.execute("UPDATE trades SET signal_data=json_set(signal_data, '$.validation_result_id', 'old') "
+                         "WHERE id='paper-0'")
+
+    if change == "missing_context":
+        context = None
+    elif change != "unchanged":
+        assert not probation.entry_check("S1")["eligible"]
+    result = brain.transition_stage("S1", "live_graduated", actor="probation", probation_entry=True,
+                                    probation_context=context)
+    with get_db() as conn:
+        stage = conn.execute("SELECT stage FROM strategies WHERE id='S1'").fetchone()[0]
+        starts = conn.execute("SELECT COUNT(*) FROM strategy_events WHERE strategy_id='S1' "
+                              "AND from_state='paper' AND to_state='live_graduated'").fetchone()[0]
+    if change == "unchanged":
+        assert stage == "live_graduated" and starts == 1, result
+        assert probation.order_scale("S1")[0] == context["size"] / 100
+    else:
+        assert stage == "paper" and starts == 0, result
+        assert result.get("blocked_reason")
+        assert probation.get_record("S1") is None
+
+
+def _assert_increases_blocked():
+    assert not probation.status("S1")["graduation"]["eligible"]
+    with pytest.raises(probation.ProbationError):
+        probation.set_size("S1", 50, actor="api")
+    with pytest.raises(probation.ProbationError):
+        probation.graduate("S1", actor="api", confirm="GO LIVE", bypass=True)
+    _automation(auto_entry=True, auto_graduate=True)
+    out = probation.tick()
+    assert out["stepped"] == out["graduated"] == []
+    assert probation.get_record("S1")["size_pct"] == 25
+
+
+@pytest.mark.parametrize("mismatch", ["asset", "timeframe", "direction", "validation"])
+def test_live_evidence_requires_matching_contract(ready_to_graduate, mismatch):
+    with get_db() as conn:
+        if mismatch == "validation":
+            conn.execute("UPDATE trades SET signal_data=json_set(signal_data, '$.validation_result_id', 'old') "
+                         "WHERE execution_type='live'")
+        else:
+            value = {"asset": "ETH", "timeframe": "1m", "direction": "short"}[mismatch]
+            conn.execute(f"UPDATE trades SET {mismatch}=? WHERE execution_type='live'", (value,))
+    assert probation.status("S1")["live"]["live_trades"] == 0
+    _assert_increases_blocked()
+
+
+@pytest.mark.parametrize("bad_time", ["malformed", "missing", "reversed"])
+def test_unverifiable_live_times_block_increases(ready_to_graduate, bad_time):
+    _trade("S1", execution_type="live", opened_days_ago=0, tid="extra", pnl_usd=None)
+    with get_db() as conn:
+        conn.execute("UPDATE trades SET timeframe='4h' WHERE id='extra'")
+        if bad_time == "malformed":
+            conn.execute("UPDATE trades SET opened_at='bad' WHERE id='extra'")
+        elif bad_time == "missing":
+            conn.execute("UPDATE trades SET opened_at=NULL, pnl_usd=1 WHERE id='extra'")
+        else:
+            conn.execute("UPDATE trades SET opened_at=closed_at, closed_at=opened_at, pnl_usd=1 WHERE id='extra'")
+    live = probation.status("S1")["live"]
+    assert live["closed_trades"] == 11
+    assert live["live_trades"] == 10 and live["unresolved_trades"] == 1
+    assert live["live_return_pct"] is None
+    _assert_increases_blocked()
+
+
+def test_live_evidence_preserves_subsecond_probation_boundary(ready_to_graduate):
+    """SQLite datetime() rounds both sides to the same second. Only the later entry counts."""
+    start = (datetime.now(timezone.utc) - timedelta(minutes=1)).replace(microsecond=500000)
+    _trade("S1", execution_type="live", opened_days_ago=0, tid="prior", pnl_usd=None)
+    with get_db() as conn:
+        conn.execute("UPDATE strategies SET stage_changed_at=? WHERE id='S1'", (start.isoformat(),))
+        conn.execute("UPDATE strategy_probation SET entered_at=? WHERE strategy_id='S1'", (start.isoformat(),))
+        conn.execute("UPDATE trades SET opened_at=?, timeframe='4h' WHERE id='prior'",
+                     ((start - timedelta(microseconds=1)).isoformat(),))
+    status = probation.status("S1")
+    assert status["live"]["closed_trades"] == 10
+    assert status["live"]["unresolved_trades"] == 0
+    assert status["graduation"]["eligible"]
+
+
+@pytest.mark.parametrize("defect", ["duplicate", "incomplete"])
+def test_extra_unreconciled_live_trade_blocks_increases(ready_to_graduate, defect):
+    _trade("S1", execution_type="live", opened_days_ago=0, tid="extra")
+    with get_db() as conn:
+        conn.execute("UPDATE trades SET timeframe='4h' WHERE id='extra'")
+        if defect == "duplicate":
+            conn.execute("UPDATE trades SET signal_data=json_set(signal_data, '$.kernel_entry_time', 'same-entry') "
+                         "WHERE id='extra' OR id=(SELECT id FROM trades WHERE execution_type='live' AND id!='extra' "
+                         "ORDER BY id LIMIT 1)")
+        else:
+            conn.execute("UPDATE trades SET signal_data=json_set(signal_data, '$.close_incomplete', 1) WHERE id='extra'")
+    live = probation.status("S1")["live"]
+    assert live["live_trades"] == 10 and live["unresolved_trades"] == 1
+    assert live["live_return_pct"] is None
+    _assert_increases_blocked()

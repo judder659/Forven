@@ -89,7 +89,7 @@ def test_duplicate_gate_error_blocks_trading_stage_admission(forven_db, monkeypa
     assert result["reason_code"] == "duplicate_gate_unavailable"
 
 
-def test_wip_gate_error_blocks_live_admission(forven_db, monkeypatch):
+def test_wip_gate_error_blocks_live_admission(forven_db, monkeypatch, probation_context):
     import forven.db as db
     import forven.lab_features as lab_features
     from forven.strategies import registry
@@ -110,6 +110,7 @@ def test_wip_gate_error_blocks_live_admission(forven_db, monkeypatch):
         reason="test",
         actor="system",
         probation_entry=True,  # paper reaches live only through probation
+        probation_context=probation_context("forge-wip-gate"),
     )
 
     assert result["to"] == "paper"
@@ -212,7 +213,7 @@ def test_untestable_recovery_data_check_error_stays_archived(forven_db, monkeypa
     assert row["status_reason"] == "untestable:no_data: feed missing"
 
 
-def test_probation_entry_admits_past_five_live_strategies(forven_db, monkeypatch):
+def test_probation_entry_admits_past_five_live_strategies(forven_db, monkeypatch, probation_context):
     """Live netting + probation manage live capacity; no hardcoded 5-strategy WIP cap."""
     import forven.db as db
     from forven.exchange import risk
@@ -232,6 +233,7 @@ def test_probation_entry_admits_past_five_live_strategies(forven_db, monkeypatch
         reason="Start probation",
         actor="api",
         probation_entry=True,
+        probation_context=probation_context("forge-live-6th"),
     )
 
     assert result["to"] == "live_graduated"

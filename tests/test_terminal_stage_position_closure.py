@@ -161,7 +161,7 @@ def test_hygiene_backstop_ignores_active_stages(forven_db, monkeypatch):
 # ----------------------------------------------------------- promotion close
 
 
-def test_promotion_to_live_closes_open_paper_positions(forven_db, monkeypatch):
+def test_promotion_to_live_closes_open_paper_positions(forven_db, monkeypatch, probation_context):
     monkeypatch.setattr(trade_state, "_fresh_mark_price", lambda asset: 108.0)
     _insert_strategy("S-PROMO1", stage="paper")
     _insert_open_trade("E-PR1", "S-PROMO1", execution_type="paper", asset="ETH")
@@ -176,6 +176,7 @@ def test_promotion_to_live_closes_open_paper_positions(forven_db, monkeypatch):
         force=True,
         skip_approval_gate=True,
         probation_entry=True,
+        probation_context=probation_context("S-PROMO1"),
     )
     assert not result.get("blocked_reason"), result
     assert _strategy_stage("S-PROMO1") == "live_graduated"
@@ -192,7 +193,7 @@ def test_promotion_to_live_closes_open_paper_positions(forven_db, monkeypatch):
     assert _trade("E-PR-LIVE")["status"] == "OPEN"
 
 
-def test_promotion_to_live_skips_paper_close_without_fresh_mark(forven_db, monkeypatch):
+def test_promotion_to_live_skips_paper_close_without_fresh_mark(forven_db, monkeypatch, probation_context):
     monkeypatch.setattr(trade_state, "_fresh_mark_price", lambda asset: None)
     _insert_strategy("S-PROMO2", stage="paper")
     _insert_open_trade("E-PR3", "S-PROMO2", execution_type="paper")
@@ -205,6 +206,7 @@ def test_promotion_to_live_skips_paper_close_without_fresh_mark(forven_db, monke
         force=True,
         skip_approval_gate=True,
         probation_entry=True,
+        probation_context=probation_context("S-PROMO2"),
     )
     assert not result.get("blocked_reason"), result
     assert _strategy_stage("S-PROMO2") == "live_graduated"

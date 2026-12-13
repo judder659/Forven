@@ -117,7 +117,7 @@ def test_operator_force_archive_skips_closure(env):
     assert events == []
 
 
-def test_paper_to_live_graduated_triggers_positive_closure(env, monkeypatch):
+def test_paper_to_live_graduated_triggers_positive_closure(env, monkeypatch, probation_context):
     """Brain-driven promotion exercises the positive-closure branch.
     The promotion-gate (symbol resolution, robustness, etc.) is patched out —
     this test is about the closure hook, not the gauntlet of promotion checks."""
@@ -143,6 +143,7 @@ def test_paper_to_live_graduated_triggers_positive_closure(env, monkeypatch):
         reason="paper survival",
         actor="brain",
         probation_entry=True,  # paper reaches live only through probation
+        probation_context=probation_context("S00203"),
     )
     # actor='brain' is not in _USER_ACTORS, so the closure-skip rule
     # ("skip if force AND user-actor") does NOT trigger.
