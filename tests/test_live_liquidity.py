@@ -10,7 +10,7 @@ import pytest
 from forven import live_liquidity, probation
 from forven.db import get_db
 
-from tests.test_probation import _in_probation, _trade, env  # noqa: F401 — fixture reuse
+from tests.test_probation import _in_probation, _trade, admission_env, env  # noqa: F401 — fixture reuse
 
 
 THIN = {"dayNtlVlm": "478105"}

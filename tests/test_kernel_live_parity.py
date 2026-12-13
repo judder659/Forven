@@ -37,6 +37,9 @@ def test_live_kernel_execution_can_be_disabled(forven_db):
 
 def test_kernel_open_live_places_real_order(forven_db, monkeypatch):
     calls = {}
+    from tests.live_authorization import authorize_full_size
+
+    authorize_full_size("S1")
     monkeypatch.setattr("forven.exchange.risk.can_open", lambda *a, **k: (True, 0.01, "ok"))
     # Budget/hard-cap admission is covered by test_live_portfolio_budget; this
     # test is about order routing, and 0.5-fraction sizing exceeds the default caps.
@@ -225,6 +228,9 @@ def test_kernel_refresh_live_respects_manual_stop(monkeypatch):
 
 def test_kernel_open_live_trailing_only_derives_initial_stop(forven_db, monkeypatch):
     calls = {}
+    from tests.live_authorization import authorize_full_size
+
+    authorize_full_size("S1")
     monkeypatch.setattr("forven.exchange.risk.can_open", lambda *a, **k: (True, 0.01, "ok"))
     # Budget/hard-cap admission is covered by test_live_portfolio_budget; this
     # test is about the trailing-stop derivation, and 0.5-fraction sizing

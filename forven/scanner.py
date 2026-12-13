@@ -4821,12 +4821,13 @@ def _open_trade_db(
             try:
                 conn.execute(
                     """INSERT INTO trades
-                    (id, strategy, strategy_id, asset, direction, entry_price, signal_entry_price, size, risk_pct, leverage, status, execution_type, book, regime, signal_data, opened_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?)""",
+                    (id, strategy, strategy_id, asset, direction, entry_price, signal_entry_price, size, risk_pct, leverage, status, execution_type, book, regime, signal_data, opened_at, timeframe)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', ?, ?, ?, ?, ?, ?)""",
                     (
                         trade_id, strat_id, strat_id, asset, direction, entry, entry, size,
                         risk_pct, leverage, execution_type, book, regime_label,
                         json.dumps(_clean_signal_data(signal_data)), resolved_opened_at,
+                        signal_data.get("validation_timeframe"),
                     ),
                 )
                 return trade_id
@@ -5249,8 +5250,8 @@ def manage_positions(
         if execution_type in ("paper", "paper_challenger", "simulation"):
             sizing_equity = _get_paper_strategy_equity(strat_id)
         elif paper_test_local_execution:
-            # A "live"-typed strategy executing LOCALLY (paper-test mode): no real
-            # order is placed, so the resolved/injected account_equity is fine.
+            # Local test fills must never enter the live evidence or wallet ledger.
+            execution_type = "paper_challenger"
             sizing_equity = account_equity
         else:
             # GENUINE LIVE order: size off REAL account equity only. If the
@@ -6830,6 +6831,7 @@ def _kernel_open_paper_trade(strat_id: str, strat: dict, action, *, sizing_equit
     signal_data = {
         "execution_assumptions": assumptions,
         "validation_result_id": (strat.get("execution_contract") or {}).get("result_id"),
+        "validation_timeframe": (strat.get("execution_contract") or {}).get("timeframe"),
         "kernel_managed": True,
         # Match key is ALWAYS the kernel's historical entry_time, even for a late hop-in,
         # so the next scan reconciles it as a REFRESH of the still-held kernel position.
@@ -8040,6 +8042,7 @@ def _kernel_open_live_trade(strat_id: str, strat: dict, action, *, sizing_equity
     signal_data = {
         "kernel_managed": True, "kernel_entry_time": action.entry_time,
         "validation_result_id": (strat.get("execution_contract") or {}).get("result_id"),
+        "validation_timeframe": (strat.get("execution_contract") or {}).get("timeframe"),
         "execution_assumptions": _kernel_execution_assumptions(strat),
         "kernel_requested_size_fraction": requested_fraction,
         "execution_allocation_ratio": (float(size_fraction) / requested_fraction if requested_fraction else None),

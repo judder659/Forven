@@ -28,6 +28,7 @@ this module without pulling it into the import cycle
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import json
 import logging
@@ -195,8 +196,11 @@ def list_records(states: frozenset[str] | set[str] | None = None) -> list[dict[s
     return [r for r in out if r and (states is None or r["state"] in states)]
 
 
-def _save(strategy_id: str, *, conn: Any = None, **fields) -> None:
-    """Insert or update the record; ``history_event`` appends to its history."""
+def _save(
+    strategy_id: str, *, conn: Any = None, expected: dict | None = None,
+    evidence_version: str | None = None, **fields,
+) -> str:
+    """Check the decision under the writer lock, append its event and return the new revision."""
     event = fields.pop("history_event", None)
     with (nullcontext(conn) if conn is not None else _db().get_db()) as conn:
         if not conn.in_transaction:
@@ -207,7 +211,20 @@ def _save(strategy_id: str, *, conn: Any = None, **fields) -> None:
             "entered_by": None, "bypassed": [], "history": [], "demotion_count": 0, "last_demoted_at": None,
             "status_reason": None, "last_check": {},
         }
-        current.update({k: v for k, v in fields.items()})
+        if expected is not None:
+            # updated_at also catches a pause followed by a resume during the check.
+            if not row or any(current[key] != expected[key] for key in (
+                "updated_at", "entered_at", "state", "size_pct", "size_locked",
+            )):
+                raise ProbationError("Probation changed during the check. Refresh and try again.")
+            if fields.get("size_pct", current["size_pct"]) > current["size_pct"]:
+                blocked, _, _ = entry_permission(strategy_id, conn=conn)
+                if blocked or current["state"] != rules.STATE_ACTIVE:
+                    raise ProbationError(blocked or "Probation is no longer active")
+                if not evidence_version or _live_inputs(strategy_id, current["entered_at"], conn=conn)[-1] != evidence_version:
+                    raise ProbationError("Live evidence changed. Recheck eligibility before increasing size.")
+        updated_at = _iso()
+        current.update(fields)
         history = list(current.get("history") or [])
         if event:
             history.append({"at": _iso(), **event})
@@ -235,9 +252,10 @@ def _save(strategy_id: str, *, conn: Any = None, **fields) -> None:
                 current.get("last_demoted_at"),
                 current.get("status_reason"),
                 json.dumps(current.get("last_check") or {}, default=str),
-                _iso(),
+                updated_at,
             ),
         )
+        return updated_at
 
 
 # --- what the scanner asks ------------------------------------------------------
@@ -257,10 +275,10 @@ def record_admission(conn: Any, strategy_id: str, *, actor: str, entered_at: str
     )
 
 
-def entry_permission(strategy_id: str) -> tuple[str | None, float, dict[str, Any] | None]:
+def entry_permission(strategy_id: str, *, conn=None) -> tuple[str | None, float, dict[str, Any] | None]:
     """One snapshot for new orders only. Never infer authorization from an absent row."""
     try:
-        with _db().get_db() as conn:
+        with (nullcontext(conn) if conn is not None else _db().get_db()) as conn:
             row = conn.execute(
                 "SELECT s.stage, s.stage_changed_at, p.* FROM strategies s "
                 "LEFT JOIN strategy_probation p ON p.strategy_id=s.id WHERE s.id=?", (strategy_id,),
@@ -339,18 +357,42 @@ def _unique_trade(row: dict, sd: dict, seen: set) -> bool:
     return True
 
 
-def _paper_sample(strategy_id: str, since: str | None, coin: str, contract: dict) -> dict:
+def _evidence_version(row, contract, coin, trades, settings=None):
+    """Hash the actual rows used for the decision, including in-place corrections."""
+    keys = ("id", "stage", "stage_changed_at", "symbol", "timeframe", "type", "runtime_type", "params", "metrics")
+    identity = ([row[k] for k in keys], contract, coin, settings)
+    digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode())
+    for trade in trades:
+        digest.update(json.dumps(dict(trade), sort_keys=True, default=str).encode())
+    return digest.hexdigest()
+
+
+def _binding(row):
+    try:
+        return _mod("forven.strategies.execution_contract").execution_binding(dict(row))
+    except Exception as exc:  # noqa: BLE001 — unreadable evidence cannot authorize a promotion
+        return {}, str(exc)
+
+
+def _paper_rows(conn, strategy_id, coin):
+    return conn.execute(
+        "SELECT * FROM trades WHERE COALESCE(NULLIF(strategy_id, ''), strategy) = ? "
+        "AND status = 'CLOSED' AND LOWER(execution_type) LIKE 'paper%' AND UPPER(asset) = ? "
+        "ORDER BY closed_at, id", (strategy_id, coin),
+    ).fetchall()
+
+
+def _allowed_sides(contract):
+    return {"long_only": {"long"}, "short_only": {"short"}, "both": {"long", "short"}}.get(
+        contract.get("trade_mode"), set()
+    )
+
+
+def _paper_sample(rows, since: str | None, contract: dict) -> dict:
     """One matched home-market sample for confirmation, cost coverage and net return."""
-    mode = contract.get("trade_mode")
-    sides = {"long_only": {"long"}, "short_only": {"short"}, "both": {"long", "short"}}.get(mode, set())
+    sides = _allowed_sides(contract)
     result_id = contract.get("result_id")
     started = _parse_ts(since)
-    with _db().get_db() as conn:
-        rows = conn.execute(
-            "SELECT * FROM trades WHERE COALESCE(NULLIF(strategy_id, ''), strategy) = ? "
-            "AND status = 'CLOSED' AND LOWER(execution_type) LIKE 'paper%' AND UPPER(asset) = ? "
-            "ORDER BY closed_at, id", (strategy_id, coin),
-        ).fetchall()
     matched, rejected, unresolved = [], 0, 0
     seen = set()
     for raw in rows:
@@ -382,23 +424,38 @@ def _paper_sample(strategy_id: str, since: str | None, coin: str, contract: dict
                              "closed": len(matched) + rejected + unresolved}}
 
 
-def live_trades(strategy_id: str, since: str | None) -> list[dict[str, Any]]:
-    """Closed live trades of ``strategy_id`` opened since ``since``, oldest first."""
-    params: list[object] = [strategy_id]
-    where = ""
-    if since:
-        where = " AND datetime(COALESCE(opened_at, created_at)) >= datetime(?)"
-        params.append(since)
+def live_trades(strategy_id: str, since: str | None, *, conn=None) -> list[dict[str, Any]]:
+    """Keep ambiguous opens for reconciliation. SQLite datetime() loses subsecond precision."""
     net_sql = _mod("forven.trade_accounting").net_pnl_sql()
-    with _db().get_db() as conn:
+    with (nullcontext(conn) if conn is not None else _db().get_db()) as conn:
         rows = conn.execute(
             f"SELECT *, ({net_sql}) AS measured_net FROM trades "
             "WHERE COALESCE(NULLIF(strategy_id, ''), strategy) = ? AND status = 'CLOSED' "
-            "AND LOWER(COALESCE(execution_type, 'live')) LIKE 'live%'" + where
-            + " ORDER BY datetime(COALESCE(closed_at, opened_at))",
-            tuple(params),
+            "AND LOWER(COALESCE(execution_type, 'live')) LIKE 'live%'", (strategy_id,),
         ).fetchall()
-    return [dict(r) for r in rows]
+    start = _parse_ts(since)
+    trades = []
+    for row in rows:
+        opened = _parse_ts(row["opened_at"])
+        if start and opened and opened < start:
+            continue
+        trades.append(dict(row))
+    earliest = datetime.min.replace(tzinfo=timezone.utc)
+    trades.sort(key=lambda t: (_parse_ts(t["closed_at"]) or earliest, t["id"]))
+    return trades
+
+
+def _live_inputs(strategy_id, since, *, conn=None):
+    with (nullcontext(conn) if conn is not None else _db().get_db()) as conn:
+        row = conn.execute("SELECT * FROM strategies WHERE id=?", (strategy_id,)).fetchone()
+        if row is None:
+            raise ProbationError("Strategy no longer exists")
+        trades = live_trades(strategy_id, since, conn=conn)
+    coin = _home_coin(_mod("forven.policy"), strategy_id, row["symbol"])
+    contract, error = _binding(row)
+    if error:
+        contract = {}
+    return trades, coin, contract, _evidence_version(row, contract, coin, trades)
 
 
 def open_live_positions(strategy_id: str) -> int:
@@ -643,15 +700,24 @@ def live_record(strategy_id: str, rec: dict | None, cfg: dict | None = None) -> 
     cfg = cfg if cfg is not None else config()
     k = rules.settings(cfg)
     since = (rec or {}).get("entered_at")
-    trades = live_trades(strategy_id, since)
+    trades, coin, contract, version = _live_inputs(strategy_id, since)
+    sides = _allowed_sides(contract)
+    result_id = contract.get("result_id")
+    timeframe = contract.get("timeframe")
+    # Keep measurable exposure in the loss controls even when an old or mismatched
+    # execution cannot be used to earn additional size.
     live: list[float] = []
+    qualified = 0
     seen = set()
     for trade in trades:
         sd = _json(trade.get("signal_data"), {})
+        opened, closed = _parse_ts(trade["opened_at"]), _parse_ts(trade["closed_at"])
+        if not opened or not closed or closed < opened or str(trade["execution_type"]).lower() != "live":
+            continue
         # Price-only estimates cannot prove a reconciled return.
         cash = trade.get("pnl_usd") if trade.get("pnl_usd") is not None else trade.get("pnl")
         if (not _unique_trade(trade, sd, seen) or sd.get("close_incomplete")
-                or not _parse_ts(trade.get("closed_at")) or _finite(cash) is None
+                or _finite(cash) is None
                 or any((_finite(trade.get(key)) or 0) <= 0 for key in ("entry_price", "size", "leverage"))):
             continue
         if trade.get("net_pnl_pct") is not None and _finite(trade["net_pnl_pct"]) is None:
@@ -661,9 +727,15 @@ def live_record(strategy_id: str, rec: dict | None, cfg: dict | None = None) -> 
         if net is None or not entry or entry <= 0:
             continue
         value = _finite(rules.margin_return({**trade, "entry_price": entry, "pnl_usd": net}))
-        if value is not None:
-            live.append(value)
-    unresolved = len(trades) - len(live)
+        if value is None:
+            continue
+        live.append(value)
+        if (sd.get("kernel_managed") and result_id and sd.get("validation_result_id") == result_id
+                and coin and str(trade["asset"]).upper() == coin
+                and str(trade["direction"]).lower() in sides
+                and timeframe and trade["timeframe"] == timeframe):
+            qualified += 1
+    unresolved = len(trades) - qualified
     total = _finite(math.fsum(live) * 100.0) if live and not unresolved else None
     backtest, bt_info = backtest_returns(strategy_id, cfg)
     cost = _cost_stats(strategy_id, trades)
@@ -674,7 +746,8 @@ def live_record(strategy_id: str, rec: dict | None, cfg: dict | None = None) -> 
     )
     bt_dd = rules.max_drawdown(backtest) if backtest else None
     return {
-        "live_trades": len(live),
+        "evidence_version": version,
+        "live_trades": qualified,
         "closed_trades": len(trades),
         "unresolved_trades": unresolved,
         "live_return_pct": total,
@@ -807,12 +880,16 @@ def rebuild_missing_backtests(
     return started
 
 
-def admission_version(row: Any) -> str:
-    """Detect edits between entry_check and acquisition of the lifecycle writer."""
-    import hashlib
-
-    keys = ("stage_changed_at", "symbol", "timeframe", "type", "runtime_type", "params")
-    return hashlib.sha256(json.dumps([row[k] for k in keys]).encode()).hexdigest()
+def admission_version(row: Any, *, conn=None) -> str:
+    """Recompute the preflight fingerprint without running jobs or writing normalized config."""
+    policy = _mod("forven.policy")
+    coin = _home_coin(policy, row["id"], row["symbol"])
+    contract, _ = _binding(row)
+    with (nullcontext(conn) if conn is not None else _db().get_db()) as conn:
+        rows = _paper_rows(conn, row["id"], coin)
+        stored = conn.execute("SELECT value FROM kv WHERE key='forven:pipeline_thresholds'").fetchone()
+    cfg = policy._normalize_pipeline_config(json.loads(stored[0]) if stored else None)
+    return _evidence_version(row, contract, coin, rows, rules.settings(cfg))
 
 
 def entry_check(
@@ -853,11 +930,11 @@ def entry_check(
     pace, avg_trade = policy._backtest_pace(metrics)
     slow = pace is not None and pace < float(k["slow_pace_per_month"])
     coin = _home_coin(policy, strategy_id, row["symbol"])
-    try:
-        contract, execution_error = _mod("forven.strategies.execution_contract").execution_binding(dict(row))
-    except Exception as exc:  # noqa: BLE001
-        contract, execution_error = {}, str(exc)
-    sample = _paper_sample(strategy_id, since, coin, contract)
+    contract, execution_error = _binding(row)
+    with _db().get_db() as conn:
+        rows = _paper_rows(conn, strategy_id, coin)
+    version = _evidence_version(row, contract, coin, rows, k)
+    sample = _paper_sample(rows, since, contract)
     confirmation = sample["confirmation"]
     if slow:
         need, need_days = int(k["slow_confirm_trades"]), int(k["slow_confirm_days"])
@@ -1115,7 +1192,7 @@ def entry_check(
         "eligible": all(c["ok"] is True for c in checks),
         "checks": checks,
         "failing": [c for c in checks if c["ok"] is not True],
-        "version": admission_version(row),
+        "version": version,
         "slow": slow,
         "trades_per_month": None if pace is None else round(pace, 2),
         "paper_days": paper_days,
@@ -1395,7 +1472,7 @@ def set_size(strategy_id: str, size_pct: float | None, *, actor: str, confirm: s
             raise ProbationError("Full size requires graduation")
         if size > rec["size_pct"]:
             _require_measured(record)
-        _save(strategy_id, size_pct=size, size_locked=False,
+        _save(strategy_id, expected=rec, evidence_version=record["evidence_version"], size_pct=size, size_locked=False,
               history_event={"event": "ladder_resumed", "actor": actor, "size_pct": size})
         return status(strategy_id)
     size = float(size_pct)
@@ -1403,9 +1480,12 @@ def set_size(strategy_id: str, size_pct: float | None, *, actor: str, confirm: s
         raise ProbationError("Size must be between 1 and 100 percent")
     if size >= 100:
         return graduate(strategy_id, actor=actor, confirm=confirm, bypass=True)
+    version = None
     if size > rec["size_pct"]:
-        _require_measured(live_record(strategy_id, rec))
-    _save(strategy_id, size_pct=size, size_locked=True,
+        record = live_record(strategy_id, rec)
+        _require_measured(record)
+        version = record["evidence_version"]
+    _save(strategy_id, expected=rec, evidence_version=version, size_pct=size, size_locked=True,
           history_event={"event": "size_set", "actor": actor, "size_pct": size})
     _db().log_activity("info", "probation", f"{strategy_id} probation size set to {size:g}% by {actor}",
                        {"strategy_id": strategy_id, "size_pct": size})
@@ -1441,6 +1521,7 @@ def graduation_check(strategy_id: str, rec: dict, cfg: dict | None = None, recor
         why = live_evidence.breadth_reason(_mod("forven.policy").strategy_breadth(strategy_id))
         checks.append(_check("breadth", "Breadth test", why is None, why or "works on other coins"))
     return {"eligible": all(c["ok"] is True for c in checks), "checks": checks,
+            "evidence_version": record.get("evidence_version"),
             "failing": [c for c in checks if c["ok"] is not True]}
 
 
@@ -1475,7 +1556,8 @@ def graduate(
             checks=report["checks"],
         )
     bypassed = [c["key"] for c in report["failing"]]
-    _save(strategy_id, state=rules.STATE_GRADUATED, size_pct=100.0, size_locked=False, status_reason=None,
+    _save(strategy_id, expected=rec, evidence_version=report["evidence_version"],
+          state=rules.STATE_GRADUATED, size_pct=100.0, size_locked=False, status_reason=None,
           history_event={"event": "graduated", "actor": actor, "bypassed": bypassed})
     _db().log_activity("warning", "probation", f"{strategy_id} graduated from probation to full size ({actor})",
                        {"strategy_id": strategy_id, "bypassed": bypassed})
@@ -1489,7 +1571,7 @@ def pause(strategy_id: str, paused: bool, *, actor: str) -> dict[str, Any]:
     if not rec or rec["state"] not in {rules.STATE_ACTIVE, rules.STATE_PAUSED}:
         raise ProbationError(f"{strategy_id} is not in probation")
     state = rules.STATE_PAUSED if paused else rules.STATE_ACTIVE
-    _save(strategy_id, state=state, history_event={"event": "paused" if paused else "resumed", "actor": actor})
+    _save(strategy_id, expected=rec, state=state, history_event={"event": "paused" if paused else "resumed", "actor": actor})
     _db().log_activity("info", "probation", f"{strategy_id} probation entries {'paused' if paused else 'resumed'} by {actor}",
                        {"strategy_id": strategy_id})
     return status(strategy_id)
@@ -1797,8 +1879,10 @@ def _tick_one(sid: str, rec: dict, cfg: dict, k: dict, auto: dict, out: dict) ->
     if state in {rules.STATE_ACTIVE, rules.STATE_GRADUATED} and blocks_new_entries(sid):
         return
     record = live_record(sid, rec, cfg)
-    _save(sid, last_check={"at": _iso(), "live_trades": record["live_trades"],
-                           "live_return_pct": record["live_return_pct"], "triggers": record["triggers"]})
+    rec["updated_at"] = _save(sid, expected=rec, last_check={
+        "at": _iso(), "live_trades": record["live_trades"],
+        "live_return_pct": record["live_return_pct"], "triggers": record["triggers"],
+    })
     if record["triggers"]:
         reason = "; ".join(t["label"] for t in record["triggers"])
         if state == rules.STATE_GRADUATED:
@@ -1827,13 +1911,14 @@ def _tick_one(sid: str, rec: dict, cfg: dict, k: dict, auto: dict, out: dict) ->
             out["graduated"].append(sid)
             return
         elif report["eligible"] and not any(h.get("event") == "graduation_ready" for h in rec["history"][-5:]):
-            _save(sid, history_event={"event": "graduation_ready"})
+            rec["updated_at"] = _save(sid, expected=rec, history_event={"event": "graduation_ready"})
             _notify(sid, f"Ready for full size: {_label(sid)}",
                     f"{record['live_trades']} live trades inside its backtest's range. Graduate it on its page.",
                     kind="graduation_ready")
         ladder = float(k["step_size_pct"])
     if auto["auto_entry"] and not rec["size_locked"] and 100.0 > ladder > float(rec["size_pct"]):
-        _save(sid, size_pct=ladder, history_event={"event": "size_step", "actor": ACTOR, "size_pct": ladder})
+        _save(sid, expected=rec, evidence_version=record["evidence_version"], size_pct=ladder,
+              history_event={"event": "size_step", "actor": ACTOR, "size_pct": ladder})
         _notify(sid, f"Probation size up: {_label(sid)}",
                 f"{record['live_trades']} live trades inside its backtest's range: now {ladder:g}% size.",
                 kind="size_step")

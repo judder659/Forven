@@ -344,6 +344,9 @@ def test_kernel_live_open_clamped_to_go_live_ceiling(forven_db, monkeypatch):
     import forven.scanner as scanner
     from forven.strategies.paper_reconcile import ReconcileAction
 
+    from tests.live_authorization import authorize_full_size
+
+    authorize_full_size("S-NEW")
     monkeypatch.setattr("forven.exchange.risk.can_open", lambda *a, **k: (True, 0.01, "ok"))
     monkeypatch.setattr(scanner, "_get_real_account_equity", lambda: 10_000.0)
     placed = {}
@@ -440,6 +443,9 @@ def test_kernel_live_open_blocked_by_budget(forven_db, monkeypatch):
     import forven.scanner as scanner
     from forven.strategies.paper_reconcile import ReconcileAction
 
+    from tests.live_authorization import authorize_full_size
+
+    authorize_full_size("S-NEW")
     monkeypatch.setattr("forven.exchange.risk.can_open", lambda *a, **k: (True, 0.01, "ok"))
     monkeypatch.setattr(scanner, "_get_real_account_equity", lambda: 10_000.0)
     placed = {}

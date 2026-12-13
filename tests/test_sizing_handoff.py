@@ -15,6 +15,7 @@ from forven.strategies import execution_kernel as kernel
 from forven.strategies import sizing
 from forven.strategies.base import DirectionalSignals
 from forven.strategies.paper_reconcile import ReconcileAction
+from tests.live_authorization import authorize_full_size
 
 
 def _simulate(prices: list[float], signals: dict[str, list[int]], controls: dict, capital: float = 1000) -> kernel.KernelResult:
@@ -35,7 +36,11 @@ def _read_trade(strategy_id: str, lane: str) -> dict:
                                  (strategy_id, lane)).fetchone())
 
 
-def _live_capture(monkeypatch: pytest.MonkeyPatch, *, equity: float, risk_cap: float = 1.0) -> list[dict]:
+def _live_capture(
+    monkeypatch: pytest.MonkeyPatch, *, equity: float, risk_cap: float = 1.0, live_id: str | None = "SIZE",
+) -> list[dict]:
+    if live_id:
+        authorize_full_size(live_id)
     calls: list[dict] = []
     monkeypatch.setattr("forven.exchange.books.books_enabled", lambda: False)
     monkeypatch.setattr("forven.exchange.risk.can_open", lambda *a, **k: (True, .01, "ok"))
@@ -125,7 +130,7 @@ def test_sizing_formula_reaches_paper_and_live_unchanged(
     pos = {"entry_price": price, "size_fraction": fraction,
            "stop_price": price * (1 - (1 if direction == "long" else -1) * distance)}
     action = ReconcileAction("open", direction, "2026-09-08T12:00:00+00:00", position=pos)
-    calls = _live_capture(monkeypatch, equity=equity)
+    calls = _live_capture(monkeypatch, equity=equity, live_id="LIVE")
     assert scanner._kernel_open_paper_trade("PAPER", strat, deepcopy(action), sizing_equity=equity, leverage=leverage)
     assert scanner._kernel_open_live_trade("LIVE", strat, deepcopy(action), sizing_equity=equity, leverage=leverage)
     assert _read_trade("PAPER", "paper")["size"] == pytest.approx(expected_units, rel=1e-12)
@@ -321,7 +326,7 @@ def test_delayed_atr_entry_has_same_size_and_stop_in_paper_and_live(forven_db: o
     action = ReconcileAction("open", "long", "t", late_entry=True,
                              position={"entry_price": 100., "size_fraction": .25, "requested_size_fraction": .25,
                                        "atr_value": 1., "stop_price": 98.})
-    calls = _live_capture(monkeypatch, equity=1000)
+    calls = _live_capture(monkeypatch, equity=1000, live_id="LIVE")
     scanner._kernel_open_paper_trade("PAPER", strat, deepcopy(action), sizing_equity=1000, leverage=2, current_price=110.)
     scanner._kernel_open_live_trade("LIVE", strat, deepcopy(action), sizing_equity=1000, leverage=2, current_price=110.)
     paper = _read_trade("PAPER", "paper")
@@ -367,7 +372,7 @@ def test_pending_entries_are_allocated_by_the_real_scanner(forven_db: object, mo
     monkeypatch.setattr(scanner, "get_now", lambda: (index[-1] + pd.Timedelta(hours=1, seconds=5)).to_pydatetime())
     monkeypatch.setattr(scanner, "_fill_now_mark", lambda *a: 100.)
     monkeypatch.setattr(backtest, "run_strategy_execution", lambda *a, **k: deepcopy(result))
-    _live_capture(monkeypatch, equity=10000)
+    _live_capture(monkeypatch, equity=10000, live_id=None)
     strat = {"asset": "ETH", "type": "rsi_momentum", "timeframe": "1h", "stage": "paper",
              "params": {"execution_profile": controls, "trade_mode": "both", "leverage": 1}}
     messages = scanner.manage_positions_via_kernel("SIZE", strat)
@@ -394,7 +399,7 @@ def test_pending_close_profit_reaches_the_next_entry_size(forven_db: object, mon
     result = kernel.simulate(frame, signals, 210, 1, regimes=None, round_trip_drag=0, trade_mode="long_only",
                              allowed_modes=("long",), ec=controls, initial_capital=10000)
     kv_set("forven:settings", {"backtest_fee_bps": 0, "backtest_slippage_bps": 0, "backtest_include_funding": False})
-    _live_capture(monkeypatch, equity=10000)
+    _live_capture(monkeypatch, equity=10000, live_id=None)
     assert scanner._kernel_open_paper_trade("SIZE", strat,
                                             ReconcileAction("open", "long", str(index[218]), position=result.open_positions["long"]),
                                             sizing_equity=10000, leverage=1)
@@ -472,7 +477,7 @@ def test_real_backtest_contract_reaches_exchange_order_builder(
     assert scanner._get_paper_strategy_equity(sid) == 25000
 
     real_execute = scanner._execute_direct
-    _live_capture(monkeypatch, equity=25000)
+    _live_capture(monkeypatch, equity=25000, live_id=sid)
     monkeypatch.setattr(scanner, "_execute_direct", real_execute)
     monkeypatch.setattr(scanner, "_resolve_trade_vault_address", lambda *a, **k: None)
     monkeypatch.setattr(scanner, "_resolve_hyperliquid_testnet", lambda: True)
@@ -524,6 +529,7 @@ def test_real_backtest_contract_reaches_exchange_order_builder(
     assert filled["leverage"] == leverage
     sd = json.loads(filled["signal_data"])
     assert sd["validation_result_id"] == "sizing-original"
+    assert filled["timeframe"] == contract["timeframe"]
     assert sd["sizing_margin_usd"] == pytest.approx(rounded * price / leverage)
     assert sd["exchange_leverage"] == 2
     assert sd["exchange_margin_usd"] == pytest.approx(rounded * price / 2)

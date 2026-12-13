@@ -18,6 +18,12 @@ import pytest
 # ─── HyperLiquid: per-status error extraction + fail-closed placers (HL-1/HL-3) ──
 
 def _patch_hl(monkeypatch, hl, exchange):
+    from forven.exchange import liquidity
+
+    # Give the real liquidity check a deterministic market for the simulated fills.
+    monkeypatch.setattr(liquidity, "fetch_asset_ctx", lambda asset: {"dayNtlVlm": 100_000_000, "markPx": 100.0})
+    monkeypatch.setattr(liquidity, "fetch_l2_book", lambda asset: (
+        [{"px": 99.99, "sz": 100_000}], [{"px": 100.01, "sz": 100_000}]))
     monkeypatch.setattr("forven.sim.clock.is_sim_active", lambda: False)
     monkeypatch.setattr(hl, "_assert_execution_allowed", lambda testnet, **_kw: None)
     monkeypatch.setattr(hl, "_exchange_for_trading", lambda testnet=True, vault_address=None: (exchange, object(), "0xabc"))
@@ -260,6 +266,9 @@ def test_kernel_open_live_reports_open_failure(monkeypatch, forven_db):
     import forven.exchange.risk as risk
     from forven.exchange import books
 
+    from tests.live_authorization import authorize_full_size
+
+    authorize_full_size("strat")
     monkeypatch.setattr(books, "books_enabled", lambda settings=None: False)
     monkeypatch.setattr(risk, "can_open", lambda *a, **k: (True, 0.01, "ok"))
     monkeypatch.setattr(sc, "_open_trade_db", lambda *a, **k: "T1")

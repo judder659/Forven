@@ -1700,6 +1700,14 @@ def _transition_stage_impl(
         if normalized_target not in VALID_TRANSITIONS.get(current_stage, set()):
             raise ValueError(f"Invalid transition: {current_stage} -> {normalized_target}")
 
+        if probation_entry and (
+            current_stage != "paper" or not isinstance(probation_context, dict)
+            or not probation_context.get("version") or not isinstance(probation_context.get("bypassed"), list)
+        ):
+            return _record_blocked_transition(
+                "Probation requires a current paper eligibility check.", "stale_validation"
+            )
+
         # PROBATION-ONLY: paper reaches live through live probation
         # (forven.probation: probation_entry=True). Anything else asking for
         # paper -> live (the paper graduation job, agents, fitness, a plain stage
@@ -1906,7 +1914,7 @@ def _transition_stage_impl(
                 # PROBATION-CAP-1: a probation entrant trades at its start size.
                 start_size = float(probation_rules.settings(load_pipeline_config())["start_size_pct"]) if probation_entry else 0.0
                 _admit_weight = start_size / 100.0 if probation_entry else None
-                if probation_entry and probation_context and probation_context["size"] != start_size:
+                if probation_entry and probation_context.get("size") != start_size:
                     return _record_blocked_transition("Probation size changed. Refresh eligibility.", "stale_validation")
                 _admit_refusal = go_live_refusal(conn, strategy_id, candidate_weight=_admit_weight)
             except Exception as exc:
@@ -2084,8 +2092,7 @@ def _transition_stage_impl(
         # duplicate or contradictory transitions; the last writer silently wins.
         conn.execute("BEGIN IMMEDIATE")
         commit_row = conn.execute(
-            "SELECT stage, status, stage_changed_at, display_id, owner, params, symbol, timeframe, type, runtime_type "
-            "FROM strategies WHERE id = ?",
+            "SELECT * FROM strategies WHERE id = ?",
             (strategy_id,),
         ).fetchone()
         commit_stage = (
@@ -2139,11 +2146,27 @@ def _transition_stage_impl(
                 "stale_validation",
             )
 
-        if probation_entry and probation_context:
+        if probation_entry:
             from forven.probation import admission_version
 
-            if admission_version(commit_row) != probation_context["version"]:
+            try:
+                current_version = admission_version(commit_row, conn=conn)
+            except Exception as exc:
+                log.warning("Cannot recheck admission evidence for %s: %s", strategy_id, exc)
+                return _record_blocked_transition("Cannot verify probation evidence.", "stale_validation")
+            if current_version != probation_context["version"]:
                 return _record_blocked_transition("Probation evidence changed. Refresh eligibility.", "stale_validation")
+
+        # Another strategy may have taken the remaining wallet capacity after preflight.
+        # This check reads local wallet snapshots only. Serialize it with the new allocation.
+        if normalized_target == "live_graduated" and current_stage not in {"live_graduated", "deployed"}:
+            try:
+                refusal = go_live_refusal(conn, strategy_id, candidate_weight=_admit_weight)
+            except Exception as exc:
+                log.warning("Cannot recheck live allocation for %s: %s", strategy_id, exc)
+                refusal = "Unable to verify remaining wallet capacity"
+            if refusal:
+                return _record_blocked_transition(f"Live admission: {refusal}", "live_admission")
 
         execution_validation = None
         if normalized_target == "paper":
@@ -2361,7 +2384,7 @@ def _transition_stage_impl(
             if probation_entry:
                 record_admission(
                     conn, strategy_id, actor=actor, entered_at=now, probation=True,
-                    size=start_size, bypassed=(probation_context or {}).get("bypassed", []),
+                    size=start_size, bypassed=probation_context["bypassed"],
                 )
             elif force and actor.lower() in {"api", "manual", "user", "ui"}:
                 record_admission(conn, strategy_id, actor=actor, entered_at=now, probation=False,

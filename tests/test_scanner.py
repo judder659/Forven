@@ -1915,7 +1915,7 @@ def test_manage_positions_bypasses_stage_and_risk_gates_in_paper_test(monkeypatc
     )
 
     assert opened["strategy_id"] == "S-BYPASS"
-    assert opened["execution_type"] == "live"
+    assert opened["execution_type"] == "paper_challenger"
     assert opened["risk_pct"] > 0
     assert any("OPENED long BTC" in action for action in actions)
 

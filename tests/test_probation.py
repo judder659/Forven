@@ -155,8 +155,8 @@ def _trade(sid, *, execution_type="paper", kernel=True, status="CLOSED", pnl_usd
         n = conn.execute("SELECT COUNT(*) AS n FROM trades").fetchone()["n"]
         conn.execute(
             "INSERT INTO trades (id, strategy, strategy_id, asset, direction, entry_price, exit_price, size, leverage, "
-            "pnl_usd, pnl_pct, status, execution_type, signal_data, opened_at, closed_at) "
-            "VALUES (?, ?, ?, 'BTC', 'long', 100, 101, 1, 1, ?, 0.01, ?, ?, ?, ?, ?)",
+            "pnl_usd, pnl_pct, status, execution_type, signal_data, opened_at, closed_at, timeframe) "
+            "VALUES (?, ?, ?, 'BTC', 'long', 100, 101, 1, 1, ?, 0.01, ?, ?, ?, ?, ?, '4h')",
             (tid or f"T{n}", sid, sid, pnl_usd, status, execution_type, json.dumps(sd),
              opened.isoformat(),
              None if status == "OPEN" else (opened + timedelta(seconds=1)).isoformat()),
@@ -1483,3 +1483,40 @@ def test_extra_unreconciled_live_trade_blocks_increases(ready_to_graduate, defec
     assert live["live_trades"] == 10 and live["unresolved_trades"] == 1
     assert live["live_return_pct"] is None
     _assert_increases_blocked()
+
+
+def test_live_evidence_corrected_during_graduation(ready_to_graduate, monkeypatch):
+    check = probation.graduation_check
+
+    def correct_after_check(*args, **kwargs):
+        report = check(*args, **kwargs)
+        assert report["eligible"]
+        with get_db() as conn:
+            conn.execute("UPDATE trades SET pnl_usd=NULL WHERE execution_type='live'")
+        return report
+
+    monkeypatch.setattr(probation, "graduation_check", correct_after_check)
+    with pytest.raises(probation.ProbationError, match="evidence changed"):
+        probation.graduate("S1", actor="api", confirm="GO LIVE")
+    assert probation.order_scale("S1")[0] == 0.25
+    assert probation.get_record("S1")["state"] == rules.STATE_ACTIVE
+
+
+def test_missing_live_timeframe_requires_reconciliation(ready_to_graduate):
+    with get_db() as conn:
+        conn.execute("UPDATE trades SET timeframe=NULL WHERE execution_type='live'")
+    assert probation.status("S1")["live"]["unresolved_trades"] == 10
+    _assert_increases_blocked()
+    probation.set_size("S1", 10, actor="api")
+    assert probation.order_scale("S1")[0] == 0.1
+
+
+def test_unverified_timeframe_cannot_hide_measured_losses(env):
+    _in_probation(env, trades=6, pnl=-3.0)
+    with get_db() as conn:
+        conn.execute("UPDATE trades SET timeframe=NULL WHERE execution_type='live'")
+    report = probation.status("S1")["live"]
+    assert report["live_trades"] == 0 and report["live_return_pct"] is None
+    assert report["losing_streak"] == 6
+    assert report["triggers"]
+    assert probation.tick()["demoting"] == ["S1"]
