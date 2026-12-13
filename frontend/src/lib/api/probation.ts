@@ -64,7 +64,9 @@ export interface ProbationRecord {
 
 export interface ProbationLiveRecord {
 	live_trades: number;
-	live_return_pct: number;
+	live_return_pct: number | null;
+	closed_trades?: number | null;
+	unresolved_trades?: number | null;
 	live_drawdown_pct: number;
 	drawdown_limit_pct: number | null;
 	losing_streak: number;
@@ -76,6 +78,9 @@ export interface ProbationLiveRecord {
 }
 
 export interface ProbationEntryReport {
+	home_coin?: string;
+	paper_return_pct?: number | null;
+	unresolved_trades?: number;
 	eligible: boolean;
 	checks: ProbationCheck[];
 	failing: ProbationCheck[];
@@ -96,6 +101,7 @@ export interface ProbationSkip {
 }
 
 export interface ProbationStatus {
+	entry_block?: string | null;
 	strategy_id: string;
 	stage: string;
 	record: ProbationRecord | null;
@@ -122,7 +128,9 @@ export interface ProbationOverviewRow {
 	size_locked: boolean;
 	entered_at: string | null;
 	live_trades: number;
-	live_return_pct: number;
+	live_return_pct: number | null;
+	closed_trades?: number | null;
+	unresolved_trades?: number | null;
 	triggers: ProbationTrigger[];
 	next_step: ProbationNextStep | null;
 	/** failed: demotion recommended; ready: waits for GO LIVE; step: earned the next size by hand;
@@ -132,6 +140,10 @@ export interface ProbationOverviewRow {
 }
 
 export interface ProbationReadyRow {
+	home_coin?: string;
+	need_trades?: number;
+	need_days?: number;
+	paper_return_pct?: number | null;
 	strategy_id: string;
 	display_id: string;
 	name: string;

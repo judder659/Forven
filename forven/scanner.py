@@ -5537,11 +5537,10 @@ def manage_positions(
             if execution_type == "live":
                 from forven import probation as _probation
 
-                _probation_block = _probation.blocks_new_entries(strat_id)
+                _probation_block, _p_scale, _probation_meta_legacy = _probation.entry_permission(strat_id)
                 if _probation_block:
                     actions.append(f"SKIPPED {strat['asset']} live — {_probation_block}")
                     return actions
-                _p_scale, _probation_meta_legacy = _probation.order_scale(strat_id)
                 if _probation_meta_legacy is not None:
                     _full_size = size
                     _size_fraction = _size_fraction * _p_scale
@@ -7839,10 +7838,9 @@ def _kernel_open_live_trade(strat_id: str, strat: dict, action, *, sizing_equity
     # loss at the stop stays inside the per-trade risk cap).
     from forven import probation as _probation
 
-    _probation_block = _probation.blocks_new_entries(strat_id)
+    _probation_block, probation_scale, probation_meta = _probation.entry_permission(strat_id)
     if _probation_block:
         return f"SKIPPED {asset} live — {_probation_block}"
-    probation_scale, probation_meta = _probation.order_scale(strat_id)
     full_units = _sizing.position_units(equity=float(sizing_equity), size_fraction=size_fraction, leverage=leverage, entry_price=ref_price)
     if probation_meta is not None:
         size_fraction = size_fraction * probation_scale

@@ -98,6 +98,14 @@ python -m forven auth status
 
 - [ ] In the UI, review Settings for provider auth, exchange settings, API keys, notifications, and pipeline settings
 
+### Verify the trading mode before starting
+
+- [ ] Keep execution in paper mode with automatic entry and automatic graduation off. Enabling automatic entry also enables size steps. Enabled actions can happen without another confirmation.
+- [ ] Check the strategy page for the home market, verified trades, required days, target size and blocking reasons. The separate 20-trade, 30-day sequential assessment does not set probation entry requirements.
+- [ ] Treat probation as live trading from the first order. Defaults require five matching home-market trades with no minimum days, or two over 21 days below three backtest trades per month, plus a nonnegative net result and the remaining checks.
+- [ ] Confirm the configured ladder. Defaults target 25% at entry, 50% after five measured live trades and graduation review after ten. Reconcile unresolved trades before increasing size.
+- [ ] On upgrade, back up the database and settings. Review any missing or stale live authorization against recorded approvals. Keep new entries blocked during review and preserve management of existing positions. Never reconstruct approval from a live stage alone.
+
 ## 6. Perform a basic smoke test
 
 - [ ] Open `/data` and confirm datasets or ingestion status load

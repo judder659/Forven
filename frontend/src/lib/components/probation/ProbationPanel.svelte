@@ -89,6 +89,8 @@
 	$: failing = (entry?.failing ?? []) as ProbationCheck[];
 	$: hardFailing = failing.filter((c) => c.bypassable === false);
 	$: gradFailing = (status?.graduation?.failing ?? []) as ProbationCheck[];
+	$: gradBlocked = Boolean(status?.entry_block) || gradFailing.some((check) => check.bypassable === false);
+	$: automationSummary = `Automatic entry and size steps ${status?.automation?.auto_entry ? 'on' : 'off'}. Automatic graduation ${status?.automation?.auto_graduate ? 'on' : 'off'}. Enabled actions run without another confirmation.`;
 	$: lastEvent = record?.history?.length ? record.history[record.history.length - 1] : null;
 
 	function pct(value: number | null | undefined, digits = 2, signed = false): string {
@@ -103,6 +105,9 @@
 	}
 </script>
 
+{#if status?.entry_block}
+	<div role="status" class="mt-2 text-xs text-amber-200">New entries blocked. {status.entry_block}</div>
+{/if}
 {#if loadError}
 	<div class="mt-2 rounded border border-sc-line bg-sc-panel px-3 py-2 text-[11px] text-sc-ink3" data-testid="probation-panel-error">Probation status unavailable: {loadError}</div>
 {:else if status && inProbation && record}
@@ -127,9 +132,13 @@
 		</div>
 
 		{#if live}
+			<div class="text-xs text-sc-ink2">{automationSummary}</div>
+			{#if live.unresolved_trades}
+				<div class="text-xs text-amber-200" role="status">{live.unresolved_trades} of {live.closed_trades} closed trades need reconciliation. Size increases and graduation are blocked.</div>
+			{/if}
 			<div class="grid gap-1">
 				<div class="flex flex-wrap items-baseline justify-between gap-2 text-[12px] text-sc-ink2">
-					<span><span class="font-plex-mono text-sc-ink">{live.live_trades}</span> of {graduateAt} live trades to full size</span>
+					<span><span class="font-plex-mono text-sc-ink">{live.live_trades}</span> of {graduateAt} measured live trades for graduation review</span>
 					{#if status.next_step}
 						<span>Next: {Math.round(status.next_step.size_pct)}% at {status.next_step.at_trades} trades</span>
 					{/if}
@@ -139,7 +148,7 @@
 				</div>
 			</div>
 			<div class="grid grid-cols-2 gap-x-4 gap-y-1 text-[12px] sm:grid-cols-4">
-				<div><span class="text-sc-ink3">Live result</span><div class="font-plex-mono {live.live_return_pct < 0 ? 'text-red-300' : 'text-sc-ink'}">{pct(live.live_return_pct, 2, true)}</div></div>
+				<div><span class="text-sc-ink3">Live result</span><div class="font-plex-mono {(live.live_return_pct ?? 0) < 0 ? 'text-red-300' : 'text-sc-ink'}">{live.live_return_pct == null ? 'Unknown' : pct(live.live_return_pct, 2, true)}</div></div>
 				<div><span class="text-sc-ink3">Drawdown / limit</span><div class="font-plex-mono text-sc-ink">{pct(live.live_drawdown_pct)} / {pct(live.drawdown_limit_pct)}</div></div>
 				<div><span class="text-sc-ink3">Losing streak / limit</span><div class="font-plex-mono text-sc-ink">{live.losing_streak} / {live.losing_streak_limit ?? '—'}</div></div>
 				<div><span class="text-sc-ink3">Open positions</span><div class="font-plex-mono text-sc-ink">{status.open_positions ?? 0}</div></div>
@@ -184,9 +193,9 @@
 				{/if}
 				<button type="button" class="rounded border border-sc-line px-2.5 py-1 text-[12px] text-sc-ink2 hover:bg-sc-raise" disabled={busy}
 					on:click={() => run(() => pauseProbation(strategyId, record?.state !== 'paused'))}>{record.state === 'paused' ? 'Resume entries' : 'Pause entries'}</button>
-				<button type="button" class="rounded border border-emerald-600/60 bg-emerald-600/15 px-2.5 py-1 text-[12px] text-emerald-100 hover:bg-emerald-600/25" disabled={busy}
+				<button type="button" class="rounded border border-emerald-600/60 bg-emerald-600/15 px-2.5 py-1 text-[12px] text-emerald-100 hover:bg-emerald-600/25" disabled={busy || gradBlocked}
 					title={gradFailing.length ? gradFailing.map((c) => `${c.label}: ${c.detail}`).join('\n') : 'All graduation checks pass'}
-					on:click={() => { actionError = null; dialog = 'graduate'; }}>Graduate to full size{gradFailing.length ? ' (override)' : ''}</button>
+					on:click={() => { actionError = null; dialog = 'graduate'; }}>Graduate to full size{gradBlocked ? ' (blocked)' : gradFailing.length ? ' (override)' : ''}</button>
 				<button type="button" class="rounded border border-red-700 bg-red-900/30 px-2.5 py-1 text-[12px] text-red-100 hover:bg-red-900/50" disabled={busy}
 					on:click={() => { actionError = null; dialog = 'demote'; }}>Demote to paper</button>
 			</div>
@@ -214,8 +223,16 @@
 				title={hardFailing.length ? hardFailing.map((c) => `${c.label}: ${c.detail}`).join('\n') : ''}
 				data-testid="probation-start"
 				on:click={() => { actionError = null; dialog = 'start'; }}
-			>{entry.eligible ? 'Start probation' : 'Start probation (override)'}</button>
+			>{entry.eligible ? 'Start probation' : hardFailing.length ? 'Start probation (blocked)' : 'Start probation (override)'}</button>
 		</div>
+		<p class="text-xs text-sc-ink2">
+			{entry.home_coin ?? 'Home market'} · {entry.confirmation.matched}/{entry.need_trades ?? '—'} verified trades
+			{#if entry.need_days} · {entry.paper_days}/{entry.need_days} days{/if}
+			· Net return {entry.paper_return_pct == null ? 'unknown' : pct(entry.paper_return_pct, 2, true)}. {automationSummary}
+		</p>
+		{#each hardFailing as block (block.key)}
+			<div class="text-xs text-amber-200">{block.label} — {block.detail}</div>
+		{/each}
 		{#if showChecks}
 			<div class="grid gap-0.5 text-[11px]">
 				{#each entry.checks as check (check.key)}
@@ -236,7 +253,7 @@
 		title="Start live probation?"
 		phrase={PROBATION_CONFIRM_PHRASE}
 		confirmLabel="Start probation"
-		message={`This strategy will trade live with real money at ${ladder?.start_size_pct ?? 25}% of normal size, stepping up as live trades confirm the backtest. It is demoted to paper if live results fall outside what the backtest predicted.`}
+		message={`Probation uses real money on ${entry.home_coin ?? 'the home market'} at a target of ${ladder?.start_size_pct ?? 25}% of normal size. Verified paper trades ${entry.confirmation.matched}/${entry.need_trades ?? '—'}. Minimum days ${entry.need_days ?? 0}. ${automationSummary}`}
 		bypassing={failing}
 		notes={entry.notes}
 		askReason={failing.length > 0}

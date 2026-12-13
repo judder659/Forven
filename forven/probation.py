@@ -18,8 +18,8 @@ watchdog, and gives every automatic move a manual twin:
   live positions, so the stage change waits for it while no new entries are taken.
 * **Pause entries**: stays in probation, takes no new trades.
 
-The scanner reads ``order_scale`` for every live order: probation strategies
-trade at their size, everything else at 1.0.
+The scanner reads entry_permission once per new live order. Missing or
+inconsistent authorization blocks new exposure without interrupting exits.
 
 First-party modules are imported by name (importlib) so the scanner can import
 this module without pulling it into the import cycle
@@ -33,6 +33,7 @@ import json
 import logging
 import math
 import time
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from typing import Any
 
@@ -45,7 +46,7 @@ READY_KV_KEY = "forven:probation:ready"
 # Bump when entry_check's checks or their sizing change, so a ready list written
 # by older code is recomputed instead of shown (after #246 a pre-restart list
 # still sized every strategy at full size and read "no room live").
-READY_FORMAT = 5
+READY_FORMAT = 6
 # A list older than this is recomputed on read (the watchdog writes it hourly).
 READY_MAX_AGE_SECONDS = 2 * 3600
 # Held-back tests the hourly watchdog may start per run for strategies that pass
@@ -194,10 +195,12 @@ def list_records(states: frozenset[str] | set[str] | None = None) -> list[dict[s
     return [r for r in out if r and (states is None or r["state"] in states)]
 
 
-def _save(strategy_id: str, **fields) -> None:
+def _save(strategy_id: str, *, conn: Any = None, **fields) -> None:
     """Insert or update the record; ``history_event`` appends to its history."""
     event = fields.pop("history_event", None)
-    with _db().get_db() as conn:
+    with (nullcontext(conn) if conn is not None else _db().get_db()) as conn:
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE")
         row = conn.execute("SELECT * FROM strategy_probation WHERE strategy_id = ?", (strategy_id,)).fetchone()
         current = _row_to_record(row) or {
             "state": rules.STATE_ACTIVE, "size_pct": 100.0, "size_locked": False, "entered_at": None,
@@ -240,36 +243,59 @@ def _save(strategy_id: str, **fields) -> None:
 # --- what the scanner asks ------------------------------------------------------
 
 
-def order_scale(strategy_id: str) -> tuple[float, dict[str, Any] | None]:
-    """(size multiplier, probation meta) for a live order of ``strategy_id``.
+def record_admission(conn: Any, strategy_id: str, *, actor: str, entered_at: str,
+                     size: float, bypassed: list[str], probation: bool) -> None:
+    """Use the lifecycle writer so the stage and sizing authorization commit together."""
+    if not conn.in_transaction or not math.isfinite(size) or not 0 < size <= 100:
+        raise ProbationError("Invalid admission transaction or size")
+    _save(
+        strategy_id, conn=conn, state=rules.STATE_ACTIVE if probation else rules.STATE_GRADUATED,
+        size_pct=size, size_locked=False, entered_at=entered_at, entered_by=actor,
+        bypassed=bypassed, status_reason=None, last_check={},
+        history_event={"event": "started" if probation else "full_size_authorized",
+                       "actor": actor, "size_pct": size, "bypassed": bypassed},
+    )
 
-    1.0 and None for a strategy not in probation. On a read failure the start
-    size is returned: shrinking a full-live order by mistake costs less than
-    sending a probation strategy's order at full size.
-    """
+
+def entry_permission(strategy_id: str) -> tuple[str | None, float, dict[str, Any] | None]:
+    """One snapshot for new orders only. Never infer authorization from an absent row."""
     try:
-        rec = get_record(strategy_id)
-    except Exception as exc:  # noqa: BLE001 — fail towards the smaller order
-        log.warning("Probation record unreadable for %s (%s); sizing at the start size", strategy_id, exc)
-        start = float(rules.DEFAULTS["start_size_pct"])
-        return start / 100.0, {"size_pct": start, "state": "unknown"}
-    if not rec or not rec["in_probation"]:
-        return 1.0, None
-    size = max(0.0, min(100.0, float(rec["size_pct"] or 0.0)))
-    return size / 100.0, {"size_pct": size, "state": rec["state"]}
+        with _db().get_db() as conn:
+            row = conn.execute(
+                "SELECT s.stage, s.stage_changed_at, p.* FROM strategies s "
+                "LEFT JOIN strategy_probation p ON p.strategy_id=s.id WHERE s.id=?", (strategy_id,),
+            ).fetchone()
+        if not row or row["stage"] not in {"live_graduated", "deployed", "live"}:
+            return "Strategy is no longer live", 0.0, None
+        rec = _row_to_record(row)
+        if rec and rec["state"] in rules.NO_NEW_ENTRIES:
+            why = "probation entries paused" if rec["state"] == rules.STATE_PAUSED else "probation demotion pending (no new entries)"
+            return why, 0.0, None
+        started = _parse_ts(row["entered_at"])
+        changed = _parse_ts(row["stage_changed_at"])
+        if not started or not changed or started < changed or started > _now():
+            return "Missing or stale live authorization. Review the lifecycle history.", 0.0, None
+        size = float(row["size_pct"])
+        if rec and rec["state"] == rules.STATE_ACTIVE and 0 < size < 100:
+            return None, size / 100.0, {"size_pct": size, "state": rec["state"]}
+        if rec and rec["state"] == rules.STATE_GRADUATED and size == 100:
+            for event in reversed(rec["history"]):
+                at = _parse_ts(event.get("at"))
+                if at and at >= started and event.get("event") in {"graduated", "full_size_authorized"}:
+                    return None, 1.0, None
+        return "Unverified live authorization. Review the lifecycle history.", 0.0, None
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Cannot verify entry permission for %s: %s", strategy_id, exc)
+        return "Cannot verify live authorization", 0.0, None
+
+
+def order_scale(strategy_id: str) -> tuple[float, dict[str, Any] | None]:
+    _, scale, meta = entry_permission(strategy_id)
+    return scale, meta
 
 
 def blocks_new_entries(strategy_id: str) -> str | None:
-    """Why a probation strategy takes no new entries now (paused or being demoted), else None."""
-    try:
-        rec = get_record(strategy_id)
-    except Exception:  # noqa: BLE001 — sizing still applies; a read error is not a pause
-        return None
-    if rec and rec["state"] in rules.NO_NEW_ENTRIES:
-        if rec["state"] == rules.STATE_PAUSED:
-            return "probation entries paused"
-        return "probation demotion pending (no new entries)"
-    return None
+    return entry_permission(strategy_id)[0]
 
 
 def record_skip(strategy_id: str, asset: str, reason: str) -> None:
@@ -295,32 +321,65 @@ def _stage(row) -> str:
     return str((row["stage"] if row else None) or (row["status"] if row else "") or "").strip().lower()
 
 
-def paper_confirmation(strategy_id: str, since: str | None) -> dict[str, Any]:
-    """Closed paper trades since ``since`` that are the backtest engine's own replay.
+def _finite(value: object) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
 
-    A paper trade "matches its backtest" when the kernel (the backtest engine
-    run forward) opened and closed it and its P&L is recorded on the backtest's
-    basis (``kernel_managed`` + ``pnl_is_equity_fraction``, not a partial close).
-    """
-    params: list[object] = [strategy_id]
-    where = ""
-    if since:
-        where = " AND datetime(closed_at) >= datetime(?)"
-        params.append(since)
+
+def _unique_trade(row: dict, sd: dict, seen: set) -> bool:
+    # A retried kernel entry may have a different local trade ID.
+    identity = sd.get("kernel_entry_time") or row.get("id")
+    key = (row.get("asset"), row.get("direction"), str(identity))
+    if not identity or key in seen:
+        return False
+    seen.add(key)
+    return True
+
+
+def _paper_sample(strategy_id: str, since: str | None, coin: str, contract: dict) -> dict:
+    """One matched home-market sample for confirmation, cost coverage and net return."""
+    mode = contract.get("trade_mode")
+    sides = {"long_only": {"long"}, "short_only": {"short"}, "both": {"long", "short"}}.get(mode, set())
+    result_id = contract.get("result_id")
+    started = _parse_ts(since)
     with _db().get_db() as conn:
         rows = conn.execute(
-            "SELECT signal_data FROM trades WHERE COALESCE(NULLIF(strategy_id, ''), strategy) = ? "
-            "AND status = 'CLOSED' AND LOWER(COALESCE(execution_type, '')) LIKE 'paper%'" + where,
-            tuple(params),
+            "SELECT * FROM trades WHERE COALESCE(NULLIF(strategy_id, ''), strategy) = ? "
+            "AND status = 'CLOSED' AND LOWER(execution_type) LIKE 'paper%' AND UPPER(asset) = ? "
+            "ORDER BY closed_at, id", (strategy_id, coin),
         ).fetchall()
-    matched = mismatched = 0
-    for row in rows:
+    matched, rejected, unresolved = [], 0, 0
+    seen = set()
+    for raw in rows:
+        row = dict(raw)
         sd = _json(row["signal_data"], {})
-        if sd.get("kernel_managed") and sd.get("pnl_is_equity_fraction") and not sd.get("close_incomplete"):
-            matched += 1
-        else:
-            mismatched += 1
-    return {"matched": matched, "mismatched": mismatched, "closed": len(rows)}
+        opened = _parse_ts(row["opened_at"])
+        closed = _parse_ts(row["closed_at"])
+        if not started or not opened or opened < started:
+            continue
+        if (not sd.get("kernel_managed") or not sd.get("pnl_is_equity_fraction")
+                or str(row["direction"]).lower() not in sides
+                or (row["timeframe"] and row["timeframe"] != contract.get("timeframe"))
+                or not result_id or sd.get("validation_result_id") != result_id):
+            rejected += 1
+            continue
+        value = _finite(row["net_pnl_pct"] if row["net_pnl_pct"] is not None else row["pnl_pct"])
+        if (not closed or closed < opened or sd.get("close_incomplete") or value is None
+                or not _unique_trade(row, sd, seen)):
+            unresolved += 1
+            continue
+        row["net"] = value
+        row["entry"] = row["fill_entry_price"] if row["fill_entry_price"] is not None else row["entry_price"]
+        row["exit"] = row["fill_exit_price"] if row["fill_exit_price"] is not None else row["exit_price"]
+        matched.append(row)
+    result = _finite((math.prod(max(0.0, 1.0 + r["net"]) for r in matched) - 1.0) * 100.0)
+    return {"rows": matched, "return_pct": result if matched and not unresolved else None,
+            "unresolved": unresolved,
+            "confirmation": {"matched": len(matched), "mismatched": rejected + unresolved,
+                             "closed": len(matched) + rejected + unresolved}}
 
 
 def live_trades(strategy_id: str, since: str | None) -> list[dict[str, Any]]:
@@ -330,9 +389,11 @@ def live_trades(strategy_id: str, since: str | None) -> list[dict[str, Any]]:
     if since:
         where = " AND datetime(COALESCE(opened_at, created_at)) >= datetime(?)"
         params.append(since)
+    net_sql = _mod("forven.trade_accounting").net_pnl_sql()
     with _db().get_db() as conn:
         rows = conn.execute(
-            "SELECT * FROM trades WHERE COALESCE(NULLIF(strategy_id, ''), strategy) = ? AND status = 'CLOSED' "
+            f"SELECT *, ({net_sql}) AS measured_net FROM trades "
+            "WHERE COALESCE(NULLIF(strategy_id, ''), strategy) = ? AND status = 'CLOSED' "
             "AND LOWER(COALESCE(execution_type, 'live')) LIKE 'live%'" + where
             + " ORDER BY datetime(COALESCE(closed_at, opened_at))",
             tuple(params),
@@ -583,7 +644,27 @@ def live_record(strategy_id: str, rec: dict | None, cfg: dict | None = None) -> 
     k = rules.settings(cfg)
     since = (rec or {}).get("entered_at")
     trades = live_trades(strategy_id, since)
-    live = [r for r in (rules.margin_return(t) for t in trades) if r is not None]
+    live: list[float] = []
+    seen = set()
+    for trade in trades:
+        sd = _json(trade.get("signal_data"), {})
+        # Price-only estimates cannot prove a reconciled return.
+        cash = trade.get("pnl_usd") if trade.get("pnl_usd") is not None else trade.get("pnl")
+        if (not _unique_trade(trade, sd, seen) or sd.get("close_incomplete")
+                or not _parse_ts(trade.get("closed_at")) or _finite(cash) is None
+                or any((_finite(trade.get(key)) or 0) <= 0 for key in ("entry_price", "size", "leverage"))):
+            continue
+        if trade.get("net_pnl_pct") is not None and _finite(trade["net_pnl_pct"]) is None:
+            continue
+        net = _finite(trade.get("measured_net", cash))
+        entry = _finite(trade.get("fill_entry_price") or trade.get("entry_price"))
+        if net is None or not entry or entry <= 0:
+            continue
+        value = _finite(rules.margin_return({**trade, "entry_price": entry, "pnl_usd": net}))
+        if value is not None:
+            live.append(value)
+    unresolved = len(trades) - len(live)
+    total = _finite(math.fsum(live) * 100.0) if live and not unresolved else None
     backtest, bt_info = backtest_returns(strategy_id, cfg)
     cost = _cost_stats(strategy_id, trades)
     mismatched = _mismatched_live(trades)
@@ -593,8 +674,10 @@ def live_record(strategy_id: str, rec: dict | None, cfg: dict | None = None) -> 
     )
     bt_dd = rules.max_drawdown(backtest) if backtest else None
     return {
-        "live_trades": len(trades),
-        "live_return_pct": round(sum(live) * 100.0, 3) if live else 0.0,
+        "live_trades": len(live),
+        "closed_trades": len(trades),
+        "unresolved_trades": unresolved,
+        "live_return_pct": total,
         "live_drawdown_pct": round(rules.max_drawdown(live) * 100.0, 3) if live else 0.0,
         "drawdown_limit_pct": (
             round(bt_dd * float(k["demote_drawdown_multiple"]) * 100.0, 3) if bt_dd else None
@@ -724,6 +807,14 @@ def rebuild_missing_backtests(
     return started
 
 
+def admission_version(row: Any) -> str:
+    """Detect edits between entry_check and acquisition of the lifecycle writer."""
+    import hashlib
+
+    keys = ("stage_changed_at", "symbol", "timeframe", "type", "runtime_type", "params")
+    return hashlib.sha256(json.dumps([row[k] for k in keys]).encode()).hexdigest()
+
+
 def entry_check(
     strategy_id: str,
     cfg: dict | None = None,
@@ -751,12 +842,23 @@ def entry_check(
 
     since = str(row["stage_changed_at"] or "").strip() or None
     started = _parse_ts(since)
+    if not started or started > _now():
+        checks.append(_check("paper_window", "Paper period", False, "Verify the paper start time", bypassable=False))
+    if k["start_size_pct"] >= 100 or k["step_size_pct"] >= 100:
+        checks.append(_check("probation_size", "Reduced size required", False,
+                             "Both probation sizes must be below 100%.", bypassable=False))
     paper_days = (_now() - started).days if started else 0
     ref = reference_edge(strategy_id)
     metrics = ref["metrics"] if ref["metrics"] else _json(row["metrics"], {})
     pace, avg_trade = policy._backtest_pace(metrics)
     slow = pace is not None and pace < float(k["slow_pace_per_month"])
-    confirmation = paper_confirmation(strategy_id, since)
+    coin = _home_coin(policy, strategy_id, row["symbol"])
+    try:
+        contract, execution_error = _mod("forven.strategies.execution_contract").execution_binding(dict(row))
+    except Exception as exc:  # noqa: BLE001
+        contract, execution_error = {}, str(exc)
+    sample = _paper_sample(strategy_id, since, coin, contract)
+    confirmation = sample["confirmation"]
     if slow:
         need, need_days = int(k["slow_confirm_trades"]), int(k["slow_confirm_days"])
         ok = confirmation["matched"] >= need and paper_days >= need_days
@@ -770,19 +872,18 @@ def entry_check(
         detail = f"{confirmation['matched']} of {need} paper trades match the backtest replay"
     if confirmation["mismatched"]:
         detail += f"; {confirmation['mismatched']} paper trade(s) were not the replay's own"
-    checks.append(_check("paper_confirmation", "Paper trades match the backtest", ok, detail))
-
-    paper_return: float | None = None
-    try:
-        paper = policy._check_paper_return(strategy_id)
-        extra = paper[2] if len(paper) > 2 and isinstance(paper[2], dict) else {}
-        paper_return = float(extra.get("current") or 0.0)
-        checks.append(_check(
-            "paper_breakeven", "Paper at breakeven or better", paper_return >= 0,
-            f"paper result {paper_return:+.2f}% since it entered paper",
-        ))
-    except Exception as exc:  # noqa: BLE001 — fail closed before real money
-        checks.append(_check("paper_breakeven", "Paper at breakeven or better", False, f"paper result unavailable: {exc}"))
+    checks.append(_check("paper_confirmation", f"{coin} paper trades match the backtest", ok, detail,
+                         bypassable=False))
+    paper_return = sample["return_pct"]
+    if sample["unresolved"] or (confirmation["matched"] and paper_return is None):
+        checks.append(_check("paper_breakeven", f"{coin} paper result", False,
+                             "Reconcile incomplete or duplicate paper trades", bypassable=False))
+    elif paper_return is not None:
+        checks.append(_check("paper_breakeven", f"{coin} paper at breakeven or better", paper_return >= 0,
+                             f"{coin} net result {paper_return:+.6g}%", bypassable=False))
+    elif need == 0:
+        checks.append(_check("paper_breakeven", f"{coin} paper result", False,
+                             "No verified home-market return", bypassable=False))
 
     paper_pool = _mod("forven.paper_pool")
     round_trip = float(getattr(paper_pool, "DEFAULT_ROUND_TRIP_COST", 0.0013))
@@ -793,7 +894,7 @@ def entry_check(
         coverage = paper_pool.cost_coverage(avg_trade)
     want = float(k["min_cost_coverage"])
     paper_edge = _paper_cost_coverage(
-        strategy_id, since, _home_coin(policy, strategy_id, row["symbol"]), round_trip,
+        strategy_id, since, coin, round_trip, sample_rows=sample["rows"],
     )
     min_paper = int(k["paper_edge_min_trades"])
     paper_ok = bool(
@@ -835,17 +936,11 @@ def entry_check(
             unmeasured=True if coverage is None else None,
         ))
 
-    try:
-        exec_state = _mod("forven.strategies.execution_check").execution_check(strategy_id)
-        executable = exec_state.get("executable")
-        checks.append(_check(
-            "execution_verified", "Execution settings verified", bool(executable),
-            "the strategy runs the settings its backtest validated" if executable
-            else str(exec_state.get("reason") or "execution settings are not verified"),
-            bypassable=False,
-        ))
-    except Exception as exc:  # noqa: BLE001
-        checks.append(_check("execution_verified", "Execution settings verified", False, f"unavailable: {exc}", bypassable=False))
+    checks.append(_check(
+        "execution_verified", "Execution settings verified", bool(contract.get("result_id")) and not execution_error,
+        str(execution_error or ("Verified promotion backtest" if contract.get("result_id") else "Missing backtest ID")),
+        bypassable=False,
+    ))
 
     try:
         fresh, fresh_detail = policy._check_engine_artifact_freshness(strategy_id)
@@ -1020,6 +1115,7 @@ def entry_check(
         "eligible": all(c["ok"] is True for c in checks),
         "checks": checks,
         "failing": [c for c in checks if c["ok"] is not True],
+        "version": admission_version(row),
         "slow": slow,
         "trades_per_month": None if pace is None else round(pace, 2),
         "paper_days": paper_days,
@@ -1029,6 +1125,8 @@ def entry_check(
         "notes": notes,
         "holdout_submitted": holdout_submitted,
         "paper_return_pct": paper_return,
+        "home_coin": coin,
+        "unresolved_trades": sample["unresolved"],
     }
 
 
@@ -1043,7 +1141,9 @@ def _home_coin(policy: Any, strategy_id: str, symbol: object) -> str:
     return str(symbol or "").split("/")[0].split("-")[0].upper()
 
 
-def _paper_cost_coverage(strategy_id: str, since: str | None, coin: str, round_trip_cost: float) -> dict[str, Any]:
+def _paper_cost_coverage(
+    strategy_id: str, since: str | None, coin: str, round_trip_cost: float, *, sample_rows: list | None = None,
+) -> dict[str, Any]:
     """Real paper fills on the home coin: average gross move per trade, in round-trip costs.
 
     Only the backtest replay's own trades (as paper_confirmation counts them) on
@@ -1053,19 +1153,22 @@ def _paper_cost_coverage(strategy_id: str, since: str | None, coin: str, round_t
     out: dict[str, Any] = {"trades": 0, "coverage": None, "coin": coin}
     if not coin or round_trip_cost <= 0:
         return out
-    params: list[object] = [strategy_id, coin]
-    where = ""
-    if since:
-        where = " AND datetime(closed_at) >= datetime(?)"
-        params.append(since)
-    with _db().get_db() as conn:
-        rows = conn.execute(
-            "SELECT direction, COALESCE(fill_entry_price, entry_price) AS entry, "
-            "COALESCE(fill_exit_price, exit_price) AS exit, signal_data FROM trades "
-            "WHERE COALESCE(NULLIF(strategy_id, ''), strategy) = ? AND status = 'CLOSED' "
-            "AND LOWER(COALESCE(execution_type, '')) LIKE 'paper%' AND UPPER(COALESCE(asset, '')) = ?" + where,
-            tuple(params),
-        ).fetchall()
+    if sample_rows is not None:
+        rows = sample_rows
+    else:
+        params: list[object] = [strategy_id, coin]
+        where = ""
+        if since:
+            where = " AND datetime(closed_at) >= datetime(?)"
+            params.append(since)
+        with _db().get_db() as conn:
+            rows = conn.execute(
+                "SELECT direction, COALESCE(fill_entry_price, entry_price) AS entry, "
+                "COALESCE(fill_exit_price, exit_price) AS exit, signal_data FROM trades "
+                "WHERE COALESCE(NULLIF(strategy_id, ''), strategy) = ? AND status = 'CLOSED' "
+                "AND LOWER(COALESCE(execution_type, '')) LIKE 'paper%' AND UPPER(COALESCE(asset, '')) = ?" + where,
+                tuple(params),
+            ).fetchall()
     moves: list[float] = []
     for row in rows:
         sd = _json(row["signal_data"], {})
@@ -1075,7 +1178,7 @@ def _paper_cost_coverage(strategy_id: str, since: str | None, coin: str, round_t
             entry, exit_ = float(row["entry"]), float(row["exit"])
         except (TypeError, ValueError):
             continue
-        if entry <= 0 or exit_ <= 0:
+        if not math.isfinite(entry) or not math.isfinite(exit_) or entry <= 0 or exit_ <= 0:
             continue
         sign = -1.0 if str(row["direction"] or "").lower() == "short" else 1.0
         moves.append(sign * (exit_ / entry - 1.0))
@@ -1209,8 +1312,7 @@ def start(
     An operator (any actor but the watchdog) always types ``PROBATION``. A
     failing check blocks unless ``bypass``; checks that protect the account
     itself (execution settings, room on the live account) cannot be bypassed.
-    A gauntlet strategy may skip paper with ``bypass``: it is moved to paper
-    first so its execution settings are captured.
+    The home-market confirmation and breakeven checks always apply.
     """
     cfg = cfg if cfg is not None else config()
     k = rules.settings(cfg)
@@ -1223,14 +1325,8 @@ def start(
     if row is None:
         raise ProbationError(f"Strategy {strategy_id} not found")
     brain = _mod("forven.brain")
-    if _stage(row) == "gauntlet":
-        if not (operator and bypass):
-            raise ProbationError("Probation starts from paper; skipping paper needs an operator bypass")
-        moved = brain.transition_stage(
-            strategy_id, "paper", reason=f"Skip paper into probation: {reason}".strip(), actor=actor, force=True
-        )
-        if str(moved.get("to") or "") != "paper":
-            raise ProbationError(f"Could not move to paper first: {moved.get('blocked_reason') or 'blocked'}")
+    if _stage(row) not in {"paper", "paper_trading"}:
+        raise ProbationError("Probation requires verified home-market evidence from paper")
     report = entry_check(strategy_id, cfg, submit_holdout=True)
     failing = report["failing"]
     hard = [c for c in failing if not c["bypassable"] or c["key"] == "stage"]
@@ -1243,34 +1339,23 @@ def start(
             "Not ready for probation: " + "; ".join(f"{c['label']}: {c['detail']}" for c in failing),
             checks=report["checks"],
         )
-    rec_before = get_record(strategy_id)
+    size = float(k["start_size_pct"])
+    bypassed = [c["key"] for c in failing]
     transition = brain.transition_stage(
         strategy_id,
         "live_graduated",
         reason=reason or ("Operator started probation" if operator else "Paper confirmation passed: probation"),
         actor=actor,
         probation_entry=True,
+        probation_context={"size": size, "bypassed": bypassed, "version": report["version"]},
     )
     if str(transition.get("to") or "") != "live_graduated":
         raise ProbationError(
             f"Probation blocked: {transition.get('blocked_reason') or 'the stage change was refused'}",
             checks=report["checks"],
         )
-    size = float(k["start_size_pct"])
-    bypassed = [c["key"] for c in failing]
-    _save(
-        strategy_id,
-        state=rules.STATE_ACTIVE,
-        size_pct=size,
-        size_locked=False,
-        entered_at=_iso(),
-        entered_by=actor,
-        bypassed=bypassed,
-        demotion_count=int((rec_before or {}).get("demotion_count") or 0),
-        last_demoted_at=(rec_before or {}).get("last_demoted_at"),
-        status_reason=None,
-        history_event={"event": "started", "actor": actor, "size_pct": size, "bypassed": bypassed},
-    )
+    if transition.get("reason_code") == "concurrent_idempotent":
+        return status(strategy_id, cfg)
     _db().log_activity(
         "warning", "probation",
         f"{strategy_id} started probation at {size:g}% size ({actor})"
@@ -1288,6 +1373,11 @@ def start(
     return status(strategy_id, cfg)
 
 
+def _require_measured(record: dict) -> None:
+    if record["unresolved_trades"] or record["live_return_pct"] is None or record["limits_unmeasured"]:
+        raise ProbationError("Reconcile live trades and restore backtest limits before increasing size")
+
+
 def set_size(strategy_id: str, size_pct: float | None, *, actor: str, confirm: str | None = None) -> dict[str, Any]:
     """Set a probation strategy's size by hand (it holds until changed), or None to follow the ladder again.
 
@@ -1298,8 +1388,13 @@ def set_size(strategy_id: str, size_pct: float | None, *, actor: str, confirm: s
         raise ProbationError(f"{strategy_id} is not in probation")
     if size_pct is None:
         k = knobs()
-        size = rules.ladder_size_pct(len(live_trades(strategy_id, rec["entered_at"])), k)
+        record = live_record(strategy_id, rec)
+        size = rules.ladder_size_pct(record["live_trades"], k)
         size = min(size, float(k["step_size_pct"]))
+        if size >= 100:
+            raise ProbationError("Full size requires graduation")
+        if size > rec["size_pct"]:
+            _require_measured(record)
         _save(strategy_id, size_pct=size, size_locked=False,
               history_event={"event": "ladder_resumed", "actor": actor, "size_pct": size})
         return status(strategy_id)
@@ -1308,6 +1403,8 @@ def set_size(strategy_id: str, size_pct: float | None, *, actor: str, confirm: s
         raise ProbationError("Size must be between 1 and 100 percent")
     if size >= 100:
         return graduate(strategy_id, actor=actor, confirm=confirm, bypass=True)
+    if size > rec["size_pct"]:
+        _require_measured(live_record(strategy_id, rec))
     _save(strategy_id, size_pct=size, size_locked=True,
           history_event={"event": "size_set", "actor": actor, "size_pct": size})
     _db().log_activity("info", "probation", f"{strategy_id} probation size set to {size:g}% by {actor}",
@@ -1330,9 +1427,13 @@ def graduation_check(strategy_id: str, rec: dict, cfg: dict | None = None, recor
     else:
         range_ok = not record["triggers"]
         range_detail = "; ".join(t["label"] for t in record["triggers"]) or "no demotion trigger hit"
+    total = record["live_return_pct"]
+    measured = total is not None and not record.get("unresolved_trades")
     checks = [
         _check("live_trades", "Live trades", record["live_trades"] >= need, f"{record['live_trades']} of {need} live trades"),
-        _check("live_result", "Live result", record["live_return_pct"] >= 0, f"live total {record['live_return_pct']:+.2f}%"),
+        _check("live_result", "Live result", measured and total >= 0,
+               f"live total {total:+.6g}%" if measured else "Unknown. Reconcile live returns before graduation.",
+               bypassable=False),
         _check("no_triggers", "Inside the backtest's range", range_ok, range_detail, bypassable=not unmeasured),
     ]
     live_evidence = _mod("forven.live_evidence")
@@ -1354,6 +1455,9 @@ def graduate(
     rec = get_record(strategy_id)
     if not rec or not rec["in_probation"]:
         raise ProbationError(f"{strategy_id} is not in probation")
+    blocked = blocks_new_entries(strategy_id)
+    if blocked:
+        raise ProbationError(blocked)
     operator = _is_operator(actor)
     phrase = _mod("forven.exchange.risk").GO_LIVE_CONFIRM_PHRASE
     if operator and str(confirm or "").strip().upper() != phrase:
@@ -1486,6 +1590,8 @@ def status(strategy_id: str, cfg: dict | None = None) -> dict[str, Any]:
         },
         "skips": _db().kv_get(f"{SKIPS_KV_PREFIX}{strategy_id}", []) or [],
     }
+    if stage in {"live_graduated", "deployed", "live"}:
+        out["entry_block"] = blocks_new_entries(strategy_id)
     if rec and stage == "live_graduated" and rec["state"] in rules.IN_PROBATION | {rules.STATE_GRADUATED}:
         record = live_record(strategy_id, rec, cfg)
         out["live"] = record
@@ -1518,6 +1624,8 @@ def _verdict(rec: dict, record: dict, cfg: dict, k: dict) -> dict[str, Any]:
     if rec.get("state") != rules.STATE_ACTIVE:
         return {"verdict": None, "verdict_detail": None}
     trades = int(record.get("live_trades") or 0)
+    if record.get("unresolved_trades"):
+        return {"verdict": "unmeasured", "verdict_detail": "Reconcile unresolved live returns before increasing size."}
     if record.get("limits_unmeasured"):
         return {"verdict": "unmeasured", "verdict_detail": (
             "Its backtest trades are missing, so its drawdown, losing-streak and band limits can't be checked. "
@@ -1552,7 +1660,7 @@ def overview(cfg: dict | None = None) -> dict[str, Any]:
         try:
             record = live_record(rec["strategy_id"], rec, cfg)
         except Exception as exc:  # noqa: BLE001 — one unreadable record must not hide the rest
-            record = {"error": str(exc), "live_trades": 0, "live_return_pct": 0.0, "triggers": []}
+            record = {"error": str(exc), "live_trades": 0, "live_return_pct": None, "triggers": []}
         rows.append({
             "strategy_id": rec["strategy_id"],
             "display_id": row["display_id"] or rec["strategy_id"],
@@ -1564,7 +1672,9 @@ def overview(cfg: dict | None = None) -> dict[str, Any]:
             "size_locked": rec["size_locked"],
             "entered_at": rec["entered_at"],
             "live_trades": record.get("live_trades", 0),
-            "live_return_pct": record.get("live_return_pct", 0.0),
+            "live_return_pct": record.get("live_return_pct"),
+            "closed_trades": record.get("closed_trades"),
+            "unresolved_trades": record.get("unresolved_trades"),
             "triggers": record.get("triggers", []),
             "next_step": rules.next_step(int(record.get("live_trades") or 0), k),
             **_verdict(rec, record, cfg, k),
@@ -1609,9 +1719,9 @@ def ready_cache() -> dict[str, Any]:
         fresh = _ready_payload(_ready_entries(cfg), k, notified=(cached or {}).get("notified"))
         _db().kv_set(READY_KV_KEY, fresh)
         return fresh
-    except Exception as exc:  # noqa: BLE001 — a stale list beats none
+    except Exception as exc:  # noqa: BLE001 — never offer a stale authorization
         log.warning("Probation ready list could not be recomputed: %s", exc)
-        return cached or {"checked_at": None, "strategies": []}
+        return {"checked_at": None, "strategies": [], "error": "Eligibility unavailable"}
 
 
 def stage_badges(strategy_ids: list[str] | None = None) -> dict[str, dict[str, Any]]:
@@ -1642,7 +1752,7 @@ def tick(cfg: dict | None = None) -> dict[str, Any]:
     try:
         _watch_full_live()
     except Exception as exc:  # noqa: BLE001
-        log.warning("Probation could not adopt full-size live strategies: %s", exc)
+        log.warning("Probation could not audit live authorizations: %s", exc)
     for rec in list_records():
         sid = rec["strategy_id"]
         try:
@@ -1657,24 +1767,16 @@ def tick(cfg: dict | None = None) -> dict[str, Any]:
 
 
 def _watch_full_live() -> None:
-    """Watch every full-size live strategy with the probation triggers.
-
-    A strategy that reached full size without probation (before it existed, or
-    by an operator skipping it) gets a ``graduated`` record from its live start,
-    so a demotion trigger drops it to probation like any graduate.
-    """
+    """Report orphaned records without creating an implicit full-size approval."""
     with _db().get_db() as conn:
         rows = conn.execute(
-            "SELECT s.id, s.stage_changed_at, p.state FROM strategies s "
-            "LEFT JOIN strategy_probation p ON p.strategy_id = s.id "
-            "WHERE LOWER(TRIM(COALESCE(s.stage, ''))) IN ('live_graduated', 'deployed')"
+            "SELECT s.id FROM strategies s LEFT JOIN strategy_probation p ON p.strategy_id=s.id "
+            "WHERE s.stage IN ('live_graduated','deployed','live') AND "
+            "(p.state IS NULL OR p.entered_by='full_live' OR p.state='demoted')"
         ).fetchall()
     for row in rows:
-        if row["state"] in rules.IN_PROBATION | {rules.STATE_GRADUATED}:
-            continue
-        _save(str(row["id"]), state=rules.STATE_GRADUATED, size_pct=100.0, size_locked=False,
-              entered_at=row["stage_changed_at"] or _iso(), entered_by="full_live", status_reason=None,
-              history_event={"event": "watching_full_live"})
+        if blocks_new_entries(row["id"]):
+            log.warning("New entries blocked for %s pending live authorization review", row["id"])
 
 
 def _tick_one(sid: str, rec: dict, cfg: dict, k: dict, auto: dict, out: dict) -> None:
@@ -1691,6 +1793,8 @@ def _tick_one(sid: str, rec: dict, cfg: dict, k: dict, auto: dict, out: dict) ->
         # the probation is over without counting as a probation demotion.
         _save(sid, state=rules.STATE_DEMOTED, status_reason=f"left live ({_stage(row) if row else 'deleted'})",
               history_event={"event": "ended_outside_probation", "stage": _stage(row) if row else None})
+        return
+    if state in {rules.STATE_ACTIVE, rules.STATE_GRADUATED} and blocks_new_entries(sid):
         return
     record = live_record(sid, rec, cfg)
     _save(sid, last_check={"at": _iso(), "live_trades": record["live_trades"],
@@ -1712,7 +1816,8 @@ def _tick_one(sid: str, rec: dict, cfg: dict, k: dict, auto: dict, out: dict) ->
             demote(sid, actor=ACTOR, reason=reason, triggers=record["triggers"])
             out["demoting"].append(sid)
         return
-    if state != rules.STATE_ACTIVE:
+    if (state != rules.STATE_ACTIVE or record["unresolved_trades"]
+            or record["live_return_pct"] is None or record["limits_unmeasured"]):
         return
     ladder = rules.ladder_size_pct(record["live_trades"], k)
     if ladder >= 100.0:
@@ -1720,13 +1825,14 @@ def _tick_one(sid: str, rec: dict, cfg: dict, k: dict, auto: dict, out: dict) ->
         if report["eligible"] and auto["auto_graduate"]:
             graduate(sid, actor=ACTOR, cfg=cfg)
             out["graduated"].append(sid)
+            return
         elif report["eligible"] and not any(h.get("event") == "graduation_ready" for h in rec["history"][-5:]):
             _save(sid, history_event={"event": "graduation_ready"})
             _notify(sid, f"Ready for full size: {_label(sid)}",
                     f"{record['live_trades']} live trades inside its backtest's range. Graduate it on its page.",
                     kind="graduation_ready")
         ladder = float(k["step_size_pct"])
-    if auto["auto_entry"] and not rec["size_locked"] and ladder > float(rec["size_pct"]):
+    if auto["auto_entry"] and not rec["size_locked"] and 100.0 > ladder > float(rec["size_pct"]):
         _save(sid, size_pct=ladder, history_event={"event": "size_step", "actor": ACTOR, "size_pct": ladder})
         _notify(sid, f"Probation size up: {_label(sid)}",
                 f"{record['live_trades']} live trades inside its backtest's range: now {ladder:g}% size.",
@@ -1805,6 +1911,10 @@ def _ready_entries(cfg: dict, *, holdout_submits: int = 0) -> list[dict[str, Any
             "eligible": report["eligible"],
             "failing": [{k: v for k, v in c.items() if k != "bypassable"} for c in report["failing"]],
             "confirmation": report["confirmation"],
+            "home_coin": report.get("home_coin"),
+            "paper_return_pct": report.get("paper_return_pct"),
+            "need_trades": report.get("need_trades"),
+            "need_days": report.get("need_days"),
             "slow": report["slow"],
             "paper_days": report["paper_days"],
             "checked_at": _iso(),

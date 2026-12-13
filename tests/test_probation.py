@@ -148,14 +148,14 @@ def _strategy(sid="S1", stage="paper", days_in_stage=10, metrics=None):
 
 
 def _trade(sid, *, execution_type="paper", kernel=True, status="CLOSED", pnl_usd=1.0, opened_days_ago=1, tid=None):
-    sd = {"kernel_managed": kernel, "pnl_is_equity_fraction": kernel}
+    sd = {"kernel_managed": kernel, "pnl_is_equity_fraction": kernel, "validation_result_id": "validated"}
     opened = datetime.now(timezone.utc) - timedelta(days=opened_days_ago)
     with get_db() as conn:
         n = conn.execute("SELECT COUNT(*) AS n FROM trades").fetchone()["n"]
         conn.execute(
             "INSERT INTO trades (id, strategy, strategy_id, asset, direction, entry_price, exit_price, size, leverage, "
-            "pnl_usd, status, execution_type, signal_data, opened_at, closed_at) "
-            "VALUES (?, ?, ?, 'BTC', 'long', 100, 101, 1, 1, ?, ?, ?, ?, ?, ?)",
+            "pnl_usd, pnl_pct, status, execution_type, signal_data, opened_at, closed_at) "
+            "VALUES (?, ?, ?, 'BTC', 'long', 100, 101, 1, 1, ?, 0.01, ?, ?, ?, ?, ?)",
             (tid or f"T{n}", sid, sid, pnl_usd, status, execution_type, json.dumps(sd),
              opened.isoformat(),
              None if status == "OPEN" else (opened + timedelta(seconds=1)).isoformat()),
@@ -172,8 +172,13 @@ def env(forven_db, monkeypatch):
     def fake_transition(strategy_id, target, reason="", actor="system", force=False, probation_entry=False, **kw):
         state["transitions"].append((strategy_id, target, actor, force, probation_entry))
         with get_db() as conn:
+            now = datetime.now(timezone.utc).isoformat()
             conn.execute("UPDATE strategies SET stage = ?, status = ?, stage_changed_at = ? WHERE id = ?",
-                         (target, target, datetime.now(timezone.utc).isoformat(), strategy_id))
+                         (target, target, now, strategy_id))
+            if probation_entry:
+                ctx = kw["probation_context"]
+                probation.record_admission(conn, strategy_id, actor=actor, entered_at=now, probation=True,
+                                           size=ctx["size"], bypassed=ctx["bypassed"])
         return {"from": "x", "to": target}
 
     monkeypatch.setattr("forven.brain.transition_stage", fake_transition)
@@ -183,8 +188,9 @@ def env(forven_db, monkeypatch):
     monkeypatch.setattr(policy, "holdout_gate_reason", lambda sid, submit=False, stage="paper": None)
     monkeypatch.setattr(policy, "strategy_container_coins", lambda sid, symbol=None: None)
     monkeypatch.setattr(
-        "forven.strategies.execution_check.execution_check",
-        lambda sid: {"executable": state["executable"], "reason": "settings changed"},
+        "forven.strategies.execution_contract.execution_binding",
+        lambda row: ({"result_id": "validated", "timeframe": "4h", "trade_mode": "both"}, None)
+        if state["executable"] else ({}, "settings changed"),
     )
     monkeypatch.setattr("forven.exchange.risk.go_live_refusal", lambda conn, sid, candidate_weight=None: state["refusal"])
     monkeypatch.setattr(probation, "backtest_returns", lambda sid, cfg: (list(BACKTEST), {}))
@@ -200,10 +206,10 @@ def env(forven_db, monkeypatch):
     return state
 
 
-def test_no_record_means_full_size(env):
+def test_missing_authorization_blocks_entries(env):
     _strategy("S1", stage="live_graduated")
-    assert probation.order_scale("S1") == (1.0, None)
-    assert probation.blocks_new_entries("S1") is None
+    assert probation.order_scale("S1")[0] == 0
+    assert probation.blocks_new_entries("S1")
 
 
 def test_paper_confirmation_counts_only_the_replays_own_trades(env):
@@ -264,8 +270,8 @@ def test_bypass_skips_soft_checks_but_never_the_accounts_own(env):
     _strategy("S1")
     with pytest.raises(probation.ProbationError):
         probation.start("S1", actor="api", confirm="PROBATION")  # no paper trades yet
-    out = probation.start("S1", actor="api", confirm="PROBATION", bypass=True)
-    assert out["record"]["bypassed"] == ["paper_confirmation"]
+    with pytest.raises(probation.ProbationError, match="paper trades match"):
+        probation.start("S1", actor="api", confirm="PROBATION", bypass=True)
 
     _strategy("S2")
     env["refusal"] = "S9 already trades BTC long live"
@@ -353,7 +359,7 @@ def test_triggers_demote_and_an_open_position_runs_to_its_exit_first(env):
     rec = probation.get_record("S1")
     assert rec["state"] == "demoting"
     assert probation.blocks_new_entries("S1")
-    assert probation.order_scale("S1")[0] == 0.25  # the open trade is still managed at probation size
+    assert probation.order_scale("S1")[0] == 0  # no new exposure while managing the exit
     assert env["transitions"][-1][1] == "live_graduated"  # not moved yet
 
     with get_db() as conn:
@@ -528,16 +534,12 @@ def test_full_live_drops_back_to_probation_on_a_trigger(env, monkeypatch):
     assert rec["state"] == "active" and rec["size_pct"] == 25.0
 
 
-def test_full_live_without_probation_is_watched_too(env):
+def test_repeated_watchdog_runs_never_authorize_an_orphan(env):
     _strategy("S2", stage="live_graduated", days_in_stage=3)
-    probation.tick()
-    rec = probation.get_record("S2")
-    assert rec["state"] == "graduated" and rec["entered_by"] == "full_live"
-    for _ in range(8):
-        _trade("S2", execution_type="live", pnl_usd=-3.0, opened_days_ago=0)
-    probation.tick()
-    rec = probation.get_record("S2")
-    assert rec["state"] == "active" and rec["size_pct"] == 25.0
+    for _ in range(2):
+        probation.tick()
+        assert probation.get_record("S2") is None
+        assert probation.status("S2")["entry_block"]
 
 
 def test_scanner_reads_probation_scale_without_importing_the_cycle():
@@ -633,11 +635,12 @@ def test_scarce_held_back_tests_go_to_the_best_paper_record_first(env, monkeypat
     monkeypatch.setattr(probation, "HOLDOUT_SUBMITS_PER_TICK", 1)
     monkeypatch.setattr("forven.paper_door.holdout_at_paper", lambda cfg: False)
     returns = {"S1": 0.5, "S2": 4.0}
-    monkeypatch.setattr(policy, "_check_paper_return", lambda sid: (True, "", {"current": returns[sid]}))
     for sid in ("S1", "S2"):  # S1 entered paper first
         _strategy(sid)
         for _ in range(5):
             _trade(sid)
+        with get_db() as conn:
+            conn.execute("UPDATE trades SET pnl_pct=? WHERE strategy_id=?", (returns[sid] / 100, sid))
 
     probation.tick()
     assert submitted == ["S2"]
@@ -1084,7 +1087,8 @@ def test_probation_requires_core_robustness_tests_and_saves_holdout_shots(forven
     monkeypatch.setattr(policy, "_backtest_pace", lambda metrics: (6.0, 0.01))
     monkeypatch.setattr(policy, "_check_engine_artifact_freshness", lambda sid: (True, "fresh"))
     monkeypatch.setattr(policy, "strategy_container_coins", lambda sid, symbol=None: None)
-    monkeypatch.setattr("forven.strategies.execution_check.execution_check", lambda sid: {"executable": True})
+    monkeypatch.setattr("forven.strategies.execution_contract.execution_binding",
+                        lambda row: ({"result_id": "validated", "timeframe": "4h", "trade_mode": "both"}, None))
     monkeypatch.setattr("forven.exchange.risk.go_live_refusal", lambda conn, sid, candidate_weight=None: None)
     monkeypatch.setattr("forven.paper_door.holdout_at_paper", lambda cfg=None: False)
     monkeypatch.setattr(probation, "_holdout_missing", lambda sid: True)
@@ -1154,3 +1158,145 @@ def test_robustness_verdicts_ignore_mismatched_params_and_stale_engine(forven_db
     assert verdicts["cost_stress"]["status"] == "missing"
     assert verdicts["param_jitter"]["status"] == "missing" and verdicts["param_jitter"]["stale"] is True
     assert verdicts["monte_carlo"]["status"] == "pass"
+
+
+def test_probation_write_failure_rolls_back_and_retry_starts_once(env):
+    import sqlite3
+
+    _strategy()
+    for _ in range(5):
+        _trade("S1")
+    with get_db() as conn:
+        conn.execute("CREATE TRIGGER fail_start AFTER INSERT ON strategy_probation "
+                     "BEGIN SELECT RAISE(ABORT,'injected failure'); END")
+    with pytest.raises(sqlite3.IntegrityError, match="injected failure"):
+        probation.start("S1", actor="api", confirm="PROBATION")
+    with get_db() as conn:
+        assert conn.execute("SELECT stage FROM strategies WHERE id='S1'").fetchone()[0] == "paper"
+        conn.execute("DROP TRIGGER fail_start")
+    assert probation.get_record("S1") is None
+    probation.start("S1", actor="api", confirm="PROBATION")
+    assert probation.order_scale("S1")[0] == 0.25
+    assert len(probation.get_record("S1")["history"]) == 1
+
+
+@pytest.mark.parametrize("missing", [1, 10])
+def test_unresolved_live_trades_block_every_increase(env, monkeypatch, missing):
+    monkeypatch.setattr("forven.policy.strategy_breadth", lambda sid: {"status": "done", "summary": {"verdict": "general"}})
+    _in_probation(env, trades=10)
+    with get_db() as conn:
+        conn.execute("UPDATE trades SET pnl_usd=NULL WHERE id IN "
+                     "(SELECT id FROM trades WHERE execution_type='live' LIMIT ?)", (missing,))
+    _automation(auto_entry=True, auto_graduate=True)
+    probation.tick()
+    report = probation.status("S1")
+    assert report["record"]["size_pct"] == 25
+    assert report["live"]["live_trades"] == 10 - missing
+    assert report["live"]["closed_trades"] == 10
+    assert report["live"]["unresolved_trades"] == missing
+    assert report["live"]["live_return_pct"] is None
+    assert not report["graduation"]["eligible"]
+    with pytest.raises(probation.ProbationError):
+        probation.set_size("S1", 50, actor="api")
+    with pytest.raises(probation.ProbationError):
+        probation.graduate("S1", actor="api", confirm="GO LIVE", bypass=True)
+    with get_db() as conn:
+        conn.execute("UPDATE trades SET pnl_usd=1 WHERE execution_type='live'")
+    assert probation.status("S1")["graduation"]["eligible"]
+
+
+def test_tiny_loss_is_not_breakeven(env):
+    _in_probation(env, trades=10, pnl=-0.000001)
+    report = probation.status("S1")
+    assert report["live"]["live_return_pct"] < 0
+    assert "live_result" in {c["key"] for c in report["graduation"]["failing"]}
+
+
+def test_home_coin_sample_is_bound_to_market_and_validation(env, monkeypatch):
+    monkeypatch.setattr("forven.policy.strategy_container_coins", lambda *a: ["BTC", "ETH"])
+    _strategy()
+    for _ in range(5):
+        _priced_trade("S1", asset="ETH")
+    report = probation.entry_check("S1")
+    assert not report["eligible"] and report["confirmation"]["matched"] == 0
+    assert report["paper_return_pct"] is None
+    for _ in range(4):
+        _trade("S1")
+    assert not probation.entry_check("S1")["eligible"]
+    _trade("S1")
+    assert probation.entry_check("S1")["eligible"]
+    with get_db() as conn:
+        conn.execute("UPDATE trades SET pnl_pct=-0.001 WHERE asset='BTC'")
+    assert not probation.entry_check("S1")["eligible"]
+    with get_db() as conn:
+        conn.execute("UPDATE trades SET signal_data=json_set(signal_data,'$.validation_result_id','old') WHERE asset='BTC'")
+    assert probation.entry_check("S1")["confirmation"]["matched"] == 0
+
+
+def test_paused_read_failure_blocks_entries(env, monkeypatch):
+    _in_probation(env)
+    probation.pause("S1", True, actor="api")
+    monkeypatch.setattr(probation, "_db", lambda: None)
+    reason, scale, _ = probation.entry_permission("S1")
+    assert reason and scale == 0
+
+
+@pytest.mark.parametrize("fault", ["duplicate", "partial", "nonfinite"])
+def test_bad_live_evidence_holds_size(env, fault):
+    _in_probation(env, trades=10)
+    with get_db() as conn:
+        if fault == "duplicate":
+            conn.execute("UPDATE trades SET signal_data=json_set(signal_data, '$.kernel_entry_time', 'same') "
+                         "WHERE execution_type='live'")
+        elif fault == "partial":
+            conn.execute("UPDATE trades SET signal_data=json_set(signal_data, '$.close_incomplete', 1) "
+                         "WHERE execution_type='live'")
+        else:
+            conn.execute("UPDATE trades SET pnl_usd=? WHERE execution_type='live'", (float("inf"),))
+    report = probation.status("S1")
+    assert report["live"]["unresolved_trades"] > 0
+    assert report["live"]["live_return_pct"] is None
+    assert not report["graduation"]["eligible"]
+
+
+def test_custom_confirmation_and_period_reset(env, monkeypatch):
+    _strategy()
+    custom = {"probation": {"confirm_trades": 2}}
+    monkeypatch.setattr("forven.strategies.execution_contract.execution_binding",
+                        lambda row: ({"result_id": "validated", "timeframe": "4h", "trade_mode": "long_only"}, None))
+    _priced_trade("S1", direction="short")
+    _trade("S1")
+    assert not probation.entry_check("S1", custom)["eligible"]
+    _trade("S1")
+    assert probation.entry_check("S1", custom)["eligible"]
+    with get_db() as conn:
+        conn.execute("UPDATE trades SET timeframe='1h'")
+    assert probation.entry_check("S1", custom)["confirmation"]["matched"] == 0
+    with get_db() as conn:
+        conn.execute("UPDATE trades SET timeframe='4h'")
+        conn.execute("UPDATE strategies SET stage_changed_at=?", (probation._iso(),))
+    assert probation.entry_check("S1", custom)["confirmation"]["matched"] == 0
+
+
+def test_graduation_boundary_and_valid_zero(env, monkeypatch):
+    monkeypatch.setattr("forven.policy.strategy_breadth", lambda sid: {"status": "done", "summary": {"verdict": "general"}})
+    _in_probation(env, trades=9, pnl=0)
+    # Isolate count/return from the independent performance triggers.
+    monkeypatch.setattr(rules, "demotion_reasons", lambda *a, **kw: [])
+    assert not probation.status("S1")["graduation"]["eligible"]
+    _trade("S1", execution_type="live", opened_days_ago=0, pnl_usd=0)
+    result = probation.status("S1")
+    assert result["live"]["live_return_pct"] == 0
+    assert result["graduation"]["eligible"]
+
+
+def test_pool_weights_are_separate_from_home_evidence(env, monkeypatch):
+    from forven import multi_coin
+
+    monkeypatch.setattr("forven.policy.strategy_container_coins", lambda *args: ["BTC", "ETH"])
+    _strategy()
+    for _ in range(5):
+        _priced_trade("S1", asset="ETH")
+    assert multi_coin.pool_by_day([("2026-01-05", 0.01, 0.5)] * 5) == pytest.approx([0.025])
+    report = probation.status("S1")["entry"]
+    assert report["home_coin"] == "BTC" and report["paper_return_pct"] is None

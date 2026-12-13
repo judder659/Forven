@@ -1929,7 +1929,7 @@
 		title={`Start live probation for ${probationBatch.length} strateg${probationBatch.length === 1 ? 'y' : 'ies'}?`}
 		phrase={PROBATION_CONFIRM_PHRASE}
 		confirmLabel="Start probation"
-		message={`Each one will trade live with real money at reduced size (25% to start), stepping up as live trades confirm its backtest, and is demoted to paper if live results fall outside what its backtest predicted. Each goes through the same checks as on its own page; any that fail a check are listed and not started.`}
+		message={`Probation trades real money at the configured starting size on each home market. Review individual strategy pages for sizes and evidence. Enabled automation can increase size or graduate strategies without another confirmation. Each strategy is checked again before entry.`}
 		busy={probationBusy}
 		errorMessage={probationError}
 		on:cancel={() => { if (!probationBusy) probationBatch = null; }}

@@ -215,6 +215,10 @@ def test_probation_entry_replaces_the_live_gate_but_keeps_admission(forven_db, m
 
     result = brain.transition_stage(candidate, "live_graduated", reason="probation", actor="probation", probation_entry=True)
     assert result.get("to") == "live_graduated", result
+    from forven import probation
+
+    assert probation.order_scale(candidate)[0] == probation.knobs()["start_size_pct"] / 100
+    assert probation.get_record(candidate)["history"][-1]["event"] == "started"
 
     result = brain.transition_stage(blocked, "live_graduated", reason="probation", actor="probation", probation_entry=True)
     assert result.get("reason_code") == "live_admission"
@@ -239,3 +243,46 @@ def test_probation_counts_at_the_size_it_trades(forven_db):
         # $75 held + ETH entering at 25% ($75) fits the $240 limit.
         assert go_live_refusal(conn, eth, candidate_weight=0.25) is None
         assert go_live_refusal(conn, eth)  # at full size it still would not
+
+
+def test_probation_admission_rollback_and_concurrent_retry(forven_db, monkeypatch):
+    """Exercise the actual lifecycle transaction and its late version check."""
+    import sqlite3
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from forven import brain, probation
+
+    monkeypatch.setattr(brain, "verify_backtest_exists_for_stage_transition", lambda *a: (True, "ok"))
+    monkeypatch.setattr("forven.strategies.registry.runtime_unloadable_reason", lambda *a: None)
+    _wallets(long_usd=5_000.0, short_usd=5_000.0)
+    with get_db() as conn:
+        sid = _strategy(conn, "ETH/USDT", "long_only", stage="paper", period=30)
+        _traded_fraction(conn, sid, 0.2)
+        conn.execute("CREATE TRIGGER abort_admission AFTER INSERT ON strategy_probation "
+                     "BEGIN SELECT RAISE(ABORT, 'interrupted admission'); END")
+
+    def admit():
+        return brain.transition_stage(sid, "live_graduated", actor="probation", probation_entry=True)
+
+    with pytest.raises(sqlite3.IntegrityError, match="interrupted admission"):
+        admit()
+    with get_db() as conn:
+        assert conn.execute("SELECT stage FROM strategies WHERE id=?", (sid,)).fetchone()[0] == "paper"
+        conn.execute("DROP TRIGGER abort_admission")
+    assert probation.get_record(sid) is None
+    barrier = Barrier(2, timeout=10)
+
+    def concurrent_check(*args, **kwargs):
+        barrier.wait()
+        return None
+
+    monkeypatch.setattr("forven.exchange.risk.go_live_refusal", concurrent_check)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(admit) for _ in range(2)]
+        assert all(job.result()["to"] == "live_graduated" for job in futures)
+    assert admit()["to"] == "live_graduated"
+    assert len(probation.get_record(sid)["history"]) == 1
+    with get_db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM strategy_events WHERE strategy_id=? "
+                            "AND from_state='paper' AND to_state='live_graduated'", (sid,)).fetchone()[0] == 1

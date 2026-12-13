@@ -32,7 +32,7 @@ Most trading ideas look good in a backtest and fail with real data. Forven is bu
 | **Backtester** | Bar-by-bar execution with vectorised signal generation, cost and slippage modelling, and a research holdout period that strategies never see during development. |
 | **The Gauntlet** | A robustness battery (walk-forward, Monte Carlo, parameter jitter, cost stress, regime split) plus an optional Deflated Sharpe check. It decides which strategies advance. |
 | **Paper trading** | Survivors paper-trade automatically with stop-losses, a drawdown kill switch and fill reconciliation. A breadth test across about 15 coins can let a strategy paper-trade several coins at once. |
-| **Live gate** | Moving from paper to live needs a forward track record (20+ trades over 30+ days), a statistical test on that evidence, and the operator's explicit confirmation. Nothing goes live on its own. |
+| **Live probation** | Probation uses real money at reduced size. By default it requires five matching home-market paper trades, or two over at least 21 days for slow strategies, alongside the other entry checks. Automatic entry and graduation are off by default. |
 | **Bot Factory** | Build AI-driven or rule-based bots (grid, DCA, signal follower), replay them on history and compare them side by side. Bots never hold exchange keys, and on Windows they run in a sandbox. |
 | **Dashboard** | A SvelteKit operator console for the pipeline, strategies, agents, risk, data, approvals and diagnostics. |
 | **MCP server** | Drive Forven from Claude, Codex or any other MCP client. See [`docs/mcp-server.md`](docs/mcp-server.md). |
@@ -94,16 +94,17 @@ flowchart LR
     A[AI agents] -->|propose| B[Backtest]
     B --> C[Gauntlet]
     C -->|survivors| D[Paper trading]
-    D -->|forward evidence| E{Live gate}
-    E -->|operator confirms| F[Live]
+    D -->|entry checks| E[Live probation]
+    E -->|graduation checks| F[Full size]
     C -->|fail| G[Archive]
     D -->|losing| G
 ```
 
 1. **Propose.** Agents write strategies from hypotheses, research sources and past results.
 2. **Test.** Each strategy is backtested, then put through the Gauntlet.
-3. **Paper.** Strategies that aren't broken or clearly losing enter a capped paper pool and trade forward. Losers are retired automatically.
-4. **Decide.** Only a strategy with enough forward evidence is offered for live trading, and only the operator can approve it.
+3. **Paper.** Survivors trade simulated positions. Pool caps are optional. The separate sequential evidence report defaults to 20 forward trades and 30 days. Probation has its own entry criteria.
+4. **Probation.** Real money is at risk from the first probation order. The standard rule has no minimum duration. Strategies below three backtest trades per month use the slow rule. Only complete home-market trades from the current paper period and validated configuration count. The net result must be at least breakeven.
+5. **Graduation.** Default targets are 25% at entry, 50% after five measured live trades and full-size review after ten. Missing returns block increases. Manual starts require `PROBATION` and manual graduation requires `GO LIVE`. Enabling automatic entry also enables size steps. Automatic graduation is separate. Enabled actions can occur without another confirmation.
 
 More detail: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`docs/USER_MANUAL.md`](docs/USER_MANUAL.md).
 

@@ -1484,6 +1484,7 @@ def transition_stage(
     skip_approval_gate: bool = False,
     evidence: dict | None = None,
     probation_entry: bool = False,
+    probation_context: dict | None = None,
 ) -> dict[str, str | None]:
     """Move a strategy between lifecycle stages in one atomic update path.
 
@@ -1501,6 +1502,7 @@ def transition_stage(
         skip_approval_gate=skip_approval_gate,
         evidence=evidence,
         probation_entry=probation_entry,
+        probation_context=probation_context,
     )
     # Emitted here, after the write transaction closed: emit_notification opens
     # its own connection and would contend with the held WAL writer lock.
@@ -1550,6 +1552,7 @@ def _transition_stage_impl(
     skip_approval_gate: bool = False,
     evidence: dict | None = None,
     probation_entry: bool = False,
+    probation_context: dict | None = None,
 ) -> dict[str, str | None]:
     normalized_target = _normalize_stage(target_stage)
     probation_entry = bool(probation_entry) and normalized_target == "live_graduated"
@@ -1901,10 +1904,10 @@ def _transition_stage_impl(
                 from forven.exchange.risk import go_live_refusal
 
                 # PROBATION-CAP-1: a probation entrant trades at its start size.
-                _admit_weight = (
-                    float(probation_rules.settings(load_pipeline_config())["start_size_pct"]) / 100.0
-                    if probation_entry else None
-                )
+                start_size = float(probation_rules.settings(load_pipeline_config())["start_size_pct"]) if probation_entry else 0.0
+                _admit_weight = start_size / 100.0 if probation_entry else None
+                if probation_entry and probation_context and probation_context["size"] != start_size:
+                    return _record_blocked_transition("Probation size changed. Refresh eligibility.", "stale_validation")
                 _admit_refusal = go_live_refusal(conn, strategy_id, candidate_weight=_admit_weight)
             except Exception as exc:
                 log.warning("Live admission check errored for %s: %s", strategy_id, exc)
@@ -2136,6 +2139,12 @@ def _transition_stage_impl(
                 "stale_validation",
             )
 
+        if probation_entry and probation_context:
+            from forven.probation import admission_version
+
+            if admission_version(commit_row) != probation_context["version"]:
+                return _record_blocked_transition("Probation evidence changed. Refresh eligibility.", "stale_validation")
+
         execution_validation = None
         if normalized_target == "paper":
             from forven.strategies.execution_contract import capture_confirmation
@@ -2345,6 +2354,18 @@ def _transition_stage_impl(
                 strategy_id,
             ),
         )
+
+        if normalized_target == "live_graduated" and current_stage not in {"live_graduated", "deployed"}:
+            from forven.probation import record_admission
+
+            if probation_entry:
+                record_admission(
+                    conn, strategy_id, actor=actor, entered_at=now, probation=True,
+                    size=start_size, bypassed=(probation_context or {}).get("bypassed", []),
+                )
+            elif force and actor.lower() in {"api", "manual", "user", "ui"}:
+                record_admission(conn, strategy_id, actor=actor, entered_at=now, probation=False,
+                                 size=100.0, bypassed=["probation"])
 
         # The strategy actually left its operator-owned stage — any deny
         # cooldown belongs to the stay that just ended. Uses the held conn

@@ -79,7 +79,11 @@
 						</span>
 						<span class="flex items-center gap-3 font-plex-mono text-[11px]">
 							<span class="text-sc-ink2">{row.live_trades}/{graduateAt} trades</span>
-							<span class={row.live_return_pct < 0 ? 'text-red-300' : 'text-sc-ink'}>{row.live_return_pct > 0 ? '+' : ''}{row.live_return_pct.toFixed(2)}%</span>
+							{#if row.live_return_pct == null}
+								<span class="text-amber-200">Unknown{row.unresolved_trades ? ` · ${row.unresolved_trades} unresolved` : ''}</span>
+							{:else}
+								<span class={row.live_return_pct < 0 ? 'text-red-300' : 'text-sc-ink'}>{row.live_return_pct > 0 ? '+' : ''}{row.live_return_pct.toFixed(2)}%</span>
+							{/if}
 							{#if row.verdict === 'ready'}<span class="rounded bg-emerald-500/25 px-1.5 text-[10.5px] font-semibold text-emerald-200">Ready for full size</span>
 							{:else if row.verdict === 'failed'}<span class="rounded bg-red-500/25 px-1.5 text-[10.5px] font-semibold text-red-200">Failed: back to paper recommended</span>
 							{:else if row.verdict === 'unmeasured'}<span class="rounded bg-amber-500/25 px-1.5 text-[10.5px] font-semibold text-amber-200">Limits can't be checked</span>
@@ -110,7 +114,7 @@
 						<a href={href(row.strategy_id)} class="flex gap-2 rounded px-1 py-0.5 hover:bg-sc-hover" data-testid="desk-probation-ready">
 							<span class="font-plex-mono text-sc-ink">{row.display_id}</span>
 							<span class="truncate text-sc-ink2">{row.name} · {row.symbol} {row.timeframe}</span>
-							<span class="ml-auto text-sc-ink3">{row.confirmation.matched} paper trade{row.confirmation.matched === 1 ? '' : 's'} confirmed</span>
+							<span class="ml-auto text-sc-ink3">{row.home_coin ?? row.symbol} · {row.confirmation.matched}/{row.need_trades ?? '—'} paper trades</span>
 						</a>
 					{/each}
 				{/if}
