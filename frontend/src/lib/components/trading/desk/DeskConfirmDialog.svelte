@@ -20,14 +20,40 @@
 
 	const dispatch = createEventDispatcher<{ cancel: void; confirm: void }>();
 	let cancelButton: HTMLButtonElement;
+	let confirmButton: HTMLButtonElement;
+	let dialog: HTMLDivElement;
+	let opener: Element | null;
 
-	onMount(async () => {
-		await tick();
+	$: if (busy && dialog) dialog.focus();
+
+	onMount(() => {
+		opener = document.activeElement;
 		cancelButton?.focus();
 	});
 
+	// Restore focus only on explicit cancellation. A stale review can disappear
+	// because the underlying strategy, account or position has changed.
+	async function cancel() {
+		if (busy) return;
+		dispatch('cancel');
+		await tick();
+		if (opener instanceof HTMLElement && opener.isConnected && !opener.matches(':disabled')
+			&& document.activeElement === document.body) opener.focus();
+	}
+
 	function onKey(event: KeyboardEvent) {
-		if (event.key === 'Escape' && !busy) dispatch('cancel');
+		if (event.key === 'Escape') void cancel();
+		if (event.key !== 'Tab') return;
+		if (busy) {
+			event.preventDefault();
+			dialog.focus();
+		} else if (event.shiftKey && document.activeElement === cancelButton) {
+			event.preventDefault();
+			confirmButton.focus();
+		} else if (!event.shiftKey && document.activeElement === confirmButton) {
+			event.preventDefault();
+			cancelButton.focus();
+		}
 	}
 </script>
 
@@ -36,9 +62,9 @@
 <div
 	class="fixed inset-0 z-50 grid place-items-center bg-[#040507]/70 p-4"
 	role="presentation"
-	on:click={(event) => { if (event.target === event.currentTarget && !busy) dispatch('cancel'); }}
+	on:click={(event) => { if (event.target === event.currentTarget) void cancel(); }}
 >
-	<div class="grid w-full max-w-md gap-3 rounded-lg border border-sc-line2 bg-[#0b0d11] p-4 shadow-2xl" role="dialog" aria-modal="true" aria-labelledby="desk-confirm-title" data-testid="desk-confirm">
+	<div bind:this={dialog} tabindex="-1" class="grid w-full max-w-md gap-3 rounded-lg border border-sc-line2 bg-[#0b0d11] p-4 shadow-2xl" role="dialog" aria-modal="true" aria-labelledby="desk-confirm-title" data-testid="desk-confirm">
 		<h2 id="desk-confirm-title" class="text-[15px] font-semibold text-sc-ink">{spec.title}</h2>
 		{#if spec.warn}
 			<div class={`rounded border px-2.5 py-2 text-[12px] ${live ? 'border-[#e5574f]/45 bg-[#e5574f]/10 text-[#f3b1ab]' : 'border-sc-line2 bg-sc-panel2 text-sc-ink2'}`}>{spec.warn}</div>
@@ -52,8 +78,9 @@
 			{/each}
 		</div>
 		<div class="flex flex-wrap justify-end gap-2">
-			<button bind:this={cancelButton} type="button" class="rounded-md border border-sc-line2 bg-sc-panel2 px-3 py-1.5 text-[12.5px] font-medium text-sc-ink hover:border-sc-ink4 disabled:opacity-50" disabled={busy} on:click={() => dispatch('cancel')}>Cancel</button>
+			<button bind:this={cancelButton} type="button" class="rounded-md border border-sc-line2 bg-sc-panel2 px-3 py-1.5 text-[12.5px] font-medium text-sc-ink hover:border-sc-ink4 disabled:opacity-50" disabled={busy} on:click={cancel}>Cancel</button>
 			<button
+				bind:this={confirmButton}
 				type="button"
 				class={`rounded-md border px-3 py-1.5 text-[12.5px] font-medium disabled:opacity-50 ${spec.danger ? 'border-[#e5574f]/60 bg-[#e5574f]/15 text-[#f6b4ae] hover:bg-[#e5574f]/25' : 'border-sc-ink4 bg-sc-raise text-sc-ink hover:border-sc-ink3'}`}
 				disabled={busy}
