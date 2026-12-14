@@ -245,6 +245,7 @@ def _isolate_forven_home(tmp_path):
 
     import forven.config as cfg
     import forven.db as db_mod
+    import forven.workspace as workspace
 
     orig_home = cfg.FORVEN_HOME
     orig_cfg_db = cfg.FORVEN_DB
@@ -270,7 +271,17 @@ def _isolate_forven_home(tmp_path):
         # Critical: patch the db module's own reference too
         db_mod.FORVEN_DB = db_path
 
-        yield home
+        # Reset deletes via db and restores via workspace. Both modules import
+        # their own paths, which can otherwise outlive a previous test's home.
+        legacy = tmp_path / "legacy" / "workspace"
+        with (
+            patch.object(cfg, "LEGACY_WORKSPACE_DIR", legacy),
+            patch.object(db_mod, "WORKSPACE_DIR", cfg.WORKSPACE_DIR),
+            patch.object(db_mod, "LEGACY_WORKSPACE_DIR", legacy),
+            patch.object(workspace, "WORKSPACE_DIR", cfg.WORKSPACE_DIR),
+            patch.object(workspace, "LEGACY_WORKSPACE_DIR", legacy),
+        ):
+            yield home
 
         cfg.FORVEN_HOME = orig_home
         cfg.FORVEN_DB = orig_cfg_db

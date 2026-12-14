@@ -39,7 +39,14 @@ def test_factory_reset_leaves_the_checkouts_results_alone(forven_db, monkeypatch
     wiped = temp_results / "S2_trades.json"
     wiped.write_text("[]", encoding="utf-8")
 
+    import forven.workspace as workspace
+
+    for module in (db_mod, workspace):
+        assert module.WORKSPACE_DIR == cfg.FORVEN_HOME / "workspace"
+        assert module.LEGACY_WORKSPACE_DIR.is_relative_to(tmp_path)
+
     db_mod.factory_reset([])
+    assert (cfg.WORKSPACE_DIR / "SOUL.md").is_file()
 
     assert keep.exists()
     assert not wiped.exists()
