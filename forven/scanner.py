@@ -8419,10 +8419,12 @@ def manage_positions_via_kernel(strat_id: str, strat: dict, *, account_equity=No
         if cached_walk is not None:
             df = cached_walk[0]
         else:
+            enrich_started = time.monotonic()
             if str(execution_type).strip().lower() == "paper":
                 df = _shared_enriched_scan_frame(reference_frame, asset, timeframe)
             else:
                 df = _enrich_scan_frame(reference_frame.copy(), asset, timeframe)
+            _add_item_part("kernel_enrich", enrich_started)
             df = _trim_unclosed_latest_candle(df, timeframe)
     except Exception as exc:
         log.warning("[%s] kernel paper: candle fetch failed (%s); SKIP scan (no legacy)", strat_id, exc)
@@ -8472,6 +8474,7 @@ def manage_positions_via_kernel(strat_id: str, strat: dict, *, account_equity=No
         res = cached_walk[1]
     else:
         trade_mode = contract.get("trade_mode") or _resolve_kernel_trade_mode(strat, strategy_instance)
+        sim_started = time.monotonic()
         try:
             res = _bt.run_strategy_execution(
                 df, strategy_instance, params=p, warmup=KERNEL_WARMUP, leverage=leverage,
@@ -8486,6 +8489,8 @@ def manage_positions_via_kernel(strat_id: str, strat: dict, *, account_equity=No
         except Exception as exc:
             log.warning("[%s] kernel paper: run_strategy_execution failed (%s); SKIP scan (no legacy)", strat_id, exc)
             return _skip(f"run_strategy_execution failed: {exc}")
+        if res is not None:
+            _add_item_part("kernel_sim", sim_started)
         if res is None:
             # KCOPY-3: distinguish a genuinely non-vectorizable strategy (legacy fallback is
             # acceptable) from one the purity guard REFUSED as non-deterministic/stateful. An
@@ -9419,6 +9424,17 @@ def _deferred_first(items: list[dict]) -> list[dict]:
     return sorted(items, key=lambda item: str(item.get("strategy_id") or "") not in waiting)
 
 
+def _execution_lane_summary(name: str, eligible: int, totals: dict[str, float]) -> str:
+    # Worker-seconds, not wall time. Enrichment is part of candles and
+    # simulation part of the walk. Only fixed fields belong in this summary.
+    return (
+        f"{name} started={int(totals.get('started', 0))}/{eligible}"
+        f" item_sum={totals.get('item_s', 0.0):.1f}s"
+        f" candles={totals.get('kernel_candles', 0.0):.1f}s enrich={totals.get('kernel_enrich', 0.0):.1f}s"
+        f" walk={totals.get('kernel_walk', 0.0):.1f}s sim={totals.get('kernel_sim', 0.0):.1f}s"
+    )
+
+
 def _apply_execution_actions(
     signal_rows: list[dict],
     diagnostics_out: dict[str, dict] | None = None,
@@ -9435,6 +9451,7 @@ def _apply_execution_actions(
     open position) and that time has passed, the pooled paper strategies not yet
     started are left for the next pass, which takes them first. Live strategies
     and the priority exit lane are never deferred."""
+    phase_started = time.monotonic()
     all_actions: list[str] = []
     account_equity = _get_account_equity()
 
@@ -9452,7 +9469,10 @@ def _apply_execution_actions(
     part_totals: dict[str, float] = {}
     parts_lock = threading.Lock()
 
-    def _timed(item: dict) -> list[str]:
+    serial_totals: dict[str, float] = {}
+    pool_totals: dict[str, float] = {}
+
+    def _timed(item: dict, lane: dict[str, float]) -> list[str]:
         started = time.monotonic()
         parts: dict[str, float] = {}
         _ITEM_PARTS_LOCAL.parts = parts
@@ -9461,9 +9481,15 @@ def _apply_execution_actions(
         finally:
             _ITEM_PARTS_LOCAL.parts = None
             with parts_lock:
-                item_seconds.append((str(item.get("strategy_id") or ""), time.monotonic() - started))
+                elapsed = time.monotonic() - started
+                item_seconds.append((str(item.get("strategy_id") or ""), elapsed))
+                lane["started"] = lane.get("started", 0) + 1
+                lane["item_s"] = lane.get("item_s", 0.0) + elapsed
                 for name, sec in parts.items():
-                    part_totals[name] = part_totals.get(name, 0.0) + sec
+                    lane[name] = lane.get(name, 0.0) + sec
+                    # Keep the existing Scan timings item_parts format intact.
+                    if name not in ("kernel_enrich", "kernel_sim"):
+                        part_totals[name] = part_totals.get(name, 0.0) + sec
 
     deadline = _SCAN_DEADLINE.get()
     deferred: list[str] = []
@@ -9477,7 +9503,7 @@ def _apply_execution_actions(
             with parts_lock:
                 deferred.append(str(item.get("strategy_id") or ""))
             return []
-        return _timed(item)
+        return _timed(item, pool_totals)
 
     serial_started = time.monotonic()
     serial_seconds = 0.0
@@ -9485,7 +9511,7 @@ def _apply_execution_actions(
         with ThreadPoolExecutor(max_workers=min(_EXEC_POOL_WORKERS, len(pooled))) as pool:
             futures = [pool.submit(_pooled, item) for item in pooled]
             for item in serial:
-                all_actions.extend(_timed(item))
+                all_actions.extend(_timed(item, serial_totals))
             serial_seconds = time.monotonic() - serial_started
             for future in futures:
                 try:
@@ -9494,9 +9520,10 @@ def _apply_execution_actions(
                     log.error("Execution pool task failed: %s", e, exc_info=True)
     else:
         for item in serial:
-            all_actions.extend(_timed(item))
+            all_actions.extend(_timed(item, serial_totals))
         serial_seconds = time.monotonic() - serial_started
 
+    pool_tail = time.monotonic() - serial_started - serial_seconds if pooled else 0.0
     if deadline is not None:
         with _DEFERRED_PAPER_LOCK:
             _DEFERRED_PAPER_IDS.clear()
@@ -9511,6 +9538,16 @@ def _apply_execution_actions(
     if timings_out is None:
         timings_out = _SCAN_EXEC_TIMINGS.get()
     if timings_out is not None:
+        # Headroom at submission is independent of thread scheduling. The
+        # worker still makes the admission decision when its item starts.
+        log.info(
+            "Scan lanes (%s) submit_headroom=%s setup=%.1fs serial_thread=%.1fs pool_tail=%.1fs | %s | %s",
+            "priority" if timings_out.get("phase") == "priority" else "ordinary",
+            "none" if deadline is None else f"{deadline - serial_started:+.1f}s",
+            serial_started - phase_started, serial_seconds, pool_tail,
+            _execution_lane_summary("serial", len(serial), serial_totals),
+            _execution_lane_summary("pool", len(pooled), pool_totals),
+        )
         timings_out["deferred"] = timings_out.get("deferred", 0) + len(deferred)
         timings_out["pooled"] = timings_out.get("pooled", 0) + len(pooled)
         timings_out["serial"] = timings_out.get("serial", 0) + len(serial)
@@ -9995,6 +10032,7 @@ def _run_scan_impl(*, execute_positions: bool = True, time_budget_seconds: float
             use_live_price_for_signal_price=use_live_price_for_signal_price,
         )
         _step("priority_signals")
+        exec_timings["phase"] = "priority"
         priority_actions = _apply_execution_actions(priority_rows, execution_diagnostics)
         _step("priority_execution")
 
@@ -10034,6 +10072,7 @@ def _run_scan_impl(*, execute_positions: bool = True, time_budget_seconds: float
     _step("diagnostics")
     all_actions: list[str] = list(priority_actions)
     if execution_allowed:
+        exec_timings["phase"] = "ordinary"
         _SCAN_DEADLINE.set(scan_deadline)
         try:
             all_actions.extend(_apply_execution_actions(rest_rows, execution_diagnostics))
