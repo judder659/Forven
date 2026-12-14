@@ -249,7 +249,7 @@ def test_repeating_bracket_cancel_failure_notifies_once(forven_db, monkeypatch):
         def cancel_order(self, asset, oid):
             return {"error": "venue unavailable"}
 
-    entry = {"asset": "ETH", "stop_order_id": "o-stop"}
+    entry = {"asset": "ETH", "stop_order_id": "o-stop", "status": "closed"}
     for _ in range(5):
         pm._cancel_bracket_legs(Venue(), "ETH", entry, trade_id="E1")
 

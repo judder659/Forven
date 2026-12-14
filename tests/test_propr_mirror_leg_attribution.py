@@ -289,6 +289,72 @@ def test_retired_bracket_retry_needs_exact_evidence(forven_db, order: object) ->
     assert not propr.cancelled
 
 
+@pytest.mark.parametrize("status", ["open", "close_failed", "error", "skipped", None])
+def test_cleanup_never_cancels_a_nonretired_stop(monkeypatch: pytest.MonkeyPatch, status: str | None) -> None:
+    monkeypatch.setattr(pm, "_notify_mirror_failure", lambda *a, **kw: None)
+    entry = {**_leg(0.5), "status": status, "bracket_cancel_pending": {"stop_order_id": "failed"}}
+    propr = FakePropr(orders=[{"orderId": "o-stop", "status": "open"}])
+    summary = {}
+    pm._retry_pending_bracket_cancellations(propr, {"TA": entry}, summary)
+    assert summary == {"bracket_cancel_pending": 1}
+    assert entry["status"] == status
+    assert entry["bracket_cancel_pending"]["stop_order_id"]
+    assert not propr.cancelled
+    assert not propr.order_lookups
+
+
+@pytest.mark.parametrize("status", ["open", "cancelled"])
+@pytest.mark.parametrize("fields", [
+    {"asset": "BTC"}, {"base": "BTC"}, {"reduceOnly": False}, {"reduceOnly": "false"},
+    {"reduce_only": False}, {"side": "buy"}, {"type": "take_profit_market"},
+    {"order_id": "different"}, {"accountId": "different"},
+])
+def test_retry_rejects_contradictory_identity_even_for_an_exact_id(
+    monkeypatch: pytest.MonkeyPatch, fields: dict, status: str
+) -> None:
+    monkeypatch.setattr(pm, "_notify_mirror_failure", lambda *a, **kw: None)
+    entry = {**_leg(0.5), "status": "closed", "account_id": "expected",
+             "bracket_cancel_pending": {"stop_order_id": "failed"}}
+    propr = FakePropr(orders=[{"orderId": "o-stop", "status": status, **fields}])
+    summary = {}
+    pm._retry_pending_bracket_cancellations(propr, {"TA": entry}, summary)
+    assert propr.order_lookups == ["o-stop"]
+    assert not propr.cancelled
+    assert summary == {"bracket_cancel_pending": 1}
+    assert "identity" in entry["bracket_cancel_pending"]["stop_order_id"]
+    assert pm._netting_conflict(propr, {"TA": entry}, "TB", "ETH", "long")
+
+
+def test_cancel_race_rechecks_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pm, "_notify_mirror_failure", lambda *a, **kw: None)
+    entry = {**_leg(0.5), "status": "closed", "bracket_cancel_pending": {"stop_order_id": "failed"}}
+    propr = FakePropr(orders=[{"orderId": "o-stop", "asset": "ETH", "status": "open"}])
+
+    def cancel(_asset: str, oid: str) -> dict:
+        propr.orders_book[0].update(asset="BTC", status="cancelled")
+        return {"already_filled_or_cancelled": True, "order_id": oid}
+
+    propr.cancel_order = cancel
+    pm._retry_pending_bracket_cancellations(propr, {"TA": entry}, {})
+    assert propr.order_lookups == ["o-stop", "o-stop"]
+    assert "identity" in entry["bracket_cancel_pending"]["stop_order_id"]
+
+
+@pytest.mark.parametrize("status", ["closed", "venue_missing"])
+def test_matching_short_bracket_can_still_be_cleaned_up(status: str) -> None:
+    entry = {**_leg(0.5, direction="short", tp_id="o-tp"), "status": status,
+             "bracket_cancel_pending": {"take_profit_order_id": "failed"}}
+    propr = FakePropr(orders=[{
+        "orderId": "o-tp", "asset": "eth", "status": "open", "side": "BUY",
+        "positionSide": "long", "type": "take_profit_market", "reduceOnly": True,
+    }])
+    summary = {}
+    pm._retry_pending_bracket_cancellations(propr, {"TA": entry}, summary)
+    assert propr.cancelled == ["o-tp"]
+    assert summary == {"bracket_cancel_recovered": 1}
+    assert "bracket_cancel_pending" not in entry
+
+
 def test_retired_partial_fill_survives_a_cancel_with_no_quantity(forven_db) -> None:
     entry = {**_leg(0.5), "status": "closed", "bracket_cancel_pending": {"stop_order_id": "failed"}}
     state = {"TA": entry}

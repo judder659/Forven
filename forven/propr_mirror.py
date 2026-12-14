@@ -1171,10 +1171,41 @@ def _remember_retired_partial(entry: dict, leg_key: str, order: dict | None) -> 
         entry[f"bracket_partial_review_{leg_key}"] = True
 
 
+def _bracket_identity_conflicts(entry: dict, leg_key: str, order: dict) -> bool:
+    """Historical order rows can be sparse. Never ignore a supplied contradiction."""
+    expected_id = str(entry[leg_key])
+    if any(str(order[key]) != expected_id for key in ("orderId", "order_id", "id") if key in order):
+        return True
+    asset = str(entry.get("asset") or "").strip().upper()
+    if not asset or any(
+        str(order[key]).strip().upper() != asset for key in ("asset", "base") if key in order
+    ):
+        return True
+    if any(order[key] is not True for key in ("reduceOnly", "reduce_only") if key in order):
+        return True
+    # Propr positionSide describes the order. A stop on a short is a BUY.
+    direction = str(entry.get("direction") or "").strip().lower()
+    closing_side = {"long": "sell", "short": "buy"}.get(direction)
+    if "side" in order and str(order["side"]).strip().lower() != closing_side:
+        return True
+    kind = "stop_market" if leg_key == "stop_order_id" else "take_profit_market"
+    if "type" in order and str(order["type"]).strip().lower() != kind:
+        return True
+    account = entry.get("account_id")
+    return bool(account) and any(
+        str(order[key]) != str(account) for key in ("accountId", "account_id") if key in order
+    )
+
+
+_BRACKET_IDENTITY_ERROR = "order identity conflicts with the retired bracket; review required"
+
+
 def _retired_bracket_error(
     entry: dict, leg_key: str, readable: bool, order: dict | None
 ) -> str | None:
     """A terminal order can still represent an unaccounted reduction of a sibling."""
+    if order and _bracket_identity_conflicts(entry, leg_key, order):
+        return _BRACKET_IDENTITY_ERROR
     status = _order_row_status(order) if order else ""
     label = "stop" if leg_key == "stop_order_id" else "take-profit"
     _remember_retired_partial(entry, leg_key, order)
@@ -1192,6 +1223,8 @@ def _cancel_retired_order(
     propr: Any, asset: str, entry: dict, leg_key: str, *, retry: bool, throttled: bool
 ) -> str | None:
     """Read pending orders first. Only retry a write for a known working order."""
+    if entry.get("status") not in ("closed", "venue_missing"):
+        return "leg has not retired; preserve protection and review pending cleanup"
     leg_id = entry[leg_key]
     partial = False
     if retry:
@@ -1199,6 +1232,8 @@ def _cancel_retired_order(
         status = _order_row_status(order) if order else ""
         if status not in ("open", "pending", "new", "partially_filled"):
             return _retired_bracket_error(entry, leg_key, readable, order)
+        if order and _bracket_identity_conflicts(entry, leg_key, order):
+            return _BRACKET_IDENTITY_ERROR
         _remember_retired_partial(entry, leg_key, order)
         partial = status == "partially_filled" or entry.get(f"bracket_partial_review_{leg_key}")
     if throttled:
