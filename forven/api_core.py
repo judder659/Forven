@@ -275,6 +275,8 @@ from forven.backtest_api import (  # noqa: F401
     _set_backtest_result_trash,
     _sqlite_backtest_summaries,
     _history_number,
+    _history_metrics,
+    _history_percent,
     _summarize_rows,
     _update_optimization_result_row,
     _write_backtest_chart_artifacts,
