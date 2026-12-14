@@ -9,6 +9,9 @@ const config = {
 	preprocess: vitePreprocess(),
 
 	kit: {
+		// Forven uses the FastAPI client. Keep remote handlers off while supporting
+		// Node 20 with Kit 2 (GHSA-3r8g-jcqq-3p5j).
+		experimental: { remoteFunctions: false },
 		adapter: usePackaged
 			? adapterStatic({ pages: 'build', assets: 'build', fallback: 'index.html', strict: false })
 			: adapterAuto(),
