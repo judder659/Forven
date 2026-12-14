@@ -23,9 +23,14 @@ def _blocks_only_opens(reason: str | None, strategy: dict) -> bool:
 def trade_snapshot(strategy_id: str) -> dict[str, dict] | None:
     try:
         with importlib.import_module("forven.db").get_db_best_effort() as conn:
+            # Seek both ID indexes instead of scanning the whole ledger twice
+            # per strategy. Keep the original untyped comparison on matches
+            # (TEXT affinity would otherwise turn numeric 7 into "7") and
+            # restore the old scan order when merging canonical and legacy rows.
             return {row["id"]: dict(row) for row in conn.execute(
                 "SELECT id, status, fill_entry_price, fill_exit_price FROM trades "
-                "WHERE COALESCE(strategy_id, strategy) = ?", (strategy_id,),
+                "WHERE (strategy_id = :sid OR (strategy_id IS NULL AND strategy = :sid)) "
+                "AND COALESCE(strategy_id, strategy) = :sid ORDER BY rowid", {"sid": strategy_id},
             )}
     except Exception:
         return None

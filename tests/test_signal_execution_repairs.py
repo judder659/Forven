@@ -143,6 +143,57 @@ def test_net_dollars_mix_live_and_paper_without_double_costs(forven_db) -> None:
         assert conn.execute("SELECT pnl_usd FROM trades WHERE id='live'").fetchone()[0] == 10
 
 
+def test_trade_snapshot_matches_legacy_membership_order_and_types(forven_db: Path) -> None:
+    # Alternate canonical and legacy matches. Empty and conflicting canonical
+    # values must suppress the legacy alias, and a BLOB must stay distinct.
+    _trade("z-first", strategy_id=None, strategy="7", fill_exit_price=120.0)
+    _trade("a-second", strategy_id="7", strategy="elsewhere", status="FAILED", fill_entry_price=None)
+    _trade("empty", strategy_id="", strategy="7")
+    _trade("conflict", strategy_id="other", strategy="7")
+    _trade("blob", strategy_id=b"7", strategy="7")
+    _trade("legacy-blob", strategy_id=None, strategy=b"7")
+    _trade("third", strategy_id=None, strategy="7", execution_type="paper")
+    _trade("last", strategy_id="7", strategy="7", status="OPEN")
+    with get_db() as conn:
+        for sid in ("7", 7, 7.0, b"7", "", "other", "elsewhere", None):
+            expected = [
+                (row["id"], dict(row)) for row in conn.execute(
+                    "SELECT id, status, fill_entry_price, fill_exit_price FROM trades "
+                    "WHERE COALESCE(strategy_id, strategy) = ?", (sid,),
+                )
+            ]
+            actual = trade_snapshot(sid)
+            assert actual is not None and list(actual.items()) == expected
+    assert list(trade_snapshot("7")) == ["z-first", "a-second", "third", "last"]
+
+
+def test_trade_snapshot_uses_indexes_for_both_identity_columns(
+    forven_db: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import nullcontext
+
+    from forven import db
+
+    with get_db() as conn:
+        conn.executemany(
+            "INSERT INTO trades(id, strategy_id, strategy, asset, direction, status) "
+            "VALUES (?, ?, ?, 'BTC', 'long', 'CLOSED')",
+            [(f"id-{i}", f"s{i}" if i % 2 else None, f"s{i}") for i in range(1000)],
+        )
+        monkeypatch.setattr(db, "get_db_best_effort", lambda: nullcontext(conn))
+        statements = []
+        conn.set_trace_callback(statements.append)
+        try:
+            assert list(trade_snapshot("s24")) == ["id-24"]
+        finally:
+            conn.set_trace_callback(None)
+        (query,) = statements
+        plan = [row["detail"] for row in conn.execute("EXPLAIN QUERY PLAN " + query)]
+        assert not any("SCAN trades" in line for line in plan)
+        assert any("strategy_id=?" in line for line in plan)
+        assert any("strategy=?" in line for line in plan)
+
+
 def test_execution_outcome_uses_fills_and_updates_the_evaluation(forven_db) -> None:
     result_id = record_signal_result("audit", "BTC", "entry", matched=True)
     item = {"strategy_id": "audit", "strategy": {"asset": "BTC"}, "signal_result_ids": {"entry": result_id}}
