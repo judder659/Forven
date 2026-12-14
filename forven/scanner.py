@@ -714,15 +714,22 @@ def _get_paper_strategy_equity(strategy_id: str) -> float:
 
         with get_db() as conn:
             initial_capital = paper_initial_capital(conn, sid)
+            # Seek both ID indexes, then apply the original identity rule
+            # (blank and NULL IDs fall back to strategy). Restore rowid order
+            # before SUM so merging the indexes cannot reorder floating PnL.
             row = conn.execute(
                 """
                 SELECT COALESCE(SUM(pnl_usd), 0.0) AS realized
-                FROM trades
-                WHERE COALESCE(NULLIF(strategy_id, ''), strategy) = ?
-                  AND status = 'CLOSED'
-                  AND LOWER(COALESCE(execution_type, '')) IN ('paper', 'paper_challenger', 'simulation')
+                FROM (
+                    SELECT pnl_usd FROM trades
+                    WHERE (strategy_id = :sid OR strategy = :sid)
+                      AND COALESCE(NULLIF(strategy_id, ''), strategy) = :sid
+                      AND +status = 'CLOSED'
+                      AND LOWER(COALESCE(execution_type, '')) IN ('paper', 'paper_challenger', 'simulation')
+                    ORDER BY rowid
+                )
                 """,
-                (sid,),
+                {"sid": sid},
             ).fetchone()
         realized = float((dict(row).get("realized") if row else 0.0) or 0.0)
     except Exception:
@@ -9550,16 +9557,24 @@ def _dispatch_execution_action_item(
         # decisions with real fills).
         if _paper_kernel_execution_enabled() and _is_kernel_paper_strategy(strat):
             kernel_mode = "paper"
-            container = _paper_container(strat_id, strat)
-            if container:
-                actions = manage_container_via_kernel(
-                    strat_id, strat, container[0], since=container[1],
-                    account_equity=account_equity, diagnostics=diagnostics_out,
-                )
-            else:
-                actions = manage_positions_via_kernel(
-                    strat_id, strat, account_equity=account_equity, execution_type="paper", diagnostics=diagnostics_out,
-                )
+            # Keep the reader local to this paper item. KV values, including
+            # the paper reset anchor, must reflect commits between reads.
+            with ExitStack() as stack:
+                try:
+                    stack.enter_context(kv_read_scope())
+                except (sqlite3.Error, OSError):
+                    # Fall back only on entry. Never replay a partial dispatch.
+                    log.debug("Paper dispatch KV reader unavailable", exc_info=True)
+                container = _paper_container(strat_id, strat)
+                if container:
+                    actions = manage_container_via_kernel(
+                        strat_id, strat, container[0], since=container[1],
+                        account_equity=account_equity, diagnostics=diagnostics_out,
+                    )
+                else:
+                    actions = manage_positions_via_kernel(
+                        strat_id, strat, account_equity=account_equity, execution_type="paper", diagnostics=diagnostics_out,
+                    )
         elif _live_kernel_execution_enabled() and _is_live_kernel_stage(strat):
             kernel_mode = "live"
             actions = manage_positions_via_kernel(
