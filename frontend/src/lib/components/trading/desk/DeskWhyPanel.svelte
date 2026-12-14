@@ -5,7 +5,7 @@
 	import type { DeskMode, JournalEvent } from '$lib/api/desk';
 	import { describeRefusal, humanRegime } from '$lib/utils/tradingDesk/describe';
 	import { ago, cap1, fmtDateTime, fmtDay, fmtNum, fmtPct, fmtTime, fmtUsd, lastBarClose, num } from '$lib/utils/tradingDesk/format';
-	import { blockingGates } from '$lib/utils/tradingDesk/gates';
+	import { accountPolicy, blockingGates } from '$lib/utils/tradingDesk/gates';
 	import type { DeskRow } from '$lib/utils/tradingDesk/rows';
 	import ExecutionCheckPanel from '$lib/components/strategy/ExecutionCheckPanel.svelte';
 	import type { ExecutionCheck } from '$lib/api/executionCheck';
@@ -85,23 +85,28 @@
 			});
 		}
 		if (mode === 'live') {
+			const policy = accountPolicy(dashboard, risk);
+			const loss = num(dashboard?.daily_risk?.pnl_pct);
+			const limit = num(risk?.limits?.daily_loss_limit);
 			list.push({
-				tone: blocking.length ? 'fail' : 'ok',
-				title: blocking.length ? 'An account gate is closed' : 'Account gates clear',
-				body: blocking.length
-					? blocking.map((entry) => `${entry.name}: ${entry.value}`).join(' · ')
-					: `Kill switch off, daily loss ${fmtPct(Math.abs(Math.min(0, (num(dashboard?.daily_risk?.pnl_pct) ?? 0) * 100)), 2, false)} of the ${fmtPct((num(risk?.limits?.daily_loss_limit) ?? 0.05) * 100, 0, false)} limit, recovery ${dashboard?.recovery?.status ?? 'ok'}, exchange APIs healthy.`,
+				tone: policy === null ? 'caution' : policy ? 'ok' : 'fail',
+				title: policy === null ? 'Account checks incomplete' : policy ? 'Account gates clear' : 'Trading blocked',
+				body: policy === true
+					? `Daily loss ${fmtPct(loss === null ? null : Math.max(0, -loss * 100), 2, false)} of the ${fmtPct(limit === null ? null : limit * 100, 0, false)} limit.`
+					: blocking.map(entry => `${entry.name}: ${entry.value}`).join(' · ') || 'Check Risk for details.',
 			});
 			const wallets = (fleet?.capacity?.wallets ?? []).filter((wallet) => wallet.sides.some((side) => sides.includes(side)));
 			const books = risk?.portfolio_budget_live?.per_book ?? {};
 			const slice = risk?.portfolio_budget_live?.capital_slice?.slice_usd ?? fleet?.capacity?.slice_usd ?? null;
 			const netting = Boolean(fleet?.capacity?.netting);
 			list.push({
-				tone: wallets.some((wallet) => wallet.over_capacity) ? 'caution' : 'ok',
+				tone: !wallets.length || wallets.some((wallet) => wallet.over_capacity) ? 'caution' : 'ok',
 				title: 'Room in the wallets it uses',
 				body: `${wallets.map((wallet) => {
 					const book = books[wallet.wallet];
-					const free = (num(book?.limit_usd) ?? num(wallet.capacity_usd) ?? 0) - (num(book?.margin_usd) ?? 0);
+					const cap = num(book?.limit_usd) ?? num(wallet.capacity_usd);
+					const used = num(book?.margin_usd);
+					const free = cap === null || used === null ? null : cap - used;
 					const worstText =
 						netting || wallet.worst_case_margin_usd === null
 							? ''

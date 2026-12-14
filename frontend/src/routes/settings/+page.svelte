@@ -189,7 +189,7 @@
 
 <svelte:window on:beforeunload={handleBeforeUnload} />
 
-<div class="min-h-screen bg-sc-bg text-sc-ink p-6 space-y-6">
+<div class="min-h-full bg-sc-bg text-sc-ink p-3 md:p-6 space-y-6">
 	<header class="flex items-baseline justify-between gap-4 border-b border-sc-line pb-4">
 		<h1 class="text-[22px] font-semibold tracking-[-0.01em] text-sc-ink">Settings</h1>
 		<div class="w-full max-w-md"><SettingsSearch /></div>
@@ -218,7 +218,7 @@
 			<p class="text-xs text-red-400">Failed to load settings: {loadError}</p>
 		</div>
 	{:else if settings}
-		<div class="flex gap-6">
+		<div class="flex flex-col lg:flex-row gap-6">
 			<SettingsSidebar active={showChanged ? 'changed' : activeArea} onChange={setArea} />
 			<div class="flex-1 min-w-0">
 				{#if showChanged}

@@ -102,3 +102,140 @@ def test_dashboard_circuit_breakers_all_open(forven_db, monkeypatch):
         "hl_trade": "open",
         "hl_account": "open",
     }
+
+
+def test_absent_signals_and_reconstructed_equity_do_not_look_verified(forven_db, monkeypatch) -> None:
+    _stub_dashboard_deps(monkeypatch)
+    monkeypatch.setattr(control_plane_status, "get_system_pause_state", lambda: {})
+    monkeypatch.setattr(control_plane_status, "normalize_daemon_state", lambda **kwargs: {
+        "exchange_account": {"source": "exchange", "network": "testnet"},
+        "account_equity": 1000.0,
+    })
+    payload = control_plane_status.get_dashboard()
+    assert payload["paused"] is None
+    assert payload["risk"]["kill_switch_active"] is None
+    assert payload["risk"]["daily_loss_halt"] is None
+    assert payload["recovery"]["active"] is None
+    assert payload["recovery"]["requires_operator"] is None
+    assert payload["account"]["source"] == "estimated"
+    assert payload["account"]["synced_at"] is None
+
+
+def test_exchange_zero_does_not_become_simulated_starting_capital(forven_db, monkeypatch) -> None:
+    _stub_dashboard_deps(monkeypatch)
+    monkeypatch.setattr(control_plane_status, "normalize_daemon_state", lambda **kwargs: {
+        "exchange_account": {"source": "books_only", "network": "testnet", "accountValue": 0.0},
+        "account_equity": 1000.0,
+    })
+    account = control_plane_status.get_dashboard()["account"]
+    assert account["accountValue"] == 0.0
+    assert account["source"] == "books_only"
+
+
+def test_slow_dashboard_read_cannot_revert_recovery_or_erase_book_state(forven_db, monkeypatch):
+    from forven import daemon, db
+
+    _stub_dashboard_deps(monkeypatch)
+    latest = {"recovery_active": True, "exchange_account": {"books": {"long": 100}}}
+
+    def respond(**kwargs):
+        db.kv_set("daemon_state", latest)
+        return {"source": "books_only", "accountValue": 100, "books": {"long": 100}}
+
+    monkeypatch.setattr("forven.api_domains.trading._resolve_exchange_testnet", lambda: True)
+    monkeypatch.setattr(daemon, "_book_aware_account_value", respond)
+    payload = control_plane_status.get_dashboard(require_account_connection=True)
+    assert db.kv_get("daemon_state") == latest
+    assert payload["account"]["network"] == "testnet"
+    assert payload["account"]["withdrawable"] is None
+    assert payload["account"]["totalMarginUsed"] is None
+
+
+def test_network_of_recovery_is_not_proof_of_account_network(forven_db, monkeypatch):
+    _stub_dashboard_deps(monkeypatch)
+    monkeypatch.setattr(control_plane_status, "normalize_daemon_state", lambda **kwargs: {
+        "recovery_network": "mainnet",
+        "exchange_account": {"source": "exchange", "accountValue": 123, "synced_at": "2026-12-13"},
+    })
+    payload = control_plane_status.get_dashboard()
+    assert payload["recovery"]["network"] == "mainnet"
+    assert payload["account"]["network"] is None
+
+
+def test_strict_dashboard_does_not_expose_provider_error(forven_db, monkeypatch):
+    import pytest
+
+    from forven import daemon
+
+    _stub_dashboard_deps(monkeypatch)
+    monkeypatch.setattr("forven.api_domains.trading._resolve_exchange_testnet", lambda: True)
+
+    def unavailable(**kwargs):
+        raise RuntimeError("sensitive upstream details")
+
+    monkeypatch.setattr(daemon, "_book_aware_account_value", unavailable)
+    with pytest.raises(control_plane_status.HTTPException) as exc:
+        control_plane_status.get_dashboard(require_account_connection=True)
+    assert exc.value.status_code == 503
+    assert "sensitive" not in exc.value.detail
+
+
+def test_cached_book_read_is_not_fresh_capital_and_recovers(forven_db, monkeypatch) -> None:
+    from forven import daemon
+    from forven.api_domains.paper import _resolve_real_account_snapshot
+
+    _stub_dashboard_deps(monkeypatch)
+    state = {}
+    monkeypatch.setattr(control_plane_status, "normalize_daemon_state", lambda **kwargs: state)
+    for degraded in (False, True, False):
+        daemon._persist_exchange_account_snapshot(state, {
+            "source": "books_only", "accountValue": 400, "books": {"long": 400}, "degraded": degraded,
+        }, testnet=True)
+        payload = control_plane_status.get_dashboard()
+        account = payload["account"]
+        assert account["network"] == "testnet"
+        assert account["degraded"] is degraded
+        assert account["source"] == ("estimated" if degraded else "books_only")
+        assert (account["synced_at"] is None) is degraded
+        assert _resolve_real_account_snapshot(state)["available"] is (not degraded)
+        if degraded:
+            assert account["withdrawable"] is None
+            assert account["totalMarginUsed"] is None
+
+
+def test_strict_dashboard_refuses_cached_book_equity(forven_db, monkeypatch) -> None:
+    import pytest
+
+    from forven import daemon
+
+    _stub_dashboard_deps(monkeypatch)
+    monkeypatch.setattr("forven.api_domains.trading._resolve_exchange_testnet", lambda: True)
+    monkeypatch.setattr(daemon, "_book_aware_account_value", lambda **kwargs: {
+        "source": "books_only", "accountValue": 400, "degraded": True,
+    })
+    with pytest.raises(control_plane_status.HTTPException) as exc:
+        control_plane_status.get_dashboard(require_account_connection=True)
+    assert exc.value.status_code == 503
+
+
+def test_same_network_wallet_change_invalidates_existing_snapshot(forven_db, monkeypatch) -> None:
+    from forven import daemon
+    from forven.api_domains.paper import _resolve_real_account_snapshot
+
+    _stub_dashboard_deps(monkeypatch)
+    state = {}
+    stamp = ["a" * 64]
+    monkeypatch.setattr(daemon, "account_scope", lambda testnet: stamp[0])
+    monkeypatch.setattr("forven.api_domains.trading._resolve_exchange_testnet", lambda: True)
+    monkeypatch.setattr(control_plane_status, "normalize_daemon_state", lambda **kw: state)
+    daemon._persist_exchange_account_snapshot(state, {
+        "accountValue": 500, "withdrawable": 470, "source": "exchange", "account_scope": stamp[0],
+    }, testnet=True)
+    assert control_plane_status.get_dashboard()["account"]["account_scope"] == stamp[0]
+    assert _resolve_real_account_snapshot(state)["available"]
+    stamp[0] = "b" * 64
+    account = control_plane_status.get_dashboard()["account"]
+    assert account["degraded"] and not account.get("account_scope")
+    assert account["withdrawable"] is None and account["synced_at"] is None
+    assert account["accountValue"] is None and account["network"] is None
+    assert not _resolve_real_account_snapshot(state)["available"]

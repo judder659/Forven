@@ -3,7 +3,7 @@
 
 """Forven — Algorithmic trading operations framework."""
 
-__version__ = "0.1.34"
+__version__ = "1.0.0.dev1"
 
 
 def _cap_math_library_threads() -> None:
@@ -54,7 +54,16 @@ def _archive_version(path=None) -> str | None:
     return raw[1:]
 
 
-__version__ = _archive_version() or __version__
+def _package_version(declared: str, archive: str | None) -> str:
+    """An exact release tag wins. A previous tag cannot label a newer dev build."""
+    import re
+
+    if ".dev" in declared and archive and re.fullmatch(r"\d+\.\d+\.\d+-\d+-g[0-9a-f]+", archive):
+        return declared
+    return archive or declared
+
+
+__version__ = _package_version(__version__, _archive_version())
 
 
 def _install_ta_import_tripwire() -> None:

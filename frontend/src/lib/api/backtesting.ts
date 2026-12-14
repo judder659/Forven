@@ -344,6 +344,29 @@ export async function getResults(
 	return fetchApi(`/results?${params}`);
 }
 
+type HistoryMetric = 'total_return' | 'sharpe_ratio' | 'max_drawdown' | 'win_rate' | 'total_trades';
+
+export interface BacktestHistoryPage {
+	current_engine_version?: number;
+	items: (Omit<ResultSummary, HistoryMetric> & Record<HistoryMetric, number | null> & {
+		profit_factor_is_infinite?: boolean;
+		engine_version?: number | null;
+	})[];
+	offset: number;
+	total: number;
+	symbols: string[];
+	types: string[];
+	remote_capped: boolean;
+}
+
+export function getResultsPage(query: {
+	search: string; symbol: string; kind: string; sort: string;
+	direction: 'asc' | 'desc'; offset: number; limit: number;
+}): Promise<BacktestHistoryPage> {
+	const params = new URLSearchParams({ ...query, offset: String(query.offset), limit: String(query.limit) });
+	return fetchApi('/backtest-history?' + params);
+}
+
 export async function getResultsCount(
 	since?: string,
 	strategy?: string,

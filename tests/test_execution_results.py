@@ -56,3 +56,21 @@ def test_invalid_requested_quantity_is_unknown(quantity):
 def test_nonfinite_or_nonpositive_price_is_not_execution_evidence(price):
     receipt = parse_close_receipt({"filled_size": 1, "exit_price": price}, 1.0)
     assert receipt.fill_price is None
+
+
+@pytest.mark.parametrize("quantity", [True, False, 1.1, 10 ** 400])
+def test_mismatched_or_invalid_receipt_is_unknown(quantity):
+    receipt = parse_close_receipt({"filled_size": quantity, "exit_price": 100}, 1.0)
+    assert receipt.outcome == "unknown"
+    assert receipt.residual_size == 1.0
+
+
+def test_simulator_close_provides_fill_and_quantity(monkeypatch):
+    from forven.sim import mock_exchange
+
+    monkeypatch.setattr(mock_exchange, "_get_virtual_price", lambda asset: 50000)
+    monkeypatch.setattr(mock_exchange, "_calculate_dynamic_slippage", lambda *a, **kw: 0.999)
+    response = mock_exchange.sim_close_position("BTC", 0.25)
+    receipt = parse_close_receipt(response, 0.25)
+    assert receipt.outcome == "filled"
+    assert receipt.fill_price == 49950

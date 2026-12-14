@@ -1,8 +1,9 @@
 // @vitest-environment node
+import { EventEmitter } from 'node:events';
 import { createServer, type Server } from 'node:http';
 import { connect } from 'node:net';
 import { networkInterfaces } from 'node:os';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { dashboardAllowsNetwork, guardServer, isLoopbackAddress } from '../../lan-guard';
 
 describe('isLoopbackAddress', () => {
@@ -64,7 +65,13 @@ describe('guardServer', () => {
 		const warnings: string[] = [];
 		server = createServer((_req, res) => res.end('ok'));
 		guardServer(server, (message) => warnings.push(message));
-		await new Promise<void>((done) => server!.listen(0, '0.0.0.0', () => done()));
+		await new Promise<void>((done, reject) => {
+			server!.once('error', reject);
+			server!.listen(0, '0.0.0.0', () => {
+				server!.off('error', reject);
+				done();
+			});
+		});
 		const address = server.address();
 		return { port: typeof address === 'object' && address ? address.port : 0, warnings };
 	}
@@ -81,5 +88,21 @@ describe('guardServer', () => {
 		expect(await request(lan, port)).toBe('refused');
 		expect(warnings).toHaveLength(1);
 		expect(warnings[0]).toContain('FORVEN_BIND_HOST');
+	});
+});
+
+describe('dashboard connection policy before request handling', () => {
+	it('closes every nonlocal connection before the next listener, with one warning per address', () => {
+		const server = new EventEmitter();
+		const warning = vi.fn();
+		const handled: boolean[] = [];
+		server.on('connection', socket => handled.push(socket.destroy.mock.calls.length === 0));
+		guardServer(server as Server, warning);
+		for (const remoteAddress of ['::1', '::ffff:127.0.0.1', '192.168.1.20', '192.168.1.20', undefined]) {
+			server.emit('connection', { remoteAddress, destroy: vi.fn() });
+		}
+		expect(handled).toEqual([true, true, false, false, false]);
+		expect(warning).toHaveBeenCalledTimes(2);
+		expect(warning.mock.calls[0][0]).toContain('FORVEN_BIND_HOST');
 	});
 });

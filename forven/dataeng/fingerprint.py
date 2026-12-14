@@ -45,6 +45,7 @@ import pandas as pd
 log = logging.getLogger("forven.dataeng.fingerprint")
 
 FINGERPRINT_VERSION = 1
+_ONE_MONTH = np.timedelta64(1, "M")
 CANONICAL_VENUE = "canonical"
 EMPTY_MONTH_HASH = hashlib.sha256(b"").hexdigest()[:32]
 _ROW_DTYPE = np.dtype([("t", "<i8"), ("o", "<f8"), ("h", "<f8"), ("l", "<f8"), ("c", "<f8"), ("v", "<f8")])
@@ -150,7 +151,8 @@ def _hash_months(rows: np.ndarray) -> MonthTable:
 def _month_bounds_ms(month: str) -> tuple[int, int]:
     """[first ms, last ms] of a UTC calendar month ("YYYY-MM")."""
     start = np.datetime64(month, "M")
-    return int(start.astype("datetime64[ms]").astype(np.int64)), int((start + 1).astype("datetime64[ms]").astype(np.int64)) - 1
+    following = start + _ONE_MONTH
+    return int(start.astype("datetime64[ms]").astype(np.int64)), int(following.astype("datetime64[ms]").astype(np.int64)) - 1
 
 
 def _month_of(ms: int) -> str:
@@ -222,7 +224,7 @@ def _window_hashes(paths: Sequence[Path], start: object, end: object) -> dict[st
         else:  # an edge month: only the bars inside the window count
             edge = _hash_months(_read_bars(paths, max(lo, start_ms), min(hi, end_ms))) if paths else {}
             out[key] = edge.get(key, (0, EMPTY_MONTH_HASH))[1]
-        month += 1
+        month += _ONE_MONTH
     return out
 
 

@@ -1,4 +1,14 @@
 <script lang="ts">
+	import LeaveDraft from '$lib/components/ui/LeaveDraft.svelte';
+	let guard: LeaveDraft;
+	let baseline = '';
+	function changed() {
+		return currentLibraryId ? dirty : !!baseline && draftSnapshot !== baseline;
+	}
+	async function markLoaded() {
+		await tick();
+		baseline = draftSnapshot;
+	}
 	import { onMount, onDestroy, tick } from 'svelte';
 	import { editableSnapshot } from '$lib/utils/creatorRevision';
 	import { checkIdeaReadiness, type IdeaReadiness } from '$lib/api/strategyCreator';
@@ -190,6 +200,7 @@
 	// A different strategy starts a fresh line of research: its own undo history
 	// and its own count of results seen.
 	function resetSession() {
+		void markLoaded();
 		resetHistory();
 		variants = [];
 		versionCount = 0;
@@ -1290,6 +1301,9 @@ TYPE_NAME = "my_strategy"
 	}
 
 	onMount(async () => {
+		// Establish the draft before the first edit. A slow metadata read must
+		// never replace work already typed into the editor.
+		applyTemplate(STRATEGY_TEMPLATES[0].id, { quiet: true });
 		try {
 			// Symbol suggestions are non-essential: keep the empty-array fallback so the
 			// page still renders, but surface the failure instead of silently showing an
@@ -1309,8 +1323,6 @@ TYPE_NAME = "my_strategy"
 		}
 		loadLibrary();
 		loadPrebuilt();
-		// Seed with a template so the page is productive on first load.
-		applyTemplate(STRATEGY_TEMPLATES[0].id, { quiet: true });
 	});
 
 	const chip = 'border border-sc-line2 px-2 py-1 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] transition-colors';
@@ -1340,12 +1352,13 @@ TYPE_NAME = "my_strategy"
 {/snippet}
 
 <div class="flex min-h-full flex-col lg:h-full">
+	<LeaveDraft bind:this={guard} {changed} save={() => { launcherOpen = false; requestSave(); }} />
 	<!-- Title bar: identity, history and the main actions -->
 	<header class="flex flex-wrap items-center gap-2 border-b border-sc-line px-4 py-2">
 		<span class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Creator</span>
 		<input bind:value={strategyName} placeholder="Strategy name" aria-label="strategy name"
 			class="min-w-[10rem] max-w-[18rem] flex-1 border border-transparent bg-transparent px-1.5 py-1 text-[15px] font-bold text-sc-ink outline-none hover:border-sc-line2 focus:border-sc-ink" />
-		{#if currentLibraryId && dirty}
+		{#if (currentLibraryId && dirty) || (!currentLibraryId && baseline && baseline !== draftSnapshot)}
 			<span class="border border-amber-800 px-1.5 py-0.5 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-amber-400" title="Save before sending to Forge">Unsaved changes</span>
 		{:else if currentLibraryId && savedEntry}
 			<span class="border border-sc-line2 px-1.5 py-0.5 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink2">Saved · v{savedEntry.version} · {savedEntry.status}</span>
@@ -1704,15 +1717,15 @@ TYPE_NAME = "my_strategy"
 	<StrategyLauncher {library} {libraryLoading} templates={STRATEGY_TEMPLATES} {prebuilt} {appStrategies} {includeAppGenerated} {appLoading}
 		{currentLibraryId} {forging} tab={launcherTab}
 		on:close={() => (launcherOpen = false)}
-		on:blank={blankCanvas}
-		on:template={(e) => applyTemplate(e.detail)}
-		on:openEntry={(e) => openLibraryEntry(e.detail)}
+		on:blank={() => guard.replaceDraft(blankCanvas)}
+		on:template={(e) => guard.replaceDraft(() => applyTemplate(e.detail))}
+		on:openEntry={(e) => guard.replaceDraft(() => openLibraryEntry(e.detail))}
 		on:duplicate={(e) => duplicateEntry(e.detail.entry, e.detail.event)}
 		on:remove={(e) => deleteEntry(e.detail.entry, e.detail.event)}
 		on:forge={(e) => forgeEntry(e.detail.entry, e.detail.event)}
-		on:system={(e) => openSystemStrategy(e.detail.id, findStrategy(e.detail.source === 'pre' ? prebuilt : appStrategies, e.detail.id))}
+		on:system={(e) => guard.replaceDraft(() => openSystemStrategy(e.detail.id, findStrategy(e.detail.source === 'pre' ? prebuilt : appStrategies, e.detail.id)))}
 		on:toggleApp={toggleAppGenerated}
-		on:import={() => { launcherOpen = false; showImportDialog = true; }} />
+		on:import={() => guard.replaceDraft(() => { launcherOpen = false; showImportDialog = true; })} />
 {/if}
 
 <!-- Save prompt: overwrite the opened strategy or create a new one -->

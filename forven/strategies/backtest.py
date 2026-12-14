@@ -5040,7 +5040,7 @@ def _build_funding_context(
     price-only and the caller's post-walk :func:`_apply_funding_to_trades` still marks the
     result funding-incomplete (unchanged behaviour). When present, the ``rates`` array is
     the raw per-bar funding rate (NaN preserved so a missing bar surfaces as
-    funding-incomplete, exactly like the post-walk pass's window.isna() check).
+    funding-incomplete, just as in the post-walk pass).
 
     Sign/scale are applied inside the kernel's ``_accrue_funding_gross`` to mirror
     :func:`_apply_funding_to_trades` bit-for-bit (verified by
@@ -5048,7 +5048,7 @@ def _build_funding_context(
     """
     if df is None or "funding_rate" not in getattr(df, "columns", []):
         return None
-    rates = df["funding_rate"].to_numpy(dtype=float)  # NaN preserved for incomplete bars
+    rates = df["funding_rate"].to_numpy(dtype=float, na_value=np.nan)  # preserve gaps
     hours = _hours_per_bar(str(timeframe or "1h"))
     return _kernel.FundingContext(rates=rates, hours_per_bar=float(hours))
 
@@ -5083,8 +5083,7 @@ def _apply_funding_to_trades(
             t["funding_cost_pct"] = 0.0
         return trades, False
 
-    fr = df["funding_rate"]
-    n = len(fr)
+    rates = df["funding_rate"].to_numpy(dtype=float, na_value=np.nan)
     hours = _hours_per_bar(timeframe)
     lev = max(float(leverage), 0.0)
     all_complete = True
@@ -5096,7 +5095,7 @@ def _apply_funding_to_trades(
             if not bool(t.get("funding_complete", True)):
                 all_complete = False
             continue
-        entry_bar = max(int(t.get("entry_bar", 0)), 0)
+        entry_bar = int(t.get("entry_bar", 0))
         bars_held = max(int(t.get("bars_held", 0)), 0)
         if bars_held <= 0:
             # Zero-bar trade (e.g. a final-bar entry force-closed at the same bar) holds
@@ -5107,10 +5106,7 @@ def _apply_funding_to_trades(
             t["funding_applied"] = True
             t["funding_complete"] = True
             continue
-        exit_bar = min(entry_bar + bars_held, n)
-        window = fr.iloc[entry_bar:exit_bar]
-        complete = bool(len(window)) and not bool(window.isna().any())
-        funding_sum = float(window.fillna(0.0).sum()) if len(window) else 0.0
+        funding_sum, complete = _kernel.funding_window(rates, entry_bar, entry_bar + bars_held)
         sign = _trade_direction_sign(str(t.get("direction", "long")))
         # funding_pnl < 0 for a long when funding_rate > 0 (long pays the funding).
         # Funding accrues on the actual notional held, so it scales with the
@@ -6609,33 +6605,18 @@ def backtest_strategy(
 
     data_end = df.index[-1].isoformat()
 
-    # Integrate funding data for funding strategy backtesting
-
-    if family_strategy_type == "funding":
-
-        from forven.strategies.sentiment import get_funding_for_backtest
-
-        df = df.copy()
-
-        # Convert timestamp to milliseconds if needed
-
-        if "timestamp" in df.columns:
-            ts_source = df["timestamp"]
-        else:
-            ts_source = pd.Series(df.index, index=df.index, name="timestamp")
-
-        if pd.api.types.is_integer_dtype(ts_source.dtype):
-            ts_col = ts_source.astype("int64")
-        else:
-            ts_col = (
-                pd.to_datetime(ts_source, utc=True, errors="coerce")
-                - pd.Timestamp("1970-01-01", tz="UTC")
-            ) // pd.Timedelta("1ms")
-            ts_col = ts_col.ffill().bfill().astype("int64")
-
-        df['funding_rate'] = ts_col.apply(
-            lambda ts: get_funding_for_backtest(asset.replace('-USDT', '').replace('/', ''), int(ts))
-        )
+    # Keep the configured venue's point-in-time, per-hour rates and gaps.
+    # A second lookup in the legacy sentiment cache replaced these with
+    # per-settlement rates or zeros. Bare frames need the same normalized join
+    # as load_backtest_candles, even when preflight found a file on disk.
+    if family_strategy_type == "funding" and ("funding_rate" not in df or df["funding_rate"].isna().all()):
+        df = _enrich_with_market_data(df, asset)
+        if "funding_rate" not in df or df["funding_rate"].isna().all():
+            return {
+                "error": f"No funding observations for {asset} in the selected backtest window.",
+                "trades": [],
+                "metrics": {},
+            }
 
     from forven.strategies.execution_contract import EXECUTION_WARMUP
 

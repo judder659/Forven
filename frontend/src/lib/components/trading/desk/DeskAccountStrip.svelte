@@ -8,6 +8,7 @@
 	import type { LiveFleet } from '$lib/api/dashboard';
 	import type { DeskMode } from '$lib/api/desk';
 	import type { PaperTradingSession } from '$lib/api/paper';
+	import { exchangeEquity } from '$lib/utils/tradingDesk/gates';
 	import { ago, fmtPct, fmtUsd, num, toneClass } from '$lib/utils/tradingDesk/format';
 
 	export let mode: DeskMode;
@@ -30,16 +31,16 @@
 
 	$: realized = fleet?.realized ?? null;
 	$: account = dashboard?.account ?? null;
-	$: equity = num(account?.accountValue);
+	$: equity = account?.source === 'paper' ? num(account.accountValue) : exchangeEquity(dashboard, now);
 	$: dayStart = num(dashboard?.daily_risk?.start_equity);
 	$: today = equity !== null && dayStart ? equity - dayStart : null;
 	$: todayPct = today !== null && dayStart ? (today / dayStart) * 100 : null;
-	$: dayLimitPct = (num(risk?.limits?.daily_loss_limit) ?? 0.05) * 100;
+	$: dayLimitPct = num(risk?.limits?.daily_loss_limit) === null ? null : Number(risk?.limits?.daily_loss_limit) * 100;
 	$: lossUsed = todayPct !== null && todayPct < 0 ? Math.abs(todayPct) : 0;
-	$: ddPct = (num(dashboard?.risk?.drawdown_pct) ?? 0) * 100;
-	$: ddLimitPct = (num(risk?.limits?.max_drawdown) ?? 0.3) * 100;
+	$: ddPct = num(dashboard?.risk?.drawdown_pct) === null ? null : Number(dashboard?.risk?.drawdown_pct) * 100;
+	$: ddLimitPct = num(risk?.limits?.max_drawdown) === null ? null : Number(risk?.limits?.max_drawdown) * 100;
 	$: budget = risk?.portfolio_budget_live ?? null;
-	$: riskUsed = num(budget?.total_open_risk_usd) ?? 0;
+	$: riskUsed = num(budget?.total_open_risk_usd);
 	$: riskLimit = num(budget?.total_open_risk_limit_usd);
 	$: books = budget?.per_book ?? {};
 
@@ -64,7 +65,7 @@
 			<span class={`whitespace-nowrap font-plex-mono text-[13px] font-medium ${toneClass(win?.net_pnl_usd)}`}>{fmtUsd(win?.net_pnl_usd, { signed: true, digits: Math.abs(num(win?.net_pnl_usd) ?? 0) >= 1000 ? 0 : 2 })}</span>
 		{/each}
 		{#each ['7d', '30d', 'all'] as key}
-			<span class="text-[11px] text-sc-ink3">{realized?.[key as '7d' | '30d' | 'all']?.closed ?? 0} trades</span>
+			<span class="text-[11px] text-sc-ink3">{realized?.[key as '7d' | '30d' | 'all']?.closed ?? '—'} trades</span>
 		{/each}
 	</div>
 {/snippet}
@@ -72,7 +73,7 @@
 <section class="grid grid-cols-2 overflow-hidden rounded-md border border-sc-line bg-sc-panel md:grid-cols-4 2xl:grid-cols-7 [&>*:last-child]:border-r-0" aria-label={mode === 'live' ? 'Account' : 'Paper books'} data-testid="desk-account">
 	{#if mode === 'live'}
 		<div class={tile}>
-			<span class={label}>Equity</span>
+			<span class={label}>{account?.source === 'paper' ? 'Simulated equity' : equity === null ? 'Equity unavailable' : 'Equity'}</span>
 			<span class={big}>{fmtUsd(equity)}</span>
 			<span class="text-[12px] text-sc-ink3">Long wallet <b class="font-medium text-sc-ink2">{fmtUsd(books.long?.equity_usd)}</b> · short <b class="font-medium text-sc-ink2">{fmtUsd(books.short?.equity_usd)}</b></span>
 			<span class="text-[12px] text-sc-ink3">{account?.synced_at ? `Synced ${ago(account.synced_at, now)}` : 'Balance not synced yet'}</span>
@@ -80,8 +81,10 @@
 		<div class={tile}>
 			<span class={label}>Today</span>
 			<span class={`${big} ${toneClass(today)}`}>{fmtUsd(today, { signed: true })}<small class="ml-1 text-[12px] font-normal text-sc-ink3">{fmtPct(todayPct)}</small></span>
-			<span class="text-[12px] text-sc-ink3">Daily loss limit {fmtPct(dayLimitPct, 0, false)} · used <b class="font-medium text-sc-ink2">{fmtPct(lossUsed, 2, false)}</b></span>
-			<span class="relative mt-1 h-[5px] overflow-hidden rounded bg-sc-line2"><i class={`absolute inset-y-0 left-0 min-w-[2px] rounded ${meterTone(lossUsed / dayLimitPct)}`} style={`width:${Math.min(100, (lossUsed / dayLimitPct) * 100)}%`}></i></span>
+			<span class="text-[12px] text-sc-ink3">Daily loss limit {fmtPct(dayLimitPct, 0, false)} · used <b class="font-medium text-sc-ink2">{fmtPct(todayPct === null ? null : lossUsed, 2, false)}</b></span>
+			{#if dayLimitPct && todayPct !== null}
+				<span class="relative mt-1 h-[5px] overflow-hidden rounded bg-sc-line2"><i class={`absolute inset-y-0 left-0 min-w-[2px] rounded ${meterTone(lossUsed / dayLimitPct)}`} style={`width:${Math.min(100, (lossUsed / dayLimitPct) * 100)}%`}></i></span>
+			{/if}
 		</div>
 		<div class={tile}>
 			<span class={label}>Open P&amp;L</span>
@@ -96,19 +99,21 @@
 			<span class={label}>Drawdown</span>
 			<span class={big}>{fmtPct(ddPct, 1, false)}</span>
 			<span class="text-[12px] text-sc-ink3">From peak <b class="font-medium text-sc-ink2">{fmtUsd(dashboard?.risk?.high_water_mark)}</b> · limit {fmtPct(ddLimitPct, 0, false)}</span>
-			<span class="relative mt-1 h-[5px] overflow-hidden rounded bg-sc-line2"><i class={`absolute inset-y-0 left-0 min-w-[2px] rounded ${meterTone(ddPct / ddLimitPct)}`} style={`width:${Math.min(100, (ddPct / ddLimitPct) * 100)}%`}></i></span>
+			{#if ddLimitPct && ddPct !== null}
+				<span class="relative mt-1 h-[5px] overflow-hidden rounded bg-sc-line2"><i class={`absolute inset-y-0 left-0 min-w-[2px] rounded ${meterTone(ddPct / ddLimitPct)}`} style={`width:${Math.min(100, (ddPct / ddLimitPct) * 100)}%`}></i></span>
+			{/if}
 		</div>
 		<div class={tile}>
 			<span class={label}>Risk in use</span>
 			<span class={big}>{fmtUsd(riskUsed)}<small class="ml-1 text-[12px] font-normal text-sc-ink3">of {fmtUsd(riskLimit)}</small></span>
-			<span class="text-[12px] text-sc-ink3">Loss if every stop hits · budget {fmtPct(num(budget?.limits_pct?.live_max_total_open_risk_pct) ?? 5, 0, false)} of equity</span>
-			<span class="relative mt-1 h-[5px] overflow-hidden rounded bg-sc-line2"><i class={`absolute inset-y-0 left-0 min-w-[2px] rounded ${meterTone(riskLimit ? riskUsed / riskLimit : 0)}`} style={`width:${riskLimit ? Math.min(100, (riskUsed / riskLimit) * 100) : 0}%`}></i></span>
+			<span class="text-[12px] text-sc-ink3">Loss if every stop hits · budget {fmtPct(num(budget?.limits_pct?.live_max_total_open_risk_pct), 0, false)} of equity</span>
+			<span class="relative mt-1 h-[5px] overflow-hidden rounded bg-sc-line2"><i class={`absolute inset-y-0 left-0 min-w-[2px] rounded ${meterTone(riskLimit && riskUsed !== null ? riskUsed / riskLimit : 0)}`} style={`width:${riskLimit && riskUsed !== null ? Math.min(100, (riskUsed / riskLimit) * 100) : 0}%`}></i></span>
 		</div>
 		<div class={tile}>
 			<span class={label}>Margin</span>
 			<span class={big}>{fmtUsd(account?.totalMarginUsed)}<small class="ml-1 text-[12px] font-normal text-sc-ink3">used</small></span>
 			<span class="text-[12px] text-sc-ink3">Withdrawable <b class="font-medium text-sc-ink2">{fmtUsd(account?.withdrawable)}</b></span>
-			<span class="text-[12px] text-sc-ink3">Wallet cap {fmtPct(num(budget?.limits_pct?.live_max_book_margin_pct) ?? 80, 0, false)} of each wallet</span>
+			<span class="text-[12px] text-sc-ink3">Wallet cap {fmtPct(num(budget?.limits_pct?.live_max_book_margin_pct), 0, false)} of each wallet</span>
 		</div>
 	{:else}
 		<div class={tile}>

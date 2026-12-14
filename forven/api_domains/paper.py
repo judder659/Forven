@@ -1,3 +1,4 @@
+import hashlib
 import json
 import logging
 import re
@@ -8,7 +9,7 @@ from fastapi import HTTPException
 from forven import api_core as core
 from forven.api_domains import trading as trading_domain
 from forven import multi_coin
-from forven.db import _now, get_db, kv_get, kv_read_scope, kv_set, live_equity_baseline_kv_key
+from forven.db import _now, get_db, get_session_trades, kv_get, kv_read_scope, kv_set, live_equity_baseline_kv_key
 from forven.execution_observations import NOT_BLOCKS
 from forven.market_data import fetch_market_candles
 from forven.scheduler import enable_job
@@ -120,6 +121,21 @@ def _resolve_session_current_price(price_map: dict, symbol: str) -> float | None
     return None
 
 
+def position_review(trade: dict) -> str:
+    """Version the leg and its controls independently of price ticks and P&L."""
+    fields = (
+        "id", "strategy_id", "strategy", "asset", "symbol", "book", "execution_type", "direction",
+        "size", "leverage", "risk_pct", "opened_at", "entry_price", "signal_entry_price", "fill_entry_price",
+    )
+    controls = (
+        "stop_loss_price", "stop_loss", "take_profit_price", "take_profit", "manual_pause",
+        "exchange_stop_order_id", "exchange_take_profit_order_id", "kernel_managed", "netting",
+    )
+    signal = parse_trade_signal_data(trade.get("signal_data"))
+    state = [[trade.get(key) for key in fields], [signal.get(key) for key in controls]]
+    return hashlib.sha256(json.dumps(state, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 def _build_session_position_view(
     active_trade: dict,
     *,
@@ -173,6 +189,7 @@ def _build_session_position_view(
     return (
         {
             "id": str(active_trade.get("id") or ""),
+            "position_review": position_review(active_trade),
             "side": direction,
             "entry_price": entry_price,
             "entry_time": str(active_trade.get("opened_at") or fallback_time),
@@ -610,13 +627,19 @@ def _resolve_real_account_snapshot(daemon_state: dict) -> dict:
     account_value = trading_domain._coerce_optional_float(exch.get("accountValue"))
     if account_value is None and isinstance(daemon_state, dict):
         account_value = trading_domain._coerce_optional_float(daemon_state.get("account_equity"))
+    scope = exch.get("account_scope")
+    if scope and scope != trading_domain.current_account_scope():
+        return {"available": False, "account_value": None, "withdrawable": None, "margin_used": None,
+                "source": None, "network": None, "synced_at": None}
     available = bool(
         account_value is not None
         and account_value > 0
+        and exch.get("degraded", False) is False
         and source in {"exchange", "books_only", "books_aggregate"}
     )
     return {
         "available": available,
+        **({"account_scope": scope} if scope else {}),
         "account_value": account_value if available else None,
         "withdrawable": trading_domain._coerce_optional_float(exch.get("withdrawable")) if available else None,
         "margin_used": trading_domain._coerce_optional_float(exch.get("totalMarginUsed")) if available else None,
@@ -727,7 +750,7 @@ def _collect_compat_paper_sessions(
     scanner_signals = scanner_state.get("signals", {}) if isinstance(scanner_state, dict) else {}
     scanner_diagnostics = scanner_state.get("diagnostics", {}) if isinstance(scanner_state, dict) else {}
     scanner_ts = str(scanner_state.get("last_scan") or _now()) if isinstance(scanner_state, dict) else _now()
-    recent_trades = trading_domain.read_recent_trades(limit=5000)
+    recent_trades = get_session_trades(limit=5000)
     trades_by_key = _index_trades_by_strategy_key(recent_trades)
     signal_lookup = _scanner_payload_lookup(scanner_signals)
     diagnostic_lookup = _scanner_payload_lookup(scanner_diagnostics)
@@ -1095,6 +1118,7 @@ def _build_compat_paper_session(
             "account_margin_used": account_margin_used,
             "balance_source": balance_source,
             "account_network": account_network,
+            "account_scope": real_account.get("account_scope") if is_deployed else None,
             "account_synced_at": account_synced_at,
             # GO-LIVE-1: per-asset notional ceiling enforced on every live
             # open (None = no per-strategy cap; deployed sessions only).

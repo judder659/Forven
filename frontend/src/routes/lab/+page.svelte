@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onDestroy, onMount, tick } from 'svelte';
+	import PipelineExplainBoard from '$lib/components/lifecycle/PipelineExplainBoard.svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/stores';
 	import { PROBATION_CONFIRM_PHRASE, getProbationBadges, startProbation, type ProbationBadges } from '$lib/api/probation';
@@ -1195,7 +1196,7 @@
 			void triggerHighlight(highlightParam);
 		}
 		realtime = createRealtimeRefresh(loadData, {
-			fallbackMs: 30_000,
+			seeded: true, fallbackMs: 30_000,
 			wsDebounceMs: 1200,
 			// The strategy roster only changes on lifecycle/task events. Omit the
 			// high-frequency 'trade' event (which fires continuously while paper/live
@@ -1215,20 +1216,20 @@
 		});
 		realtime.start();
 		nowWorkingRealtime = createRealtimeRefresh(loadNowWorking, {
-			fallbackMs: 5_000,
+			seeded: true, fallbackMs: 5_000,
 			wsDebounceMs: 500,
 			pollWhenWsOfflineOnly: false,
 		});
 		nowWorkingRealtime.start();
 		healthRealtime = createRealtimeRefresh(loadHealth, {
-			fallbackMs: 10_000,
+			seeded: true, fallbackMs: 10_000,
 			wsDebounceMs: 1200,
 		});
 		healthRealtime.start();
 		// Paper days and trades accrue without any event, so the explainer also re-runs
 		// on a slow clock even while the websocket is up.
 		explainRealtime = createRealtimeRefresh(() => loadExplain(), {
-			fallbackMs: 120_000,
+			seeded: true, fallbackMs: 120_000,
 			wsDebounceMs: 30_000,
 			wsEvents: ['strategy_transition', 'strategy_promoted', 'approval_created', 'approval_resolved'],
 			pollWhenWsOfflineOnly: false,
@@ -1236,14 +1237,14 @@
 		explainRealtime.start();
 		// The 24h / 7d windows roll forward with time, not only with events.
 		overviewRealtime = createRealtimeRefresh(loadOverview, {
-			fallbackMs: 60_000,
+			seeded: true, fallbackMs: 60_000,
 			wsDebounceMs: 5_000,
 			wsEvents: ['strategy_transition', 'strategy_promoted', 'approval_created', 'approval_resolved'],
 			pollWhenWsOfflineOnly: false,
 		});
 		overviewRealtime.start();
 		forwardRealtime = createRealtimeRefresh(loadForward, {
-			fallbackMs: 60_000,
+			seeded: true, fallbackMs: 60_000,
 			wsDebounceMs: 5_000,
 			wsEvents: ['trade', 'strategy_transition', 'strategy_promoted'],
 			pollWhenWsOfflineOnly: false,
@@ -1371,6 +1372,12 @@
 			</div>
 		</div>
 
+		<details class="rounded-md border border-sc-line p-3 text-sm">
+			<summary class="cursor-pointer">How each strategy moves through the pipeline</summary>
+			<p class="my-3 max-w-prose text-sc-ink2">Quick Screen checks an idea against historical data. The Gauntlet tests resilience. Paper tracks simulated trades. Probation measures a limited deployment before full size.</p>
+			<p class="mb-3 text-sc-ink2">OOS = out of sample · DD = drawdown · PF = profit factor · CAGR = compound annual growth rate.</p>
+			<PipelineExplainBoard shared={explain} sharedError={explainError} />
+		</details>
 		<PipelineRail
 			counts={stageCounts}
 			{statusByStage}

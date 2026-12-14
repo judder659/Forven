@@ -285,12 +285,25 @@
 		return `${sign}$${Math.abs(v).toLocaleString(undefined, { maximumFractionDigits: 2 })}`;
 	}
 
+	let grid: HTMLDivElement;
+	function rememberBots() {
+		try {
+			sessionStorage.setItem('forven.bots.view', JSON.stringify({filterText, filterStatus, top: grid.parentElement?.scrollTop}));
+		} catch { /* Storage is optional. */ }
+	}
 	onMount(() => {
-		load();
+		let top = 0;
+		try {
+			const raw = sessionStorage.getItem('forven.bots.view');
+			if (raw) ({filterText, filterStatus, top} = JSON.parse(raw));
+		} catch { /* Storage is optional. */ }
+		void load().then(() => {
+			if (top && grid?.parentElement) grid.parentElement.scrollTop = top;
+		});
 		// WS-driven refresh (trade fills, task events) with polling only as an
 		// offline fallback — same realtime pattern as the rest of the app.
 		realtime = createRealtimeRefresh(load, {
-			fallbackMs: 15_000,
+			seeded: true, fallbackMs: 15_000,
 			wsDebounceMs: 1000,
 			wsEvents: ['trade', 'kill_switch_activated', 'kill_switch_cleared', 'risk_alert'],
 		});
@@ -298,6 +311,7 @@
 	});
 
 	onDestroy(() => {
+		rememberBots();
 		realtime?.stop();
 	});
 </script>
@@ -306,12 +320,13 @@
 	<title>Bot Factory | Forven</title>
 </svelte:head>
 
-<div class="mx-auto max-w-7xl px-4 py-6">
+<svelte:window on:pagehide={rememberBots} />
+<div bind:this={grid} class="mx-auto max-w-7xl px-4 py-6">
 	<!-- Header -->
 	<div class="mb-4 flex items-end justify-between border-b border-sc-line pb-4">
 		<div>
 			<h1 class="text-[22px] font-semibold tracking-[-0.01em] text-sc-ink">Bot Factory</h1>
-			<p class="mt-1 text-xs text-sc-ink3">AI and rule-based trading bots — paper by default, live behind GO LIVE</p>
+			<p class="mt-1 text-xs text-sc-ink3">AI and rule-based trading bots — paper by default. Check the exchange network before deployment.</p>
 		</div>
 		<div class="flex gap-2">
 			{#if hasRunningBots}

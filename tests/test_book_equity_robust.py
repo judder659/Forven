@@ -16,6 +16,7 @@ import forven.daemon as dmn
 @pytest.fixture(autouse=True)
 def _reset_cache_and_books(monkeypatch):
     dmn._BOOK_EQUITY_CACHE.clear()
+    monkeypatch.setattr("forven.exchange.hyperliquid._configured_main_wallet", lambda: "0x" + "a" * 40)
     monkeypatch.setattr("forven.exchange.books.books_enabled", lambda: True)
     monkeypatch.setattr(
         "forven.exchange.books.active_book_addresses",
@@ -217,3 +218,82 @@ def test_clear_book_equity_cache_purges_everything(monkeypatch):
     assert n >= 1
     assert not dmn._BOOK_EQUITY_CACHE
     assert not dmn._BOOK_CLEAN_ZERO_STREAK
+
+
+@pytest.mark.parametrize("invalid", [None, "", True, False, float("nan"), float("inf"), -1.0])
+def test_bad_read_cannot_confirm_a_wallet_drain(monkeypatch: pytest.MonkeyPatch, invalid: object) -> None:
+    values = {"__master__": 316.0, "0xlong": 329.0, "0xshort": 30.0}
+    _stub_reads(monkeypatch, values)
+    assert dmn._book_aware_account_value()["accountValue"] == 675
+    values["__master__"] = invalid
+    for _ in range(4):
+        result = dmn._book_aware_account_value()
+        assert result and result["accountValue"] == 675
+        assert result["degraded"] and not result["drain_accepted"]
+    assert not dmn._BOOK_CLEAN_ZERO_STREAK
+
+
+@pytest.mark.parametrize("change", ["network", "master", "book"])
+def test_no_balance_substitution_across_wallet_changes(monkeypatch: pytest.MonkeyPatch, change: str) -> None:
+    from forven.exchange import hyperliquid
+
+    wallet = ["0x" + "a" * 40]
+    monkeypatch.setattr(hyperliquid, "_configured_main_wallet", lambda: wallet[0])
+    values = {"__master__": 316.0, "0xlong": 329.0, "0xshort": 30.0}
+    _stub_reads(monkeypatch, values)
+    assert dmn._book_aware_account_value()["accountValue"] == 675
+    if change == "master":
+        wallet[0] = "0x" + "b" * 40
+    if change == "book":
+        monkeypatch.setattr("forven.exchange.books.active_book_addresses",
+                            lambda: [("long", "0xOTHER"), ("short", "0xSHORT")])
+        values["0xother"] = 329.0
+    values["__master__"] = TimeoutError()
+    assert dmn._book_aware_account_value(testnet=change != "network") is None
+
+
+@pytest.mark.parametrize("change", ["wallet", "reset", "newer_read"])
+def test_interrupted_wallet_read_cannot_publish_partial_cache(monkeypatch: pytest.MonkeyPatch, change: str) -> None:
+    from forven.exchange import hyperliquid
+
+    wallet = ["0x" + "a" * 40]
+    monkeypatch.setattr(hyperliquid, "_configured_main_wallet", lambda: wallet[0])
+
+    def read(**kwargs: object) -> dict:
+        if kwargs.get("account_address") == "0xLONG":
+            if change == "reset":
+                dmn.clear_book_equity_cache()
+            elif change == "wallet":
+                wallet[0] = "0x" + "b" * 40
+            else:
+                _stub_reads(monkeypatch, {"__master__": 50, "0xlong": 60, "0xshort": 70})
+                assert dmn._book_aware_account_value()["accountValue"] == 180
+        return {"accountValue": 1}
+
+    monkeypatch.setattr(dmn, "get_account_value", read)
+    assert dmn._book_aware_account_value() is None
+    assert sum(dmn._BOOK_EQUITY_CACHE.values()) == (180 if change == "newer_read" else 0)
+
+
+@pytest.mark.parametrize("bad", [{}, None, {"accountValue": 30, "degraded": True},
+                                 {"accountValue": 30, "source": "paper"},
+                                 {"accountValue": 30, "totalMarginUsed": float("nan")}])
+def test_invalid_first_read_does_not_seed_any_cache(monkeypatch: pytest.MonkeyPatch, bad: object) -> None:
+    def read(**kwargs: object) -> object:
+        return bad if kwargs.get("account_address") == "0xSHORT" else {"accountValue": 300}
+
+    monkeypatch.setattr(dmn, "get_account_value", read)
+    assert dmn._book_aware_account_value() is None
+    assert not dmn._BOOK_EQUITY_CACHE
+    assert not dmn._BOOK_CLEAN_ZERO_STREAK
+
+
+def test_substitution_diagnostics_omit_addresses_and_provider_text(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    _stub_reads(monkeypatch, {"__master__": 20, "0xlong": 30, "0xshort": 50})
+    assert dmn._book_aware_account_value()
+    _stub_reads(monkeypatch, {"__master__": 20, "0xlong": TimeoutError("sensitive message"), "0xshort": 50})
+    assert dmn._book_aware_account_value()["degraded"]
+    assert "long" in caplog.text and "TimeoutError" in caplog.text
+    assert "0xlong" not in caplog.text and "sensitive message" not in caplog.text

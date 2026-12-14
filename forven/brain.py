@@ -2334,11 +2334,25 @@ def _transition_stage_impl(
             and normalized_target == "quick_screen"
         )
 
+        # An engine upgrade can only revive the same failed workflow that
+        # was checked. Cancellation, a newer verdict or an in-flight step
+        # during the probes must prevent both the reset and the stage change.
+        if actor == "engine_rebaseline":
+            from forven.gauntlet.engine import _reset_stale_workflow
+
+            workflow_id = str((evidence or {}).get("workflow_id") or "")
+            if (current_stage != "archived" or normalized_target != "quick_screen" or not workflow_id
+                    or not _reset_stale_workflow(conn, strategy_id, workflow_id, "archived", "revived")):
+                return {
+                    "strategy_id": strategy_id, "from": current_stage, "to": current_stage,
+                    "blocked_reason": "Workflow changed during engine revalidation.",
+                    "reason_code": "stale_validation",
+                }
+
         # Deferred from the top of the function: record the container transition
         # only now that every gate/guardrail/approval check has passed and the
-        # transition is actually happening. This is the first write on `conn`,
-        # so the WAL writer lock is acquired late — after evaluate_promotion() has
-        # finished its own (separate-connection) writes — avoiding self-deadlock.
+        # transition is actually happening. Engine revalidation may have
+        # reset the workflow already within this same transaction.
         log_pipeline_container_transition(
             container_id=strategy_id,
             strategy_id=strategy_id,

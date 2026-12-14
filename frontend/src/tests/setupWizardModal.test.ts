@@ -34,6 +34,12 @@ vi.mock('$lib/api', () => ({
 	updateSettingsSection: updateSettingsSectionMock,
 }));
 
+vi.mock('$lib/api/backtesting', () => ({
+	getManualBacktestDefaults: async () => ({
+		holdout_cutoff: new Date(Date.now() - 173.5 * 86400000).toISOString(),
+	}),
+}));
+
 vi.mock('$lib/api/wallets', () => ({
 	listWallets: listWalletsMock,
 }));
@@ -151,7 +157,7 @@ describe('SetupWizardModal (revamped guided onboarding)', () => {
 		expect(text).toContain('safe sandbox by default');
 		expect(text).toContain('Backtest & Gauntlet');
 		expect(text).toContain('Paper Trading');
-		expect(text).toContain('Live (Opt-in)');
+		expect(text).toContain('Exchange (optional)');
 	});
 
 	it('defaults to Paper Trading on step 2 with zero warnings and advances without window.confirm', async () => {
@@ -248,7 +254,7 @@ describe('SetupWizardModal (revamped guided onboarding)', () => {
 			symbol: 'BTC-USDT',
 			timeframe: '1h',
 			venue: 'canonical',
-			history: { mode: 'days', days: 730 },
+			history: { mode: 'days', days: 905 },
 		});
 		expect(target.querySelector('[data-testid="data-jobs-list"]')).toBeTruthy();
 		expect(target.textContent).toContain('BTC/USDT 1h (canonical)');

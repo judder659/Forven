@@ -358,7 +358,9 @@ def _binance_exchange():
     """Lazy, process-wide ccxt Binance client (public market data, rate-limited)."""
     global _BINANCE_EXCHANGE
     if _BINANCE_EXCHANGE is None:
-        import ccxt
+        from forven.preflight import load_ccxt
+
+        ccxt = load_ccxt()
 
         _BINANCE_EXCHANGE = ccxt.binance({"enableRateLimit": True})
     return _BINANCE_EXCHANGE
@@ -789,7 +791,9 @@ def _binance_futures_exchange():
     """Lazy ccxt Binance USDⓈ-M FUTURES client (funding/OI live on the perp venue)."""
     global _FUTURES_BINANCE_EXCHANGE
     if _FUTURES_BINANCE_EXCHANGE is None:
-        import ccxt
+        from forven.preflight import load_ccxt
+
+        ccxt = load_ccxt()
 
         _FUTURES_BINANCE_EXCHANGE = ccxt.binance(
             {"options": {"defaultType": "future"}, "enableRateLimit": True}

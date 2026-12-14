@@ -4235,6 +4235,23 @@ def restore_migration_snapshot(snapshot_id: str) -> dict:
     return {"ok": True, "strategy_id": strategy_id, "restored_stage": snap.get("stage")}
 
 
+def get_session_trades(limit: int = 5000) -> list[dict]:
+    """Read bounded history and every open leg in the same SQLite snapshot."""
+    with get_db() as conn:
+        rows = conn.execute(
+            f"""
+            WITH recent AS (
+                SELECT rowid FROM trades ORDER BY opened_at DESC, rowid DESC LIMIT ?
+            )
+            SELECT {_ALL_TRADE_COLUMNS} FROM trades
+            WHERE rowid IN (SELECT rowid FROM recent UNION SELECT rowid FROM trades WHERE status = 'OPEN')
+            ORDER BY opened_at DESC, rowid DESC
+            """,
+            (limit,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+
 def get_recent_trades(limit: int = 20) -> list[dict]:
     """Get recent trades."""
     with get_db() as conn:

@@ -168,7 +168,9 @@ export function ticketCalc(input: TicketInput): TicketResult {
 		}
 		if (input.wallet) {
 			const free = input.wallet.freeMargin;
-			if (free !== null) {
+			if (free === null || !Number.isFinite(free)) {
+				result.checks.push({ tone: 'fail', text: `Available margin for the ${input.wallet.name} wallet is unknown` });
+			} else {
 				result.checks.push((result.margin ?? 0) <= free
 					? { tone: 'ok', text: `Routes to the ${input.wallet.name} wallet: ${fmtUsd(result.margin)} margin of ${fmtUsd(free)} free` }
 					: { tone: 'fail', text: `The ${input.wallet.name} wallet has ${fmtUsd(free)} margin free; this needs ${fmtUsd(result.margin)}` });

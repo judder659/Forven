@@ -7,7 +7,14 @@
 	} from '$lib/api/lifecycle';
 	import { createRealtimeRefresh } from '$lib/utils/realtime';
 
+	export let shared: PipelineExplainResponse | null | undefined = undefined;
+	export let sharedError: string | null = null;
 	let data: PipelineExplainResponse | null = null;
+	$: if (shared !== undefined) {
+		data = shared;
+		error = sharedError;
+		loading = !shared && !sharedError;
+	}
 	let loading = true;
 	let error: string | null = null;
 	let expanded: Record<string, boolean> = {};
@@ -59,13 +66,16 @@
 	}
 
 	const realtime = createRealtimeRefresh(load, {
+		seeded: true,
 		fallbackMs: 30_000,
 		pollWhenWsOfflineOnly: true,
 	});
 
 	onMount(() => {
-		void load();
-		realtime.start();
+		if (shared === undefined) {
+			void load();
+			realtime.start();
+		}
 	});
 
 	onDestroy(() => {

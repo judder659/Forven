@@ -1,149 +1,111 @@
-"""Bot-specific ChromaDB memory management."""
-
+"""Bot observations in SQLite, with local full-text recall."""
 from __future__ import annotations
 
-import logging
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
-from typing import Any
+import json
+import logging
+import os
+import re
+import sqlite3
+from typing import Iterator
+from uuid import uuid4
+
+from forven.bot_factory.legacy_memory import documents
 
 logger = logging.getLogger(__name__)
 
 
+def _disabled() -> bool:
+    # Preserve existing operator preferences and the Windows runner default.
+    return bool(os.getenv("FORVEN_DISABLE_CHROMA_IN_PROCESS") or os.getenv("FORVEN_DISABLE_CHROMA"))
+
+
 class BotMemory:
-    """Manages a bot-specific ChromaDB collection for persistent memory."""
-
-    def __init__(self, bot_id: str):
+    def __init__(self, bot_id: str) -> None:
         self.bot_id = bot_id
-        self._collection = None
-        self._client = None
 
-    def _get_collection(self):
-        """Lazily initialize ChromaDB client and collection."""
-        if self._collection is not None:
-            return self._collection
+    def _insert(self, db: sqlite3.Connection, key: str, text: str, meta: dict) -> None:
+        cursor = db.execute(
+            "INSERT INTO notes(bot,doc,stamp,metadata) VALUES (?,?,?,?)",
+            (self.bot_id, key, meta["timestamp"], json.dumps(meta, allow_nan=False)),
+        )
+        db.execute("INSERT INTO contents(rowid,body) VALUES (?,?)", (cursor.lastrowid, text))
 
-        import os
+    @contextmanager
+    def _open(self, *, read: bool = False) -> Iterator[sqlite3.Connection]:
+        from forven.config import FORVEN_HOME
 
-        if os.environ.get("FORVEN_DISABLE_CHROMA_IN_PROCESS") or os.environ.get("FORVEN_DISABLE_CHROMA"):
-            # ISO-4: in-process ChromaDB can segfault on some hosts (ONNX/Arc-GPU).
-            # When the guard is set, bot memory is disabled (recall/store no-op)
-            # rather than risking an uncatchable native crash of the subprocess.
-            return None
-
-        try:
-            import chromadb
-            from forven.config import FORVEN_HOME
-
-            persist_dir = str(FORVEN_HOME / "chroma" / "bots")
-            self._client = chromadb.PersistentClient(path=persist_dir)
-            collection_name = f"bot-{self.bot_id[:32]}"
-            self._collection = self._client.get_or_create_collection(
-                name=collection_name,
-                metadata={"bot_id": self.bot_id},
-            )
-            return self._collection
-        except ImportError:
-            logger.warning("chromadb not installed — bot memory disabled")
-            return None
-        except Exception as e:
-            logger.error("Failed to initialize bot memory for %s: %s", self.bot_id, e)
-            return None
+        FORVEN_HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with closing(sqlite3.connect(FORVEN_HOME / "bot-memory.sqlite3", timeout=3)) as db, db:
+            db.execute("""CREATE TABLE IF NOT EXISTS notes(
+                id INTEGER PRIMARY KEY, bot TEXT NOT NULL, doc TEXT NOT NULL, stamp TEXT NOT NULL,
+                metadata TEXT NOT NULL, UNIQUE(bot,doc))""")
+            db.execute("CREATE INDEX IF NOT EXISTS latest ON notes(bot,stamp DESC,id DESC)")
+            db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS contents USING fts5(body)")
+            db.execute("CREATE TABLE IF NOT EXISTS imported(bot TEXT PRIMARY KEY)")
+            # New notes can be saved even if an old snapshot needs repair.
+            # Serialize first import with deletion and recheck after locking.
+            if read and not db.execute("SELECT 1 FROM imported WHERE bot=?", (self.bot_id,)).fetchone():
+                db.execute("BEGIN IMMEDIATE")
+                if db.execute("INSERT OR IGNORE INTO imported VALUES (?)", (self.bot_id,)).rowcount:
+                    path = FORVEN_HOME / "chroma" / "bots" / "chroma.sqlite3"
+                    try:
+                        path.stat()
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        for key, text, meta in documents(path, self.bot_id):
+                            self._insert(db, key, text, meta)
+            yield db
 
     def store(self, text: str, metadata: dict | None = None) -> None:
-        """Store a text entry (observation, decision, reflection) in memory."""
-        collection = self._get_collection()
-        if collection is None:
+        if _disabled():
             return
-
-        from uuid import uuid4
-
-        doc_id = str(uuid4())
-        meta: dict[str, Any] = {
-            "bot_id": self.bot_id,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-        }
-        if metadata:
-            meta.update(metadata)
-
         try:
-            collection.add(
-                documents=[text],
-                metadatas=[meta],
-                ids=[doc_id],
-            )
-        except Exception as e:
-            logger.error("Failed to store bot memory: %s", e)
+            meta = {**(metadata or {}), "bot_id": self.bot_id, "timestamp": datetime.now(timezone.utc).isoformat()}
+            with self._open() as db:
+                self._insert(db, str(uuid4()), text, meta)
+        except (sqlite3.Error, OSError, TypeError, ValueError) as exc:
+            # An optional observation must never interrupt position management.
+            logger.warning("Bot memory write failed (%s)", type(exc).__name__)
 
     def recall(self, query: str, n_results: int = 5) -> list[dict]:
-        """Search memory for entries relevant to the query."""
-        collection = self._get_collection()
-        if collection is None:
+        if _disabled() or n_results <= 0:
             return []
-
+        terms = list(dict.fromkeys(re.findall(r"[^\W_]+", query[:1024].casefold())))[:32]
+        if not terms:
+            return []
+        # Quote every token, including FTS operators such as OR and NEAR.
+        match = " OR ".join(f'"{word}"' for word in terms)
         try:
-            results = collection.query(
-                query_texts=[query],
-                n_results=n_results,
-            )
-            entries = []
-            for i, doc in enumerate(results.get("documents", [[]])[0]):
-                entry = {"text": doc}
-                metadatas = results.get("metadatas", [[]])[0]
-                if i < len(metadatas):
-                    entry["metadata"] = metadatas[i]
-                distances = results.get("distances", [[]])[0]
-                if i < len(distances):
-                    entry["relevance"] = 1.0 - distances[i]
-                entries.append(entry)
-            return entries
-        except Exception as e:
-            logger.error("Failed to recall bot memory: %s", e)
+            with self._open(read=True) as db:
+                rows = db.execute("""
+                    SELECT body,metadata,rank FROM contents JOIN notes ON notes.id=contents.rowid
+                    WHERE contents MATCH ? AND bot=? ORDER BY rank,stamp DESC,id DESC LIMIT ?
+                """, (match, self.bot_id, n_results))
+                return [{"text": body, "metadata": json.loads(meta), "relevance": -rank}
+                        for body, meta, rank in rows]
+        except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
+            logger.warning("Bot memory recall unavailable (%s)", type(exc).__name__)
             return []
 
     def list_recent(self, limit: int = 50) -> list[dict]:
-        """Return memory entries ordered newest-first by stored timestamp."""
-        collection = self._get_collection()
-        if collection is None:
+        if _disabled() or limit <= 0:
             return []
-
         try:
-            result = collection.get()
-            docs = result.get("documents", []) or []
-            metas = result.get("metadatas", []) or []
-            ids = result.get("ids", []) or []
-            entries: list[dict] = []
-            for i, doc in enumerate(docs):
-                entries.append({
-                    "id": ids[i] if i < len(ids) else "",
-                    "text": doc,
-                    "metadata": metas[i] if i < len(metas) else {},
-                })
-            # Chroma get() has no ORDER BY; sort in Python by timestamp metadata
-            entries.sort(
-                key=lambda e: (e.get("metadata") or {}).get("timestamp", ""),
-                reverse=True,
-            )
-            return entries[:limit]
-        except Exception as e:
-            logger.error("Failed to list bot memory: %s", e)
-            return []
+            with self._open(read=True) as db:
+                rows = db.execute("""
+                    SELECT doc,body,metadata FROM notes JOIN contents ON notes.id=contents.rowid
+                    WHERE bot=? ORDER BY stamp DESC,id DESC LIMIT ?
+                """, (self.bot_id, limit))
+                return [{"id": key, "text": body, "metadata": json.loads(meta)} for key, body, meta in rows]
+        except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
+            raise RuntimeError("Bot memory unavailable. Check storage and the legacy snapshot.") from exc
 
     def delete_collection(self) -> None:
-        """Delete this bot's entire memory collection."""
-        try:
-            if self._client is None:
-                import chromadb
-                from forven.config import FORVEN_HOME
-                persist_dir = str(FORVEN_HOME / "chroma" / "bots")
-                self._client = chromadb.PersistentClient(path=persist_dir)
-
-            collection_name = f"bot-{self.bot_id[:32]}"
-            try:
-                self._client.delete_collection(collection_name)
-            except Exception:
-                pass
-            self._collection = None
-        except ImportError:
-            pass
-        except Exception as e:
-            logger.error("Failed to delete bot memory collection: %s", e)
+        with self._open() as db:
+            # A deleted bot must never be re-imported from the read-only archive.
+            db.execute("INSERT OR IGNORE INTO imported VALUES (?)", (self.bot_id,))
+            db.execute("DELETE FROM contents WHERE rowid IN (SELECT id FROM notes WHERE bot=?)", (self.bot_id,))
+            db.execute("DELETE FROM notes WHERE bot=?", (self.bot_id,))

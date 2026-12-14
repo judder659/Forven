@@ -12,6 +12,10 @@
 	import { DM } from '$lib/components/data-manager/links';
 	import { clock, jobsLanded, jobsSummary, loadSlaCensus, pageSearch, slaCensus, startJobsPolling } from '$lib/stores/dataManager';
 
+	let resumeTest = false;
+	onMount(() => {
+		try { resumeTest = !!sessionStorage.getItem('forven.manualBacktest.draft.v1'); } catch { /* storage disabled */ }
+	});
 	const TABS = [
 		{ href: DM, label: 'Health' },
 		{ href: `${DM}/catalog`, label: 'Catalog' },
@@ -109,6 +113,8 @@
 			{/if}
 		</a>
 		<div class="ml-auto flex flex-wrap items-center gap-2">
+			{#if resumeTest}<a href="/backtest/new?resume=1" class="terminal-button text-xs">Return to backtest →</a>{/if}
+			<a href="{DM}/setup" class="terminal-button text-xs">Presets</a>
 			<GlobalSearch bind:input={headerSearch} />
 			<a href="{DM}/import" class="terminal-button text-[10px]">Import file</a>
 			<a href="{DM}/get" class="terminal-button-primary text-[10px]">Get data</a>

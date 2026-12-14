@@ -69,3 +69,32 @@ def test_archive_version_ignores_the_checkout_placeholder(tmp_path):
     stamp.write_text("$Format:%(describe:tags=true,match=v[0-9]*)$\n", encoding="utf-8")
     assert forven._archive_version(stamp) is None
     assert forven._archive_version(tmp_path / "missing.txt") is None
+
+
+def test_source_archive_distinguishes_an_exact_release_from_a_development_snapshot() -> None:
+    assert forven._package_version("1.0.0.dev1", "0.6.0-36-g6ba1184") == "1.0.0.dev1"
+    assert forven._package_version("1.0.0.dev1", "1.0.0") == "1.0.0"
+    assert forven._package_version("1.0.0.dev1", None) == "1.0.0.dev1"
+    assert forven._package_version("1.0.0", "1.0.0-2-gabc1234") == "1.0.0-2-gabc1234"
+
+
+def test_version_metadata_agrees_across_packages_and_api():
+    import json
+    import re
+    import tomllib
+    from pathlib import Path
+
+    from forven.api import app
+    from forven.control_plane.status import root
+
+    project = Path(__file__).resolve().parents[1]
+    backend = tomllib.loads((project / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+    frontend = project / "frontend"
+    package = json.loads((frontend / "package.json").read_text(encoding="utf-8"))
+    lock = json.loads((frontend / "package-lock.json").read_text(encoding="utf-8"))
+    semver = re.sub(r"\.(dev)(\d+)$", r"-\1.\2", backend)
+    assert semver == package["version"] == lock["version"] == lock["packages"][""]["version"]
+    expected = forven._archive_version() or backend
+    if ".dev" in backend and "-g" in expected:
+        expected = backend
+    assert root()["version"] == app.version == forven.__version__ == expected

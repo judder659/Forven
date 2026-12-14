@@ -623,6 +623,53 @@
 		}
 	}
 
+	const draftKey = 'forven.manualBacktest.draft.v1';
+	let draftReady = false;
+	let restored = false;
+	function rememberDraft() {
+		if (!draftReady) return;
+		try {
+			if (!selectedKey) { sessionStorage.removeItem(draftKey); return; }
+			sessionStorage.setItem(draftKey, JSON.stringify({
+				query: $page.url.search, selectedKey, source, symbol, timeframe, startDate, endDate, paramsDraft, initialCapital,
+				feeBps, slippageBps, leverage, tradeMode, overrideProfile, profileDraft, showExecution
+			}, (key, value) => /password|token|secret|credential|private.?key|api.?key/i.test(key) ? undefined : value));
+		} catch { /* Session storage may be blocked. */ }
+	}
+
+	async function restoreDraft() {
+		const query = $page.url.searchParams;
+		let raw: string | null = null;
+		try { raw = sessionStorage.getItem(draftKey); } catch { /* storage disabled */ }
+		if (raw) {
+			try {
+				const d = JSON.parse(raw);
+				const sameDraft = query.has('resume') || (!query.has('strategy') && !query.has('example')) || d.query === $page.url.search;
+				if (sameDraft) {
+					if (d.source === 'mine') await setSource('mine');
+					const strategy = allStrategies().find(s => strategyKey(s) === d.selectedKey);
+					if (strategy && d.paramsDraft && d.profileDraft) {
+						applyStrategy(strategy);
+						({ symbol, timeframe, startDate, endDate, paramsDraft, initialCapital, feeBps,
+							slippageBps, leverage, tradeMode, overrideProfile, profileDraft, showExecution } = d);
+						restored = true;
+						return;
+					}
+				}
+			} catch { /* Invalid drafts cannot prevent a new test. */ }
+		}
+		if (query.has('example') && builtins.length) {
+			applyStrategy(builtins.find(s => strategyKey(s) === 'adl') ?? builtins[0]);
+			symbol = 'BTC/USDT';
+			timeframe = '1h';
+			const sample = resolveDateRangePreset('3m', { maxDate: holdoutDay || undefined });
+			startDate = sample.startDate;
+			endDate = sample.endDate;
+			return;
+		}
+		await applyDeepLink();
+	}
+
 	onMount(async () => {
 		restoreRuns();
 		for (const record of runs) {
@@ -632,7 +679,7 @@
 			void loadResult(viewedId, { select: false });
 		}
 		void getSymbols().then((s) => (symbolSuggestions = s)).catch(() => (symbolSuggestions = []));
-		void getManualBacktestDefaults()
+		const defaultsReady = getManualBacktestDefaults()
 			.then((d) => {
 				defaults = d;
 				// Presets end at the holdout cutoff: research windows past it are
@@ -645,11 +692,14 @@
 				}
 			})
 			.catch(() => (defaults = null));
-		await loadBuiltins();
-		await applyDeepLink();
+		await Promise.all([loadBuiltins(), defaultsReady]);
+		if (destroyed) return;
+		await restoreDraft();
+		draftReady = true;
 	});
 
 	onDestroy(() => {
+		rememberDraft();
 		destroyed = true;
 		if (clock) clearInterval(clock);
 	});
@@ -679,11 +729,18 @@
 	}
 </script>
 
+<svelte:window on:pagehide={rememberDraft} />
 <svelte:head>
 	<title>Manual Backtest | Forven</title>
 </svelte:head>
 
 <div class="mx-auto max-w-7xl px-4 py-6">
+	{#if restored}
+		<div class="mb-3 flex items-center justify-between gap-2 text-sm" role="status">
+			Resumed your last test. Check market readiness before running.
+			<button class="terminal-button" on:click={() => { applyStrategy(null); rememberDraft(); location.assign('/backtest/new'); }}>Start over</button>
+		</div>
+	{/if}
 	<!-- Header -->
 	<div class="mb-4 border-b border-sc-line pb-4">
 		<div class="flex flex-wrap items-end justify-between gap-4">
@@ -693,6 +750,7 @@
 					Backtest a built-in template or one of your strategies on any market. Anything you leave blank runs the way the strategy itself does.
 				</p>
 			</div>
+			<a class="terminal-button text-xs" href="/lab/backtests">Backtest history</a>
 			<a href="/strategy-creator" class="terminal-button text-xs">Build your own → Strategy Creator</a>
 		</div>
 	</div>

@@ -1,12 +1,14 @@
 import type { OHLCVBar } from './data';
 import {
 	ApiOutcomeUnknownError,
+	deskReviewHeaders,
 	fetchApi,
 } from './core';
 
 // ============== Paper Trading ==============
 
 export interface PaperPosition {
+	position_review?: string;
 	id: string;
 	symbol: string;
 	side: 'long' | 'short' | 'flat';
@@ -156,6 +158,7 @@ export interface PaperTradingSession {
 	account_margin_used?: number | null;
 	balance_source?: 'exchange' | 'books_only' | 'books_aggregate' | 'simulated' | 'unavailable' | string | null;
 	account_network?: string | null;
+	account_scope?: string | null;
 	account_synced_at?: string | null;
 	// GO-LIVE-1: per-asset notional ceiling (USD) enforced on every live open;
 	// null = no per-strategy cap. Deployed/live sessions only.
@@ -338,10 +341,13 @@ export interface OpenManualPaperPositionOptions {
 // Close the current position at the paper mid
 export async function closePaperPosition(
 	sessionId: string,
-	reason?: string
+	reason?: string,
+	scope?: string,
+	positionReview?: string
 ): Promise<PaperTradingSession> {
 	return fetchApi(`/paper/sessions/${sessionId}/close-position`, {
 		method: 'POST',
+		headers: deskReviewHeaders(scope, positionReview),
 		body: JSON.stringify({ reason: reason ?? null }),
 	});
 }
@@ -349,10 +355,13 @@ export async function closePaperPosition(
 // Close part of the position (by quantity or percent); residual stays open
 export async function partialClosePaperPosition(
 	sessionId: string,
-	args: { qty?: number; pct?: number }
+	args: { qty?: number; pct?: number },
+	scope?: string,
+	positionReview?: string
 ): Promise<PaperTradingSession> {
 	return fetchApi(`/paper/sessions/${sessionId}/partial-close`, {
 		method: 'POST',
+		headers: deskReviewHeaders(scope, positionReview),
 		body: JSON.stringify({ qty: args.qty ?? null, pct: args.pct ?? null }),
 	});
 }
@@ -360,7 +369,8 @@ export async function partialClosePaperPosition(
 // Open a brand-new position by hand (one per strategy/asset)
 export async function openManualPaperPosition(
 	sessionId: string,
-	options: OpenManualPaperPositionOptions
+	options: OpenManualPaperPositionOptions,
+	scope?: string
 ): Promise<PaperTradingSession> {
 	const body = {
 		direction: options.direction,
@@ -370,7 +380,7 @@ export async function openManualPaperPosition(
 		stop_loss_price: options.stopLossPrice ?? null,
 		take_profit_price: options.takeProfitPrice ?? null,
 	};
-	const fingerprint = JSON.stringify(body);
+	const fingerprint = JSON.stringify([scope, body]);
 	const existing = pendingManualOpenIntents.get(sessionId);
 	const intent = existing?.fingerprint === fingerprint
 		? existing
@@ -380,7 +390,7 @@ export async function openManualPaperPosition(
 	try {
 		const result = await fetchApi<PaperTradingSession>(`/paper/sessions/${sessionId}/open-position`, {
 			method: 'POST',
-			headers: { 'Idempotency-Key': intent.key },
+			headers: { ...deskReviewHeaders(scope), 'Idempotency-Key': intent.key },
 			body: JSON.stringify(body),
 		});
 		pendingManualOpenIntents.delete(sessionId);
@@ -396,10 +406,13 @@ export async function openManualPaperPosition(
 // Set/clear (price=null) the absolute stop-loss on the open position
 export async function adjustPaperStopLoss(
 	sessionId: string,
-	price: number | null
+	price: number | null,
+	scope?: string,
+	positionReview?: string
 ): Promise<PaperTradingSession> {
 	return fetchApi(`/paper/sessions/${sessionId}/position/stop-loss`, {
 		method: 'POST',
+		headers: deskReviewHeaders(scope, positionReview),
 		body: JSON.stringify({ price }),
 	});
 }
@@ -407,26 +420,36 @@ export async function adjustPaperStopLoss(
 // Set/clear (price=null) the absolute take-profit on the open position
 export async function adjustPaperTakeProfit(
 	sessionId: string,
-	price: number | null
+	price: number | null,
+	scope?: string,
+	positionReview?: string
 ): Promise<PaperTradingSession> {
 	return fetchApi(`/paper/sessions/${sessionId}/position/take-profit`, {
 		method: 'POST',
+		headers: deskReviewHeaders(scope, positionReview),
 		body: JSON.stringify({ price }),
 	});
 }
 
 // Close the position and re-open the opposite side at the same size
-export async function flipPaperPosition(sessionId: string): Promise<PaperTradingSession> {
-	return fetchApi(`/paper/sessions/${sessionId}/flip`, { method: 'POST' });
+export async function flipPaperPosition(
+	sessionId: string,
+	scope?: string,
+	positionReview?: string
+): Promise<PaperTradingSession> {
+	return fetchApi(`/paper/sessions/${sessionId}/flip`, { method: 'POST', headers: deskReviewHeaders(scope, positionReview) });
 }
 
 // Pause/resume scanner auto-management for the open position (full detach)
 export async function setPaperAutoManagement(
 	sessionId: string,
-	paused: boolean
+	paused: boolean,
+	scope?: string,
+	positionReview?: string
 ): Promise<PaperTradingSession> {
 	return fetchApi(`/paper/sessions/${sessionId}/position/auto-management`, {
 		method: 'POST',
+		headers: deskReviewHeaders(scope, positionReview),
 		body: JSON.stringify({ paused }),
 	});
 }

@@ -126,3 +126,17 @@ select option {
         @apply bg-sc-raise text-sc-ink border-l-2 border-l-sc-ink pl-[10px];
     }
 }
+
+
+/* Opt-in readability for dense tables and secondary labels. */
+html.comfortable :is([class*="text-[9px]"], [class*="text-[10px]"], [class*="text-[11px]"], [class*="text-[12px]"], .text-xs) {
+    font-size: 0.875rem;
+    line-height: 1.35;
+}
+html.comfortable :is(td, th) {
+    padding-block: 0.65rem;
+}
+:where(button, a, input, select, textarea, summary):focus-visible {
+    outline: 2px solid var(--sc-ink, currentColor);
+    outline-offset: 2px;
+}

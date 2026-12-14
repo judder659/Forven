@@ -3,27 +3,33 @@
 
 	// Assume acknowledged until storage is read so the banner doesn't flash on
 	// every navigation for users who already dismissed it.
+	export let armed: boolean | null = null;
 	let acknowledged = true;
 
-	const STORAGE_KEY = 'forven.risk_disclaimer.ack';
+	let mounted = false;
+	$: storageKey = armed === true ? 'forven.risk_disclaimer.mainnet.ack' : 'forven.risk_disclaimer.ack';
+	$: if (mounted) acknowledged = hasAcknowledged(storageKey, armed);
+
+	function hasAcknowledged(key: string, state: boolean | null): boolean {
+		if (state === null) return false;
+		try {
+			return localStorage.getItem(key) === '1';
+		} catch {
+			return false;
+		}
+	}
 	const DISCLAIMER_URL = 'https://github.com/judder659/Forven/blob/main/DISCLAIMER.md';
 
 	function acknowledge() {
 		acknowledged = true;
 		try {
-			localStorage.setItem(STORAGE_KEY, '1');
+			if (armed !== null) localStorage.setItem(storageKey, '1');
 		} catch {
 			// localStorage unavailable; dismiss for the lifetime of this mount only.
 		}
 	}
 
-	onMount(() => {
-		try {
-			acknowledged = localStorage.getItem(STORAGE_KEY) === '1';
-		} catch {
-			acknowledged = false;
-		}
-	});
+	onMount(() => { mounted = true; });
 </script>
 
 {#if !acknowledged}
@@ -36,7 +42,7 @@
 				<path d="M12 2L1 21h22L12 2zm0 4.83L19.53 19H4.47L12 6.83zM11 10v4h2v-4h-2zm0 6v2h2v-2h-2z" />
 			</svg>
 			<div class="text-[11px] leading-snug min-w-0">
-				<span class="font-bold">Paper + testnet only.</span>
+				<span class="font-bold">{armed === null ? 'Exchange permissions unknown.' : armed ? 'Mainnet enabled. Real funds may be at risk.' : 'Paper + testnet only.'}</span>
 				Backtest and paper-trading metrics are <span class="font-semibold">simulated</span>, may be
 				inaccurate, and do not predict live results. Nothing here is financial advice — use entirely at
 				your own risk.

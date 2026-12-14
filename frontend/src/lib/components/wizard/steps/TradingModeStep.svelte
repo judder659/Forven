@@ -28,7 +28,7 @@
 	$: if (!initializedFromSettings && settings && Object.keys(settings).length > 0) {
 		walletAddress = savedWallet;
 		customApiAddress = savedApiAddress;
-		useTestnet = savedTestnet;
+		useTestnet = savedTestnet || !settings.mainnet_armed;
 		initializedFromSettings = true;
 	}
 
@@ -191,12 +191,12 @@
 					</span>
 				{:else}
 					<span class="font-plex-cond text-[10px] font-medium uppercase tracking-[0.08em] px-2 py-0.5 rounded border border-sc-line2 text-sc-ink3">
-						Testnet or Live
+						{settings.mainnet_armed ? 'Testnet or Mainnet' : 'Testnet'}
 					</span>
 				{/if}
 			</div>
 			<p class="text-xs text-sc-ink2 leading-relaxed">
-				Link a Hyperliquid API wallet to trade on Testnet (play money) or eventually graduate strategies to real funds.
+				Link a Hyperliquid API wallet for Testnet (play money). Check network permissions in Settings → Exchange.
 			</p>
 			<p class="mt-2.5 text-[11px] text-sc-ink3">
 				Optional — you can also add this later in Settings → Exchange.
@@ -212,7 +212,7 @@
 			</div>
 			<p class="text-xs text-sc-ink2 leading-relaxed">
 				You can run backtests, let AI agents research &amp; build strategies, and paper-trade live markets right away.
-				Whenever you’re ready for Hyperliquid Testnet or Mainnet later, head to <span class="text-sc-ink">Settings → Exchange</span>.
+				Whenever you’re ready for Hyperliquid later, head to <span class="text-sc-ink">Settings → Exchange</span>.
 			</p>
 		</div>
 	{:else}
@@ -249,7 +249,7 @@
 							on:click={() => {
 								walletAddress = savedWallet;
 								customApiAddress = savedApiAddress;
-								useTestnet = savedTestnet;
+								useTestnet = savedTestnet || !settings.mainnet_armed;
 								editingExisting = true;
 								verifyResult = null;
 							}}
@@ -312,6 +312,7 @@
 							<span class="block text-xs font-semibold">Testnet (Recommended)</span>
 							<span class="block text-[11px] text-sc-ink3 mt-0.5">Uses Hyperliquid play money — safe for testing live wiring.</span>
 						</button>
+						{#if settings.mainnet_armed}
 						<button
 							type="button"
 							class="rounded-md border px-3 py-2 text-left transition-colors
@@ -321,8 +322,9 @@
 							on:click={() => (useTestnet = false)}
 						>
 							<span class="block text-xs font-semibold">Mainnet</span>
-							<span class="block text-[11px] text-sc-ink3 mt-0.5">Real account. Live orders stay locked until you also arm Mainnet in Settings.</span>
+							<span class="block text-[11px] text-sc-ink3 mt-0.5">Real funds. Check exchange authorization before trading.</span>
 						</button>
+						{/if}
 					</div>
 				</div>
 

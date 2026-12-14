@@ -13,6 +13,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from forven import __version__
 from forven.api_core import ForvenV1CompatMiddleware, _on_startup
 from forven.api_security import (
     ApiKeyMiddleware,
@@ -701,6 +702,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="Forven API",
+    version=__version__,
     description="Hub-and-spoke visualization API for the frontend.",
     lifespan=lifespan,
 )
@@ -841,7 +843,7 @@ async def shutdown(request: Request):
 
 # Serve the prebuilt SvelteKit bundle at "/" when FORVEN_FRONTEND_DIR points to
 # a real directory. Mount is registered last so explicit API routes always win,
-# and html=True makes StaticFiles resolve SPA deep links to index.html.
+# and the packaged mount maps SvelteKit pages and parameterized links.
 #
 # The bare "GET /" is NOT handled here. FastAPI's representation of included
 # routers varies by release: some versions flatten their APIRoutes, while others
@@ -849,11 +851,11 @@ async def shutdown(request: Request):
 # and therefore missed routers/status.py:root() under the wrapped representation,
 # shadowing the SPA index. That route now serves index.html itself when this env
 # var is set; see routers/status.py.
-from fastapi.staticfiles import StaticFiles  # noqa: E402
+from forven.frontend_static import PackagedFrontend  # noqa: E402
 
 _frontend_dir = os.environ.get("FORVEN_FRONTEND_DIR")
 if _frontend_dir and os.path.isdir(_frontend_dir):
-    app.mount("/", StaticFiles(directory=_frontend_dir, html=True), name="frontend")
+    app.mount("/", PackagedFrontend(directory=_frontend_dir, html=True), name="frontend")
 
 
 # ── Startup guard: fail fast on duplicate (method, path) route registrations ──

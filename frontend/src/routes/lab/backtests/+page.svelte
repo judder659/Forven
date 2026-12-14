@@ -1,6 +1,6 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
-	import { getResults, type ResultSummary } from '$lib/api';
+	import { onMount, tick } from 'svelte';
+	import { getResultsPage } from '$lib/api';
 	import StrategyLink from '$lib/components/ui/StrategyLink.svelte';
 	import SortableTh from '$lib/components/ui/SortableTh.svelte';
 
@@ -19,58 +19,112 @@
 		| 'profit_factor'
 		| 'months';
 	type SortDirection = 'asc' | 'desc';
-	type ResultWithExtras = ResultSummary & { profit_factor_is_infinite?: boolean };
+	type ResultWithExtras = Awaited<ReturnType<typeof getResultsPage>>['items'][number];
+	let currentEngine: number | undefined;
 
-	const MAX_RESULTS = 5000;
+	const pageSize = 50;
+	const viewKey = 'forven.backtests.view';
+	let offset = 0;
+	let total = 0;
+	let remoteCapped = false;
+	let symbolOptions = ['all'];
+	let typeOptions = ['all'];
+	let list: HTMLDivElement;
+	let revision = 0;
+	let lastQuery = '';
+	let mounted = false;
+	let timer: ReturnType<typeof setTimeout>;
+	let restore: { top: number; left: number } | null = null;
 
 	let loading = true;
 	let error = '';
-	let results: ResultWithExtras[] = [];
+	let sortedResults: ResultWithExtras[] = [];
 	let search = '';
 	let symbolFilter = 'all';
 	let typeFilter = 'all';
 	let sortBy: SortField = 'created';
 	let sortDirection: SortDirection = 'desc';
 
+	function remember() {
+		try {
+			sessionStorage.setItem(viewKey, JSON.stringify({
+				search, symbolFilter, typeFilter, sortBy, sortDirection, offset,
+				top: list.scrollTop, left: list.scrollLeft
+			}));
+		} catch { /* Session storage can be disabled. */ }
+	}
+
 	onMount(() => {
-		void loadResults();
+		try {
+			const saved = sessionStorage.getItem(viewKey);
+			if (saved) {
+				const state = JSON.parse(saved);
+				({ search, symbolFilter, typeFilter, sortBy, sortDirection, offset } = state);
+				restore = state;
+				symbolOptions = [...new Set(['all', symbolFilter])];
+				typeOptions = [...new Set(['all', typeFilter])];
+			}
+		} catch { /* Start with defaults. */ }
+		mounted = true;
+		window.addEventListener('pagehide', remember);
+		return () => {
+			remember();
+			window.removeEventListener('pagehide', remember);
+			revision++;
+			clearTimeout(timer);
+		};
 	});
 
+	$: if (mounted) queue(JSON.stringify([search, symbolFilter, typeFilter, sortBy, sortDirection]));
+
+	function queue(query: string) {
+		if (query === lastQuery) return;
+		const first = !lastQuery;
+		if (!first) { offset = 0; restore = null; }
+		lastQuery = query;
+		clearTimeout(timer);
+		revision++;
+		loading = true;
+		timer = setTimeout(loadResults, first ? 0 : 85);
+	}
+
 	async function loadResults(): Promise<void> {
+		const id = ++revision;
 		loading = true;
 		error = '';
 		try {
-			results = (await getResults(undefined, undefined, MAX_RESULTS)) as ResultWithExtras[];
-		} catch (err) {
-			error = err instanceof Error ? err.message : 'Failed to load backtests';
-		} finally {
+			const page = await getResultsPage({
+				search: search.trim(), symbol: symbolFilter === 'all' ? '' : symbolFilter,
+				kind: typeFilter === 'all' ? '' : typeFilter, sort: sortBy, direction: sortDirection,
+				offset, limit: pageSize
+			});
+			if (id !== revision) return;
+			sortedResults = page.items;
+			currentEngine = page.current_engine_version;
+			total = page.total;
+			offset = page.offset;
+			remoteCapped = page.remote_capped;
+			symbolOptions = [...new Set(['all', ...page.symbols, symbolFilter])];
+			typeOptions = [...new Set(['all', ...page.types, typeFilter])];
 			loading = false;
+			await tick();
+			if (id !== revision) return;
+			list.scrollTop = restore?.top ?? 0;
+			list.scrollLeft = restore?.left ?? list.scrollLeft;
+			restore = null;
+		} catch (err) {
+			if (id === revision) error = err instanceof Error ? err.message : 'Failed to load backtests';
+		} finally {
+			if (id === revision) loading = false;
 		}
 	}
 
-	function resultStrategyId(result: ResultSummary): string {
+	function resultStrategyId(result: ResultWithExtras): string {
 		return String(result.lifecycle_strategy_id || result.strategy_id || '').trim();
 	}
 
-	function resultType(result: ResultSummary): string {
+	function resultType(result: ResultWithExtras): string {
 		return String(result.result_type || 'backtest').trim().toLowerCase() || 'backtest';
-	}
-
-	function resultHaystack(result: ResultSummary): string {
-		return [
-			result.id,
-			result.job_id,
-			result.strategy_name,
-			result.strategy_id,
-			result.lifecycle_strategy_id,
-			result.symbol,
-			result.timeframe,
-			result.result_type,
-			result.verdict,
-			result.description,
-		]
-			.map((value) => String(value ?? '').toLowerCase())
-			.join(' ');
 	}
 
 	function formatDateTime(value: string | null | undefined): string {
@@ -151,61 +205,9 @@
 		sortDirection = field === 'drawdown' ? 'asc' : 'desc';
 	}
 
-	function numericSortValue(result: ResultWithExtras, field: SortField): number {
-		switch (field) {
-			case 'created': return Date.parse(result.created_at) || 0;
-			case 'return': return result.total_return ?? Number.NEGATIVE_INFINITY;
-			case 'cagr': return result.annualized_return_pct ?? Number.NEGATIVE_INFINITY;
-			case 'sharpe': return result.sharpe_ratio ?? Number.NEGATIVE_INFINITY;
-			case 'drawdown': return result.max_drawdown ?? Number.POSITIVE_INFINITY;
-			case 'win_rate': return result.win_rate ?? Number.NEGATIVE_INFINITY;
-			case 'trades': return result.total_trades ?? Number.NEGATIVE_INFINITY;
-			case 'profit_factor':
-				return result.profit_factor_is_infinite ? Number.POSITIVE_INFINITY : (result.profit_factor ?? Number.NEGATIVE_INFINITY);
-			case 'months': return result.backtest_months ?? Number.NEGATIVE_INFINITY;
-			default: return 0;
-		}
-	}
-
-	function stringSortValue(result: ResultSummary, field: SortField): string {
-		switch (field) {
-			case 'strategy': return String(result.strategy_name || resultStrategyId(result)).toLowerCase();
-			case 'symbol': return String(result.symbol || '').toLowerCase();
-			case 'timeframe': return String(result.timeframe || '').toLowerCase();
-			case 'type': return resultType(result);
-			default: return '';
-		}
-	}
-
-	function compareResults(
-		a: ResultWithExtras,
-		b: ResultWithExtras,
-		field: SortField,
-		direction: SortDirection
-	): number {
-		if (field === 'strategy' || field === 'symbol' || field === 'timeframe' || field === 'type') {
-			const compared = stringSortValue(a, field).localeCompare(stringSortValue(b, field));
-			return direction === 'asc' ? compared : -compared;
-		}
-		const av = numericSortValue(a, field);
-		const bv = numericSortValue(b, field);
-		if (av < bv) return direction === 'asc' ? -1 : 1;
-		if (av > bv) return direction === 'asc' ? 1 : -1;
-		return Date.parse(b.created_at) - Date.parse(a.created_at);
-	}
-
-	$: symbolOptions = ['all', ...Array.from(new Set(results.map((result) => String(result.symbol || '').trim()).filter(Boolean))).sort()];
-	$: typeOptions = ['all', ...Array.from(new Set(results.map(resultType).filter(Boolean))).sort()];
-	$: normalizedSearch = search.trim().toLowerCase();
-	$: filteredResults = results
-		.filter((result) => symbolFilter === 'all' || String(result.symbol || '') === symbolFilter)
-		.filter((result) => typeFilter === 'all' || resultType(result) === typeFilter)
-		.filter((result) => !normalizedSearch || resultHaystack(result).includes(normalizedSearch));
-	// Reference sortBy/sortDirection directly so Svelte tracks them as dependencies
-	// of this reactive sort — they are read inside compareResults, which the compiler
-	// does not trace into, so the table would otherwise never re-sort on header click.
-	$: sortedResults = [...filteredResults].sort((a, b) => compareResults(a, b, sortBy, sortDirection));
-	$: loadedSummary = loading ? 'Loading...' : `${sortedResults.length} of ${results.length} loaded`;
+	$: filtered = !!search || typeFilter !== 'all' || symbolFilter !== 'all';
+	$: loadedSummary = loading ? 'Loading…' : error ? 'History unavailable' :
+		total ? `${offset + 1}–${offset + sortedResults.length} of ${total} results` : '0 results';
 </script>
 
 <svelte:head>
@@ -213,7 +215,7 @@
 	<meta name="description" content="Sortable backtest result inventory for strategy containers." />
 </svelte:head>
 
-<div class="h-full flex flex-col overflow-hidden">
+<div class="h-full flex flex-col overflow-auto">
 	<div class="px-4 py-3 bg-sc-panel border-b border-sc-line flex-shrink-0">
 		<div class="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
 			<div>
@@ -221,7 +223,8 @@
 					<a href="/lab" class="text-xs text-sc-ink3 uppercase tracking-wider transition-colors hover:text-sc-ink">The Forge</a>
 				</div>
 				<h1 class="text-[22px] font-semibold tracking-[-0.01em] text-sc-ink">All Backtests</h1>
-				<p class="mt-1 text-xs text-sc-ink3">{loadedSummary}</p>
+				<p role="status" class="mt-1 text-xs text-sc-ink3">{loadedSummary}</p>
+				{#if remoteCapped}<p class="text-xs text-amber-300">Remote history is limited to the latest 5,000 remote results.</p>{/if}
 			</div>
 			<div class="flex items-center gap-2 self-start md:self-auto">
 				<a
@@ -246,7 +249,7 @@
 		<div class="border-b border-sc-line px-4 py-2 flex items-center gap-2 flex-wrap bg-sc-panel">
 			<input
 				type="text"
-				bind:value={search}
+				aria-label="Search backtests" bind:value={search}
 				placeholder="Search strategy, result id, symbol..."
 				class="rounded-md bg-sc-bg border border-sc-line2 px-3 py-1.5 text-xs w-full focus:outline-none focus:border-sc-ink sm:w-80"
 			/>
@@ -268,14 +271,20 @@
 					<option value={type}>{type === 'all' ? 'All types' : type}</option>
 				{/each}
 			</select>
-			<span class="ml-auto text-[11px] text-sc-ink3">{sortedResults.length} rows</span>
+			{#if filtered}
+				<button class="terminal-button" on:click={() => { search = ''; symbolFilter = typeFilter = 'all'; }}>Clear filters</button>
+			{/if}
+			<div class="ml-auto flex gap-2">
+				<button class="terminal-button" disabled={loading || offset === 0} on:click={() => { offset -= pageSize; void loadResults(); }}>Previous</button>
+				<button class="terminal-button" disabled={loading || !!error || offset + pageSize >= total} on:click={() => { offset += pageSize; void loadResults(); }}>Next</button>
+			</div>
 		</div>
 
 		{#if error}
 			<div class="border-b border-red-900 bg-red-500/5 px-4 py-2 text-xs text-red-400">{error}</div>
 		{/if}
 
-		<div class="flex-1 overflow-auto bg-sc-bg">
+		<div bind:this={list} class="flex-1 overflow-auto bg-sc-bg">
 			<table class="w-full min-w-[1280px] text-xs">
 				<thead class="sticky top-0 z-10 bg-sc-panel2">
 					<tr class="border-b border-sc-line text-sc-ink3">
@@ -300,15 +309,26 @@
 				<tbody>
 					{#if loading}
 						<tr><td colspan="16" class="py-8 text-center text-sc-ink3">Loading backtests...</td></tr>
+					{:else if error}
+						<tr><td colspan="16" class="p-4">Refresh to try again.</td></tr>
+					{:else if !total && !filtered}
+						<tr><td colspan="16" class="p-4">No backtests yet. <a class="underline" href="/backtest/new?example=1">Try an example</a></td></tr>
 					{:else if sortedResults.length === 0}
 						<tr><td colspan="16" class="py-8 text-center text-sc-ink3">No backtests match this view.</td></tr>
 					{:else}
 						{#each sortedResults as result (result.id)}
 							{@const strategyId = resultStrategyId(result)}
+							{@const stamped = Number.isSafeInteger(result.engine_version) && (result.engine_version ?? 0) > 0}
+							{@const stale = stamped && currentEngine != null && result.engine_version !== currentEngine}
 							<tr class="border-t border-sc-line hover:bg-sc-panel2">
 								<td class="py-2 px-2 font-mono text-sc-ink2">
 									<div class="text-sc-ink">{result.id}</div>
 									<div class="mt-0.5 text-[10px] text-sc-ink3">{result.job_id}</div>
+									{#if stale}
+										<div class="mt-1 text-xs text-amber-300">Engine {result.engine_version} · Rerun on engine {currentEngine}</div>
+									{:else}
+										<div class="mt-1 text-xs text-sc-ink3">{stamped ? `Engine ${result.engine_version}` : 'Engine unrecorded'}</div>
+									{/if}
 								</td>
 								<td class="py-2 px-2 max-w-[360px]">
 									<StrategyLink
@@ -339,8 +359,8 @@
 								<td class="py-2 px-2 font-mono text-sc-ink2">{formatMonths(result.backtest_months)}</td>
 								<td class="py-2 px-2 text-sc-ink3">{formatDate(result.start)} to {formatDate(result.end)}</td>
 								<td class="py-2 px-2">
-									<span class={`border px-1.5 py-0.5 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] ${verdictClass(result.verdict)}`}>
-										{result.verdict || '-'}
+									<span class={`border px-1.5 py-0.5 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] ${stale ? 'border-amber-800 text-amber-300' : verdictClass(result.verdict)}`}>
+										{stale ? 'Historical · ' : ''}{result.verdict || '-'}
 									</span>
 								</td>
 								<td class="py-2 px-2 text-sc-ink3">{formatDateTime(result.created_at)}</td>

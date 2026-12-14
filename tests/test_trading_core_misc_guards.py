@@ -53,8 +53,8 @@ def test_collect_compat_paper_sessions_ignores_trades_from_prior_strategy_incarn
     new_trade_close = (created_ts + timedelta(hours=2)).isoformat()
 
     monkeypatch.setattr(
-        paper_domain.trading_domain,
-        "read_recent_trades",
+        paper_domain,
+        "get_session_trades",
         lambda limit=5000: [
             {
                 "id": "T-OLD",
@@ -109,8 +109,8 @@ def test_collect_compat_paper_sessions_surfaces_hedged_positions(forven_db, monk
     open_time = (created_ts + timedelta(hours=1)).isoformat()
 
     monkeypatch.setattr(
-        paper_domain.trading_domain,
-        "read_recent_trades",
+        paper_domain,
+        "get_session_trades",
         lambda limit=5000: [
             {
                 "id": "T-LONG",

@@ -421,7 +421,10 @@ def get_bot_versions(bot_id: str):
 
 @router.get("/api/bot-factory/bots/{bot_id}/memory")
 def get_bot_memory(bot_id: str, limit: int = 50):
-    return bf_domain.api_get_memory(bot_id, limit=limit)
+    try:
+        return bf_domain.api_get_memory(bot_id, limit=limit)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="Bot memory unavailable. Check storage and migration.") from exc
 
 
 @router.get("/api/bot-factory/bots/{bot_id}/versions/{v1}/diff/{v2}")

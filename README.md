@@ -114,7 +114,7 @@ More detail: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`docs/USER_MANU
 |---|---|
 | Backend | Python 3.11+, FastAPI, uvicorn |
 | Frontend | SvelteKit 2, Svelte 5, Tailwind CSS, Vite |
-| Storage | SQLite and workspace files under `FORVEN_HOME` (default `~/.forven`); ChromaDB for agent memory; DuckDB/Parquet market data |
+| Storage | SQLite and workspace files under `FORVEN_HOME` (default `~/.forven`); SQLite full-text search for bot memory; DuckDB/Parquet market data |
 | Exchanges | Hyperliquid (testnet by default), via CCXT and the Hyperliquid SDK |
 
 ## Configuration and safety

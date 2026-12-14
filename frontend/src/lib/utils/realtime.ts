@@ -4,6 +4,8 @@ import { forvenWsConnected } from '$lib/stores/forvenWebSocket';
 
 export interface RealtimeRefreshOptions {
 	fallbackMs: number;
+	/** Caller already fetched the initial snapshot. */
+	seeded?: boolean;
 	wsDebounceMs?: number;
 	wsEvents?: string[];
 	/** Further narrows the matching events (e.g. only actionable notifications). */
@@ -93,7 +95,7 @@ export function createRealtimeRefresh(
 
 	function startFallbackPollerIfNeeded(): void {
 		if (poller) return;
-		poller = createPoller(runRefresh, options.fallbackMs);
+		poller = createPoller(runRefresh, options.fallbackMs, false);
 		poller.start();
 	}
 
@@ -116,8 +118,9 @@ export function createRealtimeRefresh(
 	}
 
 	function start(): void {
+		const startedAt = Date.now();
 		syncFallbackPoller();
-		scheduleRefresh();
+		if (!options.seeded) void runRefresh();
 
 		if (typeof window !== 'undefined' && !wsEventHandler) {
 			wsEventHandler = handleWsEvent;
@@ -132,7 +135,8 @@ export function createRealtimeRefresh(
 		if (typeof window !== 'undefined' && !wsConnectedHandler) {
 			wsConnectedHandler = () => {
 				syncFallbackPoller();
-				scheduleRefresh();
+				// Initial connection follows the mount read. Reconnect has its own event.
+				if (!options.seeded || Date.now() - startedAt > 2000) scheduleRefresh();
 			};
 			window.addEventListener('forven:connected', wsConnectedHandler);
 		}

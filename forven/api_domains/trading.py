@@ -132,6 +132,13 @@ def _resolve_exchange_testnet() -> bool:
     return bool(default_testnet)
 
 
+def current_account_scope() -> str | None:
+    """Resolve the current public account fingerprint for API reads and reviews."""
+    from forven.daemon import account_scope
+
+    return account_scope(_resolve_exchange_testnet())
+
+
 def _extract_exchange_open_positions(testnet: bool = True, account_address: str | None = None) -> list[dict]:
     from forven.exchange.hyperliquid import get_positions
 

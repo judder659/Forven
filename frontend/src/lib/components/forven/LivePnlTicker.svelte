@@ -88,7 +88,7 @@
 		class="inline-flex items-center gap-1.5 px-2.5 whitespace-nowrap transition-colors hover:bg-sc-raise"
 		title={chipTitle(paperBucket, 'paper')}
 	>
-		<span class="font-plex-cond text-[10px] font-semibold uppercase tracking-[0.08em] text-sc-ink3">SIM</span>
+		<span class="font-plex-cond text-[10px] font-semibold uppercase tracking-[0.08em] text-sc-ink3">Simulation</span>
 		<span class={`font-mono text-[11px] font-medium tabular-nums ${valueClass(paperBucket)}`}>
 			{chipLabel(paperBucket)}
 		</span>

@@ -16,7 +16,7 @@ graph TD
     API --> CP["control_plane modules"]
     API --> DOM["api_domains and service modules"]
     API --> DB[("SQLite")]
-    API --> MEM[("ChromaDB")]
+    API --> MEM[("SQLite bot memory")]
     API --> WORK["workspace files under FORVEN_HOME"]
     API --> EXT["AI providers, data sources, Discord, exchanges"]
 ```
@@ -149,7 +149,7 @@ Runtime state defaults to `~/.forven` unless `FORVEN_HOME` is set. Important fil
 
 ### Memory layer
 
-ChromaDB is used for memory and retrieval-style workflows. The frontend exposes this through the `/memory` route and the backend memory router.
+Bot Factory stores notes in `bot-memory.sqlite3` under the profile. It searches full text with SQLite FTS5. Brain memory is separate. See the [upgrade guide](BOT_MEMORY.md).
 
 ## Startup Model
 

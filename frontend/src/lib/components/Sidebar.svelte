@@ -4,6 +4,7 @@
 	import { markNavSeen, navBadges, navIndicators } from '$lib/stores/navMetrics';
 	import NavBadge from '$lib/components/NavBadge.svelte';
 
+	export let onNavigate: (() => void) | undefined = undefined;
 	export let connectionStatus: 'checking' | 'connected' | 'disconnected' | string = 'checking';
 
 	interface NavLink {
@@ -69,8 +70,15 @@
 	// PROPR-1: the Propr entry exists only when the hidden integration flag is
 	// on. The flag is env/config-only (FORVEN_PROPR_ENABLED) and deliberately
 	// has NO Settings-page control — an operator must know it exists.
+	let comfortable = false;
+	function setDensity(enabled: boolean) {
+		comfortable = enabled;
+		document.documentElement.classList.toggle('comfortable', enabled);
+		try { localStorage.setItem('forven.density', enabled ? 'comfortable' : 'compact'); } catch { /* optional */ }
+	}
 	let proprEnabled = false;
 	onMount(async () => {
+		try { setDensity(localStorage.getItem('forven.density') === 'comfortable'); } catch { /* optional */ }
 		try {
 			const { getProprEnabled } = await import('$lib/api/propr');
 			proprEnabled = await getProprEnabled();
@@ -99,8 +107,13 @@
 			icon: 'M19 3H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm-2 12h-2v2h-2v-2h-2v-2h2v-2h2v2h2v2zm-1-6H8V7h8v2z'
 		},
 		{
-			label: 'Pipeline',
-			href: '/pipeline',
+			label: 'Code Review',
+			href: '/pipeline?tab=code-review',
+			icon: 'M3 4h18v2H3zm0 7h18v2H3zm0 7h12v2H3z'
+		},
+		{
+			label: 'Processes',
+			href: '/pipeline?tab=pipeline',
 			icon: 'M22 11V3h-7v3H9V3H2v8h7V8h2v10h4v3h7v-8h-7v3h-2V8h2v3z'
 		},
 		{
@@ -116,9 +129,20 @@
 		icon: 'M19.14 12.94l1.57-1.22a1 1 0 00.26-1.31l-1.4-2.4a1 1 0 00-1.31-.4l-1.85.75a6.98 6.98 0 00-1.2-.7l-.33-1.97a1 1 0 00-.98-.83h-2.8a1 1 0 00-.97.83l-.34 1.97a7.17 7.17 0 00-1.2.7l-1.85-.75a1 1 0 00-1.31.4l-1.4 2.4a1 1 0 00.26 1.31l1.57 1.22a7.13 7.13 0 000 1.4l-1.57 1.22a1 1 0 00-.26 1.31l1.4 2.4a1 1 0 00.26.4 1 1 0 001.31.06l1.85-.75a7.1 7.1 0 001.2.7l.34 1.97a1 1 0 00.97.83h2.8a1 1 0 00.98-.83l.33-1.97a6.98 6.98 0 001.2-.7l1.85.75a1 1 0 001.31-.4l1.4-2.4a1 1 0 00-.26-1.31l-1.57-1.22a7.13 7.13 0 000-1.4zM12 15.5a3.5 3.5 0 110-7 3.5 3.5 0 010 7z'
 	};
 
+	const ledger = {label: 'All Trades', href: '/all-trades', icon: 'M3 4h18v2H3zm0 7h18v2H3zm0 7h18v2H3z'};
+	$: groups = [
+		{title:'Home', links:visiblePrimaryLinks.slice(0, 1)},
+		{title:'Research', links:visiblePrimaryLinks.slice(1, 5)},
+		{title:'Monitor', links:[...visiblePrimaryLinks.slice(5, 7), ledger, ...visiblePrimaryLinks.slice(7, -1)]},
+		{title:'Automation', links:[...visiblePrimaryLinks.slice(-1), ...managementLinks.slice(0, 2)]},
+		{title:'Operations', links:managementLinks.slice(2)}
+	];
 	const allNavHrefs = [...primaryLinks, ...managementLinks, settingsLink].map((link) => link.href);
 
-	function isRouteActive(href: string, pathname: string): boolean {
+	function isRouteActive(href: string, pathname: string, tab = $page.url.searchParams.get('tab')): boolean {
+		if (href.startsWith('/pipeline?')) return pathname === '/pipeline'
+			&& href.endsWith(tab === 'code-review' ? 'code-review' : 'pipeline');
+		if (pathname.startsWith('/tasks/')) return href === '/agents';
 		if (href === '/') return pathname === '/';
 		if (pathname === href) return true;
 		if (!pathname.startsWith(`${href}/`)) return false;
@@ -144,81 +168,63 @@
 </script>
 
 <!-- No z-index: page overlays inside <main> must paint over the sidebar (see +layout.svelte). -->
-<aside class="relative w-60 flex-shrink-0 border-r border-sc-line bg-sc-bg flex flex-col">
+<aside class="relative w-60 h-full min-h-0 flex-shrink border-r border-sc-line bg-sc-bg flex flex-col">
 	<div class="px-3 py-4 border-b border-sc-line flex items-center justify-center gap-2">
 		<div class="w-2 h-2 bg-sc-ink shrink-0" title="forven"></div>
 		<div class="text-sm font-mono lowercase tracking-wide text-sc-ink">forven</div>
 	</div>
 
 	<nav aria-label="Primary navigation" class="flex-1 overflow-y-auto px-2 py-4 flex flex-col gap-4">
+		{#each groups as group}
 		<div class="space-y-1">
-			{#each visiblePrimaryLinks as link}
-				{@const isActive = isRouteActive(link.href, $page.url.pathname)}
+			<div class="px-3 pb-1 text-[11px] font-semibold uppercase tracking-wider text-sc-ink3">{group.title}</div>
+			{#each group.links as link}
+				{@const isActive = isRouteActive(link.href, $page.url.pathname, $page.url.searchParams.get('tab'))}
 				<a
 					href={link.href}
-					on:click={() => markNavSeen(link.href)}
+					on:click={() => { markNavSeen(link.href); onNavigate?.(); }}
 					data-sveltekit-preload-data="hover"
 					aria-label={link.label}
 					aria-current={isActive ? 'page' : undefined}
 					title={link.label}
-					class="group flex min-h-[48px] w-full items-center justify-start gap-3 border-l-2 px-3 py-2 transition-colors {isActive ? 'border-l-sc-ink text-sc-ink bg-sc-panel2' : 'border-l-transparent text-sc-ink2 hover:text-sc-ink hover:bg-sc-panel2'}"
+					class="group flex min-h-[40px] w-full items-center justify-start gap-3 border-l-2 px-3 py-2 transition-colors {isActive ? 'border-l-sc-ink text-sc-ink bg-sc-panel2' : 'border-l-transparent text-sc-ink2 hover:text-sc-ink hover:bg-sc-panel2'}"
 				>
 					<svg class="w-5 h-5 shrink-0" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
 						<path d={link.icon} />
 					</svg>
 					<div class="min-w-0 flex-1">
-						<div class="truncate text-[11px] font-medium tracking-wide">{link.label}</div>
+						<div class="truncate text-[13px] font-medium tracking-wide">{link.label}</div>
 					</div>
 					<NavBadge badge={$navBadges[link.href]} />
 				</a>
 			{/each}
 		</div>
 
-		<section class="mt-auto border-t border-sc-line pt-3">
-			<div class="px-2 pb-2 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Management</div>
-			<div class="space-y-1">
-				{#each managementLinks as link}
-					{@const isActive = isRouteActive(link.href, $page.url.pathname)}
-					<a
-						href={link.href}
-						on:click={() => markNavSeen(link.href)}
-						data-sveltekit-preload-data="hover"
-						aria-label={link.label}
-						aria-current={isActive ? 'page' : undefined}
-						title={link.label}
-						class="group flex min-h-[48px] w-full items-center justify-start gap-3 border-l-2 px-3 py-2 transition-colors {isActive ? 'border-l-sc-ink text-sc-ink bg-sc-panel2' : 'border-l-transparent text-sc-ink2 hover:text-sc-ink hover:bg-sc-panel2'}"
-					>
-						<svg class="w-5 h-5 shrink-0" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-							<path d={link.icon} />
-						</svg>
-						<div class="min-w-0 flex-1">
-							<div class="truncate text-[11px] font-medium tracking-wide">{link.label}</div>
-						</div>
-						<NavBadge badge={$navBadges[link.href]} />
-					</a>
-				{/each}
-			</div>
-		</section>
+		{/each}
 	</nav>
 
 	<div class="px-2 pb-3 border-t border-sc-line">
 		<a
-			href={settingsLink.href}
+			href={settingsLink.href} on:click={() => onNavigate?.()}
 			data-sveltekit-preload-data="hover"
 			aria-label={settingsLink.label}
 			aria-current={isRouteActive(settingsLink.href, $page.url.pathname) ? 'page' : undefined}
 			title={settingsLink.label}
-			class="group my-2 flex min-h-[48px] w-full items-center justify-start gap-3 border-l-2 px-3 py-2 transition-colors {isRouteActive(settingsLink.href, $page.url.pathname) ? 'border-l-sc-ink text-sc-ink bg-sc-panel2' : 'border-l-transparent text-sc-ink2 hover:text-sc-ink hover:bg-sc-panel2'}"
+			class="group my-2 flex min-h-[40px] w-full items-center justify-start gap-3 border-l-2 px-3 py-2 transition-colors {isRouteActive(settingsLink.href, $page.url.pathname) ? 'border-l-sc-ink text-sc-ink bg-sc-panel2' : 'border-l-transparent text-sc-ink2 hover:text-sc-ink hover:bg-sc-panel2'}"
 		>
 			<svg class="w-5 h-5 shrink-0" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
 				<path d={settingsLink.icon} />
 			</svg>
 			<div class="min-w-0 flex-1">
-				<div class="truncate text-[11px] font-medium tracking-wide">{settingsLink.label}</div>
+				<div class="truncate text-[13px] font-medium tracking-wide">{settingsLink.label}</div>
 			</div>
 		</a>
 	</div>
 
+	<label class="flex items-center gap-2 px-4 pb-2 text-sm text-sc-ink2">
+		<input type="checkbox" checked={comfortable} on:change={(e) => setDensity(e.currentTarget.checked)} />
+		Comfortable spacing
+	</label>
 	<div class="px-3 pb-2 text-center">
 		<a
 			href="https://github.com/judder659/Forven"

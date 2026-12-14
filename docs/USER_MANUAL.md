@@ -11,7 +11,7 @@ Core pieces:
 - A FastAPI backend on `http://127.0.0.1:8003`
 - A SvelteKit frontend on `http://127.0.0.1:5173`
 - SQLite state stored under `FORVEN_HOME`
-- ChromaDB-backed memory and workspace context
+- Local SQLite memory and workspace context
 - CCXT-based exchange adapters under `forven/exchange/`
 
 Forven keeps research, approvals, runtime monitoring, and operational controls in one place instead of splitting them across notebooks, bots, and dashboards.

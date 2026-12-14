@@ -72,6 +72,11 @@ jobs:
           # whole suite gates; the previous 44-file allowlist ran none of them.
           python -m pip install -e . --no-deps
 
+      - name: Verify a standalone install outside the checkout
+        run: |
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/forven-wheel" .
+          python scripts/verify_release_wheel.py "$RUNNER_TEMP"/forven-wheel/forven-*.whl
+
       - name: Run Ruff
         run: ruff check forven tests
 
@@ -329,6 +334,9 @@ jobs:
             tests/test_redact.py \
             tests/test_db_kv_bootstrap.py
 
+      - name: Check Windows dependencies for residual orjson
+        run: python scripts/verify_release_json.py
+
   frontend:
     runs-on: ubuntu-24.04  # Playwright 1.58 has no chromium build for ubuntu-latest (26.04) yet
     timeout-minutes: 25
@@ -378,3 +386,24 @@ jobs:
 
       - name: Run e2e smoke tests
         run: npm run test:e2e
+
+      - name: Build and exercise the packaged frontend
+        env:
+          FORVEN_PACKAGE_BUILD: '1'
+          FORVEN_E2E_PACKAGED: '1'
+        run: |
+          npm run build
+          python ../scripts/verify_release_frontend.py build
+          npm run test:e2e
+
+      # Rehearse a normal installation without the editable checkout or
+      # development packages masking missing runtime requirements.
+      - name: Verify the installed wheel with the packaged frontend
+        working-directory: .
+        run: |
+          python -m venv "$RUNNER_TEMP/forven-install"
+          installed="$RUNNER_TEMP/forven-install/bin/python"
+          "$installed" -m pip install .
+          "$installed" -m pip check
+          "$installed" -I scripts/verify_release_install.py frontend/build
+          "$installed" -I scripts/verify_release_json.py

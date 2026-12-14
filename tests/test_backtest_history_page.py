@@ -1,0 +1,100 @@
+import json
+
+import pytest
+from fastapi import HTTPException
+
+from forven import api_core as core
+from forven.routers.strategies import backtest_history
+
+
+def test_full_inventory(forven_db, monkeypatch) -> None:
+    monkeypatch.setattr(core, "_fetch_remote_backtest_summaries", lambda **kw: [])
+    monkeypatch.setattr(core, "_is_remote_configured", lambda: False)
+    monkeypatch.setattr(core, "_chroma_backtest_records", lambda: pytest.fail("unexpected legacy read"))
+    with core.get_db() as conn:
+        conn.execute("""INSERT INTO strategies
+            (id, name, type, symbol, timeframe, params, status, created_at, updated_at)
+            VALUES ('S00147','Sample','rsi_momentum','SOL/USDT','1h','{}','gauntlet','2026-01-01','2026-01-01')""")
+        conn.executemany("""INSERT INTO backtest_results
+            (result_id,strategy_id,result_type,symbol,timeframe,start_date,end_date,metrics_json,config_json,created_at)
+            VALUES (?,'S00147','backtest','SOL/USDT','1h','2024-01-01','2025-01-01',?,'{}',?)""",
+            ((f"BT-{i:05d}", json.dumps({"total_return_pct": i, "win_rate": 0.4}),
+              "2025-01-01" if not i else "2026-01-01") for i in range(5003)))
+        core._set_backtest_result_trash(conn, "BT-05002")
+        conn.execute("UPDATE backtest_results SET deleted_at='2026-01-01' WHERE result_id='BT-05001'")
+    page = backtest_history()
+    assert page["total"] == 5001
+    assert len(page["items"]) == 50
+    assert page["items"][0]["id"] == "BT-05000"
+    assert backtest_history(offset=5000)["items"][0]["id"] == "BT-00000"
+    assert backtest_history(search="bt-00000")["total"] == 1
+    assert backtest_history(search="insufficient data")["total"] == 5001
+    assert backtest_history(search="%")["total"] == 0
+    assert backtest_history(symbol="SOL/USDT", kind="backtest", direction="asc",
+                            sort="return", offset=50)["items"][0]["total_return"] == 50
+    assert backtest_history(symbol="BTC")["total"] == 0
+    with pytest.raises(HTTPException):
+        backtest_history(sort="other")
+    monkeypatch.setattr(core, "_fetch_remote_backtest_summaries", lambda **kw: [
+        {"id": "BT-00000"}, {"id": "BT-05002"}, {"id": "remote", "symbol": "ETH"}])
+    assert backtest_history()["total"] == 5002
+    assert backtest_history(symbol="ETH")["items"][0]["id"] == "remote"
+
+
+def test_remote_result_deleted_while_peer_responds_stays_hidden(forven_db, monkeypatch) -> None:
+    monkeypatch.setattr(core, "_chroma_backtest_records", lambda: [])
+
+    def delayed_peer(**kwargs) -> list[dict]:
+        with core.get_db() as conn:
+            core._set_backtest_result_trash(conn, "retired")
+        return [{"id": "retired", "symbol": "ETH"}, {"id": "current", "symbol": "SOL"}]
+
+    monkeypatch.setattr(core, "_fetch_remote_backtest_summaries", delayed_peer)
+    page = backtest_history(offset=9999, limit=9999)
+    assert page["total"] == 1
+    assert page["offset"] == 0
+    assert page["symbols"] == ["SOL"]
+    assert [row["id"] for row in page["items"]] == ["current"]
+
+
+def test_unavailable_peer_is_not_empty_history(forven_db, monkeypatch) -> None:
+    monkeypatch.setattr(core, "_chroma_backtest_records", lambda: [])
+    monkeypatch.setattr(core, "_is_remote_configured", lambda: True)
+    monkeypatch.setattr(core, "_fetch_remote_backtest_summaries", lambda **kwargs: [])
+    monkeypatch.setattr(core, "_is_remote_backtest_results_available", lambda: False)
+    with pytest.raises(HTTPException) as unavailable:
+        backtest_history()
+    assert unavailable.value.status_code == 503
+
+
+def test_history_distinguishes_stale_unstamped_and_current_evidence(forven_db, monkeypatch):
+    from forven.engine_provenance import BACKTEST_ENGINE_VERSION as version
+
+    monkeypatch.setattr(core, "_fetch_remote_backtest_summaries", lambda **kwargs: [])
+    monkeypatch.setattr(core, "_is_remote_configured", lambda: False)
+    with core.get_db() as conn:
+        conn.execute("""INSERT INTO strategies
+            (id, name, type, symbol, timeframe, params, status, created_at, updated_at)
+            VALUES ('S00147','Sample','rsi_momentum','SOL/USDT','1h','{}','gauntlet','2026-01-01','2026-01-01')""")
+        conn.executemany("""INSERT INTO backtest_results
+            (result_id,strategy_id,result_type,symbol,timeframe,start_date,end_date,metrics_json,config_json,created_at)
+            VALUES (?,'S00147','backtest','SOL/USDT','1h','2024-01-01','2025-01-01',?,?,'2026-01-01')""", [
+            ("old", '{"total_return_pct":-1}', json.dumps({"engine_version": version - 1, "private": "hidden"})),
+            ("new", '{"total_return_pct":0,"win_rate":0,"total_trades":0}', json.dumps({"engine_version": version})),
+            ("legacy", '{"total_return_pct":"  ","total_trades":"NaN","max_drawdown":"not measured"}', '{}'),
+        ])
+    page = backtest_history(sort="return", direction="desc")
+    assert [x["id"] for x in page["items"]] == ["new", "old", "legacy"]
+    assert page["current_engine_version"] == version
+    current, old, legacy = page["items"]
+    assert current["engine_version"] == version
+    assert old["engine_version"] == version - 1
+    assert legacy["engine_version"] is None
+    assert current["total_return"] == current["win_rate"] == current["total_trades"] == 0
+    assert all(legacy[key] is None for key in (
+        "total_return", "max_drawdown", "sharpe_ratio", "total_trades", "win_rate", "profit_factor"))
+    assert "hidden" not in json.dumps(page)
+    assert [x["id"] for x in backtest_history(sort="return", direction="asc")["items"]] == ["old", "new", "legacy"]
+    # The unpaged API still serves its historical wire format.
+    original = next(item for item in core.get_backtest_results(remote_skip=True) if item["id"] == "legacy")
+    assert original["max_drawdown"] == original["total_trades"] == 0

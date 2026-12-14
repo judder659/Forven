@@ -4,6 +4,7 @@ import { num, parseTs, timeframeMs } from './format';
 import { assetOf } from './market';
 
 export interface Leg {
+	positionReview?: string;
 	id: string;
 	/** The leg's own market; differs from the session's for another coin of a multi-coin container. */
 	symbol?: string | null;
@@ -31,6 +32,7 @@ function toLeg(position: PaperPosition, primary: boolean): Leg | null {
 	const entry = num(position.entry_price);
 	if ((side !== 'long' && side !== 'short') || size === null || size <= 0 || entry === null) return null;
 	return {
+		positionReview: position.position_review,
 		id: String(position.id ?? ''),
 		symbol: String(position.symbol ?? '').trim() || null,
 		side,

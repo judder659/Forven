@@ -20,8 +20,8 @@
 		},
 		{
 			num: '04',
-			title: 'Live (Opt-in)',
-			summary: 'Real orders only happen if you connect Hyperliquid, arm Mainnet, and type GO LIVE.',
+			title: 'Exchange (optional)',
+			summary: 'Testnet uses play money. Check your network in Settings before connecting a wallet.',
 			badge: 'Locked by default',
 		},
 	];
@@ -55,7 +55,7 @@
 				You’re in a safe sandbox by default.
 			</p>
 			<p class="text-xs text-sc-ink2 leading-relaxed">
-				Forven never touches real funds unless you connect an exchange key, switch off Testnet, and explicitly arm live trading. Take your time — this guide takes about 2 minutes.
+				Paper trading uses simulated funds. Exchange access depends on your installation and network. Take your time — this guide takes about 2 minutes.
 			</p>
 		</div>
 	</div>

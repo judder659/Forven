@@ -61,19 +61,38 @@
 	let realtime: RealtimeRefreshController | null = null;
 	let clock: ReturnType<typeof setInterval> | null = null;
 
+	let useInitialFleet = true;
+	let resumeManual = false;
+	let missing: string[] = [];
+	let refreshing = false;
+	let positionsKnown = false;
+	let hasFunnel = false;
+	let completed = false;
 	async function refresh(): Promise<void> {
+		if (refreshing) return;
+		refreshing = true;
 		const [dash, risk, open, fleetResult, equity, jobs, paperResult, funnelResult, healthResult] =
 			await Promise.allSettled([
 				getForvenDashboard(),
 				getForvenRisk(),
 				getForvenOpenTrades(),
-				getLiveFleet(),
+				useInitialFleet
+					? (data.fleet ? Promise.resolve(data.fleet) : Promise.reject(new Error('Fleet unavailable')))
+					: getLiveFleet(),
 				getForvenEquityHistory(),
 				getSchedulerJobs(),
 				getPaperSummary(false),
 				getDashboardFunnel(),
 				getTaskHealth(),
 			]);
+		useInitialFleet = false;
+		refreshing = false;
+		completed = true;
+		const labels = ['account', 'risk', 'positions', 'strategies', 'equity history', 'schedules', 'paper', 'pipeline', 'health'];
+		missing = [dash, risk, open, fleetResult, equity, jobs, paperResult, funnelResult, healthResult]
+			.flatMap((result, i) => result.status === 'rejected' || result.value == null ? [labels[i]] : []);
+		if (open.status === 'fulfilled' && Array.isArray(open.value)) positionsKnown = true;
+		if (funnelResult.status === 'fulfilled') hasFunnel = true;
 		if (dash.status === 'fulfilled' && dash.value) forvenDashboard.set(dash.value);
 		if (risk.status === 'fulfilled' && risk.value) forvenRisk.set(risk.value);
 		if (open.status === 'fulfilled' && Array.isArray(open.value)) forvenOpenTrades.set(open.value);
@@ -86,7 +105,7 @@
 		if (funnelResult.status === 'fulfilled') funnel = funnelResult.value;
 		if (healthResult.status === 'fulfilled') health = healthResult.value;
 		healthUnreachable = healthResult.status === 'rejected';
-		refreshedAt = Date.now();
+		if (!missing.length) refreshedAt = Date.now();
 	}
 
 	$: dashboard = $forvenDashboard;
@@ -97,8 +116,8 @@
 	// "paper only" without evidence.
 	$: armedCount = fleet
 		? fleet.strategies.length + fleet.live_bots_armed
-		: typeof dashboard?.live_strategy_count === 'number'
-			? dashboard.live_strategy_count + (dashboard.live_bot_count ?? 0)
+		: typeof dashboard?.live_strategy_count === 'number' && typeof dashboard.live_bot_count === 'number'
+			? dashboard.live_strategy_count + dashboard.live_bot_count
 			: null;
 	$: hasLive = armedCount === null || armedCount > 0 || liveTrades.length > 0;
 	$: attention = buildAttentionItems({
@@ -111,9 +130,13 @@
 	});
 
 	onMount(() => {
+		try {
+			resumeManual = !!sessionStorage.getItem('forven.manualBacktest.draft.v1')
+				|| !!sessionStorage.getItem('forven.manualBacktest.viewed.v1');
+		} catch { /* Session storage is optional. */ }
 		void refresh();
 		realtime = createRealtimeRefresh(refresh, {
-			fallbackMs: 30_000,
+			seeded: true, fallbackMs: 30_000,
 			wsDebounceMs: 2_000,
 			wsEvents: ['trade', 'kill_switch_activated', 'kill_switch_cleared', 'strategy_promoted', 'strategy_transition', 'risk_alert'],
 			pollWhenWsOfflineOnly: false,
@@ -145,23 +168,32 @@
 			<div class="flex items-baseline justify-between">
 				<h1 class="text-[22px] font-semibold tracking-[-0.01em] text-sc-ink">Dashboard</h1>
 				<span class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">
-					{refreshedAt ? `updated ${formatAge(new Date(refreshedAt).toISOString(), now)} ago` : 'loading…'}
+					{missing.length ? 'Partial update' : refreshedAt ? `updated ${formatAge(new Date(refreshedAt).toISOString(), now)} ago` : 'loading…'}
 				</span>
 			</div>
 
-			<LiveStatusBar {dashboard} {risk} {fleet} {now} />
+			 {#if missing.length}
+				<div class="border border-amber-800 p-3 text-sm text-amber-200" role="status">
+					Unavailable: {missing.join(', ')}. {refreshedAt ? 'Last full update ' + new Date(refreshedAt).toLocaleTimeString() + '. Older values may still be shown.' : 'Waiting for verified data.'}
+					<button class="underline" disabled={refreshing} on:click={refresh}>Retry</button>
+				</div>
+			{/if}
+			<LiveStatusBar dashboard={missing.includes('account') ? null : dashboard} risk={missing.includes('risk') ? null : risk} {fleet} {now} />
 
-			{#if hasLive}
-				<AccountTiles {dashboard} {risk} {fleet} />
+			{#if hasLive || missing.some(key => ['account','positions','strategies'].includes(key))}
+				<AccountTiles dashboard={missing.includes('account') ? null : dashboard}
+					risk={missing.includes('risk') ? null : risk} {fleet} {now} />
 
 				<div class="grid gap-3 xl:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
+					{#if positionsKnown && !missing.includes('positions')}
 					<LivePositions
 						trades={liveTrades}
 						{prices}
 						budgetPositions={risk?.portfolio_budget_live?.positions ?? []}
 						{now}
 					/>
-					<AttentionPanel items={attention} />
+					{:else}<p class="text-sm">Position status {completed ? 'unavailable' : 'loading…'}</p>{/if}
+					<AttentionPanel items={attention} incomplete={!completed || !!missing.length} />
 				</div>
 
 				{#if fleetUnavailable}
@@ -178,29 +210,31 @@
 				{/if}
 
 				<div class="grid gap-3 xl:grid-cols-2">
-					<LivePnlPanel history={equityHistory} />
-					<RecentFills fills={fleet?.recent_fills ?? []} {now} />
+					{#if equityHistory}<LivePnlPanel history={equityHistory} />{/if}
+					{#if fleet}<RecentFills fills={fleet.recent_fills ?? []} {now} />{/if}
 				</div>
 
-				<WalletCapacity budget={risk?.portfolio_budget_live ?? null} capacity={fleet?.capacity ?? null} />
+				{#if risk?.portfolio_budget_live}<WalletCapacity budget={risk?.portfolio_budget_live ?? null} capacity={fleet?.capacity ?? null} />{/if}
 			{:else}
 				<div class="grid gap-3 xl:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
 					<div class="rounded-md border border-sc-line bg-sc-panel px-4 py-5 text-xs text-sc-ink2" data-testid="no-live">
-						<div class="text-sm font-bold text-sc-ink">No strategies are trading real money.</div>
+						<div class="text-sm font-bold text-sc-ink">{paper?.totals.session_count ? 'Review your paper strategies' : resumeManual ? 'Resume your manual backtest' : 'Start with a simulated backtest'}</div>
 						<p class="mt-2 max-w-prose">
-							A strategy trades real money once it is promoted from paper to live. Paper results and go-live
-							candidates are on the pages below.
+							{paper?.totals.session_count ? 'Open a strategy to review its positions and recent decisions.' : resumeManual ? 'Return to your test settings and recent runs.' : 'Choose a built-in example and check its market data. No AI provider or exchange account is required.'}
 						</p>
-						<div class="mt-3 flex gap-3 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em]">
+						<div class="mt-3 flex flex-wrap gap-3 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em]">
+							{#if resumeManual}<a href="/backtest/new?resume=1" class="text-sc-ink underline">Resume backtest →</a>
+							{:else}<a href="/backtest/new?example=1" class="text-sc-ink underline">Try an example →</a>{/if}
+							<a href="/lab/backtests" class="underline">Backtest history →</a>
 							<a href="/paper-trades" class="text-sc-ink2 hover:text-sc-ink">Paper trades →</a>
 							<a href="/agents#decisions" class="text-sc-ink2 hover:text-sc-ink">Waiting for you →</a>
 						</div>
 					</div>
-					<AttentionPanel items={attention} />
+					<AttentionPanel items={attention} incomplete={!completed || !!missing.length} />
 				</div>
 			{/if}
 
-			<OpsFooter {paper} {funnel} {health} {healthUnreachable} />
+			<OpsFooter {hasFunnel} {paper} {funnel} {health} {healthUnreachable} />
 		</div>
 	</div>
 </div>

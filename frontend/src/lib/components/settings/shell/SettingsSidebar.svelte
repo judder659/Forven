@@ -7,7 +7,7 @@
   $: visibleAreas = SETTINGS_AREAS.filter((a) => !hiddenAreas.includes(a.id));
 </script>
 
-<nav class="flex flex-col gap-px p-2 border-r border-sc-line min-w-[14rem] sticky top-6 self-start max-h-[calc(100vh-3rem)] overflow-y-auto">
+<nav class="flex w-full overflow-auto whitespace-nowrap lg:w-56 lg:shrink-0 lg:flex-col gap-px p-2 lg:border-r border-sc-line lg:sticky top-6 self-start max-h-[calc(100vh-3rem)]">
   <button
     type="button"
     aria-current={active === 'changed' ? 'page' : undefined}

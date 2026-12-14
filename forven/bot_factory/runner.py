@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import math
 import os
 import signal
 import sys
@@ -224,7 +225,7 @@ def _build_memory_query(
 ) -> str:
     """Derive a context-aware memory recall query from the current market snapshot.
 
-    The goal is that semantic search retrieves past entries from *similar*
+    The goal is that keyword search retrieves past entries from *similar*
     situations — same tickers moving in similar directions with similar vol —
     rather than the same 5 entries every cycle.
     """
@@ -287,6 +288,25 @@ def _input_sources() -> InputSources:
     )
 
 
+_HOT_FIELDS = (
+    "max_position_pct", "max_concurrent_positions",
+    "max_drawdown_pct", "stop_loss_pct", "take_profit_pct",
+    "taker_fee_bps", "slippage_bps", "funding_rate_bps_per_day",
+    "cooldown_seconds", "max_llm_calls_per_day",
+    "max_consecutive_errors", "max_llm_cost_per_day",
+    "decision_cadence", "timeframe", "data_sources",
+    "rule_params",
+)
+
+
+def _position_key(position: dict) -> tuple:
+    """The lot and its instructions, excluding changing mark prices."""
+    return tuple(position.get(key) for key in (
+        "trade_id", "ticker", "direction", "qty", "entry_price",
+        "execution_type", "stop_loss_price", "take_profit_price",
+    ))
+
+
 class BotRunner:
     """Runs a single bot as an isolated subprocess."""
 
@@ -309,7 +329,7 @@ class BotRunner:
         }
         self._followed: list[dict] = []
 
-    def _owns_bot(self) -> bool:
+    def _owns_bot(self, *, require_read: bool = False) -> bool:
         """Whether this process is still the bot's current run. A runner
         started without a run id (older manager) skips the check; a DB error
         never stops a bot."""
@@ -320,7 +340,7 @@ class BotRunner:
         try:
             current = get_bot_run_id(self.bot_id)
         except Exception:
-            return True
+            return not require_read
         if current == self.run_id:
             return True
         self._superseded = True
@@ -331,9 +351,50 @@ class BotRunner:
         )
         return False
 
+    def _decision_current(self, trade: dict, positions: list[dict], realized: float) -> bool:
+        """Re-read after model, rule and price waits. Never retarget a stale close."""
+        if self._shutdown:
+            return False
+        try:
+            config = self._config or {}
+            fresh = get_bot(self.bot_id)
+            keys = (*_HOT_FIELDS, "id", "execution_mode", "capital_allocation", "locked_pairs",
+                    "bot_type", "session_hours", "asset_mode", "live_wallet", "model", "guardrails")
+            if not fresh or fresh.get("id") != self.bot_id or fresh.get("runtime_status") != "running":
+                return False
+            if any(fresh.get(key) != config.get(key) for key in keys):
+                return False
+            if self._is_live_mode() and not self.run_id:
+                return False
+            current = get_open_bot_positions(self.bot_id)
+            if not isinstance(current, list):
+                return False
+            if trade.get("action") in ("SELL", "COVER"):
+                target = trade.get("trade_id")
+                if not target:
+                    return False
+                positions = [p for p in positions if p.get("trade_id") == target]
+                current = [p for p in current if p.get("trade_id") == target]
+                if len(positions) != 1 or len(current) != 1:
+                    return False
+            else:
+                equity = get_bot_equity_state(self.bot_id)
+                if not equity or float(equity["realized_pnl"]) != realized:
+                    return False
+                if not self._in_session_hours():
+                    return False
+            if list(map(_position_key, current)) != list(map(_position_key, positions)):
+                return False
+            # A transient broker error need not kill the heartbeat. It must
+            # never authorize an order or a stale run's status write.
+            return not self._shutdown and self._owns_bot(require_read=True)
+        except Exception as exc:
+            logger.warning("Bot %s could not verify decision (%s)", self.bot_id, type(exc).__name__)
+            return False
+
     def _set_status(self, status: str, **kwargs) -> None:
         """set_bot_status, unless a newer run owns the bot."""
-        if self._owns_bot():
+        if self._owns_bot(require_read=True):
             set_bot_status(self.bot_id, status, **kwargs)
 
     def _setup_signal_handlers(self):
@@ -905,44 +966,11 @@ class BotRunner:
         )
         last_funding_ts: float | None = None
 
-        # Rehydrate open positions from DB so a crash/restart doesn't orphan
-        # live trades or let the bot double up while its prior lots linger.
-        try:
-            open_positions: list[dict] = get_open_bot_positions(self.bot_id)
-        except Exception as e:
-            logger.warning("Bot %s position rehydration failed: %s", self.bot_id, e)
-            open_positions = []
-        if open_positions:
-            logger.info(
-                "Bot %s rehydrated %d open position(s) from DB",
-                self.bot_id, len(open_positions),
-            )
-
-        # Load persisted equity state — we carry peak_equity and realized_pnl
-        # across restarts so the max-drawdown gate cannot be reset by a
-        # pause/restart loop.
+        # The first tick loads the ledger before making any decision. An
+        # unavailable balance must never reset the drawdown watermark.
+        open_positions: list[dict] = []
         starting_capital = float(self._config.get("capital_allocation", 100000) or 100000)
-        try:
-            saved = get_bot_equity_state(self.bot_id) or {}
-        except Exception:
-            saved = {}
-        # Rebuild realized P&L from the closed-trade ledger (+ cumulative funding)
-        # so a crash between a close and its equity write can't leave realized
-        # stale and falsely trip (or mask) the max-drawdown gate.
-        try:
-            realized_pnl = reconcile_bot_realized_pnl(self.bot_id)
-        except Exception:
-            realized_pnl = float(saved.get("realized_pnl") or 0.0)
-        peak_equity = float(saved.get("peak_equity") or starting_capital)
-        if saved.get("peak_equity") is None:
-            try:
-                update_bot_equity_state(
-                    self.bot_id,
-                    peak_equity=peak_equity,
-                    started_at=datetime.now(timezone.utc).isoformat(),
-                )
-            except Exception:
-                pass
+        peak_equity = None
 
         while not self._shutdown:
             if not self._owns_bot():
@@ -976,22 +1004,21 @@ class BotRunner:
             # Reload config for hot-updatable fields
             try:
                 fresh = get_bot(self.bot_id)
-                if fresh:
-                    for key in ("max_position_pct", "max_concurrent_positions",
-                                "max_drawdown_pct", "stop_loss_pct", "take_profit_pct",
-                                "taker_fee_bps", "slippage_bps", "funding_rate_bps_per_day",
-                                "cooldown_seconds", "max_llm_calls_per_day",
-                                "max_consecutive_errors", "max_llm_cost_per_day",
-                                "decision_cadence", "timeframe", "data_sources",
-                                "rule_params"):
-                        if key in fresh:
-                            self._config[key] = fresh[key]
-                    cooldown = _tick_seconds()
-                    funding_rate_bps_per_day = float(
-                        self._config.get("funding_rate_bps_per_day", 0) or 0
-                    )
+                if (not fresh or fresh.get("id") != self.bot_id or fresh.get("runtime_status") != "running"
+                        or fresh.get("execution_mode") not in ("live", "paper")
+                        or fresh["execution_mode"] != self._config.get("execution_mode")):
+                    raise ValueError("bot configuration unavailable or mode changed")
+                for key in _HOT_FIELDS:
+                    if key in fresh:
+                        self._config[key] = fresh[key]
+                cooldown = _tick_seconds()
+                funding_rate_bps_per_day = float(
+                    self._config.get("funding_rate_bps_per_day", 0) or 0
+                )
             except Exception:
-                pass
+                logger.warning("Bot %s cannot refresh configuration. Skipping decision", self.bot_id)
+                await asyncio.sleep(cooldown)
+                continue
 
             # Re-sync open positions from the DB each tick: closes happen OUT OF
             # BAND (the daemon's mark watcher, manual UI controls, the kill
@@ -1000,6 +1027,8 @@ class BotRunner:
             # trade_id so unrealized P&L stays fresh between snapshots.
             try:
                 fresh_positions = get_open_bot_positions(self.bot_id)
+                if not isinstance(fresh_positions, list):
+                    raise ValueError("positions unavailable")
                 prior_marks = {
                     p.get("trade_id"): p.get("current_price") for p in open_positions
                 }
@@ -1009,24 +1038,43 @@ class BotRunner:
                         p["current_price"] = mark
                 open_positions = fresh_positions
             except Exception as e:
-                logger.debug("Bot %s position re-sync failed: %s", self.bot_id, e)
+                logger.warning("Bot %s cannot refresh positions (%s)", self.bot_id, type(e).__name__)
+                await asyncio.sleep(cooldown)
+                continue
 
             # realized_pnl's source of truth is the DB ledger — the close
             # choke-point (trade_state.close_trade_record) credits it on EVERY
             # close path, not just the runner's own. Re-read instead of trusting
             # in-memory accumulation.
             try:
-                _state = get_bot_equity_state(self.bot_id) or {}
-                if _state.get("realized_pnl") is not None:
-                    realized_pnl = float(_state["realized_pnl"])
-            except Exception:
-                pass
+                state = get_bot_equity_state(self.bot_id)
+                if not state or "peak_equity" not in state or state.get("realized_pnl") is None:
+                    raise ValueError("incomplete ledger")
+                if peak_equity is None:
+                    realized_pnl = float(reconcile_bot_realized_pnl(self.bot_id))
+                    peak = state["peak_equity"]
+                    if peak is None:
+                        peak = starting_capital
+                        update_bot_equity_state(self.bot_id, peak_equity=peak,
+                                                started_at=datetime.now(timezone.utc).isoformat())
+                    peak_equity = float(peak)
+                else:
+                    realized_pnl = float(state["realized_pnl"])
+                if not math.isfinite(realized_pnl) or not math.isfinite(peak_equity) or peak_equity <= 0:
+                    raise ValueError("invalid ledger")
+            except Exception as exc:
+                peak_equity = None
+                logger.warning("Bot %s cannot refresh equity (%s)", self.bot_id, type(exc).__name__)
+                await asyncio.sleep(cooldown)
+                continue
 
             if rules.normalize_bot_type(self._config.get("bot_type")) == rules.SIGNAL:
                 try:
                     self._followed = self._load_followed_trades()
                 except Exception as e:
-                    logger.debug("Bot %s followed-trade read failed: %s", self.bot_id, e)
+                    logger.warning("Bot %s cannot refresh followed trades (%s)", self.bot_id, type(e).__name__)
+                    await asyncio.sleep(cooldown)
+                    continue
 
             # Fetch market data (run in thread to avoid blocking heartbeat)
             market_event = None
@@ -1069,6 +1117,11 @@ class BotRunner:
                         )
                     except Exception:
                         pass
+                await asyncio.sleep(cooldown)
+                continue
+            if self._shutdown:
+                break
+            if not self._owns_bot(require_read=True):
                 await asyncio.sleep(cooldown)
                 continue
             self._stale_noted = False
@@ -1228,7 +1281,7 @@ class BotRunner:
                 break
 
             # Recall memories using a query derived from the current situation,
-            # so semantic search returns entries from *similar* past states.
+            # so keyword search returns entries from *similar* past states.
             memory_results = []
             if not result_ready:
                 try:
@@ -1293,7 +1346,14 @@ class BotRunner:
                                 price = pair_data.get("current_price", 0) or 0
 
                         try:
-                            if is_open and qty and price:
+                            if (isinstance(price, bool) or not math.isfinite(float(price)) or float(price) <= 0
+                                    or (is_open and (isinstance(qty, bool) or not math.isfinite(float(qty)) or float(qty) <= 0))):
+                                logger.warning("Bot %s rejected an invalid price or quantity", self.bot_id)
+                                continue
+                            if not self._decision_current(trade_data, open_positions, realized_pnl):
+                                logger.warning("Bot %s discarded an outdated or unverifiable decision", self.bot_id)
+                                break
+                            if is_open:
                                 # BUY → long, SHORT → short. Routed by execution
                                 # mode: paper = modeled fill, live = real order
                                 # through the sanctioned gate stack.
@@ -1350,35 +1410,19 @@ class BotRunner:
                                         )
                                     except Exception:
                                         pass
-                            elif is_open:
-                                logger.warning(
-                                    "Bot %s %s %s but no market price available — skipping",
-                                    self.bot_id, action, ticker,
-                                )
                             elif is_close:
-                                # Close the matching open lot. Prefer the exact
-                                # trade_id pinned by the engine; else match the
-                                # ticker AND direction (SELL→long, COVER→short).
+                                # Each decision pins the exact lot. Never replace a
+                                # missing ID with another lot on the same market.
                                 target_id = trade_data.get("trade_id")
-                                want_dir = trade_data.get("direction") or (
-                                    "long" if action == "SELL" else "short"
-                                )
+                                want_dir = "long" if action == "SELL" else "short"
                                 closing = None
                                 closing_idx = -1
                                 for i, p in enumerate(open_positions):
-                                    if target_id and p.get("trade_id") == target_id:
+                                    if (target_id and p.get("trade_id") == target_id
+                                            and p.get("ticker") == ticker and p.get("direction") == want_dir):
                                         closing = p
                                         closing_idx = i
                                         break
-                                if closing is None:
-                                    for i, p in enumerate(open_positions):
-                                        if (
-                                            p.get("ticker") == ticker
-                                            and (p.get("direction") or "long") == want_dir
-                                        ):
-                                            closing = p
-                                            closing_idx = i
-                                            break
 
                                 if closing is None:
                                     logger.info(
@@ -1389,11 +1433,6 @@ class BotRunner:
                                         f"{action} {ticker} — no open {want_dir} lot to close. "
                                         f"Reasoning: {result.reasoning}",
                                         {"type": "trade_exit_noop", "ticker": ticker},
-                                    )
-                                elif not price:
-                                    logger.warning(
-                                        "Bot %s %s %s but no market price available — skipping",
-                                        self.bot_id, action, ticker,
                                     )
                                 else:
                                     closed = self._execute_close_routed(

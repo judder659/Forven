@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { accountPolicy } from '$lib/utils/tradingDesk/gates';
 	/**
 	 * One line that says whether real money is trading and whether it is safe.
 	 * LIVE comes from live-stage strategies and live-armed bots — the global
@@ -13,7 +14,7 @@
 	export let fleet: LiveFleet | null = null;
 	export let now = Date.now();
 
-	$: countsKnown = fleet !== null || typeof dashboard?.live_strategy_count === 'number';
+	$: countsKnown = fleet !== null || (typeof dashboard?.live_strategy_count === 'number' && typeof dashboard?.live_bot_count === 'number');
 	$: strategyCount = fleet ? fleet.strategies.length : (dashboard?.live_strategy_count ?? 0);
 	$: botCount = fleet ? fleet.live_bots_armed : (dashboard?.live_bot_count ?? 0);
 	$: live = strategyCount + botCount > 0;
@@ -22,7 +23,7 @@
 		strategyCount > 0 ? `${strategyCount} ${strategyCount === 1 ? 'strategy' : 'strategies'}` : '',
 		botCount > 0 ? `${botCount} ${botCount === 1 ? 'bot' : 'bots'}` : '',
 	].filter(Boolean).join(' + ');
-	$: tradingAllowed = dashboard?.trading_allowed !== false;
+	$: tradingAllowed = accountPolicy(dashboard, risk);
 	$: killActive = Boolean(risk?.kill_switch_active);
 	$: killDisarmed = killSwitchDisarmed(risk);
 	$: openBreakers = Object.entries(dashboard?.circuit_breakers ?? {}).filter(
@@ -48,15 +49,15 @@
 		<span class="{chip} {calm}">Loading live status…</span>
 	{:else if live}
 		<span
-			class="{chip} flex items-center gap-2 font-bold {network === 'mainnet' ? bad : good}"
-			title="Strategies at the live stage and live-armed bots send real orders"
+			class="{chip} flex items-center gap-2 font-bold {network === 'mainnet' ? bad : network ? good : warn}"
+			title={network === 'mainnet' ? 'Mainnet orders use real funds' : network === 'testnet' ? 'Testnet orders are simulated' : 'Check the exchange network'}
 			data-testid="live-mode"
 		>
 			<span class="relative flex h-2 w-2">
 				<span class="absolute inline-flex h-full w-full animate-ping rounded-full {network === 'mainnet' ? 'bg-red-400' : 'bg-emerald-400'} opacity-50"></span>
 				<span class="relative inline-flex h-2 w-2 rounded-full {network === 'mainnet' ? 'bg-red-400' : 'bg-emerald-400'}"></span>
 			</span>
-			Live · {network ?? 'network unknown'} · {armedLabel}
+			Live · {network === 'testnet' ? 'testnet (simulated)' : network ?? 'network unknown'} · {armedLabel}
 		</span>
 	{:else if countsKnown}
 		<span class="{chip} {calm} font-bold" data-testid="live-mode">Paper only · no live strategies</span>
@@ -65,8 +66,8 @@
 	{/if}
 
 	{#if dashboard}
-		<a href="/risk" class="{chip} {tradingAllowed ? good : bad}" title={dashboard.trading_reason ?? ''}>
-			{tradingAllowed ? 'Trading allowed' : `Trading halted: ${dashboard.trading_reason ?? 'unknown'}`}
+		<a href="/risk" class="{chip} {tradingAllowed === null ? warn : tradingAllowed ? good : bad}" title={dashboard.trading_reason ?? ''}>
+			{tradingAllowed === null ? 'Trading status unknown' : tradingAllowed ? (dashboard.account?.source === 'paper' ? 'Simulated account' : 'Allowed by policy') : `Trading halted: ${dashboard.trading_reason ?? 'unknown'}`}
 		</a>
 	{/if}
 
@@ -76,7 +77,7 @@
 		<a href="/risk" class="{chip} {warn}" title="Auto-trigger is off: reaching the max-drawdown limit will not halt trading or close positions.">
 			Kill switch disarmed
 		</a>
-	{:else if risk}
+	{:else if risk?.kill_switch_enabled === true && risk.kill_switch_active === false}
 		<span class="{chip} {calm}">Kill switch armed</span>
 	{/if}
 
@@ -89,7 +90,7 @@
 			<span class="{chip} {warn}" title="Hyperliquid circuit breakers">
 				Breaker open: {openBreakers.map(([name]) => name.replace(/^hl_/, '')).join(', ')}
 			</span>
-		{:else if live}
+		{:else if live && dashboard.circuit_breakers?.hl_price === 'closed' && dashboard.circuit_breakers.hl_account === 'closed' && dashboard.circuit_breakers.hl_trade === 'closed'}
 			<span class="{chip} {calm}" title="Hyperliquid price, trade and account circuit breakers">Exchange ok</span>
 		{/if}
 

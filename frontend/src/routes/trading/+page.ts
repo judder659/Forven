@@ -8,8 +8,10 @@ export const ssr = false;
 // old All Trades blotter links and external bookmarks) to the right page.
 export const load: PageLoad = ({ url }) => {
 	const view = url.searchParams.get('view');
-	const select = url.searchParams.get('select');
+	// Preserve malformed and repeated targets so the desk can reject them safely.
+	const selection = new URLSearchParams();
+	for (const value of url.searchParams.getAll('select')) selection.append('select', value);
 	const target = view === 'live' ? '/live-trades' : '/paper-trades';
-	const query = select ? `?select=${encodeURIComponent(select)}` : '';
+	const query = selection.size ? `?${selection}` : '';
 	redirect(307, `${target}${query}`);
 };

@@ -341,7 +341,7 @@ gui_python() {
 	local py
 	for py in ${FORVEN_GUI_PYTHON:-} /usr/bin/python3 python3; do
 		command -v "$py" >/dev/null 2>&1 || continue
-		if "$py" -c 'import gi; gi.require_version("Gtk", "3.0"); from gi.repository import Gtk' >/dev/null 2>&1; then
+		if "$py" -c 'import gi; gi.require_version("Gtk", "3.0"); from gi.repository import Gtk; raise SystemExit(0 if Gtk.init_check()[0] else 1)' >/dev/null 2>&1; then
 			echo "$py"
 			return 0
 		fi
@@ -352,7 +352,7 @@ gui_python() {
 cmd_gui() {
 	local py
 	if ! py="$(gui_python)"; then
-		warn "No desktop window support (GTK 3 for Python) here; using the terminal menu."
+		warn "GTK 3 or the desktop display is unavailable. Opening the terminal menu."
 		menu
 		return
 	fi

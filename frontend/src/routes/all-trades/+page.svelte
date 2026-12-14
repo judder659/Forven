@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { onMount, onDestroy, tick } from 'svelte';
 	import { getForvenAllTrades, getForvenTradesStats, markForvenTradeFailed } from '$lib/api';
 	import type { ForvenTrade, ForvenTradesPage, ForvenTradesStats, ForvenTradesQuery } from '$lib/api';
 	import { forvenLivePrices } from '$lib/stores/forvenWebSocket';
@@ -65,7 +66,35 @@
 	let pageSize = 100;
 	let offset = 0;
 
+	let list: HTMLDivElement;
+	let sequence = 0;
+	let statsSequence = 0;
 	let loading = false;
+	let filtersActive = false;
+	$: filtersActive = !!(statusFilter !== 'ALL' || assetFilter || strategyFilter || directionFilter || execTypeFilter || fromDate || toDate || search);
+
+	function rememberList() {
+		try {
+			sessionStorage.setItem('forven.trades.view', JSON.stringify({
+				statusFilter, assetFilter, strategyFilter, directionFilter, execTypeFilter, fromDate, toDate, search,
+				sort, sortDir, pageSize, offset, top: list?.scrollTop ?? 0, left: list?.scrollLeft ?? 0
+			}));
+		} catch { /* Storage is optional. */ }
+	}
+	onMount(() => {
+		try {
+			const raw = sessionStorage.getItem('forven.trades.view');
+			if (!raw) return;
+			const state = JSON.parse(raw);
+			({statusFilter, assetFilter, strategyFilter, directionFilter, execTypeFilter, fromDate, toDate, search,
+				sort, sortDir, pageSize, offset} = state);
+			void Promise.all([loadTrades(),loadStats()]).then(async () => {
+				await tick();
+				if (list) { list.scrollTop = state.top; list.scrollLeft = state.left; }
+			});
+		} catch { /* Ignore unreadable view state. */ }
+	});
+	onDestroy(() => { clearTimeout(searchTimer); rememberList(); });
 	let error = '';
 	let notice = '';
 	let busyTradeId = '';
@@ -91,24 +120,28 @@
 	}
 
 	async function loadTrades(reset = false): Promise<void> {
+		const id = ++sequence;
 		if (reset) offset = 0;
 		loading = true;
 		error = '';
 		try {
 			const page = await getForvenAllTrades(buildQuery());
+			if (id !== sequence) return;
 			trades = page.trades;
 			total = page.total;
 		} catch (e) {
-			error = e instanceof Error ? e.message : 'Failed to load trades';
+			if (id === sequence) error = e instanceof Error ? e.message : 'Failed to load trades';
 		} finally {
-			loading = false;
+			if (id === sequence) loading = false;
 		}
 	}
 
 	async function loadStats(): Promise<void> {
 		try {
 			const { limit, offset: _o, sort: _s, sort_dir: _sd, ...filters } = buildQuery();
-			stats = await getForvenTradesStats(filters);
+			const id = ++statsSequence;
+			const next = await getForvenTradesStats(filters);
+			if (id === statsSequence) stats = next;
 		} catch {
 			/* stat bar is best-effort; the table is the source of truth */
 		}
@@ -363,6 +396,7 @@
 		new Set(trades.map((t) => String(t.asset ?? '').toUpperCase()).filter(Boolean))
 	).sort();
 </script>
+<svelte:window on:pagehide={rememberList} />
 
 <div class="flex flex-col h-full">
 	<div class="panel-header">
@@ -487,20 +521,18 @@
 	{/if}
 
 	<!-- Blotter -->
-	<div class="flex-1 overflow-auto">
+	<div bind:this={list} class="flex-1 overflow-auto">
 		<table class="w-full text-[11px]">
 			<thead class="text-sc-ink3 border-b border-sc-line bg-sc-panel sticky top-0 z-10">
 				<tr>
 					{#each COLUMNS as col}
-						<th
-							class="px-2 py-2 {col.align === 'right' ? 'text-right' : 'text-left'} {col.sortKey
-								? 'cursor-pointer select-none hover:text-sc-ink'
-								: ''}"
-							on:click={() => toggleSort(col)}
-						>
-							{col.label}{#if col.sortKey && sort === col.sortKey}<span class="text-sc-ink"
-									>{sortDir === 'asc' ? ' ▲' : ' ▼'}</span
-								>{/if}
+						<th class="px-2 py-2 {col.align === 'right' ? 'text-right' : 'text-left'}"
+							aria-sort={col.sortKey && sort === col.sortKey ? (sortDir === 'asc' ? 'ascending' : 'descending') : undefined}>
+							{#if col.sortKey}
+								<button class="hover:text-sc-ink" on:click={() => toggleSort(col)}>{col.label}
+									{#if sort === col.sortKey}<span aria-hidden="true">{sortDir === 'asc' ? ' ▲' : ' ▼'}</span>{/if}
+								</button>
+							{:else}{col.label}{/if}
 						</th>
 					{/each}
 				</tr>
@@ -517,7 +549,7 @@
 								<button
 									class="text-sc-ink3 hover:text-sc-ink"
 									on:click={() => toggleExpand(trade.id)}
-									aria-label="Toggle detail"
+									aria-label="Toggle trade {trade.id} detail"
 								>
 									{expandedId === trade.id ? '▾' : '▸'}
 								</button>
@@ -614,7 +646,9 @@
 				{:else}
 					<tr>
 						<td colspan={COLUMNS.length} class="py-8 text-center text-sc-ink3 text-xs">
-							{loading ? 'Loading…' : 'No trades match these filters'}
+							{#if loading}Loading…{:else if error}Trade history unavailable
+							{:else if filtersActive}No trades match these filters. <button class="underline" on:click={clearFilters}>Clear filters</button>
+							{:else}No trades recorded yet. <a class="underline" href="/paper-trades">Open Paper Trades</a>{/if}
 						</td>
 					</tr>
 				{/if}

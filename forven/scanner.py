@@ -4287,77 +4287,73 @@ def _execute_direct(
                 _update_trade_signal_data(trade_id, {"close_funding_usd": funding_since_open_usd})
             except Exception:
                 pass
-        fill = None
-        if isinstance(result, dict):
-            if result.get("error"):
-                raise RuntimeError(result.get("error"))
-            fill, exchange_order_id, order_meta = _extract_order_meta(result)
-            actual_exit_fill = result.get("exit_price") or result.get("fill_price")
-            if actual_exit_fill is None:
-                fill = None
-            # H3: a partial close leaves a residual position on the exchange that
-            # MUST stay open and protected. Do NOT mark the trade closed or strip
-            # its stop — shrink the recorded size to the residual and retry next
-            # scan; the existing reduce-only stop still covers the residual.
-            _closed_filled = result.get("filled_size")
+        from forven.execution_results import parse_close_receipt
+
+        # An absent or malformed response is an uncertain close, never a fill.
+        # Persist the pending marker so a retry cannot send a second close.
+        if not isinstance(result, dict):
+            result = {}
+        if result.get("error"):
+            raise RuntimeError(result.get("error"))
+        _, exchange_order_id, order_meta = _extract_order_meta(result)
+        receipt = parse_close_receipt(result, size)
+        fill = receipt.fill_price if receipt.outcome == "filled" else None
+        if receipt.outcome == "partial":
+            # Preserve the residual and its protection, even below eight decimals.
+            _closed_filled_f = receipt.filled_size
+            _requested = receipt.requested_size
+            residual = receipt.residual_size
+            log.warning(
+                "[%s] PARTIAL close %s trade=%s: filled %s of %s; residual %s kept open + protected",
+                strat_id, asset, trade_id, _closed_filled_f, _requested, residual,
+            )
             try:
-                _closed_filled_f = float(_closed_filled) if _closed_filled is not None else None
-            except (TypeError, ValueError):
-                _closed_filled_f = None
-            _requested = float(size or 0)
-            if _closed_filled_f is not None and _requested > 0 and _closed_filled_f + 1e-9 < _requested:
-                residual = round(max(_requested - _closed_filled_f, 0.0), 8)
-                log.warning(
-                    "[%s] PARTIAL close %s trade=%s: filled %s of %s; residual %s kept open + protected",
-                    strat_id, asset, trade_id, _closed_filled_f, _requested, residual,
-                )
-                try:
-                    with get_db() as conn:
-                        conn.execute("UPDATE trades SET size = ? WHERE id = ?", (residual, str(trade_id)))
-                except Exception as exc:
-                    log.error("Could not persist residual size for %s: %s", trade_id, exc)
-                _update_trade_signal_data(trade_id, {
-                    "partial_close": True,
-                    "partial_close_filled": _closed_filled_f,
-                    "partial_close_residual": residual,
-                    "partial_close_at": get_now().isoformat(),
-                })
-                try:
-                    log_activity("warning", "scanner", f"PARTIAL close {strat_id} {asset} trade={trade_id} residual={residual}")
-                except Exception:
-                    pass
-                result["_close_reconcile_state"] = "partial"
-                result["residual_size"] = residual
-                return result
-            if fill is not None:
-                _update_trade_fill(
-                    trade_id,
-                    fill,
-                    "exit",
-                    signal_price=price,
-                    exchange_order_id=exchange_order_id,
-                    mark_price=result.get("mid"),
-                )
-            if exchange_order_id is not None and "exit_exchange_order_id" not in order_meta:
-                order_meta["exit_exchange_order_id"] = exchange_order_id
-            if fill is None:
-                pending_meta = dict(order_meta)
-                if result.get("close_price") is not None:
-                    pending_meta["pending_close_requested_execution_price"] = result.get("close_price")
-                if result.get("mid") is not None:
-                    pending_meta["pending_close_mid_price"] = result.get("mid")
-                mark_trade_pending_close_reconcile(
-                    trade_id,
-                    signal_exit_price=price,
-                    close_reason=close_reason or "scanner_execution_close_requested",
-                    close_price_source="scanner_signal",
-                    extra_signal_data=pending_meta,
-                )
-                result["_close_reconcile_state"] = "pending"
-            else:
-                result["_close_reconcile_state"] = "confirmed"
-            if order_meta and fill is not None:
-                _update_trade_signal_data(trade_id, order_meta)
+                with get_db() as conn:
+                    conn.execute("UPDATE trades SET size = ? WHERE id = ?", (residual, str(trade_id)))
+            except Exception as exc:
+                log.error("Could not persist residual size for %s: %s", trade_id, exc)
+            _update_trade_signal_data(trade_id, {
+                "partial_close": True,
+                "partial_close_filled": _closed_filled_f,
+                "partial_close_residual": residual,
+                "partial_close_at": get_now().isoformat(),
+            })
+            try:
+                log_activity("warning", "scanner", f"PARTIAL close {strat_id} {asset} trade={trade_id} residual={residual}")
+            except Exception:
+                pass
+            result["_close_reconcile_state"] = "partial"
+            result["residual_size"] = residual
+            return result
+        if fill is not None:
+            _update_trade_fill(
+                trade_id,
+                fill,
+                "exit",
+                signal_price=price,
+                exchange_order_id=exchange_order_id,
+                mark_price=result.get("mid"),
+            )
+        if exchange_order_id is not None and "exit_exchange_order_id" not in order_meta:
+            order_meta["exit_exchange_order_id"] = exchange_order_id
+        if fill is None:
+            pending_meta = dict(order_meta)
+            if result.get("close_price") is not None:
+                pending_meta["pending_close_requested_execution_price"] = result.get("close_price")
+            if result.get("mid") is not None:
+                pending_meta["pending_close_mid_price"] = result.get("mid")
+            mark_trade_pending_close_reconcile(
+                trade_id,
+                signal_exit_price=price,
+                close_reason=close_reason or "scanner_execution_close_requested",
+                close_price_source="scanner_signal",
+                extra_signal_data=pending_meta,
+            )
+            result["_close_reconcile_state"] = "pending"
+        else:
+            result["_close_reconcile_state"] = "confirmed"
+        if order_meta and fill is not None:
+            _update_trade_signal_data(trade_id, order_meta)
         log_activity("trade", "scanner", f"CLOSE {strat_id} {asset} trade={trade_id} fill={fill}")
         return result
 

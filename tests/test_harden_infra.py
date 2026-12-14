@@ -1021,7 +1021,9 @@ def test_runtime_critical_dependencies_have_upper_bounds() -> None:
 
 def test_pydantic_is_declared_so_preflight_can_verify_it() -> None:
     deps = _spec_map(tomllib.loads(_read(PYPROJECT))["project"]["dependencies"])
-    for pkg in ("pydantic", "orjson", "packaging"):
+    assert "orjson" not in deps
+    assert "orjson" not in _spec_map(_read(REQUIREMENTS_CI).splitlines())
+    for pkg in ("pydantic", "packaging"):
         assert pkg in deps, (
             f"{pkg} is imported directly by forven; undeclared, "
             "forven.preflight could not catch it missing from a partial venv"

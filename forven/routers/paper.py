@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, Header
 from forven import api_core as core
 from forven.api_domains import paper as paper_domain
 from forven.api_domains import paper_control as paper_control_domain
+from forven.api_desk_review import bind_review
 from forven.api_security import require_operator_access
 
 router = APIRouter(tags=["paper"], dependencies=[Depends(require_operator_access)])
@@ -116,17 +117,17 @@ def get_paper_session_replay_bars(
 # Each returns the refreshed compat session; the domain layer raises HTTPException
 # with a clear status on failure (paper-only; deployed/live sessions are rejected).
 # --------------------------------------------------------------------------- #
-@router.post("/api/paper/sessions/{session_id}/close-position")
+@router.post("/api/paper/sessions/{session_id}/close-position", dependencies=[Depends(bind_review)])
 def close_paper_position(session_id: str, body: core.PaperClosePositionBody):
     return paper_control_domain.close_paper_position(session_id, reason=body.reason)
 
 
-@router.post("/api/paper/sessions/{session_id}/partial-close")
+@router.post("/api/paper/sessions/{session_id}/partial-close", dependencies=[Depends(bind_review)])
 def partial_close_paper_position(session_id: str, body: core.PaperPartialCloseBody):
     return paper_control_domain.partial_close_paper_position(session_id, qty=body.qty, pct=body.pct)
 
 
-@router.post("/api/paper/sessions/{session_id}/open-position")
+@router.post("/api/paper/sessions/{session_id}/open-position", dependencies=[Depends(bind_review)])
 def open_paper_position(
     session_id: str,
     body: core.PaperOpenPositionBody,
@@ -144,22 +145,22 @@ def open_paper_position(
     )
 
 
-@router.post("/api/paper/sessions/{session_id}/position/stop-loss")
+@router.post("/api/paper/sessions/{session_id}/position/stop-loss", dependencies=[Depends(bind_review)])
 def adjust_paper_stop_loss(session_id: str, body: core.PaperAdjustLevelBody):
     return paper_control_domain.adjust_stop_loss(session_id, price=body.price)
 
 
-@router.post("/api/paper/sessions/{session_id}/position/take-profit")
+@router.post("/api/paper/sessions/{session_id}/position/take-profit", dependencies=[Depends(bind_review)])
 def adjust_paper_take_profit(session_id: str, body: core.PaperAdjustLevelBody):
     return paper_control_domain.adjust_take_profit(session_id, price=body.price)
 
 
-@router.post("/api/paper/sessions/{session_id}/flip")
+@router.post("/api/paper/sessions/{session_id}/flip", dependencies=[Depends(bind_review)])
 def flip_paper_position(session_id: str):
     return paper_control_domain.flip_position(session_id)
 
 
-@router.post("/api/paper/sessions/{session_id}/position/auto-management")
+@router.post("/api/paper/sessions/{session_id}/position/auto-management", dependencies=[Depends(bind_review)])
 def set_paper_auto_management(session_id: str, body: core.PaperAutoManagementBody):
     return paper_control_domain.set_manual_pause(session_id, paused=body.paused)
 

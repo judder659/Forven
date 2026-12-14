@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { accountPolicy } from '$lib/utils/tradingDesk/gates';
+	import { liveNetwork, exchangeLabel } from '$lib/utils/liveDashboard';
 	import { onDestroy, onMount } from 'svelte';
 	import {
 		getForvenDashboard,
@@ -59,8 +61,8 @@
 			(group) => Number(group.gross_long ?? 0) + Number(group.gross_short ?? 0)
 		)
 	);
-	$: tradingAllowed = dashboard?.trading_allowed ?? true;
-	$: tradingReason = dashboard?.trading_reason || 'OK';
+	$: tradingAllowed = telemetryStale ? null : accountPolicy(dashboard, risk);
+	$: tradingReason = dashboard?.trading_reason || (tradingAllowed === true ? 'OK' : 'Check account status');
 	$: killSwitchActive = Boolean(risk?.kill_switch_active || dashboard?.risk?.kill_switch_active);
 	$: dailyLossHalt = Boolean(risk?.daily_loss_halt || dashboard?.risk?.daily_loss_halt);
 	$: systemPaused = Boolean(dashboard?.paused);
@@ -74,7 +76,7 @@
 	$: dailyPnlUsd = dailyStartEquity > 0 ? accountValue - dailyStartEquity : 0;
 	$: if (!loading) {
 		setPageContext({
-			summary: `Risk Command (${tradingAllowed ? 'Trading OK' : haltBannerTitle}, drawdown ${(currentDrawdown * 100).toFixed(1)}%)`,
+			summary: `Risk Command (${tradingAllowed == null ? 'Trading status unavailable' : tradingAllowed ? 'Trading OK' : haltBannerTitle}, drawdown ${(currentDrawdown * 100).toFixed(1)}%)`,
 			data: {
 				trading_allowed: tradingAllowed,
 				kill_switch_active: killSwitchActive,
@@ -93,7 +95,7 @@
 
 	// PORT-1: the LIVE account-level portfolio budget (dollar risk-to-stop and net
 	// exposure vs real equity) — the admission gate every new live position passes.
-	$: liveBudget = risk?.portfolio_budget_live ?? null;
+	$: liveBudget = dashboard?.account?.degraded ? null : risk?.portfolio_budget_live ?? null;
 	$: liveBudgetRiskUsed = Number(liveBudget?.total_open_risk_usd ?? 0);
 	$: liveBudgetRiskLimit = Number(liveBudget?.total_open_risk_limit_usd ?? 0);
 	$: liveBudgetAssets = Object.entries(liveBudget?.per_asset ?? {});
@@ -130,7 +132,13 @@
 	// /api/risk while /api/dashboard succeeded rendered three confident 0.00%
 	// gauges against fabricated default limits and NO error banner — the page
 	// claimed "no drawdown, no risk" precisely when it had stopped knowing.
-	$: hasRiskData = dashboard !== null && risk !== null;
+	$: hasRiskData = dashboard !== null && !dashboard.account?.degraded && risk !== null && [
+		dashboard.account?.accountValue ?? dashboard.daily_risk?.current_equity,
+		risk.high_water_mark ?? dashboard.risk?.high_water_mark,
+		risk.daily_start_equity ?? dashboard.daily_risk?.start_equity,
+		risk.portfolio?.total_net_risk, risk.current_per_trade_risk,
+		limits.max_drawdown, limits.daily_loss_limit, limits.portfolio_budget, limits.max_risk_per_trade,
+	].every(value => typeof value === 'number' && Number.isFinite(value));
 	// A source that failed on the LAST poll while we still hold its previous
 	// payload: the numbers on screen are real but no longer current. Never
 	// substitute zeros for this — say so instead.
@@ -140,16 +148,16 @@
 		.join(' + ');
 
 	$: gauges = [
-		{ label: 'Drawdown', value: currentDrawdown, max: Number(limits.max_drawdown ?? 0.1) },
-		{ label: 'Daily Loss', value: dailyLoss, max: Number(limits.daily_loss_limit ?? 0.05) },
-		{ label: 'Portfolio Risk', value: portfolioRisk, max: Number(limits.portfolio_budget ?? 0.02) },
+		{ label: 'Drawdown', value: currentDrawdown, max: Number(limits.max_drawdown) },
+		{ label: 'Daily Loss', value: dailyLoss, max: Number(limits.daily_loss_limit) },
+		{ label: 'Portfolio Risk', value: portfolioRisk, max: Number(limits.portfolio_budget) },
 	];
 
 	$: limitBars = [
-		{ label: 'Max Drawdown', current: currentDrawdown, max: Number(limits.max_drawdown ?? 0.1) },
-		{ label: 'Daily Loss Limit', current: dailyLoss, max: Number(limits.daily_loss_limit ?? 0.05) },
-		{ label: 'Portfolio Budget', current: portfolioRisk, max: Number(limits.portfolio_budget ?? 0.02) },
-		{ label: 'Per-Trade Max', current: perTradeRisk, max: Number(limits.max_risk_per_trade ?? 0.02) },
+		{ label: 'Max Drawdown', current: currentDrawdown, max: Number(limits.max_drawdown) },
+		{ label: 'Daily Loss Limit', current: dailyLoss, max: Number(limits.daily_loss_limit) },
+		{ label: 'Portfolio Budget', current: portfolioRisk, max: Number(limits.portfolio_budget) },
+		{ label: 'Per-Trade Max', current: perTradeRisk, max: Number(limits.max_risk_per_trade) },
 	];
 
 	function breakerColor(state?: string): string {
@@ -186,7 +194,8 @@
 	}
 
 	function getExposureWidth(value: number, budget: number): number {
-		const base = budget > 0 ? budget : 0.02;
+		if (!(budget > 0)) return 0;
+		const base = budget;
 		const ratio = Math.abs(value) / base;
 		return Math.max(2, Math.min(50, ratio * 50));
 	}
@@ -382,7 +391,7 @@
 		// (poll only while WS is offline) these gauges froze for hours on a
 		// healthy socket, which is exactly when an operator trusts them most.
 		realtime = createRealtimeRefresh(loadRiskData, {
-			fallbackMs: 20_000,
+			seeded: true, fallbackMs: 20_000,
 			wsDebounceMs: 1200,
 			pollWhenWsOfflineOnly: false,
 		});
@@ -401,8 +410,8 @@
 </svelte:head>
 
 <div class="h-full overflow-y-auto p-4 space-y-4">
-	<div class="flex items-center justify-between">
-		<div class="flex items-center gap-3">
+	<div class="flex flex-wrap items-center justify-between gap-2">
+		<div class="flex flex-wrap items-center gap-3">
 			<svg class="w-6 h-6 text-red-400" viewBox="0 0 24 24" fill="currentColor">
 				<path d="M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4zm0 11H5V6.3l7-3.11v8.8h7c-.53 4.12-3.28 7.79-7 8.94V12z" />
 			</svg>
@@ -426,7 +435,7 @@
 				</button>
 			</div>
 			<span class="text-[10px] text-sc-ink3">
-				{scope === 'live' ? 'real-wallet exposure' : 'paper sandboxes · $10k each, no shared budget'}
+				{scope === 'live' ? exchangeLabel(liveNetwork(dashboard)) : 'paper sandboxes · $10k each, no shared budget'}
 			</span>
 		</div>
 		<div class="flex items-center gap-2">
@@ -445,7 +454,7 @@
 		</div>
 	</div>
 
-	{#if !tradingAllowed}
+	{#if tradingAllowed === false}
 		<div class="border p-4 flex items-start justify-between gap-4 {killSwitchActive ? 'border-red-800 bg-red-950/20' : dailyLossHalt ? 'border-yellow-800 bg-yellow-950/20' : 'border-yellow-700/60 bg-yellow-950/10'}">
 			<div>
 				<div class="text-sm font-bold tracking-wider uppercase {killSwitchActive ? 'text-red-300' : 'text-yellow-300'}">
@@ -559,8 +568,8 @@
 					Trading Status
 					<span class="ml-2 border border-sc-line2 px-1.5 py-0.5 text-[9px] font-normal tracking-wider text-sc-ink3" title="Kill switch, daily-loss halt, and equity anchors are driven by live account equity but halt PAPER trading too">GLOBAL</span>
 				</h2>
-				<span class={`text-xs px-2 py-1 border ${tradingAllowed ? 'text-emerald-400 border-emerald-800' : 'text-red-400 border-red-800'}`}>
-					{tradingAllowed ? 'Allowed' : 'Halted'}
+				<span class={`text-xs px-2 py-1 border ${tradingAllowed == null ? 'text-sc-ink3' : tradingAllowed ? 'text-emerald-400 border-emerald-800' : 'text-red-400 border-red-800'}`}>
+					{tradingAllowed == null ? 'Unknown' : tradingAllowed ? (dashboard?.account?.source === 'paper' ? 'Simulated account' : 'Allowed by policy') : 'Halted'}
 				</span>
 			</div>
 			<div class="text-xs text-sc-ink2">{tradingReason}</div>
@@ -611,9 +620,13 @@
 	</div>
 	{:else if !loading}
 		<div class="border border-[#3a2f1a] bg-[#161208] p-4 text-sm text-yellow-200">
-			Risk telemetry is incomplete{staleSources ? ` (${staleSources} unavailable)` : ''}. Gauges and
-			limits are hidden on purpose — rendering them from a partial read would show 0.00% where the
-			true value is simply unknown.
+			{#if dashboard?.account?.degraded}
+				Wallet data is incomplete. Waiting for current balances before showing risk gauges and available capital.
+			{:else}
+				Risk telemetry is incomplete{staleSources ? ` (${staleSources} unavailable)` : ''}. Gauges and
+				limits are hidden on purpose — rendering them from a partial read would show 0.00% where the
+				true value is simply unknown.
+			{/if}
 		</div>
 	{/if}
 
@@ -630,7 +643,7 @@
 		</div>
 		<p class="text-[11px] text-sc-ink3">
 			Account-level admission gate for new LIVE positions — total dollars at risk to stops, plus net
-			exposure per asset and per correlated group, all against real account equity. Paper strategies
+			exposure per asset and per correlated group, all against account equity. Paper strategies
 			keep their own isolated $10k sandboxes and are not counted here.
 		</p>
 
@@ -939,7 +952,7 @@
 		{:else}
 			<div class="space-y-3">
 				{#each Object.entries(groups) as [name, group]}
-					{@const budget = scope === 'paper' ? paperScaleBase : Number(limits.portfolio_budget ?? 0.02)}
+					{@const budget = scope === 'paper' ? paperScaleBase : Number(limits.portfolio_budget)}
 					{@const longValue = Number(group.gross_long ?? 0)}
 					{@const shortValue = Number(group.gross_short ?? 0)}
 					{@const netValue = Number(group.net ?? 0)}

@@ -26,7 +26,9 @@ except Exception:  # pragma: no cover - optional local dependency
 from forven.config import FORVEN_DB, FORVEN_HOME
 
 try:
-    import ccxt  # type: ignore
+    from forven.preflight import load_ccxt
+
+    ccxt = load_ccxt()
 except Exception:  # pragma: no cover - handled at runtime
     ccxt = None
 

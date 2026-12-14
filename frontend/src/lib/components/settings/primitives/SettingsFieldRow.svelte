@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { dirtyFields, markField } from '$lib/settings/dirty';
+	import { dirtyFields, markField, originalValues } from '$lib/settings/dirty';
 	import { formatEffective } from '$lib/settings/effective';
 	import { differsFromDefault } from '$lib/settings/values';
 	import { describeRange, numberBounds, outOfRange } from '$lib/settings/bounds';
@@ -170,6 +170,9 @@
 					class="w-1.5 h-1.5 rounded-full bg-yellow-400"
 					aria-label="unsaved"
 				></span>
+				<span class="text-xs normal-case text-amber-300">
+					Pending{#if type !== 'secret' && $originalValues[id] !== undefined} · saved value {formatEffective($originalValues[id])}{/if}
+				</span>
 			{/if}
 		</label>
 		<button

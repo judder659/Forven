@@ -35,8 +35,10 @@ from this module by its bare module-local name.
 
 import json
 import logging
+import math
 import os
 import re
+import sqlite3
 from datetime import datetime, timedelta, timezone
 
 
@@ -100,7 +102,7 @@ def _coerce_legacy_metadata_float(value, default: float | None = 0.0) -> float |
 
     cleaned = value.strip()
     if not cleaned:
-        return float(default)
+        return None if fallback_none else float(default)
 
     # Legacy format examples: "-0.536 to -1.463"
     if " to " in cleaned:
@@ -1022,17 +1024,44 @@ def _sqlite_backtest_summaries(
         log.warning("SQLite backtest result list failed: %s", exc)
         return []
 
+    return _summarize_rows(rows, deleted, normalized_strategy, normalized_lifecycle, limit)
+
+
+def _history_number(value: object) -> float | None:
+    """Use identical finite-number parsing for sorting and displaying stored measurements."""
+    if isinstance(value, bool):
+        return None
+    try:
+        parsed = _coerce_legacy_metadata_float(value, None)
+    except (ValueError, OverflowError, TypeError):
+        return None
+    return parsed if parsed is not None and math.isfinite(parsed) else None
+
+
+def _summarize_rows(
+    rows: list[sqlite3.Row], deleted: set[str], normalized_strategy: str | None,
+    normalized_lifecycle: str | None, limit: int, *, history: bool = False,
+) -> list[dict]:
+    from forven.engine_provenance import artifact_engine_version
+
+    # Missing observations on the history page must remain distinguishable
+    # from measured zeros. Keep legacy list responses backward compatible.
+    missing = None if history else 0.0
+
     def _metric_float(metrics: dict, *keys: str, default=0.0):
         for key in keys:
             value = metrics.get(key)
             if value not in (None, ""):
+                if history:
+                    parsed = _history_number(value)
+                    return parsed if parsed is not None else default
                 return _coerce_legacy_metadata_float(value, default)
         return default
 
-    def _ratio_to_percent(value: object) -> float:
-        parsed = _coerce_legacy_metadata_float(value, 0.0)
+    def _ratio_to_percent(value: object) -> float | None:
+        parsed = _history_number(value) if history else _coerce_legacy_metadata_float(value, missing)
         if parsed is None:
-            return 0.0
+            return missing
         return float(parsed) * 100.0 if -1.0 <= float(parsed) <= 1.0 else float(parsed)
 
     summaries: list[dict] = []
@@ -1070,7 +1099,8 @@ def _sqlite_backtest_summaries(
             if normalized_lifecycle not in {strategy_id.upper(), lifecycle_strategy_id.upper()}:
                 continue
 
-        total_trades = int(_metric_float(metrics_raw, "total_trades", "trades", default=0.0) or 0)
+        trade_count = _metric_float(metrics_raw, "total_trades", "trades", default=missing)
+        total_trades = int(trade_count) if trade_count is not None and math.isfinite(trade_count) else 0
         profit_factor = _metric_float(metrics_raw, "profit_factor", "pf", default=0.0)
         verdict = str(metrics_raw.get("verdict") or metrics_raw.get("wfa_verdict") or "").strip()
         if not verdict:
@@ -1092,7 +1122,7 @@ def _sqlite_backtest_summaries(
             "created_at": str(row["created_at"] or ""),
             "start": str(row["start_date"] or config_raw.get("start") or metrics_raw.get("start_date") or ""),
             "end": str(row["end_date"] or config_raw.get("end") or metrics_raw.get("end_date") or ""),
-            "total_return": _metric_float(metrics_raw, "total_return_pct", "total_return", default=0.0),
+            "total_return": _metric_float(metrics_raw, "total_return_pct", "total_return", default=missing),
             "monthly_return_pct": core._coerce_optional_float(
                 metrics_raw.get("monthly_return_pct", metrics_raw.get("evaluation_monthly_return_pct"))
             ),
@@ -1102,14 +1132,17 @@ def _sqlite_backtest_summaries(
             "backtest_months": core._coerce_optional_float(
                 metrics_raw.get("backtest_months", metrics_raw.get("evaluation_backtest_months"))
             ),
-            "sharpe_ratio": _metric_float(metrics_raw, "sharpe", "sharpe_ratio", default=0.0),
-            "max_drawdown": _metric_float(metrics_raw, "max_drawdown_pct", "max_drawdown", default=0.0),
+            "sharpe_ratio": _metric_float(metrics_raw, "sharpe", "sharpe_ratio", default=missing),
+            "max_drawdown": _metric_float(metrics_raw, "max_drawdown_pct", "max_drawdown", default=missing),
             "win_rate": _ratio_to_percent(metrics_raw.get("win_rate")),
-            "total_trades": total_trades,
-            "profit_factor": profit_factor,
+            "total_trades": total_trades if trade_count is not None else None,
+            "profit_factor": _metric_float(metrics_raw, "profit_factor", "pf", default=missing),
             "result_type": str(row["result_type"] or "backtest"),
             "verdict": verdict,
         }
+        if history:
+            stamp = config_raw.get("engine_version")
+            summary["engine_version"] = artifact_engine_version(config_raw) if str(stamp).isdecimal() else None
         if metrics_raw.get("profit_factor_is_infinite") is not None:
             summary["profit_factor_is_infinite"] = bool(metrics_raw.get("profit_factor_is_infinite"))
         summaries.append(summary)

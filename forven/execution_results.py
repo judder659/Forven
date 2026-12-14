@@ -25,9 +25,11 @@ class CloseReceipt:
 
 
 def _positive_float(value: object) -> float | None:
+    if isinstance(value, bool):
+        return None
     try:
         parsed = float(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return parsed if isfinite(parsed) and parsed > 0 else None
 
@@ -46,18 +48,21 @@ def parse_close_receipt(result: object, requested_size: float) -> CloseReceipt:
 
     fill_price = _positive_float(result.get("exit_price")) or _positive_float(result.get("fill_price"))
     raw_filled = result.get("filled_size")
-    if raw_filled is None:
+    if raw_filled is None or isinstance(raw_filled, bool):
         return CloseReceipt("unknown", requested, None, requested, fill_price)
 
     try:
         filled = float(raw_filled)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return CloseReceipt("unknown", requested, None, requested, fill_price)
 
     if not isfinite(filled) or filled < 0:
         return CloseReceipt("unknown", requested, None, requested, fill_price)
 
-    filled = min(filled, requested) if requested > 0 else filled
+    # An oversized receipt cannot safely be attributed to this lot.
+    if filled > requested + requested * 1e-12:
+        return CloseReceipt("unknown", requested, None, requested, fill_price)
+    filled = min(filled, requested)
     residual = max(requested - filled, 0.0)
     dust = max(1e-9, requested * 1e-6)
     if filled <= dust:

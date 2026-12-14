@@ -1,3 +1,4 @@
+import { setLiveNotionalCeiling } from '$lib/api/forven';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -62,6 +63,45 @@ describe('paper compatibility API client', () => {
 			expect(requested.some((url) => url.endsWith(path))).toBe(true);
 		}
 		expect(methods.every((method) => method === 'POST')).toBe(true);
+	});
+
+	it('attaches the reviewed account to every desk write', async () => {
+		const scope = 'a'.repeat(64);
+		const sid = 'compat:strategy:S00001';
+		mockFetch.mockResolvedValue({ ok: true, json: async () => ({ id: sid }) });
+		await Promise.all([
+			closePaperPosition(sid, undefined, scope),
+			partialClosePaperPosition(sid, { pct: 50 }, scope),
+			openManualPaperPosition(sid, { direction: 'long', size: 1 }, scope),
+			adjustPaperStopLoss(sid, 100, scope),
+			adjustPaperTakeProfit(sid, 200, scope),
+			flipPaperPosition(sid, scope),
+			setPaperAutoManagement(sid, true, scope),
+			setLiveNotionalCeiling('S00001', 1000, scope),
+		]);
+		expect(mockFetch.mock.calls).toHaveLength(8);
+		for (const [, init] of mockFetch.mock.calls) {
+			expect((init.headers as Headers).get('X-Forven-Account-Scope')).toBe(scope);
+		}
+	});
+
+	it('sends the exact leg review on all existing position actions', async () => {
+		const sid = 'compat:strategy:S00001';
+		const review = '9'.repeat(64);
+		mockFetch.mockResolvedValue({ ok: true, json: async () => ({ id: sid }) });
+		await Promise.all([
+			closePaperPosition(sid, undefined, 'paper', review),
+			partialClosePaperPosition(sid, { pct: 50 }, 'paper', review),
+			adjustPaperStopLoss(sid, 100, 'paper', review),
+			adjustPaperTakeProfit(sid, 200, 'paper', review),
+			flipPaperPosition(sid, 'paper', review),
+			setPaperAutoManagement(sid, true, 'paper', review),
+		]);
+		expect(mockFetch.mock.calls).toHaveLength(6);
+		for (const [, init] of mockFetch.mock.calls) {
+			expect((init.headers as Headers).get('X-Forven-Position-Review')).toBe(review);
+			expect((init.headers as Headers).get('X-Forven-Account-Scope')).toBe('paper');
+		}
 	});
 
 	it('reuses the manual-open idempotency key after an ambiguous response', async () => {

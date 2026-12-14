@@ -255,6 +255,13 @@ function parseErrorPayload(raw: string): { detail: string; payload: unknown } {
 	}
 }
 
+export function deskReviewHeaders(scope?: string, positionReview?: string): Record<string, string> {
+	const headers: Record<string, string> = {};
+	if (scope !== undefined) headers['X-Forven-Account-Scope'] = scope;
+	if (positionReview !== undefined) headers['X-Forven-Position-Review'] = positionReview;
+	return headers;
+}
+
 export async function fetchApi<T>(endpoint: string, options?: RequestInit & { timeoutMs?: number }): Promise<T> {
 	const { timeoutMs, ...restOptions } = (options ?? {}) as RequestInit & { timeoutMs?: number };
 	const method = String(restOptions.method ?? 'GET').toUpperCase();

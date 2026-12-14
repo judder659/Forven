@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { accountPolicy, resettableHalt } from '$lib/utils/tradingDesk/gates';
+	import { liveNetwork } from '$lib/utils/liveDashboard';
 	import { onDestroy, onMount, tick } from 'svelte';
 	import { fly } from 'svelte/transition';
 	import { forvenWsConnected } from '$lib/stores/forvenWebSocket';
@@ -65,7 +67,7 @@
 
 	const SYSTEM_MODES: { value: SystemMode; label: string; short: string }[] = [
 		{ value: 'manual', label: 'Manual', short: 'MANUAL' },
-		{ value: 'semi_auto', label: 'Semi', short: 'SEMI' },
+		{ value: 'semi_auto', label: 'Semi', short: 'Semi-auto' },
 		{ value: 'auto', label: 'Auto', short: 'AUTO' },
 	];
 
@@ -81,7 +83,7 @@
 		if (mode === 'semi_auto') {
 			return 'Semi-automatic mode: agents will not write new ideas on their own. Ideas you submit are built into strategies and fully evaluated by the Gauntlet and lifecycle machinery. Trading stays active.';
 		}
-		return 'Fully automatic mode: agents write new ideas and build strategies from them within the daily budget, and the pipeline evaluates and promotes them. Live trading is active.';
+		return 'Fully automatic mode: agents write new ideas and build strategies from them within the daily budget, and the pipeline evaluates and promotes them. Check the exchange network and account status before trading.';
 	}
 
 	function emptyPausedManualCounts(): PausedManualCounts {
@@ -117,18 +119,14 @@
 	// execution_mode is only a global label: strategies at the live stage and
 	// live-armed bots are what send real orders, so count those instead.
 	$: liveArmed = ($forvenDashboard?.live_strategy_count ?? 0) + ($forvenDashboard?.live_bot_count ?? 0);
-	$: hlNetwork = (() => {
-		if (!$forvenDashboard) return null;
-		const raw = ($forvenDashboard.account?.network || '').toString().trim().toLowerCase();
-		if (raw === 'mainnet' || raw === 'testnet') return raw;
-		return executionMode === 'live' ? 'mainnet' : 'testnet';
-	})();
+	$: hlNetwork = liveNetwork($forvenDashboard);
 	$: daemonStatus = $forvenDashboard ? ($forvenDashboard.daemon_running ? 'ACTIVE' : 'OFFLINE') : 'SYNCING';
 	$: sentimentScore = typeof ($forvenSentiment as Record<string, unknown> | null)?.composite === 'number'
 		? ($forvenSentiment as Record<string, number>).composite
 		: null;
-	$: tradingAllowed = $forvenDashboard?.trading_allowed ?? true;
-	$: tradingReason = ($forvenDashboard as Record<string, unknown> | null)?.trading_reason as string || 'OK';
+	$: canReset = resettableHalt($forvenDashboard, $forvenRisk);
+	$: tradingAllowed = accountPolicy($forvenDashboard, $forvenRisk);
+	$: tradingReason = $forvenDashboard?.trading_allowed === false && $forvenDashboard.trading_reason || 'Check Risk for details';
 	$: killSwitchActive = Boolean($forvenRisk?.kill_switch_active || ($forvenDashboard?.risk as Record<string, unknown> | undefined)?.kill_switch_active);
 	$: modeSwitchTarget = executionMode === 'paper' ? 'live' : 'paper';
 	$: wsConnected = $forvenWsConnected;
@@ -202,7 +200,7 @@
 		}
 		if (action === 'mode-toggle') {
 			if (targetMode === 'live') {
-				return `Switch from ${currentMode.toUpperCase()} to LIVE mode? Live mode can send real orders.`;
+				return `Switch from ${currentMode.toUpperCase()} to LIVE mode? ${hlNetwork === 'testnet' ? 'Testnet orders are simulated.' : hlNetwork === 'mainnet' ? 'Mainnet orders use real funds.' : 'Verify the network before sending orders.'}`;
 			}
 			return `Switch from ${currentMode.toUpperCase()} to PAPER mode?`;
 		}
@@ -300,7 +298,11 @@
 	}
 
 	async function confirmModal() {
-		if (!modalAction) return;
+		if (!modalAction || actionBusy) return;
+		if (modalAction === 'trading-reset' && !canReset) {
+			actionError = 'The halt status changed. Check Risk before trying again.';
+			return;
+		}
 		actionBusy = true;
 		actionError = '';
 		try {
@@ -330,6 +332,7 @@
 	onMount(() => {
 		void loadSystemStatus();
 		realtime = createRealtimeRefresh(loadSystemStatus, {
+			seeded: true,
 			fallbackMs: 30_000,
 			wsDebounceMs: 1200,
 			wsEvents: ['kill_switch_activated', 'kill_switch_cleared', 'strategy_transition', 'trade'],
@@ -348,11 +351,11 @@
 <svelte:window on:keydown={handleModalKeydown} />
 
 <header
-	class="relative z-30 h-[52px] shrink-0 border-b border-sc-line bg-sc-panel px-4 flex items-center justify-between gap-3 select-none"
+	class="relative z-30 min-h-[52px] flex-wrap py-2 shrink-0 border-b border-sc-line bg-sc-panel px-4 flex items-center justify-between gap-3 select-none"
 	data-testid="global-control-strip"
 >
 	<!-- Left Zone: System Health, Environment & Update Pill -->
-	<div class="flex min-w-0 items-center gap-2">
+	<div class="flex flex-wrap items-center gap-2">
 		<!-- System Health Popover -->
 		<div class="relative inline-flex" use:dismissable={() => (healthOpen = false)}>
 			<button
@@ -428,7 +431,7 @@
 						<div class="flex items-center justify-between px-2.5 py-2">
 							<span class="text-sc-ink2">Execution</span>
 							<span class="font-plex-cond text-[11px] uppercase tracking-[0.06em] text-sc-ink">
-								{liveArmed > 0 ? `LIVE ×${liveArmed}` : executionMode.toUpperCase()}
+								{liveArmed > 0 ? `${hlNetwork ?? 'Unknown network'} ×${liveArmed}` : $forvenDashboard?.live_strategy_count == null || $forvenDashboard?.live_bot_count == null ? 'Unknown' : executionMode.toUpperCase()}
 								{#if hlNetwork}
 									<span class={`ml-1 ${hlNetwork === 'mainnet' ? 'text-red-400' : 'text-emerald-400'}`}>
 										· {hlNetwork.toUpperCase()}
@@ -442,10 +445,10 @@
 								href="/risk"
 								on:click={() => (healthOpen = false)}
 								class={`font-plex-cond text-[11px] uppercase tracking-[0.06em] hover:underline ${
-									tradingAllowed ? 'text-emerald-400' : 'text-red-400'
+									tradingAllowed == null ? 'text-sc-ink3' : tradingAllowed ? 'text-emerald-400' : 'text-red-400'
 								}`}
 							>
-								{tradingAllowed ? 'Allowed' : 'Halted'}
+								{tradingAllowed == null ? 'Unknown' : tradingAllowed ? ($forvenDashboard?.account?.source === 'paper' ? 'Simulated account' : 'Allowed by policy') : 'Halted'}
 							</a>
 						</div>
 					</div>
@@ -492,10 +495,10 @@
 			<a
 				href="/live-trades"
 				class="inline-flex h-7 items-center gap-1.5 rounded-md border border-red-900/90 bg-red-500/10 px-2.5 font-plex-cond text-[11px] font-semibold uppercase tracking-[0.06em] text-red-400 whitespace-nowrap hover:bg-red-500/20 transition-colors"
-				title={`${liveArmed} live ${liveArmed === 1 ? 'strategy/bot sends' : 'strategies/bots send'} real orders`}
+				title={`${liveArmed} deployed on ${hlNetwork ?? "an unverified network"}`}
 			>
 				<span class="h-1.5 w-1.5 rounded-full bg-red-400 animate-pulse"></span>
-				Live ×{liveArmed}
+				{hlNetwork ?? 'Network unknown'} ×{liveArmed}
 			</a>
 		{:else if hlNetwork}
 			<span
@@ -508,7 +511,7 @@
 					? `HyperLiquid MAINNET (${executionMode.toUpperCase()}) — orders use real funds`
 					: `HyperLiquid testnet (${executionMode.toUpperCase()}) — no real funds at risk`}
 			>
-				{hlNetwork === 'mainnet' ? 'MAINNET' : 'TESTNET'}
+				{hlNetwork === 'mainnet' ? 'MAINNET' : 'TESTNET · simulated'}
 			</span>
 		{:else}
 			<span
@@ -517,14 +520,14 @@
 						? 'border-red-900/80 bg-red-500/10 text-red-400'
 						: 'border-sc-line2 bg-sc-panel2/40 text-sc-ink3'
 				}`}
-				title={`Execution mode: ${executionMode.toUpperCase()} — no strategies or bots are trading real money`}
+				title="Waiting for verified exchange status"
 			>
-				{executionMode.toUpperCase()}
+				Network unknown
 			</span>
 		{/if}
 
 		<!-- Surfaced only when trading is halted or kill switch is active -->
-		{#if killSwitchActive || !tradingAllowed}
+		{#if killSwitchActive || tradingAllowed === false}
 			<a
 				href="/risk"
 				class="inline-flex h-7 items-center gap-1.5 rounded-md border border-red-900 bg-red-500/15 px-2.5 font-plex-cond text-[11px] font-semibold uppercase tracking-[0.06em] text-red-300 whitespace-nowrap hover:bg-red-500/25 transition-colors"
@@ -539,7 +542,7 @@
 	</div>
 
 	<!-- Center Zone: Live P&L & Market Telemetry Popover -->
-	<div class="flex min-w-0 items-center gap-2">
+	<div class="flex flex-wrap items-center gap-2">
 		<LivePnlTicker />
 
 		<div class="relative inline-flex" use:dismissable={() => (marketOpen = false)}>
@@ -577,7 +580,7 @@
 				{/if}
 
 				<span class="inline-flex items-center gap-1">
-					<span class="font-plex-cond text-[10px] font-semibold uppercase tracking-[0.08em] text-sc-ink3">F&amp;G</span>
+					<span class="font-plex-cond text-[10px] font-semibold uppercase tracking-[0.08em] text-sc-ink3" title="Fear and Greed Index">Fear &amp; Greed</span>
 					<span class={`font-mono text-[11px] font-medium tabular-nums ${sentimentTextClass(sentimentScore)}`}>
 						{sentimentScore !== null ? Math.round(sentimentScore) : '--'}
 					</span>
@@ -690,7 +693,7 @@
 	</div>
 
 	<!-- Right Zone: System Mode, Emergency Halt & Notifications -->
-	<div class="flex min-w-0 items-center justify-end gap-2">
+	<div class="flex flex-wrap items-center justify-end gap-2">
 		<div
 			class="inline-flex h-7 items-center rounded-md border border-sc-line2 bg-sc-bg/70 p-0.5 gap-0.5"
 			role="group"
@@ -710,7 +713,7 @@
 							: 'text-sc-ink3 hover:text-sc-ink'
 					}`}
 					on:click={() => requestSystemMode(option.value)}
-					aria-pressed={systemMode === option.value}
+					title={systemModeDescription(option.value)} aria-label={option.value === 'semi_auto' ? 'Semi-automatic' : option.label} aria-pressed={systemMode === option.value}
 				>
 					<span>{option.short}</span>
 					{#if option.value === 'manual' && systemMode === 'manual' && pausedManualCounts.total > 0}
@@ -727,7 +730,7 @@
 
 		<span class="h-4 w-px bg-sc-line" aria-hidden="true"></span>
 
-		{#if !tradingAllowed}
+		{#if canReset}
 			<button
 				type="button"
 				class="inline-flex h-7 items-center rounded-md border border-sc-line2 bg-sc-panel2/60 px-2.5 font-plex-cond text-[11px] font-medium uppercase tracking-[0.06em] text-sc-ink2 hover:bg-sc-raise hover:text-sc-ink whitespace-nowrap transition-colors"
@@ -751,7 +754,7 @@
 					clip-rule="evenodd"
 				/>
 			</svg>
-			<span><span class="hidden xl:inline">Emergency </span>Halt</span>
+			<span><span class="hidden xl:inline">Emergency</span> Halt</span>
 		</button>
 
 		<NotificationCenter />
@@ -769,7 +772,7 @@
 	</div>
 {/if}
 
-{#if !tradingAllowed}
+{#if tradingAllowed === false}
 	<div
 		data-testid="trading-halted-banner"
 		class="border-b border-red-900/80 bg-red-500/10 px-4 py-1.5 flex items-center justify-between gap-2 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-red-300"
@@ -778,13 +781,17 @@
 			<span class="h-1.5 w-1.5 shrink-0 rounded-full bg-red-400"></span>
 			<span class="truncate">Trading halted: {tradingReason}</span>
 		</span>
-		<button
-			type="button"
-			class="shrink-0 rounded-md border border-red-900/80 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.06em] text-red-200 hover:bg-red-500/20 transition-colors"
-			on:click={() => openModal('trading-reset')}
-		>
-			Reset Halt
-		</button>
+		{#if canReset}
+			<button
+				type="button"
+				class="shrink-0 rounded-md border border-red-900/80 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.06em] text-red-200 hover:bg-red-500/20 transition-colors"
+				on:click={() => openModal('trading-reset')}
+			>
+				Reset Halt
+			</button>
+		{:else}
+			<a href="/risk" class="shrink-0 underline">Review Risk</a>
+		{/if}
 	</div>
 {/if}
 

@@ -342,6 +342,16 @@ def close_live(bot_config: dict, *, position: dict, reason: str) -> dict:
     if str(trade.get("status") or "").strip().upper() != "OPEN":
         return {"state": "noop", "message": f"trade {trade_id} already closed"}
     sd = parse_trade_signal_data(trade.get("signal_data"))
+    # Require agreement with the persisted owner. Legacy rows used source
+    # "bot" while still recording the full owner in strategy_id.
+    if (
+        not bot_id or trade.get("execution_type") != "live"
+        or trade.get("source") not in (sid, "bot")
+        or (trade.get("strategy_id") or trade.get("strategy")) != sid
+        or (trade.get("strategy") and trade["strategy"] != sid)
+        or ("bot_id" in sd and sd["bot_id"] != bot_id)
+    ):
+        return {"state": "noop", "message": "trade owner or execution mode changed"}
     if sd.get("manual_pause"):
         return {"state": "noop", "message": "position is manually paused (operator-owned)"}
     if _trade_pending_close_reconcile(trade):
@@ -354,7 +364,7 @@ def close_live(bot_config: dict, *, position: dict, reason: str) -> dict:
         trade.get("fill_entry_price") or trade.get("entry_price") or trade.get("signal_entry_price") or 0.0
     )
     ref_price = float(position.get("current_price") or 0.0) or entry_price
-    if size <= 0:
+    if not math.isfinite(size) or size <= 0:
         return {"state": "noop", "message": "trade has no size"}
 
     # HL-CLOSE-1 caller side. The bot lane reaches the venue through
@@ -384,8 +394,8 @@ def close_live(bot_config: dict, *, position: dict, reason: str) -> dict:
         if isinstance(result, dict)
         else ""
     )
-    if state in ("pending", "partial"):
-        return {"state": "pending", "message": f"close {state} — reconcile sweep will finalize"}
+    if state != "confirmed":
+        return {"state": "pending", "message": f"close {state or 'unknown'} — reconcile sweep will finalize"}
 
     # Post-mortem fallbacks — close_trade_record prefers the recorded fill.
     signed = 1.0 if direction != "short" else -1.0

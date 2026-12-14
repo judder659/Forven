@@ -36,8 +36,10 @@
 	export let atr: number | null = null;
 	export let atrMultiplier = 2;
 	export let ceilingUsd: number | null = null;
+	export let mainWallet = false;
 	export let walletFree: { long: number | null; short: number | null } = { long: null, short: null };
 	export let limits: TicketInput['limits'] = undefined;
+	export let network: string | null = null;
 	export let gatesBlocking: string[] = [];
 	export let busy = false;
 
@@ -99,7 +101,7 @@
 		takerBps,
 		strategyId,
 		ceilingUsd,
-		wallet: mode === 'live' ? { name: direction, freeMargin: walletFree[direction] } : null,
+		wallet: mode === 'live' ? { name: mainWallet ? 'main' : direction, freeMargin: walletFree[direction] } : null,
 		limits: mode === 'live' ? limits : undefined,
 		gatesBlocking: mode === 'live' ? gatesBlocking : [],
 	} satisfies TicketInput;
@@ -134,7 +136,7 @@
 	<div class="flex items-center justify-between gap-2">
 		<h3 class="text-[13px] font-semibold text-sc-ink">Manual order</h3>
 		{#if mode === 'live'}
-			<span class="rounded-full border border-[#8fb0ff]/45 px-2 text-[11.5px] text-[#8fb0ff]">Live · real money</span>
+			<span class="rounded-full border border-[#8fb0ff]/45 px-2 text-[11.5px] text-[#8fb0ff]">{network === 'testnet' ? 'Testnet · simulated' : network === 'mainnet' ? 'Mainnet · real money' : 'Network unknown'}</span>
 		{:else}
 			<span class="rounded-full border border-sc-line2 px-2 text-[11.5px] text-sc-ink2">Paper · simulated</span>
 		{/if}
@@ -170,7 +172,7 @@
 			<label class="text-[12px] text-sc-ink2" for="desk-ticket-risk">Risk</label>
 			<div class="flex min-w-0 items-center gap-1.5"><input id="desk-ticket-risk" class={inputClass} type="number" min="0" step="0.05" bind:value={riskPct} on:input={() => (riskTouched = true)} /><span class="whitespace-nowrap text-[12px] text-sc-ink3">% of {mode === 'live' ? 'equity' : 'this book'}</span></div>
 			<span class={hint}>
-				{fmtUsd(((equity ?? 0) * (num(riskPct) ?? 0)) / 100)} {result.riskUsd !== null ? 'lost if the stop fills' : 'deployed per 1× leverage without a stop'}.
+				{fmtUsd(equity === null || num(riskPct) === null ? null : equity * Number(riskPct) / 100)} {result.riskUsd !== null ? 'lost if the stop fills' : 'deployed per 1× leverage without a stop'}.
 				{riskPerTrade ? `${strategyId}'s own orders risk ${fmtPct(riskPerTrade * 100, 0, false)} of ${mode === 'live' ? `its ${fmtUsd(sliceUsd)} slice` : 'its book'}.` : `Forven's default sizing risks 1% of ${mode === 'live' ? `a strategy's ${fmtUsd(sliceUsd)} slice` : 'the book'}.`}
 			</span>
 		</div>

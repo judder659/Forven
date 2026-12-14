@@ -261,3 +261,85 @@ def test_bot_live_close_books_a_confirmed_fill(
             "SELECT status FROM trades WHERE id = 't-bot-filled'"
         ).fetchone()
     assert row["status"] != "OPEN"
+
+
+@pytest.mark.parametrize("reply", [
+    None, [], {"exit_price": 50100.0}, {"exit_price": 50100.0, "filled_size": "nan"},
+    {"exit_price": 50100.0, "filled_size": -0.1}, {"exit_price": 50100.0, "filled_size": True},
+    {"exit_price": 50100.0, "filled_size": 0.2}, {"exit_price": True, "filled_size": 0.1},
+    {"exit_price": -1, "filled_size": 0.1}, {"exit_price": "inf", "filled_size": 0.1},
+    {"exit_price": 0, "close_price": 48000, "filled_size": 0.1},
+])
+def test_ambiguous_bot_close_waits_for_reconciliation(forven_db, monkeypatch, reply):
+    import forven.exchange.hyperliquid as hl
+    import forven.scanner as scanner
+    from forven.bot_factory.live_exec import close_live
+    from forven.db import get_db
+
+    _insert_live_bot_trade("ambiguous", bot_id="B4")
+    calls = []
+    retired = []
+    monkeypatch.setattr(hl, "get_positions", lambda **kw: {"positions": []})
+    monkeypatch.setattr(hl, "close_position", lambda *a, **k: calls.append(a) or reply)
+    monkeypatch.setattr(scanner, "_retire_trade_protection_orders", lambda *a, **k: retired.append(a))
+    position = {"trade_id": "ambiguous", "current_price": 50100}
+    first = close_live({"id": "B4"}, position=position, reason="test")
+    retry = close_live({"id": "B4"}, position=position, reason="test")
+    with get_db() as conn:
+        row = conn.execute("SELECT status,exit_price,size FROM trades WHERE id='ambiguous'").fetchone()
+    assert first["state"] == retry["state"] == "pending"
+    assert len(calls) == 1 and not retired
+    assert tuple(row) == ("OPEN", None, 0.1)
+
+
+@pytest.mark.parametrize("column,value", [
+    ("execution_type", "paper"), ("source", "bot:another"),
+    ("strategy_id", "bot:another"), ("signal_data", '{"bot_id":"another"}'),
+])
+def test_bot_close_checks_row_ownership_and_mode(forven_db, monkeypatch, column, value):
+    import forven.scanner as scanner
+    from forven.bot_factory.live_exec import close_live
+    from forven.db import get_db
+
+    _insert_live_bot_trade("wrong-row", bot_id="B5")
+    with get_db() as conn:
+        conn.execute(f"UPDATE trades SET {column}=? WHERE id='wrong-row'", (value,))
+    calls = []
+    monkeypatch.setattr(scanner, "_execute_direct", lambda *a, **k: calls.append(a) or {"_close_reconcile_state": "pending"})
+    result = close_live({"id": "B5"}, position={"trade_id": "wrong-row", "current_price": 50000}, reason="test")
+    assert result["state"] == "noop" and not calls
+
+
+def test_bot_close_records_fill_price_instead_of_limit(forven_db, monkeypatch):
+    import forven.exchange.hyperliquid as hl
+    import forven.scanner as scanner
+    from forven.bot_factory.live_exec import close_live
+    from forven.db import get_db
+
+    _insert_live_bot_trade("t-fill", bot_id="B6")
+    monkeypatch.setattr(hl, "get_positions", lambda **kw: {"positions": []})
+    monkeypatch.setattr(hl, "close_position", lambda *a, **k: {
+        "close_price": 48500, "fill_price": 49900, "filled_size": "0.1",
+    })
+    monkeypatch.setattr(scanner, "_retire_trade_protection_orders", lambda *a, **k: None)
+    out = close_live({"id": "B6"}, position={"trade_id": "t-fill", "current_price": 50000}, reason="test")
+    assert out["state"] == "closed"
+    with get_db() as conn:
+        assert conn.execute("SELECT fill_exit_price FROM trades WHERE id='t-fill'").fetchone()[0] == 49900
+
+
+def test_partial_bot_close_keeps_residual_open(forven_db, monkeypatch):
+    import forven.exchange.hyperliquid as hl
+    import forven.scanner as scanner
+    from forven.bot_factory.live_exec import close_live
+    from forven.db import get_db
+
+    _insert_live_bot_trade("t-part", bot_id="B7")
+    monkeypatch.setattr(hl, "get_positions", lambda **kw: {"positions": []})
+    monkeypatch.setattr(hl, "close_position", lambda *a, **k: {"exit_price": 49999, "filled_size": 0.02})
+    monkeypatch.setattr(scanner, "_retire_trade_protection_orders", lambda *a, **k: pytest.fail("stop retired"))
+    out = close_live({"id": "B7"}, position={"trade_id": "t-part", "current_price": 50000}, reason="test")
+    assert out["state"] == "pending"
+    with get_db() as conn:
+        row = conn.execute("SELECT status, size FROM trades WHERE id='t-part'").fetchone()
+        assert row[0] == "OPEN" and row[1] == pytest.approx(0.08)

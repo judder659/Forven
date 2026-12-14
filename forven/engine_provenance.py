@@ -46,7 +46,7 @@ import json
 # data-substrate rebuild that invalidates comparisons against prior verdicts
 # (verdicts are only evidence relative to the data they were scored on) — and
 # add a matching ENGINE_VERSION_LOG entry (test-enforced).
-BACKTEST_ENGINE_VERSION = 10
+BACKTEST_ENGINE_VERSION = 12
 
 # Append-only changelog: one entry per version, newest last. The unit test
 # asserts the newest entry matches BACKTEST_ENGINE_VERSION so a bump can never
@@ -159,6 +159,26 @@ ENGINE_VERSION_LOG += ({
     "version": 10,
     "date": "2026-09-08",
     "summary": "Size overlapping entries from reserved dollar margin and entry-equity snapshots; retain full-precision realized sizing capital and share pro-rata allocation with forward execution.",
+},)
+
+
+ENGINE_VERSION_LOG += ({
+    "version": 11,
+    "date": "2026-12-13",
+    "summary": (
+        "Funding-family backtests preserve the configured venue's hourly rates and gaps. "
+        "Bare frames use the same normalized series. Empty funding windows block the run."
+    ),
+},)
+
+
+ENGINE_VERSION_LOG += ({
+    "version": 12,
+    "date": "2026-12-13",
+    "summary": (
+        "Partial funding windows and non-finite rates no longer count as complete coverage. "
+        "Both execution paths apply only observed finite rates."
+    ),
 },)
 
 

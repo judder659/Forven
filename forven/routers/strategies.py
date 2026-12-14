@@ -1,11 +1,13 @@
 import asyncio
 import logging
+from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException
-from fastapi.responses import ORJSONResponse
-from pydantic import BaseModel, Field
+from fastapi.responses import Response
+from pydantic import BaseModel, Field, TypeAdapter
 from forven import api_core as core
 from forven.api_domains import data as data_domain
+from forven.api_desk_review import check_desk_review
 from forven.api_security import require_operator_access
 from forven import strategy_lifecycle as lifecycle
 from forven.routers import verdict as verdict_routes
@@ -43,18 +45,20 @@ router = APIRouter(tags=["strategies"], dependencies=[Depends(require_operator_a
 def _parse_backtesting_dataset_id(dataset_id: str) -> tuple[str, str]:
     return parse_backtesting_dataset_context(dataset_id)
 
+
+# Serialize the already-scrubbed rows directly. An extra jsonable_encoder
+# walk is expensive for full archived inventories (tens of megabytes).
+_strategy_list = TypeAdapter(list[dict[str, Any]])
+
+
 @router.get("/api/strategies")
-def read_strategies(status: str | None = None, limit: int | None = None, offset: int = 0):
-    # Return ORJSONResponse explicitly to skip FastAPI's jsonable_encoder step,
-    # which is ~35x slower than orjson on the ~30MB payload produced by the
-    # full graveyard query. Declaring response_class alone is not enough —
-    # FastAPI still jsonable-encodes the value before handing it to the
-    # response class, so we have to hand it the Response directly.
+def read_strategies(status: str | None = None, limit: int | None = None, offset: int = 0) -> Response:
     bounded_offset = max(0, int(offset or 0))
     resolved_limit = core.resolve_strategy_query_limit(status, limit, offset=bounded_offset)
-    if resolved_limit == 0:
-        return ORJSONResponse([])
-    return ORJSONResponse(lifecycle.read_strategies(status=status, limit=resolved_limit, offset=bounded_offset))
+    rows = [] if resolved_limit == 0 else lifecycle.read_strategies(
+        status=status, limit=resolved_limit, offset=bounded_offset
+    )
+    return Response(_strategy_list.dump_json(rows), media_type="application/json")
 
 
 @router.get("/api/strategies/prebuilt")
@@ -531,7 +535,7 @@ class LiveCeilingBody(BaseModel):
     ceiling_usd: float | None = Field(default=None, gt=0)
 
 
-@router.put("/api/strategies/{strategy_id}/live-ceiling")
+@router.put("/api/strategies/{strategy_id}/live-ceiling", dependencies=[Depends(check_desk_review)])
 def update_strategy_live_ceiling(strategy_id: str, body: LiveCeilingBody):
     """GO-LIVE-1: set or clear a strategy's per-asset live notional ceiling.
 
@@ -652,6 +656,16 @@ def get_backtest_results(
 @router.patch("/api/results/{result_id}/params")
 def patch_result_params(result_id: str, body: PatchResultParamsBody):
     return core.update_backtest_result_params(result_id, body.params)
+
+@router.get("/api/backtest-history")
+def backtest_history(
+    search: str = "", symbol: str = "", kind: str = "",
+    sort: str = "created", direction: str = "desc", offset: int = 0, limit: int = 50,
+) -> dict:
+    from forven.api_domains.backtest_history import history_page
+
+    return history_page(search, symbol, kind, sort, direction, offset, limit)
+
 
 @router.get("/api/results/count")
 def get_backtest_results_count(

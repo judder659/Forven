@@ -282,13 +282,17 @@ def main() -> int:
     # Matches forven.desktop, so the dock groups this window under its icon.
     GLib.set_prgname("forven")
     GLib.set_application_name("Forven")
+    screen = Gdk.Screen.get_default()
+    if screen is None:
+        print("Forven could not open a desktop display. Run ./launcher.sh menu in a terminal.", file=sys.stderr)
+        return 1
     settings = Gtk.Settings.get_default()
     if settings is not None:
         settings.set_property("gtk-application-prefer-dark-theme", True)
     provider = Gtk.CssProvider()
     provider.load_from_data(CSS)
     Gtk.StyleContext.add_provider_for_screen(
-        Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        screen, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
     )
     if "--smoke-test" in sys.argv:
         window = LauncherWindow()

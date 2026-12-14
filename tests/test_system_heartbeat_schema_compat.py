@@ -6,7 +6,6 @@ import sqlite3
 from contextlib import contextmanager
 
 from forven.api_domains import paper as paper_domain
-from forven.api_domains import trading as trading_domain
 
 
 def test_collect_compat_sessions_handles_missing_compatible_regimes_column(monkeypatch):
@@ -66,7 +65,7 @@ def test_collect_compat_sessions_handles_missing_compatible_regimes_column(monke
 
         monkeypatch.setattr(paper_domain, "get_db", _fake_get_db)
         monkeypatch.setattr(paper_domain, "kv_get", _fake_kv_get)
-        monkeypatch.setattr(trading_domain, "read_recent_trades", lambda limit=5000: [])
+        monkeypatch.setattr(paper_domain, "get_session_trades", lambda limit=5000: [])
 
         sessions = paper_domain._collect_compat_paper_sessions()
     finally:

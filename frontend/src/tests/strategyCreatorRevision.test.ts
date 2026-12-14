@@ -9,7 +9,7 @@ const api = vi.hoisted(() => Object.fromEntries([
 vi.mock('$lib/api', () => api);
 const readiness = vi.hoisted(() => vi.fn());
 vi.mock('$lib/api/strategyCreator', () => ({ checkIdeaReadiness: readiness }));
-vi.mock('$app/navigation', () => ({ goto: vi.fn() }));
+vi.mock('$app/navigation', () => ({ goto: vi.fn(), beforeNavigate: vi.fn() }));
 vi.mock('$lib/components/strategy/StrategyChart.svelte', async () => ({ default: (await import('./fixtures/Stub.svelte')).default }));
 vi.mock('$lib/stores/processTracker', () => ({ addToast: vi.fn() }));
 import Creator from '../routes/strategy-creator/+page.svelte';
@@ -98,9 +98,14 @@ it('restores saved execution settings when reopening a library strategy', async 
  await fireEvent.input(input('Fee (bps)'),{target:{value:'12'}});
  await fireEvent.input(input('Stop Loss %'),{target:{value:'2.5'}});await settle();
  await fireEvent.click(button('Save to library'));await settle();await fireEvent.click(button('Save as new'));await settle();
+ const dialog = target.querySelector('dialog')!;
+ dialog.showModal = () => dialog.setAttribute('open','');
+ dialog.close = () => dialog.removeAttribute('open');
  await fireEvent.input(input('Leverage'),{target:{value:'8'}});await settle();
  await fireEvent.click(button('Open…'));await settle();
  await fireEvent.click(document.querySelector('[data-testid="library-open-lib_test"]')!);await settle();
+ expect(dialog.open).toBe(true);
+ await fireEvent.click(button('Discard changes'));await settle();
  expect(input('Leverage').value).toBe('3');
  expect(input('Fee (bps)').value).toBe('12');
  expect(input('Stop Loss %').value).toBe('2.5');

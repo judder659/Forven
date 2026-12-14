@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "forven"
-version = "0.1.34"
+version = "1.0.0.dev1"
 description = "Algorithmic trading operations framework"
 authors = [
     { name = "Judder", email = "judder@forven.app" },
@@ -28,7 +28,6 @@ dependencies = [
     "cryptography>=41.0",
     "croniter>=2.0",
     "filelock>=3.13",
-    "chromadb>=0.5",
     "ruff>=0.4",
     # API surface + request/response validation. A FastAPI or pydantic major
     # rewrites validation semantics, which is how a malformed order payload
@@ -37,7 +36,6 @@ dependencies = [
     # pydantic was an UNDECLARED direct dependency (imported by 26 forven
     # modules) — so `forven.preflight` could not catch it missing. Declared now.
     "pydantic>=2.7,<3",
-    "orjson>=3.9,<4",
     "packaging>=23.0",
     "python-multipart>=0.0.9,<1",
     "uvicorn>=0.30.0,<1",
@@ -58,7 +56,8 @@ dependencies = [
     # Live-execution path: a ccxt / hyperliquid-sdk / eth-account major can
     # change order params, response shapes or signing, i.e. change what the
     # venue actually receives. Never let that arrive unannounced.
-    "ccxt>=4.5.0,<5",
+    # Keep the reviewed stdlib-JSON build until a newer wheel passes the dependency gate.
+    "ccxt>=4.5.42,<4.5.43",
     "hyperliquid-python-sdk>=0.22.0,<1",
     "eth-account>=0.13.0,<1",
     "scikit-learn>=1.5,<1.10",
@@ -100,6 +99,7 @@ exclude = [
 ]
 
 [tool.setuptools.package-data]
+forven = ["param_allow_list.json", "strategies/STRATEGY_TEMPLATE.md", "agent/README.md", "docs/pine/*.pine"]
 "*" = ["../templates/workspace/*.md"]
 
 [tool.ruff]

@@ -89,7 +89,7 @@
 		'/data': 'Market data health, every stored series, downloads, jobs and storage.',
 		'/all-trades': 'Full trade ledger across all statuses (open, closed, failed) with filtering and manual cleanup of phantom trades.',
 		'/paper-trades': 'Monitor paper trading sessions with manual controls, chart overlays, signals, and execution history — simulated fills only.',
-		'/live-trades': 'Manage live positions of deployed strategies with manual controls — actions here drive REAL exchange orders.',
+		'/live-trades': 'Check exchange status and manage deployed positions on the verified network.',
 		'/risk': 'Monitor drawdown, kill-switch state, and live portfolio risk guardrails.',
 		'/lab': 'Build, scan, and run the 24/7 autopilot lifecycle for strategy development.',
 		'/agents': 'Review agent health, workloads, and orchestration status.',
@@ -130,6 +130,11 @@
 	$: pageTitle = `${resolvePageTitle($page.url.pathname)} | Forven`;
 	$: pageDescription = resolvePageDescription($page.url.pathname);
 	$: unreadChatCountLabel = $chatUnreadCount > 9 ? '9+' : String($chatUnreadCount);
+	let viewport = 1440;
+	let toolbarHeight = 0;
+	let menu: HTMLDialogElement;
+	$: compact = viewport - ($assistantUI.open ? $assistantUI.width : 0) < 960;
+	$: overlay = $assistantUI.open && viewport - $assistantUI.width < 580;
 	$: assistantWidthCss = `min(${$assistantUI.width}px, 92vw)`;
 	// Publish the current route (+ inferred page kind) to the assistant on every
 	// navigation. Pages enrich this with their entity/visible-data via setPageContext.
@@ -267,6 +272,7 @@
 
 </script>
 
+<svelte:window bind:innerWidth={viewport} />
 <svelte:head>
 	<title>{pageTitle}</title>
 	<meta name="description" content={pageDescription} />
@@ -276,24 +282,45 @@
      the page pushes over and stays usable next to the chat (no dimming overlay).
      assistantWidthCss mirrors the panel's resizable width capped at 92vw. -->
 <div
-	class="flex h-screen bg-sc-bg text-sc-ink font-sans overflow-hidden selection:bg-sc-ink selection:text-black"
+	class="flex h-dvh bg-sc-bg text-sc-ink font-sans overflow-hidden selection:bg-sc-ink selection:text-black"
 	style="transition: padding-right 200ms ease;"
-	style:padding-right={$assistantUI.open ? assistantWidthCss : '0px'}
+	style:padding-right={$assistantUI.open && !overlay ? assistantWidthCss : '0px'}
 >
-	<Sidebar {connectionStatus} />
+	{#if compact}
+		<dialog bind:this={menu} class="m-0 h-dvh max-h-none bg-sc-bg text-sc-ink backdrop:bg-black/60">
+			<div class="flex h-full flex-col">
+				<button class="terminal-button m-2" on:click={() => menu.close()}>Close menu</button>
+				<Sidebar {connectionStatus} onNavigate={() => menu.close()} />
+			</div>
+		</dialog>
+	{:else}
+		<Sidebar {connectionStatus} />
+	{/if}
 
 	<!-- Main Content: z-0 keeps every page z-index, modals included, below the
 	     fixed chrome after it (chat button, toasts, assistant, wizard, save bar).
 	     The sidebar has no z-index and comes first, so page overlays cover it. -->
 	<main class="flex-1 min-w-0 bg-sc-bg flex flex-col relative z-0">
-		<RiskDisclaimerBanner />
-		<UpdateBanner />
-		<AgentProviderBanner />
-		<ThroughputSuggestionBanner />
-		<ConnectionHealthBanner />
-		<LaunchBanner />
-		<GlobalControlStrip />
-		<div class="flex-1 min-h-0 overflow-y-auto overflow-x-hidden">
+		<div class="shrink-0" bind:clientHeight={toolbarHeight}>
+			<div class="max-h-[25dvh] overflow-auto">
+				{#if compact}
+					<div class="flex shrink-0 items-center gap-3 border-b border-sc-line px-3 py-1">
+						<button aria-haspopup="dialog" class="terminal-button" on:click={() => menu.showModal()}>☰ Menu</button>
+						<span class="text-sm font-semibold">{pageTitle}</span>
+					</div>
+				{/if}
+				<RiskDisclaimerBanner armed={typeof wizardSettings?.mainnet_armed === 'boolean' ? wizardSettings.mainnet_armed : null} />
+				<UpdateBanner />
+				{#if ['/', '/agents', '/brain'].includes($page.url.pathname) && $page.url.searchParams.get('tab') !== 'providers'}
+					<AgentProviderBanner />
+				{/if}
+				<ThroughputSuggestionBanner />
+				<ConnectionHealthBanner />
+				<LaunchBanner />
+			</div>
+			<GlobalControlStrip />
+		</div>
+		<div class="flex-1 min-h-0 overflow-auto">
 			<slot />
 		</div>
 	</main>
@@ -302,7 +329,7 @@
 <!-- Floating Chat Button: slides left of the panel when it's open so it stays a toggle. -->
 <button
 	on:click={toggleAssistant}
-	class="rounded-md fixed z-50 w-14 h-14 border border-sc-line2 bg-sc-bg text-sc-ink hover:bg-sc-ink hover:text-black flex items-center justify-center relative shadow-lg"
+	class:hidden={overlay} class="rounded-md fixed z-50 w-14 h-14 border border-sc-line2 bg-sc-bg text-sc-ink hover:bg-sc-ink hover:text-black flex items-center justify-center relative shadow-lg"
 	style="position: fixed; bottom: 1.5rem; left: auto; top: auto; transition: right 200ms ease, background-color 150ms ease, color 150ms ease;"
 	style:right={$assistantUI.open ? `calc(1.5rem + ${assistantWidthCss})` : '1.5rem'}
 	aria-label={$assistantUI.open ? 'Close Forven Helper' : 'Open Forven Helper'}
@@ -328,7 +355,7 @@
 	{/if}
 </button>
 
-<AIChatPanel />
+<AIChatPanel topInset={overlay ? toolbarHeight : 0} />
 
 <WhatsNewPanel />
 <AfterUpdateCard />

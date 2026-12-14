@@ -39,6 +39,8 @@ Safety rules (operator decisions):
 
 import json
 import logging
+import math
+from contextvars import ContextVar
 
 from fastapi import HTTPException
 
@@ -64,6 +66,18 @@ _INITIAL_PAPER_CAPITAL = 10_000.0
 _PAPER_EXECUTION_TYPES = {"paper", "paper_challenger", "simulation"}
 
 
+# Set by the desk HTTP dependency and propagated into FastAPI's worker.
+reviewed_account: ContextVar[str | None] = ContextVar("desk_review", default=None)
+reviewed_session: ContextVar[tuple[str, ...] | None] = ContextVar("desk_session", default=None)
+reviewed_position: ContextVar[str | None] = ContextVar("desk_position", default=None)
+
+
+def verify_review_target(*, live: bool) -> None:
+    expected = reviewed_account.get()
+    if expected is not None and expected != (trading_domain.current_account_scope() if live else "paper"):
+        raise HTTPException(status_code=409, detail="The account changed. Refresh and review the action again.")
+
+
 def _iso_now() -> str:
     return get_now().isoformat()
 
@@ -78,6 +92,33 @@ def _session_is_deployed(session: dict) -> bool:
 def _resolve_session(session_id: str) -> dict:
     """Resolve a compat session (paper or deployed/live), or raise 404."""
     return paper_domain.get_paper_session(session_id)
+
+
+def session_identity(session: dict) -> tuple[str, ...]:
+    return tuple(str(session.get(key) or "") for key in ("id", "strategy_id", "symbol", "compat_kind", "timeframe"))
+
+
+def _resolve_action_session(session_id: str) -> dict:
+    """Historical links may resolve by strategy for reads. A stamped write must match exactly."""
+    session = _resolve_session(session_id)
+    expected = reviewed_session.get()
+    stamped = session_id.startswith(paper_domain._COMPAT_SESSION_PREFIX) and session_id.count(":") >= 3
+    if (stamped and session_id != session.get("id")) or (expected is not None and session_identity(session) != expected):
+        raise HTTPException(status_code=409, detail="The strategy was replaced. Refresh and review the action again.")
+    return session
+
+
+def _recheck_open_target(session_id: str, strategy_id: str, asset: str, *, live: bool, flipping: bool = False) -> None:
+    """Re-read the desk after pricing and risk checks, before changing exposure."""
+    if reviewed_account.get() is None:
+        return
+    session = _resolve_action_session(session_id)
+    symbol = str(session.get("symbol") or "").strip().upper()
+    current_asset = trading_domain._normalize_asset_key(symbol) or symbol.split("/", 1)[0]
+    if (session.get("strategy_id") != strategy_id or _session_is_live(session) != live
+            or (not flipping and (current_asset != asset or _session_open_position(session) is not None))):
+        raise HTTPException(status_code=409, detail="The strategy or position changed. Refresh and review the action again.")
+    verify_review_target(live=live)
 
 
 def _trade_is_live(trade: dict) -> bool:
@@ -115,14 +156,30 @@ def _load_open_trade_row(trade_id: str) -> dict | None:
     return dict(row) if row else None
 
 
+def _check_position_review(trade: dict | None) -> None:
+    expected = reviewed_position.get()
+    if expected is not None and (not trade or paper_domain.position_review(trade) != expected):
+        raise HTTPException(status_code=409, detail="The position changed. Refresh and review the action again.")
+
+
+def _recheck_before_action(trade: dict) -> None:
+    """Slow pricing, risk and routing calls can outlive a desk confirmation."""
+    if reviewed_position.get() is not None:
+        _check_position_review(_load_open_trade_row(str(trade["id"])))
+    if reviewed_account.get() is not None:
+        verify_review_target(live=_trade_is_live(trade))
+
+
 def _resolve_open_trade(session_id: str) -> tuple[dict, dict]:
     """Return ``(session, open_trade_row)`` or raise 400 if the session is flat."""
-    session = _resolve_session(session_id)
+    session = _resolve_action_session(session_id)
     position = _session_open_position(session)
     trade_id = str((position or {}).get("id") or "").strip()
     trade = _load_open_trade_row(trade_id) if trade_id else None
+    _check_position_review(trade)
     if trade is None:
         raise HTTPException(status_code=400, detail="No open position for this session.")
+    verify_review_target(live=_trade_is_live(trade))
     leg_symbol = str((position or {}).get("symbol") or "").strip()
     if leg_symbol and leg_symbol != str(session.get("symbol") or "").strip():
         # Another coin of a multi-coin container (forven.multi_coin): every manual
@@ -330,6 +387,7 @@ def close_paper_position(session_id: str, reason: str | None = None) -> dict:
     else:
         mid = _fresh_manual_mark(session, trade)
         pnl_override, cost_signal_data = _manual_paper_close_pnl_override(trade, mid)
+        _recheck_before_action(trade)
         closed = close_trade_record(
             str(trade["id"]),
             signal_exit_price=mid,
@@ -365,6 +423,7 @@ def _live_close_trade(trade: dict, *, close_reason: str, note: str | None = None
     from forven import live_netting
     from forven.exchange.hyperliquid import close_position
 
+    _recheck_before_action(trade)
     try:
         if live_netting.active_for(vault):
             # NETTING-1: the coin's position is shared; the engine sends the order
@@ -485,6 +544,7 @@ def partial_close_paper_position(session_id: str, qty=None, pct=None) -> dict:
         fill, booked_close_qty = live_fill
     else:
         fill = _fresh_manual_mark(session, trade)
+        _recheck_before_action(trade)
 
     entry = (
         _coerce_optional_float(trade.get("fill_entry_price"))
@@ -584,6 +644,7 @@ def _live_reduce(trade: dict, close_qty: float) -> tuple[float, float] | None:
     from forven import live_netting
     from forven.exchange.hyperliquid import close_position
 
+    _recheck_before_action(trade)
     try:
         if live_netting.active_for(vault):
             result = live_netting.close_position(asset, close_qty, close_side, testnet=testnet)  # NETTING-1
@@ -625,7 +686,7 @@ def open_manual_position(
     idempotency_key: str | None = None,
 ) -> dict:
     """Open a brand-new position by hand (paper: local; live: real market order)."""
-    session = _resolve_session(session_id)
+    session = _resolve_action_session(session_id)
     if _session_open_position(session) is not None:
         raise HTTPException(status_code=409, detail="A position is already open for this session.")
 
@@ -647,6 +708,7 @@ def open_manual_position(
     if tp is not None and tp > 0:
         _validate_protective_level("take_profit", tp, mid, norm_dir)
 
+    verify_review_target(live=_session_is_live(session))
     if _session_is_live(session):
         _live_open(
             session_id, strategy_id, asset, norm_dir,
@@ -680,8 +742,8 @@ def open_manual_position(
             "leverage": lev, "stop_distance_pct": (round(float(stop_dist_pct), 8) if stop_dist_pct else None),
             "risk_pct": resolved_risk_pct, "mirror_sized": True,
         }
-    if resolved_size is None or resolved_size <= 0:
-        raise HTTPException(status_code=400, detail="Computed position size is zero.")
+    if resolved_size is None or not math.isfinite(resolved_size) or resolved_size <= 0:
+        raise HTTPException(status_code=400, detail="Position size must be finite and positive.")
 
     signal_data: dict = {"source": "manual", "opened_manually_at": _iso_now()}
     if sl is not None and sl > 0:
@@ -693,6 +755,7 @@ def open_manual_position(
     if sizing_meta:
         signal_data["manual_sizing"] = sizing_meta
 
+    _recheck_open_target(session_id, strategy_id, asset, live=False)
     trade_id = _open_trade_db_safe(
         strategy_id=strategy_id, asset=asset, direction=norm_dir, entry=mid,
         size=float(resolved_size), risk_pct=float((resolved_risk_pct or 0.0) / 100.0),
@@ -798,20 +861,31 @@ def _live_open(
     if resolved_size is None or resolved_size <= 0:
         if risk_fraction is None:
             raise HTTPException(status_code=400, detail="Provide size>0 or risk_pct in (0,100].")
+        # can_open can reduce the requested risk. A zero allocation cannot
+        # authorize a fallback to the larger value entered on the ticket.
+        allocation = _coerce_optional_float(allocated_risk)
+        if (isinstance(allocated_risk, bool) or allocation is None
+                or not math.isfinite(allocation) or allocation <= 0):
+            raise HTTPException(status_code=409, detail="No risk budget is available for this position.")
         try:
-            equity = float(get_account_value(testnet=testnet) or 0.0)
-        except Exception as exc:  # noqa: BLE001
-            raise HTTPException(status_code=502, detail=f"Could not read live equity for sizing: {exc}") from exc
-        if equity <= 0:
-            raise HTTPException(status_code=502, detail="Live account equity is zero; cannot size by risk %.")
+            account = get_account_value(testnet=testnet, require_connection=True, account_address=vault)
+        except Exception:
+            raise HTTPException(status_code=502, detail="Unable to verify the selected wallet balance.") from None
+        raw = account.get("accountValue") if isinstance(account, dict) else None
+        equity = _coerce_optional_float(raw)
+        if (isinstance(raw, bool) or equity is None or not math.isfinite(equity) or equity <= 0
+                or account.get("source") != "exchange" or account.get("degraded", False) is not False):
+            raise HTTPException(status_code=502, detail="Percentage sizing needs a current, positive wallet balance.")
+        verify_review_target(live=True)
+        risk_fraction = min(allocation, risk_fraction)
         mid = _fresh_manual_mark(_resolve_session(session_id))
         resolved_size, _ = risk_mod.calculate_position_size(
             asset=asset, direction=direction, entry_price=mid,
             stop_loss_price=stop_loss_price, account_equity=equity,
-            risk_pct=allocated_risk or risk_fraction, leverage=leverage,
+            risk_pct=risk_fraction, leverage=leverage,
         )
-    if resolved_size is None or resolved_size <= 0:
-        raise HTTPException(status_code=400, detail="Computed position size is zero.")
+    if resolved_size is None or not math.isfinite(resolved_size) or resolved_size <= 0:
+        raise HTTPException(status_code=400, detail="Position size must be finite and positive.")
 
     # H8 (RISK-3): re-assert the trading halt at EXECUTION time. can_open checked it
     # above, but the kill-switch / daily-loss halt may have fired in the window
@@ -842,6 +916,7 @@ def _live_open(
             exclude_trade_ids=exclude_trade_ids, leverage=leverage,
         )
 
+    _recheck_open_target(session_id, strategy_id, asset, live=True, flipping=bool(exclude_trade_ids))
     try:
         leverage_result = set_leverage(
             asset, float(leverage), testnet=testnet, vault_address=vault
@@ -861,6 +936,7 @@ def _live_open(
     from forven import live_netting
 
     netted = live_netting.active_for(vault)
+    _recheck_open_target(session_id, strategy_id, asset, live=True, flipping=bool(exclude_trade_ids))
     try:
         if netted:
             result = live_netting.market_order(
@@ -1126,6 +1202,7 @@ def _adjust_protective(session_id: str, session: dict, trade: dict, kind: str, p
         live = False
     existing_oid = sd.get(oid_key)
     vault = _live_vault_for_trade(trade) if live else None
+    _recheck_before_action(trade)
 
     if parsed is None:
         # Clear the level (and cancel the resting exchange order, if live).
@@ -1331,6 +1408,7 @@ def flip_position(session_id: str) -> dict:
 
     # ── Paper flip ──
     mid = _fresh_manual_mark(session, trade)
+    _recheck_before_action(trade)
     closed = close_trade_record(
         old_id, signal_exit_price=mid, exit_price=mid,
         close_reason="manual_flip_close", close_price_source="manual_market", closed_at=_iso_now(),

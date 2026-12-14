@@ -303,12 +303,8 @@ def _build_isolated_env(bot_config: dict, bot_token: str | None = None) -> dict[
         "LOCALAPPDATA": os.environ.get("LOCALAPPDATA", ""),
     }
 
-    # ISO-4: the subprocess does NOT inherit the parent's os.environ, so it
-    # would miss the in-process ChromaDB segfault guard for BotMemory's own
-    # chroma store (FORVEN_HOME/chroma/bots — separate from the removed main
-    # vector layer). The API process no longer sets the guard globally, so
-    # default it ON for spawned bots on Windows, where the ONNX crash lives;
-    # an operator can export FORVEN_DISABLE_CHROMA_IN_PROCESS=0 to override.
+    # Preserve the historical Windows memory opt-out across upgrades.
+    # Enabling recall changes the observations sent to the model.
     if sys.platform.startswith("win"):
         env.setdefault("FORVEN_DISABLE_CHROMA_IN_PROCESS", "1")
     # #117: the bot never gets the master encryption key, whether it comes

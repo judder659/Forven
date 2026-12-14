@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
@@ -1417,7 +1418,7 @@ def _latest_verdict_artifacts_stale(conn, strategy_id: str) -> bool:
         WHERE strategy_id = ?
           AND (deleted_at IS NULL OR TRIM(COALESCE(deleted_at, '')) = '')
           AND LOWER(TRIM(COALESCE(result_type, ''))) IN ({placeholders})
-        ORDER BY datetime(created_at) DESC
+        ORDER BY julianday(created_at) DESC, created_at DESC, rowid DESC
         """,
         (strategy_id, *_ENGINE_SWEEP_VERDICT_TYPES),
     ).fetchall()
@@ -1501,6 +1502,42 @@ def _strategy_reproducibly_crashes(strategy_id: str) -> str | None:
         return None
 
 
+def _reset_stale_workflow(
+    conn: sqlite3.Connection, strategy_id: str, workflow_id: str, expected_stage: str, action: str
+) -> bool:
+    """Recheck eligibility under the same writer lock as the reset and marker."""
+    from forven.engine_provenance import BACKTEST_ENGINE_VERSION
+    from forven.gauntlet.store import WORKFLOW_DEFINITION_VERSION
+
+    if not conn.in_transaction:
+        raise RuntimeError("A workflow reset requires the caller's writer transaction")
+    key = _engine_rebaseline_marker_key(strategy_id)
+    current = conn.execute(
+        """SELECT w.id, w.status
+           FROM gauntlet_workflows w JOIN strategies s ON w.strategy_id = s.id
+           WHERE s.id = ? AND LOWER(TRIM(s.stage)) = ? AND w.definition_version = ?
+             AND COALESCE(s.status_reason, '') NOT LIKE 'untestable:%'
+             AND NOT EXISTS (SELECT 1 FROM kv WHERE key = ?)
+           ORDER BY julianday(w.created_at) DESC, w.rowid DESC LIMIT 1""",
+        (strategy_id, expected_stage, WORKFLOW_DEFINITION_VERSION, key),
+    ).fetchone()
+    if not current or current["id"] != workflow_id:
+        return False
+    status = str(current["status"]).strip().lower()
+    if status in {"running", "cancelled"} or (action == "revived" and status != "failed_gate"):
+        return False
+    if _workflow_has_running_step(conn, workflow_id) or not _latest_verdict_artifacts_stale(conn, strategy_id):
+        return False
+    now = _now()
+    _reset_workflow_to_pending(
+        conn, workflow_id, now,
+        reason=f"engine re-baseline: artifacts predate engine v{BACKTEST_ENGINE_VERSION}",
+    )
+    conn.execute("INSERT INTO kv (key, value, updated_at) VALUES (?, ?, ?)",
+                 (key, json.dumps({"at": now, "action": action}), now))
+    return True
+
+
 def requeue_stale_engine_artifacts(*, limit: int = 20, revive_limit: int = _ENGINE_SWEEP_REVIVE_LIMIT) -> dict[str, int]:
     """Auto-flag artifacts produced by a previous BACKTEST_ENGINE_VERSION and
     re-queue the affected strategies for validation.
@@ -1532,7 +1569,7 @@ def requeue_stale_engine_artifacts(*, limit: int = 20, revive_limit: int = _ENGI
       * a workflow with a RUNNING step is skipped this tick (resetting mid-flight
         would duplicate the in-flight backtest); it is retried once idle.
     """
-    from forven.db import get_db, kv_get, kv_set
+    from forven.db import _bump_kv_write_generation, get_db, get_db_immediate, kv_set
     from forven.engine_provenance import BACKTEST_ENGINE_VERSION
     from forven.gauntlet.store import WORKFLOW_DEFINITION_VERSION
 
@@ -1560,9 +1597,10 @@ def requeue_stale_engine_artifacts(*, limit: int = 20, revive_limit: int = _ENGI
               AND json_valid(br.config_json)
               AND json_extract(br.config_json, '$.engine_version') IS NOT NULL
               AND CAST(json_extract(br.config_json, '$.engine_version') AS INTEGER) <> ?
+              AND NOT EXISTS (SELECT 1 FROM kv WHERE key = ? || s.id)
             ORDER BY s.id
             """,
-            (*_ENGINE_SWEEP_VERDICT_TYPES, BACKTEST_ENGINE_VERSION),
+            (*_ENGINE_SWEEP_VERDICT_TYPES, BACKTEST_ENGINE_VERSION, _engine_rebaseline_marker_key("")),
         ).fetchall()
         candidate_rows = [(str(row["id"]), str(row["stage"])) for row in candidates]
 
@@ -1570,10 +1608,11 @@ def requeue_stale_engine_artifacts(*, limit: int = 20, revive_limit: int = _ENGI
         if summary["reset"] >= max(int(limit), 1) and summary["revived"] >= max(int(revive_limit), 0):
             break
         marker_key = _engine_rebaseline_marker_key(strategy_id)
-        try:
-            if kv_get(marker_key) is not None:
-                continue  # already handled for this engine version
-        except Exception:
+        # The other queue may still have capacity. Skip a full queue
+        # without opening a connection for each remaining strategy.
+        if stage == "archived" and summary["revived"] >= max(int(revive_limit), 0):
+            continue
+        if stage != "archived" and summary["reset"] >= max(int(limit), 1):
             continue
         try:
             with get_db() as conn:
@@ -1587,7 +1626,7 @@ def requeue_stale_engine_artifacts(*, limit: int = 20, revive_limit: int = _ENGI
                 workflow = conn.execute(
                     """SELECT id, status FROM gauntlet_workflows
                        WHERE strategy_id = ? AND definition_version = ?
-                       ORDER BY datetime(created_at) DESC LIMIT 1""",
+                       ORDER BY julianday(created_at) DESC, rowid DESC LIMIT 1""",
                     (strategy_id, WORKFLOW_DEFINITION_VERSION),
                 ).fetchone()
                 workflow_id = str(workflow["id"]) if workflow else None
@@ -1597,8 +1636,6 @@ def requeue_stale_engine_artifacts(*, limit: int = 20, revive_limit: int = _ENGI
                     continue  # in flight — retry once idle, no marker
 
             if stage == "archived":
-                if summary["revived"] >= max(int(revive_limit), 0):
-                    continue
                 if not workflow or str(workflow["status"] or "").strip().lower() != "failed_gate":
                     # Not a gauntlet-demoted archive (operator/hygiene archive) —
                     # leave it to the operator; mark so we don't rescan every tick.
@@ -1680,7 +1717,7 @@ def requeue_stale_engine_artifacts(*, limit: int = 20, revive_limit: int = _ENGI
                 # archived -> quick_screen is the standard (ungated) revival
                 # transition; force is not needed and would be downgraded anyway
                 # for an actor outside _USER_ACTORS/_SYSTEM_FORCE_ACTORS.
-                transition_stage(
+                transition = transition_stage(
                     strategy_id=strategy_id,
                     target_stage="quick_screen",
                     reason=(
@@ -1688,27 +1725,20 @@ def requeue_stale_engine_artifacts(*, limit: int = 20, revive_limit: int = _ENGI
                         f"v{BACKTEST_ENGINE_VERSION} (stats-affecting change) — re-queued for validation"
                     ),
                     actor="engine_rebaseline",
+                    evidence={"workflow_id": workflow_id},
                     force=False,
                 )
-                with get_db() as conn:
-                    _reset_workflow_to_pending(
-                        conn, workflow_id, _now(),
-                        reason=f"engine re-baseline: artifacts predate engine v{BACKTEST_ENGINE_VERSION}",
-                    )
-                kv_set(marker_key, {"at": now, "action": "revived"})
-                summary["revived"] += 1
-            else:
-                if summary["reset"] >= max(int(limit), 1):
-                    continue
-                if not workflow_id:
-                    continue  # backfill_missing_quick_screen_workflows owns creation
-                with get_db() as conn:
-                    _reset_workflow_to_pending(
-                        conn, workflow_id, _now(),
-                        reason=f"engine re-baseline: artifacts predate engine v{BACKTEST_ENGINE_VERSION}",
-                    )
-                kv_set(marker_key, {"at": now, "action": "reset"})
-                summary["reset"] += 1
+                # The lifecycle transition owns the lock, workflow and marker.
+                if (transition.get("from") == "archived" and transition.get("to") == "quick_screen"
+                        and not transition.get("reason_code")):
+                    _bump_kv_write_generation()
+                    summary["revived"] += 1
+            elif workflow_id:
+                with get_db_immediate() as writer:
+                    reset = _reset_stale_workflow(writer, strategy_id, workflow_id, stage, "reset")
+                if reset:
+                    _bump_kv_write_generation()
+                    summary["reset"] += 1
         except Exception:
             log.exception("Engine re-baseline: failed to re-queue strategy %s", strategy_id)
 

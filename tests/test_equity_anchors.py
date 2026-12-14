@@ -209,6 +209,7 @@ def test_rebaseline_does_not_touch_halt_flags(forven_db):
 def daemon_books(monkeypatch):
     import forven.daemon as daemon
 
+    monkeypatch.setattr("forven.exchange.hyperliquid._configured_main_wallet", lambda: "0x" + "a" * 40)
     monkeypatch.setattr(daemon, "_BOOK_EQUITY_CACHE", {})
     monkeypatch.setattr(daemon, "_LAST_BOOKS_ENABLED", False)
     monkeypatch.setattr(daemon, "_BOOKS_DISABLED_STREAK", 0)

@@ -1,4 +1,11 @@
 <script lang="ts">
+	import { accountPolicy } from '$lib/utils/tradingDesk/gates';
+	import { getForvenDashboard, getForvenRisk, getSettings } from '$lib/api/forven';
+	import { forvenDashboard } from '$lib/stores/forven';
+	import { exchangeLabel, liveNetwork } from '$lib/utils/liveDashboard';
+	$: network = liveNetwork($forvenDashboard);
+	$: exchange = exchangeLabel(network);
+
 	function ruleSummary(b: { bot_type?: string | null; rule_params?: Record<string, any> | null }): string {
 		const p = b.rule_params || {};
 		if (b.bot_type === 'grid')
@@ -340,46 +347,91 @@
 	let confirmGoPaper = false;
 	let modeBusy = false;
 	let liveGate: BotLiveGate | null = null;
+	let reviewId = 0;
+	let reviewBot = '';
+	let reviewNetwork: ReturnType<typeof liveNetwork> = null;
+
+	function closeGoLiveDrawer() {
+		reviewId++;
+		goLiveOpen = false;
+		goLiveConfirm = '';
+		goLiveCeiling = null;
+		goLiveWallet = '';
+		liveGate = null;
+	}
+
+	$: if (goLiveOpen && (botId !== reviewBot || network !== reviewNetwork || isRunning || isLiveMode)) {
+		closeGoLiveDrawer();
+	}
 
 	async function openGoLiveDrawer() {
-		goLiveOpen = !goLiveOpen;
-		if (!goLiveOpen) return;
+		if (goLiveOpen) return closeGoLiveDrawer();
+		if (!botId || !network) {
+			addToast('Check the exchange network before arming a bot.', 'error');
+			return;
+		}
+		const id = ++reviewId;
+		reviewBot = botId;
+		reviewNetwork = network;
+		goLiveOpen = true;
 		liveGate = null;
-		if (botId) getBotLiveGate(botId).then((g) => (liveGate = g)).catch(() => (liveGate = null));
+		getBotLiveGate(botId).then(gate => {
+			if (id === reviewId) liveGate = gate;
+		}).catch(() => {
+			if (id === reviewId) addToast('Could not verify the bot checks.', 'error');
+		});
 		walletOptionsLoading = true;
 		walletOptionsError = null;
 		try {
 			// light=true: labels only, no exchange round-trips — the select must
 			// populate instantly and never hang on a slow balance read.
 			const snapshot = await listWallets(true);
+			if (id !== reviewId) return;
 			walletOptions = snapshot.registered.map((w) => w.label);
 			// Preselect the bot's previously armed wallet if it still exists.
 			const prev = bot?.live_wallet ?? '';
 			goLiveWallet = prev && walletOptions.includes(prev) ? prev : '';
 		} catch (e: any) {
+			if (id !== reviewId) return;
 			walletOptions = [];
 			walletOptionsError = String(e.message || e);
 		} finally {
-			walletOptionsLoading = false;
+			if (id === reviewId) walletOptionsLoading = false;
 		}
 	}
 
 	async function handleGoLive() {
-		if (!botId || modeBusy) return;
+		if (!botId || modeBusy || !goLiveOpen || !network || !liveGate?.passed || walletOptionsLoading
+			|| walletOptionsError || !goLiveCeiling || goLiveCeiling <= 0 || !Number.isFinite(goLiveCeiling)
+			|| goLiveConfirm.trim().toUpperCase() !== 'GO LIVE' || bot?.stop_loss_pct == null) return;
+		const id = reviewId;
+		const target = botId;
+		const ceiling = goLiveCeiling;
+		const wallet = goLiveWallet;
+		const expected = network;
+		const phrase = goLiveConfirm.trim();
 		modeBusy = true;
 		try {
-			bot = await goLiveBot(
-				botId,
-				goLiveConfirm.trim(),
-				goLiveCeiling ?? 0,
-				goLiveWallet || null
-			);
-			addToast('Bot armed for LIVE execution', 'success');
-			goLiveOpen = false;
-			goLiveConfirm = '';
-			goLiveCeiling = null;
+			const [dashboard, risk, gate, settings] = await Promise.all([
+				getForvenDashboard(), getForvenRisk(), getBotLiveGate(target),
+				expected === 'mainnet' ? getSettings() : Promise.resolve(null)
+			]);
+			if (id !== reviewId || !goLiveOpen) return;
+			if (botId !== target || network !== expected || liveNetwork(dashboard) !== expected
+				|| (expected === 'mainnet' && settings?.mainnet_armed !== true)
+				|| !gate.passed || accountPolicy(dashboard, risk) !== true || isRunning || isLiveMode
+				|| goLiveCeiling !== ceiling || goLiveWallet !== wallet || goLiveConfirm.trim() !== phrase) {
+				closeGoLiveDrawer();
+				throw new Error('The account or bot checks changed. Review the settings and confirm again.');
+			}
+			const updated = await goLiveBot(target, phrase, ceiling, wallet || null);
+			if (id !== reviewId || botId !== target) return;
+			bot = updated;
+			addToast('Bot armed · ' + exchangeLabel(expected), 'success');
+			closeGoLiveDrawer();
 			await load();
 		} catch (e: any) {
+			goLiveConfirm = '';
 			addToast(`Go live failed: ${e.message}`, 'error');
 		} finally {
 			modeBusy = false;
@@ -579,6 +631,7 @@
 	});
 
 	onDestroy(() => {
+		reviewId++;
 		realtime?.stop();
 	});
 </script>
@@ -591,7 +644,7 @@
 	{#if loading}
 		<div class="py-20 text-center font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Loading…</div>
 	{:else if error || !bot}
-		<div class="py-20 text-center text-sm text-red-400">{error || 'Bot not found'}</div>
+		<div class="py-20 text-center text-sm text-red-400">{error || 'Bot not found'}<a href="/bot-factory" class="block mt-3 text-sc-ink underline">Back to bots</a></div>
 	{:else}
 		<!-- Header -->
 		<div class="mb-6 border-b border-sc-line pb-4">
@@ -689,7 +742,7 @@
 		{#if confirmStop && isLiveMode && liveOpenCount > 0}
 			<div class="mb-6 border border-red-900 bg-red-500/5 px-4 py-3 text-xs text-red-400">
 				Stopping will close {liveOpenCount} open live position{liveOpenCount === 1 ? '' : 's'} on Hyperliquid
-				({bot.live_wallet || 'master'}) with reduce-only market order{liveOpenCount === 1 ? '' : 's'}. This is real and irreversible — confirm to proceed.
+				({bot.live_wallet || 'master'}) with reduce-only market order{liveOpenCount === 1 ? '' : 's'}. {exchange}. Closing cannot be undone.
 			</div>
 		{/if}
 
@@ -697,7 +750,7 @@
 			<div class="mb-6 border border-red-900 bg-red-500/5 p-4">
 				<h3 class="text-[13px] font-semibold text-red-400">Arm live execution</h3>
 				<p class="mt-2 text-xs leading-relaxed text-sc-ink2">
-					This bot will place <span class="font-bold text-red-400">real Hyperliquid orders</span> sized off its
+					This bot will place <span class="font-bold text-red-400">Hyperliquid orders ({exchange})</span> sized off its
 					allocated capital, admission-checked against the account's live risk budget (portfolio caps, correlation
 					gate, liquidity guard, kill switch) on every open. Every live order carries a protective stop from the bot's
 					stop-loss setting{bot.stop_loss_pct == null ? ' — set stop_loss_pct in the editor first' : ` (${bot.stop_loss_pct}%)`}.
@@ -756,12 +809,12 @@
 					</div>
 					<button
 						on:click={handleGoLive}
-						disabled={modeBusy || !liveGate?.passed || goLiveConfirm.trim().toUpperCase() !== 'GO LIVE' || !goLiveCeiling || goLiveCeiling <= 0 || bot.stop_loss_pct == null}
+						disabled={modeBusy || walletOptionsLoading || !!walletOptionsError || !network || !liveGate?.passed || goLiveConfirm.trim().toUpperCase() !== 'GO LIVE' || !goLiveCeiling || goLiveCeiling <= 0 || bot.stop_loss_pct == null}
 						class="terminal-button-danger text-[12px]"
 					>
 						{modeBusy ? 'Arming…' : 'Arm Live'}
 					</button>
-					<button on:click={() => (goLiveOpen = false)} class="terminal-button text-[12px]">Cancel</button>
+					<button on:click={closeGoLiveDrawer} class="terminal-button text-[12px]">Cancel</button>
 				</div>
 				{#if bot.stop_loss_pct == null}
 					<p class="mt-2 text-[11px] text-yellow-500">Live mode requires a stop-loss % — set it in the editor before arming.</p>

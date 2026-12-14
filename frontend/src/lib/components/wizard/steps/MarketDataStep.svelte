@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
+	import { getManualBacktestDefaults } from '$lib/api/backtesting';
 	import { getCatalog, listJobs, startDownloads } from '$lib/api/dataManager';
 	import type { CatalogRow, DataJob, DownloadRequestItem } from '$lib/api/dataManagerTypes';
 
@@ -59,7 +60,7 @@
 	function emitStatus(): void {
 		onStatusChange?.({
 			datasetCount: totalSeries,
-			activeJobs: activeJobs.length,
+			activeJobs: jobs.filter(job => job.status === 'running' || job.status === 'queued').length,
 			starterStarted,
 		});
 	}
@@ -85,7 +86,7 @@
 		}
 		try {
 			const [catalog, jobList] = await Promise.all([
-				getCatalog({ stream: ['ohlcv'], limit: 100 }),
+				getCatalog({ stream: ['ohlcv'], state: ['fresh', 'late', 'breach', 'frozen'], limit: 100 }),
 				listJobs({ kind: ['download'], limit: 12 }),
 			]);
 			rows = catalog?.rows ?? [];
@@ -123,13 +124,16 @@
 		startError = null;
 		try {
 			const items: DownloadRequestItem[] = [];
+			const defaults = await getManualBacktestDefaults().catch(() => null);
+			const cutoff = Date.parse(defaults?.holdout_cutoff ?? '');
+			const heldDays = Number.isFinite(cutoff) ? Math.max(0, Math.ceil((Date.now() - cutoff) / 86400000)) : 0;
 			for (const symbol of selectedSymbols) {
 				for (const timeframe of STARTER_TIMEFRAMES) {
 					items.push({
 						symbol,
 						timeframe,
 						venue: 'canonical',
-						history: { mode: 'days', days: STARTER_DAYS },
+						history: { mode: 'days', days: STARTER_DAYS + heldDays + 1 },
 					});
 				}
 			}
@@ -139,7 +143,7 @@
 				const existingIds = new Set(created.map((j) => j.id));
 				jobs = [...created, ...jobs.filter((j) => !existingIds.has(j.id))];
 			}
-			starterStarted = true;
+			starterStarted = created.length > 0;
 			emitStatus();
 			ensurePolling();
 		} catch (err) {
@@ -229,7 +233,7 @@
 						</span>
 					</div>
 					<p class="text-xs text-sc-ink2 leading-relaxed">
-						Pick the coins you want to start researching. We’ll fetch 2 years of hourly &amp; 4-hour candles in the background so you can run backtests right away.
+						Pick the coins you want to start researching. We’ll request two years of hourly &amp; 4-hour candles plus the reserved holdout period. Wait for the download before testing.
 					</p>
 				</div>
 

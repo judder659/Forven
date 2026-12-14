@@ -36,7 +36,8 @@
 	}
 
 	function openAgents() {
-		goto('/agents');
+		const back = window.location.pathname + window.location.search + window.location.hash;
+		goto('/agents?tab=providers&from=' + encodeURIComponent(back));
 	}
 
 	onMount(() => {
@@ -63,7 +64,7 @@
 
 {#if visible}
 	<div
-		class="border-b border-yellow-900 bg-yellow-500/5 text-yellow-400 px-4 py-2 flex items-center justify-between gap-3"
+		class="border-b border-yellow-900 bg-yellow-500/5 text-yellow-400 px-4 py-2 flex flex-wrap items-center justify-between gap-3"
 		role="status"
 	>
 		<div class="flex items-center gap-3 min-w-0">
@@ -74,7 +75,8 @@
 				<span class="font-bold">{warnings.length} agent{warnings.length === 1 ? '' : 's'}</span>
 				use provider <span class="font-semibold">{providerList}</span> with no credentials{#if fallback}, so
 				tasks fall back to <span class="font-semibold">{fallback}</span>{/if}. Set each agent's model
-				in Settings → Agents, or add the provider's API key.
+				in Agents → Setup, or connect a provider. You can run manual backtests without AI.
+				<details><summary class="cursor-pointer">Affected agents</summary>{warnings.map(w => w.agent_id).join(', ')}</details>
 			</div>
 		</div>
 		<div class="flex items-center gap-2 shrink-0">
@@ -83,7 +85,7 @@
 				class="rounded-md text-[11px] border border-yellow-900 text-yellow-400 px-2.5 py-1 hover:bg-yellow-500/10 transition-colors"
 				on:click={openAgents}
 			>
-				Open Agents
+				Connect provider
 			</button>
 			<button
 				type="button"

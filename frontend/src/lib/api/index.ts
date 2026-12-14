@@ -164,6 +164,7 @@ export {
 	cancelJob,
 	getResults,
 	getResultsCount,
+	getResultsPage,
 	getResult,
 	getResultChartContext,
 	deleteResult,

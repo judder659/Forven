@@ -6,6 +6,7 @@
 	 */
 	import type { ForvenDashboardResponse, ForvenRiskStatus } from '$lib/api';
 	import type { LiveFleet } from '$lib/api/dashboard';
+	import { exchangeEquity } from '$lib/utils/tradingDesk/gates';
 	import { finite, formatPct, formatUsd, meterTone, pnlTone } from '$lib/utils/liveDashboard';
 
 	export let dashboard: ForvenDashboardResponse | null = null;
@@ -13,8 +14,9 @@
 	export let fleet: LiveFleet | null = null;
 
 	$: account = dashboard?.account ?? {};
-	$: equity = finite(account.accountValue);
-	$: realBalance = equity !== null && equity > 0 && String(account.source ?? '').toLowerCase() !== 'paper';
+	export let now = Date.now();
+	$: equity = exchangeEquity(dashboard, now);
+	$: realBalance = equity !== null;
 	$: budget = risk?.portfolio_budget_live ?? null;
 	$: books = Object.entries(budget?.per_book ?? {})
 		.map(([label, book]) => ({ label, equity: finite(book.equity_usd) }))
@@ -47,7 +49,7 @@
 
 <div class="grid grid-cols-2 gap-2 lg:grid-cols-5" data-testid="account-tiles">
 	<div class="rounded-md border border-sc-line bg-sc-panel px-3 py-2">
-		<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Live equity</div>
+		<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Exchange equity</div>
 		<div class="mt-1 font-mono text-lg font-bold text-sc-ink">
 			{realBalance ? formatUsd(equity) : 'Unavailable'}
 		</div>

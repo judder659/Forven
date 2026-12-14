@@ -4,6 +4,7 @@
 	import { formatUsd, pnlTone } from '$lib/utils/liveDashboard';
 
 	export let paper: PaperSummary | null = null;
+	export let hasFunnel = true;
 	export let funnel: DashboardFunnelStage[] = [];
 	export let health: TaskHealth | null = null;
 	/** True when the last health check failed outright. */
@@ -38,13 +39,15 @@
 			<div class="mt-0.5 text-sc-ink3">—</div>
 		{/if}
 	</a>
-	<a href="/pipeline" class="rounded-md border border-sc-line bg-sc-panel px-3 py-2 hover:border-sc-line2">
+	<a href="/lab" class="rounded-md border border-sc-line bg-sc-panel px-3 py-2 hover:border-sc-line2">
 		<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Pipeline</div>
 		<div class="mt-0.5 text-sc-ink2">
+			{#if !hasFunnel}Awaiting pipeline data{:else}
 			{#each pipeline as bucket, index (bucket.label)}
 				{#if index > 0}<span class="mx-1 text-sc-ink3">→</span>{/if}<span class="text-sc-ink3">{bucket.label}</span>
 				<span class="font-mono">{bucket.count}</span>
 			{/each}
+			{/if}
 		</div>
 	</a>
 	<a href="/diagnostics" class="rounded-md border border-sc-line bg-sc-panel px-3 py-2 hover:border-sc-line2">

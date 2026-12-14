@@ -1,5 +1,20 @@
 <script lang="ts">
-	import { onDestroy, onMount } from 'svelte';
+	import { getForvenDashboard } from '$lib/api/forven';
+	import { forvenDashboard } from '$lib/stores/forven';
+	import { exchangeLabel, liveNetwork } from '$lib/utils/liveDashboard';
+	$: network = liveNetwork($forvenDashboard);
+	$: exchange = exchangeLabel(network);
+
+	import LeaveDraft from '$lib/components/ui/LeaveDraft.svelte';
+	let guard: LeaveDraft;
+	let baseline = '';
+	function snapshot() {
+		return JSON.stringify([buildConfig(), execMode, liveWallet, armCeiling, armConfirm]);
+	}
+	function changed() {
+		return !!baseline && baseline !== snapshot();
+	}
+	import { onDestroy, onMount, tick } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/stores';
 	import {
@@ -199,7 +214,7 @@
 	$: needsArming = execMode === 'live' && editExecutionMode !== 'live';
 	$: armReady =
 		!needsArming ||
-		(armConfirm.trim().toUpperCase() === 'GO LIVE' && !!armCeiling && armCeiling > 0);
+		(network !== null && armConfirm.trim().toUpperCase() === 'GO LIVE' && !!armCeiling && armCeiling > 0);
 
 	async function loadWalletOptions() {
 		try {
@@ -416,6 +431,10 @@
 		saving = true;
 		error = null;
 		try {
+			if (needsArming && (!network || liveNetwork(await getForvenDashboard()) !== network)) {
+				armConfirm = '';
+				throw new Error('Verify the exchange network and confirm again.');
+			}
 			const config = buildConfig();
 			let savedId = editId;
 			if (editId) {
@@ -439,6 +458,7 @@
 				}
 				addToast(editId ? 'Bot saved' : 'Bot created', 'success');
 			}
+			baseline = snapshot();
 			goto('/bot-factory');
 		} catch (e: any) {
 			error = e.message || 'Failed to save';
@@ -521,7 +541,9 @@
 		savingTemplate = true;
 		error = null;
 		try {
+			const draft = snapshot();
 			await createTemplate(trimmed, templateDesc.trim() || null, buildConfig());
+			if (!editId && execMode === 'paper' && !armConfirm && !armCeiling && !liveWallet) baseline = draft;
 			await loadTemplates();
 			addToast(`Template "${trimmed}" saved`, 'success');
 			templateFormOpen = false;
@@ -583,6 +605,7 @@
 		} catch (e: any) {
 			error = e.message;
 		} finally {
+			baseline = snapshot();
 			loading = false;
 		}
 	});
@@ -593,6 +616,7 @@
 </svelte:head>
 
 <div class="mx-auto max-w-6xl px-4 py-6">
+	<LeaveDraft bind:this={guard} {changed} save={() => { templateFormOpen = true; templateName = name; void tick().then(() => document.getElementById('tpl-name')?.focus()); }} />
 	<!-- Header -->
 	<div class="mb-6 flex items-end justify-between border-b border-sc-line pb-4">
 		<div>
@@ -652,7 +676,7 @@
 					{#each templates as template}
 						<div class="relative">
 							<button
-								on:click={() => { populateFromConfig(template.config_snapshot); name = template.name; showTemplateSelector = false; }}
+								on:click={() => guard.replaceDraft(() => { populateFromConfig(template.config_snapshot); name = template.name; showTemplateSelector = false; })}
 								class="rounded-md w-full border border-sc-line bg-sc-bg p-3 text-left transition-colors hover:border-sc-line2"
 							>
 								<div class="pr-8 text-sm font-bold text-sc-ink">{template.name}</div>
@@ -1011,21 +1035,21 @@
 									disabled={botType !== 'ai'}
 									title={botType !== 'ai' ? 'Grid, DCA and Signal-follower bots run on paper only for now' : ''}
 									class="rounded-md text-[12px] disabled:opacity-40 {execMode === 'live' ? 'border border-red-500 bg-red-500 px-3 py-1.5 font-medium text-sc-ink' : 'terminal-button-danger'}"
-								>Live</button>
+								>{network === 'testnet' ? 'Testnet' : 'Live'}</button>
 							</div>
 							{#if botType !== 'ai'}
 								<p class="mt-1.5 text-[11px] text-sc-ink3">Rule bots run on paper only for now.</p>
 							{:else if execMode === 'paper'}
-								<p class="mt-1.5 text-[11px] text-sc-ink3">Simulated fills against live market data — no real orders. {editExecutionMode === 'live' ? 'Saving will DISARM live execution (refused while real positions are open).' : ''}</p>
+								<p class="mt-1.5 text-[11px] text-sc-ink3">Simulated fills against live market data — no real orders. {editExecutionMode === 'live' ? 'Saving will DISARM live execution (refused while exchange positions are open).' : ''}</p>
 							{:else if editExecutionMode === 'live'}
-								<p class="mt-1.5 text-[11px] text-red-400">Armed LIVE — real Hyperliquid orders through the full risk gate stack.</p>
+								<p class="mt-1.5 text-[11px] text-red-400">Armed · {exchange}. Orders are subject to account risk checks.</p>
 							{/if}
 						</div>
 
 						{#if needsArming}
 							<div class="border border-red-900 bg-red-500/5 p-3">
 								<p class="text-[11px] leading-relaxed text-sc-ink2">
-									Going live places <span class="font-bold text-red-400">real Hyperliquid orders</span>, admission-checked against the
+									Going live places <span class="font-bold text-red-400">Hyperliquid orders ({exchange})</span>, admission-checked against the
 									account's live risk budget on every open. A stop-loss % is required (set it under Risk &amp; Sizing — this save can include it).
 								</p>
 								<div class="mt-3 flex flex-wrap items-end gap-3">

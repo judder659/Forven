@@ -106,7 +106,9 @@ def _get_futures_exchange() -> Any:
         if _futures_exchange is not None:
             return _futures_exchange
         try:
-            import ccxt  # type: ignore
+            from forven.preflight import load_ccxt
+
+            ccxt = load_ccxt()
             ex = ccxt.binanceusdm({"enableRateLimit": True, "timeout": 30000})
             _futures_exchange = ex
             return ex

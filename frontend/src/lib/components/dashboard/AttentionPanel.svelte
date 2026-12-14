@@ -1,4 +1,5 @@
 <script lang="ts">
+	export let incomplete = false;
 	/** Things the operator can act on, most severe first. */
 	import type { AttentionItem } from '$lib/utils/liveDashboard';
 
@@ -19,7 +20,7 @@
 		</h2>
 	</div>
 	{#if items.length === 0}
-		<div class="px-3 py-4 text-xs text-emerald-400">✓ Nothing needs you right now.</div>
+		<div class="px-3 py-4 text-xs text-emerald-400">{incomplete ? 'Some checks are unavailable.' : '✓ Nothing needs you right now.'}</div>
 	{:else}
 		<ul class="max-h-[260px] divide-y divide-sc-line overflow-y-auto">
 			{#each items as item (item.id)}

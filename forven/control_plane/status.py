@@ -1,3 +1,4 @@
+import math
 import os
 import sqlite3
 from contextlib import nullcontext
@@ -6,9 +7,9 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from forven import api_core as core
+from forven import __version__, api_core as core
 from forven.config import get_execution_mode
-from forven.db import _now, get_db, kv_get, kv_read_scope, kv_set
+from forven.db import _now, get_db, kv_get, kv_read_scope
 from forven.circuit_breaker import hl_account_breaker, hl_price_breaker, hl_trade_breaker
 from forven.exchange.risk import get_risk_status, is_trading_allowed
 from forven.runtime_health import compute_runtime_code_fingerprint, normalize_daemon_state
@@ -22,7 +23,7 @@ def root() -> dict[str, str]:
     """Root endpoint - returns service info."""
     return {
         "service": "Forven API",
-        "version": "1.0",
+        "version": __version__,
         "status": "running",
         "docs": "/docs",
     }
@@ -465,14 +466,29 @@ def _build_nav_indicators(
     }
 
 
+def _reported_flag(value: object) -> bool | None:
+    """An absent or malformed status flag must not clear an operator check."""
+    return value if isinstance(value, bool) else None
+
+
+def _reported_balance(value: object) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        amount = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return amount if math.isfinite(amount) and amount >= 0 else None
+
+
 def _extract_recovery_payload(daemon: dict[str, Any]) -> dict[str, object]:
     return {
-        "active": bool(daemon.get("recovery_active", False)),
+        "active": _reported_flag(daemon.get("recovery_active")),
         "status": str(daemon.get("recovery_status") or "idle"),
         "started_at": daemon.get("recovery_started_at"),
         "position_count": int(daemon.get("recovery_position_count", 0) or 0),
         "discrepancy_count": int(daemon.get("recovery_discrepancy_count", 0) or 0),
-        "requires_operator": bool(daemon.get("recovery_requires_operator", False)),
+        "requires_operator": _reported_flag(daemon.get("recovery_requires_operator")),
         "batch_id": daemon.get("recovery_batch_id"),
         "summary": str(daemon.get("recovery_summary") or "").strip(),
         "open_order_count": int(daemon.get("recovery_open_order_count", 0) or 0),
@@ -595,7 +611,7 @@ def get_dashboard(require_account_connection: bool = False) -> dict[str, object]
     sentiment = kv_get("sentiment", {})
     sim_state = kv_get("simulation_state", {})
     pause_state = get_system_pause_state()
-    paused = bool(pause_state.get("paused"))
+    paused = _reported_flag(pause_state.get("paused"))
     generation_paused = bool(pause_state.get("generation_paused"))
     recovery = _extract_recovery_payload(daemon)
 
@@ -622,21 +638,28 @@ def get_dashboard(require_account_connection: bool = False) -> dict[str, object]
     if not isinstance(daemon_account, dict):
         daemon_account = {}
 
-    account_value = core._coerce_float(daemon_account.get("accountValue"), 0.0) or 0.0
-    if account_value <= 0:
-        account_value = core._coerce_float(daemon.get("account_equity"), 0.0) or 0.0
-    if account_value <= 0:
-        account_value = core._coerce_float(daily_risk.get("current_equity"), 0.0) or 0.0
-    if account_value <= 0:
-        account_value = reconstructed_equity
-    if account_value <= 0:
-        account_value = core._coerce_float(daily_risk.get("start_equity"), 0.0) or 0.0
+    # An observed zero is a balance. Never turn it into a previous balance or
+    # the paper starting amount. Estimated values must lose the exchange stamp.
+    from forven.api_domains.trading import current_account_scope
 
-    total_margin_used = core._coerce_float(daemon_account.get("totalMarginUsed"), 0.0) or 0.0
-    withdrawable = core._coerce_float(daemon_account.get("withdrawable"), 0.0) or 0.0
-    account_network = str(daemon_account.get("network") or recovery.get("network") or "").strip() or None
+    scope = daemon_account.get("account_scope")
+    degraded = daemon_account.get("degraded", False) is not False
+    observed = _reported_balance(daemon_account.get("accountValue"))
+    account_value = observed
     account_source = str(daemon_account.get("source") or "").strip() or None
-    account_synced_at = daemon_account.get("synced_at") or daemon.get("account_equity_synced_at")
+    account_synced_at = daemon_account.get("synced_at")
+    if observed is None:
+        account_value = next((
+            value for raw in (daemon.get("account_equity"), daily_risk.get("current_equity"),
+                              reconstructed_equity, daily_risk.get("start_equity"))
+            if (value := _reported_balance(raw)) is not None and value > 0
+        ), 0.0)
+        account_source = "estimated" if account_value else None
+        account_synced_at = None
+
+    total_margin_used = _reported_balance(daemon_account.get("totalMarginUsed"))
+    withdrawable = _reported_balance(daemon_account.get("withdrawable"))
+    account_network = str(daemon_account.get("network") or "").strip() or None
     should_fetch_live_account = strict_hyperliquid_account or (
         not daemon_account and account_value <= 0
     )
@@ -651,71 +674,49 @@ def get_dashboard(require_account_connection: bool = False) -> dict[str, object]
             from forven.daemon import _book_aware_account_value
 
             resolved_testnet = _resolve_exchange_testnet()
+            requested_at = _now()
             live_account = _book_aware_account_value(testnet=resolved_testnet)
-            if live_account is None and strict_hyperliquid_account:
-                raise HTTPException(
-                    status_code=503,
-                    detail="HyperLiquid wallet balance unavailable (degraded reads)",
-                )
-            if (
-                strict_hyperliquid_account
-                and isinstance(live_account, dict)
-                and str(live_account.get("source") or "") == "paper"
-            ):
-                raise HTTPException(
-                    status_code=503,
-                    detail="HyperLiquid credentials unavailable — no live wallet balance",
-                )
-            if isinstance(live_account, dict):
-                live_equity_raw = live_account.get("accountValue")
-                try:
-                    live_equity = float(live_equity_raw)
-                except Exception:
-                    live_equity = None
-                if live_equity is not None and live_equity >= 0:
-                    account_value = live_equity
-                    daemon = dict(daemon)
-                    daemon["account_equity"] = live_equity
-                    daemon["account_equity_synced_at"] = _now()
-                    daemon["exchange_account"] = {
-                        "accountValue": live_equity,
-                        "totalMarginUsed": core._coerce_float(live_account.get("totalMarginUsed"), 0.0) or 0.0,
-                        "totalNtlPos": core._coerce_float(live_account.get("totalNtlPos"), 0.0) or 0.0,
-                        "withdrawable": core._coerce_float(
-                            live_account.get("withdrawable", live_account.get("totalRawUsd")),
-                            0.0,
-                        ) or 0.0,
-                        "source": str(live_account.get("source") or "exchange"),
-                        "network": "testnet" if resolved_testnet else "mainnet",
-                        "synced_at": daemon["account_equity_synced_at"],
-                    }
-                    kv_set("daemon_state", daemon)
-                    daemon_account = daemon["exchange_account"]
-                    account_network = daemon_account.get("network")
-                    account_source = str(daemon_account.get("source") or "").strip() or None
-                    account_synced_at = daemon_account.get("synced_at")
-                elif strict_hyperliquid_account:
-                    raise HTTPException(
-                        status_code=503,
-                        detail="HyperLiquid returned an invalid account balance payload",
-                    )
-                total_margin_used = core._coerce_float(live_account.get("totalMarginUsed"), 0.0) or 0.0
-                withdrawable = core._coerce_float(
-                    live_account.get("withdrawable", live_account.get("totalRawUsd")),
-                    0.0,
-                ) or 0.0
+            if (not isinstance(live_account, dict) or live_account.get("degraded", False) is not False
+                    or resolved_testnet != _resolve_exchange_testnet()):
+                raise ValueError("Missing account snapshot")
+            live_equity = _reported_balance(live_account.get("accountValue"))
+            if live_equity is None or (strict_hyperliquid_account and live_account.get("source") == "paper"):
+                raise ValueError("No verified account value")
+            # The daemon owns its state. Writing back the snapshot captured
+            # before this request can undo recovery and erase newer book data.
+            scope = live_account.get("account_scope")
+            if scope and scope != current_account_scope():
+                raise ValueError("Account changed during read")
+            observed = account_value = live_equity
+            account_network = "testnet" if resolved_testnet else "mainnet"
+            account_source = str(live_account.get("source") or "").strip() or None
+            degraded = False
+            account_synced_at = requested_at
+            total_margin_used = _reported_balance(live_account.get("totalMarginUsed"))
+            withdrawable = _reported_balance(live_account.get("withdrawable", live_account.get("totalRawUsd")))
         except Exception as exc:
             if strict_hyperliquid_account:
                 raise HTTPException(
                     status_code=503,
-                    detail=f"Unable to fetch HyperLiquid wallet balance: {exc}",
-                ) from exc
-            core.log.debug("Dashboard account fallback failed: %s", exc)
+                    detail="Unable to fetch HyperLiquid wallet balance. Check the account connection and try again.",
+                ) from None
+            core.log.debug("Dashboard account fallback failed (%s)", type(exc).__name__)
 
-    if account_value <= 0 and str(mode).strip().lower() == "paper" and not strict_hyperliquid_account:
+    if observed is None and account_value <= 0 and str(mode).strip().lower() == "paper" and not strict_hyperliquid_account:
         account_value = default_initial_capital
+        account_source = "paper"
+
+    if scope and scope != current_account_scope():
+        # A different wallet's balance is not even an estimate for this one.
+        degraded = True
+        scope = account_network = account_value = None
+    if degraded:
+        account_source = "estimated"
+        account_synced_at = total_margin_used = withdrawable = None
 
     account = {
+        **({"account_scope": scope} if scope else {}),
+        "degraded": degraded,
         "accountValue": account_value,
         "totalMarginUsed": total_margin_used,
         "withdrawable": withdrawable,
@@ -732,7 +733,7 @@ def get_dashboard(require_account_connection: bool = False) -> dict[str, object]
         live_armed = count_live_armed()
     except Exception as exc:
         core.log.debug("Dashboard live-armed count failed: %s", exc)
-        live_armed = {"strategies": 0, "bots": 0}
+        live_armed = {"strategies": None, "bots": None}
 
     return {
         "execution_mode": mode,
@@ -756,10 +757,10 @@ def get_dashboard(require_account_connection: bool = False) -> dict[str, object]
         "started_at": daemon.get("started_at"),
         "last_scan": daemon.get("last_scan"),
         "risk": {
-            "kill_switch_active": risk_state.get("kill_switch_active", False),
-            "daily_loss_halt": risk_state.get("daily_loss_halt", False),
+            "kill_switch_active": _reported_flag(risk_state.get("kill_switch_active")),
+            "daily_loss_halt": _reported_flag(risk_state.get("daily_loss_halt")),
             "high_water_mark": hwm,
-            "drawdown_pct": drawdown,
+            "drawdown_pct": drawdown if has_drawdown_snapshot else None,
         },
         "circuit_breakers": {
             "hl_price": hl_price_breaker.state.value,

@@ -8,8 +8,7 @@
 # gate actually tested. Ceilings are loose on purpose (next major only), so
 # routine patch/minor upgrades still flow.
 beautifulsoup4>=4.12
-ccxt>=4.5.0,<5
-chromadb>=0.5
+ccxt>=4.5.42,<4.5.43
 click>=8.0
 croniter>=2.0
 cryptography>=41.0
@@ -24,7 +23,6 @@ hyperliquid-python-sdk>=0.22.0,<1
 # Forven uses mcp.server.fastmcp, which was removed in MCP 2.x.
 mcp>=1.0,<2
 numpy>=1.26,<2.6
-orjson>=3.9,<4
 packaging>=23.0
 pandas>=2.2,<3.2
 psutil>=5.9
@@ -47,12 +45,8 @@ scikit-learn>=1.5,<1.10
 scipy>=1.11,<1.19
 slowapi>=0.1.9,<1
 trafilatura>=2.0
-# Pinned explicitly: dateparser (pulled in by trafilatura) needs tzlocal at
-# import time. The unpinned transitive resolution first DROPPED it, and the
-# latest release (tzlocal 5.4.2) installs but fails to import in CI — breaking
-# `pytest --collect-only`. Pin to the last known-good version (5.4, which the
-# last-green CI run used) so collection stays deterministic.
-tzlocal==5.4
+# Match the tested runtime. Skip 5.4.2, which breaks dateparser at import.
+tzlocal==5.4.5
 uvicorn>=0.30.0,<1
 websockets>=13.0,<17
 yfinance>=0.2

@@ -42,6 +42,7 @@ export function buildAttention(input: {
 			items.push({ id: 'trading', severity: 'fail', title: 'Trading is blocked', body: dashboard.trading_reason || 'A trading gate is closed.' });
 		}
 		for (const gate of blockingGates(dashboard)) {
+			if (gate.clear === null) continue;
 			items.push({ id: `gate-${gate.key}`, severity: 'fail', title: `${gate.name}: ${gate.value}`, body: 'New live entries are refused until this clears.' });
 		}
 		const stopsMissing = risk?.portfolio_budget_live?.stops_missing ?? 0;

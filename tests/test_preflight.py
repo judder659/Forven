@@ -53,3 +53,31 @@ def test_real_environment_satisfies_declared_dependencies():
     # This is the regression guard: if a pyproject dep's distribution name can't be
     # resolved (or a real dep goes missing), this fails loudly at CI time.
     assert preflight.check_dependencies() == []
+
+
+def test_leftover_json_module_blocks_launch_and_market_client(tmp_path, monkeypatch):
+    import sys
+    import pytest
+
+    # A loose module in an old environment need not have distribution metadata.
+    (tmp_path / "orjson.py").write_text("raise AssertionError('must not load')", encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, "orjson", raising=False)
+    assert any("orjson" in message for message in preflight.check_dependencies())
+    with pytest.raises(RuntimeError, match="orjson"):
+        preflight.load_ccxt()
+    assert "orjson" not in sys.modules
+
+
+def test_orphan_json_distribution_is_reported(monkeypatch):
+    monkeypatch.setattr(preflight, "_declared_requirements", lambda: [])
+    monkeypatch.setattr(preflight, "_installed_version", lambda name: "3.11.7" if name == "orjson" else None)
+    assert any("orjson" in message for message in preflight.check_dependencies())
+
+
+def test_ccxt_uses_standard_json():
+    from ccxt.base.exchange import orjson
+
+    assert orjson is None
+    client = preflight.load_ccxt().binance()
+    assert client.parse_json('{"symbol":"BTC/USDT"}') == {"symbol": "BTC/USDT"}

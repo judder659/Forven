@@ -163,3 +163,30 @@ def test_promotion_not_blocked_for_pre_feature_metrics(forven_db, monkeypatch):
     )
     _, reason = policy.evaluate_promotion("S1", "quick_screen", "gauntlet")
     assert "Funding data incomplete" not in reason
+
+
+@pytest.mark.parametrize("freq,hours", [("15min", 0.25), ("1h", 1.0), ("4h", 4.0), ("8h", 8.0)])
+@pytest.mark.parametrize("rates,start,held,observed,expected", [
+    ([0.001, 0.0, -0.0002], 0, 3, 0.0008, True),
+    ([0.001, 0.0], 0, 3, 0.001, False),
+    ([0.001], 1, 1, 0.0, False),
+    ([0.001, 0.2], -1, 2, 0.001, False),
+    ([0.001], 1, 0, 0.0, True),
+    ([0.001, np.inf, -0.0002], 0, 3, 0.0008, False),
+    ([0.001, -np.inf, 0.0002], 0, 3, 0.0012, False),
+    ([0.001, np.nan, 0.0002], 0, 3, 0.0012, False),
+])
+def test_only_fully_observed_holds_count_as_complete(
+    freq: str, hours: float, rates: list[float], start: int, held: int, observed: float, expected: bool,
+) -> None:
+    from forven.strategies import execution_kernel as kernel
+
+    frame = _funding_df(rates, freq=freq)
+    timeframe = "15m" if freq == "15min" else freq
+    context = bt._build_funding_context(frame, 2.0, timeframe)
+    gross, complete = kernel._accrue_funding_gross(context, "long", start, start + held, 2.0)
+    trade = {"entry_bar": start, "bars_held": held, "direction": "long", "pnl_pct": 0.10}
+    out, all_complete = bt._apply_funding_to_trades([trade], frame, 2.0, timeframe)
+    assert (complete, all_complete, out[0]["funding_complete"]) == (expected,) * 3
+    assert gross == pytest.approx(-2 * hours * observed)
+    assert out[0]["pnl_pct"] == pytest.approx(0.10 + gross)

@@ -17,6 +17,8 @@ in-app updater shows (see ``forven.self_update.parse_release_notes``)::
 Weekly releases bump the minor version and only tag a commit that passed both
 the normal CI and the nightly Windows full suite. Hotfixes bump the patch
 version and need only the normal CI.
+For a read-only major rehearsal, use --kind major --dry-run --candidate SHA
+with a full commit ID. This uses local tags and committed release notes.
 
 Notes come from, in order: a hand-written ``docs/release-notes/vX.Y.Z.md``;
 notes an AI model writes from the merged PRs when RELEASE_NOTES_API_KEY is set
@@ -99,6 +101,8 @@ def parse_version(tag: str) -> tuple[int, int, int] | None:
 
 def next_version(last: tuple[int, int, int] | None, kind: str) -> str:
     """Weekly releases bump the minor version, hotfixes the patch."""
+    if kind == "major":
+        return f"{last[0] + 1 if last else 1}.0.0"
     if last is None:
         return "0.2.0"
     major, minor, patch = last
@@ -372,12 +376,70 @@ def post_discord(webhook: str, payload: dict[str, Any]) -> None:
     urllib.request.urlopen(request, timeout=30).close()
 
 
+def preview_major(sha: str) -> int:
+    """Read-only rehearsal. Never fall back to a different green revision."""
+    if git("rev-parse", "HEAD") != sha:
+        print("HOLD — check out the specified candidate first.")
+        return 1
+    previous = last_release()
+    if not previous:
+        print("HOLD — no previous release tag available.")
+        return 1
+    previous_sha = git("rev-parse", f"{previous[0]}^{{commit}}")
+    if previous_sha == sha or not is_ancestor(previous_sha, sha):
+        print("HOLD — candidate must follow the latest local release tag.")
+        return 1
+    version = next_version(previous[1], "major")
+    path = f"docs/release-notes/v{version}.md"
+    try:
+        notes = parse_notes_file(git("show", f"{sha}:{path}"))
+    except subprocess.CalledProcessError:
+        print(f"HOLD — missing {path} at the specified commit.")
+        return 1
+    if not all(notes.values()):
+        print(f"HOLD — complete all sections of {path}.")
+        return 1
+    print(f"Preview only — {sha} after {previous[0]}")
+    print(tag_message(version, notes, False))
+    if not all(os.getenv(key) for key in ("GITHUB_REPOSITORY", "GITHUB_TOKEN")):
+        print("HOLD — offline preview. CI and Windows results are unverified.")
+        return 1
+    try:
+        if github("/commits/main").get("sha") != sha:
+            print("HOLD — candidate differs from current main.")
+            return 1
+        for workflow, events in ((CI_WORKFLOW, ("push",)), (WINDOWS_WORKFLOW, ("schedule", "workflow_dispatch"))):
+            query = f"?branch=main&head_sha={sha}"
+            if workflow == CI_WORKFLOW:
+                query += "&event=push"
+            # Look at the newest run, including pending or failed reruns.
+            runs = github(f"/actions/workflows/{workflow}/runs{query}&per_page=1").get("workflow_runs") or []
+            latest = runs[0] if runs else {}
+            if not (latest.get("head_sha") == sha and latest.get("head_branch") == "main"
+                    and latest.get("event") in events and latest.get("status") == "completed"
+                    and latest.get("conclusion") == "success"):
+                print(f"HOLD — no current passing {workflow} result for this revision.")
+                return 1
+    except (OSError, ValueError, AttributeError, TypeError, KeyError):
+        print("HOLD — could not verify the release checks.")
+        return 1
+    print("CI and Windows passed for this preview. No publication was attempted.")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--kind", choices=("weekly", "hotfix"), default="weekly")
+    parser.add_argument("--kind", choices=("weekly", "hotfix", "major"), default="weekly")
     parser.add_argument("--urgent", action="store_true", help="Mark the release urgent (hotfixes)")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--candidate", help="Full commit ID for a major rehearsal")
     args = parser.parse_args(argv)
+    if args.kind == "major":
+        if not args.dry_run or args.urgent or not re.fullmatch(r"[0-9a-f]{40}", args.candidate or ""):
+            parser.error("major requires --dry-run --candidate <full SHA> and disallows --urgent")
+        return preview_major(args.candidate)
+    if args.candidate is not None:
+        parser.error("--candidate is only available for a major rehearsal")
 
     git("fetch", "--quiet", "--tags", "origin", "main")
     previous = last_release()

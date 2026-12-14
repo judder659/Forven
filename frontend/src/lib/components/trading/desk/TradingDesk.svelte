@@ -9,6 +9,7 @@
 	 * Every order goes through a confirmation; the backend re-checks every limit.
 	 */
 	import { onDestroy, onMount } from 'svelte';
+	import { goto } from '$app/navigation';
 	import { page } from '$app/stores';
 	import {
 		adjustPaperStopLoss,
@@ -41,9 +42,10 @@
 	import { setPageContext } from '$lib/stores/pageContext';
 	import { buildAttention, type SideTab } from '$lib/utils/tradingDesk/attention';
 	import { cap1, fmtPct, fmtPx, fmtQty, fmtUsd, num, parseTs } from '$lib/utils/tradingDesk/format';
-	import { blockingGates } from '$lib/utils/tradingDesk/gates';
+	import { exchangeLabel, liveNetwork } from '$lib/utils/liveDashboard';
+	import { accountPolicy, blockingGates, deskReviewScope, exchangeEquity, orderLimits, walletMargin } from '$lib/utils/tradingDesk/gates';
 	import { legAsset } from '$lib/utils/tradingDesk/position';
-	import { buildRows, livePrice, sortRows, statsByStrategy, type RailFilter } from '$lib/utils/tradingDesk/rows';
+	import { buildRows, livePrice, sortRows, statsByStrategy, type DeskRow, type RailFilter } from '$lib/utils/tradingDesk/rows';
 	import DeskAccountStrip from './DeskAccountStrip.svelte';
 	import DeskArchivedPanel from './DeskArchivedPanel.svelte';
 	import DeskAttention from './DeskAttention.svelte';
@@ -62,7 +64,6 @@
 	import DeskSlots from './DeskSlots.svelte';
 
 	export let mode: DeskMode;
-	export let dashboard: ForvenDashboardResponse | null = null;
 
 	const STORAGE_KEY = mode === 'live' ? 'forven.live.selectedSessionId' : 'forven.paper.selectedSessionId';
 	const SIDE_TABS: Array<[SideTab, string]> = [['position', 'Position'], ['why', 'Why'], ['expect', 'Performance'], ['details', 'Details']];
@@ -87,20 +88,31 @@
 	let loadError: string | null = null;
 	let actionError: string | null = null;
 	let actionNotice: string | null = null;
-	let selectedId: string | null = null;
+	let chosenId: string | null = null;
 	let railFilter: RailFilter = 'all';
 	let sideTab: SideTab = 'position';
 	let blotTab: BlotTab = 'fills';
 	let blotScope: BlotScope = 'all';
 	let busy = false;
-	let confirmSpec: ConfirmSpec | null = null;
+	let confirmSpec: (ConfirmSpec & { target: string; increasesExposure?: boolean }) | null = null;
 	let confirmBusy = false;
 	let clock = Date.now();
 	let rowsNow = Date.now();
 	let prices: Record<string, number> = {};
 	let chartAtr: number | null = null;
 	let chartRefresh = 0;
-	let preselect: string | null = null;
+	let sessionRequest = 0;
+	let sessionsAt = 0;
+	let fleetSeq = 0;
+	let statusAt = 0;
+	let statusSeq = 0;
+	let fleetFailed = false;
+	let lastFleetAt = 0;
+	let verifiedDashboard: ForvenDashboardResponse | null = null;
+	let verifiedRisk: Awaited<ReturnType<typeof getForvenRisk>> | null = null;
+	let confirmNetwork: string | null = null;
+	let confirmScope = '';
+	let confirmBudget = '';
 	let fleetAttempted = false;
 	let initialPicked = false;
 	let stopTimers: Array<() => void> = [];
@@ -108,11 +120,27 @@
 	let eventTimer: ReturnType<typeof setTimeout> | null = null;
 	let unsubscribePrices: (() => void) | null = null;
 
-	$: dash = $forvenDashboard ?? dashboard;
-	$: risk = $forvenRisk;
+	$: fresh = statusAt > 0 && clock - statusAt < 45_000;
+	$: dash = mode === 'paper' ? $forvenDashboard : fresh ? verifiedDashboard : null;
+	$: risk = mode === 'paper' ? $forvenRisk : fresh ? verifiedRisk : null;
+	$: network = liveNetwork(dash);
+	$: networkLabel = exchangeLabel(network);
+	$: sessionStale = sessionsLoaded && clock - sessionsAt >= 45_000;
+	$: unavailable = !!loadError || sessionStale || !sessionsLoaded ||
+		(mode === 'live' && (!network || !risk || !dash));
 	$: statsMap = statsByStrategy(fills);
 	$: rows = sortRows(buildRows({ mode, sessions, fleet, stats: statsMap, prices, sliceUsd, now: rowsNow }));
-	$: selected = rows.find((row) => row.session.id === selectedId) ?? null;
+	// A link is an identity constraint on every refresh, including same-route navigation.
+	// Never resolve duplicates by the changing scorecard order or by a display name.
+	$: requested = linkTarget($page.url);
+	$: if (requested !== null) archivedDetail = null;
+	$: matches = !requested ? [] : rows.filter(({ session, sid }) =>
+		session.id === requested || (sid === requested && (session.strategy_id || session.id.startsWith('compat:strategy:')))
+	);
+	$: selected = requested === null
+		? rows.find((row) => row.session.id === chosenId) ?? null
+		: matches.length === 1 ? matches[0] : null;
+	$: selectedId = selected?.session.id ?? null;
 	$: selectedSid = selected?.sid ?? null;
 	$: expectations = Object.fromEntries(rows.map((row) => [row.sid, row.expectation]));
 	$: sessionBlocks = Object.fromEntries(
@@ -136,20 +164,24 @@
 	$: budget = risk?.portfolio_budget_live ?? null;
 	$: sliceUsd = num(budget?.capital_slice?.slice_usd);
 	$: profile = (selected?.session.decision_params ?? selected?.session.params ?? {}).execution_profile as Record<string, unknown> | undefined;
-	$: ticketEquity = mode === 'live' ? num(dash?.account?.accountValue) : num(selected?.session.capital);
-	$: ticketLimits = mode === 'live' && budget
-		? {
-			perTradeRiskPct: num(budget.limits_pct?.live_hard_max_per_trade_risk_pct) ?? 2,
-			orderNotionalPct: num(budget.limits_pct?.live_hard_max_order_notional_pct) ?? 100,
-			openRiskUsed: num(budget.total_open_risk_usd) ?? 0,
-			openRiskLimit: num(budget.total_open_risk_limit_usd),
-		}
-		: undefined;
+	$: ticketEquity = mode === 'live' ? exchangeEquity(dash, clock) : num(selected?.session.capital);
+	$: ticketLimits = mode === 'live' ? orderLimits(risk) : undefined;
+	$: policy = accountPolicy(dash, risk);
+	$: mainWallet = dash?.account?.source === 'exchange';
 	$: walletFree = {
-		long: freeMargin('long'),
-		short: freeMargin('short'),
+		long: walletMargin(dash, risk, 'long'),
+		short: walletMargin(dash, risk, 'short'),
 	};
-	$: gatesBlocking = mode === 'live' ? blockingGates(dash).map((gate) => gate.name) : [];
+	$: reviewScope = deskReviewScope(mode, dash, selected?.session.account_scope);
+	$: budgetKey = JSON.stringify([ticketEquity, ticketLimits, mainWallet, walletFree, selected?.session.live_notional_ceiling_usd]);
+	$: gatesBlocking = mode === 'live' ? [
+		...blockingGates(dash).map((gate) => gate.name),
+		...(!reviewScope ? ['Wallet identity unavailable'] : []),
+		...(unavailable || policy !== true ? ['Account status unavailable or blocked'] : []),
+		...(!ticketLimits ? ['Risk limits unavailable'] : []),
+		...(!ticketEquity ? ['Current exchange balance unavailable'] : []),
+		...(selected?.session.account_network && selected.session.account_network !== network ? ['Session network mismatch'] : []),
+	] : [];
 	$: setPageContext({
 		summary: selected
 			? `${mode === 'live' ? 'Live Trading' : 'Paper Trading'}: ${selected.sid} on ${selected.session.symbol} (${selected.state.replace(/_/g, ' ')})`
@@ -158,45 +190,58 @@
 				: mode === 'live' ? 'Live Trading' : 'Paper Trading',
 	});
 
-	function freeMargin(side: 'long' | 'short'): number | null {
-		const book = budget?.per_book?.[side];
-		const limit = num(book?.limit_usd);
-		return limit === null ? null : limit - (num(book?.margin_usd) ?? 0);
-	}
-
 	// ---- loading ----
 
 	async function loadSessions(): Promise<void> {
 		if (busy) return; // a returning action carries the truth; don't let a poll clobber it
+		const request = ++sessionRequest;
+		const requestedAt = Date.now();
 		try {
 			const next = await getPaperSessions(mode === 'live' ? { includeDeployed: true, onlyDeployed: true } : {});
+			if (request !== sessionRequest || busy) return;
+			if (!Array.isArray(next) || next.some(row => !row || typeof row.id !== 'string' || !row.id)) {
+				throw new Error('Invalid session list. Refresh to try again.');
+			}
+			clock = Date.now();
+			sessionsAt = requestedAt;
 			sessions = next;
 			loadError = null;
 			rowsNow = Date.now();
 			if (!sessionsLoaded) {
 				sessionsLoaded = true;
 				void loadMarket();
-			} else if (selectedId && !next.some((session) => session.id === selectedId) && !archivedDetail) {
-				selectedId = sortRows(buildRows({ mode, sessions: next, fleet, stats: statsMap, prices, sliceUsd, now: rowsNow }))[0]?.session.id ?? null;
 			}
 		} catch (error) {
-			if (!sessionsLoaded) loadError = error instanceof Error ? error.message : 'Could not load the strategies.';
+			if (request === sessionRequest) loadError = error instanceof Error ? error.message : 'Could not load the strategies.';
 		}
 	}
 
 	async function loadStatus(): Promise<void> {
+		const seq = ++statusSeq;
+		const requestedAt = Date.now();
 		const [d, r] = await Promise.allSettled([getForvenDashboard(), getForvenRisk()]);
-		if (d.status === 'fulfilled' && d.value) forvenDashboard.set(d.value);
-		if (r.status === 'fulfilled' && r.value) forvenRisk.set(r.value);
+		if (seq !== statusSeq) return;
+		clock = Date.now();
+		verifiedDashboard = d.status === 'fulfilled' ? d.value : null;
+		verifiedRisk = r.status === 'fulfilled' ? r.value : null;
+		statusAt = requestedAt;
+		forvenDashboard.set(clock - requestedAt < 45_000 ? verifiedDashboard : null);
+		forvenRisk.set(clock - requestedAt < 45_000 ? verifiedRisk : null);
 	}
 
 	async function loadFleet(): Promise<void> {
+		const seq = ++fleetSeq;
 		try {
-			fleet = await getFleet(mode);
+			const next = await getFleet(mode);
+			if (seq !== fleetSeq) return;
+			if (!next || !Array.isArray(next.strategies)) throw new Error('Strategy scores unavailable');
+			fleet = next;
+			fleetFailed = false;
+			lastFleetAt = Date.now();
 		} catch {
-			// Keep the last good scorecard through a transient miss.
+			if (seq === fleetSeq) fleetFailed = true;
 		} finally {
-			fleetAttempted = true;
+			if (seq === fleetSeq) fleetAttempted = true;
 		}
 	}
 
@@ -258,6 +303,7 @@
 	}
 
 	async function openArchived(strategy: LifecycleStrategy): Promise<void> {
+		leaveLink();
 		archivedDetail = { strategy, events: [] };
 		archivedDetailLoading = true;
 		try {
@@ -271,34 +317,37 @@
 	}
 
 	$: if (railFilter === 'archived' && mode === 'paper') void loadArchived();
-	// Pick the first selection once sessions and the scorecard are in, so a stuck
-	// or blocked strategy leads rather than whichever id sorts first. The assignment
-	// stays in this block so `selected` (declared above) is ordered after it; set
-	// inside a helper, `selected` stayed null until the next price tick.
-	$: if (!initialPicked && sessionsLoaded && fleetAttempted) {
+	// Only an ordinary entry can fall back to the first row. Wait for the
+	// scorecard so a blocked strategy retains its usual priority.
+	$: if (!initialPicked && sessionsLoaded && fleetAttempted && rows.length) {
 		initialPicked = true;
-		selectedId = initialSelection();
+		chosenId = defaultSession(rows.map((row) => row.session.id));
+		if (rows.some((row) => row.legs.length)) blotTab = 'positions';
 	}
 	$: if (blotTab === 'performance' && mode === 'live' && !equity) void loadEquity();
 
-	// ---- selection ----
+	function linkTarget(url: URL): string | null {
+		const targets = url.searchParams.getAll('select');
+		if (!targets.length) return null;
+		return targets.length === 1 ? targets[0].trim() : '';
+	}
 
-	function initialSelection(): string | null {
-		const sorted = sortRows(buildRows({ mode, sessions, fleet, stats: statsMap, prices, sliceUsd, now: rowsNow }));
-		let stored: string | null = null;
+	function leaveLink(): void {
+		if (requested === null) return;
+		const url = new URL($page.url);
+		url.searchParams.delete('select');
+		requested = null;
+		void goto(url, { replaceState: true, noScroll: true, keepFocus: true, state: $page.state });
+	}
+
+	function defaultSession(ids: string[]): string {
 		try {
-			stored = window.localStorage.getItem(STORAGE_KEY);
+			const stored = window.localStorage.getItem(STORAGE_KEY);
+			if (stored && ids.includes(stored)) return stored;
 		} catch {
-			stored = null;
+			// Storage can be blocked.
 		}
-		const wanted = preselect ?? stored;
-		const match = wanted
-			? sorted.find((row) => row.session.id === wanted || row.sid === wanted)
-			: null;
-		if (preselect && match) writeStored(match.session.id);
-		preselect = null;
-		if (sorted.some((row) => row.legs.length)) blotTab = 'positions';
-		return match?.session.id ?? sorted[0]?.session.id ?? null;
+		return ids[0];
 	}
 
 	function writeStored(id: string | null): void {
@@ -311,7 +360,9 @@
 	}
 
 	function selectSession(id: string, tab?: SideTab): void {
-		selectedId = id;
+		leaveLink();
+		initialPicked = true;
+		chosenId = id;
 		archivedDetail = null;
 		if (railFilter === 'archived') railFilter = 'all';
 		if (tab) sideTab = tab;
@@ -347,6 +398,7 @@
 	}
 
 	async function runAction(label: string, fn: () => Promise<unknown>, notice: string): Promise<void> {
+		++sessionRequest;
 		busy = true;
 		actionError = null;
 		actionNotice = null;
@@ -365,13 +417,44 @@
 		void Promise.allSettled([loadSessions(), loadFills(), loadJournal(), loadFleet(), mode === 'live' ? loadStatus() : Promise.resolve()]);
 	}
 
-	function openConfirm(spec: ConfirmSpec): void {
+	// Never let a pending confirmation outlive the session or position it described.
+	// Price ticks change the estimate, but do not change the position's identity.
+	function actionTarget(row: DeskRow | null): string {
+		if (!row) return '';
+		const leg = row.legs[0];
+		return JSON.stringify([row.session.id, row.sid, row.session.symbol, leg?.id, leg?.symbol,
+			leg?.side, leg?.openedMs, leg?.entry, leg?.size, leg?.book, leg?.positionReview]);
+	}
+
+	$: if (confirmSpec && !confirmBusy && (archivedDetail || actionTarget(selected) !== confirmSpec.target
+		|| unavailable || confirmScope !== reviewScope || (mode === 'live' && confirmNetwork !== network) || (mode === 'live' && confirmSpec.increasesExposure && (gatesBlocking.length || confirmBudget !== budgetKey)))) {
+		confirmSpec = null;
+		actionError = 'The strategy, position or account status changed. Review it again before confirming.';
+	}
+
+	function openConfirm(row: DeskRow, spec: ConfirmSpec & { increasesExposure?: boolean }): void {
+		if (unavailable || !reviewScope || row.session.id !== selected?.session.id || (mode === 'live' && row.session.account_network && row.session.account_network !== network)
+			|| (spec.increasesExposure && gatesBlocking.length)) {
+			actionError = 'Refresh account status before reviewing this action.';
+			return;
+		}
+		confirmNetwork = network;
+		confirmScope = reviewScope;
+		confirmBudget = budgetKey;
 		actionError = null;
-		confirmSpec = spec;
+		confirmSpec = { ...spec, target: actionTarget(row) };
 	}
 
 	async function confirmNow(): Promise<void> {
-		if (!confirmSpec) return;
+		if (!confirmSpec || confirmBusy || archivedDetail || actionTarget(selected) !== confirmSpec.target) return;
+		if (unavailable || confirmScope !== reviewScope || (mode === 'live' && (network !== confirmNetwork || Date.now() - statusAt >= 45_000))
+			|| Date.now() - sessionsAt >= 45_000
+			|| (mode === 'live' && selected?.session.account_network && selected.session.account_network !== network)
+			|| (mode === 'live' && confirmSpec.increasesExposure && (!exchangeEquity(dash, Date.now()) || gatesBlocking.length || confirmBudget !== budgetKey))) {
+			confirmSpec = null;
+			actionError = 'Account status changed. Review the action again.';
+			return;
+		}
 		confirmBusy = true;
 		try {
 			await confirmSpec.run();
@@ -381,95 +464,105 @@
 		}
 	}
 
-	const liveWarn = (text: string) => (mode === 'live' ? `Live on Hyperliquid ${dash?.account?.network ?? 'mainnet'}. ${text}` : `Paper: ${text}`);
+	const liveWarn = (text: string) => (mode === 'live' ? `Hyperliquid ${networkLabel}. ${text}` : `Paper: ${text}`);
 
 	function positionAction(sessionId: string, action: PositionAction): void {
 		const row = rows.find((candidate) => candidate.session.id === sessionId);
 		const leg = row?.legs[0];
 		const math = row?.legMath[0];
 		if (!row || !leg || !math) return;
+		const review = leg.positionReview;
+		if (!review || !/^[0-9a-f]{64}$/.test(review)) {
+			actionError = 'Position details are incomplete. Refresh the desk before trying again.';
+			return;
+		}
 		const asset = legAsset(leg, row.asset);
 		const label = `${cap1(leg.side)} ${fmtQty(leg.size)} ${asset}`;
 		const est = (fraction: number) => `${fmtUsd(math.pnl * fraction, { signed: true })} at ${fmtPx(math.mark)}`;
 		const fill = mode === 'live' ? 'Market, reduce-only' : 'Paper fill at the mid';
 		switch (action.kind) {
 			case 'close':
-				openConfirm({
+				openConfirm(row, {
 					title: `Close ${leg.side} ${asset}`,
-					warn: liveWarn(mode === 'live' ? 'This sends a real reduce-only market order.' : 'the simulated position closes at the current mid.'),
+					warn: liveWarn(mode === 'live' ? 'This sends a reduce-only market order.' : 'the simulated position closes at the current mid.'),
 					rows: [['Strategy', row.sid], ['Order', `${fill}, ${fmtQty(leg.size)} ${asset}`], ['Estimated P&L', est(1)]],
 					cta: 'Close position',
 					danger: true,
-					run: () => runAction('Close', () => closePaperPosition(sessionId), `Closed ${label}.`),
+					run: () => runAction('Close', () => closePaperPosition(sessionId, undefined, confirmScope, review), `Closed ${label}.`),
 				});
 				break;
 			case 'partial': {
 				const pct = action.pct ?? 50;
-				openConfirm({
+				openConfirm(row, {
 					title: `Close ${pct}% of ${leg.side} ${asset}`,
-					warn: liveWarn(mode === 'live' ? 'This sends a real reduce-only market order.' : 'part of the simulated position closes at the mid.'),
+					warn: liveWarn(mode === 'live' ? 'This sends a reduce-only market order.' : 'part of the simulated position closes at the mid.'),
 					rows: [['Order', `${fill}, ${fmtQty((leg.size * pct) / 100)} ${asset}`], ['Estimated P&L', est(pct / 100)], ['Left open', `${fmtQty(leg.size * (1 - pct / 100))} ${asset}`]],
 					cta: `Close ${pct}%`,
 					danger: true,
-					run: () => runAction('Partial close', () => partialClosePaperPosition(sessionId, { pct }), `Closed ${pct}% of ${label}.`),
+					run: () => runAction('Partial close', () => partialClosePaperPosition(sessionId, { pct }, confirmScope, review), `Closed ${pct}% of ${label}.`),
 				});
 				break;
 			}
 			case 'breakeven':
-				openConfirm({
+				openConfirm(row, {
 					title: 'Move the stop to entry',
 					warn: liveWarn(mode === 'live' ? 'This replaces the resting stop order on Hyperliquid.' : 'the simulated stop moves.'),
 					rows: [['Stop', `${fmtPx(leg.stop)} → ${fmtPx(leg.entry)}`], ['Loss if it fills', `${math.risk !== null ? fmtUsd(-math.risk) : 'no stop'} → about $0 before fees`]],
 					cta: 'Move stop',
-					run: () => runAction('Stop move', () => adjustPaperStopLoss(sessionId, leg.entry), `Stop moved to entry on ${row.sid}.`),
+					run: () => runAction('Stop move', () => adjustPaperStopLoss(sessionId, leg.entry, confirmScope, review), `Stop moved to entry on ${row.sid}.`),
 				});
 				break;
 			case 'flip': {
 				const opposite = leg.side === 'long' ? 'short' : 'long';
-				openConfirm({
+				if (mode === 'live' && !walletFree[opposite]) {
+					actionError = 'Verify available wallet margin before reversing a position.';
+					return;
+				}
+				openConfirm(row, {
+					increasesExposure: true,
 					title: `Flip ${asset} to ${opposite}`,
-					warn: liveWarn(mode === 'live' ? 'This closes the position and opens the opposite side with real money.' : 'the simulated position closes and the opposite side opens at the mid.'),
+					warn: liveWarn(mode === 'live' ? 'This closes the position and opens the opposite side.' : 'the simulated position closes and the opposite side opens at the mid.'),
 					rows: [['Step 1', `Close ${label} (${est(1)})`], ['Step 2', `Open ${opposite} ${fmtQty(leg.size)} ${asset}`], ['Stop', 'The new side needs its own stop']],
 					cta: `Flip to ${opposite}`,
 					danger: true,
-					run: () => runAction('Flip', () => flipPaperPosition(sessionId), `Flipped ${row.sid} to ${opposite}.`),
+					run: () => runAction('Flip', () => flipPaperPosition(sessionId, confirmScope, review), `Flipped ${row.sid} to ${opposite}.`),
 				});
 				break;
 			}
 			case 'pause':
 			case 'resume': {
 				const paused = action.kind === 'pause';
-				openConfirm({
+				openConfirm(row, {
 					title: paused ? 'Pause auto-management' : 'Resume auto-management',
 					warn: 'No order is placed.',
 					rows: [['Effect', paused ? 'The strategy stops managing this position; you own the exit' : 'The strategy manages the exit again'], ['Stop', 'Stays where it is']],
 					cta: paused ? 'Pause' : 'Resume',
-					run: () => runAction('Auto-management', () => setPaperAutoManagement(sessionId, paused), paused ? `${row.sid} is yours to manage.` : `${row.sid} is back under the strategy.`),
+					run: () => runAction('Auto-management', () => setPaperAutoManagement(sessionId, paused, confirmScope, review), paused ? `${row.sid} is yours to manage.` : `${row.sid} is back under the strategy.`),
 				});
 				break;
 			}
 			case 'setStop':
 			case 'clearStop': {
 				const price = action.kind === 'setStop' ? action.price ?? null : null;
-				openConfirm({
+				openConfirm(row, {
 					title: price !== null ? 'Move the stop' : 'Remove the stop',
 					warn: liveWarn(mode === 'live' ? 'This replaces the resting stop order on Hyperliquid.' : 'the simulated stop changes.'),
 					rows: [['Stop', `${fmtPx(leg.stop)} → ${price !== null ? fmtPx(price) : 'none'}`], ['Loss if it fills', price !== null ? fmtUsd(-Math.abs(leg.entry - price) * leg.size) : 'unbounded']],
 					cta: price !== null ? 'Move stop' : 'Remove stop',
 					danger: price === null,
-					run: () => runAction('Stop change', () => adjustPaperStopLoss(sessionId, price), price !== null ? `Stop set to ${fmtPx(price)} on ${row.sid}.` : `Stop removed on ${row.sid}.`),
+					run: () => runAction('Stop change', () => adjustPaperStopLoss(sessionId, price, confirmScope, review), price !== null ? `Stop set to ${fmtPx(price)} on ${row.sid}.` : `Stop removed on ${row.sid}.`),
 				});
 				break;
 			}
 			case 'setTarget':
 			case 'clearTarget': {
 				const price = action.kind === 'setTarget' ? action.price ?? null : null;
-				openConfirm({
+				openConfirm(row, {
 					title: price !== null ? 'Set a target' : 'Remove the target',
 					warn: liveWarn(mode === 'live' ? 'This rests a reduce-only take-profit on Hyperliquid.' : 'the simulated target changes.'),
 					rows: [['Target', `${leg.takeProfit !== null ? fmtPx(leg.takeProfit) : 'none'} → ${price !== null ? fmtPx(price) : 'none'}`]],
 					cta: price !== null ? 'Set target' : 'Remove target',
-					run: () => runAction('Target change', () => adjustPaperTakeProfit(sessionId, price), price !== null ? `Target set to ${fmtPx(price)} on ${row.sid}.` : `Target removed on ${row.sid}.`),
+					run: () => runAction('Target change', () => adjustPaperTakeProfit(sessionId, price, confirmScope, review), price !== null ? `Target set to ${fmtPx(price)} on ${row.sid}.` : `Target removed on ${row.sid}.`),
 				});
 				break;
 			}
@@ -481,10 +574,11 @@
 		const row = selected;
 		const result = review.result;
 		const options = review.options;
-		openConfirm({
+		openConfirm(row, {
+			increasesExposure: true,
 			title: `Open ${review.direction} ${row.asset}`,
 			warn: liveWarn(mode === 'live'
-				? `This places a real market order with real money, then rests a reduce-only stop at ${fmtPx(review.stop)}.`
+				? `This places a market order, then rests a reduce-only stop at ${fmtPx(review.stop)}.`
 				: 'a simulated position opens at the current mid; no real order is sent.'),
 			rows: [
 				['Strategy', `${row.sid} · ${row.name}`],
@@ -493,24 +587,25 @@
 				['Leverage · margin', `${result.leverage}× · ${fmtUsd(result.margin)}`],
 				['Stop · loss if it fills', review.stop !== null ? `${fmtPx(review.stop)} · ${fmtUsd(result.riskUsd !== null ? -result.riskUsd : null)}` : 'none'],
 				['Target', review.takeProfit !== null ? `${fmtPx(review.takeProfit)}${result.rr !== null ? ` · ${result.rr.toFixed(2)}R` : ''}` : 'strategy exit'],
-				...(mode === 'live' ? [['Wallet', `${cap1(review.direction)} wallet`] as [string, string]] : []),
+				...(mode === 'live' ? [['Wallet', mainWallet ? 'Main wallet' : `${cap1(review.direction)} wallet`] as [string, string]] : []),
 			],
-			cta: mode === 'live' ? `Place live ${review.direction}` : `Open paper ${review.direction}`,
+			cta: mode === 'live' ? `Place ${network} ${review.direction}` : `Open paper ${review.direction}`,
 			danger: mode === 'live',
-			run: () => runAction('Open', () => openManualPaperPosition(row.session.id, options), `Opened ${review.direction} ${row.asset} on ${row.sid}.`),
+			run: () => runAction('Open', () => openManualPaperPosition(row.session.id, options, confirmScope), `Opened ${review.direction} ${row.asset} on ${row.sid}.`),
 		});
 	}
 
 	function saveCeiling(value: number): void {
 		if (!selected) return;
 		const row = selected;
-		openConfirm({
+		openConfirm(row, {
+			increasesExposure: true,
 			title: `Set ${row.sid}'s go-live ceiling`,
 			warn: `Live opens above ${fmtUsd(value)} will be refused, not downsized.`,
 			rows: [['Current', num(row.session.live_notional_ceiling_usd) !== null ? fmtUsd(row.session.live_notional_ceiling_usd) : 'not set'], ['New', fmtUsd(value)]],
 			cta: 'Save ceiling',
 			run: () => runAction('Ceiling', async () => {
-				await setLiveNotionalCeiling(row.sid, value);
+				await setLiveNotionalCeiling(row.sid, value, confirmScope);
 				updateSession({ ...row.session, live_notional_ceiling_usd: value });
 			}, `Ceiling for ${row.sid} set to ${fmtUsd(value)}.`),
 		});
@@ -544,16 +639,11 @@
 	// ---- lifecycle ----
 
 	onMount(() => {
-		preselect = $page.url.searchParams.get('select');
-		if (preselect) {
-			const url = new URL(window.location.href);
-			url.searchParams.delete('select');
-			window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`);
-		}
 		unsubscribePrices = forvenLivePrices.subscribe((map) => {
 			prices = map ?? {};
 		});
 		window.addEventListener('forven:event', handleTradeEvent);
+		window.addEventListener('forven:reconnected', onVisible);
 		window.addEventListener('forven:select-session', handleSelectEvent);
 		clockTimer = setInterval(() => (clock = Date.now()), 1000);
 		// First load runs even in a background tab; the refresh cadence then pauses
@@ -582,16 +672,22 @@
 	}
 
 	function onVisible(): void {
-		if (!document.hidden) void Promise.allSettled([loadFast(), loadFleet()]);
+		if (document.hidden) return;
+		clock = Date.now();
+		void Promise.allSettled([loadFast(), loadFleet()]);
 	}
 
 	onDestroy(() => {
+		statusSeq++;
+		sessionRequest++;
+		fleetSeq++;
 		stopTimers.forEach((stop) => stop());
 		unsubscribePrices?.();
 		if (clockTimer) clearInterval(clockTimer);
 		if (eventTimer) clearTimeout(eventTimer);
 		if (typeof window !== 'undefined') {
 			window.removeEventListener('forven:event', handleTradeEvent);
+			window.removeEventListener('forven:reconnected', onVisible);
 			window.removeEventListener('forven:select-session', handleSelectEvent);
 			document.removeEventListener('visibilitychange', onVisible);
 		}
@@ -608,7 +704,7 @@
 			<header class="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
 				<div class="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
 					<h1 class="text-[22px] font-semibold text-sc-ink">{mode === 'live' ? 'Live trades' : 'Paper trades'}</h1>
-					<span class="text-[12.5px] text-sc-ink3">{mode === 'live' ? 'Strategies trading real money on Hyperliquid. Orders placed here are real.' : 'Strategies trading simulated books at the live mid. Nothing here sends a real order.'}</span>
+					<span class="text-[12.5px] text-sc-ink3">{mode === 'live' ? networkLabel : 'Strategies trading simulated books at the live mid. Nothing here sends a real order.'}</span>
 				</div>
 				<a href="/all-trades" data-sveltekit-preload-data="hover" class="text-[12.5px] text-sc-ink2 hover:text-sc-ink">All trades →</a>
 			</header>
@@ -625,10 +721,26 @@
 				</div>
 			{/if}
 
-			<DeskStatusLine {mode} dashboard={dash} {jobs} wsConnected={$forvenWsConnected} now={clock} />
-			{#if mode === 'live'}<DeskSlots />{/if}
+			<DeskStatusLine {mode} dashboard={dash} {policy} accountBlocked={gatesBlocking.length > 0} {jobs} wsConnected={$forvenWsConnected} now={clock} />
+			{#if mode === 'live'}
+				<DeskSlots />
+				{#if selected && !reviewScope && !unavailable}
+					<div role="status" class="text-sm text-amber-300">Waiting for the strategy and dashboard to confirm the same wallet. <button class="underline" on:click={() => void loadFast()}>Refresh</button></div>
+				{:else if dash?.account?.degraded}
+					<div role="status" class="text-sm text-amber-300">Wallet data is incomplete. New orders need a current balance.</div>
+				{/if}
+			{/if}
+			{#if unavailable || fleetFailed}
+				<div role="status" class="text-sm text-amber-300">{#if !statusAt && !loadError && !fleetFailed}Checking account and strategy data…{:else}Some account or strategy data is unavailable.{/if}
+					{#if mode === 'live' && statusAt && !fresh}Account data last requested at {new Date(statusAt).toLocaleTimeString()}. {/if}
+					{#if (sessionStale || loadError) && sessionsAt}Sessions last checked at {new Date(sessionsAt).toLocaleTimeString()}. {/if}
+					{#if fleetFailed && lastFleetAt}Strategy scores last updated {new Date(lastFleetAt).toLocaleTimeString()}.{/if} <button class="underline" on:click={() => { void loadFast(); void loadFleet(); }}>Retry</button></div>
+			{:else if sessionsLoaded}
 			<DeskAccountStrip {mode} dashboard={dash} {risk} {fleet} {sessions} {openPnl} openLegs={allLegs.length} {openLong} {openShort} {riskAtStops} {maxBookRiskPct} now={clock} />
+			{#if rows.length || attention.length}
 			<DeskAttention {mode} items={attention} on:show={(event) => selectStrategy(event.detail.strategyId, event.detail.tab)} />
+			{/if}
+			{/if}
 			{#if mode === 'live'}<DeskProbation overview={probation} />{/if}
 
 			<div class="grid gap-2.5 lg:grid-cols-[272px_minmax(0,1fr)] 2xl:grid-cols-[292px_minmax(0,1fr)_372px]">
@@ -670,8 +782,17 @@
 							Could not load the strategies: {loadError}
 						{:else if !sessionsLoaded}
 							Loading {mode === 'live' ? 'live' : 'paper'} strategies…
+						{:else if requested !== null}
+							<div class="grid max-w-sm gap-2 break-words" role="status" data-testid="desk-target-unavailable">
+								<strong class="text-sc-ink">{requested || 'This link'} · no unique active session</strong>
+								<p>{matches.length > 1 ? 'Multiple sessions match. Choose one from the list.' : 'This strategy may have been archived or moved to another desk.'} No strategy is selected.</p>
+								<a class="text-sc-ink underline" href="/all-trades">Return to All Trades</a>
+							</div>
+						{:else if chosenId && rows.length}
+							The selected session is no longer available. Select a strategy from the list.
 						{:else}
-							{mode === 'live' ? 'No strategy is trading real money. Promote one from paper to see it here.' : 'No strategy is in paper right now. Move one into paper to watch it here.'}
+							{mode === 'live' ? 'No deployed strategies.' : 'No paper strategies yet.'}
+							<a class="underline" href={mode === 'live' ? '/paper-trades' : '/lab'}>{mode === 'live' ? 'Review paper strategies' : 'Review strategies in The Forge'}</a>
 						{/if}
 					</section>
 				{/if}
@@ -702,7 +823,7 @@
 											timeframe={selected.timeframe}
 											leverage={num(selected.session.leverage) ?? 1}
 											market={market?.assets?.[legAsset(leg, selected.asset)] ?? null}
-											{busy}
+											busy={busy || unavailable}
 											legIndex={index}
 											legCount={selected.legs.length}
 											on:action={(event) => selected && positionAction(selected.session.id, event.detail)}
@@ -727,10 +848,11 @@
 										atr={chartAtr}
 										atrMultiplier={num(profile?.atr_stop_multiplier) ?? 2}
 										ceilingUsd={num(selected.session.live_notional_ceiling_usd)}
-										{walletFree}
+										{walletFree} {mainWallet}
 										limits={ticketLimits}
 										{gatesBlocking}
-										{busy}
+										{network}
+										busy={busy || unavailable}
 										on:review={(event) => reviewOrder(event.detail)}
 									/>
 								{/if}
@@ -743,7 +865,7 @@
 									<DeskExpectationPanel {mode} row={selected} />
 								</div>
 							{:else}
-								<DeskDetailsPanel {mode} row={selected} {sliceUsd} {busy} on:saveCeiling={(event) => saveCeiling(event.detail)} />
+								<DeskDetailsPanel {mode} row={selected} {sliceUsd} busy={busy || unavailable} on:saveCeiling={(event) => saveCeiling(event.detail)} />
 							{/if}
 						</div>
 					{/if}
@@ -763,7 +885,7 @@
 				selectedSessionId={selectedId}
 				tab={blotTab}
 				scope={blotScope}
-				{busy}
+				busy={busy || unavailable}
 				now={rowsNow}
 				on:tab={(event) => (blotTab = event.detail)}
 				on:scope={(event) => (blotScope = event.detail)}

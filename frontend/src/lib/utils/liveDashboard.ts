@@ -73,8 +73,17 @@ export function strategyLabel(strategy: Pick<LiveFleetStrategy, 'strategy_id' | 
 }
 
 export function liveNetwork(dashboard: ForvenDashboardResponse | null): 'mainnet' | 'testnet' | null {
-	const raw = String(dashboard?.account?.network ?? dashboard?.recovery?.network ?? '').trim().toLowerCase();
+	const normalize = (value: unknown) => typeof value === 'string' ? value.trim().toLowerCase() : value;
+	const account = normalize(dashboard?.account?.network);
+	const recovery = normalize(dashboard?.recovery?.network);
+	if (dashboard?.account?.degraded && !account) return null;
+	if (account != null && recovery != null && account !== recovery) return null;
+	const raw = account ?? recovery;
 	return raw === 'mainnet' || raw === 'testnet' ? raw : null;
+}
+
+export function exchangeLabel(network: ReturnType<typeof liveNetwork>): string {
+	return network === 'testnet' ? 'Testnet · simulated orders' : network === 'mainnet' ? 'Mainnet · real money' : 'Network unknown';
 }
 
 /** The kill switch is disarmed only when the setting is explicitly off. */

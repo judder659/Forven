@@ -13,7 +13,10 @@ Non-responsibilities:
 """
 
 import asyncio
+import hashlib
+import json
 import logging
+import math
 import os
 import signal
 import sys
@@ -237,6 +240,9 @@ _LAST_KILL_REFLATTEN = [0.0]
 # read that returns 0/fails so the books-aggregate can't fake a drawdown and
 # trip the kill-switch on a glitch (keyed by lowercased address; master="__master__").
 _BOOK_EQUITY_CACHE: dict[str, float] = {}
+_BOOK_CACHE_LOCK = threading.Lock()
+_BOOK_CACHE_GENERATION = 0
+_BOOK_CACHE_SCOPE: str | None = None
 # PNL-2: guard the books-disabled fast path against a transient books_enabled()
 # flip. Once books are confirmed ON, a single False read (e.g. a kv glitch) must
 # not crater the aggregate to a master-only value and fake a drawdown; require
@@ -266,9 +272,13 @@ def clear_book_equity_cache() -> int:
     the operator intentionally drained keeps getting its old balance substituted
     from cache, re-inflating the aggregate the operator just re-baselined away.
     Returns the number of cached account entries cleared."""
-    n = len(_BOOK_EQUITY_CACHE)
-    _BOOK_EQUITY_CACHE.clear()
-    _BOOK_CLEAN_ZERO_STREAK.clear()
+    global _BOOK_CACHE_GENERATION, _BOOK_CACHE_SCOPE
+    with _BOOK_CACHE_LOCK:
+        n = len(_BOOK_EQUITY_CACHE)
+        _BOOK_EQUITY_CACHE.clear()
+        _BOOK_CLEAN_ZERO_STREAK.clear()
+        _BOOK_CACHE_SCOPE = None
+        _BOOK_CACHE_GENERATION += 1
     if n:
         log.info("book equity: cleared %d cached last-known-good account entr%s (operator re-baseline)",
                  n, "y" if n == 1 else "ies")
@@ -597,10 +607,15 @@ def _normalize_exchange_account_snapshot(
         ),
         "source": str(account_snapshot.get("source") or "exchange"),
         "network": _network_label(testnet),
+        # A cached sub-account can stabilize risk monitoring, but cannot
+        # establish current wallet room for an operator action.
+        "degraded": account_snapshot.get("degraded", False) is not False,
         # BOOK-BUDGET-1: per-wallet equity breakdown ({label: usd}), when known.
         "books": dict(account_snapshot.get("books") or {}) if isinstance(account_snapshot.get("books"), dict) else {},
         "synced_at": synced,
     }
+    if account_snapshot.get("account_scope"):
+        snapshot["account_scope"] = account_snapshot["account_scope"]
     return snapshot
 
 
@@ -1332,6 +1347,36 @@ def _equity_includes_master() -> bool:
     return False
 
 
+def account_scope(testnet: bool) -> str | None:
+    """Fingerprint the effective public wallet routing, never the signing credentials."""
+    from forven.exchange import books, hyperliquid
+    from forven.sim.clock import is_sim_active
+
+    if is_sim_active():
+        return None
+    try:
+        master = hyperliquid._configured_main_wallet().strip().lower()
+        if not master:
+            return None
+        enabled = books.books_enabled()
+        routes = sorted((str(label).strip().lower(), str(addr or master).strip().lower())
+                        for label, addr in books.active_book_addresses())
+        identity = [testnet, master, enabled, enabled and _equity_includes_master(), routes]
+        return hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
+    except Exception:
+        return None
+
+
+def _wallet_amount(value: object) -> float:
+    """Only a finite explicit zero can advance the wallet drain counter."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise ValueError("Missing wallet amount")
+    amount = float(value)
+    if not math.isfinite(amount) or amount < 0:
+        raise ValueError("Invalid wallet amount")
+    return amount
+
+
 def _book_aware_account_value(testnet: bool = True) -> dict | None:
     """Account value for the GLOBAL risk cycle, aggregated across direction books.
 
@@ -1353,11 +1398,12 @@ def _book_aware_account_value(testnet: bool = True) -> dict | None:
     non-positive, the aggregate is UNRELIABLE → return None so the risk cycle
     skips this tick rather than acting on incomplete data.
     """
-    global _LAST_BOOKS_ENABLED, _BOOKS_DISABLED_STREAK
+    global _LAST_BOOKS_ENABLED, _BOOKS_DISABLED_STREAK, _BOOK_CACHE_GENERATION, _BOOK_CACHE_SCOPE
     drain_accepted = False  # DRAIN-1: a clean-zero streak purged an inflated cache this tick
     try:
         from forven.exchange import books
 
+        scope = account_scope(testnet)
         if not books.books_enabled():
             # PNL-2: distinguish a transient books_enabled() flip from a genuine
             # operator disable. If books were recently confirmed ON, a brief
@@ -1375,7 +1421,12 @@ def _book_aware_account_value(testnet: bool = True) -> dict | None:
                 )
                 return None
             _LAST_BOOKS_ENABLED = False
-            return get_account_value(testnet=testnet)
+            result = get_account_value(testnet=testnet)
+            if scope != account_scope(testnet):
+                return None
+            if scope and isinstance(result, dict) and result.get("source") != "paper":
+                return {**result, "account_scope": scope}
+            return result
 
         _LAST_BOOKS_ENABLED = True
         _BOOKS_DISABLED_STREAK = 0
@@ -1389,6 +1440,13 @@ def _book_aware_account_value(testnet: bool = True) -> dict | None:
         # in. The source label changes with the composition ("books_only" vs
         # "books_aggregate") so the risk engine's basis-change re-baseline
         # re-anchors the HWM / daily start instead of comparing across bases.
+        # Stage changes locally. A reset or another completed read invalidates
+        # this attempt without holding a lock across exchange calls.
+        with _BOOK_CACHE_LOCK:
+            generation = _BOOK_CACHE_GENERATION
+            reuse = scope is not None and scope == _BOOK_CACHE_SCOPE
+            balances = _BOOK_EQUITY_CACHE.copy() if reuse else {}
+            streaks = _BOOK_CLEAN_ZERO_STREAK.copy() if reuse else {}
         include_master = _equity_includes_master()
         wallet_entries = ([("master", None)] if include_master else []) + list(books.active_book_addresses())
         wallets: list[tuple[str, str | None]] = []
@@ -1418,6 +1476,7 @@ def _book_aware_account_value(testnet: bool = True) -> dict | None:
         books_equity: dict[str, float] = {}
         for label, addr in wallets:
             key = (str(addr).strip().lower() if addr else "__master__")
+            slot = label if addr else "__master__"
             kwargs = {"account_address": addr} if addr else {}
             raised = False
             err_reason = ""
@@ -1432,33 +1491,36 @@ def _book_aware_account_value(testnet: bool = True) -> dict | None:
                 # and can compound without bound. A failed read must RAISE and
                 # ride the last-known-good / unreliable paths below instead.
                 acc = get_account_value(testnet=testnet, require_connection=True, **kwargs)
-                val = float(acc.get("accountValue", 0) or 0) if isinstance(acc, dict) else 0.0
+                if not isinstance(acc, dict) or acc.get("degraded", False) is not False or acc.get("source") == "paper":
+                    raise ValueError("Unverified wallet response")
+                val = _wallet_amount(acc.get("accountValue"))
+                margin = _wallet_amount(acc.get("totalMarginUsed", 0))
+                notional = _wallet_amount(acc.get("totalNtlPos", 0))
             except Exception as exc:
                 acc, val, raised = None, 0.0, True
-                err_reason = f"{type(exc).__name__}: {exc}"
+                err_reason = type(exc).__name__
             if val > 0:
-                _BOOK_EQUITY_CACHE[key] = val  # last-known-good
-                _BOOK_CLEAN_ZERO_STREAK.pop(key, None)  # DRAIN-1: real funds -> reset streak
+                balances[key] = val  # last-known-good
+                streaks.pop(key, None)  # DRAIN-1: real funds -> reset streak
                 total_val += val
                 books_equity[label] = round(val, 2)
-                breakdown.append(f"{key}=${val:,.2f}(live)")
-                if isinstance(acc, dict):
-                    total_margin += float(acc.get("totalMarginUsed", 0) or 0)
-                    total_ntl += float(acc.get("totalNtlPos", 0) or 0)
+                breakdown.append(f"{slot}=${val:,.2f}(live)")
+                total_margin += margin
+                total_ntl += notional
             else:
                 if raised:
                     read_failed = True
-                cached = _BOOK_EQUITY_CACHE.get(key)
+                cached = balances.get(key)
                 # DRAIN-1: a read that SUCCEEDED and reports ~0 is a CLEAN zero
                 # (truth), not a transient glitch. Track a consecutive-clean-zero
                 # streak per account; a raised/errored read is NOT clean and never
                 # advances (or resets) it — that path keeps riding last-known-good.
                 clean_zero = (not raised)
                 if clean_zero:
-                    zstreak = _BOOK_CLEAN_ZERO_STREAK.get(key, 0) + 1
-                    _BOOK_CLEAN_ZERO_STREAK[key] = zstreak
+                    zstreak = streaks.get(key, 0) + 1
+                    streaks[key] = zstreak
                 else:
-                    zstreak = _BOOK_CLEAN_ZERO_STREAK.get(key, 0)
+                    zstreak = streaks.get(key, 0)
                 if (
                     cached is not None and cached > 0
                     and clean_zero
@@ -1470,16 +1532,16 @@ def _book_aware_account_value(testnet: bool = True) -> dict | None:
                     # the tick so the risk engine re-baselines the step-down instead
                     # of counting an operator drain as a drawdown (see update_equity's
                     # rebaseline hook). A raised read never reaches here.
-                    _BOOK_EQUITY_CACHE.pop(key, None)
-                    _BOOK_CLEAN_ZERO_STREAK.pop(key, None)
+                    balances.pop(key, None)
+                    streaks.pop(key, None)
                     drain_accepted = True
                     books_equity[label] = 0.0
-                    breakdown.append(f"{key}=$0(DRAINED,{zstreak} clean reads)")
+                    breakdown.append(f"{slot}=$0(DRAINED,{zstreak} clean reads)")
                     log.warning(
                         "book equity: ACCEPTED clean-zero DRAIN for %s after %d "
                         "consecutive clean reads — purged cached $%.2f; re-baselining "
                         "the equity step-down (operator drain, not a drawdown)",
-                        key, zstreak, cached,
+                        slot, zstreak, cached,
                     )
                 elif cached is not None and cached > 0:
                     # Had funds before, now reads 0/failed but not yet a confirmed
@@ -1489,29 +1551,41 @@ def _book_aware_account_value(testnet: bool = True) -> dict | None:
                     books_equity[label] = round(float(cached), 2)
                     substituted = True
                     _zsuffix = f", clean-zero streak {zstreak}/{_BOOK_CLEAN_ZERO_CONFIRM_TICKS}" if clean_zero else ""
-                    breakdown.append(f"{key}=${cached:,.2f}(CACHED{_zsuffix})")
+                    breakdown.append(f"{slot}=${cached:,.2f}(CACHED{_zsuffix})")
                     log.warning(
                         "book equity: SUBSTITUTED cached $%.2f for %s (live read %s%s) — "
                         "stale cache can poison the aggregate",
-                        cached, key, err_reason or "returned 0/non-positive", _zsuffix,
+                        cached, slot, err_reason or "returned 0/non-positive", _zsuffix,
                     )
                 elif raised:
                     # Read ERRORED with no history => genuinely unknown; skip tick.
                     unreliable = True
-                    breakdown.append(f"{key}=ERR({err_reason})")
+                    breakdown.append(f"{slot}=ERR({err_reason})")
                 else:
                     # else: read returned 0 with no history => a legitimately EMPTY
                     # account (e.g. master drained, all capital in the sub-accounts).
                     # Count it as $0 — do NOT mark unreliable, or the daemon could
                     # never compute equity for a valid empty-master config. No cache
                     # to purge, so the clean-zero streak just harmlessly accrues.
-                    breakdown.append(f"{key}=$0(empty)")
-        if unreliable or total_val <= 0:
+                    breakdown.append(f"{slot}=$0(empty)")
+        if unreliable or total_val <= 0 or not all(map(math.isfinite, (total_val, total_margin, total_ntl))):
             log.warning(
                 "book-aware equity read incomplete/unreliable this tick; skipping risk update [%s]",
                 ", ".join(breakdown) or "no accounts",
             )
             return None
+        if scope != account_scope(testnet):
+            return None
+        if scope is not None:
+            with _BOOK_CACHE_LOCK:
+                if generation != _BOOK_CACHE_GENERATION:
+                    return None
+                _BOOK_CACHE_SCOPE = scope
+                _BOOK_EQUITY_CACHE.clear()
+                _BOOK_EQUITY_CACHE.update(balances)
+                _BOOK_CLEAN_ZERO_STREAK.clear()
+                _BOOK_CLEAN_ZERO_STREAK.update(streaks)
+                _BOOK_CACHE_GENERATION += 1
         if substituted or read_failed:
             log.warning(
                 "book-aware equity used DEGRADED reads: total=$%.2f source=%s [%s]",
@@ -1519,6 +1593,7 @@ def _book_aware_account_value(testnet: bool = True) -> dict | None:
             )
         return {
             "accountValue": total_val,
+            "account_scope": scope,
             "totalMarginUsed": total_margin,
             "totalNtlPos": total_ntl,
             "totalRawUsd": total_val,
@@ -1655,20 +1730,29 @@ async def _run_risk_cycle() -> dict:
     """Run hard risk checks each tick; handle kill-switch and daily-loss halts."""
     snapshot = {"equity": None, "risk_check": None, "account": None}
     try:
+        testnet = _get_testnet()
+        requested_at = _iso_now()
         acct = await _to_thread_with_timeout(
             "daemon.get_account_value",
             RISK_ACCOUNT_TIMEOUT_SECONDS,
             _book_aware_account_value,
-            testnet=_get_testnet(),
+            testnet=testnet,
         )
-        if not isinstance(acct, dict):
+        if not isinstance(acct, dict) or testnet != _get_testnet():
             return snapshot
-        snapshot["account"] = dict(acct)
-
-        equity = float(acct.get("accountValue", 0) or 0)
-        if equity <= 0:
+        if acct.get("account_scope") and acct["account_scope"] != account_scope(testnet):
             return snapshot
-        snapshot["equity"] = equity
+        snapshot["testnet"] = testnet
+        snapshot["requested_at"] = requested_at
+        raw_equity = acct.get("accountValue")
+        if raw_equity is None or isinstance(raw_equity, bool):
+            return snapshot
+        equity = float(raw_equity)
+        if not math.isfinite(equity) or equity < 0:
+            return snapshot
+        if equity == 0:
+            snapshot["account"] = dict(acct)
+            return snapshot
         equity_source = acct.get("source", "exchange")
         # DRAIN-1: an accepted clean-zero drain is a genuine step-down in at-risk
         # capital, not a loss — re-baseline the HWM/daily start to it so the drop
@@ -1697,8 +1781,11 @@ async def _run_risk_cycle() -> dict:
                 "risk cycle: equity sample $%.2f REJECTED (%s) — not persisting to daemon_state",
                 equity, risk_check.get("reject_reason"),
             )
-            snapshot["equity"] = None
-            snapshot["account"] = None
+        else:
+            # Publish a positive balance only after validation completed.
+            # A timeout or exception above must leave the mirrors untouched.
+            snapshot["equity"] = equity
+            snapshot["account"] = dict(acct)
         # KS-1: drive the flatten off the PERSISTED kill_switch flag, not only the
         # one-shot transition action. The first trip flattens immediately; while
         # the switch stays active, re-sweep on a throttled cadence so a residual
@@ -1966,17 +2053,22 @@ async def _run_tick(state: dict, prices: dict[str, float], source: str, last_rec
     state["last_scan"] = _iso_now()
 
     if isinstance(risk_snapshot, dict):
-        equity = risk_snapshot.get("equity")
-        if isinstance(equity, (int, float)) and float(equity) > 0:
-            state["account_equity"] = float(equity)
+        # Never re-label a read with the network or time *after* other
+        # asynchronous work. Keep a failed read visible as stale until recovery.
         account_snapshot = risk_snapshot.get("account")
-        if isinstance(account_snapshot, dict):
+        read_testnet = risk_snapshot.get("testnet")
+        if (isinstance(account_snapshot, dict) and isinstance(read_testnet, bool)
+                and read_testnet == _get_testnet()
+                and (not account_snapshot.get("account_scope")
+                     or account_snapshot["account_scope"] == account_scope(read_testnet))):
             _persist_exchange_account_snapshot(
                 state,
                 account_snapshot,
-                testnet=_get_testnet(),
-                synced_at=_iso_now(),
+                testnet=read_testnet,
+                synced_at=risk_snapshot["requested_at"],
             )
+        elif isinstance(state.get("exchange_account"), dict):
+            state["exchange_account"] = {**state["exchange_account"], "degraded": True, "network": None}
         risk_check = risk_snapshot.get("risk_check")
         if isinstance(risk_check, dict):
             state["risk"] = {

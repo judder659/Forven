@@ -9,6 +9,7 @@ import shutil
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import uuid4
 
 from filelock import FileLock
 
@@ -170,7 +171,7 @@ def _managed_snapshots(backup_dir: Path) -> list[tuple[Path, int, int]]:
     """(path, mtime_ns, size_bytes) for every managed snapshot, NEWEST first."""
     rows: list[tuple[Path, int, int]] = []
     for path in backup_dir.glob("forven-*.db"):
-        if not path.is_file() or _managed_backup_reason(path.name) is None:
+        if path.is_symlink() or not path.is_file() or _managed_backup_reason(path.name) is None:
             continue
         try:
             stat = path.stat()
@@ -193,7 +194,6 @@ def _enforce_total_size_ceiling(
     points. If those alone exceed the budget it logs loudly rather than
     deleting them.
     """
-    root = backup_dir.resolve()
     snapshots = _managed_snapshots(backup_dir)
     if not snapshots:
         return []
@@ -209,15 +209,12 @@ def _enforce_total_size_ceiling(
             break
         if path.name in keep:
             continue
-        resolved = path.resolve()
-        if resolved.parent != root:
-            continue
         try:
-            resolved.unlink()
+            path.unlink()
         except OSError as exc:
-            log.warning("Could not prune managed database backup %s: %s", resolved, exc)
+            log.warning("Could not prune managed database backup %s: %s", path, exc)
             continue
-        removed.append(resolved)
+        removed.append(path)
         total -= size
     if removed:
         log.warning(
@@ -262,29 +259,34 @@ def _require_free_space(backup_dir: Path, reason: str) -> None:
     )
 
 
-def _prune_managed_backups(backup_dir: Path, *, retain: int, reason: str) -> list[Path]:
-    """Delete only THIS reason's backups created by this module, keeping newest N."""
-    root = backup_dir.resolve()
-    candidates = sorted(
-        (
-            path
-            for path in backup_dir.glob("forven-*.db")
-            if path.is_file() and _is_managed_backup(path.name, reason)
-        ),
-        key=lambda path: (path.stat().st_mtime_ns, path.name),
-        reverse=True,
-    )
+def _prune_managed_backups(backup_dir: Path, *, retain: int, reason: str, protect: Path) -> list[Path]:
+    """Always retain the completed copy even if the system clock moved back."""
+    older = [
+        path for path, _, _ in _managed_snapshots(backup_dir)
+        if path != protect and _is_managed_backup(path.name, reason)
+    ]
     removed: list[Path] = []
-    for path in candidates[retain:]:
-        resolved = path.resolve()
-        if resolved.parent != root:
-            continue
+    for path in older[retain - 1:]:
         try:
-            resolved.unlink()
-            removed.append(resolved)
+            path.unlink()
+            removed.append(path)
         except OSError as exc:
-            log.warning("Could not prune managed database backup %s: %s", resolved, exc)
+            log.warning("Could not prune managed database backup %s: %s", path, exc)
     return removed
+
+
+_PARTIAL_NAME = re.compile(r"\.forven-snapshot-[0-9a-f]{32}\.partial(?:-journal|-wal|-shm)?")
+
+
+def _clear_interrupted_snapshots(backup_dir: Path) -> None:
+    # Only called under the directory's process lock. No active snapshot
+    # can own one of these files. Never follow a link during cleanup.
+    for path in backup_dir.glob(".forven-snapshot-*.partial*"):
+        if _PARTIAL_NAME.fullmatch(path.name) and not path.is_symlink() and path.is_file():
+            try:
+                path.unlink()
+            except OSError as exc:
+                log.warning("Could not remove unfinished snapshot %s: %s", path, exc)
 
 
 def create_managed_db_backup(
@@ -308,29 +310,32 @@ def create_managed_db_backup(
     backup_dir = backup_dir.expanduser().resolve()
     backup_dir.mkdir(parents=True, exist_ok=True)
     safe_reason = _safe_reason(reason)
-    target = backup_dir / f"forven-{safe_reason}-{_backup_timestamp()}.db"
 
     process_lock = FileLock(str(backup_dir / ".database-backup.lock"), timeout=60)
     with _BACKUP_LOCK, process_lock:
+        target = backup_dir / f"forven-{safe_reason}-{_backup_timestamp()}.db"
+        if target.exists() or target.is_symlink():
+            raise FileExistsError(f"Snapshot already exists: {target}")
+        _clear_interrupted_snapshots(backup_dir)
         # Make room BEFORE writing, leaving the incoming snapshot's own size out
         # of the budget. Pruning only afterwards would already have spent the
         # disk this ceiling exists to protect.
         ceiling = _total_bytes_ceiling()
         _enforce_total_size_ceiling(backup_dir, budget=max(0, ceiling - _live_db_bytes()))
         _require_free_space(backup_dir, safe_reason)
+        # A killed writer must never leave a partial copy looking like
+        # the newest recovery point when retention runs on the next start.
+        pending = backup_dir / f".forven-snapshot-{uuid4().hex}.partial"
         try:
-            created = backup_db(target)
-        except Exception:
-            try:
-                if target.exists():
-                    target.unlink()
-            except OSError:
-                pass
-            raise
+            backup_db(pending)
+            created = pending.rename(target)
+        finally:
+            _clear_interrupted_snapshots(backup_dir)
         _prune_managed_backups(
             backup_dir,
             retain=_retention_limit(retain, safe_reason),
             reason=safe_reason,
+            protect=created,
         )
         # Backstop after the per-reason window: the windows are per reason, the
         # disk is not.

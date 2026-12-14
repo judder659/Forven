@@ -16,23 +16,30 @@
 
 	type PipelineTab = 'strategies' | 'pipeline' | 'code-review';
 
+	let runningUnavailable = true;
+	let historyUnavailable = true;
+	let syncedAt = '';
+	let refreshing = false;
 	let recentJobs: Job[] = [];
 	let runningJobs: Job[] = [];
 	let overview: DashboardOverview | null = null;
 	let loading = true;
 	let error: string | null = null;
 
-	let activeTab: PipelineTab = ($page.url.searchParams.get('tab') as PipelineTab) || 'strategies';
+	let activeTab: PipelineTab = 'strategies';
+	$: {
+		const requested = $page.url.searchParams.get('tab');
+		activeTab = requested === 'pipeline' || requested === 'code-review' ? requested : 'strategies';
+	}
+	$: if (activeTab === 'code-review') void loadCodeReviewLog();
 	let codeReviewLog: Array<{ message: string; created_at: string; detail: Record<string, unknown> }> = [];
 	let codeReviewLoading = false;
 	let codeReviewError: string | null = null;
 
 	function selectTab(tab: PipelineTab) {
-		activeTab = tab;
 		const url = new URL($page.url);
 		url.searchParams.set('tab', tab);
 		goto(url.pathname + url.search, { replaceState: true, keepFocus: true, noScroll: true });
-		if (tab === 'code-review') loadCodeReviewLog();
 	}
 
 	async function loadCodeReviewLog() {
@@ -49,6 +56,8 @@
 	}
 
 	async function refresh() {
+		if (refreshing) return;
+		refreshing = true;
 		try {
 			const [succeeded, failed, running, queued, dash] = await Promise.allSettled([
 				getJobs('succeeded', 10),
@@ -58,6 +67,8 @@
 				getDashboardOverview(),
 			]);
 
+			runningUnavailable = running.status !== 'fulfilled' || queued.status !== 'fulfilled';
+			historyUnavailable = succeeded.status !== 'fulfilled' || failed.status !== 'fulfilled';
 			if (succeeded.status === 'fulfilled' && failed.status === 'fulfilled') {
 				const merged = [...succeeded.value, ...failed.value];
 				merged.sort((a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime());
@@ -70,28 +81,30 @@
 				const backendActive: Job[] = [];
 				if (running.status === 'fulfilled') backendActive.push(...running.value);
 				if (queued.status === 'fulfilled') backendActive.push(...queued.value);
-				runningJobs = backendActive.filter(j => !trackedIds.has(j.id));
+				if (!runningUnavailable) runningJobs = backendActive.filter(j => !trackedIds.has(j.id));
 			}
 			if (dash.status === 'fulfilled') {
 				overview = dash.value;
 			}
-			error = null;
+			const missing = [runningUnavailable && 'active processes', historyUnavailable && 'recent completions', dash.status === 'rejected' && 'autopilot'].filter(Boolean);
+			error = missing.length ? 'Unavailable: ' + missing.join(', ') + (syncedAt ? '. Last full update ' + syncedAt : '') : null;
+			if (!error) syncedAt = new Date().toLocaleTimeString();
 		} catch (e) {
 			error = e instanceof Error ? e.message : 'Failed to load pipeline data';
 		} finally {
 			loading = false;
+			refreshing = false;
 		}
 	}
 
 	const realtimeController = createRealtimeRefresh(refresh, {
-		fallbackMs: 15_000,
+		seeded: true, fallbackMs: 15_000,
 		pollWhenWsOfflineOnly: true,
 	});
 
 	onMount(() => {
 		refresh();
 		realtimeController.start();
-		if (activeTab === 'code-review') loadCodeReviewLog();
 	});
 
 	onDestroy(() => {
@@ -175,10 +188,10 @@
 <div class="p-6 space-y-6 font-mono text-sm">
 	<!-- Header -->
 	<div class="flex justify-between items-center">
-		<div class="flex items-center gap-4">
+		<div class="flex flex-wrap items-center gap-4">
 			<div>
-				<h1 class="text-[22px] font-semibold tracking-[-0.01em] text-sc-ink">Pipeline</h1>
-				<p class="text-xs text-sc-ink3 mt-1">Strategy funnel, background processes and autopilot status.</p>
+				<h1 class="text-[22px] font-semibold tracking-[-0.01em] text-sc-ink">Operations</h1>
+				<p class="text-xs text-sc-ink3 mt-1">Background processes and autopilot status. <a href="/lab" class="underline">Open The Forge →</a></p>
 			</div>
 			<div class="rounded-md flex bg-sc-panel2 border border-sc-line p-0.5 ml-4">
 				<button class="px-3 py-1 text-[12px] {activeTab === 'strategies' ? 'bg-sc-line2 text-sc-ink' : 'text-sc-ink2 hover:text-sc-ink'}" on:click={() => selectTab('strategies')} data-testid="pipeline-tab-strategies">Strategies</button>
@@ -235,16 +248,18 @@
 	{:else}
 
 	{#if error}
-		<div class="border border-red-900 bg-red-500/5 px-4 py-3 text-xs text-red-400">{error}</div>
+		<div class="border border-red-900 bg-red-500/5 px-4 py-3 text-xs text-red-400">{error} <button class="underline" on:click={refresh}>Retry</button></div>
 	{/if}
 
 	<!-- Active Processes — full width -->
 	<section class="rounded-md border border-sc-line bg-sc-panel overflow-hidden">
 		<div class="px-4 py-3 border-b border-sc-line flex justify-between items-center">
 			<h2 class="text-[14px] font-semibold text-sc-ink3">Active Processes</h2>
-			<span class="text-[11px] text-sc-ink3">{totalActive} running</span>
+			<span class="text-[11px] text-sc-ink3">{runningUnavailable ? 'Status unknown' : totalActive + ' running'}</span>
 		</div>
-		{#if totalActive === 0}
+		{#if runningUnavailable && totalActive === 0}
+			<p class="p-4 text-sm">Waiting for job status.</p>
+		{:else if totalActive === 0}
 			<div class="px-4 py-8 text-center text-sc-ink3 text-xs">
 				No active processes. Gauntlet runs, scans, and tournaments will appear here when running.
 			</div>
@@ -372,7 +387,9 @@
 			<div class="px-4 py-3 border-b border-sc-line">
 				<h2 class="text-[14px] font-semibold text-sc-ink3">Recent Completions</h2>
 			</div>
-			{#if recentJobs.length === 0}
+			{#if historyUnavailable && recentJobs.length === 0}
+				<p class="p-4 text-sm">Waiting for job history.</p>
+			{:else if recentJobs.length === 0}
 				<div class="px-4 py-8 text-center text-sc-ink3 text-xs">
 					{loading ? 'Loading...' : 'No recent job completions.'}
 				</div>
@@ -392,6 +409,12 @@
 								</span>
 								<span class="text-[10px] text-sc-ink3 tabular-nums flex-shrink-0">{timeAgo(job.updated_at)}</span>
 							</div>
+							{#if job.status === 'failed'}
+								<div class="flex gap-3 text-xs">
+									{#if job.strategy_id}<a class="underline" href={'/lab/strategy/' + encodeURIComponent(job.strategy_id)}>Inspect strategy</a>{/if}
+									<a class="underline" href="/pipeline?tab=code-review">Code review</a>
+								</div>
+							{/if}
 							{#if job.status === 'failed' && job.error}
 								<div class="mt-1 text-[10px] text-red-400/70 truncate pl-5" title={job.error}>{job.error}</div>
 							{/if}

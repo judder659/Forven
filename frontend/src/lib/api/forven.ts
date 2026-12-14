@@ -1,6 +1,7 @@
 import {
 	ACTIVE_API_BASE,
 	API_BASE,
+	deskReviewHeaders,
 	fetchApi,
 } from './core';
 import type { TaskAuditEvent, TaskContainer } from './lifecycle';
@@ -53,6 +54,8 @@ export interface ForvenDashboardResponse {
 		network?: string | null;
 	};
 	account?: {
+		account_scope?: string | null;
+		degraded?: boolean;
 		accountValue?: number;
 		totalMarginUsed?: number;
 		withdrawable?: number;
@@ -143,6 +146,8 @@ export interface ForvenRiskStatus {
 	/** Largest single-trade risk fraction across open positions (display-only). */
 	current_per_trade_risk?: number;
 	recovery_active?: boolean;
+	recovery_requires_operator?: boolean;
+	recovery_network?: string | null;
 	recovery_status?: string;
 	recovery_summary?: string;
 	/** REGIME-GATE-1: direction×regime entry gate status (null on gate errors). */
@@ -1765,10 +1770,12 @@ export async function promoteForvenStrategy(
 /** GO-LIVE-1: set (or clear, with null) a strategy's per-asset live notional ceiling. */
 export async function setLiveNotionalCeiling(
 	strategyId: string,
-	ceilingUsd: number | null
+	ceilingUsd: number | null,
+	scope?: string
 ): Promise<{ ok: boolean; strategy_id: string; ceiling: Record<string, unknown> | null }> {
 	return fetchApi(`/strategies/${encodeURIComponent(strategyId)}/live-ceiling`, {
 		method: 'PUT',
+		headers: deskReviewHeaders(scope),
 		body: JSON.stringify({ ceiling_usd: ceilingUsd }),
 	});
 }

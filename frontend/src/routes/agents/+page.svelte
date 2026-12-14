@@ -76,6 +76,7 @@
 
 	$: activeTab = normalizeTab($page.url.searchParams.get('tab'));
 	$: inSetup = SETUP_IDS.has(activeTab);
+	$: returnPath = $page.url.searchParams.get('from');
 	let lastSetup: SetupTab = 'routing';
 	$: if (inSetup) lastSetup = activeTab as SetupTab;
 
@@ -470,6 +471,9 @@
 					{/each}
 				</div>
 				<button type="button" class="rounded-md border border-sc-line2 px-3 py-1.5 text-[12px] text-sc-ink2 transition-colors hover:border-sc-ink hover:text-sc-ink" on:click={() => void refreshAll()}>Refresh</button>
+				{#if returnPath && /^\/(?![\\/])/.test(returnPath) && !/[\x00-\x1f]/.test(returnPath)}
+					<a class="terminal-button text-xs" href={returnPath}>Return to task</a>
+				{/if}
 				<a href="/settings" class="rounded-md border border-sc-line2 px-3 py-1.5 text-[12px] text-sc-ink2 transition-colors hover:border-sc-ink hover:text-sc-ink" title="App-wide settings: trading, notifications, data">App settings</a>
 			</div>
 		</div>

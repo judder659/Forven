@@ -33,6 +33,7 @@ export interface Poller {
 export function createPoller(
 	callback: () => void | Promise<void>,
 	intervalMs: number,
+	immediate = true,
 ): Poller {
 	let intervalId: ReturnType<typeof setInterval> | null = null;
 	let isRunning = false;
@@ -86,8 +87,7 @@ export function createPoller(
 		if (typeof document !== 'undefined') {
 			document.addEventListener('visibilitychange', onVisibilityChange);
 		}
-		// Fire one immediate tick, then start interval
-		void tick();
+		if (immediate) void tick();
 		intervalId = setInterval(tick, intervalMs);
 	}
 

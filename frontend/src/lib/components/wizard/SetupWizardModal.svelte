@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount, onDestroy } from 'svelte';
+	import { onMount, onDestroy, tick } from 'svelte';
 	import { goto } from '$app/navigation';
 	import {
 		getForvenAuthProviders,
@@ -100,7 +100,7 @@
 
 	async function checkInitialData(): Promise<void> {
 		try {
-			const catalog = await getCatalog({ stream: ['ohlcv'], limit: 1 });
+			const catalog = await getCatalog({ stream: ['ohlcv'], state: ['fresh', 'late', 'breach', 'frozen'], limit: 1 });
 			if (typeof catalog?.total === 'number') {
 				datasetCount = catalog.total;
 			}
@@ -240,7 +240,30 @@
 		skipConfirmOpen = true;
 	}
 
+	let dialog: HTMLDivElement;
+	let prior: HTMLElement | null = null;
+	onMount(() => {
+		prior = document.activeElement as HTMLElement;
+		return () => prior?.focus();
+	});
+	async function focusHeading() {
+		await tick();
+		dialog?.querySelector<HTMLElement>('#wizard-step-heading')?.focus();
+		const body = dialog?.querySelector<HTMLElement>('[data-step-body]');
+		if (body) body.scrollTop = 0;
+	}
+	$: if ($wizardOpen && $wizardStep >= 0) void focusHeading();
+
 	function handleKeydown(event: KeyboardEvent): void {
+		if (event.key === 'Tab' && dialog) {
+			const stops = Array.from(dialog.querySelectorAll<HTMLElement>('button:enabled, a[href], input:enabled, select:enabled, textarea:enabled, [tabindex="0"]'))
+				.filter(el => el.getClientRects().length && el.tabIndex >= 0);
+			const idx = stops.indexOf(document.activeElement as HTMLElement);
+			if (idx < 0 || (event.shiftKey ? idx === 0 : idx === stops.length - 1)) {
+				event.preventDefault();
+				stops[event.shiftKey ? stops.length - 1 : 0]?.focus();
+			}
+		}
 		if (event.key === 'Escape' && $wizardOpen && !finishing) {
 			closeWizard();
 		}
@@ -256,7 +279,7 @@
 		role="presentation"
 	>
 		<div
-			role="dialog"
+			bind:this={dialog} role="dialog"
 			aria-modal="true"
 			aria-labelledby="wizard-step-heading"
 			class="rounded-lg flex flex-col md:flex-row w-full max-w-5xl h-full max-h-[88vh] bg-sc-panel border border-sc-line shadow-2xl overflow-hidden"
@@ -284,7 +307,7 @@
 				</button>
 			</div>
 
-			<section class="flex-1 min-w-0 flex flex-col bg-sc-panel">
+			<section class="flex-1 min-h-0 min-w-0 flex flex-col bg-sc-panel">
 				<header class="flex items-start justify-between gap-4 px-6 py-4 border-b border-sc-line">
 					<div class="min-w-0">
 						<div class="flex items-center gap-2">
@@ -292,7 +315,7 @@
 								Step {$wizardStep + 1} of {STEPS.length}
 							</span>
 						</div>
-						<h2 id="wizard-step-heading" class="text-[17px] font-semibold text-sc-ink tracking-[-0.01em] mt-0.5">
+						<h2 tabindex="-1" id="wizard-step-heading" class="text-[17px] font-semibold text-sc-ink tracking-[-0.01em] mt-0.5">
 							{step.heading}
 						</h2>
 						<p class="text-xs text-sc-ink2 mt-0.5">{step.description}</p>
@@ -308,7 +331,7 @@
 					</button>
 				</header>
 
-				<div class="flex-1 min-h-0 overflow-y-auto px-6 py-5">
+				<div data-step-body class="flex-1 min-h-0 overflow-y-auto px-6 py-5">
 					{#if step.id === 'welcome'}
 						<WelcomeStep />
 					{:else if step.id === 'trading'}
@@ -377,7 +400,7 @@
 					</div>
 				{/if}
 
-				<footer class="flex items-center justify-between gap-3 px-6 py-3.5 border-t border-sc-line bg-sc-panel">
+				<footer class="flex shrink-0 flex-wrap items-center justify-between gap-3 px-6 py-3.5 border-t border-sc-line bg-sc-panel">
 					<button
 						type="button"
 						class="terminal-button text-[12px]"

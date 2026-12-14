@@ -209,3 +209,19 @@ def test_gtk_window_builds():
         timeout=60,
     )
     assert "constructed successfully" in result.stdout, result.stdout + result.stderr
+
+
+def test_gtk_without_a_display_reports_the_terminal_alternative(tmp_path):
+    py = _gtk_python()
+    if py is None:
+        pytest.skip("GTK 3 for Python is not installed")
+    result = subprocess.run(
+        [py, str(ROOT / "scripts" / "launcher_gtk.py"), "--smoke-test"],
+        env={"HOME": str(tmp_path), "PATH": os.environ["PATH"], "GDK_BACKEND": "x11"},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode != 0
+    assert "launcher.sh menu" in result.stderr
+    assert "Traceback" not in result.stderr

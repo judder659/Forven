@@ -1,0 +1,95 @@
+import { expect, test } from 'playwright/test';
+
+for (const mode of ['paper', 'live']) {
+	test(`${mode} desk never silently replaces the strategy in a trade link`, async ({ page }) => {
+		const other = {
+			id: 'session-b', strategy_id: 'S00002', strategy_name: 'Beta', timeframe: '1h',
+			symbol: 'BTC/USDT', current_price: 101, status: 'watching', trade_mode: 'both', capital: 1000
+		};
+		const writes: string[] = [];
+		await page.routeWebSocket('**/*', () => {});
+		await page.route('**/api/**', route => {
+			const request = route.request();
+			const path = new URL(request.url()).pathname;
+			if (request.method() !== 'GET') writes.push(path);
+			if (path === '/api/settings') return route.fulfill({ json: { setup_wizard_completed_at: '2026-01-01' } });
+			if (path === '/api/paper/sessions') return route.fulfill({ json: [other] });
+			return route.fulfill({ status: 503, json: { detail: 'Offline test' } });
+		});
+
+		await page.goto(`/${mode}-trades?select=S00001&keep=1#chart`);
+		const notice = page.getByTestId('desk-target-unavailable');
+		const row = page.getByTestId('desk-rail-item');
+		await expect(notice).toContainText('S00001');
+		await expect(notice.getByRole('link')).toHaveAttribute('href', '/all-trades');
+		await expect(row).toHaveAttribute('aria-pressed', 'false');
+		await expect(page.getByTestId('desk-ticket-review')).toHaveCount(0);
+		expect(new URL(page.url()).searchParams.get('select')).toBe('S00001');
+		await page.reload();
+		await expect(notice).toBeVisible();
+		await row.click();
+		await expect(row).toHaveAttribute('aria-pressed', 'true');
+		await expect(page).toHaveURL(new RegExp('/' + mode + '-trades[?]keep=1#chart$'));
+		await expect(notice).toHaveCount(0);
+		expect(writes).toEqual([]);
+	});
+}
+
+for (const mode of ['paper', 'live']) {
+	test(`${mode} desk discards stale reviews and never resubmits on a conflict`, async ({ page }) => {
+		const scope = 'a'.repeat(64);
+		const newScope = 'b'.repeat(64);
+		const firstReview = 'c'.repeat(64);
+		const nextReview = 'd'.repeat(64);
+		let changed = false;
+		const writes: { path: string; account: string; review: string }[] = [];
+		await page.addInitScript(() => localStorage.setItem('forven.risk_disclaimer.ack', '1'));
+		await page.routeWebSocket('**/*', () => {});
+		await page.route('**/api/**', route => {
+			const request = route.request();
+			const path = new URL(request.url()).pathname;
+			const account = mode === 'live' && changed ? newScope : scope;
+			if (request.method() !== 'GET') {
+				const headers = request.headers();
+				writes.push({ path, account: headers['x-forven-account-scope'], review: headers['x-forven-position-review'] });
+				return route.fulfill({ status: 409, json: { detail: 'The position changed. Refresh and review the action again.' } });
+			}
+			if (path === '/api/settings') return route.fulfill({ json: { setup_wizard_completed_at: '2026-01-01' } });
+			if (path === '/api/dashboard') return route.fulfill({ json: { account: { network: 'testnet', account_scope: account } } });
+			if (path === '/api/risk') return route.fulfill({ json: {} });
+			if (path === '/api/paper/sessions') return route.fulfill({ json: [{
+				id: 'session-a', strategy_id: 'S00001', strategy_name: 'Alpha', timeframe: '1h',
+				symbol: 'BTC/USDT', current_price: 101, status: 'position_open', trade_mode: 'both',
+				capital: 1000, account_scope: account,
+				position: {
+					id: 'open', side: 'long', symbol: 'BTC/USDT', entry_price: 100, size: 1, current_price: 101,
+					entry_time: '2026-01-01T00:00:00Z', unrealized_pnl: 1, unrealized_pnl_pct: 1,
+					position_review: mode === 'paper' && changed ? nextReview : firstReview
+				}
+			}] });
+			return route.fulfill({ status: 503, json: { detail: 'Offline fixture' } });
+		});
+
+		await page.goto(`/${mode}-trades?select=S00001`);
+		const close = page.getByTestId('desk-position-card').getByRole('button', { name: 'Close', exact: true });
+		const dialog = page.getByTestId('desk-confirm');
+		if (mode === 'live') await expect(page.getByTestId('desk-status')).toContainText(/testnet/i);
+		await close.click();
+		await expect(dialog).toBeVisible();
+		changed = true;
+		await page.evaluate(() => window.dispatchEvent(new Event('forven:reconnected')));
+		await expect(dialog).toHaveCount(0);
+		await expect(page.getByText(/Review it again before confirming/)).toBeVisible();
+		if (mode === 'live') await expect(page.getByText(/Waiting for the strategy and dashboard/)).toHaveCount(0);
+		expect(writes).toEqual([]);
+		await close.click();
+		await page.getByTestId('desk-confirm-go').click();
+		await expect(page.getByText(/Close failed.*The position changed/)).toBeVisible();
+		await expect(dialog).toHaveCount(0);
+		expect(writes).toEqual([{
+			path: '/api/paper/sessions/session-a/close-position',
+			account: mode === 'live' ? newScope : 'paper',
+			review: mode === 'live' ? firstReview : nextReview
+		}]);
+	});
+}

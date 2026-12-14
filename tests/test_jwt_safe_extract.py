@@ -8,9 +8,8 @@ from forven.auth import safe_extract_chatgpt_account_id
 
 
 def _mint(payload: dict) -> str:
-    """Mint an unsigned JWT for testing — we don't verify signatures here,
-    only the structural validation logic."""
-    return jwt.encode(payload, key="dummy", algorithm="HS256")
+    """Issue a disposable token for claim parsing tests."""
+    return jwt.encode(payload, key=b"x" * 32, algorithm="HS256")
 
 
 def test_extract_returns_account_id_for_trusted_issuer():

@@ -10,7 +10,7 @@ const api = vi.hoisted(() => Object.fromEntries([
 ].map((name) => [name, vi.fn()])));
 vi.mock('$lib/api', () => api);
 vi.mock('$lib/api/strategyCreator', () => ({ checkIdeaReadiness: vi.fn() }));
-vi.mock('$app/navigation', () => ({ goto: vi.fn() }));
+vi.mock('$app/navigation', () => ({ goto: vi.fn(), beforeNavigate: vi.fn() }));
 // lightweight-charts needs a canvas, which jsdom lacks.
 vi.mock('$lib/components/strategy/StrategyChart.svelte', async () => ({ default: (await import('./fixtures/Stub.svelte')).default }));
 const toast = vi.hoisted(() => vi.fn());

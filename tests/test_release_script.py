@@ -178,3 +178,62 @@ def test_release_fails_when_merged_work_is_held_back_by_a_red_check(monkeypatch,
 def test_release_with_nothing_merged_or_a_dry_run_still_succeeds(monkeypatch):
     assert _main_with_no_green_commit(monkeypatch, 0, []) == 0
     assert _main_with_no_green_commit(monkeypatch, 22, ["--dry-run"]) == 0
+
+
+def test_major_requires_explicit_preview_and_full_candidate(monkeypatch):
+    import pytest
+
+    monkeypatch.setattr(release, "git", lambda *args: pytest.fail("unexpected git operation"))
+    for flags in (["--kind", "major"], ["--kind", "major", "--dry-run"],
+                  ["--candidate", "a" * 40], ["--kind", "major", "--candidate", "a" * 40],
+                  ["--kind", "major", "--candidate", "main", "--dry-run"],
+                  ["--kind", "major", "--candidate", "a" * 40, "--dry-run", "--urgent"]):
+        with pytest.raises(SystemExit) as err:
+            release.main(flags)
+        assert err.value.code == 2
+
+
+def test_major_preview_requires_current_evidence_and_never_publishes(monkeypatch, capsys):
+    import pytest
+
+    sha = "a" * 40
+    previous = "b" * 40
+    notes = "New:\n- History\nFixes:\n- Drafts\nSafety:\n- Permissions"
+    reads = {("rev-parse", "HEAD"): sha, ("tag", "--list", "v*"): "v0.6.0",
+             ("rev-parse", "v0.6.0^{commit}"): previous,
+             ("show", f"{sha}:docs/release-notes/v1.0.0.md"): notes}
+    monkeypatch.setattr(release, "git", lambda *args: reads[args])
+    monkeypatch.setattr(release, "is_ancestor", lambda x, y: (x, y) == (previous, sha))
+    monkeypatch.setattr(release, "post_discord", lambda *args: pytest.fail("attempted announcement"))
+    monkeypatch.setattr(release, "ai_notes", lambda *args: pytest.fail("attempted AI call"))
+    monkeypatch.setattr(release, "github", lambda path: pytest.fail("offline preview called GitHub"))
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    flags = ["--kind", "major", "--dry-run", "--candidate", sha]
+    assert release.main(flags) == 1
+    preview = capsys.readouterr().out
+    assert "Forven 1.0.0" in preview and sha in preview and "HOLD" in preview
+    assert release.main([*flags[:-1], previous]) == 1
+
+    monkeypatch.setenv("GITHUB_TOKEN", "fixture")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "example/fixture")
+    good = {"head_sha": sha, "head_branch": "main", "status": "completed", "conclusion": "success"}
+    ci = {**good, "event": "push"}
+    windows = {**good, "event": "schedule"}
+    responses = {"/commits/main": {"sha": sha},
+                 f"/actions/workflows/ci.yml/runs?branch=main&head_sha={sha}&event=push&per_page=1":
+                     {"workflow_runs": [ci]},
+                 f"/actions/workflows/windows-full.yml/runs?branch=main&head_sha={sha}&per_page=1":
+                     {"workflow_runs": [windows]}}
+    monkeypatch.setattr(release, "github", lambda path: responses[path])
+    assert release.main(flags) == 0
+    for run in (ci, windows):
+        for field, invalid in (("head_sha", previous), ("head_branch", "other"), ("status", "in_progress"),
+                               ("conclusion", "failure"), ("event", "pull_request")):
+            with monkeypatch.context() as ctx:
+                ctx.setitem(run, field, invalid)
+                assert release.main(flags) == 1
+    responses["/commits/main"]["sha"] = previous
+    assert release.main(flags) == 1
+    reads[("show", f"{sha}:docs/release-notes/v1.0.0.md")] = "New:\n- partial"
+    monkeypatch.setattr(release, "github", lambda path: pytest.fail("invalid notes reached GitHub"))
+    assert release.main(flags) == 1

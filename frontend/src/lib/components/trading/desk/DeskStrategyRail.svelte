@@ -168,7 +168,7 @@
 			{/if}
 		{:else if shown.length === 0}
 			<div class="px-3 py-6 text-center text-[12px] text-sc-ink3">
-				{rows.length === 0 ? (mode === 'live' ? 'No strategy is trading real money.' : 'No strategy is in paper right now.') : 'No strategy matches this filter.'}
+				{rows.length === 0 ? (mode === 'live' ? 'No deployed strategies.' : 'No strategy is in paper right now.') : 'No strategy matches this filter.'}
 			</div>
 		{:else}
 			{#each shown as row (row.session.id)}

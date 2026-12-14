@@ -209,7 +209,7 @@ def api_delete_bot(bot_id: str) -> dict:
         close_open_bot_trades(bot_id, reason="bot_deleted")
     except Exception:
         pass
-    # Drop the bot's isolated ChromaDB memory collection (unbounded leak otherwise).
+    # Delete active notes and prevent reimport from the archived snapshot.
     try:
         from forven.bot_factory.memory import BotMemory
 

@@ -184,6 +184,11 @@ describe('order ticket', () => {
 		expect(ticketCalc({ ...base, stop: 90000 }).errors[0]).toContain("long's stop has to sit below");
 	});
 
+	it.each([null, NaN, Infinity])('blocks unknown wallet margin (%s)', freeMargin => {
+		const result = ticketCalc({ ...base, wallet: { name: 'long', freeMargin } });
+		expect(result.blocked).toBe(true);
+	});
+
 	it('blocks a live order over the wallet margin', () => {
 		const result = ticketCalc({ ...base, sizeMode: 'usd', usd: 5000, stop: 81000 });
 		expect(result.blocked).toBe(true);
