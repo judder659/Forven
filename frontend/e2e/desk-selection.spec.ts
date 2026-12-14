@@ -68,6 +68,7 @@ for (const mode of ['paper', 'live']) {
 		const firstReview = 'c'.repeat(64);
 		const nextReview = 'd'.repeat(64);
 		let changed = false;
+		let sessionNetwork: string | undefined;
 		const writes: { path: string; account: string; review: string }[] = [];
 		await page.routeWebSocket('**/*', () => {});
 		await page.route(isApiRequest, route => {
@@ -85,7 +86,7 @@ for (const mode of ['paper', 'live']) {
 			if (path === '/api/paper/sessions') return route.fulfill({ json: [{
 				id: 'session-a', strategy_id: 'S00001', strategy_name: 'Alpha', timeframe: '1h',
 				symbol: 'BTC/USDT', current_price: 101, status: 'position_open', trade_mode: 'both',
-				capital: 1000, account_scope: account,
+				capital: 1000, account_scope: account, account_network: sessionNetwork,
 				position: {
 					id: 'open', side: 'long', symbol: 'BTC/USDT', entry_price: 100, size: 1, current_price: 101,
 					entry_time: '2026-01-01T00:00:00Z', unrealized_pnl: 1, unrealized_pnl_pct: 1,
@@ -112,6 +113,25 @@ for (const mode of ['paper', 'live']) {
 		await expect(close).toBeFocused();
 		await close.press('Enter');
 		await expect(cancel).toBeFocused();
+		if (mode === 'live') {
+			// Keep the wallet, position and dashboard identical. Only the session network changes.
+			const blotterClose = page.getByTestId('desk-positions').getByRole('button', { name: 'Close', exact: true });
+			sessionNetwork = 'mainnet';
+			await page.evaluate(() => window.dispatchEvent(new Event('forven:reconnected')));
+			await expect(dialog).toHaveCount(0);
+			await expect(page.getByText(/report different networks/)).toBeVisible();
+			await expect(close).toBeDisabled();
+			await expect(blotterClose).toBeDisabled();
+			await expect(page.getByTestId('desk-position-card').locator('button:enabled, input:enabled')).toHaveCount(0);
+			expect(writes).toEqual([]);
+			sessionNetwork = 'testnet';
+			await page.evaluate(() => window.dispatchEvent(new Event('forven:reconnected')));
+			await expect(close).toBeEnabled();
+			await expect(blotterClose).toBeEnabled();
+			await expect(dialog).toHaveCount(0);
+			await close.press('Enter');
+			await expect(cancel).toBeFocused();
+		}
 		changed = true;
 		await page.evaluate(() => window.dispatchEvent(new Event('forven:reconnected')));
 		await expect(dialog).toHaveCount(0);

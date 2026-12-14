@@ -18,6 +18,7 @@
 	import DeskRiskPanel from './DeskRiskPanel.svelte';
 
 	export let mode: DeskMode;
+	export let network: 'mainnet' | 'testnet' | null = null;
 	export let rows: DeskRow[] = [];
 	export let fills: DeskFill[] = [];
 	export let journal: JournalEvent[] = [];
@@ -106,7 +107,7 @@
 									<td class={`${td} text-right`}>{math?.heldMs !== null && math?.heldMs !== undefined ? dur(math.heldMs) : '—'}</td>
 									<td class={`${td} text-right`}>
 										{#if leg.primary}
-											<button type="button" class="rounded border border-[#e5574f]/50 px-2 py-0.5 font-sans text-[12px] text-[#f3a39d] hover:bg-[#e5574f]/10 disabled:opacity-45" disabled={busy} on:click|stopPropagation={() => dispatch('close', row.session.id)}>Close</button>
+											<button type="button" class="rounded border border-[#e5574f]/50 px-2 py-0.5 font-sans text-[12px] text-[#f3a39d] hover:bg-[#e5574f]/10 disabled:opacity-45" disabled={busy || (mode === 'live' && !!row.session.account_network && row.session.account_network !== network)} on:click|stopPropagation={() => dispatch('close', row.session.id)}>Close</button>
 										{/if}
 									</td>
 								</tr>

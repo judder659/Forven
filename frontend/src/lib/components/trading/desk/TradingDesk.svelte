@@ -175,6 +175,7 @@
 		long: walletMargin(dash, risk, 'long'),
 		short: walletMargin(dash, risk, 'short'),
 	};
+	$: sessionNetworkMismatch = mode === 'live' && !!selected?.session.account_network && selected.session.account_network !== network;
 	$: reviewScope = deskReviewScope(mode, dash, selected?.session.account_scope);
 	$: budgetKey = JSON.stringify([ticketEquity, ticketLimits, mainWallet, walletFree, selected?.session.live_notional_ceiling_usd]);
 	$: gatesBlocking = mode === 'live' ? [
@@ -183,7 +184,7 @@
 		...(unavailable || policy !== true ? ['Account status unavailable or blocked'] : []),
 		...(!ticketLimits ? ['Risk limits unavailable'] : []),
 		...(!ticketEquity ? ['Current exchange balance unavailable'] : []),
-		...(selected?.session.account_network && selected.session.account_network !== network ? ['Session network mismatch'] : []),
+		...(sessionNetworkMismatch ? ['Session network mismatch'] : []),
 	] : [];
 	$: setPageContext({
 		summary: selected
@@ -449,7 +450,7 @@
 	$: if (confirmSpec && !confirmBusy && clock >= confirmSpec.expiresAt) expireReview();
 
 	$: if (confirmSpec && !confirmBusy && (archivedDetail || actionTarget(selected) !== confirmSpec.target
-		|| unavailable || confirmScope !== reviewScope || (mode === 'live' && confirmNetwork !== network) || (mode === 'live' && confirmSpec.increasesExposure && (gatesBlocking.length || confirmBudget !== budgetKey)))) {
+		|| unavailable || sessionNetworkMismatch || confirmScope !== reviewScope || (mode === 'live' && confirmNetwork !== network) || (mode === 'live' && confirmSpec.increasesExposure && (gatesBlocking.length || confirmBudget !== budgetKey)))) {
 		confirmSpec = null;
 		actionError = 'The strategy, position or account status changed. Review it again before confirming.';
 	}
@@ -747,7 +748,9 @@
 			<DeskStatusLine {mode} dashboard={dash} {policy} accountBlocked={gatesBlocking.length > 0} {jobs} wsConnected={$forvenWsConnected} now={clock} />
 			{#if mode === 'live'}
 				<DeskSlots />
-				{#if selected && !reviewScope && !unavailable}
+				{#if sessionNetworkMismatch && !unavailable}
+					<div role="status" class="text-sm text-amber-300">The strategy and dashboard report different networks. <button class="underline" on:click={() => void loadFast()}>Refresh</button></div>
+				{:else if selected && !reviewScope && !unavailable}
 					<div role="status" class="text-sm text-amber-300">Waiting for the strategy and dashboard to confirm the same wallet. <button class="underline" on:click={() => void loadFast()}>Refresh</button></div>
 				{:else if dash?.account?.degraded}
 					<div role="status" class="text-sm text-amber-300">Wallet data is incomplete. New orders need a current balance.</div>
@@ -846,7 +849,7 @@
 											timeframe={selected.timeframe}
 											leverage={num(selected.session.leverage) ?? 1}
 											market={market?.assets?.[legAsset(leg, selected.asset)] ?? null}
-											busy={busy || unavailable}
+											busy={busy || unavailable || sessionNetworkMismatch}
 											legIndex={index}
 											legCount={selected.legs.length}
 											on:action={(event) => selected && positionAction(selected.session.id, event.detail)}
@@ -875,7 +878,7 @@
 										limits={ticketLimits}
 										{gatesBlocking}
 										{network}
-										busy={busy || unavailable}
+										busy={busy || unavailable || sessionNetworkMismatch}
 										on:review={(event) => reviewOrder(event.detail)}
 									/>
 								{/if}
@@ -888,7 +891,7 @@
 									<DeskExpectationPanel {mode} row={selected} />
 								</div>
 							{:else}
-								<DeskDetailsPanel {mode} row={selected} {sliceUsd} busy={busy || unavailable} on:saveCeiling={(event) => saveCeiling(event.detail)} />
+								<DeskDetailsPanel {mode} row={selected} {sliceUsd} busy={busy || unavailable || sessionNetworkMismatch} on:saveCeiling={(event) => saveCeiling(event.detail)} />
 							{/if}
 						</div>
 					{/if}
@@ -897,6 +900,7 @@
 
 			<DeskBlotter
 				{mode}
+				{network}
 				{rows}
 				{fills}
 				{journal}
