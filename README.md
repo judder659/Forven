@@ -9,7 +9,7 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-blue.svg" alt="License: AGPL-3.0-or-later"></a>
   <a href="https://github.com/judder659/Forven/actions/workflows/ci.yml"><img src="https://github.com/judder659/Forven/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
-  <img src="https://img.shields.io/badge/python-3.11%2B-3776ab.svg" alt="Python 3.11+">
+  <img src="https://img.shields.io/badge/python-3.11.5%2B-3776ab.svg" alt="Python 3.11.5+">
   <img src="https://img.shields.io/badge/SvelteKit-5-ff3e00.svg" alt="SvelteKit 5">
   <a href="https://forven.app"><img src="https://img.shields.io/badge/docs-forven.app-0b7285.svg" alt="Docs"></a>
   <a href="https://discord.gg/vzSQTneq6a"><img src="https://img.shields.io/badge/chat-Discord-5865f2.svg" alt="Discord"></a>
@@ -43,7 +43,7 @@ Forven is under active development and changes quickly. It is a research tool: *
 
 ## Quick start
 
-**Requirements:** Python 3.11+, Node.js 20.19+ (or 22+) and git.
+**Requirements:** Python 3.11.5+, Node.js (20.x from 20.19, 22.x from 22.12 or 24+) and git.
 
 ```bash
 git clone https://github.com/judder659/Forven.git
@@ -112,7 +112,7 @@ More detail: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`docs/USER_MANU
 
 | Layer | Technology |
 |---|---|
-| Backend | Python 3.11+, FastAPI, uvicorn |
+| Backend | Python 3.11.5+, FastAPI, uvicorn |
 | Frontend | SvelteKit 2, Svelte 5, Tailwind CSS, Vite |
 | Storage | SQLite and workspace files under `FORVEN_HOME` (default `~/.forven`); SQLite full-text search for bot memory; DuckDB/Parquet market data |
 | Exchanges | Hyperliquid (testnet by default), via CCXT and the Hyperliquid SDK |

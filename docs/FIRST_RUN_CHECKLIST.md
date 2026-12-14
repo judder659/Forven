@@ -4,8 +4,8 @@ Use this checklist when cloning Forven onto a new machine.
 
 ## 1. Install prerequisites
 
-- [ ] Python 3.11+ is installed
-- [ ] Node.js 20+ is installed
+- [ ] Python 3.11.5+ is installed
+- [ ] Node.js 20.19+ (20.x), 22.12+ (22.x) or 24+ is installed
 - [ ] Git is installed
 - [ ] You have repository access and can clone successfully
 
