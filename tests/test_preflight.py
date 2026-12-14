@@ -81,3 +81,33 @@ def test_ccxt_uses_standard_json():
     assert orjson is None
     client = preflight.load_ccxt().binance()
     assert client.parse_json('{"symbol":"BTC/USDT"}') == {"symbol": "BTC/USDT"}
+
+
+def test_security_floors_reject_affected_versions_in_local_and_ci_installs() -> None:
+    from pathlib import Path
+
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+
+    root = Path(__file__).resolve().parents[1]
+
+    def requirements(lines: list[str]) -> dict[str, Requirement]:
+        parsed = [Requirement(s) for s in lines if s.strip() and not s.startswith("#")]
+        return {canonicalize_name(r.name): r for r in parsed}
+
+    app = requirements(preflight._declared_requirements())
+    ci = requirements((root / "requirements-ci.txt").read_text(encoding="utf-8").splitlines())
+    frozen = requirements((root / "packaging/requirements-frozen.txt").read_text(encoding="utf-8").splitlines())
+    affected = {
+        "filelock": "4.2.4",
+        "lxml-html-clean": "0.4.5",
+        "opentelemetry-api": "1.45.1",
+        "soupsieve": "3.0.4",
+        "cryptography": "48.0.1",
+    }
+    for name, old_version in affected.items():
+        (pin,) = frozen[name].specifier
+        assert pin.operator == "=="
+        for deps in (app, ci):
+            assert old_version not in deps[name].specifier, name
+            assert pin.version in deps[name].specifier, name

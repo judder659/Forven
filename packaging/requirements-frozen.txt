@@ -38,7 +38,7 @@ eth_abi==6.0.0
 fastapi==0.162.0
 feedparser-sgmllib==2.1.0
 feedparser==6.0.14
-filelock==4.2.4
+filelock==4.3.0
 frozenlist==1.8.0
 h11==0.16.0
 hexbytes==2.0.0
@@ -54,7 +54,7 @@ jsonschema==4.26.0
 jusText==3.0.2
 limits==5.8.0
 lxml==6.1.3
-lxml_html_clean==0.4.5
+lxml_html_clean==0.4.7
 markdown-it-py==4.2.0
 mcp==1.30.0
 mdurl==0.1.2
@@ -63,7 +63,7 @@ multidict==6.9.1
 multitasking==0.0.13
 narwhals==2.27.1
 numpy==2.5.5
-opentelemetry-api==1.45.1
+opentelemetry-api==1.45.2
 packaging==26.4
 pandas==3.1.0
 parsimonious==0.10.0
@@ -97,7 +97,7 @@ scikit-learn==1.9.1
 scipy==1.18.1
 setuptools==84.2.1
 slowapi==0.1.10
-soupsieve==3.0.4
+soupsieve==4.0
 sse-starlette==3.5.1
 starlette==1.10.0
 threadpoolctl==3.7.0

@@ -25,9 +25,9 @@ dependencies = [
     "rich>=13.0",
     "httpx>=0.25",
     "PyJWT>=2.8",
-    "cryptography>=41.0",
+    "cryptography>=50.0.2",
     "croniter>=2.0",
-    "filelock>=3.13",
+    "filelock>=4.3.0,<5",
     "ruff>=0.4",
     # API surface + request/response validation. A FastAPI or pydantic major
     # rewrites validation semantics, which is how a malformed order payload
@@ -69,6 +69,11 @@ dependencies = [
     # dateparser (pulled in by trafilatura) fails at import time on tzlocal 5.4.2.
     "tzlocal>=5.2,!=5.4.2",
     "beautifulsoup4>=4.12",
+    # Explicit floors keep vulnerable transitive versions out of existing
+    # installs as well as fresh environments. Preflight checks direct specs.
+    "soupsieve>=4.0,<5",
+    "lxml-html-clean>=0.4.7,<1",
+    "opentelemetry-api>=1.45.2,<2",
     "yfinance>=0.2",
     "yt-dlp>=2025.1.0",
     # Forven uses mcp.server.fastmcp, which was removed in MCP 2.x.

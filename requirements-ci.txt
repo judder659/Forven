@@ -11,18 +11,20 @@ beautifulsoup4>=4.12
 ccxt>=4.5.42,<4.5.43
 click>=8.0
 croniter>=2.0
-cryptography>=41.0
+cryptography>=50.0.2
 discord.py>=2.3
 duckdb>=1.1.0,<2
 eth-account>=0.13.0,<1
 fastapi>=0.111.0,<1
 feedparser>=6.0
-filelock>=3.13
+filelock>=4.3.0,<5
 httpx>=0.25
 hyperliquid-python-sdk>=0.22.0,<1
+lxml-html-clean>=0.4.7,<1
 # Forven uses mcp.server.fastmcp, which was removed in MCP 2.x.
 mcp>=1.0,<2
 numpy>=1.26,<2.6
+opentelemetry-api>=1.45.2,<2
 packaging>=23.0
 pandas>=2.2,<3.2
 psutil>=5.9
@@ -44,6 +46,7 @@ ruff>=0.4
 scikit-learn>=1.5,<1.10
 scipy>=1.11,<1.19
 slowapi>=0.1.9,<1
+soupsieve>=4.0,<5
 trafilatura>=2.0
 # Match the tested runtime. Skip 5.4.2, which breaks dateparser at import.
 tzlocal==5.4.5
