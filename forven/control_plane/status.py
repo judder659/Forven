@@ -55,6 +55,33 @@ def _row_int(row: object, key: str) -> int:
         return 0
 
 
+def _failed_execution_lock(conn: sqlite3.Connection, now: datetime) -> dict[str, object] | None:
+    # A timed-out worker can outlive its scheduler await in a different process.
+    # The scheduler keeps its claim until exit. A fresh claim, however, still
+    # carries the previous result, so compare both timestamps at full precision.
+    row = conn.execute(
+        """
+        SELECT running_since, last_run_at, last_status
+        FROM scheduler_jobs
+        WHERE id = 'forven-scanner-hourly' AND running_since IS NOT NULL
+          AND last_status IN ('error', 'timeout')
+        """
+    ).fetchone()
+    if row is None:
+        return None
+    started = _parse_health_timestamp(row["running_since"])
+    reported = _parse_health_timestamp(row["last_run_at"])
+    if started is None or reported is None or not started <= reported <= now:
+        return None
+    # Public health probes must never include the raw exception or payload.
+    return {
+        "status": row["last_status"],
+        "running_since": started.isoformat(),
+        "reported_at": reported.isoformat(),
+        "held_seconds": int((now - started).total_seconds()),
+    }
+
+
 def _runtime_health_summary(connection: sqlite3.Connection | None = None) -> dict[str, object]:
     now = datetime.now(timezone.utc)
     issues: list[str] = []
@@ -123,6 +150,7 @@ def _runtime_health_summary(connection: sqlite3.Connection | None = None) -> dic
                   AND datetime(running_since) < datetime('now','-60 minutes')
                 """
             ).fetchone()
+            failed_lock = _failed_execution_lock(conn, now)
             schedule_rows = conn.execute(
                 """
                 SELECT id, next_run_at, running_since
@@ -135,7 +163,7 @@ def _runtime_health_summary(connection: sqlite3.Connection | None = None) -> dic
             ).fetchall()
     except Exception as exc:
         issues.append(f"runtime DB health check failed: {exc}")
-        queue_row = brain_row = job_row = None
+        queue_row = brain_row = job_row = failed_lock = None
         schedule_rows = []
 
     queue_details = {
@@ -157,6 +185,10 @@ def _runtime_health_summary(connection: sqlite3.Connection | None = None) -> dic
     details["long_running_scheduler_jobs"] = long_running_jobs
     if long_running_jobs:
         issues.append(f"long_running_scheduler_jobs={long_running_jobs}")
+
+    details["execution_scanner_lock_after_failure"] = failed_lock
+    if failed_lock:
+        issues.append(f"Execution scanner lock still held after {failed_lock['status']}")
 
     overdue_due_job_ids: list[str] = []
     overdue_cutoff = now - timedelta(minutes=5)
