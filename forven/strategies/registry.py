@@ -233,7 +233,11 @@ def get_active() -> dict[str, BaseStrategy]:
             return dict(cached[0])
 
         active = dict(_registry)
-        _load_db_strategies(active)
+        if _load_db_strategies(active) is False:
+            # A concurrent edit superseded the snapshot, or a read failed.
+            # Never stamp this partial result with the new database signature.
+            _ACTIVE_CACHE = None
+            return active
         # Signature AFTER the hydrate: it may backfill runtime_type (bumping
         # updated_at), and the post-write state is what the cache now mirrors.
         _ACTIVE_CACHE = (active, _active_rows_signature(), time.monotonic())
@@ -533,19 +537,36 @@ def load_imported_runtime_type(runtime_type: str) -> type[BaseStrategy] | None:
     """Load one newly installed imported module, exclusively inside the worker."""
     if not _in_strategy_worker() or not imported_module_exists(runtime_type):
         return None
+    from forven.strategies import imported
+
+    modname = runtime_type[len(IMPORTED_TYPE_PREFIX):]
+    qualified = f"forven.strategies.imported.{modname}"
+    paths = (Path(root) / f"{modname}.py" for root in imported.__path__)
+    source = next((path for path in paths if path.is_file()), None)
+    if source is None:
+        return None
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
     existing = _TYPE_MAP.get(runtime_type)
     if existing is not None:
+        # A warm worker must not silently run an old implementation after a
+        # same-name edit, or a custom class claiming the imported namespace.
+        if existing.__module__ != qualified or existing.__dict__.get("_forven_source_sha256") != digest:
+            raise RegistryTypeError(f"imported.{modname} changed; restart the worker and revalidate")
         return existing
-    modname = runtime_type[len(IMPORTED_TYPE_PREFIX):]
     assert_custom_module_safe(modname, package="imported")
     importlib.invalidate_caches()
-    module = importlib.import_module(f"forven.strategies.imported.{modname}")
+    module = importlib.import_module(qualified)
     cls = _resolve_module_strategy_class(module)
-    if cls is None:
+    if cls is None or cls.__module__ != qualified:
         raise RegistryTypeError(f"no single BaseStrategy subclass in imported.{modname}")
     errors = _registry_type_validation_errors(cls)
     if errors:
         raise RegistryTypeError("; ".join(errors))
+    if (Path(module.__file__).resolve() != source.resolve()
+            or hashlib.sha256(source.read_bytes()).hexdigest() != digest
+            or cls.__dict__.get("_forven_source_sha256", digest) != digest):
+        raise RegistryTypeError(f"imported.{modname} changed during load; restart the worker and revalidate")
+    cls._forven_source_sha256 = digest
     _TYPE_MAP[runtime_type] = cls
     return cls
 
@@ -676,9 +697,9 @@ def _load_builtin_strategy_module(modname: str) -> None:
 def _register_module_type_tolerant(module, *, raise_on_skip: bool = False) -> None:
     """Register a custom module's TYPE_NAME -> class.
 
-    A well-formed module (module-level ``STRATEGY_CLASS`` class + ``TYPE_NAME``)
-    keeps the historical last-writer-wins behavior, so existing strategies keep
-    resolving to the exact same class they do today.
+    A well-formed module declares a module-level ``STRATEGY_CLASS`` and
+    ``TYPE_NAME``. Both explicit and inferred declarations respect existing
+    registrations.
 
     For common codegen contract slips — ``STRATEGY_CLASS`` declared as a string,
     no module-level ``STRATEGY_CLASS`` at all, or ``TYPE_NAME`` declared only as a
@@ -713,7 +734,7 @@ def _register_module_type_tolerant(module, *, raise_on_skip: bool = False) -> No
         type_name = getattr(cls, "TYPE_NAME", None)
     if not type_name:
         return
-    if isinstance(type_name, str) and type_name in _TYPE_MAP:
+    if not raise_on_skip and isinstance(type_name, str) and type_name in _TYPE_MAP:
         # Never override an already-registered type from the tolerant path.
         # (Non-strings can never be registered, so they skip straight to the
         # register_type name validation for a precise diagnostic.)
@@ -796,7 +817,12 @@ def assert_custom_module_safe(modname: str, package: str = "custom") -> None:
     try:
         from forven.sandbox.ast_guard import scan_source
 
-        report = scan_source(source_path.read_text(encoding="utf-8", errors="replace"))
+        report = scan_source(source_path.read_text(encoding="utf-8"))
+    except UnicodeDecodeError as exc:
+        raise ImportError(
+            f"custom.{modname} is not valid UTF-8 at byte {exc.start}; "
+            "save a UTF-8 copy and revalidate before use"
+        ) from exc
     except Exception as exc:  # never import unscanned code if the guard itself fails
         raise ImportError(f"security scan failed for custom.{modname}: {exc}") from exc
     if not report.ok:
@@ -815,31 +841,38 @@ def assert_custom_module_safe(modname: str, package: str = "custom") -> None:
 def _load_custom_strategy_module(modname: str, package: str = "custom") -> None:
     assert_custom_module_safe(modname, package=package)
     module = importlib.import_module(f"forven.strategies.{package}.{modname}")
-    if hasattr(module, "STRATEGIES"):
-        for sid, cls, params in module.STRATEGIES:
-            register(cls(sid, params))
-    # raise_on_skip=True: a class that fails the abstract contract raises
-    # RegistryTypeError so discover() records the module as broken and warns once,
-    # rather than re-attempting (and re-warning) on every import.
+    # Build the complete set off-registry. A later constructor or TYPE_NAME
+    # check can fail, and a quarantined module must never leave live IDs behind.
+    instances: dict[str, BaseStrategy] = {}
+    for sid, cls, params in getattr(module, "STRATEGIES", ()):
+        instance = cls(sid, params)
+        existing = _registry.get(instance.strategy_id)
+        if instance.strategy_id in instances or (existing is not None and type(existing) is not cls):
+            raise RegistryTypeError(f"strategy ID {instance.strategy_id!r} is already registered")
+        instances[instance.strategy_id] = instance
     _register_module_type_tolerant(module, raise_on_skip=True)
+    if instances:
+        _registry.update(instances)
+        invalidate_active_cache()
 
 
 def _load_archived_custom_runtime_type(runtime_name: str) -> bool:
-    module_name = _ARCHIVED_CUSTOM_MODULES.get(str(runtime_name or "").strip().lower())
-    if not module_name:
-        return False
-    if module_name in _FAILED_CUSTOM_MODULES:
-        return False
-    try:
-        _load_custom_strategy_module(module_name)
-    except (RegistryTypeError, ImportError, SystemExit):
-        # Broken/guard-rejected archived module — don't let the error escape the
-        # runtime-type resolver (the type simply stays unresolved), and remember
-        # the failure so every later hydrate doesn't re-read and re-execute the
-        # same broken file.
-        _FAILED_CUSTOM_MODULES.add(module_name)
-        return False
-    return str(runtime_name or "").strip() in _TYPE_MAP
+    with _DISCOVERY_LOCK:
+        name = str(runtime_name or "").strip()
+        module_name = _ARCHIVED_CUSTOM_MODULES.get(name.lower())
+        if not module_name or module_name in _FAILED_CUSTOM_MODULES:
+            return False
+        if name in _TYPE_MAP:
+            return True
+        try:
+            _load_custom_strategy_module(module_name)
+        except (Exception, SystemExit) as exc:
+            # Match ordinary discovery: invalid source, import-time errors and
+            # constructor failures quarantine this module, not the whole scan.
+            _FAILED_CUSTOM_MODULES.add(module_name)
+            log.warning("Skipping archived strategy module %s: %s", module_name, exc)
+            return False
+        return name in _TYPE_MAP
 
 
 def find_archived_runtime_class(runtime_name: str) -> type[BaseStrategy] | None:
@@ -892,7 +925,7 @@ def find_archived_runtime_class(runtime_name: str) -> type[BaseStrategy] | None:
     return None
 
 
-def _load_db_strategies(target: dict):
+def _load_db_strategies(target: dict[str, BaseStrategy]) -> bool:
     """Load strategies from SQLite with status='deployed'|'paper'."""
     try:
         from forven.db import get_db
@@ -902,10 +935,11 @@ def _load_db_strategies(target: dict):
             ).fetchall()
     except Exception as e:
         log.warning("Could not load DB strategies: %s", e)
-        return
+        return False
 
+    backfills = []
+    current = True
     try:
-        from forven.db import get_db
         with get_db() as conn:
             for raw_row in rows:
                 row = dict(raw_row)
@@ -948,31 +982,9 @@ def _load_db_strategies(target: dict):
                     if row.get("symbol"):
                         canonical_params["_asset"] = row["symbol"]
 
-                    runtime_type_value = str(row.get("runtime_type") or "").strip()
-                    if runtime_type_value != resolved_runtime_type:
-                        conn.execute(
-                            "UPDATE strategies SET runtime_type = ?, updated_at = ? WHERE id = ?",
-                            (
-                                resolved_runtime_type,
-                                datetime.now(timezone.utc).isoformat(),
-                                sid,
-                            ),
-                        )
-
-                    expected_class = _TYPE_MAP.get(resolved_runtime_type)
-                    if sid in target and expected_class is not None and isinstance(target[sid], expected_class):
-                        strategy = target[sid]
-                        strategy.params = {**strategy.default_params, **canonical_params}
-                        _attach_runtime_metadata(
-                            strategy,
-                            family_type=resolve_strategy_family(stype),
-                            runtime_type=resolved_runtime_type,
-                            runtime_source=str(runtime_meta.get("source") or "registry"),
-                            param_meta=canonical_meta,
-                        )
-                        _inject_regime_metadata(strategy, compatible_regimes, is_all_rounder)
-                        continue
-
+                    # Always construct from the current row. Replacing .params
+                    # on a shared template leaves .p and constructor-derived
+                    # state stale, and could bypass the sandbox-only branch.
                     # Untrusted-origin (sandbox-only) strategies promoted to paper/live
                     # are hydrated as the non-executing proxy — the real class is never
                     # imported in the parent; the scanner routes execution to the worker.
@@ -994,15 +1006,37 @@ def _load_db_strategies(target: dict):
                     )
                     _inject_regime_metadata(strategy, compatible_regimes, is_all_rounder)
                     target[sid] = strategy
+                    if str(row.get("runtime_type") or "").strip() != resolved_runtime_type:
+                        backfills.append((sid, resolved_runtime_type, row))
                 except (Exception, SystemExit) as row_exc:
+                    # A malformed DB row must not execute template defaults.
+                    target.pop(sid, None)
                     dedupe_key = (sid, str(row_exc))
                     if dedupe_key in _BAD_ROW_LOGGED:
                         log.debug("Skipping bad strategy row %s: %s", sid, row_exc)
                     else:
                         _BAD_ROW_LOGGED.add(dedupe_key)
                         log.warning("Skipping bad strategy row %s: %s", sid, row_exc)
+            # Do not run discovery or constructors while holding SQLite's writer.
+            # Only backfill the exact row version we successfully hydrated.
+            now = datetime.now(timezone.utc).isoformat()
+            for sid, resolved, original in backfills:
+                updated = conn.execute(
+                    "UPDATE strategies SET runtime_type = ?, updated_at = ? "
+                    "WHERE id = ? AND type IS ? AND runtime_type IS ? AND updated_at IS ? "
+                    "AND status IS ? AND sandbox_only IS ?",
+                    (resolved, now, sid, original["type"], original.get("runtime_type"),
+                     original.get("updated_at"), original["status"], original.get("sandbox_only")),
+                )
+                if updated.rowcount != 1:
+                    target.pop(sid, None)
+                    current = False
     except Exception as e:
         log.warning("Could not hydrate DB strategies: %s", e)
+        for sid, _, _ in backfills:
+            target.pop(sid, None)
+        return False
+    return current
 
 
 def _parse_json_list(value) -> list[str]:

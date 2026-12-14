@@ -240,30 +240,29 @@ def _describe_signal_walk_error(exc: Exception) -> str:
     return msg
 
 
-def _resolve_worker_strategy_class(original_strategy_type: str, family_strategy_type: str):
-    """Resolve a strategy class inside an isolated worker, importing the MINIMUM
-    registry slice needed.
+def _resolve_worker_strategy_class(
+    original_strategy_type: str, family_strategy_type: str,
+) -> type[BaseStrategy] | None:
+    """Resolve the exact builtin before scanning unrelated custom modules.
 
-    Full ``discover()`` imports AND AST-security-scans every active custom strategy
-    module — measured at ~12s on EVERY spawn — which the optimizer grid and
-    parameter_jitter pay dozens-to-hundreds of times per run, dwarfing the actual
-    simulation. A BUILT-IN strategy (a vectorized/checker type) is never backed by a
-    custom module, so builtin-only discovery (~0.07s) resolves it identically. Custom
-    or unrecognized types fall back to full discovery, so their resolution is
-    byte-identical to before — throughput is never traded for correctness.
+    Most shipped classes are outside the vectorized/checker tables. Their
+    registered names are reserved, so custom discovery cannot override them.
+    Always probe the original type, never a variant's family.
     """
-    norm = str(original_strategy_type or "").strip().lower()
-    if norm in _VECTORIZABLE_TYPES or norm in SIGNAL_CHECKERS:
-        # Built-in original: builtin discovery alone resolves the class (or leaves it
-        # None for pure checker/vectorized types, which run via the checker path).
-        try:
-            from forven.strategies.registry import _TYPE_MAP, discover
+    from forven.strategies.registry import _TYPE_MAP, discover
 
-            discover(include_custom=False)
-            return _TYPE_MAP.get(norm)
-        except (ImportError, AttributeError, SyntaxError):
+    norm = str(original_strategy_type or "").strip().lower()
+    try:
+        discover(include_custom=False)
+    except (ImportError, AttributeError, SyntaxError):
+        if norm in _VECTORIZABLE_TYPES or norm in SIGNAL_CHECKERS:
             return None
-    # Custom or unrecognized type: full discovery (today's exact resolution).
+        raise
+    cls = _TYPE_MAP.get(norm)
+    if norm in _VECTORIZABLE_TYPES or norm in SIGNAL_CHECKERS:
+        return cls
+    if cls is not None and cls.__module__.startswith("forven.strategies.builtin."):
+        return cls
     return _resolve_strategy_class(original_strategy_type)
 
 
@@ -865,7 +864,10 @@ def get_strategy_supported_trade_modes(
     # strict guard is unchanged for a caller merely REQUESTING an undeclared
     # mode on a long-only strategy.
     declared_defaults = getattr(strategy_obj, "default_params", None) if strategy_obj is not None else None
-    if declared_defaults is None and strategy_type:
+    from forven.strategies.sandbox_proxy import is_sandbox_only_type
+
+    is_sandbox_only = bool(getattr(strategy_obj, "sandbox_only", False)) or is_sandbox_only_type(strategy_type)
+    if declared_defaults is None and strategy_type and not is_sandbox_only:
         try:
             from forven.strategies.registry import _TYPE_MAP, discover
 
@@ -898,14 +900,6 @@ def get_strategy_supported_trade_modes(
     # dual-side strategy isn't rejected as "does not support trade_mode='both'". Scoped to
     # sandbox-only types so the strict guard is unchanged for first-party strategies we
     # CAN introspect.
-    is_sandbox_only = bool(getattr(strategy_obj, "sandbox_only", False))
-    if not is_sandbox_only and strategy_type:
-        try:
-            from forven.strategies.sandbox_proxy import is_sandbox_only_type
-
-            is_sandbox_only = is_sandbox_only_type(strategy_type)
-        except Exception:
-            is_sandbox_only = False
     if is_sandbox_only:
         supported.add(_default_trade_mode_from_params(params))
 
@@ -1574,8 +1568,10 @@ def _resolve_strategy_class(strategy_type: str | None) -> type[BaseStrategy] | N
         _TYPE_MAP, discover, find_archived_runtime_class, resolve_runtime_type,
     )
 
+    from forven.strategies.sandbox_proxy import is_sandbox_only_type
+
     normalized_type = str(strategy_type or "").strip().lower()
-    if not normalized_type:
+    if not normalized_type or is_sandbox_only_type(normalized_type):
         return None
     discover()
     resolved, _meta = resolve_runtime_type(normalized_type, normalized_type)
@@ -6277,8 +6273,12 @@ def backtest_strategy(
     # incorrectly mapped to the "funding" family (which requires live funding data)
 
     from forven.strategies.registry import _TYPE_MAP, discover
+    from forven.strategies.sandbox_proxy import SandboxOnlyStrategy, is_sandbox_only_type
 
-    discover()  # Ensure registry is populated
+    # A sandbox-only type is resolved by its exact module in the worker.
+    # Loading unrelated local extensions cannot supply its class here.
+    if not is_sandbox_only_type(original_strategy_type):
+        discover()
 
     resolved_family_type = resolve_strategy_family(original_strategy_type)
     family_variant_uses_builtin = (
@@ -6313,7 +6313,6 @@ def backtest_strategy(
 
     params = canonical.params if hasattr(canonical, "params") else params
     strategy_probe = None
-    from forven.strategies.sandbox_proxy import is_sandbox_only_type, SandboxOnlyStrategy
 
     if is_sandbox_only_type(original_strategy_type):
         # Untrusted-origin (imported) strategy: a non-executing proxy stands in for
@@ -8857,13 +8856,6 @@ def preview_strategy_signals(
     if total_bars < 210:
         warnings.append(f"Only {total_bars} bars available — at least ~210 are needed before any signal can fire.")
         return empty
-
-    # Resolve the signal checker / strategy class the same way the worker does.
-    try:
-        from forven.strategies.registry import discover
-        discover()
-    except (ImportError, AttributeError, SyntaxError):
-        pass
 
     family_type = str(strategy_type or "").strip()
     strategy_obj = None

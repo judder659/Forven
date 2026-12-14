@@ -67,3 +67,42 @@ def test_guard_failure_cannot_be_bypassed_by_late_loading(imported_fixture, monk
     with pytest.raises(registry.RegistryTypeError, match="AST guard"):
         registry.load_imported_runtime_type(runtime)
     assert runtime not in registry._TYPE_MAP
+
+
+def test_missing_import_never_discovers_unrelated_modules(
+    imported_fixture: tuple[str, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime, directory = imported_fixture
+    monkeypatch.setattr(registry, "_in_strategy_worker", lambda: True)
+    monkeypatch.setattr(registry, "discover", lambda: pytest.fail("missing import triggered a full scan"))
+    pd.DataFrame({"close": [1, 2]}).to_parquet(directory / "in.parquet")
+    (directory / "request.json").write_text(json.dumps({"strategy_type": runtime + "_missing"}))
+    with pytest.raises(sw.StrategyWorkerError, match="unknown strategy type"):
+        sw._compute_signals(directory)
+
+
+def test_worker_rejects_cached_class_after_same_size_edit(
+    imported_fixture: tuple[str, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime, directory = imported_fixture
+    monkeypatch.setattr(registry, "_in_strategy_worker", lambda: True)
+    pd.DataFrame({"close": range(10)}).to_parquet(directory / "in.parquet")
+    (directory / "request.json").write_text(json.dumps({"strategy_type": runtime}))
+    assert sw._compute_signals(directory)
+    path = directory / "worker_late_intake_fixture.py"
+    original = path.read_bytes()
+    path.write_bytes(original.replace(b"rolling(5)", b"rolling(7)"))
+    with pytest.raises(registry.RegistryTypeError, match="changed"):
+        sw._compute_signals(directory)
+
+
+def test_worker_rejects_cached_class_from_another_module(
+    imported_fixture: tuple[str, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven.strategies.builtin.rule_engine import STRATEGY_CLASS
+
+    runtime, _ = imported_fixture
+    monkeypatch.setattr(registry, "_in_strategy_worker", lambda: True)
+    registry._TYPE_MAP[runtime] = STRATEGY_CLASS
+    with pytest.raises(registry.RegistryTypeError):
+        registry.load_imported_runtime_type(runtime)

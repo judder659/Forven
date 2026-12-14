@@ -164,13 +164,15 @@ def _compute_signals(workdir: Path) -> bool:
     df = pd.read_parquet(workdir / "in.parquet")
 
     strategy_type = str(request["strategy_type"])
-    cls = registry._TYPE_MAP.get(strategy_type)
-    if cls is None and strategy_type.startswith(registry.IMPORTED_TYPE_PREFIX):
+    imported = strategy_type.startswith(registry.IMPORTED_TYPE_PREFIX)
+    if imported:
         # Imported types load on demand: resolve that exact namespaced module under
         # the same AST guard without scanning the library, importing it in the
         # parent, or substituting another family.
         cls = registry.load_imported_runtime_type(strategy_type)
-    if cls is None:
+    else:
+        cls = registry._TYPE_MAP.get(strategy_type)
+    if cls is None and not imported:
         # A custom/ TYPE_NAME maps to its module only through the full scan. Only
         # the global isolation flag routes those here; pay the scan on first need.
         registry.discover()
