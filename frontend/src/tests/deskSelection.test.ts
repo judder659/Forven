@@ -157,6 +157,38 @@ describe.each(['paper', 'live'] as const)('%s desk selection', mode => {
 		expect(screen.getByRole('alert')).toHaveTextContent('Position details are incomplete');
 	});
 
+	it.each(['timer', 'submit'])('expires the review despite fresh background polls (%s)', async path => {
+		vi.useFakeTimers();
+		vi.mocked(closePaperPosition).mockClear();
+		try {
+			const position = { id: 'first', position_review: 'd'.repeat(64), symbol: a.symbol, side: 'long' as const,
+				entry_time: '2026-01-01T00:00:00Z', size: 1, entry_price: 100, current_price: 101,
+				unrealized_pnl: 1, unrealized_pnl_pct: 1 };
+			sessions.mockResolvedValue([{ ...a, position }]);
+			render(TradingDesk, { props: { mode } });
+			await vi.advanceTimersByTimeAsync(1_000);
+			const close = within(screen.getByTestId('desk-position-card')).getByRole('button', { name: 'Close' });
+			await fireEvent.click(close);
+			await vi.advanceTimersByTimeAsync(44_000);
+			expect(sessions.mock.calls.length).toBeGreaterThan(1);
+			const submit = screen.getByTestId('desk-confirm-go');
+			if (path === 'timer') {
+				await vi.advanceTimersByTimeAsync(1_000);
+			} else {
+				// A background tab may resume before its next timer tick.
+				vi.setSystemTime(Date.now() + 1_000);
+				await fireEvent.click(submit);
+			}
+			expect(closePaperPosition).not.toHaveBeenCalled();
+			expect(screen.queryByTestId('desk-confirm')).toBeNull();
+			expect(screen.getByRole('alert')).toHaveTextContent(/review expired/i);
+			await fireEvent.click(close);
+			expect(screen.getByTestId('desk-confirm')).toBeVisible();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it('sends one reviewed close and requires a new decision after the API reports a conflict', async () => {
 		const { closePaperPosition: sendClose } = await import('$lib/api/paper');
 		const position = { id: 'first', position_review: 'd'.repeat(64), symbol: a.symbol, side: 'long' as const,

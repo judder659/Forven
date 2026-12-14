@@ -94,7 +94,7 @@
 	let blotTab: BlotTab = 'fills';
 	let blotScope: BlotScope = 'all';
 	let busy = false;
-	let confirmSpec: (ConfirmSpec & { target: string; increasesExposure?: boolean }) | null = null;
+	let confirmSpec: (ConfirmSpec & { expiresAt: number; target: string; increasesExposure?: boolean }) | null = null;
 	let confirmBusy = false;
 	let clock = Date.now();
 	let rowsNow = Date.now();
@@ -440,6 +440,14 @@
 			leg?.side, leg?.openedMs, leg?.entry, leg?.size, leg?.book, leg?.positionReview]);
 	}
 
+	// A successful background refresh must not extend an operator's review.
+	function expireReview(): void {
+		confirmSpec = null;
+		actionError = 'Action review expired. Review the action again before confirming.';
+	}
+
+	$: if (confirmSpec && !confirmBusy && clock >= confirmSpec.expiresAt) expireReview();
+
 	$: if (confirmSpec && !confirmBusy && (archivedDetail || actionTarget(selected) !== confirmSpec.target
 		|| unavailable || confirmScope !== reviewScope || (mode === 'live' && confirmNetwork !== network) || (mode === 'live' && confirmSpec.increasesExposure && (gatesBlocking.length || confirmBudget !== budgetKey)))) {
 		confirmSpec = null;
@@ -456,11 +464,12 @@
 		confirmScope = reviewScope;
 		confirmBudget = budgetKey;
 		actionError = null;
-		confirmSpec = { ...spec, target: actionTarget(row) };
+		confirmSpec = { ...spec, target: actionTarget(row), expiresAt: Date.now() + 45_000 };
 	}
 
 	async function confirmNow(): Promise<void> {
 		if (!confirmSpec || confirmBusy || archivedDetail || actionTarget(selected) !== confirmSpec.target) return;
+		if (Date.now() >= confirmSpec.expiresAt) return expireReview();
 		if (unavailable || confirmScope !== reviewScope || (mode === 'live' && (network !== confirmNetwork || Date.now() - statusAt >= 45_000))
 			|| Date.now() - sessionsAt >= 45_000
 			|| (mode === 'live' && selected?.session.account_network && selected.session.account_network !== network)
