@@ -467,14 +467,35 @@ while true; do
 	# checkout and drops this sentinel. Bounce the backend so it reloads the
 	# pulled code. (The frontend dev server hot-reloads source changes itself.)
 	if [[ -f "$DIR/.tmp/restart.request" ]]; then
-		info "Self-update restart requested - bouncing backend to load new code..."
-		rm -f "$DIR/.tmp/restart.request" 2>/dev/null || true
-		kill_port_listener "$BACKEND_PORT"
-		# The update may declare new or bumped Python packages: install them
-		# before the backend imports anything.
-		if ! python3 -m forven.preflight --install; then
-			warn "Python dependencies still unsatisfied after the update; see the output above."
+		if ! rm "$DIR/.tmp/restart.request"; then
+			warn "Could not claim restart request. Leaving services running."
+			sleep 2
+			continue
 		fi
+		if ! python3 -m forven.preflight; then
+			warn "Restart blocked by Python dependencies. Keep the existing backend running and follow docs/UPGRADE.md."
+			continue
+		fi
+		if ! python3 -m forven.frontend_deps check >/dev/null; then
+			if ! python3 -m forven.frontend_deps prepare; then
+				warn "Dashboard preparation failed. Leaving services running."
+				continue
+			fi
+			kill "$FRONTEND_PID" 2>/dev/null || true
+			kill_port_listener "$FRONTEND_PORT"
+			if ! python3 -m forven.frontend_deps activate; then
+				warn "Dashboard activation failed. Restarting Vite with the previous packages."
+				start_frontend
+				continue
+			fi
+			start_frontend
+			if ! wait_for_http "$FRONTEND_ROOT_URL" "Frontend page"; then
+				warn "Dashboard did not recover. Backend restart deferred."
+				continue
+			fi
+		fi
+		info "Restarting backend with verified dependencies..."
+		kill_port_listener "$BACKEND_PORT"
 		move_log_aside "$BACKEND_LOG"
 		python3 -m uvicorn --app-dir "$UVICORN_APP_DIR" "$BACKEND_MODULE" --host "$BACKEND_HOST" --port "$BACKEND_PORT" --workers "$BACKEND_WORKERS" > "$BACKEND_LOG" 2>&1 &
 		BACKEND_PID=$!
@@ -483,16 +504,6 @@ while true; do
 			info "Backend restarted (self-update) as PID ${BACKEND_PID}"
 		else
 			warn "Backend did not pass health check after self-update restart; see ${BACKEND_LOG}"
-		fi
-		# Same for the dashboard's npm packages; Vite has to be stopped while
-		# they install, then started on the new ones.
-		if ! python3 -m forven.frontend_deps check >/dev/null; then
-			info "Dashboard packages changed - reinstalling and restarting the frontend..."
-			kill "$FRONTEND_PID" 2>/dev/null || true
-			kill_port_listener "$FRONTEND_PORT"
-			python3 -m forven.frontend_deps install || warn "npm install failed after the update; see the output above."
-			start_frontend
-			wait_for_http "$FRONTEND_ROOT_URL" "Frontend page" || warn "Frontend did not come back after the update; see ${FRONTEND_LOG}"
 		fi
 		sleep 2
 		continue

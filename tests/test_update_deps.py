@@ -98,3 +98,80 @@ def test_version_metadata_agrees_across_packages_and_api():
     if ".dev" in backend and "-g" in expected:
         expected = backend
     assert root()["version"] == app.version == forven.__version__ == expected
+
+
+def test_failed_dashboard_preparation_leaves_running_modules_intact(tmp_path, monkeypatch) -> None:
+    frontend = _frontend(tmp_path)
+    modules = frontend / "node_modules"
+    modules.mkdir()
+    original = modules / "original"
+    original.write_text("running")
+    (frontend / "package.json").write_text("{}")
+    monkeypatch.setattr(frontend_deps, "_npm", lambda: "npm")
+
+    def fail_install(cmd: list[str], cwd: str, **kwargs) -> int:
+        assert cmd[1] == "ci" and cwd != str(frontend)
+        return 1
+
+    monkeypatch.setattr(frontend_deps.subprocess, "call", fail_install)
+    assert frontend_deps.prepare(frontend) == 1
+    assert original.read_text() == "running"
+    assert frontend_deps.activate(frontend) == 1
+
+
+def test_dashboard_stage_must_match_current_lock(tmp_path, monkeypatch) -> None:
+    from pathlib import Path
+
+    frontend = _frontend(tmp_path)
+    (frontend / "package.json").write_text("{}")
+    modules = frontend / "node_modules"
+    modules.mkdir()
+    original = modules / "original"
+    original.write_text("running")
+    monkeypatch.setattr(frontend_deps, "_npm", lambda: "npm")
+
+    def install(cmd: list[str], cwd: str, **kwargs) -> int:
+        assert cmd[1] == "ci" and cwd != str(frontend)
+        prepared = Path(cwd) / "node_modules"
+        (prepared / ".bin").mkdir(parents=True)
+        (prepared / ".bin" / "vite").write_text("new")
+        return 0
+
+    monkeypatch.setattr(frontend_deps.subprocess, "call", install)
+    assert frontend_deps.prepare(frontend) == 0
+    assert original.read_text() == "running"
+    lock = frontend / "package-lock.json"
+    lock.write_text('{"lockfileVersion":2}')
+    assert frontend_deps.activate(frontend) == 1
+    assert original.read_text() == "running"
+    assert frontend_deps.prepare(frontend) == 0
+    assert frontend_deps.activate(frontend) == 0
+    assert (modules / ".bin" / "vite").read_text() == "new"
+    assert not frontend_deps.needs_install(frontend)
+
+
+def test_dashboard_swap_restores_previous_modules_on_rename_error(tmp_path, monkeypatch) -> None:
+    from pathlib import Path
+
+    frontend = _frontend(tmp_path)
+    (frontend / "package.json").write_text("{}")
+    modules = frontend / "node_modules"
+    modules.mkdir()
+    (modules / "old").touch()
+    stage = frontend_deps._stage(frontend)
+    (stage / "node_modules" / ".bin").mkdir(parents=True)
+    (stage / "node_modules" / ".bin" / "vite").touch()
+    for name in ("package.json", "package-lock.json"):
+        (stage / name).write_bytes((frontend / name).read_bytes())
+    frontend_deps._stamp_path(stage).write_text(frontend_deps._lock_hash(stage))
+    rename = Path.rename
+
+    def fail_new(source: Path, destination: Path) -> Path:
+        if source == stage / "node_modules":
+            raise PermissionError("busy")
+        return rename(source, destination)
+
+    monkeypatch.setattr(Path, "rename", fail_new)
+    assert frontend_deps.activate(frontend) == 1
+    assert (modules / "old").is_file()
+    assert not (stage / "previous").exists()

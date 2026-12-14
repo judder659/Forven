@@ -37,14 +37,19 @@ release still goes out; only the post is skipped.
 
 ## What an update does on each install
 
-After the in-app update fast-forwards the checkout, the launcher (start_all or the
-Windows watchdog) restarts the backend. Before it does:
+The in-app updater checks the target Python requirements before fast-forwarding.
+If the running environment cannot support the target, follow the
+[maintenance procedure](UPGRADE.md) with a fresh environment. The launcher
+does not replace Python packages underneath a running backend.
 
-- `python -m forven.preflight --install` installs any Python packages the update added or
-  whose required versions changed.
-- `python -m forven.frontend_deps check` compares `frontend/package-lock.json` with the
-  lockfile the dashboard's packages were installed from. If they differ, the launcher stops
-  Vite, runs `npm install`, and starts it again.
+After the fast-forward, the launcher rechecks Python dependencies. If dashboard
+dependencies changed, it prepares a separate package tree with `npm ci`, then
+stops Vite to switch directories. Preparation failures leave the running services
+alone. Inspect launcher logs and the actual checkout before retrying. The dashboard
+requires a different backend boot on the same installation, the exact target commit
+and, on Stable, its release tag. Verify account state, health and jobs separately.
+An older launcher still runs its original update logic until replaced. Use the
+maintenance procedure for the 1.0.0 migration.
 
 Source downloads without git history (Download ZIP) get their version from
 `forven/_release_version.txt`, which git fills in when it builds the archive.
