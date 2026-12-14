@@ -332,3 +332,83 @@ def test_update_runtime_hides_broken_git_and_distinguishes_homes(
     after = self_update.capture_update_runtime()
     assert before["install_id"] != after["install_id"]
     assert after["boot_sha"] is None and str(tmp_path) not in json.dumps(after)
+
+
+@pytestmark_git
+@pytest.mark.parametrize(
+    "change", ["target", "checkout", "during_check", "channel", "install", "remote", "branch", "tag", "untrusted"],
+)
+def test_reviewed_update_refuses_drift_before_merge(repos, monkeypatch: pytest.MonkeyPatch, change: str) -> None:
+    upstream, user, _ = repos
+    middle = _commit(upstream, "middle")
+    _commit(upstream, "reviewed")
+    _release(upstream, "0.2.0")
+    checked = self_update.check_for_update()
+    expected = {key: checked.get(key) for key in (
+        "install_id", "current_sha", "target_sha", "target_version", "channel", "target_remote", "target_branch",
+    )}
+    if change == "target":
+        _commit(upstream, "unreviewed")
+        _release(upstream, "0.3.0")
+        _run(user, "fetch", "--tags", "origin", "main")
+    elif change == "checkout":
+        _run(user, "merge", "--ff-only", middle)
+    elif change == "during_check":
+        check = self_update.check_for_update
+
+        def move_head(*, fetch: bool) -> dict:
+            outcome = check(fetch=fetch)
+            _run(user, "merge", "--ff-only", middle)
+            return outcome
+
+        monkeypatch.setattr(self_update, "check_for_update", move_head)
+    elif change == "channel":
+        self_update.set_channel("latest")  # same target, different channel
+    elif change == "install":
+        monkeypatch.setattr(forven_config, "FORVEN_HOME", user / "another-home")
+    elif change == "remote":
+        expected["target_remote"] = "another"
+    elif change == "branch":
+        expected["target_branch"] = "another"
+    elif change == "tag":
+        expected["target_version"] = "0.1.0"
+    else:
+        expected["target_sha"] = "--help"
+    before = _run(user, "rev-parse", "HEAD")
+    original = self_update._git
+
+    def guarded_git(*args: str, **kwargs: object) -> subprocess.CompletedProcess:
+        assert args[0] != "merge" and "--help" not in args
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(self_update, "_git", guarded_git)
+    monkeypatch.setattr(self_update, "write_restart_sentinel", lambda reason: pytest.fail("unreviewed restart"))
+    result = self_update.apply_update(fetch=False, expected=expected)
+    assert result["status"] == "blocked" and not result["restart_pending"]
+    assert _run(user, "rev-parse", "HEAD") == (middle if change == "during_check" else before)
+
+
+@pytestmark_git
+def test_reviewed_update_matches_runtime_and_applies_only_reviewed_target(repos, monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    from forven.routers import updates
+
+    upstream, user, _ = repos
+    target = _commit(upstream, "reviewed")
+    _release(upstream, "0.2.0")
+    runtime = self_update.capture_update_runtime()
+    checked = updates.get_update_check()
+    assert checked["install_id"] == runtime["install_id"]
+    review = updates.UpdateReview.model_validate(checked)
+
+    async def inline(fn, **kwargs: object) -> dict:
+        return fn(**kwargs)
+
+    monkeypatch.setattr(updates.asyncio, "to_thread", inline)
+    monkeypatch.setattr(updates, "_BOOT_RUNTIME", {**runtime, "boot_sha": "0" * 40})
+    assert asyncio.run(updates.post_update_apply(fetch=False, expected=review))["status"] == "blocked"
+    assert _run(user, "rev-parse", "HEAD") == checked["current_sha"]
+    monkeypatch.setattr(updates, "_BOOT_RUNTIME", runtime)
+    result = asyncio.run(updates.post_update_apply(fetch=False, expected=review))
+    assert result["status"] == "updated" and result["to_sha"] == target

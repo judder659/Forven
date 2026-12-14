@@ -10,6 +10,7 @@ import {
 	getUpdateStatus,
 	getUpdateRuntime,
 	type UpdateRuntime,
+	type UpdateReview,
 	applyUpdate,
 	setUpdateChannel,
 	type UpdateStatus,
@@ -248,6 +249,12 @@ function failStep(step: number, error: string): void {
 	updateProgress.set({ step, failed: true, error, done: false });
 }
 
+function reviewOf(status: UpdateStatus): UpdateReview | null {
+	const { install_id, current_sha, target_sha, target_version, channel, target_remote, target_branch } = status;
+	if (!install_id || !current_sha || !target_sha || !target_remote || !target_branch) return null;
+	return { install_id, current_sha, target_sha, target_version: target_version ?? null, channel, target_remote, target_branch };
+}
+
 /**
  * Download → Install → Restart → Back online. Each step shows in
  * `updateProgress`; a failure stops on that step with its reason so the UI can
@@ -264,12 +271,18 @@ export async function runUpdate(reload: () => void = () => window.location.reloa
 	}
 
 	updateProgress.set({ step: 0, failed: false, error: null, done: false });
+	const shown = get(updateStatus);
 	let status: UpdateStatus;
 	try {
 		status = await getUpdateStatus(true);
 		updateStatus.set(status);
 	} catch (e) {
 		failStep(0, e instanceof Error ? e.message : "Couldn't reach the update server.");
+		return;
+	}
+	const review = reviewOf(status);
+	if (shown?.update_available && JSON.stringify(reviewOf(shown)) !== JSON.stringify(review)) {
+		failStep(0, 'The update changed. Review the new details before installing.');
 		return;
 	}
 	if (!status.update_available) {
@@ -289,7 +302,8 @@ export async function runUpdate(reload: () => void = () => window.location.reloa
 		failStep(1, 'Could not identify the running backend. Check the launcher and try again.');
 		return;
 	}
-	if (!validBoot(original) || original.boot_sha !== status.current_sha ||
+	if (!review || !validBoot(original) || original.install_id !== review.install_id ||
+		original.boot_sha !== status.current_sha ||
 		!status.target_sha || !FULL_SHA.test(status.target_sha) || status.target_sha === original.boot_sha ||
 		(status.channel === 'stable' && !status.target_version)) {
 		failStep(1, 'Could not verify the running revision against the checkout. Check the launcher and try again.');
@@ -312,7 +326,7 @@ export async function runUpdate(reload: () => void = () => window.location.reloa
 	clearJustUpdated();
 	rememberRestart(pending);
 	try {
-		const result = await applyUpdate(false);
+		const result = await applyUpdate(false, review);
 		if (result.status !== 'updated') {
 			rememberRestart(null);
 			failStep(1, result.reason || 'The update could not be installed.');

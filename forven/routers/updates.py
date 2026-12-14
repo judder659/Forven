@@ -67,10 +67,26 @@ def post_update_channel(body: UpdateChannelBody):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+class UpdateReview(BaseModel):
+    install_id: str
+    current_sha: str
+    target_sha: str
+    target_version: str | None
+    channel: str
+    target_remote: str
+    target_branch: str
+
+
 @router.post("/api/system/update/apply", status_code=202)
-async def post_update_apply(fetch: bool = True):
+async def post_update_apply(fetch: bool = True, expected: UpdateReview | None = None):
+    if expected is not None and (
+        expected.install_id != _BOOT_RUNTIME["install_id"] or expected.current_sha != _BOOT_RUNTIME["boot_sha"]
+    ):
+        return {"status": "blocked", "restart_pending": False, "reason": "The running installation changed. Check again."}
     try:
-        result = await asyncio.to_thread(self_update.apply_update, fetch=fetch)
+        result = await asyncio.to_thread(
+            self_update.apply_update, fetch=fetch, expected=expected.model_dump() if expected else None,
+        )
     except RuntimeError as exc:
         # An unexpected git failure (a local file in the way, a broken index):
         # report it so the UI can show it next to a Retry button.

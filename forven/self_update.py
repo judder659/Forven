@@ -133,6 +133,14 @@ def _git_out(*args: str, timeout: int = _GIT_TIMEOUT_S) -> str:
     return _git(*args, timeout=timeout).stdout.strip()
 
 
+def _install_id() -> str:
+    from forven.config import FORVEN_HOME
+
+    root = _repo_root()
+    install = f"{root.resolve()}\0{Path(FORVEN_HOME).resolve()}"
+    return hashlib.sha256(install.encode("utf-8", errors="surrogatepass")).hexdigest()
+
+
 def capture_update_runtime() -> dict[str, str | None]:
     """Capture once at API startup, before an update can move the checkout.
 
@@ -140,13 +148,9 @@ def capture_update_runtime() -> dict[str, str | None]:
     HEAD. Release automation tags an existing commit without changing the
     package constant, so stable versions come from exact tags on that commit.
     """
-    from forven.config import FORVEN_HOME
-
-    root = _repo_root()
-    install = f"{root.resolve()}\0{Path(FORVEN_HOME).resolve()}"
     runtime: dict[str, str | None] = {
         "boot_id": uuid.uuid4().hex,
-        "install_id": hashlib.sha256(install.encode("utf-8", errors="surrogatepass")).hexdigest(),
+        "install_id": _install_id(),
         "boot_sha": None,
         "version": None,
     }
@@ -406,6 +410,7 @@ def check_for_update(*, fetch: bool = True) -> dict[str, Any]:
 
     base: dict[str, Any] = {
         "supported": True,
+        "install_id": _install_id(),
         "channel": channel["channel"],
         "channel_locked": channel["locked"],
         "target_branch": branch,
@@ -575,7 +580,7 @@ def _latest_target(current_sha: str, remote_ref: str) -> dict[str, Any]:
     }
 
 
-def apply_update(*, fetch: bool = True) -> dict[str, Any]:
+def apply_update(*, fetch: bool = True, expected: dict[str, str | None] | None = None) -> dict[str, Any]:
     """Fast-forward the checkout to what its channel offers.
 
     Returns a dict whose ``restart_pending`` flag tells the caller whether new
@@ -592,6 +597,16 @@ def apply_update(*, fetch: bool = True) -> dict[str, Any]:
 
         if not status.get("supported"):
             return {"status": "unsupported", "restart_pending": False, "reason": status.get("reason", "")}
+        if expected is not None:
+            # Compare under the apply lock. Never pass caller-supplied refs
+            # or revisions to Git, even when they match the reviewed offer.
+            fields = ("install_id", "current_sha", "target_sha", "target_version", "channel",
+                      "target_remote", "target_branch")
+            if expected != {key: status.get(key) for key in fields}:
+                return {
+                    "status": "blocked", "restart_pending": False,
+                    "reason": "The update or installation changed. Review the new details before installing.",
+                }
         if not status.get("update_available"):
             return {
                 "status": "noop",
@@ -604,6 +619,8 @@ def apply_update(*, fetch: bool = True) -> dict[str, Any]:
 
         from_sha = status.get("current_sha", "")
         target_sha = status["target_sha"]
+        if expected is not None and _git_out("rev-parse", "HEAD") != from_sha:
+            return {"status": "blocked", "restart_pending": False, "reason": "The checkout changed. Check again."}
 
         log.info("self-update (%s): git merge --ff-only %s", status["channel"], target_sha[:9])
         merge = _git("merge", "--ff-only", target_sha, timeout=_FETCH_TIMEOUT_S)

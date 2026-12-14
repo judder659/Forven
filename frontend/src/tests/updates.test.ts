@@ -66,6 +66,9 @@ function stableStatus(overrides: Partial<UpdateStatus> = {}): UpdateStatus {
 		channel_locked: false,
 		current_version: '0.1.34',
 		current_sha: OLD.boot_sha,
+		install_id: OLD.install_id,
+		target_remote: 'origin',
+		target_branch: 'main',
 		update_available: true,
 		can_apply: true,
 		urgent: false,
@@ -132,7 +135,10 @@ describe('runUpdate', () => {
 
 		expect(getUpdateStatusMock).toHaveBeenCalledWith(true);
 		expect(checkHealthMock).not.toHaveBeenCalled();
-		expect(applyUpdateMock).toHaveBeenCalledWith(false);
+		expect(applyUpdateMock).toHaveBeenCalledWith(false, {
+			current_sha: OLD.boot_sha, target_sha: NEW.boot_sha, target_version: '0.2.0',
+			channel: 'stable', install_id: OLD.install_id, target_remote: 'origin', target_branch: 'main',
+		});
 		expect(get(updateProgress)).toEqual({ step: 3, failed: false, error: null, done: true });
 		expect(reload).toHaveBeenCalledTimes(1);
 		const record = readJustUpdated();
@@ -207,6 +213,26 @@ describe('runUpdate', () => {
 		expect(getUpdateRuntimeMock).toHaveBeenCalledTimes(3);
 		expect(reload).toHaveBeenCalledTimes(1);
 		expect(readJustUpdated()?.channel).toBe('latest');
+	});
+
+	it.each([
+		{ target_sha: 'd'.repeat(40) }, { current_sha: 'e'.repeat(40) }, { channel: 'latest' as const },
+		{ install_id: 'other' }, { target_version: '0.3.0' }, { target_branch: 'next' }, { target_remote: 'other' },
+	])('requires a new review when refreshing changes the offer %o', async (change) => {
+		updateStatus.set(stableStatus());
+		getUpdateStatusMock.mockResolvedValue(stableStatus(change));
+		applyUpdateMock.mockResolvedValue({ status: 'blocked' });
+		await runUpdate(vi.fn());
+		expect(get(updateProgress)).toMatchObject({ step: 0, failed: true });
+		expect(applyUpdateMock).not.toHaveBeenCalled();
+	});
+
+	it('refuses a different installation even at the same commit', async () => {
+		getUpdateStatusMock.mockResolvedValue(stableStatus());
+		getUpdateRuntimeMock.mockResolvedValue({ ...OLD, install_id: 'another' });
+		await runUpdate(vi.fn());
+		expect(applyUpdateMock).not.toHaveBeenCalled();
+		expect(get(updateProgress)).toMatchObject({ step: 1, failed: true });
 	});
 
 	it('refuses an install when checkout and boot differ', async () => {

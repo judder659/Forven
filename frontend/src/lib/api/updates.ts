@@ -40,6 +40,7 @@ export interface UpdateStatus {
 	target_branch?: string;
 	target_remote?: string;
 	on_target_branch?: boolean;
+	install_id?: string;
 	current_sha?: string;
 	current_sha_short?: string;
 	target_sha?: string | null;
@@ -95,13 +96,24 @@ export function getUpdateStatus(fetchRemote = true): Promise<UpdateStatus> {
 	});
 }
 
+export interface UpdateReview {
+	install_id: string;
+	current_sha: string;
+	target_sha: string;
+	target_version: string | null;
+	channel: UpdateChannel;
+	target_remote: string;
+	target_branch: string;
+}
+
 /**
  * Fast-forward to the channel's target; restarts the backend if code changed.
  * `fetchRemote = false` installs what the last check downloaded.
  */
-export function applyUpdate(fetchRemote = true): Promise<ApplyUpdateResult> {
+export function applyUpdate(fetchRemote = true, expected?: UpdateReview): Promise<ApplyUpdateResult> {
 	return fetchApi<ApplyUpdateResult>(`/api/system/update/apply?fetch=${fetchRemote ? 'true' : 'false'}`, {
 		method: 'POST',
+		body: JSON.stringify(expected),
 		timeoutMs: 90_000,
 	});
 }
