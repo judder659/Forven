@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+DURATION = 86400
 
 
 def _check_source(root: Path, revision: str) -> None:
@@ -62,12 +63,17 @@ def run(root: Path, revision: str, evidence: Path) -> None:
         }}
         env.update(HOME=tmp, USERPROFILE=tmp, FORVEN_HOME=tmp, FORVEN_ALLOW_MAINNET="0")
         with samples.open("xb") as output, (evidence / "stderr.log").open("xb") as errors:
+            process_started = time.time()
+            started_monotonic = time.monotonic()
             result = subprocess.run(
-                [*python, "scripts/release_soak.py", "--seconds", "86400", "--interval", "30"],
+                [*python, "scripts/release_soak.py", "--seconds", str(DURATION), "--interval", "30"],
                 cwd=source, stdin=subprocess.DEVNULL, stdout=output, stderr=errors,
                 env=env,
             )
-        state["exit_code"] = result.returncode
+            process_duration = time.monotonic() - started_monotonic
+            process_ended = time.time()
+        state.update(exit_code=result.returncode, process_started=process_started,
+                     process_ended=process_ended, process_duration_s=process_duration)
         _save(report, state)
         result.check_returncode()
         _check_source(source, revision)
@@ -77,6 +83,12 @@ def run(root: Path, revision: str, evidence: Path) -> None:
         metrics = json.loads(verified)
         if metrics.get("complete") is not True or metrics.get("revision") != revision:
             raise ValueError("The stability report does not cover this revision")
+        # Check against the launcher as well as the log's internal timestamps.
+        # A copied log or clock jump cannot substitute for a full day of runtime.
+        # The child records elapsed time to the nearest 0.01 seconds.
+        if (process_duration < DURATION or metrics["elapsed_s"] > process_duration + 0.005
+                or not process_started <= metrics["start"] <= metrics["last_sample"] <= process_ended):
+            raise ValueError("The stability evidence exceeds the observed process lifetime")
     with samples.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
     _save(report, {**state, "status": "complete", "ended": time.time(), "metrics": metrics, "sha256": digest})
