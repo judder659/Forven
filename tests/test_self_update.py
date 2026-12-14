@@ -236,3 +236,39 @@ def test_parse_release_notes_reads_markdown_headings():
         "urgent": True,
         "sections": [{"title": "Safety", "items": ["Cap order size", "Halt on bad data"]}],
     }
+
+
+@pytestmark_git
+@pytest.mark.parametrize("project", [
+    'requires-python = ">=99"\ndependencies = []',
+    'dependencies = ["forven-incompatible-fixture>=99"]',
+    'dependencies = ["invalid requirement !!!"]',
+    "dependencies = invalid",
+])
+def test_incompatible_target_does_not_replace_running_source(repos, monkeypatch, project: str) -> None:
+    upstream, user, _ = repos
+    before = _run(user, "rev-parse", "HEAD")
+    (upstream / "pyproject.toml").write_text("[project]\n" + project + "\n", encoding="utf-8")
+    _commit(upstream, "new-runtime")
+    _release(upstream, "1.0.0")
+    monkeypatch.setattr(self_update, "write_restart_sentinel", lambda _: pytest.fail("unexpected restart"))
+    status = self_update.check_for_update()
+    assert status["update_available"] and not status["can_apply"]
+    result = self_update.apply_update(fetch=False)
+    assert result["status"] == "blocked" and not result["restart_pending"]
+    assert "docs/UPGRADE.md" in result["reason"]
+    assert _run(user, "rev-parse", "HEAD") == before
+    assert not (user / "pyproject.toml").exists()
+
+
+@pytestmark_git
+def test_compatible_target_can_still_fast_forward(repos) -> None:
+    upstream, user, _ = repos
+    (upstream / "pyproject.toml").write_text(
+        '[project]\nrequires-python = ">=3.11"\ndependencies = ["packaging", "uninstalled; python_version < \'2\'"]\n',
+        encoding="utf-8",
+    )
+    expected = _commit(upstream, "compatible")
+    _release(upstream, "1.0.0")
+    assert self_update.apply_update()["status"] == "updated"
+    assert _run(user, "rev-parse", "HEAD") == expected

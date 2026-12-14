@@ -439,6 +439,9 @@ def check_for_update(*, fetch: bool = True) -> dict[str, Any]:
         elif dirty:
             blocked_reason = "This copy has uncommitted changes. Commit or stash them, then update."
 
+    if update_available and not blocked_reason:
+        blocked_reason = _runtime_block(target["target_sha"])
+
     reason = fetch_error
     if not reason and channel["channel"] == "stable" and not releases:
         reason = "No releases have been published yet."
@@ -451,6 +454,37 @@ def check_for_update(*, fetch: bool = True) -> dict[str, Any]:
         "can_apply": update_available and not blocked_reason,
         "urgent": bool(update_available and target.get("urgent")),
     }
+
+
+def _runtime_block(target_sha: str) -> str:
+    """Check the prospective Python environment before changing a running checkout."""
+    import platform
+    import tomllib
+
+    from forven import preflight
+
+    instructions = "Use a fresh environment and the maintenance procedure in docs/UPGRADE.md."
+    try:
+        from packaging.requirements import Requirement
+        from packaging.specifiers import SpecifierSet
+
+        if not _git_out("ls-tree", "--name-only", target_sha, "--", "pyproject.toml"):
+            if (_repo_root() / "pyproject.toml").exists():
+                return f"The update is missing its Python manifest. {instructions}"
+            return ""
+        project = tomllib.loads(_git_out("show", f"{target_sha}:pyproject.toml"))["project"]
+        if platform.python_version() not in SpecifierSet(project.get("requires-python", "")):
+            return f"The update requires a different Python version. {instructions}"
+        requirements = project["dependencies"]
+        if not isinstance(requirements, list):
+            raise ValueError("Invalid dependency list")
+        for spec in requirements:
+            Requirement(spec)  # The bootstrap checker tolerates malformed specifications.
+        if preflight._problems(requirements, preflight._installed_version) or preflight._json_present():
+            return f"The update requires a change to the running Python environment. {instructions}"
+    except (ImportError, RuntimeError, KeyError, TypeError, ValueError, AttributeError):
+        return f"Could not verify the update's Python requirements. {instructions}"
+    return ""
 
 
 def _stable_target(current_sha: str, releases: list[dict[str, Any]]) -> dict[str, Any]:
