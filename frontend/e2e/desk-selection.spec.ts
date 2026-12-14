@@ -1,5 +1,12 @@
 import { expect, test } from 'playwright/test';
 
+// Vite also serves /src/lib/api/*.ts. Only intercept backend endpoints.
+const isApiRequest = (url: URL) => url.pathname.startsWith('/api/');
+test.beforeEach(async ({ page }) => {
+	await page.addInitScript(() => localStorage.setItem('forven.risk_disclaimer.ack', '1'));
+});
+test.afterEach(async ({ page }) => { await page.unrouteAll({ behavior: 'wait' }); });
+
 for (const mode of ['paper', 'live']) {
 	test(`${mode} desk never silently replaces the strategy in a trade link`, async ({ page }) => {
 		const other = {
@@ -8,7 +15,7 @@ for (const mode of ['paper', 'live']) {
 		};
 		const writes: string[] = [];
 		await page.routeWebSocket('**/*', () => {});
-		await page.route('**/api/**', route => {
+		await page.route(isApiRequest, route => {
 			const request = route.request();
 			const path = new URL(request.url()).pathname;
 			if (request.method() !== 'GET') writes.push(path);
@@ -43,9 +50,8 @@ for (const mode of ['paper', 'live']) {
 		const nextReview = 'd'.repeat(64);
 		let changed = false;
 		const writes: { path: string; account: string; review: string }[] = [];
-		await page.addInitScript(() => localStorage.setItem('forven.risk_disclaimer.ack', '1'));
 		await page.routeWebSocket('**/*', () => {});
-		await page.route('**/api/**', route => {
+		await page.route(isApiRequest, route => {
 			const request = route.request();
 			const path = new URL(request.url()).pathname;
 			const account = mode === 'live' && changed ? newScope : scope;
