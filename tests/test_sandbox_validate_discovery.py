@@ -66,7 +66,7 @@ def test_archived_names_and_imported_modules_match_a_full_scan(library):
 def test_validation_certifies_without_scanning_the_library(library, tmp_path, monkeypatch):
     from forven.sandbox.strategy_worker import _validate_custom_module
 
-    monkeypatch.delenv("FORVEN_IN_STRATEGY_WORKER", raising=False)
+    monkeypatch.setenv("FORVEN_IN_STRATEGY_WORKER", "1")
     library("candidate_under_validation", "candidate_type")
     library("unrelated_library_module", "unrelated_type")
     workdir = tmp_path / "work"
@@ -89,7 +89,7 @@ def test_validation_certifies_a_module_named_like_the_template(library, tmp_path
     (2026-10-21)."""
     from forven.sandbox.strategy_worker import _validate_custom_module
 
-    monkeypatch.delenv("FORVEN_IN_STRATEGY_WORKER", raising=False)
+    monkeypatch.setenv("FORVEN_IN_STRATEGY_WORKER", "1")
     library("sol_squeeze_breakout_s21001", "templated_candidate_type")
     workdir = tmp_path / "work"
     workdir.mkdir()
@@ -148,7 +148,7 @@ def test_validation_certifies_an_imported_module_like_intake_did(library, tmp_pa
     from forven.sandbox.strategy_worker import _validate_custom_module
     from forven.strategies import imported as imported_pkg
 
-    monkeypatch.delenv("FORVEN_IN_STRATEGY_WORKER", raising=False)
+    monkeypatch.setenv("FORVEN_IN_STRATEGY_WORKER", "1")
     folder = tmp_path / "imported"
     folder.mkdir()
     monkeypatch.setattr(imported_pkg, "__path__", [str(folder)])

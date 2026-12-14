@@ -239,46 +239,34 @@ def _validate_custom_module(workdir: Path) -> dict:
     module_name = str(request["module_name"])
     package = str(request.get("package") or "custom")
 
-    import importlib
-
     from forven.strategies import registry
     from forven.strategies.certification import certify_execution_strategy
     from forven.strategies.lookahead_probe import detect_execution_crash, probe_lookahead, probe_signal_sides
 
-    # Belt-and-suspenders re-scan in the child (the parent already scanned before
-    # write; re-checking here means the worker never imports an unscanned module).
-    registry.assert_custom_module_safe(module_name, package=package)
-    # Certification looks the type up in the registry; a cold registry would run
-    # a full discover() and import the whole strategy library, which outlasts
-    # the validation timeout on a large library. Register only this module.
+    # Drop-zone files are validated as custom before moving to imported/.
+    # Enforce the same guarded source and module origin in both namespaces.
+    registry.discover(include_custom=False)
+    try:
+        module, strategy_cls = registry.load_worker_strategy_module(module_name, package=package)
+    except registry.RegistryTypeError as exc:
+        return {"ok": False, "error": str(exc)}
+    # Mark discovery complete so certification never scans the whole library.
     registry.discover_for_single_module(module_name, package=package)
 
-    module = importlib.import_module(f"forven.strategies.{package}.{module_name}")
-
-    strategy_cls = getattr(module, "STRATEGY_CLASS", None)
-    if isinstance(strategy_cls, str):
-        strategy_cls = getattr(module, strategy_cls, None)
-    if not isinstance(strategy_cls, type):
-        subclasses = [
-            obj
-            for obj in vars(module).values()
-            if isinstance(obj, type)
-            and issubclass(obj, registry.BaseStrategy)
-            and obj is not registry.BaseStrategy
-            and getattr(obj, "__module__", None) == module.__name__
-        ]
-        if len(subclasses) == 1:
-            strategy_cls = subclasses[0]
-
     type_name = getattr(module, "TYPE_NAME", None)
-    if not type_name and strategy_cls is not None:
+    if not type_name:
         type_name = getattr(strategy_cls, "TYPE_NAME", None)
 
-    if not strategy_cls:
-        return {"ok": False, "error": "missing STRATEGY_CLASS"}
     if not type_name:
         return {"ok": False, "error": "missing TYPE_NAME"}
 
+    # Preserve rejection of an explicit non-strategy class even when the module
+    # also has a single local subclass available to runtime discovery.
+    declared = getattr(module, "STRATEGY_CLASS", None)
+    if isinstance(declared, str):
+        declared = getattr(module, declared, None)
+    if isinstance(declared, type) and declared is not strategy_cls:
+        return {"ok": False, "error": "invalid STRATEGY_CLASS"}
     validation_errors = registry._registry_type_validation_errors(strategy_cls)
     if validation_errors:
         return {"ok": False, "error": "class validation: " + "; ".join(validation_errors)}

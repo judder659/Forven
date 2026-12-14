@@ -3,16 +3,20 @@
 import ast
 import hashlib
 import importlib
+import importlib.machinery
+import importlib.util
 import inspect
 import json
 import logging
 import pkgutil
 import re
+import sys
 import threading
 import time
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
+from types import CodeType, ModuleType
 
 from forven.strategies.base import BaseStrategy
 from forven.strategies.custom_catalog import custom_strategy_status, include_archived_custom_strategies
@@ -553,22 +557,70 @@ def load_imported_runtime_type(runtime_type: str) -> type[BaseStrategy] | None:
         if existing.__module__ != qualified or existing.__dict__.get("_forven_source_sha256") != digest:
             raise RegistryTypeError(f"imported.{modname} changed; restart the worker and revalidate")
         return existing
-    assert_custom_module_safe(modname, package="imported")
-    importlib.invalidate_caches()
-    module = importlib.import_module(qualified)
-    cls = _resolve_module_strategy_class(module)
-    if cls is None or cls.__module__ != qualified:
-        raise RegistryTypeError(f"no single BaseStrategy subclass in imported.{modname}")
-    errors = _registry_type_validation_errors(cls)
-    if errors:
-        raise RegistryTypeError("; ".join(errors))
-    if (Path(module.__file__).resolve() != source.resolve()
-            or hashlib.sha256(source.read_bytes()).hexdigest() != digest
-            or cls.__dict__.get("_forven_source_sha256", digest) != digest):
-        raise RegistryTypeError(f"imported.{modname} changed during load; restart the worker and revalidate")
-    cls._forven_source_sha256 = digest
+    _, cls = load_worker_strategy_module(modname, package="imported", expected_digest=digest)
     _TYPE_MAP[runtime_type] = cls
     return cls
+
+
+def load_worker_strategy_module(
+    modname: str, *, package: str, expected_digest: str | None = None,
+) -> tuple[ModuleType, type[BaseStrategy]]:
+    """Load one cold strategy in the worker for intake or imported execution."""
+    if not _in_strategy_worker() or package not in ("custom", "imported"):
+        raise RegistryTypeError("strategy source loading requires the isolated worker")
+    if not modname or not all(ch.isalnum() or ch == "_" for ch in modname) or (
+        modname.startswith("__") and modname.endswith("__")
+    ):
+        raise RegistryTypeError("invalid strategy module name")
+    pkg = importlib.import_module(f"forven.strategies.{package}")
+    qualified = f"forven.strategies.{package}.{modname}"
+    paths = (Path(root) / f"{modname}.py" for root in pkg.__path__)
+    source = next((path for path in paths if path.is_file()), None)
+    if source is None:
+        raise RegistryTypeError(f"missing strategy module {package}.{modname}")
+    digest = expected_digest or hashlib.sha256(source.read_bytes()).hexdigest()
+    if qualified in sys.modules:
+        raise RegistryTypeError(f"{package}.{modname} already loaded outside the registry; restart the worker")
+
+    class _GuardedSourceLoader(importlib.machinery.SourceFileLoader):
+        def get_code(self, fullname: str) -> CodeType:
+            # Timestamp bytecode can survive a same-second, same-size edit.
+            # Compile only the exact UTF-8 text accepted by the worker's guard.
+            text = assert_custom_module_safe(modname, package=package, return_source=True)
+            if text is None or hashlib.sha256(text.encode("utf-8")).hexdigest() != digest:
+                raise RegistryTypeError(f"{package}.{modname} changed during safety scan; revalidate")
+            return self.source_to_code(text, self.path)
+
+    loader = _GuardedSourceLoader(qualified, str(source))
+    spec = importlib.util.spec_from_file_location(qualified, source, loader=loader)
+    if spec is None:
+        raise RegistryTypeError(f"cannot load {package}.{modname}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[qualified] = module
+    try:
+        loader.exec_module(module)
+        cls = _resolve_module_strategy_class(module)
+        if cls is None:
+            raise RegistryTypeError(f"no single BaseStrategy subclass in {package}.{modname}")
+        if cls.__module__ != qualified:
+            raise RegistryTypeError(
+                f"strategy class origin mismatch in {package}.{modname}: "
+                "define the class in this module and preserve its __module__"
+            )
+        errors = _registry_type_validation_errors(cls)
+        if errors:
+            raise RegistryTypeError("; ".join(errors))
+        if (sys.modules.get(qualified) is not module or module.__name__ != qualified
+                or Path(module.__file__).resolve() != source.resolve()
+                or hashlib.sha256(source.read_bytes()).hexdigest() != digest
+                or cls.__dict__.get("_forven_source_sha256", digest) != digest):
+            raise RegistryTypeError(f"{package}.{modname} changed during load; restart the worker and revalidate")
+        cls._forven_source_sha256 = digest
+    except BaseException:
+        sys.modules.pop(qualified, None)
+        raise
+    setattr(pkg, modname, module)
+    return module, cls
 
 
 def _discover_imported_modules() -> None:
@@ -769,7 +821,9 @@ def _in_strategy_worker() -> bool:
     return bool(os.environ.get("FORVEN_IN_STRATEGY_WORKER"))
 
 
-def assert_custom_module_safe(modname: str, package: str = "custom") -> None:
+def assert_custom_module_safe(
+    modname: str, package: str = "custom", *, return_source: bool = False,
+) -> str | None:
     """C-1: statically AST-scan a custom strategy module BEFORE it is imported
     into the live process.
 
@@ -783,7 +837,8 @@ def assert_custom_module_safe(modname: str, package: str = "custom") -> None:
 
     Raises ImportError if the module fails the guard, so callers skip+log it like
     any other broken module. Modules with no resolvable .py file (namespace
-    packages) pass through untouched.
+    packages) pass through untouched. Workers request the exact
+    scanned source so worker execution cannot use different cached bytecode.
     """
     pkg = importlib.import_module(f"forven.strategies.{package}")
 
@@ -804,6 +859,8 @@ def assert_custom_module_safe(modname: str, package: str = "custom") -> None:
         )
     except OSError:
         cache_key = None
+    if return_source:
+        cache_key = None  # A stat-only verdict cannot supply the source snapshot.
     if cache_key is not None:
         cached = _SCAN_VERDICT_CACHE.get(cache_key)
         if cached is not None:
@@ -817,7 +874,9 @@ def assert_custom_module_safe(modname: str, package: str = "custom") -> None:
     try:
         from forven.sandbox.ast_guard import scan_source
 
-        report = scan_source(source_path.read_text(encoding="utf-8"))
+        text = (source_path.read_bytes().decode("utf-8") if return_source
+                else source_path.read_text(encoding="utf-8"))
+        report = scan_source(text)
     except UnicodeDecodeError as exc:
         raise ImportError(
             f"custom.{modname} is not valid UTF-8 at byte {exc.start}; "
@@ -836,6 +895,7 @@ def assert_custom_module_safe(modname: str, package: str = "custom") -> None:
         )
     if cache_key is not None:
         _SCAN_VERDICT_CACHE[cache_key] = (True, "")
+    return text if return_source else None
 
 
 def _load_custom_strategy_module(modname: str, package: str = "custom") -> None:
