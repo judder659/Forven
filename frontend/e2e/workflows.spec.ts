@@ -263,3 +263,25 @@ test('an untouched editor leaves without a warning', async ({page}) => {
 	await page.locator('aside a[href="/data"]').first().click();
 	await expect(page).toHaveURL(/\/data$/);
 });
+
+test('setup keeps navigation reachable at 200% phone reflow', async ({ page }) => {
+	// Match a 390 × 844 viewport at double text and layout scale.
+	await page.setViewportSize({ width: 195, height: 422 });
+	await page.unroute('**/api/settings');
+	await page.goto('/');
+	const heading = page.locator('#wizard-step-heading');
+	const next = page.getByTestId('wizard-next-btn');
+	for (let step = 0; step < 5; step++) {
+		await expect(heading).toBeFocused();
+		const button = step === 4 ? page.getByTestId('wizard-finish-btn') : next;
+		// Check before focus or click can auto-scroll a clipped footer into view.
+		await expect(button).toBeInViewport({ ratio: 1 });
+		if (step === 4) break;
+		const title = await heading.innerText();
+		await button.click();
+		await expect(heading).not.toHaveText(title);
+	}
+	await page.getByRole('button', { name: 'Skip setup', exact: true }).click();
+	await expect(page.getByRole('button', { name: 'Connect AI first' })).toBeFocused();
+	await expect(page.getByTestId('wizard-skip-confirm-yes')).toBeInViewport({ ratio: 1 });
+});

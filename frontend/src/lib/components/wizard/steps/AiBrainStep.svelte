@@ -328,7 +328,7 @@
 								: 'border-sc-line bg-sc-bg/70 hover:border-sc-line2'}"
 						data-testid="wizard-provider-card-{key}"
 					>
-						<div class="flex items-start justify-between gap-3">
+						<div class="flex max-[359px]:flex-wrap items-start justify-between gap-3">
 							<div class="min-w-0 space-y-1">
 								<div class="flex flex-wrap items-center gap-2">
 									<h4 class="text-[13px] font-semibold text-sc-ink">{providerLabel(key)}</h4>

@@ -155,7 +155,7 @@
 				formError = null;
 			}}
 		>
-			<div class="flex items-center justify-between gap-2 mb-1.5">
+			<div class="flex flex-wrap items-center justify-between gap-2 mb-1.5">
 				<span class="text-[13.5px] font-semibold text-sc-ink">Start with Paper Trading</span>
 				<span class="font-plex-cond text-[10px] font-medium uppercase tracking-[0.08em] px-2 py-0.5 rounded border border-emerald-500/40 bg-emerald-500/15 text-emerald-300">
 					Recommended
@@ -183,7 +183,7 @@
 				formError = null;
 			}}
 		>
-			<div class="flex items-center justify-between gap-2 mb-1.5">
+			<div class="flex flex-wrap items-center justify-between gap-2 mb-1.5">
 				<span class="text-[13.5px] font-semibold text-sc-ink">Connect Hyperliquid</span>
 				{#if alreadyConfigured}
 					<span class="font-plex-cond text-[10px] font-medium uppercase tracking-[0.08em] px-2 py-0.5 rounded border border-emerald-500/40 bg-emerald-500/15 text-emerald-300">
