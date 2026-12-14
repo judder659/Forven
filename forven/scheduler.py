@@ -997,7 +997,11 @@ def enable_job(job_id: str, enabled: bool = True):
 # multiples makes every scan land at :00/:05/:10…, and the :00 scan catches every bar
 # close on every timeframe (all crypto bars are UTC-aligned). The small offset gives the
 # venue time to publish the just-closed candle before we fetch.
-_BAR_ALIGNED_JOB_IDS = frozenset({"forven-scanner-hourly", "forven-scanner-signal"})
+_BAR_ALIGNED_JOB_KINDS = {
+    "forven-scanner-hourly": "scanner_run",
+    "forven-scanner-signal": "scanner_signal_run",
+}
+_BAR_ALIGNED_JOB_IDS = frozenset(_BAR_ALIGNED_JOB_KINDS)
 _BAR_ALIGN_OFFSET_SECONDS = 20.0
 
 
@@ -2525,7 +2529,7 @@ def _start_background_scheduler_job(job: dict) -> bool:
     return True
 
 
-async def tick():
+async def tick(*, scanner_poll_seconds: float = 30.0) -> None:
     """Check all enabled jobs and run any that are due."""
     _record_scheduler_tick_progress(started=True)
     _apply_runtime_scheduler_overrides()
@@ -2573,10 +2577,48 @@ async def tick():
     except Exception as exc:
         log.warning("Approval-expiry sweep failed: %s", exc)
     jobs = get_enabled_jobs()
+    # Keep foreground mutations (probation, paper pool, mirror, etc.) in order.
+    # While the drain awaits one of them, poll only the two existing background
+    # scanners. A fresh poll supersedes even a disabled or completed scanner
+    # from this tick's original snapshot.
+    refreshed = asyncio.Event()
+    poller = asyncio.create_task(
+        _poll_scanners(scanner_poll_seconds, refreshed), name="forven-scheduler-scan-poll",
+    )
+    try:
+        await _dispatch_due_jobs(jobs, now, refreshed)
+    finally:
+        poller.cancel()
+        await asyncio.gather(poller, return_exceptions=True)
+
+
+async def _poll_scanners(interval_seconds: float, refreshed: asyncio.Event) -> None:
+    while True:
+        await asyncio.sleep(interval_seconds)
+        refreshed.set()
+        try:
+            scanners = [
+                job for job in get_enabled_jobs()
+                if job["id"] in _BAR_ALIGNED_JOB_IDS
+                and _scheduler_job_kind(job) == _BAR_ALIGNED_JOB_KINDS[job["id"]]
+            ]
+            await _dispatch_due_jobs(scanners, datetime.now(timezone.utc))
+        except Exception:
+            log.exception("Scanner poll failed during scheduler drain; retrying next interval")
+
+
+async def _dispatch_due_jobs(
+    jobs: list[dict], now: datetime, refreshed: asyncio.Event | None = None,
+) -> None:
     user_active = is_user_active()
     autonomy_paused = is_autonomy_paused()
     for next_dt, job in _get_due_jobs(jobs, now):
+        if refreshed is not None and refreshed.is_set() and job["id"] in _BAR_ALIGNED_JOB_IDS:
+            continue
         _record_scheduler_tick_progress()
+        # A pause must not release an active background job's DB claim.
+        if str(job.get("id")) in _SCHEDULER_BACKGROUND_JOB_IDS:
+            continue
         if autonomy_paused:
             try:
                 next_run_str = _compute_next_run(
@@ -2697,8 +2739,6 @@ async def tick():
                 continue
         elif job.get("id") in _DEFERRABLE_JOBS:
             _clear_user_priority_defer(job["id"])
-        if str(job.get("id")) in _SCHEDULER_BACKGROUND_JOB_IDS:
-            continue
         if _job_has_live_zombie_threads(str(job.get("id"))):
             # B-30: a previous run's worker thread is still alive — claiming
             # (even via the stale takeover in _try_mark_job_running) would
@@ -2874,7 +2914,7 @@ async def run_scheduler_loop(interval_seconds: int = 30):
             # Watchdog-bounded: a wedged tick raises asyncio.TimeoutError (an
             # Exception subclass) which flows into the circuit-breaker handler
             # below, so the loop self-recovers instead of hanging forever.
-            await asyncio.wait_for(tick(), timeout=_SCHEDULER_TICK_WATCHDOG_SECONDS)
+            await asyncio.wait_for(tick(scanner_poll_seconds=interval_seconds), timeout=_SCHEDULER_TICK_WATCHDOG_SECONDS)
             consecutive_errors = 0
             _record_scheduler_tick_success()
         except Exception as e:
