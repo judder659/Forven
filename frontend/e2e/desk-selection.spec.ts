@@ -105,6 +105,24 @@ for (const mode of ['paper', 'live']) {
 		const cancel = dialog.getByRole('button', { name: 'Cancel' });
 		const confirm = page.getByTestId('desk-confirm-go');
 		await expect(cancel).toBeFocused();
+		// Reflow of a 390 × 844 phone at 200% page zoom. The floating Helper
+		// can cover the edge of Confirm even if the button center is clear.
+		const original = page.viewportSize()!;
+		await page.setViewportSize({ width: 195, height: 422 });
+		await expect.poll(() => dialog.evaluate(el => {
+			const actions = Array.from(el.querySelectorAll('button'));
+			return el.scrollWidth <= el.clientWidth && actions.length === 2 && actions.every(button => {
+				const b = button.getBoundingClientRect();
+				return [0.1, 0.5, 0.9].every(fraction =>
+					button.contains(document.elementFromPoint(b.left + b.width * fraction, b.top + b.height / 2))
+				);
+			}) && Array.from(el.querySelectorAll('span + span')).every(value => {
+				const key = value.previousElementSibling!.getBoundingClientRect();
+				const text = value.getBoundingClientRect();
+				return key.bottom <= text.top || key.right <= text.left;
+			});
+		})).toBe(true);
+		await page.setViewportSize(original);
 		await page.keyboard.press('Shift+Tab');
 		await expect(confirm).toBeFocused();
 		await page.keyboard.press('Tab');

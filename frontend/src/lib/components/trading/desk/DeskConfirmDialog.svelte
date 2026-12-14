@@ -60,24 +60,24 @@
 <svelte:window on:keydown={onKey} />
 
 <div
-	class="fixed inset-0 z-50 grid place-items-center bg-[#040507]/70 p-4"
+	class="desk-review-overlay fixed inset-0 z-50 grid place-items-center bg-[#040507]/70 p-2 sm:p-4"
 	role="presentation"
 	on:click={(event) => { if (event.target === event.currentTarget) void cancel(); }}
 >
-	<div bind:this={dialog} tabindex="-1" class="grid w-full max-w-md gap-3 rounded-lg border border-sc-line2 bg-[#0b0d11] p-4 shadow-2xl" role="dialog" aria-modal="true" aria-labelledby="desk-confirm-title" data-testid="desk-confirm">
+	<div bind:this={dialog} tabindex="-1" class="grid w-full min-w-0 max-w-md max-h-[calc(100dvh-2rem)] overflow-y-auto gap-2 sm:gap-3 rounded-lg border border-sc-line2 bg-[#0b0d11] p-2 sm:p-4 shadow-2xl [overflow-wrap:anywhere]" role="dialog" aria-modal="true" aria-labelledby="desk-confirm-title" data-testid="desk-confirm">
 		<h2 id="desk-confirm-title" class="text-[15px] font-semibold text-sc-ink">{spec.title}</h2>
 		{#if spec.warn}
 			<div class={`rounded border px-2.5 py-2 text-[12px] ${live ? 'border-[#e5574f]/45 bg-[#e5574f]/10 text-[#f3b1ab]' : 'border-sc-line2 bg-sc-panel2 text-sc-ink2'}`}>{spec.warn}</div>
 		{/if}
 		<div class="grid gap-1">
 			{#each spec.rows as [key, value]}
-				<div class="grid grid-cols-[minmax(0,1fr)_auto] gap-3 text-[12px]">
+				<div class="grid grid-cols-1 min-[360px]:grid-cols-[minmax(0,1fr)_minmax(0,2fr)] gap-x-3 text-[12px]">
 					<span class="text-sc-ink3">{key}</span>
-					<span class="text-right font-plex-mono text-sc-ink">{value}</span>
+					<span class="min-[360px]:text-right font-plex-mono text-sc-ink">{value}</span>
 				</div>
 			{/each}
 		</div>
-		<div class="flex flex-wrap justify-end gap-2">
+		<div class="sticky bottom-0 flex flex-wrap justify-end gap-2 bg-[#0b0d11]">
 			<button bind:this={cancelButton} type="button" class="rounded-md border border-sc-line2 bg-sc-panel2 px-3 py-1.5 text-[12.5px] font-medium text-sc-ink hover:border-sc-ink4 disabled:opacity-50" disabled={busy} on:click={cancel}>Cancel</button>
 			<button
 				bind:this={confirmButton}
@@ -90,3 +90,11 @@
 		</div>
 	</div>
 </div>
+
+<style>
+	/* The shell normally stacks page content below the floating Helper.
+	   A review must cover it so both choices remain unobstructed at high zoom. */
+	:global(main:has(.desk-review-overlay)) {
+		z-index: 60;
+	}
+</style>
