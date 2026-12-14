@@ -222,3 +222,42 @@ def test_account_equity_reads_sim_risk_state_hwm(monkeypatch):
 
     monkeypatch.setattr(scanner_mod, "kv_get", fake_kv_get)
     assert _get_account_equity() == 9500.0
+
+
+def test_deep_replay_skips_undersized_snapshot(monkeypatch) -> None:
+    from unittest.mock import Mock
+
+    monkeypatch.setattr("forven.sim.clock.is_sim_active", lambda: False)
+    monkeypatch.setattr(scanner_mod, "_scanner_bool_setting", lambda key, default: True)
+    snapshot = Mock(side_effect=AssertionError("a capped snapshot cannot cover a deep replay"))
+    monkeypatch.setattr(scanner_mod, "load_candle_snapshot", snapshot)
+    bars = scanner_mod.MAX_SNAPSHOT_ROWS + 1
+    frame = _sample_ohlcv(bars)
+    direct = Mock(return_value=frame)
+    monkeypatch.setattr(scanner_mod, "_single_flight_market_candles", direct)
+
+    result = fetch_candles("btc", bars=bars, interval="4h", max_cache_age_seconds=45)
+
+    pd.testing.assert_frame_equal(result, frame)
+    direct.assert_called_once_with("BTC", "4h", bars, 45)
+    snapshot.assert_not_called()
+
+
+def test_deep_replay_respects_disabled_direct_fetch(monkeypatch, caplog) -> None:
+    from unittest.mock import Mock
+
+    monkeypatch.setattr("forven.sim.clock.is_sim_active", lambda: False)
+    monkeypatch.setattr(scanner_mod, "_scanner_bool_setting", lambda key, default: False)
+    frame = _sample_ohlcv(scanner_mod.MAX_SNAPSHOT_ROWS)
+    snapshot = Mock(return_value=(frame, 999.0))
+    monkeypatch.setattr(scanner_mod, "load_candle_snapshot", snapshot)
+    monkeypatch.setattr(scanner_mod, "ohlcv_rows_to_dataframe", lambda rows: rows)
+    direct = Mock(side_effect=AssertionError("direct fetch is disabled"))
+    monkeypatch.setattr(scanner_mod, "_single_flight_market_candles", direct)
+
+    result = fetch_candles("BTC", bars=len(frame) + 1, venue_fallback=True)
+
+    pd.testing.assert_frame_equal(result, frame)
+    assert "TRUNCATED" in caplog.text
+    snapshot.assert_called_once_with("BTC", interval="1h")
+    direct.assert_not_called()
