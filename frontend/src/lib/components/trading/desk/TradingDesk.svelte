@@ -133,9 +133,12 @@
 	// A link is an identity constraint on every refresh, including same-route navigation.
 	// Never resolve duplicates by the changing scorecard order or by a display name.
 	$: requested = linkTarget($page.url);
+	$: requestedStrategy = $page.url.searchParams.get('deskStrategy');
 	$: if (requested !== null) archivedDetail = null;
 	$: matches = !requested ? [] : rows.filter(({ session, sid }) =>
-		session.id === requested || (sid === requested && (session.strategy_id || session.id.startsWith('compat:strategy:')))
+		requestedStrategy !== null
+			? session.id === requested && (session.strategy_id ?? '') === requestedStrategy
+			: session.id === requested || (sid === requested && (session.strategy_id || session.id.startsWith('compat:strategy:')))
 	);
 	$: selected = requested === null
 		? rows.find((row) => row.session.id === chosenId) ?? null
@@ -328,7 +331,9 @@
 
 	function linkTarget(url: URL): string | null {
 		const targets = url.searchParams.getAll('select');
-		if (!targets.length) return null;
+		const strategies = url.searchParams.getAll('deskStrategy');
+		if (!targets.length && !strategies.length) return null;
+		if (strategies.length > 1) return '';
 		return targets.length === 1 ? targets[0].trim() : '';
 	}
 
@@ -336,6 +341,7 @@
 		if (requested === null) return;
 		const url = new URL($page.url);
 		url.searchParams.delete('select');
+		url.searchParams.delete('deskStrategy');
 		requested = null;
 		void goto(url, { replaceState: true, noScroll: true, keepFocus: true, state: $page.state });
 	}
@@ -360,9 +366,17 @@
 	}
 
 	function selectSession(id: string, tab?: SideTab): void {
-		leaveLink();
-		initialPicked = true;
-		chosenId = id;
+		const candidates = sessions.filter((session) => session.id === id);
+		if (candidates.length !== 1 || !id.trim()) return;
+		// A deliberate choice must survive history navigation and reload even
+		// if the session later disappears or its id is reused by another strategy.
+		const url = new URL($page.url);
+		url.searchParams.set('select', id);
+		url.searchParams.set('deskStrategy', candidates[0].strategy_id ?? '');
+		if (url.href !== $page.url.href) {
+			if (!confirmBusy && selectedId !== id) confirmSpec = null;
+			void goto(url, { noScroll: true, keepFocus: true, state: $page.state });
+		}
 		archivedDetail = null;
 		if (railFilter === 'archived') railFilter = 'all';
 		if (tab) sideTab = tab;
@@ -370,8 +384,8 @@
 	}
 
 	function selectStrategy(strategyId: string, tab?: SideTab): void {
-		const row = rows.find((candidate) => candidate.sid === strategyId);
-		if (row) selectSession(row.session.id, tab);
+		const candidates = rows.filter((candidate) => candidate.sid === strategyId);
+		if (candidates.length === 1) selectSession(candidates[0].session.id, tab);
 	}
 
 	async function handleSelectEvent(event: Event): Promise<void> {

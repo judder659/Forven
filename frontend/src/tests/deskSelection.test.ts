@@ -64,7 +64,48 @@ describe.each(['paper', 'live'] as const)('%s desk selection', mode => {
 		expect(get(route).url.searchParams.get('select')).toBe('S00001');
 		await fireEvent.click(row);
 		expect(selected()).toEqual([row]);
-		expect(get(route).url.search + get(route).url.hash).toBe('?keep=1#chart');
+		expect(get(route).url.search + get(route).url.hash).toBe('?select=session-b&keep=1&deskStrategy=S00002#chart');
+	});
+
+	it('pins a manual choice on ordinary entry across Back, reload and a reused session id', async () => {
+		navigate('?keep=1#chart');
+		sessions.mockResolvedValue([a, b]);
+		const first = render(TradingDesk, { props: { mode } });
+		await waitFor(() => expect(selected()[0]).toHaveTextContent(b.strategy_id!));
+		const choose = (id: string) => fireEvent.click(screen.getAllByTestId('desk-rail-item')
+			.find(row => row.textContent?.includes(id))!);
+		await choose(a.strategy_id!);
+		const pinned = get(route).url;
+		expect(pinned.searchParams.get('select')).toBe(a.id);
+		expect(pinned.searchParams.get('deskStrategy')).toBe(a.strategy_id);
+		expect(pinned.searchParams.get('keep')).toBe('1');
+		expect(pinned.hash).toBe('#chart');
+		await choose(b.strategy_id!);
+		expect(selected()[0]).toHaveTextContent(b.strategy_id!);
+		navigate(pinned.search + pinned.hash);
+		await waitFor(() => expect(selected()[0]).toHaveTextContent(a.strategy_id!));
+		first.unmount();
+		sessions.mockResolvedValue([b, { ...a, id: 'replacement' }, { ...b, id: a.id }]);
+		render(TradingDesk, { props: { mode } });
+		await screen.findByTestId('desk-target-unavailable');
+		expect(selected()).toHaveLength(0);
+		expect(screen.queryByTestId('desk-ticket-review')).toBeNull();
+	});
+
+	it('discards an unsubmitted review when history changes the selected session', async () => {
+		const position = { position_review: 'c'.repeat(64), id: 'old', symbol: a.symbol, side: 'long' as const,
+			entry_time: '2026-01-01T00:00:00Z', size: 1, entry_price: 100, current_price: 101,
+			unrealized_pnl: 1, unrealized_pnl_pct: 1 };
+		sessions.mockResolvedValue([{ ...a, position }, b]);
+		navigate('?select=session-a&deskStrategy=S00001');
+		render(TradingDesk, { props: { mode } });
+		const card = await screen.findByTestId('desk-position-card');
+		await fireEvent.click(within(card).getByRole('button', { name: 'Close' }));
+		expect(screen.getByTestId('desk-confirm')).toBeVisible();
+		navigate('?select=session-b&deskStrategy=S00002');
+		await waitFor(() => expect(screen.queryByTestId('desk-confirm')).toBeNull());
+		expect(selected()[0]).toHaveTextContent(b.strategy_id!);
+		expect(screen.getByRole('alert')).toHaveTextContent('Review it again');
 	});
 
 	it('tracks the requested identity through empty, late and removed sessions', async () => {
@@ -162,7 +203,8 @@ describe.each(['paper', 'live'] as const)('%s desk selection', mode => {
 		expect(screen.getByTestId('desk-rail-item')).toHaveTextContent(b.strategy_id!);
 	});
 
-	it.each(['?select=', '?select=S00001&select=S00002'])('rejects malformed target %s', async query => {
+	it.each(['?select=', '?select=S00001&select=S00002', '?deskStrategy=S00002',
+		'?select=session-b&deskStrategy=S00002&deskStrategy=S00002', '?select=S00002&deskStrategy=S00002'])('rejects malformed target %s', async query => {
 		navigate(query);
 		render(TradingDesk, { props: { mode } });
 		await screen.findByTestId('desk-target-unavailable');
@@ -188,6 +230,7 @@ it.each([
 	['?view=live&select=S1&select=S2', '/live-trades?select=S1&select=S2'],
 	['?select=', '/paper-trades?select='],
 	['?select=compat%3Astrategy%3AS1', '/paper-trades?select=compat%3Astrategy%3AS1'],
+	['?view=live&select=session-a&deskStrategy=S00001', '/live-trades?select=session-a&deskStrategy=S00001'],
 	['?view=live', '/live-trades']
 ])('preserves the selection contract on legacy links %s', (query, location) => {
 	const url = new URL('http://localhost/trading' + query);

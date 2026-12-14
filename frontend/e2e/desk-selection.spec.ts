@@ -13,6 +13,7 @@ for (const mode of ['paper', 'live']) {
 			id: 'session-b', strategy_id: 'S00002', strategy_name: 'Beta', timeframe: '1h',
 			symbol: 'BTC/USDT', current_price: 101, status: 'watching', trade_mode: 'both', capital: 1000
 		};
+		let choices = [other];
 		const writes: string[] = [];
 		await page.routeWebSocket('**/*', () => {});
 		await page.route(isApiRequest, route => {
@@ -20,7 +21,7 @@ for (const mode of ['paper', 'live']) {
 			const path = new URL(request.url()).pathname;
 			if (request.method() !== 'GET') writes.push(path);
 			if (path === '/api/settings') return route.fulfill({ json: { setup_wizard_completed_at: '2026-01-01' } });
-			if (path === '/api/paper/sessions') return route.fulfill({ json: [other] });
+			if (path === '/api/paper/sessions') return route.fulfill({ json: choices });
 			return route.fulfill({ status: 503, json: { detail: 'Offline test' } });
 		});
 
@@ -36,8 +37,20 @@ for (const mode of ['paper', 'live']) {
 		await expect(notice).toBeVisible();
 		await row.click();
 		await expect(row).toHaveAttribute('aria-pressed', 'true');
-		await expect(page).toHaveURL(new RegExp('/' + mode + '-trades[?]keep=1#chart$'));
+		await expect(page).toHaveURL(new RegExp('/' + mode + '-trades[?]select=session-b&keep=1&deskStrategy=S00002#chart$'));
 		await expect(notice).toHaveCount(0);
+		await page.reload();
+		await expect(row).toHaveAttribute('aria-pressed', 'true');
+		await page.goBack();
+		await expect(notice).toContainText('S00001');
+		await expect(row).toHaveAttribute('aria-pressed', 'false');
+		await page.goForward();
+		await expect(row).toHaveAttribute('aria-pressed', 'true');
+		choices = [{ ...other, id: 'session-c' }];
+		await page.reload();
+		await expect(notice).toContainText('session-b');
+		await expect(row).toHaveAttribute('aria-pressed', 'false');
+		await expect(page.getByTestId('desk-ticket-review')).toHaveCount(0);
 		expect(writes).toEqual([]);
 	});
 }
