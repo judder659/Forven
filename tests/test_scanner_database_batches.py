@@ -121,3 +121,70 @@ def test_malformed_signal_fields_do_not_discard_neighbouring_rows(forven_db) -> 
     ids = db.record_signal_results([row, {**row, "price": "bad"}, {**row, "symbol": "\ud800"}, row])
     assert ids[0] and ids[-1] and ids[0] != ids[-1]
     assert ids[1:3] == [None, None]
+
+
+def test_signal_workers_share_only_the_connection_and_see_committed_updates(forven_db, monkeypatch) -> None:
+    import time
+    from types import SimpleNamespace
+
+    import pandas as pd
+    import pytest
+
+    from forven import market_data
+    from forven.market_cache import publish_candle_snapshot
+
+    # Use real candle and enrichment lookups, with synthetic cached inputs only.
+    end = pd.Timestamp.now(tz="UTC").floor("h") - pd.Timedelta(hours=1)
+    times = pd.date_range(end=end, periods=300, freq="h")
+    rows = [{"t": t.isoformat(), "open": 100, "high": 102, "low": 99, "close": 101, "volume": 80}
+            for t in times]
+    start_ms, end_ms = (int(t.timestamp() * 1000) for t in (times[0], times[-1]))
+    db.kv_set("forven:settings", {"scanner_allow_direct_market_fetch": False, "market_data_source": "binance"})
+    observed = {}
+
+    class Probe:
+        compatible_regimes = {"TREND_UP"}
+
+        def __init__(self, asset: str) -> None:
+            self.asset = asset
+
+        def generate_signal(self, df: pd.DataFrame) -> dict:
+            with db.kv_read_scope() as connection:
+                previous = db.kv_get(self.asset, 0)
+                observed.setdefault(self.asset, []).append((connection, previous, connection.in_transaction))
+                db.kv_set(self.asset, previous + 1)
+            return {"price": float(df.close.iloc[-1])}
+
+    strategies = {}
+    regimes = {}
+    for asset in ("AAA", "BBB"):
+        publish_candle_snapshot(asset, rows, "test")
+        key = f"{asset}/USDT"
+        window = (time.time(), start_ms, end_ms)
+        monkeypatch.setitem(market_data._FUNDING_SERIES_CACHE, key, (*window, [], False))
+        monkeypatch.setitem(market_data._OI_SERIES_CACHE, key, (*window, "1h", []))
+        regimes[asset] = SimpleNamespace(regime="TREND_UP", confidence=1, adx=30)
+        for i in range(3):
+            strategies[f"{asset}-{i}"] = {"type": "ema_cross", "asset": asset}
+
+    registry = {sid: Probe(strategy["asset"]) for sid, strategy in strategies.items()}
+    signals, _ = scanner._evaluate_signal_matrix(strategies, registry, {}, regimes)
+    assert len(signals) == 6
+    assert all(signal["price"] == 101 for signal in signals.values())
+    assert set(observed) == set(regimes)
+    for reads in observed.values():
+        conn = reads[0][0]
+        assert reads == [(conn, i, False) for i in range(3)]
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            _ = conn.in_transaction
+    assert observed["AAA"][0][0] is not observed["BBB"][0][0]
+
+
+def test_unavailable_shared_connection_does_not_drop_an_asset_group(tmp_path, monkeypatch) -> None:
+    # A directory cannot be opened as a SQLite database. A failed attempt
+    # to share the reader must still produce the usual per-row diagnostics.
+    monkeypatch.setattr(db, "FORVEN_DB", tmp_path)
+    strategies = {sid: {"asset": "AAA", "type": "ema_cross"} for sid in ("A", "B")}
+    signals, rows = scanner._evaluate_signal_matrix(strategies, {}, {}, {})
+    assert [row["strategy_id"] for row in rows] == ["A", "B"]
+    assert all("failed to fetch candles" in signals[sid]["block_reason"] for sid in strategies)

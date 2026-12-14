@@ -31,7 +31,7 @@ import pandas as pd
 if TYPE_CHECKING:
     from forven.strategies.execution_kernel import KernelResult
 
-from forven.db import ensure_db_initialized, get_db, kv_get, kv_set, log_activity, next_container_id
+from forven.db import ensure_db_initialized, get_db, kv_get, kv_read_scope, kv_set, log_activity, next_container_id
 from forven.exchange.risk import (
     LIVE_PER_TRADE_RISK_CAP_DEFAULT as _LIVE_PER_TRADE_RISK_CAP_DEFAULT,
     calculate_position_size,
@@ -9238,21 +9238,25 @@ def _evaluate_signal_matrix(
     for strat_id, strat in active_strategies.items():
         by_asset.setdefault(strat["asset"], []).append((strat_id, strat))
 
+    def scan_asset(asset: str, strats: list[tuple[str, dict]]) -> list[dict]:
+        # Each regime check reads several settings. Reuse a connection on
+        # this worker only, without caching values or pinning a transaction.
+        with ExitStack() as stack:
+            if not relaxed_trade_filters:
+                try:
+                    stack.enter_context(kv_read_scope())
+                except (sqlite3.Error, OSError):
+                    # Preserve ordinary per-read handling on a transient open
+                    # failure. Never retry a partially evaluated group.
+                    log.debug("Scanner KV connection reuse unavailable", exc_info=True)
+            return _scan_asset_group(
+                asset, strats, registry_active, asset_regimes.get(asset), live_prices_for_scan,
+                relaxed_trade_filters, use_live_price_for_signal_price,
+            )
+
     # Scan asset groups in parallel: each group fetches one candle batch once.
     with ThreadPoolExecutor(max_workers=max(1, len(by_asset))) as pool:
-        futures = {
-            pool.submit(
-                _scan_asset_group,
-                asset,
-                strats,
-                registry_active,
-                asset_regimes.get(asset),
-                live_prices_for_scan,
-                relaxed_trade_filters,
-                use_live_price_for_signal_price,
-            ): asset
-            for asset, strats in by_asset.items()
-        }
+        futures = {pool.submit(scan_asset, asset, strats): asset for asset, strats in by_asset.items()}
         for future in as_completed(futures):
             try:
                 scanned = future.result()
