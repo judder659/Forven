@@ -1038,6 +1038,28 @@ def _history_number(value: object) -> float | None:
     return parsed if parsed is not None and math.isfinite(parsed) else None
 
 
+def _history_percent(value: float | None, scored_window: str | None) -> float | None:
+    """The engine saves ratios even above 1. Legacy summaries already use percentage points."""
+    if value is not None and scored_window in ("split", "whole"):
+        return value * 100.0
+    return value
+
+
+def _history_metrics(metrics: dict) -> dict:
+    """Prepare paged display and fallback verdicts without changing stored artifacts."""
+    values = metrics.copy()
+    for key in (
+        "total_return_pct", "total_return", "max_drawdown_pct", "max_drawdown",
+        "monthly_return_pct", "evaluation_monthly_return_pct",
+        "annualized_return_pct", "evaluation_annualized_return_pct",
+    ):
+        if key in values and values[key] not in (None, ""):
+            values[key] = _history_percent(_history_number(values[key]), metrics.get("scored_window"))
+    if metrics.get("annualized_return_reliable") is False:
+        values["annualized_return_pct"] = None
+    return values
+
+
 def _summarize_rows(
     rows: list[sqlite3.Row], deleted: set[str], normalized_strategy: str | None,
     normalized_lifecycle: str | None, limit: int, *, history: bool = False,
@@ -1073,6 +1095,8 @@ def _summarize_rows(
         metrics_raw = _parse_json_blob(row["metrics_json"], {})
         if not isinstance(metrics_raw, dict):
             metrics_raw = {}
+        if history:
+            metrics_raw = _history_metrics(metrics_raw)
         config_raw = _parse_json_blob(row["config_json"], {})
         if not isinstance(config_raw, dict):
             config_raw = {}

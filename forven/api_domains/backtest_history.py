@@ -4,7 +4,7 @@ import json
 from fastapi import HTTPException
 
 from forven import api_core as core
-from forven.backtest_api import _summarize_rows
+from forven.backtest_api import _history_metrics, _history_percent, _summarize_rows
 from forven.engine_provenance import BACKTEST_ENGINE_VERSION
 
 # Legacy sources already expose normalized summaries. Project their fields
@@ -48,14 +48,19 @@ def _metric(*keys: str) -> str:
     return f"history_number(coalesce({fields}, NULL))"
 
 
+def _percent(*keys: str) -> str:
+    return f"history_percent({_metric(*keys)}, json_extract(m,'$.scored_window'))"
+
+
 _RATE = _metric("win_rate")
 _SORT = {
     "created": "julianday(created_at)", "strategy": "name COLLATE NOCASE",
     "symbol": "asset", "timeframe": "tf COLLATE NOCASE", "type": "kind",
-    "return": _metric("total_return_pct", "total_return"),
-    "cagr": _metric("annualized_return_pct", "evaluation_annualized_return_pct"),
+    "return": _percent("total_return_pct", "total_return"),
+    "cagr": "CASE WHEN json_type(m,'$.annualized_return_reliable') = 'false' THEN NULL ELSE "
+            + _percent("annualized_return_pct", "evaluation_annualized_return_pct") + " END",
     "sharpe": _metric("sharpe", "sharpe_ratio"),
-    "drawdown": _metric("max_drawdown_pct", "max_drawdown"),
+    "drawdown": _percent("max_drawdown_pct", "max_drawdown"),
     "win_rate": f"CASE WHEN abs({_RATE}) <= 1 THEN {_RATE} * 100 ELSE {_RATE} END",
     "trades": _metric("total_trades", "trades"),
     "profit_factor": "CASE WHEN json_extract(m,'$.profit_factor_is_infinite') THEN 1e999 ELSE "
@@ -66,7 +71,7 @@ _SORT = {
 
 def _verdict(raw: str) -> str:
     try:
-        m = json.loads(raw)
+        m = _history_metrics(json.loads(raw))
         return core.calculate_backtest_verdict({
             "total_trades": float(m.get("total_trades") or m.get("trades") or 0),
             "sharpe": m.get("sharpe") or m.get("sharpe_ratio"),
@@ -111,6 +116,7 @@ def history_page(search: str, symbol: str, kind: str, sort: str, direction: str,
         conn.execute("BEGIN")
         conn.create_function("history_verdict", 1, _verdict)
         conn.create_function("history_number", 1, core._history_number, deterministic=True)
+        conn.create_function("history_percent", 2, _history_percent, deterministic=True)
         facets = conn.execute(_SOURCE + "SELECT DISTINCT asset, kind FROM inventory", params).fetchall()
         page = conn.execute(query, params).fetchall()
         if not page and offset:

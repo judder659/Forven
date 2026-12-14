@@ -98,3 +98,40 @@ def test_history_distinguishes_stale_unstamped_and_current_evidence(forven_db, m
     # The unpaged API still serves its historical wire format.
     original = next(item for item in core.get_backtest_results(remote_skip=True) if item["id"] == "legacy")
     assert original["max_drawdown"] == original["total_trades"] == 0
+
+
+def test_engine_ratios_match_history_display_sort_and_verdict(forven_db, monkeypatch) -> None:
+    monkeypatch.setattr(core, "_fetch_remote_backtest_summaries", lambda **kwargs: [
+        {"id": "remote", "total_return": 10, "max_drawdown": 9, "annualized_return_pct": 12},
+    ])
+    monkeypatch.setattr(core, "_is_remote_configured", lambda: False)
+    with core.get_db() as conn:
+        conn.execute("""INSERT INTO strategies
+            (id, name, type, symbol, timeframe, params, status, created_at, updated_at)
+            VALUES ('S00147','Sample','rsi_momentum','SOL/USDT','1h','{}','gauntlet','2026-01-01','2026-01-01')""")
+        rows = {
+            "split": {"scored_window": "split", "total_return_pct": 0.18724, "max_drawdown_pct": 0.02704,
+                      "monthly_return_pct": 0.12, "annualized_return_pct": 7.13, "annualized_return_reliable": False},
+            "whole": {"scored_window": "whole", "total_return_pct": 1.25, "max_drawdown_pct": 0.6,
+                      "annualized_return_pct": 1.55, "annualized_return_reliable": True,
+                      "total_trades": 26, "sharpe": 2, "profit_factor": 2},
+            "legacy": {"total_return_pct": 0.3, "max_drawdown_pct": 0.5, "annualized_return_pct": 2},
+        }
+        conn.executemany("""INSERT INTO backtest_results
+            (result_id,strategy_id,result_type,symbol,timeframe,start_date,end_date,metrics_json,config_json,created_at)
+            VALUES (?,'S00147','backtest','SOL/USDT','1h','2024-01-01','2025-01-01',?,'{}','2026-01-01')""",
+            [(key, json.dumps(value)) for key, value in rows.items()])
+
+    def sorted_items(sort: str) -> list[dict]:
+        return backtest_history(sort=sort, direction="desc")["items"]
+
+    items = sorted_items("return")
+    assert [row["total_return"] for row in items] == pytest.approx([125, 18.724, 10, 0.3])
+    assert items[1]["monthly_return_pct"] == pytest.approx(12)
+    assert [row["max_drawdown"] for row in sorted_items("drawdown")] == pytest.approx([60, 9, 2.704, 0.5])
+    assert [row["annualized_return_pct"] for row in sorted_items("cagr")] == [155, 12, 2, None]
+    assert backtest_history(sort="return", direction="desc", limit=1, offset=1)["items"][0]["id"] == "split"
+    assert items[0]["verdict"] == "Weak"
+    assert [row["id"] for row in backtest_history(search="weak")["items"]] == ["whole"]
+    original = next(item for item in core.get_backtest_results(remote_skip=True) if item["id"] == "whole")
+    assert original["total_return"] == 1.25
