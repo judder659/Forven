@@ -72,7 +72,7 @@ class FakePropr:
 
     def cancel_order(self, asset, oid):
         self.cancelled.append(oid)
-        return {}
+        return {"cancelled": True, "order_id": oid}
 
 
 def _row(trade_id="T1", asset="ETH", direction="long", stop=1900.0):
@@ -418,6 +418,7 @@ def test_terminal_record_with_pending_bracket_cleanup_does_not_age_out(
         lambda *_a, **_k: {"error": "cancel endpoint unavailable"},
     )
 
+    monkeypatch.setattr(propr, "get_order", lambda oid: {"orderId": oid, "status": "open"})
     stale = (NOW - timedelta(days=pm._STATE_RETENTION_DAYS + 1)).isoformat()
     pm._save_state({
         "E1": {

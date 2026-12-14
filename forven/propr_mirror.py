@@ -80,7 +80,9 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
 from forven.config import propr_enabled
 from forven.db import get_db, kv_get, kv_set
@@ -1143,13 +1145,97 @@ def _rearm_or_close_unprotected(
         entry["reason"] = f"unprotected and emergency close raised: {exc}"
 
 
+_BRACKET_KEYS = ("stop_order_id", "take_profit_order_id")
+_CANCEL_THROTTLED = "venue rate limited bracket cleanup; retry next tick"
+
+
+def _remember_retired_partial(entry: dict, leg_key: str, order: dict | None) -> None:
+    """A later cancellation receipt can omit the fill seen before cancellation."""
+    if not order or _order_row_status(order) == "filled":
+        return
+    def quantity(value: object) -> float | None:
+        if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+            return None
+        try:
+            number = float(value)
+        except (ValueError, OverflowError):
+            return None
+        return number if math.isfinite(number) and number >= 0 else None
+
+    reported = [quantity(order[key]) for key in _FILL_QUANTITY_KEYS if key in order]
+    accounted = quantity(entry.get(f"bracket_partial_accounted_{leg_key}", 0))
+    if (
+        accounted is None or any(value is None or value > accounted for value in reported)
+        or (_order_row_status(order) == "partially_filled" and not any(reported))
+    ):
+        entry[f"bracket_partial_review_{leg_key}"] = True
+
+
+def _retired_bracket_error(
+    entry: dict, leg_key: str, readable: bool, order: dict | None
+) -> str | None:
+    """A terminal order can still represent an unaccounted reduction of a sibling."""
+    status = _order_row_status(order) if order else ""
+    label = "stop" if leg_key == "stop_order_id" else "take-profit"
+    _remember_retired_partial(entry, leg_key, order)
+    if entry.get(f"bracket_partial_review_{leg_key}"):
+        return "unattributed partial fill; review required"
+    if status == "filled" and str(entry.get("bracket_filled") or "").strip().lower() == label:
+        return None
+    if status in ("cancelled", "canceled", "rejected", "expired"):
+        return None
+    state = status or ("absent" if readable else "unreadable")
+    return f"fresh order state was {state}; bracket reconciliation pending"
+
+
+def _cancel_retired_order(
+    propr: Any, asset: str, entry: dict, leg_key: str, *, retry: bool, throttled: bool
+) -> str | None:
+    """Read pending orders first. Only retry a write for a known working order."""
+    leg_id = entry[leg_key]
+    partial = False
+    if retry:
+        readable, order = _read_order_row(propr, str(leg_id))
+        status = _order_row_status(order) if order else ""
+        if status not in ("open", "pending", "new", "partially_filled"):
+            return _retired_bracket_error(entry, leg_key, readable, order)
+        _remember_retired_partial(entry, leg_key, order)
+        partial = status == "partially_filled" or entry.get(f"bracket_partial_review_{leg_key}")
+    if throttled:
+        return _CANCEL_THROTTLED
+    try:
+        cancelled = propr.cancel_order(asset, leg_id)
+    except Exception as exc:
+        cancelled = {"error": str(exc)}
+    if not isinstance(cancelled, dict):
+        return "venue returned no cancellation result"
+    if cancelled.get("error"):
+        message = str(cancelled["error"])
+        if "too_many_requests" in message.lower() or "429" in message.split():
+            return _CANCEL_THROTTLED
+        if "/" in message:
+            return "venue rejected the cancellation; check order history"
+        return message
+    if "order_id" in cancelled and str(cancelled["order_id"]) != str(leg_id):
+        return "venue returned a mismatched order id"
+    if cancelled.get("already_filled_or_cancelled") or partial:
+        # A fill can race the cancel. Never use a pre-write read as proof.
+        readable, order = _read_order_row(propr, str(leg_id))
+        return _retired_bracket_error(entry, leg_key, readable, order)
+    if cancelled.get("cancelled") is not True:
+        return "venue did not confirm cancellation"
+    return None
+
+
 def _cancel_bracket_legs(
-    propr,
+    propr: Any,
     asset: str,
     entry: dict,
     *,
     trade_id: str | None = None,
     skip_leg_keys: set[str] | None = None,
+    retry: bool = False,
+    throttled: bool = False,
 ) -> dict[str, str]:
     """Cancel a retired leg's resting stop/TP orders and retain failures.
 
@@ -1157,75 +1243,40 @@ def _cancel_bracket_legs(
     but on a netted venue an orphan can still reduce a same-side sibling. A
     failed cancellation therefore remains durable state and is retried on
     later mirror ticks instead of being forgotten with the retired leg."""
-    failures: dict[str, str] = {}
     previous_failures = entry.get("bracket_cancel_pending")
-    for leg_key in ("stop_order_id", "take_profit_order_id"):
+    failures: dict[str, str] = {}
+    if retry:
+        failures = (
+            dict(previous_failures) if isinstance(previous_failures, dict)
+            else {"unknown": "malformed pending bracket state; review required"}
+        )
+    for leg_key in _BRACKET_KEYS:
         if skip_leg_keys and leg_key in skip_leg_keys:
             continue
-        leg_id = entry.get(leg_key)
-        if leg_id:
-            try:
-                cancelled = propr.cancel_order(asset, leg_id)
-                if not isinstance(cancelled, dict):
-                    failures[leg_key] = "venue returned no cancellation result"
-                elif cancelled.get("error"):
-                    failures[leg_key] = str(cancelled["error"])
-                elif cancelled.get("already_filled_or_cancelled"):
-                    # The adapter's 400 deliberately conflates two materially
-                    # different outcomes. An explicit terminal cancellation is
-                    # safe; filled/partial/open/absent/unreadable is not. This
-                    # Query this exact id: the venue's unfiltered list is a
-                    # window and can omit older terminal orders. This entry is
-                    # already terminal, so an unattributed fill must stay
-                    # fail-closed. A fill already booked to this same leg is
-                    # safe: it is terminal and has consumed the intended claim.
-                    readable, order = _read_order_row(propr, str(leg_id))
-                    status = _order_row_status(order) if order else ""
-                    attributed_label = (
-                        "stop" if leg_key == "stop_order_id" else "take-profit"
-                    )
-                    attributed_fill = (
-                        status == "filled"
-                        and str(entry.get("bracket_filled") or "").strip().lower()
-                        == attributed_label
-                    )
-                    if (
-                        status not in ("cancelled", "canceled", "rejected", "expired")
-                        and not attributed_fill
-                    ):
-                        fresh_state = status or ("absent" if readable else "unreadable")
-                        failures[leg_key] = (
-                            "cancel response was already-filled-or-cancelled but the fresh "
-                            f"order state was {fresh_state}"
-                        )
-                    else:
-                        terminal_at = (
-                            order.get("cancelledAt")
-                            or order.get("canceledAt")
-                            or order.get("filledAt")
-                            or order.get("updatedAt")
-                            or "<timestamp unavailable>"
-                        )
-                        log.warning(
-                            "Propr mirror: exact order history verified retired trade %s "
-                            "bracket %s as %s at %s%s — cleanup cleared",
-                            trade_id or "<unknown>",
-                            leg_id,
-                            status,
-                            terminal_at,
-                            " (fill already attributed to this leg)"
-                            if attributed_fill
-                            else "",
-                        )
-            except Exception as exc:
-                failures[leg_key] = str(exc)
+        if retry and leg_key not in failures:
+            continue
+        if not entry.get(leg_key):
+            if retry:
+                failures[leg_key] = "missing order id; review required"
+            continue
+        reason = _cancel_retired_order(
+            propr, asset, entry, leg_key, retry=retry, throttled=throttled
+        )
+        if reason:
+            failures[leg_key] = reason
+            throttled = throttled or reason == _CANCEL_THROTTLED
+        else:
+            failures.pop(leg_key, None)
+            if retry:
+                log.info("Propr mirror: verified retired trade %s %s cleanup", trade_id, leg_key)
     if failures:
         entry["bracket_cancel_pending"] = failures
         detail = "; ".join(
             f"{leg_key}: {reason}" for leg_key, reason in sorted(failures.items())
         )
         entry["bracket_cancel_error"] = detail
-        log.error(
+        report = log.error if previous_failures != failures else log.debug
+        report(
             "Propr mirror: retired leg %s still has unverified bracket order(s): %s",
             trade_id or "<unknown>", detail,
         )
@@ -1241,13 +1292,18 @@ def _cancel_bracket_legs(
     return failures
 
 
-def _retry_pending_bracket_cancellations(propr, state: dict, summary: dict) -> None:
+def _retry_pending_bracket_cancellations(propr: Any, state: dict, summary: dict) -> None:
     """Retry orphan-order cleanup retained on otherwise terminal legs."""
+    throttled = False
     for trade_id, entry in state.items():
         if not isinstance(entry, dict) or not entry.get("bracket_cancel_pending"):
             continue
         asset = propr.normalize_asset(str(entry.get("asset") or ""))
-        if _cancel_bracket_legs(propr, asset, entry, trade_id=str(trade_id)):
+        failures = _cancel_bracket_legs(
+            propr, asset, entry, trade_id=str(trade_id), retry=True, throttled=throttled
+        )
+        if failures:
+            throttled = throttled or _CANCEL_THROTTLED in failures.values()
             summary["bracket_cancel_pending"] = summary.get("bracket_cancel_pending", 0) + 1
         else:
             summary["bracket_cancel_recovered"] = summary.get("bracket_cancel_recovered", 0) + 1
@@ -1653,8 +1709,11 @@ def _order_row_fill_price(order: dict) -> float | None:
     return None
 
 
+_FILL_QUANTITY_KEYS = ("cumulativeQuantity", "cumulative_quantity", "filledQuantity", "executedQuantity")
+
+
 def _order_row_filled_size(order: dict) -> float | None:
-    for key in ("cumulativeQuantity", "cumulative_quantity", "filledQuantity", "executedQuantity"):
+    for key in _FILL_QUANTITY_KEYS:
         value = _num(order.get(key))
         if value is not None:
             return float(value)
@@ -2139,11 +2198,14 @@ def mirror_tick() -> dict:
     roster_ids = set(roster)
 
     # --- venue reconcile: state is bookkeeping, the venue is the truth -------
+    # Retry only failures carried over from the previous tick. Reconciliation
+    # can retire additional legs whose first cancel must not be retried here.
+    pending = {
+        tid: entry for tid, entry in state.items()
+        if isinstance(entry, dict) and entry.get("bracket_cancel_pending")
+    }
     _reconcile_unmanaged_positions(propr, state, now, summary)
-    # A terminal leg can still have a live reduce-only bracket if cancellation
-    # failed. Retry those first and block new opens on that asset until cleanup
-    # is confirmed.
-    _retry_pending_bracket_cancellations(propr, state, summary)
+    _retry_pending_bracket_cancellations(propr, pending, summary)
     # PROPR-LEG-2: attribute venue-side stop/TP fills to their exact leg BEFORE
     # the close pass, so a consumed leg is retired instead of closing into a
     # same-side sibling's share of the netted position.

@@ -19,6 +19,8 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+import pytest
+
 import forven.propr_mirror as pm
 
 NOW = datetime(2026, 8, 9, 12, 0, tzinfo=timezone.utc)
@@ -78,7 +80,7 @@ class FakePropr:
 
     def cancel_order(self, asset, oid):
         self.cancelled.append(oid)
-        return self.cancel_results.get(str(oid), {})
+        return self.cancel_results.get(str(oid), {"cancelled": True, "order_id": oid})
 
     def place_protective_stop(self, asset, direction, size, stop_price):
         self.rearmed = getattr(self, "rearmed", [])
@@ -157,6 +159,8 @@ def test_retired_leg_retries_a_failed_sibling_bracket_cancellation(forven_db):
     summary: dict = {}
     pm._retry_pending_bracket_cancellations(propr, state, summary)
 
+    assert propr.cancelled == ["o-tp-A", "o-tp-A"]
+    assert propr.order_lookups == ["o-tp-A"]
     assert "bracket_cancel_pending" not in state["TA"]
     assert "bracket_cancel_error" not in state["TA"]
     assert summary["bracket_cancel_recovered"] == 1
@@ -187,6 +191,11 @@ def test_retired_leg_disambiguates_already_filled_or_cancelled_before_cleanup(fo
         "stop_order_id"
     ]
     assert summary["bracket_cancel_pending"] == 1
+    assert pm._netting_conflict(propr, state, "TC", "ETH", "long") is not None
+
+    pm._retry_pending_bracket_cancellations(propr, state, {})
+    assert propr.cancelled == []
+    assert propr.order_lookups == ["o-stop-A", "o-stop-A"]
     assert pm._netting_conflict(propr, state, "TC", "ETH", "long") is not None
 
     propr.orders_book = [{"orderId": "o-stop-A", "status": "cancelled"}]
@@ -250,8 +259,114 @@ def test_retired_leg_clears_a_filled_bracket_already_attributed_to_it(forven_db)
 
     assert "bracket_cancel_pending" not in state["TA"]
     assert "bracket_cancel_error" not in state["TA"]
+    assert propr.cancelled == []
     assert propr.order_lookups == ["o-stop-A"]
     assert summary["bracket_cancel_recovered"] == 1
+
+
+@pytest.mark.parametrize("order", [
+    None,
+    {"orderId": "other", "status": "cancelled"},
+    {"orderId": "o-stop", "status": "unknown"},
+    *[{"orderId": "o-stop", "status": "cancelled", "cumulativeQuantity": qty}
+      for qty in ("0.2", "NaN", "inf", "-0.1", None, False, "invalid")],
+    RuntimeError("offline"),
+])
+def test_retired_bracket_retry_needs_exact_evidence(forven_db, order: object) -> None:
+    entry = {**_leg(0.5), "status": "closed", "bracket_cancel_pending": {"stop_order_id": "failed"}}
+    propr = FakePropr()
+
+    def lookup(_oid: str) -> object:
+        if isinstance(order, Exception):
+            raise order
+        return order
+
+    propr.get_order = lookup
+    summary = {}
+    pm._retry_pending_bracket_cancellations(propr, {"TA": entry}, summary)
+    assert summary["bracket_cancel_pending"] == 1
+    assert entry["bracket_cancel_pending"]["stop_order_id"]
+    assert not propr.cancelled
+
+
+def test_retired_partial_fill_survives_a_cancel_with_no_quantity(forven_db) -> None:
+    entry = {**_leg(0.5), "status": "closed", "bracket_cancel_pending": {"stop_order_id": "failed"}}
+    state = {"TA": entry}
+    propr = FakePropr(orders=[
+        {"orderId": "o-stop", "status": "partially_filled", "cumulativeQuantity": "0.1"}
+    ])
+
+    def cancel(_asset: str, oid: str) -> dict:
+        propr.cancelled.append(oid)
+        propr.orders_book = [{"orderId": oid, "status": "cancelled"}]
+        return {"cancelled": True, "order_id": oid}
+
+    propr.cancel_order = cancel
+    for _ in range(2):
+        pm._retry_pending_bracket_cancellations(propr, state, {})
+        assert "partial fill" in entry["bracket_cancel_pending"]["stop_order_id"]
+        assert pm._netting_conflict(propr, state, "TB", "ETH", "long")
+    assert propr.cancelled == ["o-stop"]
+
+
+def test_retired_bracket_retry_preserves_missing_id(forven_db) -> None:
+    entry = {
+        **_leg(0.5, stop_id=None, tp_id="tp"),
+        "status": "closed",
+        "bracket_cancel_pending": {"stop_order_id": "failed"},
+    }
+    propr = FakePropr()
+    pm._retry_pending_bracket_cancellations(propr, {"TA": entry}, {})
+    assert entry["bracket_cancel_pending"]["stop_order_id"]
+    assert not propr.cancelled
+
+
+def test_retired_bracket_retry_stops_writes_on_throttle_until_next_tick(forven_db) -> None:
+    pending = {"stop_order_id": "failed", "take_profit_order_id": "failed"}
+    state = {
+        "TA": {**_leg(0.5, "s1", "t1"), "status": "closed", "bracket_cancel_pending": pending},
+        "TB": {**_leg(0.5, "s2", "t2"), "status": "closed", "bracket_cancel_pending": pending},
+    }
+    propr = FakePropr(
+        orders=[{"orderId": oid, "status": "open"} for oid in ("s1", "t1", "s2", "t2")],
+        cancel_results={"s1": {"error": "POST /private/path: too_many_requests"}},
+    )
+    summary = {}
+    pm._retry_pending_bracket_cancellations(propr, state, summary)
+    assert propr.cancelled == ["s1"]
+    assert summary["bracket_cancel_pending"] == 2
+    for entry in state.values():
+        assert set(entry["bracket_cancel_pending"]) == set(pending)
+        assert "/private/path" not in entry["bracket_cancel_error"]
+
+    propr.orders_book[0]["status"] = "cancelled"
+    propr.orders_book[2]["status"] = "expired"
+    propr.cancel_results = {oid: {"cancelled": True} for oid in ("t1", "t2")}
+    pm._retry_pending_bracket_cancellations(propr, state, summary)
+    assert propr.cancelled == ["s1", "t1", "t2"]
+    assert summary["bracket_cancel_recovered"] == 2
+
+
+@pytest.mark.parametrize("receipt", [{}, {"cancelled": False}, {"cancelled": True, "order_id": "other"}])
+def test_retired_bracket_requires_positive_cancel_receipt(forven_db, receipt: dict) -> None:
+    propr = FakePropr(cancel_results={"o-stop": receipt})
+    entry = {**_leg(0.5), "status": "closed"}
+    pm._cancel_bracket_legs(propr, "ETH", entry, trade_id="TA")
+    assert entry["bracket_cancel_pending"]["stop_order_id"]
+
+
+def test_retired_bracket_retry_rechecks_a_racing_fill(forven_db) -> None:
+    entry = {**_leg(0.5), "status": "closed", "bracket_cancel_pending": {"stop_order_id": "failed"}}
+    propr = FakePropr(orders=[{"orderId": "o-stop", "status": "open"}])
+
+    def cancel(_asset: str, oid: str) -> dict:
+        propr.orders_book[0]["status"] = "filled"
+        return {"already_filled_or_cancelled": True, "order_id": oid}
+
+    propr.cancel_order = cancel
+    pm._retry_pending_bracket_cancellations(propr, {"TA": entry}, {})
+    assert propr.order_lookups == ["o-stop", "o-stop"]
+    assert "filled" in entry["bracket_cancel_pending"]["stop_order_id"]
 
 
 def test_take_profit_fill_retires_the_leg(forven_db):
