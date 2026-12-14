@@ -591,7 +591,9 @@ def reference_edge(strategy_id: str) -> dict[str, Any]:
         row, metrics = best
         out["metrics"], out["result_id"] = metrics, str(row["result_id"])
         try:
-            detail = _mod("forven.api_core").get_backtest_result(str(row["result_id"]), remote_skip=True)
+            detail = _mod("forven.api_core").get_backtest_result(
+                str(row["result_id"]), remote_skip=True, trades_only=True,
+            )
             out["moves"] = _trade_moves(detail.get("trades") if isinstance(detail, dict) else None)
         except Exception as exc:  # noqa: BLE001 — trades file gone: the metrics still count
             log.debug("Backtest trades unreadable for %s (%s): %s", strategy_id, row["result_id"], exc)
@@ -1942,7 +1944,10 @@ def _ready_entries(cfg: dict, *, holdout_submits: int = 0) -> list[dict[str, Any
     for row in rows:
         sid = str(row["id"])
         try:
-            reports[sid] = entry_check(sid, cfg)
+            # Share just the KV connection within one read-only check. Each
+            # query still sees newly committed settings and risk controls.
+            with _db().kv_read_scope():
+                reports[sid] = entry_check(sid, cfg)
         except Exception as exc:  # noqa: BLE001
             log.debug("Probation entry check failed for %s: %s", sid, exc)
 

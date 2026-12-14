@@ -1023,6 +1023,65 @@ def _edge_backtest_row(sid, result_id, *, params, oos_trades, avg_trade, created
         )
 
 
+def test_ready_entries_reuse_connections_without_caching_values(env, monkeypatch: pytest.MonkeyPatch) -> None:
+    from forven import db
+
+    _strategy("S1")
+    _strategy("S2")
+    key = "test:probation:probe"
+    db.kv_set(key, 0)
+    original = probation.entry_check
+    observations = []
+
+    def check(sid: str, cfg: dict) -> dict:
+        with db.kv_read_scope() as first:
+            before = db.kv_get(key)
+            db.kv_set(key, before + 1)
+        with db.kv_read_scope() as second:
+            observations.append((first is second, before, db.kv_get(key)))
+        return original(sid, cfg)
+
+    monkeypatch.setattr(probation, "entry_check", check)
+    entries = probation._ready_entries(probation.config())
+    assert len(entries) == 2
+    assert observations == [(True, 0, 1), (True, 1, 2)]
+
+
+def test_trade_projection_preserves_sanitization_freshness_and_chart_api(
+    forven_db, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven import api_core
+    from forven.gauntlet import deflated_sharpe
+
+    chart = [{"timestamp": "2026-01-01", "equity": 101.0}]
+    trades = [{"entry_price": 100, "exit_price": 101, "net_pnl_pct": 0.01, "fee": float("nan")}]
+    detail = {"equity_curve": chart, "trades": trades}
+    monkeypatch.setattr(api_core, "_build_sqlite_backtest_detail", lambda rid: detail)
+    full = api_core.get_backtest_result("sample", remote_skip=True)
+    assert full["equity_curve"] == chart
+    assert full["trades"][0]["fee"] is None
+
+    sanitize = api_core.json_safe_payload
+    chart_visits = []
+
+    def record(value: object) -> object:
+        if value is chart:
+            chart_visits.append(True)
+        return sanitize(value)
+
+    monkeypatch.setattr(api_core, "json_safe_payload", record)
+    assert api_core.get_backtest_result("sample", remote_skip=True, trades_only=True) == {"trades": full["trades"]}
+    row = {"result_id": "sample", "config_json": "{}", "metrics_json": "{}"}
+    cfg = {"robustness_thresholds": {"deflated_sharpe_trade_scope": "oos"}}
+    assert deflated_sharpe.trade_returns_for_row(row, cfg)[0] == [0.01]
+    trades[0]["net_pnl_pct"] = -0.04
+    assert deflated_sharpe.trade_returns_for_row(row, cfg)[0] == [-0.04]
+    detail.pop("trades")
+    assert deflated_sharpe.trade_returns_for_row(row, cfg)[0] == []
+    assert chart_visits == []
+    assert detail["equity_curve"] is chart
+
+
 def test_edge_is_judged_on_the_current_params_backtest_not_stale_metrics(env, monkeypatch):
     """S21284: the stored metrics came from the quick screen (old params, no
     stops) and read 1.8x costs; the run with its current params is far above."""
@@ -1041,13 +1100,13 @@ def test_edge_is_judged_on_the_current_params_backtest_not_stale_metrics(env, mo
     trades = [{"entry_price": 100.0, "exit_price": 98.45, "direction": "short"}] * 30
     seen = []
 
-    def fake_detail(result_id, remote_skip=False):
-        seen.append(result_id)
+    def fake_detail(result_id: str, remote_skip: bool = False, *, trades_only: bool = False) -> dict:
+        seen.append((result_id, remote_skip, trades_only))
         return {"trades": trades}
 
     monkeypatch.setattr("forven.api_core.get_backtest_result", fake_detail)
     edge = next(c for c in probation.entry_check("S1")["checks"] if c["key"] == "edge_covers_costs")
-    assert seen == ["cur-24-8"]  # the old-params run is never the reference
+    assert seen == [("cur-24-8", True, True)]  # the old-params run is never the reference
     assert edge["ok"] is True and "11.9x" in edge["detail"]
 
 
@@ -1058,7 +1117,7 @@ def test_edge_falls_back_to_metrics_when_trades_are_missing(env, monkeypatch):
     _strategy("S1")
     _edge_backtest_row("S1", "r1", params={}, oos_trades=30, avg_trade=0.0003)
     monkeypatch.setattr("forven.policy._backtest_pace", lambda metrics: (3.0, 0.0003))
-    monkeypatch.setattr("forven.api_core.get_backtest_result", lambda rid, remote_skip=False: {"trades": []})
+    monkeypatch.setattr("forven.api_core.get_backtest_result", lambda rid, **kwargs: {"trades": []})
     edge = next(c for c in probation.entry_check("S1")["checks"] if c["key"] == "edge_covers_costs")
     assert edge["ok"] is False and "1.2x" in edge["detail"]  # (0.03% + 0.13%) / 0.13% = 1.23x
 

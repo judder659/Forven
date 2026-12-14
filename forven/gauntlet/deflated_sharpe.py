@@ -837,7 +837,7 @@ def trade_returns_for_row(bt, pipeline_config: dict | None = None) -> tuple[list
     rob = (pipeline_config or {}).get("robustness_thresholds", {}) or {}
     from forven.api_core import get_backtest_result
 
-    detail = get_backtest_result(bt["result_id"], remote_skip=True)
+    detail = get_backtest_result(bt["result_id"], remote_skip=True, trades_only=True)
     trades = detail.get("trades") if isinstance(detail, dict) else None
     if not isinstance(trades, list) or not trades:
         return [], {"reason": "no_trades_in_artifact", "result_id": bt["result_id"]}

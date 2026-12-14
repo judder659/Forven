@@ -5676,8 +5676,16 @@ def get_backtest_results_count(
     return {"count": len(matched)}
 
 
-def get_backtest_result(result_id: str, remote_skip: bool = False):
-    """Get detailed result for a specific backtest record."""
+def get_backtest_result(result_id: str, remote_skip: bool = False, *, trades_only: bool = False) -> dict:
+    """Get one result, optionally projecting just the trades for internal readers."""
+
+    def sanitize(detail: dict) -> dict:
+        # Keep normal artifact selection and fallback. The probation checks
+        # need fresh, sanitized trades but never consume the four chart series.
+        if trades_only and isinstance(detail, dict):
+            detail = {"trades": detail.get("trades")}
+        return json_safe_payload(detail)
+
     if result_id == "trash":
         return get_backtest_trash()
 
@@ -5690,7 +5698,7 @@ def get_backtest_result(result_id: str, remote_skip: bool = False):
             )
         remote = _fetch_remote_backtest_result(result_id)
         if remote:
-            return json_safe_payload(remote)
+            return sanitize(remote)
         if not _is_remote_backtesting_reachable(remote_api):
             raise HTTPException(
                 status_code=503,
@@ -5701,21 +5709,21 @@ def get_backtest_result(result_id: str, remote_skip: bool = False):
     # Try SQLite first (fast, reliable) before ChromaDB which can crash.
     sqlite_detail = _build_sqlite_backtest_detail(result_id)
     if sqlite_detail:
-        return json_safe_payload(sqlite_detail)
+        return sanitize(sqlite_detail)
 
     try:
         for rec in _chroma_backtest_records():
             if rec.get("id") == result_id:
-                return json_safe_payload(_normalize_backtest_detail(rec))
+                return sanitize(_normalize_backtest_detail(rec))
     except Exception:
         pass  # ChromaDB may be unavailable; fall through to other sources.
     file_backed = _build_file_only_backtest_detail(result_id)
     if file_backed:
-        return json_safe_payload(file_backed)
+        return sanitize(file_backed)
     if not remote_skip:
         remote_detail = _fetch_remote_backtest_detail(result_id, log_errors=True)
         if remote_detail:
-            return json_safe_payload(remote_detail)
+            return sanitize(remote_detail)
     raise HTTPException(status_code=404, detail="result not found")
 
 
