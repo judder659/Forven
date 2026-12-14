@@ -25,7 +25,13 @@ for (const mode of ['paper', 'live']) {
 			return route.fulfill({ status: 503, json: { detail: 'Offline test' } });
 		});
 
+		// Vite serves the HTML shell before it compiles the first route. Verify
+		// the desk actually fetched the fixture before checking its response.
+		const sessions = page.waitForResponse(response =>
+			response.request().method() === 'GET' && new URL(response.url()).pathname === '/api/paper/sessions'
+		);
 		await page.goto(`/${mode}-trades?select=S00001&keep=1#chart`);
+		expect((await sessions).status()).toBe(200);
 		const notice = page.getByTestId('desk-target-unavailable');
 		const row = page.getByTestId('desk-rail-item');
 		await expect(notice).toContainText('S00001');
