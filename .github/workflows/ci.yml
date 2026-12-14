@@ -337,6 +337,86 @@ jobs:
       - name: Check Windows dependencies for residual orjson
         run: python scripts/verify_release_json.py
 
+  macos:
+    name: macOS 15 (${{ matrix.machine }}, Python 3.12)
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15-intel
+            machine: x86_64
+          - runner: macos-15
+            machine: arm64
+    env:
+      FORVEN_ALLOW_MAINNET: '0'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0  # release_recovery.py archives the previous release.
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Check native Python and create a clean environment
+        env:
+          EXPECTED_MACHINE: ${{ matrix.machine }}
+        run: |
+          test "$(uname -m)" = "$EXPECTED_MACHINE"
+          python -c 'import platform; print(platform.machine())' | grep -Fx "$EXPECTED_MACHINE"
+          python -m venv "$RUNNER_TEMP/venv"
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+          echo "FORVEN_HOME=$RUNNER_TEMP/profile" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --upgrade pip
+
+      - name: Build the two missing Intel wheels from reviewed sources
+        if: matrix.machine == 'x86_64'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          clang --version
+          rustc --version
+          cargo --version
+          brew install openssl@3 libffi pkgconf
+          export OPENSSL_DIR="$(brew --prefix openssl@3)"
+          export PKG_CONFIG_PATH="$(brew --prefix libffi)/lib/pkgconfig:$OPENSSL_DIR/lib/pkgconfig"
+          pkg-config --modversion openssl libffi
+          python -m pip install --only-binary=:all: -c packaging/requirements-frozen.txt cffi setuptools wheel
+          cat > "$RUNNER_TEMP/builder.txt" <<'EOF'
+          maturin==1.16.0 --hash=sha256:2216d731c9324869d3bff72c0c73009bb6e640b3fa7d340174ae70dc874d1d9f
+          EOF
+          python -m pip install --only-binary=:all: --require-hashes -r "$RUNNER_TEMP/builder.txt"
+          cat > "$RUNNER_TEMP/native.txt" <<'EOF'
+          cryptography==50.0.2 --hash=sha256:7b46165bb56eb4704e2eaaf86f3c940d19154535d9b0ca7d6d590b04060e00d5
+          ckzg==2.1.8 --hash=sha256:d7bef6b425dca6995457fc59fc5b30211d9b28cbbeee0e7a7bef1372e13f29ca
+          EOF
+          python -m pip wheel --no-cache-dir --no-deps --no-build-isolation --no-binary=:all: \
+            --require-hashes -r "$RUNNER_TEMP/native.txt" --wheel-dir "$RUNNER_TEMP/native"
+          shasum -a 256 "$RUNNER_TEMP"/native/*.whl
+          python -m pip install --no-index --no-deps "$RUNNER_TEMP"/native/*.whl
+
+      - name: Install dependencies and verify the packaged backend
+        run: |
+          python -m pip install --only-binary=:all: -c packaging/requirements-frozen.txt -r requirements-ci.txt
+          python -c 'import ckzg; from cryptography.hazmat.backends.openssl.backend import backend; print(backend.openssl_version_text())'
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/forven-wheel" .
+          python scripts/verify_release_wheel.py "$RUNNER_TEMP"/forven-wheel/forven-*.whl
+          python -I -m pip install --no-index --no-deps "$RUNNER_TEMP"/forven-wheel/forven-*.whl
+          python -I -m pip check
+          python -I scripts/verify_release_json.py
+          python -I scripts/verify_release_parity.py
+
+      - name: Check the launcher, queue, authorization, updates and recovery
+        run: |
+          /bin/bash -n start_all.sh
+          python -m pytest -q tests/test_issue_315_quick_fixes.py tests/test_api_security.py \
+            tests/test_scheduler_writer_contention.py tests/test_engine_upgrade_queue.py tests/test_self_update.py
+          python -I scripts/release_recovery.py
+
   frontend:
     runs-on: ubuntu-24.04  # Playwright 1.58 has no chromium build for ubuntu-latest (26.04) yet
     timeout-minutes: 25
