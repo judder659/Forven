@@ -166,7 +166,7 @@ function Get-NpmCommand {
         Add-DirectoryToPath -Directory (Split-Path $npmPath -Parent)
         return $npmPath
     }
-    Throw-StartAllError "npm was not found in PATH. Install Node.js 18+."
+    Throw-StartAllError "npm was not found in PATH. Install Node.js 20.19+ (20.x), 22.12+ (22.x) or 24+."
 }
 
 function Test-ModuleAvailable {
@@ -499,7 +499,7 @@ function Ensure-Venv {
         if ($LASTEXITCODE -eq 0) { $created = $true }
     }
     if (-not $created) {
-        Throw-StartAllError "Python not found. Install Python 3.11+."
+        Throw-StartAllError "Python not found. Install Python 3.11.5+."
     }
 
     if (-not (Test-Path $venvPython)) {

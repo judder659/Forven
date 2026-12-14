@@ -1,6 +1,6 @@
 # First-Run Checklist
 
-Use this checklist when cloning Forven onto a new machine.
+Use this checklist for a new local profile. If you have used Forven on this machine before, read the [upgrade notes](UPGRADE.md) first. A new checkout can still open your existing profile.
 
 ## 1. Install prerequisites
 
@@ -50,12 +50,13 @@ source .venv/bin/activate
 ```bash
 python -m pip install --upgrade pip
 python -m pip install -e .
+python -m forven.preflight
 ```
 
 - [ ] Install frontend dependencies:
 
 ```bash
-cd frontend && npm install && cd ..
+(cd frontend && npm ci)
 ```
 
 - [ ] Copy the environment template if you want repo-local env settings:
@@ -81,7 +82,18 @@ Notes:
 - [ ] The dashboard loads at `/`
 - [ ] `/settings` loads without API errors
 
-## 5. Configure auth and secrets
+## 5. Save your first backtest without an AI provider
+
+A backtest replays historical prices. Paper trading simulates fills as new prices arrive. This example needs no exchange keys and submits no orders.
+
+1. In setup choose **Get started**, then **Continue with Paper Trading**. On the AI step choose **Skip for now**. Continue past starter data and select **Run a Manual Backtest**. If you already closed setup, open `/backtest/new?example=1`.
+2. Read the risk notice if prompted. Check the built-in strategy, BTC/USDT, 1h candles and three-month date range. Record the dates, fees and slippage so you can repeat the run.
+3. If you see **Needs data**, open it and follow the download link. Check the market and interval, select **Review**, then start the download. It may include extra history. Check progress at `/data/jobs`. If offline, keep the tab open and resume after reconnecting. Check for an existing job before starting another.
+4. Select **Return to backtest** on the download page. Verify the original inputs and check coverage again. When the data is available, select **Run backtest** once.
+5. When the job finishes, select **Open full report**. Review trade count, costs, out-of-sample dates and any data warnings. Missing funding can leave costs incomplete. The scored period can be shorter than the full input window.
+6. Confirm the saved result appears in **All Backtests** at `/lab/backtests` after reload. If the submission timed out, check the job and history before retrying.
+
+## 6. Review optional connections and safety settings
 
 - [ ] Review `.env.example`
 - [ ] Keep `FORVEN_EXECUTION_MODE=paper`
@@ -104,17 +116,11 @@ python -m forven auth status
 - [ ] Check the strategy page for the home market, verified trades, required days, target size and blocking reasons. The separate 20-trade, 30-day sequential assessment does not set probation entry requirements.
 - [ ] Treat probation as live trading from the first order. Defaults require five matching home-market trades with no minimum days, or two over 21 days below three backtest trades per month, plus a nonnegative net result and the remaining checks.
 - [ ] Confirm the configured ladder. Defaults target 25% at entry, 50% after five measured live trades and graduation review after ten. Reconcile unresolved trades before increasing size.
-- [ ] On upgrade, back up the database and settings. Review any missing or stale live authorization against recorded approvals. Keep new entries blocked during review and preserve management of existing positions. Never reconstruct approval from a live stage alone.
+- [ ] Before upgrading, follow the [full backup and recovery steps](UPGRADE.md). Review any missing or stale live authorization against recorded approvals. Keep new entries blocked during review and preserve management of existing positions. Never reconstruct approval from a live stage alone.
 
-## 6. Perform a basic smoke test
+## 7. Run local quality checks (contributors only)
 
-- [ ] Open `/data` and confirm datasets or ingestion status load
-- [ ] Open `/lab` and `/ai-dropzone`
-- [ ] Open `/runs` and confirm the page renders
-- [ ] Open `/risk`, `/tasks`, `/ops`, and `/memory`
-- [ ] Run one small backtest or lightweight research action in the UI
-
-## 7. Run local quality checks
+Use a separate test checkout and profile. Install the test dependencies there with `python -m pip install -e '.[test]'`.
 
 - [ ] Backend tests:
 

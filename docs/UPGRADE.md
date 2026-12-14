@@ -1,11 +1,16 @@
 # Upgrade notes
 
-How updating a self-hosted Forven install behaves, and the few things worth knowing.
+## Before moving to 1.0.0
 
-> **One recommendation up front: back up your database before updating.** It lives at
-> `~/.forven/forven.db`. Schema migrations apply automatically and are idempotent, but a
-> backup is cheap insurance — especially if you're jumping across several versions.
-> `cp ~/.forven/forven.db ~/.forven/forven.db.bak-$(date +%s)`
+**Back up the entire installation before changing code or restarting services.** A copy of a running `forven.db` can omit committed changes in the write-ahead log. A managed database backup alone also misses the lab database, bot memory and other private files.
+
+1. Record the current revision, version, active profile and network. Check active jobs, open positions, pending requests and protection. If a restart could interrupt monitoring or the account state is unclear, defer the update.
+2. In a safe maintenance window, stop all writers and prevent automatic restarts. Verify that the databases are closed. Keep a private copy of the complete `FORVEN_HOME` (normally `~/.forven`), including `forven.db`, `forven_lab.db`, workspace, settings, authentication files and bot memory. Preserve `.env`, local edits, `forven/strategies/custom/`, market data and saved results separately if outside that directory. Check `FORVEN_DATA_DIR` and `FORVEN_REPO_RESULTS_DIR`.
+3. Test restoration in an isolated directory with execution disabled, no credentials and no network access. Check SQLite integrity and foreign keys, saved result IDs and counts, strategy files and settings. Keep an untouched backup separate from the test copy.
+4. For a source install, use a fresh Python 3.11.5+ environment and the [setup prerequisites](FIRST_RUN_CHECKLIST.md). Install the chosen revision with `python -m pip install -e .` and run `python -m forven.preflight` before starting. If it reports a problem such as a leftover orjson package, stop and correct the environment. Install the dashboard from its lockfile with `npm ci` inside `frontend`.
+5. After startup, verify the running version, health, profile, trading mode and job progress. Engine 12 can queue older results for revalidation. Check [bot memory](BOT_MEMORY.md) and test in simulation before resuming automation.
+
+If a check fails, preserve the failed installation and its latest data. Restore the earlier revision **and its matching snapshot** in a separate directory. Never replace the current ledger with an older copy or replay an uncertain request. Reconcile any intervening activity before resuming. See the [recovery procedure](RELEASING.md#when-an-update-fails).
 
 ---
 
@@ -17,14 +22,15 @@ small patch release marked **Urgent**.
 
 - A pill in the top bar ("v0.2.0 available") opens **What's new** with the notes and an
   **Update now** button. Updating shows each step (Download, Install, Restart, Back online)
-  and a Retry button if a step fails. *Remind me tomorrow* hides the pill for a day (urgent
+  and a Retry button if a step fails. Verify the version and health after the launcher restarts.
+  *Remind me tomorrow* hides the pill for a day (urgent
   releases always show, with a one-line banner).
 - **Settings > System > Updates** shows the installed version, a release history, and the
   update channel: **Stable** (releases only, the default) or **Latest** (every change as soon
   as it lands, for testers). `FORVEN_UPDATE_CHANNEL` in `.env` overrides the setting.
-- Forven checks for updates at most once a day. Updating is a git fast-forward, so it needs
-  only git, which every install already has. Your own untracked files don't block it; edits
-  to Forven's tracked files do, with a message saying so.
+- Forven checks for updates at most once a day. The in-app updater needs a clean git
+  checkout on the tracked branch that can fast-forward. Protect local files before
+  updating. New dependencies may require Python, npm and network access.
 
 ---
 
