@@ -2963,10 +2963,16 @@ def _sandbox_latest_signal(
         price = 0.0
 
     sigs = None
+    failure = None
     try:
         sigs = compute_directional_signals_isolated(df, rt, params, trade_mode=trade_mode)
     except StrategyWorkerError as exc:
-        log.error("sandbox signal generation failed for %s: %s", rt, exc)
+        # Worker text can include untrusted strategy output. Keep diagnostics
+        # distinct from an ordinary quiet bar without forwarding that text.
+        failure = "Strategy worker could not evaluate the signal"
+        if "strategy class origin mismatch" in str(exc):
+            failure = "Strategy class origin mismatch. Check the imported source and revalidate it."
+        log.error("sandbox signal generation failed for %s: %s", rt, failure)
 
     def _last(series) -> bool:
         try:
@@ -2987,6 +2993,7 @@ def _sandbox_latest_signal(
         "direction": direction,
         "directional_signals": {"long_entry": le, "short_entry": se, "long_exit": lx, "short_exit": sx},
         "runtime_source": "sandbox_worker",
+        **({"block_reason": failure} if failure else {}),
         "runtime_type": rt,
         "family_type": family_type,
         "param_alias_resolutions": canonical_meta.alias_resolutions,
