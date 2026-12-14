@@ -374,11 +374,14 @@ def _binding(row):
         return {}, str(exc)
 
 
-def _paper_rows(conn, strategy_id, coin):
+def _paper_rows(conn: Any, strategy_id: str, coin: str) -> list[Any]:
+    # Seek both ID indexes before applying the legacy empty-ID fallback.
+    # Unary + keeps SQLite from scanning every closed trade on each check.
     return conn.execute(
-        "SELECT * FROM trades WHERE COALESCE(NULLIF(strategy_id, ''), strategy) = ? "
-        "AND status = 'CLOSED' AND LOWER(execution_type) LIKE 'paper%' AND UPPER(asset) = ? "
-        "ORDER BY closed_at, id", (strategy_id, coin),
+        "SELECT * FROM trades WHERE (strategy_id = :sid OR strategy = :sid) "
+        "AND COALESCE(NULLIF(strategy_id, ''), strategy) = :sid "
+        "AND +status = 'CLOSED' AND LOWER(execution_type) LIKE 'paper%' AND UPPER(asset) = :coin "
+        "ORDER BY closed_at, id", {"sid": strategy_id, "coin": coin},
     ).fetchall()
 
 

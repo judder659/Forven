@@ -1579,3 +1579,41 @@ def test_unverified_timeframe_cannot_hide_measured_losses(env):
     assert report["losing_streak"] == 6
     assert report["triggers"]
     assert probation.tick()["demoting"] == ["S1"]
+
+
+def test_paper_rows_use_both_strategy_indexes_with_legacy_fallback() -> None:
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.executescript("""
+            CREATE TABLE trades(id TEXT PRIMARY KEY, strategy_id TEXT, strategy TEXT,
+                                status TEXT, execution_type TEXT, asset TEXT, closed_at TEXT);
+            CREATE INDEX idx_trades_status ON trades(status);
+            CREATE INDEX idx_trades_strategy_id ON trades(strategy_id);
+            CREATE INDEX idx_trades_strategy ON trades(strategy);
+        """)
+        conn.executemany(
+            "INSERT INTO trades VALUES(?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("d", "S1", "S1", "CLOSED", "Paper_challenger", "btc", "2026-10-02"),
+                ("c", "S1", "S2", "CLOSED", "paper", "BTC", "2026-10-01"),
+                ("b", "", "S1", "CLOSED", "PAPER", "BTC", "2026-10-01"),
+                ("a", None, "S1", "CLOSED", "paper", "BTC", "2026-10-02"),
+                ("conflict", "S2", "S1", "CLOSED", "paper", "BTC", None),
+                ("space", " ", "S1", "CLOSED", "paper", "BTC", None),
+                ("binary", b"S1", "S1", "CLOSED", "paper", "BTC", None),
+                ("live", "S1", "S1", "CLOSED", "live", "BTC", None),
+                ("open", "S1", "S1", "OPEN", "paper", "BTC", None),
+                ("coin", "S1", "S1", "CLOSED", "paper", "ETH", None),
+            ],
+        )
+        statements: list[str] = []
+        conn.set_trace_callback(statements.append)
+        rows = probation._paper_rows(conn, "S1", "BTC")
+        conn.set_trace_callback(None)
+        assert [row[0] for row in rows] == ["b", "c", "a", "d"]
+        (query,) = statements
+        plan = [row[-1] for row in conn.execute("EXPLAIN QUERY PLAN " + query)]
+        assert any("strategy_id=?" in line for line in plan)
+        assert any("strategy=?" in line for line in plan)
