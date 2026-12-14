@@ -7,6 +7,7 @@ import importlib
 import json
 import math
 import sqlite3
+from contextlib import nullcontext
 from typing import Any
 
 CONTRACT_VERSION = 2
@@ -184,11 +185,15 @@ def capture_confirmation(conn: sqlite3.Connection, row: dict[str, Any]) -> dict[
             "verified": error is None, "reason": error}
 
 
-def execution_binding(row: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+def execution_binding(
+    row: dict[str, Any], *, read_conn: sqlite3.Connection | None = None,
+) -> tuple[dict[str, Any], str | None]:
     get_db = importlib.import_module("forven.db").get_db
 
     try:
-        with get_db() as conn:
+        # The scanner can reuse its reader without caching evidence. Dispatch
+        # still opens a fresh connection to check for intervening changes.
+        with (nullcontext(read_conn) if read_conn is not None else get_db()) as conn:
             accepted = accepted_execution(conn, str(row["id"]))
             if row.get("stage") in {"live_graduated", "deployed", "live"}:
                 accepted_live_baseline = importlib.import_module("forven.strategies.live_revalidation").accepted_live_baseline

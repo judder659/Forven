@@ -23,7 +23,7 @@ from datetime import datetime, timedelta, timezone
 from croniter import croniter
 
 from forven.model_routing import get_default_model_for_provider
-from forven.db import create_pending_task, get_db, init_db, is_user_active, kv_get, kv_set, kv_set_best_effort, log_activity, reap_long_running_agent_tasks, recover_stale_running_tasks
+from forven.db import create_pending_task, get_db, init_db, is_user_active, kv_get, kv_set, kv_set_many_best_effort, log_activity, reap_long_running_agent_tasks, recover_stale_running_tasks
 from forven.system_pause import is_autonomy_paused, is_generation_paused
 from forven.throughput_policy import THROUGHPUT_DEFAULTS
 from forven.task_timeouts import coerce_stale_recovery_minutes, recommended_agent_reaper_timeout_minutes, recommended_stale_recovery_minutes
@@ -2348,6 +2348,7 @@ def _expire_old_pending_tasks():
     """Cancel stale pending tasks and prune excess brain callbacks."""
     cutoff = (datetime.now(timezone.utc) - timedelta(minutes=_PENDING_EXPIRY_MINUTES)).isoformat()
     try:
+        soft_cap = _brain_queue_soft_cap()
         with get_db() as conn:
             # Expire old pending agent tasks. A task with retry_at set is under
             # MANAGED retry/backoff (rate-limit, transient, or missing-creds wait)
@@ -2376,7 +2377,6 @@ def _expire_old_pending_tasks():
             #   2. Prefer GENERIC pings (no routine_id) over routine dispatches.
             #   3. An absolute HARD ceiling still prunes oldest-regardless so
             #      excluding routines can never grow the queue without bound.
-            soft_cap = _brain_queue_soft_cap()
             grace_cutoff = (
                 datetime.now(timezone.utc) - timedelta(minutes=_BRAIN_QUEUE_PRUNE_GRACE_MINUTES)
             ).isoformat()
@@ -2418,10 +2418,13 @@ def _expire_old_pending_tasks():
                     "Brain queue prune: cancelled %d brain_invoke task(s) (pending was %d, soft cap %d)",
                     pruned_brain, pending_count, soft_cap,
                 )
-                try:
-                    kv_set("brain_queue_pruned_total", int(kv_get("brain_queue_pruned_total", 0) or 0) + pruned_brain)
-                except Exception:
-                    pass
+                # A separate kv_set would wait on our own uncommitted UPDATE.
+                conn.execute(
+                    "INSERT INTO kv(key, value, updated_at) VALUES ('brain_queue_pruned_total', ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = CAST(kv.value AS INTEGER) + excluded.value, "
+                    "updated_at = excluded.updated_at",
+                    (pruned_brain, datetime.now(timezone.utc).isoformat()),
+                )
             expired_brain += pruned_brain
 
             if expired_agents or expired_brain:
@@ -2807,9 +2810,11 @@ def _record_scheduler_tick_success() -> None:
     _LAST_TICK_AT = now
     try:
         now_iso = now.isoformat()
-        kv_set_best_effort("scheduler:last_successful_tick", now_iso)
-        kv_set_best_effort("scheduler:last_progress_at", now_iso)
-        kv_set_best_effort("scheduler:consecutive_errors", "0")
+        kv_set_many_best_effort({
+            "scheduler:last_successful_tick": now_iso,
+            "scheduler:last_progress_at": now_iso,
+            "scheduler:consecutive_errors": "0",
+        })
     except Exception as exc:
         log.warning("Failed to record scheduler tick success: %s", exc)
 
@@ -2821,9 +2826,10 @@ def _record_scheduler_tick_progress(*, started: bool = False) -> None:
     _LAST_TICK_AT = now
     try:
         now_iso = now.isoformat()
-        kv_set_best_effort("scheduler:last_progress_at", now_iso)
+        sample = {"scheduler:last_progress_at": now_iso}
         if started:
-            kv_set_best_effort("scheduler:last_tick_started", now_iso)
+            sample["scheduler:last_tick_started"] = now_iso
+        kv_set_many_best_effort(sample)
     except Exception as exc:
         log.warning("Failed to record scheduler tick progress: %s", exc)
 
@@ -2833,10 +2839,13 @@ def _record_scheduler_tick_failure(error: Exception) -> int:
     try:
         raw = kv_get("scheduler:consecutive_errors", "0")
         count = int(raw if raw is not None else 0) + 1
-        kv_set_best_effort("scheduler:consecutive_errors", str(count))
-        kv_set_best_effort("scheduler:last_error", str(error)[:500])
-        kv_set_best_effort("scheduler:last_error_at", datetime.now(timezone.utc).isoformat())
-        kv_set_best_effort("scheduler:last_progress_at", datetime.now(timezone.utc).isoformat())
+        now_iso = datetime.now(timezone.utc).isoformat()
+        kv_set_many_best_effort({
+            "scheduler:consecutive_errors": str(count),
+            "scheduler:last_error": str(error)[:500],
+            "scheduler:last_error_at": now_iso,
+            "scheduler:last_progress_at": now_iso,
+        })
         return count
     except Exception as exc:
         log.warning("Failed to record scheduler tick failure: %s", exc)

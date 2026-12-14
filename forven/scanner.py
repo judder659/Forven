@@ -22,6 +22,7 @@ import threading
 import time
 from typing import TYPE_CHECKING
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack
 from datetime import datetime, timezone
 
 import numpy as np
@@ -5947,8 +5948,6 @@ def _load_deployed_strategies() -> dict:
     SQLite is the source of truth. Hardcoded STRATEGIES are only a fallback when
     there are zero active DB strategies.
     """
-    global _LAST_STRATEGY_LOAD_DIAGNOSTICS
-    load_diagnostics: dict[str, dict] = {}
     # REG-RACE-1: code that rebuilds the strategy registry empties it for the ~30s
     # a full discovery takes. Loading in that window left every custom-type
     # strategy unresolvable or failing its source-identity check, so live entries
@@ -5961,26 +5960,35 @@ def _load_deployed_strategies() -> dict:
         _discover_strategies()
     except Exception as exc:  # noqa: BLE001 — the per-strategy checks below still fail closed
         log.warning("Scanner: strategy registry discovery failed: %s", exc)
-    try:
-        with get_db() as conn:
+    with ExitStack() as stack:
+        try:
+            conn = stack.enter_context(get_db())
             rows = conn.execute(
                 "SELECT * FROM strategies "
                 "WHERE LOWER(COALESCE(stage, '')) LIKE 'paper%' "
                 "OR LOWER(COALESCE(stage, '')) LIKE 'live%' "
                 "OR LOWER(COALESCE(stage, '')) LIKE 'deploy%' "
             ).fetchall()
-    except Exception as e:
-        # DB fetch failed entirely — there's nothing to scan. Log at error
-        # (not warning) so this is unmistakable in monitoring; the
-        # hardcoded-fallback path below produces signal-only output.
-        log.error(
-            "Scanner could not load deployed strategies from DB: %s; "
-            "falling back to hardcoded signal-only defaults.",
-            e,
-            exc_info=True,
-        )
-        rows = []
+        except Exception as e:
+            # DB fetch failed entirely — there's nothing to scan. Log at error
+            # (not warning) so this is unmistakable in monitoring; the
+            # hardcoded-fallback path below produces signal-only output.
+            log.error(
+                "Scanner could not load deployed strategies from DB: %s; "
+                "falling back to hardcoded signal-only defaults.",
+                e,
+                exc_info=True,
+            )
+            return _resolve_deployed_strategies([], None)
 
+        # fetchall() has exhausted the cursor. Keep the connection and its
+        # statement cache, without pinning a read transaction across the scan.
+        return _resolve_deployed_strategies(rows, conn)
+
+
+def _resolve_deployed_strategies(rows: list[sqlite3.Row], conn: sqlite3.Connection | None) -> dict:
+    global _LAST_STRATEGY_LOAD_DIAGNOSTICS
+    load_diagnostics: dict[str, dict] = {}
     merged: dict = {}
     for row in rows:
         # Per-row safety net: an unexpected error on a single strategy must
@@ -6130,7 +6138,7 @@ def _load_deployed_strategies() -> dict:
             identity_error = execution_identity_error(row, resolved_runtime_type)
             from forven.strategies.execution_contract import execution_binding
 
-            execution_contract, binding_error = execution_binding(row)
+            execution_contract, binding_error = execution_binding(row, read_conn=conn)
             identity_error = identity_error or binding_error
             merged[sid] = {
                 "name": row.get("name", sid),
@@ -9255,6 +9263,8 @@ def _evaluate_signal_matrix(
                 log.error("Asset scan task failed: %s", e, exc_info=True)
                 continue
 
+            evaluations: list[dict] = []
+            evaluated_items: list[dict] = []
             for item in scanned:
                 try:
                     strat_id = item["strategy_id"]
@@ -9277,42 +9287,35 @@ def _evaluate_signal_matrix(
                         entry_mark, exit_mark,
                     )
 
-                    # C14: persist every evaluation so operators can query
-                    # "why didn't strategy X fire?" instead of grepping logs.
-                    try:
-                        from forven.db import record_signal_result
-                        if signal.get("entry_signal") or signal.get("exit_signal"):
-                            sig_type = "entry" if signal.get("entry_signal") else "exit"
-                            result_id = record_signal_result(
-                                strategy_id=strat_id,
-                                symbol=strat["asset"],
-                                signal_type=sig_type,
-                                matched=True,
-                                executed=False,  # execution outcome filled in later
-                                block_reason="evaluation_only",
-                                price=signal.get("price"),
-                                adx=signal.get("adx"),
-                                match_reason=signal.get("match_reason") or sig_type,
-                                metrics={k: signal.get(k) for k in ("rsi", "macd", "bb_z", "regime")
-                                         if signal.get(k) is not None},
-                            )
-                            item["signal_result_ids"] = {sig_type: result_id}
-                        else:
-                            record_signal_result(
-                                strategy_id=strat_id,
-                                symbol=strat["asset"],
-                                signal_type="evaluate",
-                                matched=False,
-                                executed=False,
-                                price=signal.get("price"),
-                                adx=signal.get("adx"),
-                                block_reason=signal.get("block_reason") or "no_signal",
-                            )
-                    except Exception:
-                        pass  # telemetry must never break scanning
+                    # Preserve entry precedence when both signals fire.
+                    kind = "entry" if signal.get("entry_signal") else "exit" if signal.get("exit_signal") else "evaluate"
+                    evaluation = {
+                        "strategy_id": strat_id, "symbol": strat["asset"], "signal_type": kind,
+                        "matched": not quiet, "price": signal.get("price"), "adx": signal.get("adx"),
+                        "block_reason": (signal.get("block_reason") or "no_signal") if quiet else "evaluation_only",
+                    }
+                    if not quiet:
+                        evaluation["match_reason"] = signal.get("match_reason") or kind
+                        evaluation["metrics"] = {
+                            k: signal.get(k) for k in ("rsi", "macd", "bb_z", "regime") if signal.get(k) is not None
+                        }
+                    evaluations.append(evaluation)
+                    evaluated_items.append(item)
                 except Exception as e:
                     log.error("[%s] ERROR while recording signal: %s", item.get("strategy_id"), e, exc_info=True)
                     continue
+
+            # Persist one completed asset group at a time. Do not hold a
+            # writer open while waiting for other assets or invoking strategies.
+            try:
+                from forven.db import record_signal_results
+
+                result_ids = record_signal_results(evaluations)
+                for item, record, result_id in zip(evaluated_items, evaluations, result_ids, strict=True):
+                    if record["matched"]:
+                        item["signal_result_ids"] = {record["signal_type"]: result_id}
+            except Exception:
+                log.debug("Failed to record scanner telemetry", exc_info=True)
 
     return all_signals, signal_rows
 

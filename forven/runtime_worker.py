@@ -599,10 +599,12 @@ def _write_api_task_worker_heartbeat(
         payload["error"] = str(error)[:500]
 
     try:
-        from forven.db import kv_set_best_effort
+        from forven.db import kv_set_many_best_effort
 
-        kv_set_best_effort(_api_task_worker_loop_key(str(loop_name)), payload, timeout_seconds=0.15)
-        kv_set_best_effort(API_TASK_WORKER_HEARTBEAT_KEY, payload, timeout_seconds=0.15)
+        kv_set_many_best_effort(
+            {_api_task_worker_loop_key(str(loop_name)): payload, API_TASK_WORKER_HEARTBEAT_KEY: payload},
+            timeout_seconds=0.15,
+        )
     except Exception:
         log.debug("Failed to write API task-worker heartbeat for loop=%s", loop_name, exc_info=True)
 

@@ -3794,30 +3794,62 @@ def record_signal_result(
     drops the record under SQLite contention rather than stalling on the busy
     timeout, and silently swallows errors after a single warning log.
     """
-    try:
-        with get_db_best_effort() as conn:
-            cursor = conn.execute(
-                """INSERT INTO scanner_signal_results
-                   (strategy_id, symbol, signal_type, matched, executed,
-                    price, adx, match_reason, block_reason, metrics_json)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    str(strategy_id),
-                    str(symbol),
-                    str(signal_type),
-                    1 if matched else 0,
-                    1 if executed else 0,
-                    float(price) if price is not None else None,
-                    float(adx) if adx is not None else None,
-                    str(match_reason)[:500] if match_reason else None,
-                    str(block_reason)[:500] if block_reason else None,
-                    json.dumps(metrics, default=str) if metrics else None,
-                ),
-            )
-            return int(cursor.lastrowid)
-    except Exception:
-        pass  # Non-critical — never block scan on telemetry
-    return None
+    return record_signal_results([{
+        "strategy_id": strategy_id, "symbol": symbol, "signal_type": signal_type,
+        "matched": matched, "executed": executed, "price": price, "adx": adx,
+        "match_reason": match_reason, "block_reason": block_reason, "metrics": metrics,
+    }], timeout_seconds=0.25)[0]
+
+
+def record_signal_results(records: list[dict], *, timeout_seconds: float = 0.025) -> list[int | None]:
+    """Best-effort scanner telemetry, with one ID per input in the original order.
+
+    Keep transactions short and never hand out an ID before commit. A later
+    execution update could otherwise overwrite a different row after rollback.
+    """
+    ids: list[int | None] = [None] * len(records)
+    batch_size = 64
+    for start in range(0, len(records), batch_size):
+        values = []
+        for index, row in enumerate(records[start:start + batch_size], start):
+            # Convert metrics outside the writer lock. Malformed telemetry
+            # from one strategy must not discard any other strategy's result.
+            try:
+                values.append((index, (
+                    str(row["strategy_id"]), str(row["symbol"]), str(row["signal_type"]),
+                    1 if row["matched"] else 0, 1 if row.get("executed") else 0,
+                    float(row["price"]) if row.get("price") is not None else None,
+                    float(row["adx"]) if row.get("adx") is not None else None,
+                    str(row["match_reason"])[:500] if row.get("match_reason") else None,
+                    str(row["block_reason"])[:500] if row.get("block_reason") else None,
+                    json.dumps(row["metrics"], default=str) if row.get("metrics") else None,
+                )))
+            except Exception:
+                continue
+        if not values:
+            continue
+        committed = {}
+        try:
+            with get_db_best_effort(timeout_seconds=timeout_seconds) as conn:
+                for index, params in values:
+                    try:
+                        cursor = conn.execute(
+                            """INSERT INTO scanner_signal_results
+                               (strategy_id, symbol, signal_type, matched, executed,
+                                price, adx, match_reason, block_reason, metrics_json)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            params,
+                        )
+                        if cursor.rowcount == 1:
+                            committed[index] = int(cursor.lastrowid)
+                    except (sqlite3.IntegrityError, sqlite3.DataError, UnicodeError):
+                        if not conn.in_transaction:
+                            raise
+        except Exception:
+            continue  # Busy, unavailable or rolled back. Leave these IDs unset.
+        for index, result_id in committed.items():
+            ids[index] = result_id
+    return ids
 
 
 def query_failure_taxonomy(
@@ -3933,16 +3965,34 @@ def kv_set_many(items: dict) -> None:
     encrypt secrets must pass the ENCRYPTED value here — this helper does not
     transform values, it only serializes and writes them atomically.
     """
+    _write_kv_items(items, timeout_seconds=None)
+
+
+def _write_kv_items(items: dict, *, timeout_seconds: float | None) -> None:
     if not items:
         return
+    # Serialize before acquiring SQLite's only writer, even for large settings.
     now = _now()
-    with get_db() as conn:
-        for key, value in items.items():
-            conn.execute(
-                "INSERT OR REPLACE INTO kv (key, value, updated_at) VALUES (?, ?, ?)",
-                (str(key), json.dumps(value), now),
-            )
+    rows = [(str(key), json.dumps(value), now) for key, value in items.items()]
+    context = get_db() if timeout_seconds is None else get_db_best_effort(timeout_seconds=timeout_seconds)
+    with context as conn:
+        conn.executemany(
+            "INSERT OR REPLACE INTO kv (key, value, updated_at) VALUES (?, ?, ?)",
+            rows,
+        )
     _bump_kv_write_generation()
+
+
+def kv_set_many_best_effort(items: dict, *, timeout_seconds: float = 0.25) -> bool:
+    """Give a complete telemetry sample one lock wait and one commit."""
+    try:
+        _write_kv_items(items, timeout_seconds=timeout_seconds)
+        return True
+    except sqlite3.OperationalError as exc:
+        if not _is_sqlite_lock_error(exc):
+            raise
+        log.warning("Skipping %d KV updates due to SQLite lock contention", len(items))
+        return False
 
 
 def live_equity_baseline_kv_key(strategy_id: str) -> str:
