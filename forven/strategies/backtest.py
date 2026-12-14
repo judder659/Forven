@@ -5738,8 +5738,12 @@ def _intrabar_resolution_enabled() -> bool:
     stop-first calls) and therefore requires a re-baseline."""
     try:
         from forven.api_core import get_settings
+        from forven.db import kv_read_scope
 
-        return bool(get_settings().get("kernel_intrabar_resolution", False))
+        # One reader for this lookup only. Keep all settings resolution
+        # (including the pipeline overlay) and re-read on every walk.
+        with kv_read_scope():
+            return bool(get_settings().get("kernel_intrabar_resolution", False))
     except Exception:
         return False
 
