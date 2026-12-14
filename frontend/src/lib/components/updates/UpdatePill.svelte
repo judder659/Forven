@@ -1,11 +1,12 @@
 <script lang="ts">
-	import { updateStatus, updateSnoozed, updateBusy, updatePanelOpen } from '$lib/stores/updateStatus';
+	import { updateStatus, updateSnoozed, updateBusy, updateProgress, updatePanelOpen } from '$lib/stores/updateStatus';
 
 	$: status = $updateStatus;
-	$: visible = $updateBusy || Boolean(status?.supported && status?.update_available && !$updateSnoozed);
+	$: visible = $updateProgress?.failed || $updateBusy || Boolean(status?.supported && status?.update_available && !$updateSnoozed);
 	$: urgent = Boolean(status?.urgent);
 	$: label = (() => {
 		if ($updateBusy) return 'Updating…';
+		if ($updateProgress?.failed) return $updateProgress.step === 2 ? 'Restart unverified' : 'Update stopped';
 		if (status?.target_version) return `v${status.target_version} available`;
 		const n = status?.behind ?? 0;
 		return `${n} new change${n === 1 ? '' : 's'}`;

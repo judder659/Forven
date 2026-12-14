@@ -77,6 +77,8 @@ export interface ApplyUpdateResult {
 	reason?: string;
 	from_version?: string;
 	to_version?: string | null;
+	from_sha?: string;
+	to_sha?: string;
 	from_sha_short?: string;
 	to_sha_short?: string;
 	pull_output?: string;
@@ -109,4 +111,16 @@ export function setUpdateChannel(channel: UpdateChannel): Promise<{ channel: Upd
 		method: 'POST',
 		body: JSON.stringify({ channel }),
 	});
+}
+
+export interface UpdateRuntime {
+	boot_id: string;
+	install_id: string;
+	boot_sha: string | null;
+	version: string | null;
+}
+
+/** This worker's startup identity, independent of the current checkout HEAD. */
+export function getUpdateRuntime(): Promise<UpdateRuntime> {
+	return fetchApi<UpdateRuntime>('/api/system/update/runtime', { cache: 'no-store', timeoutMs: 8000 });
 }

@@ -5,6 +5,7 @@
 		updateStatus,
 		updateChecking,
 		updateBusy,
+		updateProgress,
 		updateError,
 		updatePanelOpen,
 		refreshUpdateStatus,
@@ -54,6 +55,7 @@
 		? `${status.current_version}${status.commits_past_release ? ` + ${status.commits_past_release} change${status.commits_past_release === 1 ? '' : 's'}` : ''}`
 		: '—';
 	$: statusLine = (() => {
+		if ($updateProgress?.failed) return $updateProgress.error;
 		if (!status) return 'Not checked yet.';
 		if (!status.supported) return status.reason || "This install can't update itself.";
 		if (status.update_available) {
@@ -71,7 +73,7 @@
 		<div class="min-w-0">
 			<p class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Installed version</p>
 			<p class="mt-1 font-plex-mono text-[22px] font-medium leading-none text-sc-ink">{versionLabel}</p>
-			<p class="mt-2 text-[12px] {status?.update_available ? (status.urgent ? 'text-amber-300' : 'text-emerald-400') : 'text-sc-ink3'}" role="status">
+			<p class="mt-2 text-[12px] {$updateProgress?.failed ? 'text-red-400' : status?.update_available ? (status.urgent ? 'text-amber-300' : 'text-emerald-400') : 'text-sc-ink3'}" role="status">
 				{statusLine}
 			</p>
 			{#if status?.checked_at}
@@ -82,9 +84,9 @@
 			<button type="button" class="terminal-button" on:click={handleCheck} disabled={$updateChecking || $updateBusy}>
 				{$updateChecking ? 'Checking…' : 'Check now'}
 			</button>
-			{#if status?.update_available}
+			{#if status?.update_available || $updateProgress?.failed}
 				<button type="button" class="terminal-button-primary" on:click={() => updatePanelOpen.set(true)}>
-					{$updateBusy ? 'Updating…' : "See what's new"}
+					{$updateProgress?.failed ? 'Review update' : $updateBusy ? 'Updating…' : "See what's new"}
 				</button>
 			{/if}
 		</div>

@@ -1,16 +1,19 @@
 import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest';
 import { mount, unmount, flushSync } from 'svelte';
 import { get } from 'svelte/store';
+import { ApiError } from '../lib/api/core';
 
-const { getUpdateStatusMock, applyUpdateMock, setUpdateChannelMock, checkHealthMock } = vi.hoisted(() => ({
+const { getUpdateStatusMock, applyUpdateMock, setUpdateChannelMock, checkHealthMock, getUpdateRuntimeMock } = vi.hoisted(() => ({
 	getUpdateStatusMock: vi.fn(),
 	applyUpdateMock: vi.fn(),
 	setUpdateChannelMock: vi.fn(),
 	checkHealthMock: vi.fn(),
+	getUpdateRuntimeMock: vi.fn(),
 }));
 
 vi.mock('$lib/api/updates', () => ({
 	getUpdateStatus: getUpdateStatusMock,
+	getUpdateRuntime: getUpdateRuntimeMock,
 	applyUpdate: applyUpdateMock,
 	setUpdateChannel: setUpdateChannelMock,
 }));
@@ -24,18 +27,21 @@ import {
 	updateProgress,
 	updatePanelOpen,
 	runUpdate,
+	runScheduledUpdateCheck,
+	dismissUpdateProgress,
 	snoozeUpdate,
 	readJustUpdated,
 	clearJustUpdated,
 } from '../lib/stores/updateStatus';
 import type { UpdateStatus } from '../lib/api/updates';
+import UpdatePanel from '../lib/components/settings/UpdatePanel.svelte';
 import UpdatePill from '../lib/components/updates/UpdatePill.svelte';
 import WhatsNewPanel from '../lib/components/updates/WhatsNewPanel.svelte';
 
 const RELEASE = {
 	version: '0.2.0',
 	tag: 'v0.2.0',
-	sha: 'abc123def456',
+	sha: 'abc123def456'.padEnd(40, 'a'),
 	sha_short: 'abc123def',
 	date: '2026-11-02T07:00:00+00:00',
 	title: 'Forven 0.2.0',
@@ -46,12 +52,20 @@ const RELEASE = {
 	],
 };
 
+const OLD = { boot_id: 'original', install_id: 'local', boot_sha: 'f'.repeat(40), version: '0.1.34' };
+const NEW = { ...OLD, boot_id: 'replacement', boot_sha: RELEASE.sha, version: RELEASE.version };
+const APPLIED = {
+	status: 'updated', restart_pending: true, from_version: OLD.version, to_version: NEW.version,
+	from_sha: OLD.boot_sha, to_sha: NEW.boot_sha,
+};
+
 function stableStatus(overrides: Partial<UpdateStatus> = {}): UpdateStatus {
 	return {
 		supported: true,
 		channel: 'stable',
 		channel_locked: false,
 		current_version: '0.1.34',
+		current_sha: OLD.boot_sha,
 		update_available: true,
 		can_apply: true,
 		urgent: false,
@@ -83,10 +97,13 @@ async function flush(): Promise<void> {
 beforeEach(() => {
 	target = document.createElement('div');
 	document.body.appendChild(target);
+	dismissUpdateProgress();
 	localStorage.clear();
+	sessionStorage.clear();
+	getUpdateRuntimeMock.mockReset().mockResolvedValue(OLD);
 	getUpdateStatusMock.mockReset();
 	applyUpdateMock.mockReset();
-	checkHealthMock.mockReset();
+	checkHealthMock.mockReset().mockResolvedValue({ status: 'ok' });
 	updateStatus.set(null);
 	updateProgress.set(null);
 	updatePanelOpen.set(false);
@@ -103,12 +120,8 @@ describe('runUpdate', () => {
 	it('walks Download, Install, Restart, Back online and reloads', async () => {
 		vi.useFakeTimers();
 		getUpdateStatusMock.mockResolvedValue(stableStatus());
-		applyUpdateMock.mockResolvedValue({
-			status: 'updated',
-			restart_pending: true,
-			from_version: '0.1.34',
-			to_version: '0.2.0',
-		});
+		applyUpdateMock.mockResolvedValue(APPLIED);
+		getUpdateRuntimeMock.mockResolvedValueOnce(OLD).mockResolvedValue(NEW);
 		checkHealthMock.mockResolvedValue({ status: 'ok' });
 		const reload = vi.fn();
 
@@ -118,6 +131,7 @@ describe('runUpdate', () => {
 		await vi.runAllTimersAsync();
 
 		expect(getUpdateStatusMock).toHaveBeenCalledWith(true);
+		expect(checkHealthMock).not.toHaveBeenCalled();
 		expect(applyUpdateMock).toHaveBeenCalledWith(false);
 		expect(get(updateProgress)).toEqual({ step: 3, failed: false, error: null, done: true });
 		expect(reload).toHaveBeenCalledTimes(1);
@@ -128,6 +142,144 @@ describe('runUpdate', () => {
 			'The update banner no longer appears for every change',
 		]);
 		clearJustUpdated();
+	});
+
+	it.each([
+		['original worker', OLD],
+		['another old worker', { ...OLD, boot_id: 'another' }],
+		['same boot after a fast-forward', { ...NEW, boot_id: OLD.boot_id }],
+		['wrong installation', { ...NEW, install_id: 'another' }],
+		['wrong stable version', { ...NEW, version: '0.1.34' }],
+		['abbreviated SHA', { ...NEW, boot_sha: RELEASE.sha_short }],
+		['generic health', { status: 'ok' }],
+		['unavailable boot identity', { ...NEW, boot_id: null }],
+	])('never announces success against %s, including after a connection failure', async (_, response) => {
+		vi.useFakeTimers();
+		getUpdateStatusMock.mockResolvedValue(stableStatus());
+		applyUpdateMock.mockResolvedValue(APPLIED);
+		getUpdateRuntimeMock.mockResolvedValueOnce(OLD).mockRejectedValueOnce(new Error('offline')).mockResolvedValue(response);
+		const reload = vi.fn();
+		const run = runUpdate(reload);
+		await vi.advanceTimersByTimeAsync(120_000);
+		expect(get(updateProgress)).toMatchObject({ step: 2, done: false, failed: true });
+		expect(get(updateProgress)?.error).toMatch(/verify/i);
+		expect(readJustUpdated()).toBeNull();
+		expect(reload).not.toHaveBeenCalled();
+		await run;
+	});
+
+	it('retains failed verification over a reload, then retries without reapplying', async () => {
+		vi.useFakeTimers();
+		getUpdateStatusMock.mockResolvedValue(stableStatus());
+		applyUpdateMock.mockResolvedValue(APPLIED);
+		getUpdateRuntimeMock.mockResolvedValue(OLD);
+		const reload = vi.fn();
+		const run = runUpdate(reload);
+		await vi.advanceTimersByTimeAsync(120_000);
+		await run;
+		expect(readJustUpdated()).toBeNull();
+		updateProgress.set(null);
+		updateStatus.set(null);
+		await runScheduledUpdateCheck();
+		expect(get(updateProgress)).toMatchObject({ step: 2, failed: true });
+		render(UpdatePill);
+		expect(target.querySelector('[data-testid="update-pill"]')?.textContent).toContain('Restart unverified');
+		getUpdateRuntimeMock.mockResolvedValue(NEW);
+		const retry = runUpdate(reload);
+		await vi.runAllTimersAsync();
+		await retry;
+		expect(applyUpdateMock).toHaveBeenCalledTimes(1);
+		expect(getUpdateStatusMock).toHaveBeenCalledTimes(1);
+		expect(readJustUpdated()?.to_version).toBe('0.2.0');
+		expect(reload).toHaveBeenCalledTimes(1);
+	});
+
+	it('requires the exact boot commit on latest even without a release version', async () => {
+		vi.useFakeTimers();
+		getUpdateStatusMock.mockResolvedValue(stableStatus({ channel: 'latest', target_version: null }));
+		applyUpdateMock.mockResolvedValue({ ...APPLIED, to_version: null });
+		getUpdateRuntimeMock.mockResolvedValueOnce(OLD).mockResolvedValueOnce({ ...OLD, boot_id: 'old-peer' })
+			.mockResolvedValue({ ...NEW, version: null });
+		const reload = vi.fn();
+		const run = runUpdate(reload);
+		await vi.runAllTimersAsync();
+		await run;
+		expect(getUpdateRuntimeMock).toHaveBeenCalledTimes(3);
+		expect(reload).toHaveBeenCalledTimes(1);
+		expect(readJustUpdated()?.channel).toBe('latest');
+	});
+
+	it('refuses an install when checkout and boot differ', async () => {
+		getUpdateStatusMock.mockResolvedValue(stableStatus());
+		getUpdateRuntimeMock.mockResolvedValue(NEW);
+		await runUpdate(vi.fn());
+		expect(applyUpdateMock).not.toHaveBeenCalled();
+		expect(get(updateProgress)).toMatchObject({ failed: true, done: false });
+	});
+
+	it('does not accept a different install result', async () => {
+		vi.useFakeTimers();
+		getUpdateStatusMock.mockResolvedValue(stableStatus());
+		applyUpdateMock.mockResolvedValue({ ...APPLIED, to_sha: 'd'.repeat(40) });
+		getUpdateRuntimeMock.mockResolvedValueOnce(OLD).mockResolvedValue(NEW);
+		const reload = vi.fn();
+		const run = runUpdate(reload);
+		await vi.runAllTimersAsync();
+		await run;
+		expect(get(updateProgress)).toMatchObject({ failed: true, done: false });
+		expect(reload).not.toHaveBeenCalled();
+		expect(readJustUpdated()).toBeNull();
+	});
+
+	it('preserves the original target after a lost reply and a full store reload', async () => {
+		getUpdateStatusMock.mockResolvedValue(stableStatus());
+		applyUpdateMock.mockRejectedValue(new Error('lost reply'));
+		const reload = vi.fn();
+		await runUpdate(reload);
+		expect(get(updateProgress)).toMatchObject({ step: 2, failed: true });
+		expect(readJustUpdated()).toBeNull();
+
+		vi.resetModules();
+		const restored = await import('../lib/stores/updateStatus');
+		await restored.runScheduledUpdateCheck();
+		expect(get(restored.updateProgress)).toMatchObject({ step: 2, failed: true });
+		expect(get(restored.updatePanelOpen)).toBe(true);
+		vi.useFakeTimers();
+		getUpdateRuntimeMock.mockResolvedValue(NEW);
+		const retry = restored.runUpdate(reload);
+		await vi.runAllTimersAsync();
+		await retry;
+		expect(reload).toHaveBeenCalledTimes(1);
+		expect(applyUpdateMock).toHaveBeenCalledTimes(1);
+		expect(restored.readJustUpdated()?.to_version).toBe('0.2.0');
+	});
+
+	it('stops a hung verification at the deadline and ignores a late healthy response', async () => {
+		vi.useFakeTimers();
+		getUpdateStatusMock.mockResolvedValue(stableStatus());
+		applyUpdateMock.mockResolvedValue(APPLIED);
+		let respond!: (runtime: typeof NEW) => void;
+		const stalled = new Promise<typeof NEW>((resolve) => { respond = resolve; });
+		getUpdateRuntimeMock.mockResolvedValueOnce(OLD).mockReturnValue(stalled);
+		const reload = vi.fn();
+		const run = runUpdate(reload);
+		await vi.advanceTimersByTimeAsync(120_000);
+		await run;
+		respond(NEW);
+		await vi.runAllTimersAsync();
+		expect(get(updateProgress)).toMatchObject({ step: 2, failed: true, done: false });
+		expect(readJustUpdated()).toBeNull();
+		expect(reload).not.toHaveBeenCalled();
+	});
+
+	it('shows a rejected installation instead of claiming a restart was requested', async () => {
+		getUpdateStatusMock.mockResolvedValue(stableStatus());
+		applyUpdateMock.mockRejectedValue(new ApiError(403, 'Operator access required'));
+		await runUpdate(vi.fn());
+		expect(get(updateProgress)).toEqual({
+			step: 1, failed: true, done: false, error: 'Operator access required',
+		});
+		expect(readJustUpdated()).toBeNull();
 	});
 
 	it('stops on Install with the reason when the update is refused', async () => {
@@ -210,6 +362,20 @@ describe('WhatsNewPanel', () => {
 		const buttons = Array.from(panel.querySelectorAll('button')).map((b) => b.textContent?.trim());
 		expect(buttons).toContain('Update now');
 		expect(buttons).toContain('Remind me tomorrow');
+	});
+
+	it('keeps verification failure visible when the checkout already reports current', async () => {
+		updateStatus.set(stableStatus({ update_available: false }));
+		updateProgress.set({ step: 2, failed: true, error: 'Check the launcher logs.', done: false });
+		updatePanelOpen.set(true);
+		render(UpdatePanel);
+		render(WhatsNewPanel);
+		await flush();
+		const settings = target.querySelector('[data-testid="updates-card"]');
+		expect(settings?.textContent).toContain('Check the launcher logs.');
+		expect(settings?.textContent).toContain('Review update');
+		expect(settings?.textContent).not.toContain('Up to date');
+		expect(target.querySelector('#whats-new-title')?.textContent).toContain('Restart unverified');
 	});
 
 	it('shows the failed step and a Retry button', async () => {

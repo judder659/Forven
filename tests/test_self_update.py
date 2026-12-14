@@ -272,3 +272,63 @@ def test_compatible_target_can_still_fast_forward(repos) -> None:
     _release(upstream, "1.0.0")
     assert self_update.apply_update()["status"] == "updated"
     assert _run(user, "rev-parse", "HEAD") == expected
+
+
+@pytestmark_git
+def test_update_runtime_identifies_loaded_revision_and_install_without_paths(repos) -> None:
+    upstream, user, home = repos
+    first = self_update.capture_update_runtime()
+    peer = self_update.capture_update_runtime()
+    assert first["boot_id"] != peer["boot_id"]
+    assert first["install_id"] == peer["install_id"]
+    assert first["boot_sha"] == _run(user, "rev-parse", "HEAD")
+    assert str(user) not in json.dumps(first) and str(home) not in json.dumps(first)
+    assert first["version"] is None
+
+    sha = _commit(upstream, "tagged")
+    _release(upstream, "0.2.0")
+    self_update.apply_update()
+    assert first["boot_sha"] != sha  # the original boot still identifies the old code
+    restarted = self_update.capture_update_runtime()
+    assert restarted["install_id"] == first["install_id"]
+    assert restarted["boot_sha"] == sha and restarted["version"] == "0.2.0"
+    assert restarted["boot_id"] != first["boot_id"]
+
+
+def test_update_runtime_never_queries_git_outside_checkout(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(self_update, "_is_git_checkout", lambda: False)
+    monkeypatch.setattr(self_update, "_git", lambda *a, **kw: pytest.fail("git in packaged install"))
+    snapshot = self_update.capture_update_runtime()
+    assert snapshot["boot_sha"] is None and snapshot["version"] is None
+
+
+def test_update_runtime_requires_operator_and_never_rereads_head(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi import Response
+
+    from forven.api_security import require_operator_access
+    from forven.routers import updates
+
+    route = next(r for r in updates.router.routes if r.path == "/api/system/update/runtime")
+    assert any(d.dependency is require_operator_access for d in route.dependencies)
+    monkeypatch.setattr(self_update, "_git", lambda *a, **kw: pytest.fail("git while polling"))
+    response = Response()
+    runtime = updates.get_update_runtime(response)
+    assert response.headers["cache-control"] == "no-store"
+    assert set(runtime) == {"boot_id", "install_id", "version", "boot_sha"}
+    assert runtime == updates.get_update_runtime(Response())
+
+
+def test_update_runtime_hides_broken_git_and_distinguishes_homes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path,
+) -> None:
+    def broken(*args: str, **kwargs: int) -> str:
+        assert kwargs["timeout"] <= 2
+        raise RuntimeError(str(tmp_path))
+
+    monkeypatch.setattr(self_update, "_is_git_checkout", lambda: True)
+    monkeypatch.setattr(self_update, "_git_out", broken)
+    before = self_update.capture_update_runtime()
+    monkeypatch.setattr(forven_config, "FORVEN_HOME", tmp_path / "other")
+    after = self_update.capture_update_runtime()
+    assert before["install_id"] != after["install_id"]
+    assert after["boot_sha"] is None and str(tmp_path) not in json.dumps(after)

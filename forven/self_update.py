@@ -33,12 +33,14 @@ Design choices, all on the side of "never surprise the operator":
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import re
 import subprocess
 import threading
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -129,6 +131,42 @@ def _git(*args: str, timeout: int = _GIT_TIMEOUT_S, check: bool = True) -> subpr
 
 def _git_out(*args: str, timeout: int = _GIT_TIMEOUT_S) -> str:
     return _git(*args, timeout=timeout).stdout.strip()
+
+
+def capture_update_runtime() -> dict[str, str | None]:
+    """Capture once at API startup, before an update can move the checkout.
+
+    Each worker keeps its original commit even after a sibling fast-forwards
+    HEAD. Release automation tags an existing commit without changing the
+    package constant, so stable versions come from exact tags on that commit.
+    """
+    from forven.config import FORVEN_HOME
+
+    root = _repo_root()
+    install = f"{root.resolve()}\0{Path(FORVEN_HOME).resolve()}"
+    runtime: dict[str, str | None] = {
+        "boot_id": uuid.uuid4().hex,
+        "install_id": hashlib.sha256(install.encode("utf-8", errors="surrogatepass")).hexdigest(),
+        "boot_sha": None,
+        "version": None,
+    }
+    if not _is_git_checkout():
+        return runtime
+    try:
+        sha = _git_out("rev-parse", "--verify", "HEAD", timeout=2)
+        if re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", sha):
+            runtime["boot_sha"] = sha
+            versions = []
+            for tag in _git_out("tag", "--points-at", sha, timeout=2).splitlines():
+                match = _RELEASE_TAG_RE.fullmatch(tag)
+                if match:
+                    versions.append((tuple(int(n) for n in match.groups()), tag[1:]))
+            if versions:
+                runtime["version"] = max(versions)[1]
+    except (OSError, RuntimeError, ValueError):
+        # Keep the API available, but never guess a missing commit or release.
+        log.warning("Could not verify the running backend revision at startup")
+    return runtime
 
 
 def _is_ancestor(older: str, newer: str) -> bool:

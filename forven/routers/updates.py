@@ -22,7 +22,7 @@ from __future__ import annotations
 import asyncio
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel
 
 from forven import self_update
@@ -30,6 +30,14 @@ from forven.api_security import require_operator_access
 
 router = APIRouter(tags=["system"], dependencies=[Depends(require_operator_access)])
 log = logging.getLogger("forven.updates")
+_BOOT_RUNTIME = self_update.capture_update_runtime()
+
+
+@router.get("/api/system/update/runtime")
+def get_update_runtime(response: Response) -> dict[str, str | None]:
+    """Identify this API worker without reading the post-update checkout."""
+    response.headers["Cache-Control"] = "no-store"
+    return dict(_BOOT_RUNTIME)
 
 
 @router.get("/api/system/update/check")

@@ -35,13 +35,14 @@
 	$: pendingReleases = status?.pending_releases ?? [];
 	$: pendingCommits = status?.pending_commits ?? [];
 	$: heading = (() => {
+		if ($updateProgress?.failed) return $updateProgress.step === 2 ? 'Restart unverified' : 'Update stopped';
 		if (!status) return "What's new";
 		if (available && status.target_version) return `Forven ${status.target_version}`;
 		if (available) return `${status.behind ?? 0} new change${status.behind === 1 ? '' : 's'}`;
 		return "You're up to date";
 	})();
 	$: subheading = (() => {
-		if (!status) return '';
+		if (!status || $updateProgress?.failed) return '';
 		const current = `You're on ${status.current_version || 'an unknown version'}`;
 		if (available && pendingReleases[0]) return `Released ${formatDate(pendingReleases[0].date)} · ${current}`;
 		if (available) return `Latest channel · ${current}`;
