@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -2961,7 +2962,13 @@ def _enqueue_result(
             from forven.work_budget import work_budget
 
             try:
-                with work_budget(time.monotonic() + timeout_secs):
+                started = time.monotonic()
+                deadline = started + timeout_secs
+                # Keep the cooperative deadline within the executor's join budget
+                # even when the addition rounds up and the clock hasn't ticked.
+                if deadline - started > timeout_secs:
+                    deadline = math.nextafter(deadline, started)
+                with work_budget(deadline):
                     result_holder.append(runner())
             except Exception as exc:
                 error_holder.append(exc)

@@ -64,7 +64,16 @@ def save_json(name: str, value: Any) -> None:
             out.write(json.dumps(value, separators=(",", ":"), allow_nan=False).encode())
             out.flush()
             os.fsync(out.fileno())
-        os.replace(pending, directory / name)
+        # A Windows status reader can briefly deny replacement of the old
+        # file. Retry only that atomic step, never truncate the old record.
+        for attempt in range(6):
+            try:
+                os.replace(pending, directory / name)
+                break
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) not in (5, 32) or attempt == 5:
+                    raise
+                time.sleep(0.01 * 2**attempt)
         pending = None
         sync_directory(directory)
     finally:

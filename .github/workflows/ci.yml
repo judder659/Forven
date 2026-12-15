@@ -320,6 +320,9 @@ jobs:
             tests/test_data_next_acquire.py::test_download_collects_perp_streams_after_the_candles \
             tests/test_data_next_ops.py::test_delete_and_restore_through_a_junctioned_data_root \
             tests/test_archive_folder_picker.py tests/test_archive_transfer.py \
+            tests/test_archive_settings.py tests/test_repair_detached_gauntlet.py \
+            tests/test_agent_candidate_queue.py::test_wait_fails_immediately_on_invalid_authentication \
+            tests/test_robustness_admission.py::test_background_work_has_a_real_deadline_and_cannot_overwrite_terminal_status \
             tests/test_runtime_health.py \
             tests/test_runtime_host.py \
             tests/test_selfheal.py \

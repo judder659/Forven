@@ -62,7 +62,13 @@ def _canonical(path: Path) -> Path:
 
 def _identity(info: os.stat_result) -> tuple[int, ...]:
     _require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "Input must be a regular file without aliases.")
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    # On Windows, lstat can report creation time as ctime while fstat
+    # reports change time. Compare creation times across the two APIs and
+    # check each API's own ctime for changes throughout the read.
+    stamp = info.st_ctime_ns
+    if hasattr(info, "st_file_attributes"):
+        stamp = getattr(info, "st_birthtime_ns", stamp)
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, stamp
 
 
 def _no_sidecars(path: Path) -> None:
@@ -78,7 +84,8 @@ def _no_sidecars(path: Path) -> None:
 def _input_file(path: Path, *, database: bool = False) -> Iterator[BinaryIO]:
     """Refuse writers and aliases before reading, then prove the same source stayed in place."""
     path = _canonical(path)
-    before = _identity(path.lstat())
+    original = path.lstat()
+    before = _identity(original)
     if database:
         _no_sidecars(path)
     flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
@@ -91,7 +98,9 @@ def _input_file(path: Path, *, database: bool = False) -> Iterator[BinaryIO]:
         fd = os.open(path, flags | os.O_RDONLY)
         exclusive = False
     with os.fdopen(fd, "rb") as source:
-        _require(before == _identity(os.fstat(fd)), "Input changed. Make a fresh offline copy.")
+        opened = os.fstat(fd)
+        _require(before == _identity(opened), "Input changed. Make a fresh offline copy.")
+        path_ctime, handle_ctime = original.st_ctime_ns, opened.st_ctime_ns
         if database:
             try:
                 # SQLite's pending, reserved and shared byte ranges. Closing the
@@ -112,8 +121,13 @@ def _input_file(path: Path, *, database: bool = False) -> Iterator[BinaryIO]:
         yield source
         if database:
             _no_sidecars(path)
-        _require(before == _identity(os.fstat(fd)) == _identity(_canonical(path).lstat()),
-                 "Input changed during verification. Start from a fresh offline copy.")
+        final_handle = os.fstat(fd)
+        final_path = _canonical(path).lstat()
+        _require(
+            before == _identity(final_handle) == _identity(final_path)
+            and handle_ctime == final_handle.st_ctime_ns and path_ctime == final_path.st_ctime_ns,
+            "Input changed during verification. Start from a fresh offline copy.",
+        )
 
 
 def _encoded(data: object) -> bytes:

@@ -145,6 +145,12 @@ def test_wait_handles_terminal_stages_deduplicates_and_caps_sleep(monkeypatch: p
 
 
 def test_wait_fails_immediately_on_invalid_authentication(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from forven.agent import client as agent_client
+
+    # Two reads in one clock tick can expose an upward-rounded deadline.
+    monkeypatch.setattr(agent_client, "time", SimpleNamespace(monotonic=lambda: 7592.003))
     client = ForvenAgentClient()
 
     def unauthorized(sid: str, *, timeout: float) -> dict:

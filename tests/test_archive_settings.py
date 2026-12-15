@@ -142,3 +142,34 @@ def test_invalid_switches_or_age_are_rejected(drive: Path, name: str, value: obj
     with pytest.raises(ArchiveError, match="switches"):
         state.configure("new", {**_settings(drive), name: value}, ticket=None, passphrase=PHRASE)
     assert not list(drive.iterdir())
+
+
+@pytest.mark.parametrize(("winerror", "attempts"), [(5, 6), (32, 6), (None, 1)])
+def test_denied_settings_replace_preserves_old_record_and_cleans_temp(
+    drive: Path, monkeypatch: pytest.MonkeyPatch, winerror: int | None, attempts: int,
+) -> None:
+    from types import SimpleNamespace
+
+    state.save_json("job.json", {"id": "old"})
+    folder = state.local()
+    prior = set(folder.iterdir())
+    waits: list[float] = []
+    calls = 0
+
+    def denied(source: Path, destination: Path) -> None:
+        nonlocal calls
+        calls += 1
+        assert destination == folder / "job.json"
+        assert source.is_file() and state.read_json("job.json") == {"id": "old"}
+        error = PermissionError("unavailable")
+        error.winerror = winerror
+        raise error
+
+    monkeypatch.setattr(state, "time", SimpleNamespace(sleep=waits.append))
+    monkeypatch.setattr(state.os, "replace", denied)
+    with pytest.raises(PermissionError):
+        state.save_json("job.json", {"id": "new"})
+    assert calls == attempts and len(waits) == attempts - 1
+    assert sum(waits) < .5
+    assert set(folder.iterdir()) == prior
+    assert state.read_json("job.json") == {"id": "old"}

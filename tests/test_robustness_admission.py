@@ -94,6 +94,13 @@ def test_background_work_has_a_real_deadline_and_cannot_overwrite_terminal_statu
     sid = _strategy()
     effects = _watch(monkeypatch)
     observed: list[float] = []
+    if cancelled:
+        from forven import work_budget
+
+        clock = SimpleNamespace(monotonic=lambda: 7592.003, perf_counter=engine.time.perf_counter)
+        monkeypatch.setattr(engine, "time", clock)
+        monkeypatch.setattr(work_budget, "time", clock)
+        monkeypatch.setenv("FORVEN_ROBUSTNESS_TIMEOUT_SECS", "600")
 
     def runner() -> dict:
         observed.append(remaining_time(1e7))

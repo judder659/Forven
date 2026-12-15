@@ -381,3 +381,25 @@ def test_result_selection_rechecks_incomplete_directory_metadata(
     assert [item.path for item in selected] == [single]
     assert selected[0].unchanged()
     assert size == single.stat().st_size + linked.stat().st_size
+
+
+def test_snapshot_error_survives_a_concurrent_status_reader(drive: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    saved = _connect(drive, monkeypatch)
+    path = _backup()
+    path.write_bytes(b"invalid snapshot")
+    original = os.replace
+    blocked = False
+
+    def replace(source: Path, destination: Path) -> None:
+        nonlocal blocked
+        if not blocked and Path(destination).name == "job.json" and json.loads(Path(source).read_bytes())["state"] == "error":
+            blocked = True
+            error = PermissionError("status reader still holds the previous file")
+            error.winerror = 32
+            raise error
+        original(source, destination)
+
+    monkeypatch.setattr(os, "replace", replace)
+    result = _run(saved)
+    assert blocked and result["state"] == "error" and "SQLite" in result["message"]
+    assert path.read_bytes() == b"invalid snapshot"

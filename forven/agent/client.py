@@ -432,12 +432,17 @@ class ForvenAgentClient:
         live = {"probation", "live_graduated", "deployed", "live"}
         terminal = paper | live | {"archived", "rejected", "failed", "backtest_failed"}
         stopped = {"blocked_merit", "awaiting_operator", "untestable", "reference"}
-        deadline = time.monotonic() + timeout
+        started = time.monotonic()
+
+        def time_left() -> float:
+            # Subtract elapsed time so a rounded deadline cannot extend the request.
+            return timeout - (time.monotonic() - started)
+
         last: dict[str, dict] = {}
-        while pending and time.monotonic() < deadline:
+        while pending and time_left() > 0:
             remaining = []
             for sid in pending:
-                budget = deadline - time.monotonic()
+                budget = time_left()
                 if budget <= 0:
                     remaining.append(sid)
                     continue
@@ -465,7 +470,7 @@ class ForvenAgentClient:
                     remaining.append(sid)
             pending = remaining
             if pending:
-                time.sleep(max(0.0, min(interval, deadline - time.monotonic())))
+                time.sleep(max(0.0, min(interval, time_left())))
         for sid in pending:
             row = last.setdefault(sid, {"id": sid, "stage": None, "status": None})
             row["timed_out"] = True

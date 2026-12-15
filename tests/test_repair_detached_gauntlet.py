@@ -295,3 +295,36 @@ def test_a_full_disk_or_replacement_sidecar_never_publishes_a_partial_database(
     with pytest.raises(tool.Refused, match="sidecar"):
         tool.run("repair", snapshot, destination)
     assert set(snapshot.parent.iterdir()) == {snapshot, wal} and _hash(snapshot) == digest
+
+
+def test_snapshot_compares_creation_and_change_times_separately(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Windows can expose creation time on the path and change time on the open handle."""
+    from types import SimpleNamespace
+
+    from scripts import repair_detached_gauntlet as tool
+
+    path = tmp_path / "offline.bin"
+    path.write_bytes(b"offline")
+    actual = path.lstat()
+    identity = dict(st_mode=actual.st_mode, st_nlink=1, st_dev=actual.st_dev, st_ino=actual.st_ino,
+                    st_size=actual.st_size, st_mtime_ns=actual.st_mtime_ns, st_file_attributes=0)
+    by_path = SimpleNamespace(**identity, st_birthtime_ns=100, st_ctime_ns=100)
+    by_handle = SimpleNamespace(**identity, st_birthtime_ns=100, st_ctime_ns=200)
+    original = Path.lstat
+    monkeypatch.setattr(Path, "lstat", lambda self: by_path if self == path else original(self))
+    monkeypatch.setattr(tool.os, "fstat", lambda fd: by_handle)
+    with tool._input_file(path) as handle:
+        assert handle.read() == b"offline"
+    with pytest.raises(tool.Refused, match="changed during"):
+        with tool._input_file(path):
+            by_handle.st_ctime_ns += 1
+    with pytest.raises(tool.Refused, match="changed during"):
+        with tool._input_file(path):
+            by_path.st_ctime_ns += 1
+    by_path.st_ctime_ns = 100
+    by_handle.st_birthtime_ns += 1
+    with pytest.raises(tool.Refused, match="Input changed"):
+        with tool._input_file(path):
+            pytest.fail("A replacement file was accepted")
