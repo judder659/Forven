@@ -206,3 +206,56 @@ def test_execution_check_routes(forven_db: object) -> None:
     _edit_params(row["id"], rsi_period=5)
     restored = client.post(f"/api/strategies/{row['id']}/execution-check/restore", json={"reason": "Undo"})
     assert restored.status_code == 200 and restored.json()["executable"] is True
+
+
+@pytest.mark.parametrize("stage", ["paper", "paper_trading"])
+def test_execution_check_follows_paper_only_revalidation(
+    forven_db: object, stage: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven import paper_revalidation
+    from forven.strategies.execution_check import execution_check
+
+    row, _ = _live_baseline_fixture(admission=False)
+    sid = row["id"]
+    contract = _contract(params=json.loads(row["params"]))
+    original = {"verified": True, "contract": {**contract, "engine_version": 0}, "result_id": "old"}
+    refreshed = {"verified": True, "scope": "paper_only", "contract": contract, "result_id": "fresh"}
+    with get_db() as conn:
+        conn.execute("UPDATE strategies SET stage=? WHERE id=?", (stage, sid))
+        admission = conn.execute(
+            "INSERT INTO strategy_events (strategy_id,from_state,to_state,actor,details_json,created_at) "
+            "VALUES (?,'gauntlet','paper','system',?,datetime('now'))",
+            (sid, json.dumps({"execution_validation": original})),
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO strategy_events (strategy_id,from_state,to_state,actor,details_json,created_at) "
+            "VALUES (?,'paper','paper','paper_engine_revalidation',?,datetime('now'))",
+            (sid, json.dumps({"event": "paper_engine_revalidation", "admission_id": admission,
+                              "stage_changed_at": row["stage_changed_at"], "original_result_id": "old",
+                              "execution_validation": refreshed})),
+        )
+    status = {"status": "passed", "result_id": "fresh"}
+    monkeypatch.setattr(paper_revalidation, "state_by_strategy", lambda conn, key: {key: status})
+    check = execution_check(sid)
+    assert check["paper_revalidation"] == status
+    assert check["executable"] is True
+    assert check["accepted"]["scope"] == "paper_only"
+    assert check["accepted"]["result_id"] == "fresh"
+
+    with get_db() as conn:
+        conn.execute("UPDATE strategies SET stage_changed_at='2030-01-01' WHERE id=?", (sid,))
+    stale = execution_check(sid)
+    assert stale["accepted"]["result_id"] == "old" and not stale["executable"]
+    with get_db() as conn:
+        conn.execute("UPDATE strategies SET stage_changed_at=? WHERE id=?", (row["stage_changed_at"], sid))
+    with get_db() as conn:
+        conn.execute("UPDATE strategies SET stage='live_graduated' WHERE id=?", (sid,))
+        conn.execute(
+            "INSERT INTO strategy_events (strategy_id,from_state,to_state,actor,created_at) "
+            "VALUES (?,'paper','live_graduated','user',datetime('now'))", (sid,),
+        )
+    live = execution_check(sid)
+    assert live["paper_revalidation"] is None
+    assert live["accepted"]["result_id"] == "old"
+    assert live["kind"] == "engine_changed"
+    assert live["executable"] is False

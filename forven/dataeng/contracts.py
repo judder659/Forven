@@ -50,6 +50,7 @@ import os
 import threading
 import time
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -283,6 +284,50 @@ def _req(
     }
 
 
+@dataclass(frozen=True)
+class _Window:
+    """UTC candle opens available to a manual research run."""
+
+    start: pd.Timestamp
+    end: pd.Timestamp
+    cutoff: bool
+    shifted: bool
+
+    @property
+    def last_open_limit(self) -> pd.Timestamp:
+        return self.end - pd.Timedelta(microseconds=1) if self.cutoff else self.end
+
+
+def _manual_window(
+    start_date: str | None, end_date: str | None, history_days: int | None, now: object | None,
+) -> _Window | None:
+    if start_date is None and end_date is None:
+        return None
+    if not start_date or not end_date or history_days is not None:
+        raise ValueError("Use both start_date and end_date, or use history_days alone.")
+    try:
+        dates = [date.fromisoformat(value) for value in (start_date, end_date)]
+        if [d.isoformat() for d in dates] != [start_date, end_date]:
+            raise ValueError
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Use calendar dates in YYYY-MM-DD format.") from exc
+    today = (_utc(now) if now is not None else pd.Timestamp.now(tz="UTC")).date()
+    if not 1 <= (dates[1] - dates[0]).days <= 36500 or dates[1] > today:
+        raise ValueError("Choose a window of 1 to 36,500 days ending today or earlier.")
+    if dates[0] <= pd.Timestamp.min.date():
+        raise ValueError("The start date is outside the supported candle timestamp range.")
+
+    # Share the engine's shift, including its exclusive holdout boundary.
+    from forven.research_contract import research_read_cutoff
+    from forven.research_holdout import seal_window
+
+    cutoff = research_read_cutoff()
+    requested = (start_date, end_date)
+    sealed = seal_window(*requested, cutoff) if cutoff is not None else requested
+    start, end = map(_utc, sealed)
+    return _Window(start, end, end == cutoff, sealed != requested)
+
+
 @dataclass
 class _Subject:
     symbol: str  # filesystem pair
@@ -298,6 +343,7 @@ class _Subject:
     capital_path: bool = False
     # Why the strategy's inputs could not be read (registered strategies only).
     unverified: str | None = None
+    window: _Window | None = None
 
     @property
     def display_symbol(self) -> str:
@@ -307,31 +353,44 @@ class _Subject:
         return (
             self.strategy_id, self.symbol, self.timeframe, self.venue, self.tier, self.research_days,
             self.warmup_bars, tuple(sorted(self.columns)), tuple(sorted(self.cross_asset)),
-            self.capital_path, self.unverified,
+            self.capital_path, self.unverified, self.window,
         )
 
 
-# Gate verdicts per (cold file state, window) — the report's one full read.
-# Tail appends only add recent bars, so they do not re-run it within the TTL.
+# Cold files and tails can each contain a repair inside the requested window.
 _gate_lock = threading.Lock()
 _gate_cache: dict[tuple, tuple[float, Any]] = {}
 
 
-def _window_quality(fs: str, timeframe: str, window_start: pd.Timestamp, file_state: tuple) -> Any:
+def _remember(cache: dict, key: tuple, value: Any, ttl: float) -> None:
+    """Bound both caches even during a burst of distinct date/symbol queries."""
+    now = time.monotonic()
+    cache.pop(key, None)
+    cache[key] = (now, value)
+    while cache:
+        oldest = next(iter(cache))
+        if len(cache) <= 256 and now - cache[oldest][0] < ttl:
+            break
+        cache.pop(oldest)
+
+
+def _window_quality(
+    fs: str, timeframe: str, window_start: pd.Timestamp, file_state: tuple, window: _Window | None,
+) -> Any:
     from forven.dataeng.quality_gate import check_series_quality
 
-    key = (fs, timeframe, file_state[:1], window_start.floor("h"))
+    key = (fs, timeframe, file_state, window or window_start.floor("h"))
     now = time.monotonic()
     with _gate_lock:
         hit = _gate_cache.get(key)
         if hit is not None and now - hit[0] < _GATE_TTL_SECONDS:
             return hit[1]
-    verdict = check_series_quality(fs, timeframe, window_start=window_start)
-    with _gate_lock:
-        _gate_cache[key] = (now, verdict)
-        if len(_gate_cache) > 256:
-            for stale in [k for k, (at, _v) in _gate_cache.items() if now - at >= _GATE_TTL_SECONDS]:
-                _gate_cache.pop(stale, None)
+    verdict = check_series_quality(
+        fs, timeframe, window_start=window_start, window_end=window.last_open_limit if window else None,
+    )
+    if not any(reason.startswith("error:") for reason in verdict.reasons):
+        with _gate_lock:
+            _remember(_gate_cache, key, verdict, _GATE_TTL_SECONDS)
     return verdict
 
 
@@ -363,25 +422,35 @@ def _series_requirement(
     if venue != CANONICAL_VENUE:
         return _req(key, "series", label, fs, tf, "ohlcv", "ok", f"{primary.rows:,} bars stored in {where}.", min_history_days=need_days)
     try:
-        verdict = _window_quality(fs, tf, window_start, file_state)
-    except Exception as exc:  # the gate never raises; this is defensive
+        verdict = _window_quality(fs, tf, window_start, file_state, subject.window)
+    except Exception:  # the gate never raises; this is defensive
+        log.warning("Readiness could not verify %s %s", fs, tf, exc_info=True)
         verdict = None
-        error = str(exc)
-    else:
-        error = None
     reasons = [] if verdict is None else [str(r) for r in verdict.reasons]
-    relevant = [r for r in reasons if r.split(":", 1)[0] in {"exists", "completeness", "max_gap", "error"}]
+    relevant = [r for r in reasons if r.split(":", 1)[0] in {"exists", "completeness", "max_gap", "window"}]
     details = {} if verdict is None else dict(verdict.details)
     completeness = details.get("completeness")
     worst_gap = details.get("worst_gap_bars")
     repair = _fix("refresh", f"Repair gaps in {fs} {tf}", _download(fs, tf, venue, subject.research_days))
-    if error or any(r.startswith("error") for r in relevant):
-        message = error or next(r for r in relevant if r.startswith("error")).split(":", 1)[1].strip()
-        return _req(key, "series", label, fs, tf, "ohlcv", "warn", f"The window check could not run: {message}", min_history_days=need_days)
+    if verdict is None or any(r.startswith("error:") for r in reasons):
+        return _req(
+            key, "series", label, fs, tf, "ohlcv", "blocked",
+            "Could not verify the local candles. Retry the check or inspect the dataset in Data.",
+            min_history_days=need_days,
+        )
+    if subject.window and any(r.startswith("listing:") for r in reasons):
+        return _req(
+            key, "series", label, fs, tf, "ohlcv", "blocked",
+            f"{fs} was not listed throughout the selected dates. Choose dates inside its listed history.",
+            min_history_days=need_days,
+        )
+    counts = ""
+    if details.get("expected_bars") is not None:
+        counts = f" ({details['observed_bars']}/{details['expected_bars']} bars)"
     if relevant:
         pieces = []
         if completeness is not None:
-            pieces.append(f"{completeness * 100:.1f}% of the window's bars are present")
+            pieces.append(f"{completeness * 100:.1f}% of the window's bars are present{counts}")
         if worst_gap:
             pieces.append(f"the largest hole is {int(worst_gap)} bars")
         text = " and ".join(pieces) or "; ".join(relevant)
@@ -398,7 +467,7 @@ def _series_requirement(
             min_history_days=need_days, fix=repair,
         )
     shown = f"{completeness * 100:.1f}% complete" if completeness is not None else "complete"
-    return _req(key, "series", label, fs, tf, "ohlcv", "ok", f"{primary.rows:,} bars stored; the research window is {shown}.", min_history_days=need_days)
+    return _req(key, "series", label, fs, tf, "ohlcv", "ok", f"The research window is {shown}{counts}.", min_history_days=need_days)
 
 
 def _history_requirement(subject: _Subject, primary: lake.SeriesFile, now: pd.Timestamp, need_days: int) -> dict[str, Any]:
@@ -409,9 +478,17 @@ def _history_requirement(subject: _Subject, primary: lake.SeriesFile, now: pd.Ti
     first = _from_ms(primary.first_ms)
     key = f"history:{venue}:{fs}:{tf}"
     label = f"History: {subject.research_days} days + {subject.warmup_bars}-bar warmup"
-    have_days = 0 if first is None else max(0, int((now - first).total_seconds() // _DAY_S))
+    last = _from_ms(primary.last_ms)
+    through = min(now, last) if subject.window and last is not None else now
+    have_days = 0 if first is None else max(0, int((through - first).total_seconds() // _DAY_S))
     slack = pd.Timedelta(seconds=tf_s)
     if first is not None and first <= need_first + slack:
+        if subject.window:
+            return _req(
+                key, "history", label, fs, tf, "ohlcv", "ok",
+                f"History starts on {_day(first)}, before the selected window on {_day(window_start)}.",
+                min_history_days=need_days,
+            )
         return _req(key, "history", label, fs, tf, "ohlcv", "ok", f"{have_days:,} days stored (from {_day(first)}); {need_days:,} needed.", min_history_days=need_days)
     if first is not None and first <= window_start + slack:
         have_bars = max(0, int((window_start - first).total_seconds() // tf_s))
@@ -529,7 +606,11 @@ def _stream_requirements(
                 first = _from_ms(first_ms)
             except Exception:
                 first, last = None, None
-        covered = 0.0 if first is None else max(0.0, (now - max(first, window_start)).total_seconds()) / span
+        last_ts = _from_ms(last)
+        through = min(now, last_ts + pd.Timedelta(seconds=sla.timeframe_seconds(stream_tf))) if last_ts is not None else None
+        covered = 0.0 if first is None or through is None else max(
+            0.0, (through - max(first, window_start)).total_seconds(),
+        ) / span
         extend = _fix(
             "extend_history", f"Extend {what} to {subject.research_days} days",
             _download(fs, tf, CANONICAL_VENUE, subject.research_days, [feed.stream]),
@@ -537,6 +618,14 @@ def _stream_requirements(
         status, fix = "ok", None
         if covered >= FULL_COVERAGE:
             detail = f"Stored from {_day(first)}; covers the {subject.research_days}-day window."
+        elif subject.window and (covered == 0 or covered < min_coverage):
+            status, fix = ("missing", extend) if feed.fetchable else ("blocked", None)
+            detail = (
+                f"Stored {data_noun} covers {covered * 100:.0f}% of the requested dates "
+                f"({_day(first)} to {_day(last_ts)} available). The screen needs {min_coverage * 100:.0f}%."
+            )
+            if not feed.fetchable:
+                detail += " This feed is captured going forward only. Choose a window with recorded data."
         elif not feed.fetchable and covered < min_coverage:
             status = "blocked"
             detail = (
@@ -548,8 +637,8 @@ def _stream_requirements(
             detail = f"Stored only from {_day(first)}: {covered * 100:.0f}% of the {subject.research_days}-day window (the screen needs {min_coverage * 100:.0f}%)."
         else:
             status, fix = "warn", (extend if feed.fetchable else None)
-            detail = f"Stored from {_day(first)}: {covered * 100:.0f}% of the {subject.research_days}-day window; earlier bars read as empty."
-        if status in ("ok", "warn"):
+            detail = f"Stored from {_day(first)} to {_day(last_ts)}. {covered * 100:.0f}% of the {subject.research_days}-day window is covered."
+        if status in ("ok", "warn") and not subject.window:
             assessment = sla.assess(last, stream_tf, tier, now=now)
             lag, allowed = assessment["lag_seconds"], assessment["allowed_seconds"]
             if assessment["state"] == "late":
@@ -610,6 +699,8 @@ def _summary(verdict: str, requirements: list[dict[str, Any]], subject: _Subject
     feeds = list(dict.fromkeys(FEED_BY_STREAM[r["stream"]].label for r in requirements if r["key"].startswith("stream:")))
     what = f"{subject.symbol} {subject.timeframe} candles" + (f" and {', '.join(feeds)}" if feeds else "")
     if not warns:
+        if subject.window:
+            return f"Ready for a historical test with {what}."
         return f"Ready: {what} are stored, complete and current."
     more = f" (+{len(warns) - 1} more)" if len(warns) > 1 else ""
     return f"Ready with {_plural(len(warns), 'warning')}: {warns[0]['label']} — {first_sentence(warns[0]['detail'])}{more}."
@@ -627,7 +718,8 @@ def _build(subject: _Subject, now: pd.Timestamp | None = None) -> dict[str, Any]
     fs, tf, venue = subject.symbol, subject.timeframe, subject.venue
     tf_s = sla.timeframe_seconds(tf)
     need_days = subject.research_days + math.ceil(subject.warmup_bars * tf_s / _DAY_S)
-    window_start = now - pd.Timedelta(days=subject.research_days)
+    anchor = subject.window.end if subject.window else now
+    window_start = anchor - pd.Timedelta(days=subject.research_days)
 
     ohlcv = lake.enumerate_series(streams=("ohlcv",))
     primary = next((s for s in ohlcv if s.symbol == fs and s.timeframe == tf and s.venue == venue), None)
@@ -650,13 +742,23 @@ def _build(subject: _Subject, now: pd.Timestamp | None = None) -> dict[str, Any]
         requirements.append(_cross_asset_requirement(subject))
     requirements.append(_series_requirement(subject, primary, stored_symbols, window_start, need_days, file_state))
     if primary is not None:
-        requirements.append(_history_requirement(subject, primary, now, need_days))
-        requirements.append(_freshness_requirement(subject, primary, now))
+        requirements.append(_history_requirement(subject, primary, anchor, need_days))
+        if not subject.window:
+            requirements.append(_freshness_requirement(subject, primary, now))
     if subject.unverified:
         requirements.append(_unverified_requirement(subject))
-    requirements.extend(_stream_requirements(subject, now, files, by_path))
+    requirements.extend(_stream_requirements(subject, anchor, files, by_path))
     if subject.capital_path:
         requirements.append(_venue_requirement(subject))
+
+    if subject.window:
+        # A relative repair would download *today's* history, leaving the
+        # original request and its warmup untouched.
+        for requirement in requirements:
+            repair = (requirement.get("fix") or {}).get("request")
+            if repair:
+                earliest = window_start - pd.Timedelta(seconds=tf_s * subject.warmup_bars)
+                repair["history"] = {"mode": "range", "start": _day(earliest), "end": _day(anchor)}
 
     statuses = {r["status"] for r in requirements}
     verdict = "blocked" if "blocked" in statuses else "needs_data" if "missing" in statuses else "ready"
@@ -670,13 +772,16 @@ def _build(subject: _Subject, now: pd.Timestamp | None = None) -> dict[str, Any]
         "requirements": requirements,
         "generated_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
-    if use_cache:
+    if subject.window:
+        scope = f"{_day(window_start)} to {_day(anchor)} UTC"
+        if subject.window.shifted:
+            scope += " (shifted earlier for the research holdout)"
+        elif subject.window.cutoff:
+            scope += " (holdout boundary excluded)"
+        report["summary"] = f"{report['summary']} {scope}."
+    if use_cache and verdict != "blocked":
         with _report_lock:
-            _report_cache[cache_key] = (time.monotonic(), report)
-            if len(_report_cache) > 256:
-                cutoff = time.monotonic() - _REPORT_TTL_SECONDS
-                for stale in [k for k, (at, _r) in _report_cache.items() if at < cutoff]:
-                    _report_cache.pop(stale, None)
+            _remember(_report_cache, cache_key, report, _REPORT_TTL_SECONDS)
     return report
 
 
@@ -719,6 +824,8 @@ def spec_contract(
     *,
     streams: Iterable[str] | None = None,
     history_days: int | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
     strategy_type: str | None = None,
     code: str | None = None,
     venue: str = CANONICAL_VENUE,
@@ -735,6 +842,7 @@ def spec_contract(
     if not fs:
         raise ValueError("symbol is required")
     tf = _timeframe(timeframe)
+    window = _manual_window(start_date, end_date, history_days, now)
     display = fs.replace("-", "/")
     columns = _columns_for_streams(streams or (), fs)
     cross: set[str] = set()
@@ -761,12 +869,15 @@ def spec_contract(
         needs = detect_feed_needs(None, display, source=str(code))
         columns |= needs.columns
         cross |= needs.cross_asset
-    days = research_days() if history_days in (None, 0) else int(history_days)
+    if window:
+        days = int((window.end - window.start).days)
+    else:
+        days = research_days() if history_days in (None, 0) else int(history_days)
     if days < 1:
         raise ValueError("history_days must be positive")
     subject = _Subject(
         symbol=fs, timeframe=tf, venue=_venue(venue), tier="pipeline", research_days=days,
-        warmup_bars=warmup_bars(params), columns=frozenset(columns), cross_asset=frozenset(cross),
+        warmup_bars=warmup_bars(params), columns=frozenset(columns), cross_asset=frozenset(cross), window=window,
     )
     return _build(subject, now)
 

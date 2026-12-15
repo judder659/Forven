@@ -7,8 +7,41 @@ import {
 
 // ============== Paper Trading ==============
 
-export interface PaperPosition {
+export interface PaperRevalidation {
+	strategy_id: string;
+	status: 'queued' | 'running' | 'retry' | 'held' | 'passed';
+	reason_code: string;
+	message: string;
+	action: string;
+	attempts: number;
+	next_attempt_at: string | null;
+	updated_at: string;
+	result_id: string | null;
+}
+
+export interface PaperRevalidationOverview {
+	engine_version: number;
+	counts: Record<PaperRevalidation['status'], number>;
+	total: number;
+	filtered_total?: number;
+	items: PaperRevalidation[];
+}
+
+export function getPaperRevalidation(limit = 50, offset = 0, status?: PaperRevalidation['status']): Promise<PaperRevalidationOverview> {
+	const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+	if (status) params.set('status', status);
+	return fetchApi(`/paper/revalidation?${params}`);
+}
+
+interface PositionReconciliation {
+	pending_open_reconcile?: boolean;
+	pending_close_reconcile?: boolean;
+	warning?: string | null;
+}
+
+export interface PaperPosition extends PositionReconciliation {
 	position_review?: string;
+	entry_fill_unconfirmed?: boolean;
 	id: string;
 	symbol: string;
 	side: 'long' | 'short' | 'flat';
@@ -16,8 +49,8 @@ export interface PaperPosition {
 	entry_time: string;
 	size: number;
 	current_price: number;
-	unrealized_pnl: number;
-	unrealized_pnl_pct: number;
+	unrealized_pnl: number | null;
+	unrealized_pnl_pct: number | null;
 	stop_loss_price?: number | null;
 	take_profit_price?: number | null;
 	stop_loss_source?: string | null;
@@ -100,7 +133,10 @@ export interface ReplayState {
 	progress_pct: number;
 }
 
-export interface PaperTradingSession {
+export interface PaperTradingSession extends PositionReconciliation {
+	closed_size?: number;
+	requested_close_size?: number;
+	ceiling_error?: string | null;
 	id: string;
 	strategy_id?: string;
 	strategy_name: string;
@@ -178,6 +214,7 @@ export interface PaperTradingSession {
 	gated_by_regime?: boolean;
 	gated_reason?: string;
 	blocked_reason?: string | null;
+	paper_revalidation?: PaperRevalidation | null;
 }
 
 export interface PaperSessionPerformance {

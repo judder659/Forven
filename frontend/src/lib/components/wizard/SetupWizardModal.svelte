@@ -43,21 +43,21 @@
 			label: 'Trading Mode',
 			subtitle: 'Paper or Hyperliquid',
 			heading: 'Choose how you want to start',
-			description: 'Start risk-free with Paper Trading, or connect a Hyperliquid API wallet now.',
+			description: 'Paper Trading uses simulated funds. A wallet is optional.',
 		},
 		{
 			id: 'ai',
 			label: 'AI Brain',
 			subtitle: 'Connect a model & pace',
 			heading: 'Connect an AI provider',
-			description: 'Powers strategy research, code generation, and the in-app assistant.',
+			description: 'Optional for manual backtests. Connect a model to use AI research and chat.',
 		},
 		{
 			id: 'data',
 			label: 'Market Data',
 			subtitle: 'Starter price history',
 			heading: 'Starter market data',
-			description: 'Make sure historical price candles are ready so backtests work right away.',
+			description: 'Use bundled historical prices or download additional markets.',
 		},
 		{
 			id: 'ready',
@@ -73,10 +73,15 @@
 		: 'paper';
 	let providers: ForvenAuthProviderStatus[] = [];
 	let providersLoading = true;
+	let providersPending = false;
+	let dataStepVisited = false;
 	let datasetCount = 0;
 	let activeDownloadJobs = 0;
 	let starterDataStarted = false;
 	let finishing = false;
+	let walletBusy = false;
+	let walletDirty = false;
+	let discardAction: (() => void) | null = null;
 	let skipConfirmOpen = false;
 	let maxStepVisited = 0;
 
@@ -85,6 +90,8 @@
 	}
 
 	async function refreshProviders(): Promise<void> {
+		if (providersPending) return;
+		providersPending = true;
 		try {
 			const response = await getForvenAuthProviders();
 			const list = Array.isArray(response)
@@ -95,13 +102,14 @@
 			// Keep prior snapshot on transient error.
 		} finally {
 			providersLoading = false;
+			providersPending = false;
 		}
 	}
 
 	async function checkInitialData(): Promise<void> {
 		try {
 			const catalog = await getCatalog({ stream: ['ohlcv'], state: ['fresh', 'late', 'breach', 'frozen'], limit: 1 });
-			if (typeof catalog?.total === 'number') {
+			if (!dataStepVisited && typeof catalog?.total === 'number') {
 				datasetCount = catalog.total;
 			}
 		} catch {
@@ -184,10 +192,29 @@
 		return 'Finish & open workspace';
 	})();
 
+	function checkDraft(action: () => void): void {
+		if (finishing || walletBusy || discardAction) return;
+		if (walletDirty) {
+			discardAction = action;
+			void tick().then(() => dialog?.querySelector<HTMLElement>('[data-wallet-keep]')?.focus());
+		} else {
+			action();
+		}
+	}
+
+	function discardChanges(): void {
+		const action = discardAction;
+		discardAction = null;
+		walletDirty = false;
+		action?.();
+	}
+
 	function goTo(index: number): void {
-		if (index < 0 || index >= STEPS.length) return;
-		skipConfirmOpen = false;
-		wizardStep.set(index);
+		if (index < 0 || index >= STEPS.length || index === $wizardStep) return;
+		checkDraft(() => {
+			skipConfirmOpen = false;
+			wizardStep.set(index);
+		});
 	}
 
 	function handleDataStatusChange(status: {
@@ -195,6 +222,7 @@
 		activeJobs: number;
 		starterStarted: boolean;
 	}): void {
+		dataStepVisited = true;
 		datasetCount = status.datasetCount;
 		activeDownloadJobs = status.activeJobs;
 		starterDataStarted = status.starterStarted;
@@ -232,7 +260,11 @@
 		}
 	}
 
-	async function requestSkipAll(): Promise<void> {
+	function requestSkipAll(): void {
+		checkDraft(() => void skipAll());
+	}
+
+	async function skipAll(): Promise<void> {
 		if (aiSatisfied) {
 			void completeWizard();
 			return;
@@ -268,12 +300,18 @@
 			}
 		}
 		if (event.key === 'Escape' && $wizardOpen && !finishing) {
-			closeWizard();
+			if (discardAction) discardAction = null;
+			else if (skipConfirmOpen) skipConfirmOpen = false;
+			else checkDraft(closeWizard);
 		}
+	}
+
+	function protectDraft(event: BeforeUnloadEvent): void {
+		if (walletBusy || walletDirty) event.preventDefault();
 	}
 </script>
 
-<svelte:window on:keydown={handleKeydown} />
+<svelte:window on:keydown={handleKeydown} on:beforeunload={protectDraft} />
 
 {#if $wizardOpen}
 	<div
@@ -314,12 +352,12 @@
 				<div class="step-scroll contents">
 					<header class="flex items-start justify-between gap-4 px-6 py-4 border-b border-sc-line">
 						<div class="min-w-0">
-							<div class="flex items-center gap-2">
+							<div class="hidden md:flex items-center gap-2">
 								<span class="font-plex-mono text-[11px] text-sc-ink3">
 									Step {$wizardStep + 1} of {STEPS.length}
 								</span>
 							</div>
-							<h2 tabindex="-1" id="wizard-step-heading" class="text-[17px] font-semibold text-sc-ink tracking-[-0.01em] mt-0.5">
+							<h2 tabindex="-1" id="wizard-step-heading" class="text-[17px] font-semibold text-sc-ink tracking-[-0.01em] mt-0.5 focus:outline-none">
 								{step.heading}
 							</h2>
 							<p class="text-xs text-sc-ink2 mt-0.5">{step.description}</p>
@@ -327,7 +365,8 @@
 						<button
 							type="button"
 							class="w-7 h-7 rounded-md flex items-center justify-center text-sc-ink3 hover:text-sc-ink hover:bg-sc-panel2 transition-colors focus:outline-none"
-							on:click={closeWizard}
+							disabled={finishing || walletBusy}
+							on:click={() => checkDraft(closeWizard)}
 							aria-label="Close setup guide"
 							title="Close for now (resumes where you left off)"
 						>
@@ -342,6 +381,9 @@
 							<TradingModeStep
 								{settings}
 								bind:mode={tradingMode}
+								bind:busy={walletBusy}
+								bind:dirty={walletDirty}
+								{checkDraft}
 								{onSettingsUpdated}
 							/>
 						{:else if step.id === 'ai'}
@@ -405,11 +447,20 @@
 					{/if}
 				</div>
 
+				{#if discardAction}
+					<div class="shrink-0 border-t border-amber-500/30 bg-amber-500/[0.06] px-4 py-3" role="alert">
+						<p class="text-xs font-medium text-amber-200">Discard unsaved wallet changes?</p>
+						<div class="mt-2 flex flex-wrap gap-2">
+							<button type="button" data-wallet-keep class="terminal-button text-xs" on:click={() => (discardAction = null)}>Keep editing</button>
+							<button type="button" class="terminal-button text-xs text-red-300" on:click={discardChanges}>Discard changes</button>
+						</div>
+					</div>
+				{:else}
 				<footer class="flex shrink-0 flex-wrap items-center justify-between gap-3 px-6 py-3.5 border-t border-sc-line bg-sc-panel">
 					<button
 						type="button"
 						class="terminal-button text-[12px]"
-						disabled={$wizardStep === 0 || finishing}
+						disabled={$wizardStep === 0 || finishing || walletBusy}
 						on:click={() => goTo($wizardStep - 1)}
 					>
 						← Back
@@ -430,7 +481,7 @@
 							<button
 								type="button"
 								class="terminal-button-primary text-[12px]"
-								disabled={finishing}
+								disabled={finishing || walletBusy}
 								data-testid="wizard-next-btn"
 								on:click={() => goTo($wizardStep + 1)}
 							>
@@ -439,6 +490,7 @@
 						{/if}
 					</div>
 				</footer>
+				{/if}
 			</section>
 		</div>
 	</div>

@@ -56,7 +56,10 @@ def test_probation_entry_flags_a_thin_coin(env, floor):  # noqa: F811
         _trade("S1", opened_days_ago=0)
     report = probation.entry_check("S1")
     assert [c["key"] for c in report["failing"]] == ["coin_volume"]
-    assert report["failing"][0]["bypassable"]
+    assert report["failing"][0]["bypassable"] is False
+    with pytest.raises(probation.ProbationError, match="volume"):
+        probation.start("S1", actor="api", confirm="PROBATION", bypass=True)
+    assert probation.get_record("S1")["state"] == "demoted"
     floor["ctx"] = DEEP
     assert probation.entry_check("S1")["eligible"]
 

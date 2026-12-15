@@ -779,7 +779,10 @@ export interface ReadinessRequest {
 	symbol: string;
 	timeframe: string;
 	streams?: DataStream[];
+	/** For a rolling window. Omit when specifying the UTC start and end dates. */
 	history_days?: number;
+	start_date?: string;
+	end_date?: string;
 	strategy_type?: string;
 	code?: string;
 }

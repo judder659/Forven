@@ -153,8 +153,8 @@ export function buildAttention(
 		items.push({
 			key: `pinned:${warning.agent_id}:${warning.provider}`,
 			tone: 'caution',
-			title: `${nameOf(warning.agent_id)} uses ${providerLabel(warning.provider)}, which has no credentials`,
-			detail: warning.fallback ? `Its runs fall back to ${warning.fallback}.` : 'There is no fallback, so its runs fail.',
+			title: `${nameOf(warning.agent_id)} uses ${providerLabel(warning.provider)}, which is not connected`,
+			detail: warning.fallback ? `You can move this agent to ${providerLabel(warning.fallback)} in Setup.` : 'Connect a provider or choose another model.',
 			meta: '',
 			agentId: warning.agent_id,
 			actions: [{ kind: 'link', label: 'Agent models', href: '/agents?tab=routing' }],

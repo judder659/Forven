@@ -12,12 +12,12 @@ export const REAL_MONEY_RULES: RealMoneyRule[] = [
   {
     id: 'trading-mode.trading_mode',
     when: (value) => String(value).toLowerCase() === 'live',
-    warning: 'Trading mode becomes Live, so orders are sent to the exchange.',
+    warning: 'The request to switch the default mode to Live may be refused by this build.',
   },
   {
     id: 'hyperliquid.use_testnet',
     when: (value) => value === false,
-    warning: 'Testnet turns off, so orders go to Hyperliquid mainnet with real funds.',
+    warning: 'Testnet turns off. If Mainnet is armed, live orders can use real funds.',
   },
   {
     id: 'bot-operations.allow_auto_live_promotion',

@@ -58,7 +58,7 @@ VIA_API_ENV = "FORVEN_BOT_WRITES_VIA_API"
 # a close is retried by the runner on its next tick.
 TRADE_OPS = frozenset({"execute_bot_trade", "close_bot_trade"})
 BOOKKEEPING_OPS = frozenset({
-    "set_bot_status", "heartbeat_bot", "reconcile_bot_realized_pnl", "update_bot_equity_state",
+    "set_bot_status", "resume_bot_after_daily_cap", "heartbeat_bot", "reconcile_bot_realized_pnl", "update_bot_equity_state",
     "accrue_bot_funding", "log_bot_decision", "reset_bot_errors", "increment_bot_errors",
     "increment_bot_llm_calls", "add_bot_llm_cost", "log_activity",
 })
@@ -78,7 +78,7 @@ READ_OPS = {
 # Live orders a bot may ask Forven to place for it.
 LIVE_OPS = frozenset({"open_live", "close_live", "flatten_live_positions"})
 # Heartbeats are dropped rather than queued; only the next one matters.
-_NOT_QUEUED = frozenset({"heartbeat_bot"})
+_NOT_QUEUED = frozenset({"heartbeat_bot", "resume_bot_after_daily_cap"})
 # What a queued write answers while the API is away: the counters read as
 # zero, so a cap check can't trip on a missing number.
 _QUEUED_RESULT = {"increment_bot_errors": 0, "increment_bot_llm_calls": 0, "add_bot_llm_cost": 0.0}

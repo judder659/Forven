@@ -205,8 +205,9 @@ class TestService:
         assert call.await_count == 4  # two answered from the cache, then two new calls
         assert "ai_cost_usd" not in second["summary"]
 
-    def test_replay_routes_store_a_result(self, forven_db):
-        from fastapi.testclient import TestClient
+    @pytest.mark.asyncio
+    async def test_replay_routes_store_a_result(self, forven_db):
+        from httpx import ASGITransport, AsyncClient
 
         from forven.api import app
         from forven.db import create_bot
@@ -216,16 +217,20 @@ class TestService:
         body = {"config": {"bot_type": "grid", "rule_params": {"pair": "BTC", "lower": 90, "upper": 100,
                                                                  "levels": 5}}, "days": 1,
                 "end": (frame.index[-1] + pd.Timedelta(hours=1)).isoformat()}
-        client = TestClient(app)
-        with _patched_frames({"BTC/USDT": frame}), patch.object(rs, "_research_cutoff", return_value=None):
-            started = client.post(f"/api/bot-factory/bots/{bot_id}/replays", json=body)
-            assert started.status_code == 200, started.text
-        replay_id = started.json()["id"]
-        listed = client.get(f"/api/bot-factory/bots/{bot_id}/replays").json()
-        assert listed[0]["id"] == replay_id
-        detail = client.get(f"/api/bot-factory/replays/{replay_id}").json()
-        assert detail["status"] in {"running", "done"}
-        assert client.get("/api/bot-factory/replays/nope").status_code == 404
+        # Keep one event loop alive for the entire job. A per-request
+        # portal can cancel the worker as soon as the POST returns.
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+            with _patched_frames({"BTC/USDT": frame}), patch.object(rs, "_research_cutoff", return_value=None):
+                started = await client.post(f"/api/bot-factory/bots/{bot_id}/replays", json=body)
+                assert started.status_code == 200, started.text
+                replay_id = started.json()["id"]
+                await asyncio.gather(*tuple(rs._TASKS))
+            listed = (await client.get(f"/api/bot-factory/bots/{bot_id}/replays")).json()
+            assert listed[0]["id"] == replay_id
+            detail = (await client.get(f"/api/bot-factory/replays/{replay_id}")).json()
+            assert detail["status"] == "done"
+            assert detail["summary"]["decisions"] == len(frame)
+            assert (await client.get("/api/bot-factory/replays/nope")).status_code == 404
 
 
 class TestArena:

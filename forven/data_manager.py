@@ -156,8 +156,9 @@ def _http_session():
 # ---------------------------------------------------------------------------
 
 # Required — silent pickle fallback removed (T06).
-import pyarrow as pa
 import pyarrow.parquet as pq
+
+from forven.columnar import frame_to_arrow
 
 
 def _now_iso() -> str:
@@ -420,7 +421,7 @@ def _save_stream_parquet(df: pd.DataFrame, path: Path, stream: str, symbol: str)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = Path(str(path) + ".tmp")
     try:
-        table = pa.Table.from_pandas(df, preserve_index=False)
+        table = frame_to_arrow(df)
         meta = dict(table.schema.metadata or {})
         meta.update({
             b"forven_source": b"binanceusdm",

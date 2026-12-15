@@ -10,6 +10,14 @@ import {
 } from '$lib/settings/manifest';
 
 describe('settings manifest invariants', () => {
+  it('describes the research-only effect and cost of testing mode', () => {
+    const entry = SETTINGS_MANIFEST.find(item => item.id === 'pipeline.testing_mode');
+    expect(entry?.default).toBe(false);
+    expect(entry?.description).toMatch(/Quick Screen/);
+    expect(entry?.description).toMatch(/paper approval and live safety rules still apply/);
+    expect(entry?.description).toMatch(/CPU/);
+  });
+
   it('every entry has a description', () => {
     for (const e of SETTINGS_MANIFEST) {
       expect(e.description.trim().length, `missing description on ${e.id}`).toBeGreaterThan(0);
@@ -182,20 +190,16 @@ describe('ARCH-05: manifest defaults come from the backend', () => {
     );
   });
 
-  it('only the documented %-shaped unit mirrors opt out of the overlay', () => {
-    // Each of these renders a fraction-shaped backend rail in whole percent.
-    // Overlaying would caption 0.4 under a "%" label. The real fix is to list
-    // them in policy._UI_PERCENT_THRESHOLD_PATHS; until then they stay opted out
-    // and this test stops the exemption from spreading.
-    const optedOut = SETTINGS_MANIFEST.filter((e) => e.defaultFromBackend === false).map((e) => e.id);
-    expect(optedOut.sort()).toEqual([
-      'pipeline.gauntlet.mc_max_dd_p95',
-      'pipeline.robustness_thresholds.param_jitter_pass_rate_min',
-      'pipeline.robustness_thresholds.wfa_fold_pass_rate_min',
-    ]);
-    for (const id of optedOut) {
-      const entry = SETTINGS_MANIFEST.find((e) => e.id === id);
-      expect(entry?.unit, `${id} opts out of the overlay but is not a %-shaped mirror`).toBe('%');
+  it('uses whole percentages from the backend for every ratio field without exemptions', () => {
+    expect(SETTINGS_MANIFEST.filter((entry) => entry.defaultFromBackend === false)).toEqual([]);
+    for (const [id, value] of [
+      ['pipeline.gauntlet.mc_max_dd_p95', 40],
+      ['pipeline.robustness_thresholds.param_jitter_pass_rate_min', 50],
+      ['pipeline.robustness_thresholds.wfa_fold_pass_rate_min', 33],
+    ] as const) {
+      const entry = SETTINGS_MANIFEST.find((candidate) => candidate.id === id);
+      expect(entry?.unit).toBe('%');
+      expect(entry?.default).toBe(value);
     }
   });
 

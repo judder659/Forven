@@ -35,6 +35,7 @@ def submit_spy(monkeypatch):
     def fake_backtest_strategy(**kwargs):
         spy["kwargs"] = kwargs
         return {
+            "warnings": ["Local funding history is incomplete."] if kwargs.get("offline_example") else [],
             "trades": [],
             "metrics": {"total_return_pct": 0.0, "sharpe": 0.0, "max_drawdown_pct": 0.0,
                         "total_trades": 0, "out_of_sample": {}},
@@ -44,6 +45,7 @@ def submit_spy(monkeypatch):
 
     def fake_persist(**kwargs):
         spy["config"] = kwargs["config"]
+        spy["kind"] = kwargs["result_type"]
 
     monkeypatch.setattr(backtest_mod, "backtest_strategy", fake_backtest_strategy)
     monkeypatch.setattr(core, "_require_existing_strategy_row", lambda sid: dict(spy["row"]))
@@ -51,7 +53,11 @@ def submit_spy(monkeypatch):
     monkeypatch.setattr(core, "_write_backtest_result_artifacts", lambda *a, **k: None)
     monkeypatch.setattr(core, "_build_backtest_chart_context_payload", lambda *a, **k: None)
     monkeypatch.setattr(core, "log_activity", lambda *a, **k: None)
-    monkeypatch.setattr(core, "auto_assign_best_symbol", lambda sid: spy["auto_assign"].append(sid))
+    def assign(sid: str, *, guard: object) -> None:
+        assert callable(guard)
+        spy["auto_assign"].append(sid)
+
+    monkeypatch.setattr(core, "auto_assign_best_symbol", assign)
     return spy
 
 
@@ -59,6 +65,65 @@ def _run(**overrides) -> None:
     body = dict(strategy_id="rsi_momentum", symbol="BTC", timeframe="1h")
     body.update(overrides)
     core.post_backtest_submit(core.BacktestSubmitBody(**body))
+
+
+def test_offline_example_is_separate_from_eligible_backtests(
+    submit_spy: dict, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven import quant_skills_extractor
+
+    chart: dict = {}
+    learned: list[dict] = []
+    monkeypatch.setattr(quant_skills_extractor, "record_backtest_for_learning", lambda **kwargs: learned.append(kwargs))
+    monkeypatch.setattr(core, "_build_backtest_chart_context_payload", lambda **kwargs: chart.update(kwargs))
+    _run(offline_example=True)
+    assert submit_spy["kind"] == "example"
+    assert submit_spy["config"]["offline_example"] is True
+    assert submit_spy["config"]["what_if"] is True
+    assert submit_spy["kwargs"]["sync_strategy_state"] is False
+    assert submit_spy["kwargs"]["offline_example"] is True
+    assert chart["allow_remote_fallback"] is False
+    assert "Local funding history is incomplete." in submit_spy["config"]["warnings"]
+    assert not learned
+    assert submit_spy["auto_assign"] == []
+    _run()
+    assert submit_spy["kind"] == "backtest"
+    assert "offline_example" not in submit_spy["config"]
+    assert submit_spy["kwargs"]["sync_strategy_state"] is True
+    assert chart["allow_remote_fallback"] is True
+    assert submit_spy["auto_assign"] == ["rsi_momentum"]
+    assert len(learned) == 1
+
+
+@pytest.mark.parametrize("kind", [
+    "example", "missing", "other_strategy", "offline_flag", "running", "queued", "failed", "cancelled",
+])
+def test_invalid_pin_does_not_write_strategy_params(forven_db: object, kind: str) -> None:
+    params = json.dumps({"bb_period": 20, "bb_std": 2.0})
+    with core.get_db() as conn:
+        conn.execute(
+            "INSERT INTO strategies (id,name,type,symbol,timeframe,params,stage) "
+            "VALUES ('SAFE','Existing','bollinger','BTC/USDT','1h',?, 'quick_screen')", (params,),
+        )
+        if kind != "missing":
+            if kind == "other_strategy":
+                conn.execute("INSERT INTO strategies (id,name,type) VALUES ('OTHER','Other','bollinger')")
+            conn.execute(
+                "INSERT INTO backtest_results "
+                "(result_id,strategy_id,result_type,symbol,timeframe,metrics_json,config_json,created_at) "
+                "VALUES ('DEMO',?,?,'BTC/USDT','1h','{}',?,?)",
+                ("OTHER" if kind == "other_strategy" else "SAFE",
+                 "example" if kind == "example" else "backtest",
+                 json.dumps({"offline_example": True} if kind == "offline_flag" else {"status": kind}),
+                 datetime.now(timezone.utc).isoformat()),
+            )
+    with pytest.raises(core.HTTPException, match="pin") as caught:
+        core.update_strategy_default_params("SAFE", {"bb_period": 25}, pinned_backtest_id="DEMO")
+    assert caught.value.status_code == 422
+    with core.get_db() as conn:
+        row = conn.execute("SELECT params, pinned_backtest_id FROM strategies WHERE id='SAFE'").fetchone()
+        assert row["params"] == params
+        assert row["pinned_backtest_id"] is None
 
 
 @pytest.mark.parametrize("overrides", [
@@ -166,6 +231,35 @@ def _strategy_rows() -> int:
 
     with get_db() as conn:
         return int(conn.execute("SELECT COUNT(*) FROM strategies").fetchone()[0])
+
+
+def test_offline_preview_fallback_counts_only_the_requested_local_window(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[dict] = []
+
+    def unavailable(**kwargs: object) -> None:
+        calls.append(kwargs)
+        raise ValueError("No indicator")
+
+    def candles(**kwargs: object) -> pd.DataFrame:
+        calls.append(kwargs)
+        return pd.DataFrame({"close": [3, 4]})
+
+    monkeypatch.setattr(backtest_mod, "preview_strategy_signals", unavailable)
+    monkeypatch.setattr(backtest_mod, "load_backtest_candles", candles)
+    result = core.post_backtest_preview(core.BacktestPreviewBody(
+        strategy_name="adl", start="2026-01-22", end="2026-04-22", offline_example=True,
+    ))
+    assert result["total_bars"] == 2
+    assert "No indicator" in result["warnings"][0]
+    assert len(calls) == 2
+    for call in calls:
+        assert call["offline_example"] is True
+        assert call["start_date"] == "2026-01-22"
+        assert call["end_date"] == "2026-04-22"
+    assert calls[1]["warmup_bars"] == 0
+    assert calls[1]["enrich_market_data"] is False
 
 
 @pytest.mark.parametrize("requested, runtime_type", [

@@ -3,6 +3,7 @@ from __future__ import annotations
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -73,3 +74,78 @@ def test_normalize_daemon_state_marks_stale_dead_process(monkeypatch, forven_db)
     assert state["stale_pid"] == 43210
     assert state["process_alive"] is False
     assert removed["called"] is True
+
+
+def test_stale_daemon_cleanup_cannot_unlink_a_successor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven.service_lock import ServiceLock
+
+    monkeypatch.setattr(runtime_health, "FORVEN_HOME", tmp_path)
+    lock_path = tmp_path / "daemon.lock"
+    lock_path.write_text("43210", encoding="ascii")
+    successor = ServiceLock(lock_path)
+    duplicate = ServiceLock(lock_path)
+
+    def replace_owner(old_pid: int) -> bool:
+        assert old_pid == 43210
+        assert successor.try_acquire()
+        return False
+
+    monkeypatch.setattr(runtime_health, "pid_exists", replace_owner)
+    try:
+        assert not runtime_health.remove_stale_daemon_lock(43210)
+        assert runtime_health.read_daemon_lock_pid() == runtime_health.os.getpid()
+        assert not duplicate.try_acquire()
+    finally:
+        duplicate.release()
+        successor.release()
+
+
+def test_stale_daemon_cleanup_requires_matching_metadata_under_the_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(runtime_health, "FORVEN_HOME", tmp_path)
+    lock_path = tmp_path / "daemon.lock"
+    lock_path.write_text("43210", encoding="ascii")
+    prior = lock_path.stat()
+
+    def metadata_changed(old_pid: int) -> bool:
+        assert old_pid == 43210
+        lock_path.write_text("54321", encoding="ascii")
+        return False
+
+    monkeypatch.setattr(runtime_health, "pid_exists", metadata_changed)
+    assert not runtime_health.remove_stale_daemon_lock(43210)
+    assert runtime_health.read_daemon_lock_pid() == 54321
+    monkeypatch.setattr(runtime_health, "pid_exists", lambda _: False)
+    assert runtime_health.remove_stale_daemon_lock(54321)
+    assert lock_path.stat().st_ino == prior.st_ino
+    assert lock_path.read_bytes() == b""
+    assert not runtime_health.remove_stale_daemon_lock(54321)
+
+
+def test_slow_daemon_health_probe_preserves_new_heartbeat(
+    monkeypatch: pytest.MonkeyPatch, forven_db: object,
+) -> None:
+    from forven.db import kv_get
+
+    stale_tick = datetime.now(timezone.utc) - timedelta(minutes=30)
+    kv_set("daemon_state", {"running": True, "pid": 43210, "last_tick_ts": stale_tick.timestamp()})
+    current = {"running": True, "pid": 54321, "last_tick_ts": datetime.now(timezone.utc).timestamp()}
+
+    def liveness(old_pid: int) -> bool:
+        if old_pid == 43210:
+            kv_set("daemon_state", current)
+            return False
+        return old_pid == 54321
+
+    monkeypatch.setattr(runtime_health, "pid_exists", liveness)
+    monkeypatch.setattr(runtime_health, "remove_stale_daemon_lock", lambda _: False)
+    report = normalize_daemon_state(stale_after_seconds=60)
+    assert report["pid"] == 54321 and report["running"] is True
+    assert kv_get("daemon_state") == current
+
+
+def test_pid_outside_native_range_is_not_a_process() -> None:
+    assert not pid_exists(2**100)

@@ -134,7 +134,7 @@ export interface PreviewVitals {
 	in_sample: SampleStats;
 	out_of_sample: SampleStats;
 	all: SampleStats;
-	/** Chance the out-of-sample edge is not selection luck, given the variants tried. */
+	/** Preview confidence adjusted for trials in this session. Promotion uses its own evidence. */
 	deflated_sharpe: { probability: number; trials: number } | null;
 	traps: Array<{ code: string; level: 'warn' | 'info'; text: string }>;
 }

@@ -737,12 +737,23 @@ def _ensure_active_db_strategy_modules() -> None:
         )
 
 
+# These shipped, numbered variants reuse the generic family name for
+# reporting. Keep their original source fingerprints and named instances,
+# but never let filesystem enumeration order select a different family.
+_NAMED_BUILTIN_VARIANTS = {
+    "bollinger_s00120": "bollinger",
+    "rsi_momentum_s00139": "rsi_momentum",
+}
+
+
 def _load_builtin_strategy_module(modname: str) -> None:
     module = importlib.import_module(f"forven.strategies.builtin.{modname}")
     if hasattr(module, "STRATEGIES"):
         for sid, cls, params in module.STRATEGIES:
             register(cls(sid, params))
     if hasattr(module, "STRATEGY_CLASS") and hasattr(module, "TYPE_NAME"):
+        if modname in _NAMED_BUILTIN_VARIANTS and _NAMED_BUILTIN_VARIANTS[modname] == module.TYPE_NAME:
+            return
         register_type(module.TYPE_NAME, module.STRATEGY_CLASS)
 
 

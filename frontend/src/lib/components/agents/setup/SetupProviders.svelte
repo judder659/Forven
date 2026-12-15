@@ -30,6 +30,7 @@
 	let now = Date.now();
 
 	$: providers = $agentsConfig.providers;
+	$: replacement = warnings.find((item) => item.fallback && item.fallback_model);
 	$: connected = providers.filter(isProviderAdded);
 	$: available = providers.filter((provider) => !isProviderAdded(provider)).sort((a, b) => providerLabel(a.provider).localeCompare(providerLabel(b.provider)));
 	$: runtimeOf = new Map(health.map((entry) => [String(entry.provider).toLowerCase(), entry]));
@@ -46,12 +47,16 @@
 		return counts;
 	}
 
-	onMount(async () => {
-		await agentsConfig.ensureLoaded();
+	let routingWarning = '';
+	async function refreshRouting(retry = false) {
+		if (retry) await agentsConfig.load();
+		else await agentsConfig.ensureLoaded();
 		const snapshot = await loadRouting($agentsConfig.policy);
+		routingWarning = snapshot.errors.length ? `Unable to check ${snapshot.errors.join(', ')}. Provider usage may be incomplete.` : '';
 		routing = { agents: snapshot.agents, draft: snapshot.draft };
 		now = Date.now();
-	});
+	}
+	onMount(() => { void refreshRouting(); });
 
 	async function afterConnect(provider: string) {
 		connecting = null;
@@ -76,7 +81,7 @@
 	async function disconnect(provider: ForvenAuthProviderStatus) {
 		const key = String(provider.provider);
 		const users = usage.get(key) ?? [];
-		const warning = users.length ? `\n\n${namesList(users, 6)} ${users.length === 1 ? 'uses' : 'use'} it and will fail until you move ${users.length === 1 ? 'it' : 'them'} to another provider.` : '';
+		const warning = routingWarning || !routing ? ' Provider usage is unavailable. Disconnecting may interrupt active agents.' : users.length ? `\n\n${namesList(users, 6)} ${users.length === 1 ? 'uses' : 'use'} it and will fail until you move ${users.length === 1 ? 'it' : 'them'} to another provider.` : '';
 		if (!confirm(`Disconnect ${providerLabel(key)}? Its saved credentials are removed and no agent can spend on it.${warning}`)) return;
 		busy = `disconnect:${key}`;
 		try {
@@ -105,14 +110,18 @@
 	}
 
 	async function reconcile() {
+		if (busy || !replacement?.fallback || !replacement.fallback_model) return;
+		const review = { provider: replacement.fallback, model_id: replacement.fallback_model, agent_ids: warnings.map((w) => w.agent_id) };
+		if (!confirm(`Move the listed agents to ${providerLabel(review.provider)} · ${review.model_id}? Future runs can spend on that provider.`)) return;
 		busy = 'reconcile';
 		try {
-			const res = await reconcileAgentProviders();
-			addToast(res.updated > 0 ? `Moved ${res.updated} agent${res.updated === 1 ? '' : 's'} to ${providerLabel(res.provider)} ${res.model_id ?? ''}.` : 'Nothing to move: every agent is on a connected provider.', 'success');
-			await agentsConfig.load();
+			const res = await reconcileAgentProviders(review);
+			addToast(res.updated > 0 ? `Moved ${res.updated} agent${res.updated === 1 ? '' : 's'} to ${providerLabel(res.provider)} ${res.model_id ?? ''}.` : 'No assignments changed. Check which providers are connected.', res.updated > 0 ? 'success' : 'info');
+			await refreshRouting(true);
 			onHealthChanged?.();
 		} catch (error) {
 			addToast(error instanceof Error ? error.message : 'Could not move the agents.', 'error');
+			onHealthChanged?.();
 		} finally {
 			busy = null;
 		}
@@ -126,29 +135,42 @@
 </script>
 
 <div class="grid gap-4" data-testid="setup-providers">
+	{#if $agentsConfig.error || routingWarning}
+		<div class="rounded-md border border-[#e7b24a]/40 px-3.5 py-2 text-xs text-[#e7b24a]" role="alert">
+			{#if $agentsConfig.error}Some provider details are unavailable. Check the connection to Forven.{/if}
+			{routingWarning}
+			<button type="button" class="underline" on:click={() => void refreshRouting(true)}>Retry setup</button>
+		</div>
+	{/if}
 	{#if warnings.length > 0}
 		<section class="rounded-md border border-[#e7b24a]/40 bg-[#e7b24a]/[0.06] px-3.5 py-3" role="alert">
 			<div class="flex flex-wrap items-start justify-between gap-3">
 				<div class="min-w-0">
-					<p class="m-0 text-[12.5px] font-medium text-[#e7b24a]">{warnings.length} agent{warnings.length === 1 ? ' is' : 's are'} set to a provider with no credentials</p>
+					<p class="m-0 text-[12.5px] font-medium text-[#e7b24a]">{warnings.length} agent{warnings.length === 1 ? ' is' : 's are'} assigned to a disconnected provider</p>
 					<ul class="m-0 mt-1 grid list-none gap-0.5 p-0 text-[12px] text-sc-ink2">
 						{#each warnings as warning (warning.agent_id + warning.provider)}
-							<li><span class="text-sc-ink">{warning.agent_id}</span> uses {providerLabel(warning.provider)}{warning.fallback ? `, falling back to ${warning.fallback}` : ', with no fallback: its runs fail'}.</li>
+							<li><span class="text-sc-ink">{warning.agent_id}</span> uses {providerLabel(warning.provider)}.</li>
 						{/each}
 					</ul>
 				</div>
-				<button type="button" class="rounded-md border border-[#e7b24a]/50 px-3 py-1 text-[12px] text-[#e7b24a] hover:bg-[#e7b24a]/10 disabled:opacity-40" disabled={busy !== null} on:click={reconcile}>{busy === 'reconcile' ? 'Moving…' : 'Move them to a connected provider'}</button>
+				{#if replacement?.fallback}
+					<button type="button" class="rounded-md border border-[#e7b24a]/50 px-3 py-1 text-[12px] text-[#e7b24a] hover:bg-[#e7b24a]/10 disabled:opacity-40" disabled={busy !== null} on:click={reconcile}>{busy === 'reconcile' ? 'Moving…' : `Move to ${providerLabel(replacement.fallback)}`}</button>
+				{:else}
+					<p class="m-0 text-xs text-sc-ink2">Connect a provider below or choose an available model for each agent.</p>
+				{/if}
 			</div>
 		</section>
 	{/if}
 
 	<section aria-label="Connected providers">
 		<div class="mb-2 flex flex-wrap items-baseline justify-between gap-2">
-			<h3 class="m-0 text-[13px] font-semibold text-sc-ink">Connected <span class="font-normal text-sc-ink3">{connected.length}</span></h3>
+			<h3 class="m-0 text-[13px] font-semibold text-sc-ink">Connected <span class="font-normal text-sc-ink3">{$agentsConfig.loading || $agentsConfig.error ? '—' : connected.length}</span></h3>
 			<span class="text-[11.5px] text-sc-ink3">Agents can only use models from these. Connecting a provider authorizes spend on it.</span>
 		</div>
 		{#if $agentsConfig.loading && providers.length === 0}
 			<div class="grid gap-3 md:grid-cols-2">{#each [0, 1] as i (i)}<div class="h-28 animate-pulse rounded-md bg-sc-raise/60"></div>{/each}</div>
+		{:else if $agentsConfig.error && providers.length === 0}
+			<p class="text-xs text-sc-ink2">Connection status is unknown until setup refreshes.</p>
 		{:else if connected.length === 0}
 			<p class="m-0 rounded-md border border-sc-line bg-sc-panel px-3.5 py-5 text-center text-[12.5px] text-sc-ink2">No provider is connected yet. Connect one below and your agents can start running.</p>
 		{:else}
@@ -230,7 +252,7 @@
 			{/each}
 		</div>
 		{#if $agentsConfig.authFile}
-			<p class="m-0 mt-2 text-[11px] text-sc-ink4">Credentials are stored in <span class="font-plex-mono">{$agentsConfig.authFile}</span>.</p>
+			<p class="m-0 mt-2 text-[11px] text-sc-ink4">Credentials are stored in <span class="break-all font-plex-mono">{$agentsConfig.authFile}</span>.</p>
 		{/if}
 	</section>
 </div>

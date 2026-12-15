@@ -48,6 +48,13 @@
 		(a, b) => STATE_ORDER[a.state] - STATE_ORDER[b.state] || a.strategy_id.localeCompare(b.strategy_id),
 	);
 
+	let query = '';
+	let state: LiveStrategyState | '' = '';
+	$: term = query.trim().toLowerCase();
+	$: filtered = rows.filter(row => (!state || row.state === state) &&
+		(!term || [row.strategy_id, row.display_name, row.name, market(row)]
+			.some(field => field?.toLowerCase().includes(term))));
+
 	function scanSummary(scan: LiveFleetStrategy['last_scan']): string {
 		if (!scan) return 'never scanned';
 		if (scan.signal_type === 'evaluate') return 'no signal';
@@ -64,10 +71,25 @@
 </script>
 
 <div class="rounded-md border border-sc-line bg-sc-panel" data-testid="live-strategies">
-	<div class="flex items-center justify-between border-b border-sc-line px-3 py-2">
-		<h2 class="text-[14px] font-semibold text-sc-ink2">
+	<div class="flex flex-wrap items-center justify-between gap-2 border-b border-sc-line px-3 py-2">
+		<h2 class="text-[15px] font-semibold text-sc-ink">
 			Live strategies <span class="text-sc-ink3">({strategies.length})</span>
 		</h2>
+		{#if rows.length > 0}
+			<div class="flex flex-wrap items-center gap-2">
+				<input type="search" class="terminal-input sm:w-52" aria-label="Search live strategies" placeholder="Name, ID or market" bind:value={query} />
+				<select class="terminal-select w-auto" aria-label="Filter live strategies by state" bind:value={state}>
+					<option value="">All states</option>
+					{#each Object.entries(STATE_CHIP) as [value, chip]}
+						<option {value}>{chip.label}</option>
+					{/each}
+				</select>
+				{#if state || term}
+					<span class="text-xs text-sc-ink2" role="status">{filtered.length} of {rows.length}</span>
+					<button class="text-sc-accent hover:underline" on:click={() => { query = ''; state = ''; }}>Clear filters</button>
+				{/if}
+			</div>
+		{/if}
 		{#if liveBotsArmed > 0}
 			<a href="/bot-factory" class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3 hover:text-sc-ink">
 				+ {liveBotsArmed} live {liveBotsArmed === 1 ? 'bot' : 'bots'} →
@@ -76,10 +98,12 @@
 	</div>
 	{#if rows.length === 0}
 		<div class="px-3 py-4 text-xs text-sc-ink3">No strategies are at the live stage.</div>
+	{:else if !filtered.length}
+		<p class="px-3 py-5 text-sm text-sc-ink2">No live strategies match these filters.</p>
 	{:else}
-		<div class="overflow-x-auto">
+		<div class="max-h-[420px] overflow-auto">
 			<table class="w-full text-left text-xs tabular-nums">
-				<thead>
+				<thead class="sticky top-0 bg-sc-panel2">
 					<tr class="border-b border-sc-line font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">
 						<th class="px-3 py-1.5 font-medium">Strategy</th>
 						<th class="px-3 py-1.5 font-medium">State</th>
@@ -92,7 +116,7 @@
 					</tr>
 				</thead>
 				<tbody>
-					{#each rows as strategy (strategy.strategy_id)}
+					{#each filtered as strategy (strategy.strategy_id)}
 						{@const chip = STATE_CHIP[strategy.state]}
 						{@const size = sizingById.get(strategy.strategy_id)}
 						{@const blocked = strategy.blocked_entries}

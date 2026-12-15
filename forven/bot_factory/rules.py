@@ -10,9 +10,10 @@ position; the engine's risk check still runs on every open.
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+
+from forven.bot_factory.performance import finite_metric, parse_time
 
 AI = "ai"
 GRID = "grid"
@@ -48,11 +49,8 @@ class RuleDecision:
 
 
 def _num(value: object, default: float | None = None) -> float | None:
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return default
-    return number if math.isfinite(number) else default
+    number = finite_metric(value)
+    return number if number is not None else default
 
 
 def _price(market_event: dict | None, pair: str) -> float | None:
@@ -95,21 +93,25 @@ def grid_levels(params: dict) -> tuple[list[float], float]:
     """The buy levels and the step between them."""
     lower = _num(params.get("lower"))
     upper = _num(params.get("upper"))
-    count = int(_num(params.get("levels"), 0) or 0)
-    if not lower or not upper or upper <= lower or count < 2:
+    levels = _num(params.get("levels"))
+    if (not lower or lower <= 0 or not upper or upper <= lower or levels is None
+            or not levels.is_integer() or not 2 <= levels <= 100):
         return [], 0.0
+    count = int(levels)
     step = (upper - lower) / count
+    if step <= 0 or lower + step == lower:
+        return [], 0.0
     return [lower + step * k for k in range(count)], step
 
 
 def validate_grid(params: dict) -> str | None:
     if not params.get("pair"):
         return "Grid needs a pair."
+    if (_num(params.get("levels")) or 0) > 100:
+        return "Grid allows at most 100 levels."
     levels, _ = grid_levels(params)
     if not levels:
-        return "Grid needs a lower price below the upper price and at least 2 levels."
-    if int(_num(params.get("levels"), 0) or 0) > 100:
-        return "Grid allows at most 100 levels."
+        return "Grid needs a positive lower price below the upper price and 2 to 100 whole levels."
     return None
 
 
@@ -245,12 +247,18 @@ def decide_signal(
     """Hold what the followed strategy holds: open when it opens a trade (after
     this bot started following), close when it closes one. ``followed`` is the
     strategy's currently open trades (asset, direction, opened_at)."""
-    since = state.get("following_since")
-    wanted = {
-        (coin_pair(t.get("asset")), str(t.get("direction") or "long").lower())
-        for t in followed
-        if params.get("join_open_trades") or not since or str(t.get("opened_at") or "") >= since
-    }
+    since = parse_time(state.get("following_since"))
+    wanted = set()
+    for trade in followed:
+        pair = coin_pair(trade.get("asset"))
+        side = str(trade.get("direction") or "").strip().lower()
+        if not pair or side not in {"long", "short"}:
+            continue
+        if state.get("following_since") and not params.get("join_open_trades"):
+            opened = parse_time(trade.get("opened_at"))
+            if not opened or not since or opened < since:
+                continue
+        wanted.add((pair, side))
     held = {(p.get("ticker"), (p.get("direction") or "long")) for p in (positions or [])}
     trades: list[dict] = []
     notes: list[str] = []

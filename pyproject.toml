@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "forven"
-version = "1.0.0.dev1"
+version = "1.0.0"
 description = "Algorithmic trading operations framework"
 authors = [
     { name = "Judder", email = "judder@forven.app" },
@@ -84,7 +84,8 @@ dependencies = [
 [project.optional-dependencies]
 discord = ["discord.py>=2.3"]
 # TEST-3: xdist is required, not optional — CI runs the whole suite with `-n auto`.
-test = ["pytest>=8.0", "pytest-asyncio>=1.3,<2", "pytest-xdist>=3.6,<4"]
+# Starlette TestClient uses httpx2. Application clients continue to use httpx.
+test = ["pytest>=8.0", "pytest-asyncio>=1.3,<2", "pytest-xdist>=3.6,<4", "httpx2>=2.18.1,<2.19"]
 
 [project.scripts]
 forven = "forven.cli:cli"
@@ -106,6 +107,9 @@ exclude = [
 [tool.setuptools.package-data]
 forven = ["param_allow_list.json", "strategies/STRATEGY_TEMPLATE.md", "agent/README.md", "docs/pine/*.pine"]
 "*" = ["../templates/workspace/*.md"]
+
+[tool.setuptools.data-files]
+"share/forven/examples" = ["packaging/config/seed_data/ohlcv/BTC-USDT/1h.parquet"]
 
 [tool.ruff]
 # Ruff configuration for forven. Scoped minimally for now — the intent is to

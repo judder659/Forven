@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -31,7 +32,6 @@ from pydantic import BaseModel, Field
 
 from forven.agents import mcp_client
 from forven.agents.mcp_client import (
-    MCPProtocolError,
     close as mcp_close,
     connect as mcp_connect,
     list_tools as mcp_list_tools,
@@ -39,15 +39,19 @@ from forven.agents.mcp_client import (
     unregister_server_tools,
 )
 from forven.agents.tool_registry import _REGISTRY
+from forven.api_domains.mcp_servers import (
+    connection_hint,
+    delete_server_row,
+    public_server,
+    update_server_row,
+    validate_destination,
+)
 from forven.api_security import require_operator_access
 from forven.db import get_db
 
 log = logging.getLogger("forven.routers.mcp")
 
 router = APIRouter(tags=["mcp"], dependencies=[Depends(require_operator_access)])
-
-
-VALID_TRANSPORTS = {"stdio", "http"}
 
 
 # ---------------------------------------------------------------------------
@@ -68,12 +72,13 @@ class MCPServerCreate(BaseModel):
 
 
 class MCPServerUpdate(BaseModel):
+    expected_updated_at: str | None = None
     transport: str | None = None
     command: str | None = None
-    args: list[str] | None = None
-    env: dict[str, str] | None = None
+    args: list[str | None] | None = None
+    env: dict[str, str | None] | None = None
     url: str | None = None
-    headers: dict[str, str] | None = None
+    headers: dict[str, str | None] | None = None
     enabled: bool | None = None
     tools_include: list[str] | None = None
     tools_exclude: list[str] | None = None
@@ -87,40 +92,15 @@ class GrantBody(BaseModel):
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _row_to_dict(row: Any) -> dict:
-    return {
-        "name": row["name"],
-        "transport": row["transport"],
-        "command": row["command"],
-        "args": json.loads(row["args_json"] or "[]"),
-        "env": json.loads(row["env_json"] or "{}"),
-        "url": row["url"],
-        "headers": json.loads(row["headers_json"] or "{}"),
-        "enabled": bool(row["enabled"]),
-        "tools_include": (
-            json.loads(row["tools_include_json"]) if row["tools_include_json"] else None
-        ),
-        "tools_exclude": json.loads(row["tools_exclude_json"] or "[]"),
-        "last_status": row["last_status"],
-        "last_status_at": row["last_status_at"],
-        "last_error": row["last_error"],
-        "created_at": row["created_at"],
-        "updated_at": row["updated_at"],
-    }
-
-
 def _registered_tool_count(server: str) -> int:
     prefix = f"mcp_{server}_"
     return sum(1 for k in _REGISTRY.keys() if k.startswith(prefix))
 
 
 def _validate_create(body: MCPServerCreate) -> None:
-    if body.transport not in VALID_TRANSPORTS:
-        raise HTTPException(400, f"transport must be one of {sorted(VALID_TRANSPORTS)}")
-    if body.transport == "stdio" and not body.command:
-        raise HTTPException(400, "stdio transport requires 'command'")
-    if body.transport == "http" and not body.url:
-        raise HTTPException(400, "http transport requires 'url'")
+    if not body.name.strip() or body.name in {".", ".."} or any(c in body.name for c in "/\\?#"):
+        raise HTTPException(400, "Choose a name without path separators, query or fragment characters.")
+    validate_destination(body.transport, body.command, body.url)
 
 
 # ---------------------------------------------------------------------------
@@ -135,7 +115,7 @@ def list_servers() -> dict:
         ).fetchall()
     out = []
     for row in rows:
-        d = _row_to_dict(row)
+        d = public_server(row)
         d["registered_tool_count"] = _registered_tool_count(d["name"])
         out.append(d)
     return {"servers": out}
@@ -145,8 +125,9 @@ def list_servers() -> dict:
 async def create_server(body: MCPServerCreate) -> dict:
     _validate_create(body)
 
-    def _insert_sync():
+    def _insert_sync() -> Any:
         with get_db() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute(
                 "SELECT name FROM mcp_servers WHERE name = ?", (body.name,)
             ).fetchone()
@@ -155,7 +136,7 @@ async def create_server(body: MCPServerCreate) -> dict:
             conn.execute(
                 "INSERT INTO mcp_servers (name, transport, command, args_json, "
                 "env_json, url, headers_json, enabled, tools_include_json, "
-                "tools_exclude_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "tools_exclude_json, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     body.name,
                     body.transport,
@@ -167,6 +148,7 @@ async def create_server(body: MCPServerCreate) -> dict:
                     1 if body.enabled else 0,
                     json.dumps(body.tools_include) if body.tools_include is not None else None,
                     json.dumps(body.tools_exclude),
+                    datetime.now(timezone.utc).isoformat(timespec="microseconds"),
                 ),
             )
             conn.commit()
@@ -182,9 +164,9 @@ async def create_server(body: MCPServerCreate) -> dict:
         try:
             await register_server_tools(body.name)
         except Exception as exc:
-            log.warning("create_server: tool registration for %r failed: %s", body.name, exc)
+            log.warning("create_server: tool registration for %r failed (%s)", body.name, type(exc).__name__)
 
-    return _row_to_dict(row)
+    return public_server(row)
 
 
 @router.get("/api/mcp/servers/{name}")
@@ -195,61 +177,16 @@ def get_server(name: str) -> dict:
         ).fetchone()
     if row is None:
         raise HTTPException(404, f"server {name!r} not found")
-    d = _row_to_dict(row)
+    d = public_server(row)
     d["registered_tool_count"] = _registered_tool_count(name)
     return d
 
 
 @router.put("/api/mcp/servers/{name}")
 async def update_server(name: str, body: MCPServerUpdate) -> dict:
-    def _update_sync():
-        with get_db() as conn:
-            row = conn.execute(
-                "SELECT * FROM mcp_servers WHERE name = ?", (name,)
-            ).fetchone()
-            if row is None:
-                raise HTTPException(404, f"server {name!r} not found")
-            was_enabled = bool(row["enabled"])
-
-            sets: list[str] = []
-            params: list[Any] = []
-            if body.transport is not None:
-                if body.transport not in VALID_TRANSPORTS:
-                    raise HTTPException(400, f"transport must be one of {sorted(VALID_TRANSPORTS)}")
-                sets.append("transport = ?"); params.append(body.transport)
-            if body.command is not None:
-                sets.append("command = ?"); params.append(body.command)
-            if body.args is not None:
-                sets.append("args_json = ?"); params.append(json.dumps(body.args))
-            if body.env is not None:
-                sets.append("env_json = ?"); params.append(json.dumps(body.env))
-            if body.url is not None:
-                sets.append("url = ?"); params.append(body.url)
-            if body.headers is not None:
-                sets.append("headers_json = ?"); params.append(json.dumps(body.headers))
-            if body.enabled is not None:
-                sets.append("enabled = ?"); params.append(1 if body.enabled else 0)
-            if body.tools_include is not None:
-                sets.append("tools_include_json = ?"); params.append(json.dumps(body.tools_include))
-            if body.tools_exclude is not None:
-                sets.append("tools_exclude_json = ?"); params.append(json.dumps(body.tools_exclude))
-
-            if sets:
-                sets.append("updated_at = strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now')")
-                params.append(name)
-                conn.execute(
-                    f"UPDATE mcp_servers SET {', '.join(sets)} WHERE name = ?",
-                    params,
-                )
-                conn.commit()
-
-            row = conn.execute(
-                "SELECT * FROM mcp_servers WHERE name = ?", (name,)
-            ).fetchone()
-            return row, was_enabled, bool(row["enabled"])
-
-    # Off-loop: SQLite writes can wait on the busy timeout (see create_server).
-    row, was_enabled, is_enabled = await asyncio.to_thread(_update_sync)
+    row, was_enabled, is_enabled = await asyncio.to_thread(
+        update_server_row, name, body.model_dump(exclude_unset=True)
+    )
 
     # Re-register on enable transitions or whenever an enabled server's
     # config changed (cheap to do — closes and re-lists).
@@ -259,22 +196,14 @@ async def update_server(name: str, body: MCPServerUpdate) -> dict:
         if is_enabled:
             await register_server_tools(name)
     except Exception as exc:
-        log.warning("update_server: re-registration for %r failed: %s", name, exc)
+        log.warning("update_server: re-registration for %r failed (%s)", name, type(exc).__name__)
 
-    return _row_to_dict(row)
+    return public_server(row)
 
 
 @router.delete("/api/mcp/servers/{name}", status_code=204)
-def delete_server(name: str) -> None:
-    with get_db() as conn:
-        row = conn.execute(
-            "SELECT name FROM mcp_servers WHERE name = ?", (name,)
-        ).fetchone()
-        if row is None:
-            raise HTTPException(404, f"server {name!r} not found")
-        # FK ON DELETE CASCADE handles agent_mcp_grants.
-        conn.execute("DELETE FROM mcp_servers WHERE name = ?", (name,))
-        conn.commit()
+def delete_server(name: str, expected_updated_at: str | None = None) -> None:
+    delete_server_row(name, expected_updated_at)
     unregister_server_tools(name)
 
 
@@ -289,10 +218,8 @@ async def test_server(name: str) -> dict:
         raise HTTPException(404, f"server {name!r} not found")
     try:
         session = await mcp_connect(config)
-    except MCPProtocolError as exc:
-        return {"ok": False, "error": str(exc)}
-    except Exception as exc:
-        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    except Exception:
+        return {"ok": False, "error": connection_hint(config.transport)}
     try:
         return {
             "ok": True,
@@ -311,10 +238,12 @@ async def list_server_tools(name: str) -> dict:
     try:
         session = await mcp_connect(config)
     except Exception as exc:
-        raise HTTPException(502, f"connect failed: {exc}") from exc
+        raise HTTPException(502, connection_hint(config.transport)) from exc
     try:
         tools = await mcp_list_tools(session)
         return {"tools": tools}
+    except Exception as exc:
+        raise HTTPException(502, "Server did not return a tool list. Test the connection and retry.") from exc
     finally:
         await mcp_close(session)
 

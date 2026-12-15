@@ -107,6 +107,7 @@ def extract_insight(
     """
     from forven.ai import call_ai_sync
     from forven.model_routing import get_auxiliary_routing
+    from forven.model_selection import UnconfiguredRouteError, ensure_enforcement_armed, resolve_route
 
     metrics = backtest_result.get("metrics", backtest_result)
     params = backtest_result.get("params", {})
@@ -131,13 +132,21 @@ def extract_insight(
     )
 
     try:
+        # A CLI or standalone worker may run its first backtest before the
+        # API starts. Unarmed routing would trust a seeded provider by default.
+        ensure_enforcement_armed()
         routing = get_auxiliary_routing("skill_extraction")
-        provider = routing.get("provider", "openai")
-        model = routing.get("model_id")
-        # Execute the configured aux fallback chain; the chokepoint skips any
-        # entry that isn't connected+selected. If nothing is callable, the
-        # except-block below skips this extraction cleanly.
-        route = [(provider, model), *(routing.get("fallbacks") or [])]
+        # A local backtest does not require a provider. Avoid recording a
+        # provider failure when there was no authorized route to begin with.
+        try:
+            route = resolve_route(
+                "aux:skill_extraction", routing.get("provider"), routing.get("model_id"),
+                fallbacks=routing.get("fallbacks") or [],
+            )
+        except UnconfiguredRouteError:
+            log.debug("Optional backtest insights disabled until a model is connected and selected")
+            return None
+        provider, model = route[0]
 
         response = call_ai_sync(
             provider=provider,

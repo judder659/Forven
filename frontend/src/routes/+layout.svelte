@@ -11,7 +11,10 @@
 	import { page } from '$app/stores';
 	import { onMount, onDestroy } from 'svelte';
 	import { get } from 'svelte/store';
-	import { checkHealth, getSettings } from '$lib/api';
+	import { checkHealth } from '$lib/api';
+	import DashboardAccess from '$lib/components/DashboardAccess.svelte';
+	import type { LayoutData } from './$types';
+	import { readSettings, refreshSettings, settingsRevision } from '$lib/settings/read';
 	import { backendConnected } from '$lib/stores';
 	import { bootstrapActiveProcesses } from '$lib/stores/processTracker';
 	import { startHeartbeat, stopHeartbeat } from '$lib/stores/heartbeat';
@@ -37,34 +40,42 @@
 	import SetupWizardModal from '$lib/components/wizard/SetupWizardModal.svelte';
 	import { wizardOpen, openWizard } from '$lib/stores/setupWizard';
 	import SettingsSaveBar from '$lib/components/settings/shell/SettingsSaveBar.svelte';
-	import { dirtyFields, originalValues, pendingValues } from '$lib/settings/dirty';
+	import { originalValues, pendingValues } from '$lib/settings/dirty';
 
+	export let data: LayoutData;
+	let noticesOpen = false;
+	let providerWarning = false;
+	let interruptedRuns = false;
+	$: noticeCount = Number(providerWarning) + Number(interruptedRuns);
+	$: if (!noticeCount) noticesOpen = false;
 	let connectionStatus = 'checking';
 	let pollersActive = false;
 	let wsChannelActive = false;
 	let processesBootstrapped = false;
 	let wizardSettings: Record<string, unknown> | null = null;
-	let prevDirtyCount = 0;
+	let disposed = false;
+	let setupChecked = false;
+	let settingsReadFailed = false;
+	let latestRead = 0;
+	let settingsLoaded: Promise<void> = Promise.resolve();
 
 	async function reloadWizardSettings(): Promise<void> {
+		const id = ++latestRead;
 		try {
-			const s = await getSettings();
+			const s = await readSettings();
+			if (disposed || id !== latestRead) return;
 			wizardSettings = s as unknown as Record<string, unknown>;
+			settingsReadFailed = false;
+			if (!setupChecked && wizardSettings.setup_wizard_completed_at == null) openWizard();
+			setupChecked = true;
 		} catch {
-			// Swallow: wizard falls back to the prior snapshot; next /settings
-			// fetch (e.g. on a later save or reopen) will pick up changes.
+			if (!disposed && id === latestRead) settingsReadFailed = true;
 		}
 	}
 
-	// When the save bar transitions from dirty to clean, the backend now holds
-	// newly-saved values. Refetch so satisfaction (e.g. has_credentials) flips
-	// without requiring a reload.
-	$: {
-		const count = $dirtyFields.size;
-		if (prevDirtyCount > 0 && count === 0) {
-			void reloadWizardSettings();
-		}
-		prevDirtyCount = count;
+	async function refreshWizard(): Promise<void> {
+		refreshSettings();
+		await settingsLoaded;
 	}
 
 	$: saveBarValues = { ...$originalValues, ...$pendingValues };
@@ -77,6 +88,15 @@
 		'/live-trades': 'Live Trades',
 		'/risk': 'Risk',
 		'/lab': 'The Forge',
+		'/backtest/new': 'Manual Backtest',
+		'/lab/backtests': 'Backtest history',
+		'/pipeline': 'Pipeline',
+		'/approval': 'Approvals',
+		'/brain': 'Brain',
+		'/strategy-creator': 'Strategy creator',
+		'/bot-factory': 'Bot Factory',
+		'/bot-factory/arena': 'Bot Arena',
+		'/bot-factory/editor': 'Bot editor',
 		'/agents': 'Agents',
 		'/diagnostics': 'Diagnostics',
 		'/integrations': 'Integrations',
@@ -112,16 +132,17 @@
 		const segments = pathname.split('/').filter(Boolean);
 		if (!segments.length) return 'Dashboard';
 		if (segments.some((segment) => segment.startsWith('['))) return 'Detail';
+		if (segments[0] === 'bot-factory' && segments.length >= 2) return 'Bot details';
 		const leaf = segments[segments.length - 1];
 		if (/^\d+$/.test(leaf)) return `${titleCase(segments[segments.length - 2] ?? 'Detail')} Detail`;
-		if (segments[0] === 'lab' && segments[1] === 'strategy') return 'Strategy Container';
+		if (segments[0] === 'lab' && segments[1] === 'strategy') return 'Strategy details';
 		if (segments[0] === 'tasks' && segments.length >= 2) return 'Run Detail';
 		if (segments[0] === 'integrations') return 'Integrations';
 		return titleCase(leaf);
 	}
 
 	function resolvePageDescription(pathname: string): string {
-		if (pathname.startsWith('/lab/strategy/')) return 'View a single strategy container dossier with lifecycle history and execution records.';
+		if (pathname.startsWith('/lab/strategy/')) return 'Review results, gate decisions, trade history and the next step for a strategy.';
 		if (pathname.startsWith('/tasks/') && pathname !== '/tasks/') return 'Inspect a single agent run with its audit trail, tool calls, and execution data.';
 		if (pathname.startsWith('/integrations')) return 'Connect AI clients to Forven and manage external MCP tool servers for agents.';
 		return DESCRIPTION_OVERRIDES[pathname] ?? 'Forven trading workspace.';
@@ -188,24 +209,27 @@
 		startPollers();
 	}
 
-	$: if (typeof window !== 'undefined') {
-		startWsChannel();
-	}
-
 	let healthRetryTimer: ReturnType<typeof setTimeout> | null = null;
 	let healthRetryAttempts = 0;
 	let healthFailureCount = 0;
 	let lastHealthyAt = 0;
+	let healthSequence = 0;
 
 	async function attemptHealthCheck() {
+		const seq = ++healthSequence;
+		if (healthRetryTimer !== null) clearTimeout(healthRetryTimer);
+		healthRetryTimer = null;
 		try {
 			await checkHealth();
+			if (disposed || seq !== healthSequence) return;
 			backendConnected.set(true);
+			if (settingsReadFailed) refreshSettings();
 			connectionStatus = 'connected';
 			healthRetryAttempts = 0;
 			healthFailureCount = 0;
 			lastHealthyAt = Date.now();
 		} catch {
+			if (disposed || seq !== healthSequence) return;
 			const wsStillConnected = get(forvenWsConnected);
 			healthFailureCount += 1;
 			if (shouldMarkBackendDisconnected({
@@ -234,29 +258,31 @@
 		// On WS reconnect, re-check health and restart pollers
 		connectionStatus = 'checking';
 		attemptHealthCheck();
+		refreshSettings();
 		// The backend may have restarted with switches changed elsewhere.
 		void loadNotificationPrefs();
 		void hydrateBackendNotifications();
 	}
 
 	onMount(() => {
+		if (!data.access?.granted) return;
 		startWsChannel();
 		void loadNotificationPrefs();
 		void hydrateBackendNotifications();
 		startNotificationRouter();
 		attemptHealthCheck();
-		reloadWizardSettings().then(() => {
-			if (wizardSettings?.setup_wizard_completed_at == null) {
-				openWizard();
-			}
+		const unsubscribe = settingsRevision.subscribe(() => {
+			settingsLoaded = reloadWizardSettings();
 		});
 		if (typeof window !== 'undefined') {
 			window.addEventListener('forven:reconnected', handleReconnect);
 			window.addEventListener('keydown', handleGlobalKeydown);
 		}
+		return unsubscribe;
 	});
 
 	onDestroy(() => {
+		disposed = true;
 		stopPollers();
 		stopWsChannel();
 		stopNotificationRouter();
@@ -278,6 +304,9 @@
 	<meta name="description" content={pageDescription} />
 </svelte:head>
 
+{#if !data.access?.granted}
+	<DashboardAccess access={data.access} />
+{:else}
 <!-- When the assistant is open, the app shell pads right by the panel width so
      the page pushes over and stays usable next to the chat (no dimming overlay).
      assistantWidthCss mirrors the panel's resizable width capped at 92vw. -->
@@ -287,10 +316,10 @@
 	style:padding-right={$assistantUI.open && !overlay ? assistantWidthCss : '0px'}
 >
 	{#if compact}
-		<dialog bind:this={menu} class="m-0 h-dvh max-h-none bg-sc-bg text-sc-ink backdrop:bg-black/60">
-			<div class="flex h-full flex-col">
+		<dialog bind:this={menu} aria-label="Workspace menu" class="m-0 h-dvh max-h-none bg-sc-bg text-sc-ink backdrop:bg-black/60">
+			<div class="flex h-full flex-col overflow-hidden">
 				<button class="terminal-button m-2" on:click={() => menu.close()}>Close menu</button>
-				<Sidebar {connectionStatus} onNavigate={() => menu.close()} />
+				<div class="min-h-0 flex-1"><Sidebar {connectionStatus} onNavigate={() => menu.close()} /></div>
 			</div>
 		</dialog>
 	{:else}
@@ -298,27 +327,70 @@
 	{/if}
 
 	<!-- Main Content: z-0 keeps every page z-index, modals included, below the
-	     fixed chrome after it (chat button, toasts, assistant, wizard, save bar).
+	     fixed chrome after it (toasts, assistant, wizard, save bar).
 	     The sidebar has no z-index and comes first, so page overlays cover it. -->
 	<main class="flex-1 min-w-0 bg-sc-bg flex flex-col relative z-0">
 		<div class="shrink-0" bind:clientHeight={toolbarHeight}>
 			<div class="max-h-[25dvh] overflow-auto">
-				{#if compact}
-					<div class="flex shrink-0 items-center gap-3 border-b border-sc-line px-3 py-1">
-						<button aria-haspopup="dialog" class="terminal-button" on:click={() => menu.showModal()}>☰ Menu</button>
-						<span class="text-sm font-semibold">{pageTitle}</span>
+				{#if settingsReadFailed}
+					<div role="alert" class="flex flex-wrap items-center gap-2 px-3 py-2 text-xs text-amber-300">
+						<span>Setup and exchange status are unavailable. Check your connection before trading.</span>
+						<button type="button" class="terminal-button" on:click={refreshWizard}>Retry setup</button>
 					</div>
 				{/if}
-				<RiskDisclaimerBanner armed={typeof wizardSettings?.mainnet_armed === 'boolean' ? wizardSettings.mainnet_armed : null} />
+				<RiskDisclaimerBanner armed={!settingsReadFailed && typeof wizardSettings?.mainnet_armed === 'boolean' ? wizardSettings.mainnet_armed : null} />
 				<UpdateBanner />
 				{#if ['/', '/agents', '/brain'].includes($page.url.pathname) && $page.url.searchParams.get('tab') !== 'providers'}
 					<AgentProviderBanner />
 				{/if}
 				<ThroughputSuggestionBanner />
-				<ConnectionHealthBanner />
-				<LaunchBanner />
+				<div class="grid xl:grid-cols-[repeat(auto-fit,minmax(min(100%,425px),1fr))]">
+					<ConnectionHealthBanner expanded={noticesOpen} bind:showWarning={providerWarning} />
+					<LaunchBanner expanded={noticesOpen} bind:visible={interruptedRuns} />
+				</div>
 			</div>
-			<GlobalControlStrip />
+			<GlobalControlStrip>
+				<svelte:fragment slot="navigation">
+					{#if compact}
+						<button aria-haspopup="dialog" class="text-sm text-sc-ink2" on:click={() => menu.showModal()}>☰ Menu</button>
+					{/if}
+				</svelte:fragment>
+				<svelte:fragment slot="notices">
+					{#if noticeCount}
+						<button type="button" aria-expanded={noticesOpen} on:click={() => (noticesOpen = !noticesOpen)}
+							class="inline-flex items-center gap-1.5 py-1 text-[13px] text-amber-200 hover:underline"
+							title={[providerWarning && 'AI provider degraded', interruptedRuns && 'Interrupted runs'].filter(Boolean).join(' · ')}>
+							Notices ({noticeCount})
+						</button>
+					{/if}
+				</svelte:fragment>
+				<button
+					on:click={toggleAssistant}
+					class:hidden={overlay}
+					class="relative flex h-7 w-7 items-center justify-center rounded-md border border-sc-line2 text-sc-accent hover:bg-sc-raise"
+					aria-label={$assistantUI.open ? 'Close Forven Helper' : 'Open Forven Helper'}
+					title={$assistantUI.open ? 'Close Forven Helper (Ctrl+/)' : 'Open Forven Helper (Ctrl+/)'}
+				>
+					{#if $assistantUI.open}
+						<svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+							<path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
+						</svg>
+					{:else}
+						<svg xmlns="http://www.w3.org/2000/svg" class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+							<path stroke-linecap="round" stroke-linejoin="round" d="M8 10h.01M12 10h.01M16 10h.01M9 16H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-5l-5 5v-5z" />
+						</svg>
+					{/if}
+
+					{#if !$assistantUI.open && $chatUnreadCount > 0}
+						<span
+							class="absolute -top-1 -right-1 min-w-[1.25rem] h-5 px-1 bg-red-500 text-[10px] font-bold text-sc-ink flex items-center justify-center"
+							aria-label={`${$chatUnreadCount} unread chat replies`}
+						>
+							{unreadChatCountLabel}
+						</span>
+					{/if}
+				</button>
+			</GlobalControlStrip>
 		</div>
 		<div class="flex-1 min-h-0 overflow-auto">
 			<slot />
@@ -326,42 +398,13 @@
 	</main>
 </div>
 
-<!-- Floating Chat Button: slides left of the panel when it's open so it stays a toggle. -->
-<button
-	on:click={toggleAssistant}
-	class:hidden={overlay} class="rounded-md fixed z-50 w-14 h-14 border border-sc-line2 bg-sc-bg text-sc-ink hover:bg-sc-ink hover:text-black flex items-center justify-center relative shadow-lg"
-	style="position: fixed; bottom: 1.5rem; left: auto; top: auto; transition: right 200ms ease, background-color 150ms ease, color 150ms ease;"
-	style:right={$assistantUI.open ? `calc(1.5rem + ${assistantWidthCss})` : '1.5rem'}
-	aria-label={$assistantUI.open ? 'Close Forven Helper' : 'Open Forven Helper'}
-	title={$assistantUI.open ? 'Close Forven Helper (Ctrl+/)' : 'Open Forven Helper (Ctrl+/)'}
->
-	{#if $assistantUI.open}
-		<svg xmlns="http://www.w3.org/2000/svg" class="w-6 h-6" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
-			<path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
-		</svg>
-	{:else}
-		<svg xmlns="http://www.w3.org/2000/svg" class="w-6 h-6" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
-			<path stroke-linecap="round" stroke-linejoin="round" d="M8 10h.01M12 10h.01M16 10h.01M9 16H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-5l-5 5v-5z" />
-		</svg>
-	{/if}
-
-	{#if !$assistantUI.open && $chatUnreadCount > 0}
-		<span
-			class="absolute -top-1 -right-1 min-w-[1.25rem] h-5 px-1 bg-red-500 text-[10px] font-bold text-sc-ink flex items-center justify-center"
-			aria-label={`${$chatUnreadCount} unread chat replies`}
-		>
-			{unreadChatCountLabel}
-		</span>
-	{/if}
-</button>
-
 <AIChatPanel topInset={overlay ? toolbarHeight : 0} />
 
 <WhatsNewPanel />
 <AfterUpdateCard />
 
 {#if wizardSettings && $wizardOpen}
-	<SetupWizardModal settings={wizardSettings} onSettingsUpdated={reloadWizardSettings} />
+	<SetupWizardModal settings={wizardSettings} onSettingsUpdated={refreshWizard} />
 {/if}
 
 <!--
@@ -372,3 +415,4 @@
 <div class="relative z-[110]">
 	<SettingsSaveBar currentValues={saveBarValues} />
 </div>
+{/if}

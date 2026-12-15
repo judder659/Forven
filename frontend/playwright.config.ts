@@ -1,5 +1,6 @@
 import { defineConfig } from 'playwright/test';
-import { mkdtempSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,15 +19,23 @@ const backendOrigin = `http://127.0.0.1:${backendPort}`;
 // Exercise FastAPI's actual packaged mount, including direct deep links.
 const baseURL = packaged ? backendOrigin : 'http://127.0.0.1:4173';
 const e2eHome = mkdtempSync(join(tmpdir(), 'forven-e2e-home-'));
+const protectedHome = join(e2eHome, 'protected');
+const protectedOrigin = 'http://127.0.0.1:8018';
+// Independent disposable credentials per process tree. Never read real operator keys.
+const testKey = process.env.FORVEN_E2E_TEST_KEY ??= randomBytes(24).toString('base64url');
+const testOperator = process.env.FORVEN_E2E_TEST_OPERATOR ??= randomBytes(24).toString('base64url');
+// Only remove the unique directory created by this process, after the test
+// web servers have stopped. Never take a cleanup path from the environment.
+process.once('exit', () => rmSync(e2eHome, { recursive: true, force: true, maxRetries: 3 }));
 
 export default defineConfig({
 	testDir: './e2e',
 	fullyParallel: false,
-	retries: process.env.CI ? 1 : 0,
+	retries: 0,
 	timeout: 30_000,
 	use: {
 		baseURL,
-		trace: 'on-first-retry',
+		trace: 'retain-on-failure',
 	},
 	projects: [
 		{
@@ -35,6 +44,20 @@ export default defineConfig({
 				browserName: 'chromium',
 			},
 		},
+		{
+			// This journey completes setup and installs candles. Run after
+			// the untouched-profile checks so their starting state is stable.
+			name: 'first-run',
+			testDir: './journeys',
+			dependencies: ['chromium'],
+			workers: 1,
+			use: { browserName: 'chromium' },
+		},
+		...(packaged ? [{
+			name: 'protected',
+			testDir: './guarded',
+			use: { browserName: 'chromium' as const, baseURL: protectedOrigin, trace: 'off' as const },
+		}] : []),
 	],
 	webServer: [
 		{
@@ -48,13 +71,44 @@ export default defineConfig({
 				FORVEN_FRONTEND_DIR: packaged ? build : '',
 				FORVEN_CORS_ORIGINS: baseURL,
 				FORVEN_HOME: e2eHome,
+				HOME: e2eHome,
+				USERPROFILE: e2eHome,
+				FORVEN_BIND_HOST: '127.0.0.1',
+				FORVEN_AUTH_REQUIRED: '0',
+				FORVEN_API_KEY: '',
+				FORVEN_OPERATOR_KEY: '',
+				// Exercise the real defaults, even from an operator shell.
+				FORVEN_EXECUTION_MODE: '',
+				FORVEN_ENV: '',
+				FORVEN_PROPR_ENABLED: '0',
+				GIT_ALLOW_PROTOCOL: 'file',
+				FORVEN_DATA_DIR: join(e2eHome, 'data', 'ohlcv'),
+				FORVEN_REPO_RESULTS_DIR: join(e2eHome, 'results'),
+				FORVEN_DEFAULT_SEED_DATA: '',
+				FORVEN_ALLOW_MAINNET: '0',
 				FORVEN_API_CONTROL_PLANE_ONLY: '1',
 			},
 		},
-		...(packaged ? [] : [{
+		...(packaged ? [{
+			command: 'python -m forven.api',
+			cwd: '..',
+			url: `${protectedOrigin}/health`,
+			reuseExistingServer: false,
+			timeout: 180_000,
+			env: {
+				FORVEN_PORT: '8018', FORVEN_FRONTEND_DIR: build,
+				FORVEN_CORS_ORIGINS: protectedOrigin, FORVEN_BIND_HOST: '127.0.0.1',
+				HOME: protectedHome, USERPROFILE: protectedHome, FORVEN_HOME: protectedHome,
+				FORVEN_DATA_DIR: join(protectedHome, 'data', 'ohlcv'),
+				FORVEN_REPO_RESULTS_DIR: join(protectedHome, 'results'),
+				FORVEN_API_CONTROL_PLANE_ONLY: '1', FORVEN_DEFAULT_SEED_DATA: '',
+				FORVEN_EXECUTION_MODE: 'paper', FORVEN_ALLOW_MAINNET: '0', GIT_ALLOW_PROTOCOL: 'file',
+				FORVEN_AUTH_REQUIRED: '1', FORVEN_API_KEY: testKey, FORVEN_OPERATOR_KEY: testOperator,
+			},
+		}] : [{
 			command: 'npm run dev -- --host 127.0.0.1 --port 4173 --strictPort',
 			url: `${baseURL}/`,
-			reuseExistingServer: !process.env.CI,
+			reuseExistingServer: false,
 			timeout: 120_000,
 			env: {
 				FORVEN_API_ORIGIN: backendOrigin,

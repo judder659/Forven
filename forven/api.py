@@ -10,6 +10,7 @@ import sys
 import threading
 from collections.abc import Awaitable, Callable
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
@@ -23,6 +24,8 @@ from forven.api_security import (
     get_allowed_cors_origins,
     is_cross_site_state_change,
 )
+from forven.api_validation import position_caps_error, request_validation_error
+from forven.position_caps import PositionCapsUnavailable
 from forven.async_utils import spawn
 from forven.correlation import CorrelationIdMiddleware, RequestIdLogFilter
 from forven.rate_limiting import install_rate_limiter
@@ -140,13 +143,20 @@ def _env_float(name: str, default: float, *, minimum: float = 0.0, maximum: floa
 # The runtime loop helpers live in forven.runtime_stack so the separate runtime
 # process (forven.runtime_host) runs the identical stack; re-exported here.
 from forven.runtime_stack import (  # noqa: E402
-    spawn_supervised_runtime_thread as _spawn_supervised_runtime_thread,
     supervise_background_loop as _supervise_background_loop,
 )
 
 
 def _spawn_supervised_loop(name: str, factory: Callable[[], Awaitable[object]]) -> asyncio.Task:
-    return spawn(_supervise_background_loop(name, factory), name=name)
+    coroutine = _supervise_background_loop(name, factory)
+    try:
+        return spawn(coroutine, name=name)
+    except BaseException:
+        coroutine.close()
+        raise
+
+
+_RUNTIME_LOCK_RETRY_SECONDS = 30.0
 
 
 _zombie_reaper_started = False
@@ -237,6 +247,29 @@ def _configure_runtime_logging() -> None:
         sys.stderr.write(f"WARNING: runtime logging setup failed: {exc}\n")
 
 
+def _initialize_local_storage() -> None:
+    """Verify the migration prerequisite before any recovery, jobs or listeners."""
+    from forven.control_plane.credentials import protect_legacy_settings
+    from forven.db import init_runtime_db
+
+    try:
+        init_runtime_db(worker=True)
+    except Exception as exc:
+        raise RuntimeError(
+            "Database initialization failed. Check storage space, file permissions and "
+            "the migration log before restarting Forven."
+        ) from exc
+
+    try:
+        if protect_legacy_settings():
+            log.warning(
+                "Protected legacy credentials in the local settings store. "
+                "Review prior backups and rotate affected credentials in Settings."
+            )
+    except HTTPException as exc:
+        log.warning("Credential upgrade did not complete. %s", exc.detail)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     # Configure logging FIRST so every subsequent startup step, the scheduler
@@ -271,6 +304,8 @@ async def lifespan(_app: FastAPI):
     except Exception:
         log.exception("Dependency preflight check failed (continuing).")
 
+    _control_only = _env_bool("FORVEN_API_CONTROL_PLANE_ONLY", False)
+    _loop_watchdog_task: asyncio.Task | None = None
     _bot_monitor_task: asyncio.Task | None = None
     _scheduler_task: asyncio.Task | None = None
     _agent_worker_task: asyncio.Task | None = None
@@ -278,6 +313,7 @@ async def lifespan(_app: FastAPI):
     _daemon_task: asyncio.Task | None = None
     _runtime_threads: list[threading.Thread] = []
     _api_runtime_lock_held = False
+    _runtime_thread_mode = _env_bool("FORVEN_API_RUNTIME_THREAD_MODE", True)
     _runtime_supervisor = None
 
     assert_auth_keys_configured()
@@ -296,43 +332,7 @@ async def lifespan(_app: FastAPI):
     except Exception:
         log.exception("OHLCV seed bootstrap failed (continuing without seed).")
 
-    # Initialize database schema FIRST. Every downstream startup step
-    # (template seeding, bot recovery, kv writes, agent seeding) reads or
-    # writes SQLite, so schema must exist before any of them run.
-    try:
-        from forven.db import init_db
-        init_db()
-    except Exception:
-        log.exception("Database schema init failed at startup.")
-
-    try:
-        from forven.gauntlet.engine import recover_stale_running_steps
-
-        recovered_gauntlet = recover_stale_running_steps(stale_after_minutes=1, refund_restart_attempt=True)
-        if recovered_gauntlet.get("blocked_runtime"):
-            log.info("Recovered %d stale gauntlet workflow step(s).", recovered_gauntlet["blocked_runtime"])
-    except Exception:
-        log.exception("Gauntlet workflow recovery failed at startup.")
-
-    # Auto-resume tasks that were interrupted by the last shutdown (Tauri
-    # close->reopen). The shutdown hook flags them 'interrupted'; without this
-    # they sat until a manual diagnostics call, silently dropping in-flight work
-    # across every restart. Only checkpointed/idempotent tasks are re-queued.
-    try:
-        from forven.lifecycle import resume_interrupted_tasks_on_startup
-
-        resumed = resume_interrupted_tasks_on_startup()
-        if resumed:
-            log.info("Re-queued %d interrupted task(s) for resume at startup.", resumed)
-    except Exception:
-        log.exception("Interrupted-task resume failed at startup.")
-
-    # Seed core Forven agents (brain, quant-researcher, simulation-agent,
-    # risk-manager, execution-trader, full-stack-engineer,
-    # strategy-developer). This used to run only when
-    # the Discord bot connected, which left a fresh install with an empty
-    # `agents` table and every PATCH /api/agents/*/model returning 404.
-    # Running it here makes the Agent Hub usable without Discord.
+    await asyncio.to_thread(_initialize_local_storage)
 
     # Spend-safety: seed the in-app "connected providers" set from existing
     # credential profiles (so upgrades keep working without re-connecting) and
@@ -347,8 +347,48 @@ async def lifespan(_app: FastAPI):
         migrate_connected_from_profiles()
         enable_enforcement()
         log.info("Model-selection enforcement enabled (fail-closed routing).")
+    except Exception as exc:
+        raise RuntimeError(
+            "Unable to enforce model selection. Check storage permissions and restart Forven."
+        ) from exc
+
+    if not _control_only:
+        # The child process is started asynchronously, potentially after a
+        # second API worker has begun serving. Neither a recovered live bot
+        # nor an operator request may inherit the last session's admission.
+        from forven.daemon import mark_boot_recovery_pending
+
+        try:
+            mark_boot_recovery_pending()
+        except Exception as exc:
+            raise RuntimeError(
+                "Could not secure startup recovery. Check the database and restart Forven."
+            ) from exc
+
+    try:
+        from forven.gauntlet.engine import recover_stale_running_steps
+
+        recovered_gauntlet = recover_stale_running_steps(stale_after_minutes=1, refund_restart_attempt=True)
+        if recovered_gauntlet.get("blocked_runtime"):
+            log.info("Recovered %d stale gauntlet workflow step(s).", recovered_gauntlet["blocked_runtime"])
     except Exception:
-        log.exception("Failed to initialize model-selection enforcement.")
+        log.exception("Gauntlet workflow recovery failed at startup.")
+
+    try:
+        from forven.bot_factory.replay_service import recover_interrupted_replays
+
+        interrupted_replays = await asyncio.to_thread(recover_interrupted_replays)
+        if interrupted_replays:
+            log.info("Recovered %d interrupted bot replay(s).", interrupted_replays)
+    except Exception:
+        log.exception("Bot replay recovery failed at startup.")
+
+    # Seed core Forven agents (brain, quant-researcher, simulation-agent,
+    # risk-manager, execution-trader, full-stack-engineer,
+    # strategy-developer). This used to run only when
+    # the Discord bot connected, which left a fresh install with an empty
+    # `agents` table and every PATCH /api/agents/*/model returning 404.
+    # Running it here makes the Agent Hub usable without Discord.
 
     # Seed the workspace identity files on the API-owned runtime. The only other
     # caller (the Discord bot's _bootstrap) is skipped in gateway-only mode,
@@ -368,15 +408,6 @@ async def lifespan(_app: FastAPI):
     except Exception:
         log.exception("Core agent seeding failed at startup.")
 
-    # Clear any stale simulation locks that might have persisted from a crash
-    try:
-        from forven.db import kv_set
-        kv_set("forven:simulation:active", False)
-        kv_set("simulation_state", {"active": False, "phase": "idle"})
-        log.info("Cleared stale simulation locks on startup.")
-    except Exception:
-        pass
-
     if not regime_lab_enabled():
         try:
             summary = quiesce_regime_lab()
@@ -393,19 +424,20 @@ async def lifespan(_app: FastAPI):
     except Exception:
         log.exception("Failed to seed bot templates.")
 
-    # Recover bots that were running before a crash/restart
-    try:
-        from forven.bot_factory.manager import BotManager
-        result = BotManager.get_instance().recover_bots()
-        if result.get("recovered"):
-            log.info("Recovered %d bot(s) after restart.", result["recovered"])
-    except Exception:
-        log.exception("Failed to recover bots on startup.")
-    try:
-        from forven.bot_factory.manager import warm_bot_sandbox
-        warm_bot_sandbox()
-    except Exception:
-        log.exception("Failed to warm the bot sandbox.")
+    if not _control_only:
+        # Recover bots that were running before a crash/restart
+        try:
+            from forven.bot_factory.manager import BotManager
+            result = BotManager.get_instance().recover_bots()
+            if result.get("recovered"):
+                log.info("Recovered %d bot(s) after restart.", result["recovered"])
+        except Exception:
+            log.exception("Failed to recover bots on startup.")
+        try:
+            from forven.bot_factory.manager import warm_bot_sandbox
+            warm_bot_sandbox()
+        except Exception:
+            log.exception("Failed to warm the bot sandbox.")
 
     # Phase 4: register MCP server tools (each server's tools become
     # available to granted agents via tool_registry). Per-server failures
@@ -431,12 +463,13 @@ async def lifespan(_app: FastAPI):
     except Exception:
         log.exception("Failed to start event-loop lag watchdog.")
 
-    # Start bot heartbeat monitor as background task
-    try:
-        from forven.bot_factory.manager import BotManager
-        _bot_monitor_task = spawn(BotManager.get_instance().monitor_bots(), name="bot-monitor")
-    except Exception:
-        log.exception("Failed to start bot monitor.")
+    if not _control_only:
+        # Start bot heartbeat monitor as background task
+        try:
+            from forven.bot_factory.manager import BotManager
+            _bot_monitor_task = spawn(BotManager.get_instance().monitor_bots(), name="bot-monitor")
+        except Exception:
+            log.exception("Failed to start bot monitor.")
 
     # Run critical background loops from the API process as a fallback when the
     # Discord bot runtime is unavailable. A file lock ensures only one API
@@ -451,52 +484,18 @@ async def lifespan(_app: FastAPI):
         # startup branch so the deferred-acquisition retry thread below can start
         # the identical stack when the lock frees late.
         nonlocal _scheduler_task, _agent_worker_task, _brain_worker_task, _daemon_task
-        if _env_bool("FORVEN_API_RUNTIME_THREAD_MODE", True):
+        if _runtime_thread_mode:
             from forven.runtime_stack import start_runtime_threads
 
             _runtime_threads.extend(start_runtime_threads(where="API"))
             return
-        from forven.scheduler import reset_scheduler_job_locks, run_scheduler_loop
+        from forven.runtime_stack import prepare_runtime
+        from forven.scheduler import run_scheduler_loop
 
-        recovered_job_locks = reset_scheduler_job_locks()
-        if recovered_job_locks:
-            log.info("API runtime worker cleared %d inherited scheduler job lock(s) at startup", recovered_job_locks)
-
+        prepare_runtime()
         agent_concurrency = _env_int("FORVEN_HEADLESS_AGENT_CONCURRENCY", 3, minimum=1, maximum=8)
         brain_limit = _env_int("FORVEN_HEADLESS_BRAIN_LIMIT", 2, minimum=1, maximum=8)
-        runtime_thread_mode = _env_bool("FORVEN_API_RUNTIME_THREAD_MODE", True)
-        runtime_start_delay = _env_float("FORVEN_API_RUNTIME_START_DELAY_SECONDS", 5.0, minimum=0.0, maximum=60.0)
-        # BOOT-1: close the startup-recovery gate BEFORE the scheduler/scanner thread
-        # can run a live execution scan, so a stale recovery_active=False persisted by
-        # a cleanly-exited prior run can't let a live entry through during the boot
-        # window before the daemon's boot reconcile re-verifies the exchange.
         try:
-            from forven.daemon import mark_boot_recovery_pending
-            mark_boot_recovery_pending()
-        except Exception:
-            log.warning("Could not stamp boot recovery gate", exc_info=True)
-        if runtime_thread_mode:
-            _runtime_threads.extend(
-                [
-                    _spawn_supervised_runtime_thread(
-                        "scheduler-loop",
-                        lambda: run_scheduler_loop(interval_seconds=30),
-                        initial_delay_seconds=runtime_start_delay,
-                    ),
-                    _spawn_supervised_runtime_thread(
-                        "headless-agent-loop",
-                        lambda: run_headless_agent_loop(poll_seconds=5.0, concurrency=agent_concurrency),
-                        initial_delay_seconds=runtime_start_delay,
-                        cpu_tier="agents",
-                    ),
-                    _spawn_supervised_runtime_thread(
-                        "headless-brain-loop",
-                        lambda: run_headless_brain_loop(poll_seconds=20.0, limit=brain_limit),
-                        initial_delay_seconds=runtime_start_delay,
-                    ),
-                ]
-            )
-        else:
             _scheduler_task = _spawn_supervised_loop(
                 "scheduler-loop",
                 lambda: run_scheduler_loop(interval_seconds=30),
@@ -509,84 +508,67 @@ async def lifespan(_app: FastAPI):
                 "headless-brain-loop",
                 lambda: run_headless_brain_loop(poll_seconds=20.0, limit=brain_limit),
             )
+        except BaseException:
+            # Task creation is synchronous on the owning event loop. Revoke
+            # partial work before yielding or handing off the process lock.
+            for task in (_scheduler_task, _agent_worker_task, _brain_worker_task):
+                if task is not None:
+                    task.cancel()
+            raise
 
-        # Host the data/risk daemon in-process so a Discord-less install
-        # (Tauri shell only spawns `python -m forven.api`) still drives the
-        # market feed, price ticks, and daemon_state heartbeat. The daemon
-        # holds its own file lock so an external `forven daemon start` wins
-        # if it's already running.
         try:
             from forven.daemon import run_in_loop as run_daemon_in_loop
-            if runtime_thread_mode:
-                _runtime_threads.append(
-                    _spawn_supervised_runtime_thread(
-                        "daemon-loop",
-                        run_daemon_in_loop,
-                        initial_delay_seconds=runtime_start_delay,
-                    )
-                )
-            else:
-                _daemon_task = spawn(run_daemon_in_loop(), name="daemon-loop")
-            log.info(
-                "API runtime worker started: scheduler + headless agent loop "
-                "(concurrency=%d) + headless brain loop (limit=%d) + data/risk daemon "
-                "(thread_mode=%s, start_delay=%.1fs)",
-                agent_concurrency,
-                brain_limit,
-                runtime_thread_mode,
-                runtime_start_delay,
-            )
+
+            _daemon_task = _spawn_supervised_loop("daemon-loop", run_daemon_in_loop)
         except Exception:
-            log.exception("Failed to start in-process daemon loop.")
-            # BOOT-1: no daemon will run its boot reconcile in this process, so
-            # release the startup-recovery gate we stamped above (else paper trading
-            # is wedged forever). Live still fails closed on missing real equity.
+            log.exception("Failed to start the in-process daemon loop.")
             try:
                 from forven.daemon import clear_boot_recovery_pending
+
                 clear_boot_recovery_pending("daemon_unavailable")
             except Exception:
-                log.warning("Could not release boot recovery gate after daemon-start failure", exc_info=True)
-            log.info(
-                "API runtime worker started: scheduler + headless agent loop "
-                "(concurrency=%d) + headless brain loop (limit=%d) (daemon unavailable, thread_mode=%s, start_delay=%.1fs)",
-                agent_concurrency,
-                brain_limit,
-                runtime_thread_mode,
-                runtime_start_delay,
-            )
+                log.warning("Could not release the paper recovery gate after daemon-start failure", exc_info=True)
 
     _runtime_lock_retry_stop = threading.Event()
+    _runtime_retry: threading.Thread | None = None
+    _runtime_retry_task: asyncio.Task | None = None
 
-    def _spawn_runtime_lock_retry_thread() -> None:
-        # The lock holder may be a zombie backend stuck in interpreter teardown
-        # (see _spawn_zombie_reaper): its listener is gone but its file locks are
-        # not. Once the reaper or the supervisor kills it the lock frees — but
-        # startup has already passed, and without this retry the replacement
-        # backend would serve a healthy-looking API forever with NO background
-        # loops (no scheduler, no gauntlet advancer, no data/risk daemon).
-        def _retry() -> None:
-            nonlocal _api_runtime_lock_held
-            while not _runtime_lock_retry_stop.wait(30.0):
-                if not acquire_runtime_worker_lock():
-                    continue
-                if _runtime_lock_retry_stop.is_set():
-                    release_runtime_worker_lock()
-                    return
-                _api_runtime_lock_held = True
-                try:
-                    _start_runtime_workers()
-                    log.warning(
-                        "Runtime worker lock acquired after startup; background "
-                        "loops are now running in this process."
-                    )
-                except Exception:
-                    log.exception("Deferred runtime worker start failed.")
+    def _try_runtime_handoff() -> bool:
+        nonlocal _api_runtime_lock_held
+        try:
+            if not acquire_runtime_worker_lock():
+                return False
+        except (OSError, RuntimeError):
+            log.exception("Could not check runtime ownership. Retrying in 30 seconds.")
+            return False
+        if _runtime_lock_retry_stop.is_set():
+            release_runtime_worker_lock()
+            return True
+        _api_runtime_lock_held = True
+        try:
+            _start_runtime_workers()
+        except Exception:
+            log.exception("Deferred runtime worker start failed. Retrying in 30 seconds.")
+            release_runtime_worker_lock()
+            _api_runtime_lock_held = False
+            return False
+        log.info("Acquired runtime ownership after startup. Background loops are now running.")
+        return True
+
+    def _retry_on_thread() -> None:
+        while not _runtime_lock_retry_stop.wait(_RUNTIME_LOCK_RETRY_SECONDS):
+            if _try_runtime_handoff():
                 return
 
-        threading.Thread(target=_retry, name="forven-runtime-lock-retry", daemon=True).start()
+    async def _retry_on_event_loop() -> None:
+        # Async workers must be created on the API event loop itself.
+        while not _runtime_lock_retry_stop.is_set():
+            await asyncio.sleep(_RUNTIME_LOCK_RETRY_SECONDS)
+            if _runtime_lock_retry_stop.is_set() or _try_runtime_handoff():
+                return
 
     try:
-        if _env_bool("FORVEN_API_CONTROL_PLANE_ONLY", False):
+        if _control_only:
             log.info(
                 "FORVEN_API_CONTROL_PLANE_ONLY=1: skipping in-process runtime "
                 "workers (scheduler/agent/brain/daemon loops)"
@@ -605,10 +587,17 @@ async def lifespan(_app: FastAPI):
                 "background loops — retrying every 30s in case the owner is a "
                 "dying process."
             )
-            if _env_bool("FORVEN_API_RUNTIME_THREAD_MODE", True):
-                _spawn_runtime_lock_retry_thread()
+            if _runtime_thread_mode:
+                _runtime_retry = threading.Thread(target=_retry_on_thread, name="forven-runtime-lock-retry", daemon=True)
+                _runtime_retry.start()
+            else:
+                _runtime_retry_task = spawn(_retry_on_event_loop(), name="runtime-lock-retry")
     except Exception:
-        log.exception("Failed to start API runtime worker.")
+        if _api_runtime_lock_held:
+            release_runtime_worker_lock()
+        await stop_background_task(_bot_monitor_task)
+        await stop_background_task(_loop_watchdog_task)
+        raise
 
     # Start unified health monitor
     _health_monitor = None
@@ -634,70 +623,64 @@ async def lifespan(_app: FastAPI):
         except Exception:
             pass
 
-    yield
+    try:
+        yield
+    finally:
+        # Stop the deferred runtime-lock retry so it can't grab the lock while
+        # we are tearing down.
+        _runtime_lock_retry_stop.set()
+        await stop_background_task(_runtime_retry_task)
+        if _runtime_retry is not None:
+            await asyncio.to_thread(_runtime_retry.join)
 
-    # Stop the deferred runtime-lock retry so it can't grab the lock while
-    # we are tearing down.
-    _runtime_lock_retry_stop.set()
-
-    # Ask the runtime process to stop (it finishes its daemon shutdown and
-    # marks its in-flight agent tasks interrupted), waiting a bounded time.
-    if _runtime_supervisor is not None:
         try:
-            await asyncio.to_thread(_runtime_supervisor.stop)
+            from forven.bot_factory.replay_service import shutdown_replays
+
+            await shutdown_replays()
         except Exception:
-            log.exception("Runtime process shutdown failed")
+            log.exception("Bot replay shutdown failed.")
 
-    # Signal the in-process daemon loop to exit so _price_consumer /
-    # async_market_loop break out of their `while not shutdown.is_set()` waits
-    # before we cancel the task. Without this the cancel races with in-flight
-    # HyperLiquid awaits and can print noisy CancelledError tracebacks.
-    try:
-        from forven.runtime_stack import STOPPING as _runtime_stopping
+        # Ask the runtime process to stop (it finishes its daemon shutdown and
+        # marks its in-flight agent tasks interrupted), waiting a bounded time.
+        if _runtime_supervisor is not None:
+            try:
+                await asyncio.to_thread(_runtime_supervisor.stop)
+            except Exception:
+                log.exception("Runtime process shutdown failed")
 
-        _runtime_stopping.set()  # in-process runtime loops must not restart now
-    except Exception:
-        pass
-    try:
-        from forven.daemon import shutdown as _daemon_shutdown_event
-        _daemon_shutdown_event.set()
-    except Exception:
-        pass
-    await stop_background_task(_daemon_task)
+        if _api_runtime_lock_held:
+            from forven import runtime_stack
+            from forven.daemon import shutdown as _daemon_shutdown_event
 
-    await stop_background_task(_brain_worker_task)
-    await stop_background_task(_agent_worker_task)
-    await stop_background_task(_scheduler_task)
-    if _runtime_threads:
-        log.info("API runtime thread mode shutdown requested for %d thread(s)", len(_runtime_threads))
-    if _api_runtime_lock_held:
-        release_runtime_worker_lock()
+            try:
+                runtime_stack.STOPPING.set()
+                if _daemon_task is not None:
+                    _daemon_shutdown_event.set()
+                await stop_background_task(_daemon_task)
+                await stop_background_task(_brain_worker_task)
+                await stop_background_task(_agent_worker_task)
+                await stop_background_task(_scheduler_task)
+            finally:
+                await asyncio.to_thread(
+                    runtime_stack.finish_runtime_shutdown, _runtime_threads, release_runtime_worker_lock,
+                )
 
-    # Graceful shutdown: any agent task that was still ``running`` when the
-    # process exited gets flagged ``interrupted`` so the next app open can
-    # offer to resume it (T08 task_progress). Must run AFTER the workers
-    # stop so we don't race a worker that is mid-commit.
-    try:
-        from forven.lifecycle import mark_in_flight_tasks_interrupted
-        mark_in_flight_tasks_interrupted()
-    except Exception:
-        log.exception("mark_in_flight_tasks_interrupted hook failed")
+        await stop_background_task(_loop_watchdog_task)
+        # Shutdown: stop health monitor
+        if _health_monitor is not None:
+            try:
+                await _health_monitor.stop()
+            except Exception:
+                pass
 
-    # Shutdown: stop health monitor
-    if _health_monitor is not None:
+        await stop_background_task(_bot_monitor_task)
+
+        # Shutdown: stop all running bots
         try:
-            await _health_monitor.stop()
+            from forven.bot_factory.manager import BotManager
+            BotManager.get_instance().shutdown_all()
         except Exception:
             pass
-
-    await stop_background_task(_bot_monitor_task)
-
-    # Shutdown: stop all running bots
-    try:
-        from forven.bot_factory.manager import BotManager
-        BotManager.get_instance().shutdown_all()
-    except Exception:
-        pass
 
 
 app = FastAPI(
@@ -707,6 +690,8 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+app.add_exception_handler(RequestValidationError, request_validation_error)
+app.add_exception_handler(PositionCapsUnavailable, position_caps_error)
 app.add_middleware(ForvenV1CompatMiddleware)
 app.add_middleware(ApiKeyMiddleware)
 # Drive-by CSRF guard: reject cross-site state-changing requests. The local API

@@ -10,7 +10,7 @@ test.beforeEach(async ({page, request}) => {
 });
 
 test('desk never manufactures clearance or a network on outage', async ({page}) => {
-	await page.route(/\/api\/(dashboard|risk|system\/heartbeat)$/, r => r.fulfill({status:503,json:{detail:'offline'}}));
+	await page.route(/\/api\/(dashboard|risk|system\/heartbeat)(?:\?.*)?$/, r => r.fulfill({status:503,json:{detail:'offline'}}));
 	await page.goto('/live-trades');
 	const status=page.getByTestId('desk-status');
 	await expect(status).toBeVisible();
@@ -192,9 +192,10 @@ test('operations deep links, standalone board and shared Forge explanation',asyn
 	await page.getByText('How each strategy moves through the pipeline').click();
 	await expect.poll(()=>calls.filter(url=>url.endsWith('/pipeline/explain')).length).toBe(1);
 	await expect.poll(()=>calls.filter(url=>url.endsWith('/lab/now-working')).length).toBe(1);
+	await page.locator('aside summary').filter({ hasText: 'System' }).click();
 	await page.locator('aside a[href="/pipeline?tab=pipeline"]').click();
 	await expect(page.getByText('Active Processes',{exact:true})).toBeVisible();
-	await page.locator('aside a[href="/pipeline?tab=code-review"]').click();
+	await page.getByRole('button', {name: 'Code Review', exact: true}).click();
 	await expect(page.getByText(/Agent code suggestions logged/i).first()).toBeVisible();
 	await page.goto('/pipeline');
 	await expect(page.getByTestId('pipeline-tab-strategies')).toBeVisible();
@@ -211,6 +212,32 @@ test('settings section navigation and reading preferences survive remount',async
 	await page.reload();
 	await expect(page.getByLabel('Comfortable spacing')).toBeChecked();
 	await expect(page.locator('html')).toHaveClass(/comfortable/);
+});
+
+test('compact Settings links reveal the section title and open Advanced controls', async ({ page }) => {
+	await page.setViewportSize({ width: 390, height: 844 });
+	await page.emulateMedia({ reducedMotion: 'reduce' });
+	const releases = Array.from({ length: 10 }, (_, i) => ({
+		version: `0.${10 - i}.0`, tag: `v0.${10 - i}.0`, date: '2026-11-01', sections: []
+	}));
+	await page.route('**/api/system/update/check?*', (route) => route.fulfill({ json: {
+		supported: true, cached: true, current_version: '1.0.0', channel: 'stable', releases
+	} }));
+	await page.goto('/settings#system/system-updates');
+	const heading = page.getByTestId('group-system-updates').getByRole('heading');
+	await expect(heading).toBeFocused();
+	await expect(page.getByTestId('updates-card')).toContainText('Showing cached information');
+	const visibleBelowToolbar = async () => {
+		const bar = await page.getByLabel('Jump to section').locator('..').boundingBox();
+		const title = await heading.boundingBox();
+		return Boolean(bar && title && title.y >= bar.y + bar.height && title.y + title.height < 844);
+	};
+	await expect.poll(visibleBelowToolbar).toBe(true);
+	await page.goto('/settings#system/system-resource-tuning');
+	const advanced = page.getByTestId('group-system-resource-tuning').getByRole('button', { name: /Performance tuning/ });
+	await expect(advanced).toHaveAttribute('aria-expanded', 'true');
+	await expect(advanced).toBeFocused();
+	await expect(advanced).toBeInViewport();
 });
 
 test('a missing bot and a filtered trade view retain a route home',async({page})=>{
@@ -284,4 +311,29 @@ test('setup keeps navigation reachable at 200% phone reflow', async ({ page }) =
 	await page.getByRole('button', { name: 'Skip setup', exact: true }).click();
 	await expect(page.getByRole('button', { name: 'Connect AI first' })).toBeFocused();
 	await expect(page.getByTestId('wizard-skip-confirm-yes')).toBeInViewport({ ratio: 1 });
+});
+
+test('page finder opens secondary destinations and preserves navigation context', async ({ page }) => {
+	await page.goto('/data');
+	const search = page.getByRole('searchbox', { name: 'Find a page or task' });
+	await search.fill('code review');
+	await search.press('Enter');
+	await expect(page).toHaveURL(/\/pipeline\?tab=code-review/);
+	await expect(page.getByRole('link', { name: 'Operations', exact: true })).toHaveAttribute('aria-current', 'page');
+	await expect(search).toHaveValue('');
+	await page.locator('aside a[href="/lab/backtests"]').click();
+	await expect(page.locator('aside a[aria-current="page"]')).toHaveAttribute('href', '/lab/backtests');
+	await page.getByRole('link', { name: 'New backtest' }).click();
+	await expect(page.locator('#bt-strategy')).toBeVisible();
+});
+
+test('the paper desk opens paper risk and changing scope survives reload', async ({ page }) => {
+	await page.goto('/paper-trades');
+	await page.getByRole('link', { name: 'Review paper risk' }).click();
+	const scopes = page.getByRole('group', {name: 'risk scope'});
+	await expect(scopes.getByRole('button', { name: 'Paper' })).toHaveAttribute('aria-pressed', 'true');
+	await scopes.getByRole('button', { name: 'Live' }).click();
+	await expect(page).toHaveURL(/scope=live/);
+	await page.reload();
+	await expect(scopes.getByRole('button', { name: 'Live' })).toHaveAttribute('aria-pressed', 'true');
 });

@@ -105,11 +105,19 @@ def test_evolution_testing_step_executes_runtime_type(forven_db, monkeypatch):
     import forven.evolution as evolution
     import forven.gauntlet.store as store
 
+    from tests.test_pipeline_hardening import _committed_matrix, _insert_strategy
+
     candidate = {
         "id": "S-DZEVO", "stage": "gauntlet", "status": "gauntlet",
         "type": "zz_dz_evo_s99997", "runtime_type": "imported__dropzone_zz_dz_evo_s99997_deadbeef0002",
         "params": {}, "symbol": "SOL/USDT", "timeframe": "4h",
     }
+    _insert_strategy(candidate["id"], stage="gauntlet", owner="simulation-agent")
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE strategies SET type=?, runtime_type=?, symbol=?, timeframe=? WHERE id=?",
+            tuple(candidate[key] for key in ("type", "runtime_type", "symbol", "timeframe", "id")),
+        )
     executed: list[str] = []
     named: list[str] = []
 
@@ -119,10 +127,11 @@ def test_evolution_testing_step_executes_runtime_type(forven_db, monkeypatch):
 
     def _matrix(**kwargs):
         executed.append(kwargs["strategy_type"])
-        return {"contexts": [], "best": {"symbol": "SOL/USDT", "timeframe": "4h", "fitness": 0.5, "metrics": {}}}
+        return _committed_matrix(candidate["id"], {
+            "contexts": [],
+            "best": {"symbol": "SOL/USDT", "timeframe": "4h", "fitness": 0.5, "metrics": {"total_trades": 38}},
+        })
 
-    monkeypatch.setattr(evolution, "get_strategies", lambda: [candidate])
-    monkeypatch.setattr(evolution, "_is_pipeline_candidate_strategy", lambda s: True)
     monkeypatch.setattr(
         evolution, "_resolve_pipeline_execution_plan",
         lambda n: {"drain": False, "drain_max_seconds": 60, "max_assignments": 3, "adaptive": False, "target_clear_hours": 0},
@@ -134,7 +143,7 @@ def test_evolution_testing_step_executes_runtime_type(forven_db, monkeypatch):
     monkeypatch.setattr(evolution, "_run_backtest_validation_matrix_sync", _matrix)
     monkeypatch.setattr(evolution, "build_strategy_container_name", lambda **kwargs: named.append(kwargs["type_"]) or "n")
 
-    evolution._run_testing_step_impl()
+    assert evolution._run_testing_step_impl()["validated"]
 
     assert executed == [candidate["runtime_type"]] * 2
     assert named == [candidate["type"]]

@@ -4,12 +4,36 @@ import json
 from datetime import datetime, timezone
 
 import pandas as pd
+import pytest
 
 import forven.strategies.registry as registry_mod
 from forven.db import get_db
 from forven.strategies.base import BaseStrategy, Signal
 from forven.strategies.catalog import get_prebuilt_catalog
 from forven.strategies.custom_catalog import custom_strategy_status
+
+
+@pytest.mark.parametrize("variant_first", [True, False])
+@pytest.mark.parametrize(("family", "variant", "strategy_id"), [
+    ("bollinger", "bollinger_s00120", "S00120-BNB-BOLLINGER"),
+    ("rsi_momentum", "rsi_momentum_s00139", "S00139-BTC-RSI_MOMENTUM"),
+])
+def test_named_variants_never_claim_their_parent_type(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    variant_first: bool, family: str, variant: str, strategy_id: str,
+) -> None:
+    monkeypatch.setattr(registry_mod, "_registry", {})
+    monkeypatch.setattr(registry_mod, "_TYPE_MAP", {})
+    for name in ((variant, family) if variant_first else (family, variant)):
+        registry_mod._load_builtin_strategy_module(name)
+
+    assert registry_mod._TYPE_MAP[family].__module__ == f"forven.strategies.builtin.{family}"
+    named = registry_mod._registry[strategy_id]
+    assert type(named).__module__ == f"forven.strategies.builtin.{variant}"
+    assert named.strategy_type == family
+    assert "Skipping strategy type registration" not in caplog.text
+    with pytest.raises(registry_mod.RegistryTypeError, match="reserved by builtin"):
+        registry_mod.register_type(family, DummyStrategy, raise_on_skip=True)
 
 
 class DummyStrategy(BaseStrategy):

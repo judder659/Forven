@@ -1,11 +1,15 @@
 <script lang="ts">
 	const RULE_LABELS: Record<string, string> = { grid: 'Grid bot', dca: 'DCA bot', signal: 'Signal follower' };
 	import { onMount, onDestroy } from 'svelte';
+	import { savedBotIdentity, startReviewedBot, stopReceipt } from '$lib/api/botExecution';
+	import { forvenDashboard } from '$lib/stores/forven';
+	import { liveNetwork, exchangeLabel } from '$lib/utils/liveDashboard';
+	$: network = liveNetwork($forvenDashboard);
+	$: exchange = exchangeLabel(network);
 	import { goto } from '$app/navigation';
 	import {
 		listBots,
 		listTemplates,
-		startBot,
 		stopBot,
 		deleteBot,
 		cloneBot,
@@ -46,6 +50,20 @@
 	// double-click races.
 	let busyBots = new Set<string>();
 	let killAllBusy = false;
+	let stopNotice = '';
+	let revision = 0;
+	let disposed = false;
+	let fleetUnavailable = false;
+	let stopReview = '';
+	let deleteReview = '';
+	function canStop(bot: BotConfig): boolean {
+		return ['running', 'paused'].includes(statusOf(bot)) || !!bot.run_id || !!bot.pid;
+	}
+	function actionIdentity(bot: BotConfig | undefined): string {
+		return bot ? JSON.stringify([savedBotIdentity(bot), bot.open_positions, network]) : '';
+	}
+	$: if (confirmStop && stopReview !== actionIdentity(bots.find(b => b.id === confirmStop))) confirmStop = null;
+	$: if (confirmDelete && deleteReview !== actionIdentity(bots.find(b => b.id === confirmDelete))) confirmDelete = null;
 
 	function setBotBusy(id: string, busy: boolean) {
 		// Reassign so Svelte tracks the change.
@@ -55,13 +73,14 @@
 		busyBots = next;
 	}
 
-	$: hasRunningBots = bots.some((b) => (b.runtime_status || b.status) === 'running');
+	$: hasRunningBots = bots.some(canStop);
 	$: runningCount = bots.filter((b) => (b.runtime_status || b.status) === 'running').length;
 	$: liveCount = bots.filter((b) => b.execution_mode === 'live').length;
 	$: fleetPnl = bots.reduce((sum, b) => sum + (b.realized_pnl ?? 0), 0);
 	$: openPositions = bots.reduce((sum, b) => sum + (b.open_positions ?? 0), 0);
 
 	async function load() {
+		const request = ++revision;
 		try {
 			const [botList, templateList, fleetData] = await Promise.all([
 				listBots(),
@@ -69,25 +88,30 @@
 				// The cockpit metrics are extra: the roster still renders without them.
 				getBotFleet().catch(() => null),
 			]);
+			if (request !== revision || disposed) return;
 			bots = botList;
 			templates = templateList;
+			fleetUnavailable = !fleetData;
+			if (!fleetData) fleet = {};
 			if (fleetData) {
 				fleet = Object.fromEntries(fleetData.bots.map((row) => [row.bot_id, row]));
 				benchmarkSymbol = fleetData.benchmark_symbol;
 			}
 			error = null;
 		} catch (e: any) {
-			error = e.message || 'Failed to load bots';
+			if (request === revision) error = e.message || 'Failed to load bots';
 		} finally {
-			loading = false;
+			if (request === revision) loading = false;
 		}
 	}
 
 	async function handleStart(id: string) {
-		if (busyBots.has(id)) return;
+		const bot = bots.find(b => b.id === id);
+		if (!bot || busyBots.has(id) || killAllBusy || canStop(bot) || bot.execution_mode !== 'paper') return;
+		const expected = savedBotIdentity(bot);
 		setBotBusy(id, true);
 		try {
-			await startBot(id);
+			await startReviewedBot(bot, () => !disposed && !killAllBusy && bots.some(b => savedBotIdentity(b) === expected), 'paper-roster');
 			addToast('Bot started', 'success');
 			await load();
 		} catch (e: any) {
@@ -98,22 +122,14 @@
 	}
 
 	async function handleStop(id: string) {
-		if (busyBots.has(id)) return;
+		if (busyBots.has(id) || confirmStop !== id || killAllBusy) return;
 		confirmStop = null;
 		setBotBusy(id, true);
 		try {
-			const res = await stopBot(id);
-			const flattened = res.flattened ?? [];
-			const closed = flattened.filter((f) => f.state === 'closed').length;
-			const pending = flattened.filter((f) => f.state === 'pending').length;
-			const failed = flattened.filter((f) => f.state === 'failed').length;
-			if (failed > 0) {
-				addToast(`Bot stopped — ${failed} live close(s) FAILED, check positions`, 'error', undefined, 12_000);
-			} else if (closed || pending) {
-				addToast(`Bot stopped — ${closed + pending} live position(s) closed`, 'success', undefined, 8000);
-			} else {
-				addToast('Bot stopped', 'success');
-			}
+			const live = bots.find(b => b.id === id)?.execution_mode === 'live';
+			const receipt = stopReceipt(await stopBot(id), live);
+			if (receipt.tone !== 'success') stopNotice = receipt.message;
+			addToast(receipt.message, receipt.tone, undefined, 12000);
 			await load();
 		} catch (e: any) {
 			addToast(`Stop failed: ${e.message}`, 'error');
@@ -123,7 +139,7 @@
 	}
 
 	async function handleDelete(id: string) {
-		if (busyBots.has(id)) return;
+		if (busyBots.has(id) || confirmDelete !== id || killAllBusy) return;
 		confirmDelete = null;
 		setBotBusy(id, true);
 		try {
@@ -157,7 +173,10 @@
 		killAllBusy = true;
 		try {
 			const result = await killAllBots();
-			addToast(`Stopped ${result.stopped} bot(s)`, 'success');
+			const unknown = result.failed_stops == null || result.closed_positions == null || result.pending_closes == null || result.failed_closes == null;
+			stopNotice = unknown ? 'Check each bot’s status and open positions. This server did not confirm individual closes.'
+				: `${result.stopped} stopped, ${result.failed_stops} stops failed. Live positions closed ${result.closed_positions ?? '—'}, pending ${result.pending_closes}, failed or unverified ${result.failed_closes}. Check Positions and Diagnostics.`;
+			addToast(stopNotice, result.failed_stops || result.failed_closes ? 'error' : unknown || result.pending_closes ? 'warning' : 'success');
 			await load();
 		} catch (e: any) {
 			addToast(`Kill all failed: ${e.message}`, 'error');
@@ -311,6 +330,8 @@
 	});
 
 	onDestroy(() => {
+		disposed = true;
+		revision++;
 		rememberBots();
 		realtime?.stop();
 	});
@@ -323,12 +344,12 @@
 <svelte:window on:pagehide={rememberBots} />
 <div bind:this={grid} class="mx-auto max-w-7xl px-4 py-6">
 	<!-- Header -->
-	<div class="mb-4 flex items-end justify-between border-b border-sc-line pb-4">
+	<div class="mb-4 flex flex-wrap gap-3 items-end justify-between border-b border-sc-line pb-4">
 		<div>
 			<h1 class="text-[22px] font-semibold tracking-[-0.01em] text-sc-ink">Bot Factory</h1>
 			<p class="mt-1 text-xs text-sc-ink3">AI and rule-based trading bots — paper by default. Check the exchange network before deployment.</p>
 		</div>
-		<div class="flex gap-2">
+		<div class="flex flex-wrap gap-2">
 			{#if hasRunningBots}
 				{#if confirmKillAll}
 					<button on:click={handleKillAll} disabled={killAllBusy} aria-busy={killAllBusy} class="terminal-button-danger text-[12px]">
@@ -340,12 +361,21 @@
 				{/if}
 			{/if}
 			{#if bots.length >= 2}
-				<a href="/bot-factory/arena" class="terminal-button text-[12px]" title="Replay several bots over the same dates and rank them">Arena</a>
+				<a href="/bot-factory/arena" class="terminal-button text-[12px]" title="Replay several bots over the same dates and rank them">Compare in Arena</a>
 			{/if}
 			<button on:click={() => goto('/bot-factory/editor')} class="terminal-button-primary text-[12px]">+ New Bot</button>
 		</div>
 	</div>
 
+	{#if confirmKillAll}
+		<p role="alert" class="mb-4 text-sm text-red-400">Stop running and paused bots. This also requests reduce-only closes for live positions. {exchange}.</p>
+	{/if}
+	{#if stopNotice}
+		<p role="status" class="mb-4 text-sm text-sc-ink">{stopNotice} <button class="underline" on:click={() => stopNotice = ''}>Dismiss</button></p>
+	{/if}
+	{#if fleetUnavailable}
+		<p role="status" class="mb-4 text-sm text-amber-400">Performance metrics are unavailable. <button class="underline" on:click={load}>Retry</button></p>
+	{/if}
 	<!-- Fleet summary strip -->
 	{#if !loading && bots.length > 0}
 		<div class="rounded-md mb-6 grid grid-cols-2 gap-px border border-sc-line bg-sc-raise sm:grid-cols-5">
@@ -386,7 +416,7 @@
 	{#if loading}
 		<div class="py-20 text-center font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Loading…</div>
 	{:else if error}
-		<div class="py-20 text-center text-sm text-red-400">{error}</div>
+		<div class="py-20 text-center text-sm text-red-400">{error} <button class="underline" on:click={load}>Retry</button></div>
 	{:else if bots.length === 0}
 		<!-- Empty state: template gallery -->
 		<div class="py-10 text-center">
@@ -454,7 +484,7 @@
 				</thead>
 				<tbody>
 					{#each visibleBots as bot (bot.id)}
-						{@const isBusy = busyBots.has(bot.id)}
+						{@const isBusy = busyBots.has(bot.id) || killAllBusy}
 						{@const status = statusOf(bot)}
 						{@const row = fleet[bot.id]}
 						{@const health = row?.health}
@@ -471,7 +501,7 @@
 								<div class="flex items-center gap-2">
 									<a href="/bot-factory/{bot.id}" class="truncate font-bold text-sc-ink hover:underline">{bot.name}</a>
 									{#if isLive}
-										<span class="border border-red-900 bg-red-500/10 px-1.5 py-px font-plex-cond text-[10px] font-medium uppercase tracking-[0.08em] text-red-400">Live</span>
+										<span class="border border-red-900 bg-red-500/10 px-1.5 py-px font-plex-cond text-[10px] font-medium uppercase tracking-[0.08em] text-red-400">{network === 'testnet' ? 'Testnet' : network === 'mainnet' ? 'Mainnet' : 'Armed · check network'}</span>
 									{:else}
 										<span class="border border-sc-line2 px-1.5 py-px font-plex-cond text-[10px] font-medium uppercase tracking-[0.08em] text-sc-ink2">Paper</span>
 									{/if}
@@ -485,7 +515,7 @@
 										· {bot.timeframe ?? '1h'} · {bot.decision_cadence === 'candle_close' ? 'per candle' : `every ${bot.cooldown_seconds ?? 60}s`}
 									{/if}
 								</div>
-								{#if (bot.bot_type ?? 'ai') === 'ai' && bot.decision_cadence !== 'candle_close'}
+								{#if !isLive && (bot.bot_type ?? 'ai') === 'ai' && bot.decision_cadence !== 'candle_close'}
 									<button
 										on:click={() => handleApplyRecommended(bot.id)}
 										disabled={isBusy}
@@ -539,16 +569,18 @@
 							</td>
 							<td class="px-3 py-2.5">
 								<div class="flex justify-end gap-1.5">
-									{#if status === 'running'}
+									{#if canStop(bot)}
 										{#if confirmStop === bot.id}
 											{@const closesLive = isLive && (bot.open_positions ?? 0) > 0}
 											<button on:click={() => handleStop(bot.id)} disabled={isBusy} aria-busy={isBusy} title={closesLive ? `Closes ${bot.open_positions} live position(s) on Hyperliquid` : ''} class="terminal-button-danger px-2 py-1 text-[12px]">{isBusy ? 'Stopping…' : closesLive ? `Confirm + Close ${bot.open_positions}` : 'Confirm'}</button>
 											<button on:click={() => (confirmStop = null)} disabled={isBusy} class="terminal-button px-2 py-1 text-[12px]">Cancel</button>
 										{:else}
-											<button on:click={() => (confirmStop = bot.id)} disabled={isBusy} class="terminal-button-danger px-2 py-1 text-[12px]">Stop</button>
+											<button on:click={() => { stopReview = actionIdentity(bot); confirmStop = bot.id; }} disabled={isBusy} class="terminal-button-danger px-2 py-1 text-[12px]">Stop</button>
 										{/if}
+									{:else if isLive}
+										<a href="/bot-factory/{bot.id}" class="terminal-button-danger px-2 py-1 text-[12px]">Review start</a>
 									{:else}
-										<button on:click={() => handleStart(bot.id)} disabled={isBusy} aria-busy={isBusy} class="terminal-button px-2 py-1 text-[12px] hover:border-emerald-500 hover:bg-emerald-500 hover:text-black">{isBusy ? 'Starting…' : 'Start'}</button>
+										<button on:click={() => handleStart(bot.id)} disabled={isBusy} aria-busy={isBusy} class="terminal-button px-2 py-1 text-[12px] hover:border-emerald-500 hover:bg-emerald-500 hover:text-black">{isBusy ? 'Starting…' : 'Start paper'}</button>
 									{/if}
 									<button on:click={() => goto(`/bot-factory/editor?id=${bot.id}`)} class="terminal-button px-2 py-1 text-[12px]">Edit</button>
 									<button on:click={() => handleClone(bot.id, bot.name)} disabled={isBusy} aria-busy={isBusy} class="terminal-button px-2 py-1 text-[12px]">{isBusy ? '…' : 'Clone'}</button>
@@ -557,9 +589,9 @@
 										<button on:click={() => (confirmDelete = null)} disabled={isBusy} class="terminal-button px-2 py-1 text-[12px]">Cancel</button>
 									{:else}
 										<button
-											on:click={() => (confirmDelete = bot.id)}
+											on:click={() => { deleteReview = actionIdentity(bot); confirmDelete = bot.id; }}
 											class="px-2 py-1 text-[12px] text-sc-ink3 transition-colors hover:text-red-400 disabled:cursor-not-allowed disabled:opacity-40"
-											disabled={status === 'running' || isBusy}
+											disabled={canStop(bot) || isBusy}
 										>Delete</button>
 									{/if}
 								</div>

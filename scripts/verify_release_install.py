@@ -99,6 +99,20 @@ async def probe(build: Path, profile: Path, phase: str) -> None:
                 require(response.status_code == 200 and response.content == shell, f"Missing app shell at {path}")
             for path in UNKNOWN:
                 require((await client.get(path)).status_code == 404, f"Unexpected fallback for {path}")
+            defaults = await client.get("/api/backtests/defaults?example=true")
+            defaults.raise_for_status()
+            sample = defaults.json()["example"]
+            require(sample["source"] == ("bundled" if phase == "first" else "local"),
+                    "Example missing or unexpectedly installed")
+            install = await client.post("/api/backtests/example-data")
+            require(install.status_code == (200 if phase == "first" else 409),
+                    "Example failed to install or replaced existing data")
+            status = await client.post("/api/data/readiness", json={
+                "symbol": "BTC/USDT", "timeframe": "1h",
+                "start_date": sample["start_date"], "end_date": sample["end_date"],
+            })
+            status.raise_for_status()
+            require(status.json()["verdict"] == "ready", "Bundled example is not ready for historical testing")
     with closing(sqlite3.connect(FORVEN_DB.as_uri() + "?mode=ro", uri=True)) as db:
         require(db.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "SQLite integrity check failed")
         require(not db.execute("PRAGMA foreign_key_check").fetchall(), "Broken reference")

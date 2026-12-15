@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import secrets
 from pathlib import Path
 
 import pytest
@@ -43,3 +44,33 @@ def test_release_rejects_missing_policy_on_secondary_page(tmp_path: Path) -> Non
     (tmp_path / "settings.html").write_text("<html></html>", encoding="utf-8")
     with pytest.raises(ValueError, match="settings.html"):
         verify(tmp_path)
+
+
+def test_release_rejects_empty_assets_even_when_the_file_exists(tmp_path: Path) -> None:
+    page = _build(tmp_path)
+    with page.open("a", encoding="utf-8") as html:
+        html.write('<link rel="icon" href="/favicon.svg">')
+    (tmp_path / "favicon.svg").touch()
+    with pytest.raises(ValueError, match="empty.*favicon.svg"):
+        verify(tmp_path)
+
+
+@pytest.mark.parametrize("key", ["VITE_FORVEN_API_KEY", "VITE_FORVEN_OPERATOR_KEY"])
+def test_release_rejects_browser_build_keys_in_lazy_assets(tmp_path: Path, key: str) -> None:
+    _build(tmp_path)
+    (tmp_path / "lazy.js").write_text(f'const config = {{"{key}":"dummy-value"}}')
+    with pytest.raises(ValueError, match="lazy.js") as error:
+        verify(tmp_path)
+    assert "dummy-value" not in str(error.value)
+
+
+def test_release_rejects_inlined_secret_literals_without_echoing_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _build(tmp_path)
+    canary = secrets.token_hex(16)
+    monkeypatch.setenv("FORVEN_API_KEY", canary)
+    (tmp_path / "chunk.js").write_text(f'function k(){{return "{canary}"}}')
+    with pytest.raises(ValueError, match="chunk.js") as error:
+        verify(tmp_path)
+    assert canary not in str(error.value)

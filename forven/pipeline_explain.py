@@ -17,14 +17,20 @@ graduation snapshots), and the gauntlet rollup already evaluates with
 ``record_rejection=False``. Polling this surface must never mutate pipeline state.
 """
 
-import logging
+from collections import Counter
 import json
+import logging
 import sqlite3
 from datetime import datetime, timezone
 from typing import Any
 
-from forven.db import get_db
-from forven.util import normalize_stage
+from forven import pipeline_comparisons
+from forven.db import get_db, kv_read_scope
+from forven.pipeline_activity import (
+    ACTIVE_STAGES, PRE_PAPER, REFERENCE_STAGES, STRATEGY_COLUMNS, active_rows, current_workflows,
+    pending_strategy_approval,
+)
+from forven.util import is_untestable_reason, normalize_stage
 
 log = logging.getLogger("forven.pipeline_explain")
 
@@ -37,14 +43,16 @@ _NEXT_STAGE = {
     "live_graduated": None,
 }
 
-ACTIVE_STAGES = ("quick_screen", "gauntlet", "paper", "live_graduated")
-
 _STAGE_LABELS = {
     "quick_screen": "Quick screen",
     "gauntlet": "Gauntlet",
     "paper": "Paper trading",
     "probation": "Probation",
     "live_graduated": "Live",
+    "archived": "Archived",
+    "rejected": "Rejected",
+    "backtest_failed": "Backtest failed",
+    "reference": "Reference",
 }
 
 # What fires the next transition, keyed by CURRENT stage.
@@ -69,8 +77,13 @@ _TRANSITION_TRIGGERS = {
 # Probation entry checks (forven.probation.entry_check) -> how the pipeline
 # view reads a failing one: an evidence wait, a capacity conflict or merit.
 _PROBATION_CHECKS = {
+    "paper_window": ("evidence", "invalid_paper_window", ("review_strategy", "Verify when paper trading started")),
+    "probation_size": ("evidence", "invalid_probation_size", ("review_settings", "Review both reduced sizes in probation settings")),
+    "coin_volume": ("evidence", "low_market_volume", ("review_strategy", "Review liquidity on the home market")),
     "paper_confirmation": ("evidence", "insufficient_paper_evidence", ("wait", "Keep paper trading until its trades confirm the backtest")),
     "held_back": ("evidence", "holdout_pending", ("wait", "Wait for the held-back test")),
+    "deflated_sharpe": ("evidence", "dsr_unavailable",
+                        ("review_strategy", "Check the confirmation trades and matching paper returns")),
     "engine_fresh": ("evidence", "stale_engine_artifacts", ("wait", "Results predate the current engine — re-validation is queued automatically")),
     "cooldown": ("evidence", "probation_cooldown", ("wait", "Cooling down after a demotion")),
     "capacity": ("contention", "probation_full", ("review_slot", "Probation is full — graduate or demote one first")),
@@ -96,11 +109,11 @@ _BACKTEST_TRADE_CASES = {
         ("wait", "Its backtest trades file is missing — Forven is re-running the backtest automatically"),
     ),
     "backtest_rebuild_failed": (
-        "merit", "backtest_rebuild_failed",
+        "evidence", "backtest_rebuild_failed",
         ("run_backtest", "Automatic backtest re-runs did not restore its trades — re-run it on the strategy page or archive it"),
     ),
     "backtest_too_few_trades": (
-        "merit", "backtest_too_few_trades",
+        "evidence", "backtest_too_few_trades",
         ("run_backtest", "Its backtest makes too few trades to set probation limits"),
     ),
 }
@@ -109,30 +122,54 @@ _BACKTEST_TRADE_CASES = {
 def _paper_check_override(check: dict, kind: str, code: str, action: tuple[str, str]) -> tuple[str, str, tuple[str, str]]:
     key = check.get("key")
     check_code = str(check.get("code") or "")
+    if key == "coin_volume" and (check_code == "market_volume_unavailable" or check.get("ok") is None):
+        return "evidence", "market_volume_unavailable", (
+            "retry", "Check public market volume and refresh the probation checks"
+        )
+    if key == "deflated_sharpe":
+        if check_code == "sharpe_reject":
+            return "merit", check_code, ("review_strategy", "Review selection bias and the confirmed paper results")
+        unavailable = check.get("unavailable_reason")
+        if unavailable == "insufficient_forward_returns":
+            return "evidence", "dsr_unavailable", ("wait", "Wait for more matching paper trades with varying returns")
+        if unavailable in {"insufficient_backtest_returns", "confirmation_unavailable"}:
+            return "evidence", "dsr_unavailable", ("run_backtest", "Restore or rerun the confirmation backtest")
     if key == "held_back" and check.get("ok") is False:
         # A spent family quota is not a failed test: older cached checks carry
         # no code, so the message is the fallback.
         if check_code == "holdout_budget_exhausted" or "budget for the" in str(check.get("detail") or ""):
             return _HOLDOUT_BUDGET_WAIT
-        return "merit", "holdout_reject", action
+        if check_code == "holdout_review":
+            return "evidence", check_code, _REASON_CODE_ACTIONS[check_code]
+        if check_code == "holdout_reject" or "held-back test failed" in str(check.get("detail")).lower():
+            return "merit", "holdout_reject", _REASON_CODE_ACTIONS["holdout_reject"]
+        return "evidence", check_code or "holdout_unavailable", (
+            "review_strategy", "Check held-back test availability before requesting another evaluation"
+        )
+    if check_code == "unresolved_paper_trades":
+        return "evidence", check_code, ("reconcile_trades", "Reconcile incomplete or duplicate paper trades")
+    if key == "live_admission" and "unavailable" in str(check.get("detail") or "").lower():
+        return "evidence", "live_admission_unavailable", ("review_strategy", "Verify the live account and retry the admission check")
     if key == "backtest_trades" and check_code in _BACKTEST_TRADE_CASES:
         return _BACKTEST_TRADE_CASES[check_code]
     if key == "robustness" and check_code == "robustness_missing":
         return "evidence", "robustness_missing", ("run_validation_suite", "Run its robustness tests before probation")
     if key == "edge_covers_costs":
-        if "not measured" in str(check.get("detail")):
-            return "evidence", "no_metrics_error", action
+        if check.get("unmeasured") or "not measured" in str(check.get("detail")):
+            return "evidence", "no_metrics_error", ("run_backtest", "Run a backtest to measure average trade costs")
         retire_at = int(check.get("retire_trades") or 0)
         if retire_at > 0:
             # Paper settles a thin backtest edge on its own: enough matching
-            # paper trades at 2x costs pass it, and the retire sweep archives
+            # paper trades above the cost floor pass it, and the retire sweep archives
             # it at retire_at trades under. Until then it is a wait.
             need = int(check.get("paper_need") or 0)
             done = int(check.get("paper_trades") or 0)
+            floor = check.get("min_cost_coverage")
+            requirement = f"{floor:g}× costs" if floor is not None else "the configured cost floor"
             return "evidence", "edge_unproven", (
                 "wait",
                 f"Backtest edge is thin — paper decides it ({done} matching trades so far; "
-                + (f"passes at {need} averaging 2x costs, " if need else "")
+                + (f"passes at {need} averaging {requirement}, " if need else "")
                 + f"archived at {retire_at} if under)",
             )
     return kind, code, action
@@ -143,25 +180,6 @@ _LIVE_STANDING_NOTE = (
     "or a dethrone recommendation can demote it"
 )
 
-# Raw stage/status spellings that normalize_stage maps to terminal states —
-# pre-filtered in SQL so the fleet query never drags the archive in.
-_TERMINAL_STAGE_ALIASES = (
-    "archived",
-    "retired",
-    "trash",
-    "killed",
-    "deprecated",
-    "rejected",
-    "failed",
-    "backtest_failed",
-    "backtest-failed",
-    "backtestfailed",
-    # Retired Parked lane; normalize_stage reads these as archived.
-    "research_only",
-    "research-only",
-    "researchonly",
-)
-
 # Mirror of brain._SLOT_CONTENTION_MARKERS: slot contention is a capacity
 # conflict awaiting a dethrone, not a merit failure — it needs its own badge.
 _SLOT_CONTENTION_MARKERS = ("awaiting dethrone", "slot occupied", "duplicate with active strategy")
@@ -170,7 +188,26 @@ _SLOT_CONTENTION_MARKERS = ("awaiting dethrone", "slot occupied", "duplicate wit
 # readiness checklist's action vocabulary (policy._action_for_check) where one
 # exists so the frontend can keep a single action registry.
 _REASON_CODE_ACTIONS = {
+    "gate_unavailable": ("retry", "Check the service in Diagnostics and refresh this gate"),
+    "holdout_reject": ("new_candidate", "Use a new hypothesis. Do not tune against the failed held-back period."),
+    "holdout_review": ("review_strategy", "Review the original held-back result. Do not repeat the test for these parameters."),
+    "holdout_pending": ("wait", "Check the held-back result after the other requirements pass"),
+    "holdout_budget_exhausted": _HOLDOUT_BUDGET_WAIT[2],
+    "paper_queue_full": ("wait", "Wait for a paper slot. The queue is ranked by evidence."),
+    "gate_contention": ("wait", "Wait for pipeline capacity or a pending slot decision"),
+    "awaiting_data_backfill": ("fix_data", "Check backfill progress in Data. The workflow can retry once coverage is ready."),
+    "insufficient_evidence": ("review_strategy", "Gather more independent validation data before another run"),
     "no_metrics_error": ("run_backtest", "Run a backtest so the strategy has metrics to judge"),
+    "invalid_evidence": ("run_backtest", "Check the stored report and rerun the saved settings if measurements are missing"),
+    "invalid_strategy_code": ("review_strategy", "Correct the strategy code and rerun validation"),
+    "execution_market_conflict": ("review_strategy", "Review the source, market and saved settings before revalidating"),
+    "insufficient_trades": ("review_strategy", "Check the sample length and signal frequency before testing again"),
+    "funding_incomplete": ("fix_data", "Backfill funding history in Data and rerun the saved settings"),
+    "data_quality_hold": ("fix_data", "Check market coverage and integrity in Data before rerunning the test"),
+    "dead_market": ("fix_data", "Check whether this market has current, tradable candles"),
+    "no_signal": ("review_strategy", "Review signal conditions and the available history before testing again"),
+    "operator_approval_required": ("review_approval", "Ask the operator to review the pending request"),
+    "operator_promotion_approval_required": ("review_approval", "Ask the operator to review the pending promotion"),
     "artifacts_pending": ("run_validation_suite", "Run the gauntlet validation suite"),
     "validation_in_flight": ("wait", "Wait — a validation run is in flight; its verdict lands automatically"),
     "stale_validation": ("run_validation_suite", "Re-run validation — it predates the latest optimization"),
@@ -186,6 +223,7 @@ _REASON_CODE_ACTIONS = {
     # series, and compute_strategy_dsr already falls back to a default trial
     # count when no optimization row exists. The gate's own text asks for a
     # backtest rerun; sending the operator to re-optimize cannot unblock it.
+    "optimization_capacity": ("wait", "Wait for optimization capacity. Check the active jobs before submitting more work."),
     "dsr_unavailable": ("run_backtest", "Deflated-Sharpe inputs are missing — re-run the backtest to restore the per-trade returns"),
     "source_divergence_reject": ("fix_data", "Validation data diverges from the venue — backfill/reconcile data, then re-test"),
     "zero_trade": ("review_strategy", "Strategy produces no signals — revise the entry logic or archive it"),
@@ -251,9 +289,13 @@ def _classify_gate_reason(reason: str) -> tuple[str, str, tuple[str, str]]:
     from forven.policy import classify_rejection_reason
 
     lowered = str(reason or "").lower()
-    if any(marker in lowered for marker in _SLOT_CONTENTION_MARKERS):
-        return "slot_contention", "contention", _SLOT_ACTION
+    if lowered.startswith("promotion gate unavailable"):
+        return "gate_unavailable", "evidence", _REASON_CODE_ACTIONS["gate_unavailable"]
     code, kind = classify_rejection_reason(reason)
+    if code in {"gate_contention", "paper_queue_full"}:
+        return code, "contention", _REASON_CODE_ACTIONS[code]
+    if not getattr(reason, "reason_code", None) and any(marker in lowered for marker in _SLOT_CONTENTION_MARKERS):
+        return "slot_contention", "contention", _SLOT_ACTION
     action = _REASON_CODE_ACTIONS.get(code)
     if action is None:
         action = _DEFAULT_MERIT_ACTION if kind == "merit" else ("wait", "Waiting on evidence — no operator action required yet")
@@ -271,41 +313,8 @@ def _latest_result_times(strategy_id: str) -> dict[str, dict]:
     skips those rows for exactly this reason; is_nonresult_validation_row is the
     shared predicate, so the recency readout and the gate agree on what counts.
     """
-    from forven.policy import is_nonresult_validation_row
-
-    out: dict[str, dict] = {}
     with get_db() as conn:
-        for result_type in ("backtest", "optimization"):
-            rows = conn.execute(
-                """SELECT result_id, created_at,
-                          CASE WHEN json_valid(COALESCE(metrics_json, ''))
-                               THEN LOWER(TRIM(COALESCE(json_extract(metrics_json, '$.status'), '')))
-                               ELSE '' END AS m_status,
-                          CASE WHEN json_valid(COALESCE(metrics_json, ''))
-                               THEN TRIM(COALESCE(json_extract(metrics_json, '$.error'), ''))
-                               ELSE '' END AS m_error,
-                          CASE WHEN json_valid(COALESCE(config_json, ''))
-                               THEN LOWER(TRIM(COALESCE(json_extract(config_json, '$.status'), '')))
-                               ELSE '' END AS c_status,
-                          CASE WHEN json_valid(COALESCE(config_json, ''))
-                               THEN TRIM(COALESCE(json_extract(config_json, '$.error'), ''))
-                               ELSE '' END AS c_error
-                   FROM backtest_results
-                   WHERE strategy_id = ?
-                     AND LOWER(TRIM(COALESCE(result_type, 'backtest'))) = ?
-                     AND (deleted_at IS NULL OR TRIM(COALESCE(deleted_at, '')) = '')
-                   ORDER BY datetime(created_at) DESC""",
-                (strategy_id, result_type),
-            ).fetchall()
-            for row in rows:
-                if is_nonresult_validation_row(
-                    {"status": row["m_status"], "error": row["m_error"]},
-                    {"status": row["c_status"], "error": row["c_error"]},
-                ):
-                    continue
-                out[result_type] = {"result_id": row["result_id"], "at": row["created_at"]}
-                break
-    return out
+        return _fleet_latest_result_times(conn, [strategy_id]).get(strategy_id, {})
 
 
 def _last_rejection(strategy_id: str, stage_changed_at: str | None) -> tuple[dict | None, int]:
@@ -340,21 +349,7 @@ def _last_rejection(strategy_id: str, stage_changed_at: str | None) -> tuple[dic
 
 def _pending_approval(strategy_id: str) -> dict | None:
     with get_db() as conn:
-        row = conn.execute(
-            """SELECT id, approval_type, requested_status, reason, created_at FROM approvals
-               WHERE target_type = 'strategy' AND target_id = ? AND status = 'pending_approval'
-               ORDER BY datetime(created_at) DESC LIMIT 1""",
-            (strategy_id,),
-        ).fetchone()
-    if not row:
-        return None
-    return {
-        "id": row["id"],
-        "approval_type": row["approval_type"],
-        "requested_status": row["requested_status"],
-        "reason": row["reason"],
-        "at": row["created_at"],
-    }
+        return pending_strategy_approval(conn, strategy_id)
 
 
 def _last_paper_trade_at(strategy_id: str, since: str | None) -> str | None:
@@ -406,8 +401,9 @@ def _chunks(items: list[str], size: int = 400):
 
 
 def _fleet_latest_result_times(conn: sqlite3.Connection, strategy_ids: list[str]) -> dict[str, dict[str, dict]]:
-    """Bulk version of ``_latest_result_times`` for the fleet explainer."""
+    """Use the same baseline filter for fleet cards, single reports and admission."""
     from forven.policy import is_nonresult_validation_row
+    from forven.transition_evidence import VISIBLE_BASELINE_SQL
 
     out: dict[str, dict[str, dict]] = {}
     if not strategy_ids:
@@ -429,11 +425,14 @@ def _fleet_latest_result_times(conn: sqlite3.Connection, strategy_ids: list[str]
                        CASE WHEN json_valid(COALESCE(config_json, ''))
                             THEN TRIM(COALESCE(json_extract(config_json, '$.error'), ''))
                             ELSE '' END AS c_error
-                FROM backtest_results
+                FROM backtest_results br
                 WHERE strategy_id IN ({marks})
-                  AND LOWER(TRIM(COALESCE(result_type, 'backtest'))) IN ('backtest', 'optimization')
-                  AND (deleted_at IS NULL OR TRIM(COALESCE(deleted_at, '')) = '')
-                ORDER BY strategy_id, datetime(created_at) DESC""",
+                  AND (({VISIBLE_BASELINE_SQL}) OR (
+                    LOWER(TRIM(result_type)) = 'optimization'
+                    AND NULLIF(TRIM(deleted_at), '') IS NULL
+                    AND NOT EXISTS (SELECT 1 FROM backtest_result_trash t WHERE t.result_id = br.result_id)
+                  ))
+                ORDER BY strategy_id, julianday(created_at) DESC, created_at DESC, br.rowid DESC""",
             tuple(batch),
         ).fetchall()
         for row in rows:
@@ -504,7 +503,7 @@ def _fleet_pending_approvals(conn: sqlite3.Connection) -> dict[str, dict]:
         """SELECT target_id, id, approval_type, requested_status, reason, created_at
            FROM approvals
            WHERE target_type = 'strategy' AND status = 'pending_approval'
-           ORDER BY datetime(created_at) DESC"""
+           ORDER BY datetime(created_at) DESC, id DESC"""
     ).fetchall()
     out: dict[str, dict] = {}
     for row in rows:
@@ -571,7 +570,9 @@ def _fleet_rejections(
     return out
 
 
-def _fleet_prefetch(selected: list[tuple[dict, str]]) -> dict[str, Any]:
+def _fleet_prefetch(
+    selected: list[tuple[dict, str]], probation_ready: dict | None = None,
+) -> dict[str, Any]:
     """Read all per-strategy fleet metadata in a few bulk queries on one connection."""
     all_ids = [str(row.get("id") or "").strip() for row, _ in selected]
     since_by_id = {
@@ -581,11 +582,15 @@ def _fleet_prefetch(selected: list[tuple[dict, str]]) -> dict[str, Any]:
     paper_since = {
         str(row.get("id") or "").strip(): (str(row.get("stage_changed_at") or "").strip() or None)
         for row, stage in selected
-        if stage == "paper"
+        # Only legacy reports lack the exact timestamp on their matched sample.
+        if stage == "paper" and (probation_ready is None or (
+            row["id"] in probation_ready and "last_matched_at" not in probation_ready[row["id"]]
+        ))
     }
     with get_db() as conn:
         return {
             "latest_results": _fleet_latest_result_times(conn, all_ids),
+            "workflows": current_workflows(conn, [r["id"] for r, stage in selected if stage in PRE_PAPER], details=True),
             "last_paper_trade": _fleet_last_paper_trade_at(conn, paper_since),
             "pending_approvals": _fleet_pending_approvals(conn),
             "rejections": _fleet_rejections(conn, since_by_id),
@@ -602,14 +607,21 @@ def _readiness_blockers(steps: list[dict], source: str, seen_reasons: set[str]) 
         if detail in seen_reasons:
             continue
         seen_reasons.add(detail)
-        code, kind, action = _classify_gate_reason(detail)
+        from forven.policy import GateRejection
+
+        reason_code = step.get("reason_code") or getattr(step.get("detail"), "reason_code", None)
+        code, kind, action = _classify_gate_reason(GateRejection(detail, reason_code=reason_code))
+        if step.get("kind") in {"evidence", "merit", "contention"}:
+            kind = step["kind"]
+            if kind == "evidence" and action == _DEFAULT_MERIT_ACTION:
+                action = ("review_strategy", "Check the missing evidence before retrying")
         actionable = step.get("actionable")
         if actionable:
             action = (actionable, _STEP_ACTION_LABELS.get(actionable, actionable))
             # A checklist step with a run-action is evidence GATHERING; when the
             # taxonomy can't classify its prose ("Multi-TF sweep incomplete"),
             # absence-of-evidence is the honest read, not a merit failure.
-            if code == "gate_reject":
+            if code == "gate_reject" and not reason_code and not step.get("kind"):
                 code, kind = "missing_evidence", "evidence"
         blockers.append(
             _blocker(
@@ -668,6 +680,12 @@ def _classify_status(
         return "awaiting_operator"
     if stage == "live_graduated":
         return "live"
+    if stage not in ACTIVE_STAGES:
+        return "untestable" if any(b["kind"] == "untestable" for b in blockers) else stage
+    if blockers and blockers[0].get("code") == "validation_queued":
+        return "queued"
+    if blockers and blockers[0].get("code") == "awaiting_collection":
+        return "collecting"
     if any(b.get("kind") == "contention" for b in blockers):
         return "slot_contention"
     operational = next((b.get("workflow_status") for b in blockers if b.get("workflow_status") in {
@@ -698,11 +716,11 @@ def _probation_ready_cache() -> dict:
     try:
         from forven import probation
 
-        cached = probation.ready_cache()
+        entries = probation.current_ready_entries()
     except Exception as exc:  # noqa: BLE001 — the explain view never fails on probation
         log.debug("probation ready list unavailable: %s", exc)
         return {}
-    return {str(e.get("strategy_id")): e for e in cached.get("strategies") or [] if e.get("strategy_id")}
+    return {str(e.get("strategy_id")): e for e in entries if isinstance(e, dict) and e.get("strategy_id")}
 
 
 def _probation_entry(strategy_id: str, cache: dict | None) -> dict | None:
@@ -738,10 +756,19 @@ def _probation_entry_evidence(report: dict, knobs: dict | None = None) -> dict:
     confirmation = report.get("confirmation") or {}
     return {
         "eligible": bool(report.get("eligible")),
-        "matched": int(confirmation.get("matched") or 0),
+        "deflated_sharpe": report.get("deflated_sharpe"),
+        "coin_volume": report.get("coin_volume"),
+        "home_coin": report.get("home_coin"),
+        "unresolved_trades": report.get("unresolved_trades"),
+        "paper_return_pct": report.get("paper_return_pct"),
+        "matched": int(confirmation["matched"]) if confirmation.get("matched") is not None else None,
         "mismatched": int(confirmation.get("mismatched") or 0),
-        "need_trades": int(k["slow_confirm_trades"] if slow else k["confirm_trades"]),
-        "need_days": int(k["slow_confirm_days"]) if slow else 0,
+        "need_trades": int(report["need_trades"]) if report.get("need_trades") is not None else int(
+            k["slow_confirm_trades"] if slow else k["confirm_trades"]
+        ),
+        "need_days": int(report["need_days"]) if report.get("need_days") is not None else (
+            int(k["slow_confirm_days"]) if slow else 0
+        ),
         "paper_days": report.get("paper_days"),
         "slow": slow,
         "failing": [c.get("key") for c in report.get("failing") or []],
@@ -754,6 +781,9 @@ def _probation_entry_evidence(report: dict, knobs: dict | None = None) -> dict:
                     "trades": int(c.get("paper_trades") or 0),
                     "need": int(c.get("paper_need") or 0),
                     "retire_at": int(c.get("retire_trades") or 0),
+                    "min_cost_coverage": c.get("min_cost_coverage"),
+                    "backtest_coverage": c.get("backtest_coverage"),
+                    "paper_coverage": c.get("paper_coverage"),
                 }
                 for c in report.get("failing") or []
                 if c.get("key") == "edge_covers_costs" and "paper_trades" in c
@@ -764,54 +794,90 @@ def _probation_entry_evidence(report: dict, knobs: dict | None = None) -> dict:
     }
 
 
-def _probation_live(strategy_id: str, *, detail: bool) -> dict | None:
-    """A live strategy's probation standing, or None when it trades at full size."""
+def _probation_live(strategy_id: str) -> tuple[dict | None, str | None]:
+    """Report the same verified sample and entry restrictions as the live desk."""
+    from forven import probation
+
+    with kv_read_scope() as conn:
+        entry_block = probation.entry_permission(strategy_id, conn=conn)[0]
+    rec = probation.get_record(strategy_id)
+    if not rec or not rec.get("in_probation"):
+        return None, entry_block
+    out = {
+        "state": rec["state"],
+        "size_pct": rec["size_pct"],
+        "size_locked": rec["size_locked"],
+        "entered_at": rec["entered_at"],
+        "live_trades": None,
+        "graduate_trades": None,
+    }
     try:
-        from forven import probation
-
-        rec = probation.get_record(strategy_id)
-        if not rec or not rec.get("in_probation"):
-            return None
-        k = probation.knobs()
-        out = {
-            "state": rec["state"],
-            "size_pct": rec["size_pct"],
-            "size_locked": rec["size_locked"],
-            "entered_at": rec["entered_at"],
-            "live_trades": len(probation.live_trades(strategy_id, rec.get("entered_at"))),
-            "graduate_trades": int(k["graduate_trades"]),
-        }
-        if detail:
-            out["graduation"] = probation.graduation_check(strategy_id, rec)
-        return out
-    except Exception as exc:  # noqa: BLE001
-        log.debug("probation status unavailable for %s: %s", strategy_id, exc)
-        return None
+        cfg = probation.config()
+        out["graduate_trades"] = int(probation.knobs(cfg)["graduate_trades"])
+        record = probation.live_record(strategy_id, rec, cfg)
+        out.update({key: record[key] for key in (
+            "live_trades", "unresolved_trades", "live_return_pct", "limits_unmeasured",
+        )})
+        out["graduation"] = probation.graduation_check(strategy_id, rec, cfg, record)
+    except Exception as exc:  # keep probation visible even when its measurements fail
+        log.debug("probation evidence unavailable for %s: %s", strategy_id, exc)
+    return out, entry_block
 
 
-def _current_workflow_blocker(strategy_id: str) -> dict | None:
-    """Read the actual stopping condition, including pre-gauntlet data failures."""
-    with get_db() as conn:
-        try:
-            row = conn.execute(
-                """SELECT w.status, w.current_step_key, s.error_json, s.output_json
-                   FROM gauntlet_workflows w LEFT JOIN gauntlet_steps s
-                     ON s.workflow_id = w.id AND s.step_key = w.current_step_key
-                   WHERE w.strategy_id = ?
-                   ORDER BY w.definition_version DESC, w.created_at DESC LIMIT 1""",
-                (strategy_id,),
-            ).fetchone()
-        except sqlite3.OperationalError as exc:
-            if "no such table" in str(exc):
-                return None  # a fresh installation has no workflow history yet
-            raise
+def _graduation_blockers(view: dict) -> list[dict]:
+    graduation = view.get("graduation")
+    if not graduation:
+        return [_blocker("Graduation checks are unavailable", "probation_unavailable", "evidence",
+                         "probation_gate", ("retry", "Refresh the live evidence before reviewing graduation"))]
+    blockers = []
+    for check in graduation.get("failing") or []:
+        key = check.get("key")
+        code = "probation_graduation"
+        action = ("wait", "Wait for more verified trades at probation size")
+        if key == "live_result" and view.get("unresolved_trades"):
+            code = "unresolved_live_trades"
+            action = ("reconcile_trades", "Reconcile unresolved live trades before reviewing graduation")
+        elif key == "no_triggers":
+            code = "missing_backtest_trades" if view.get("limits_unmeasured") else "demotion_trigger"
+            action = (
+                ("run_backtest", "Restore the backtest trade history before reviewing graduation")
+                if view.get("limits_unmeasured") else ("review_probation", "Review the triggered loss controls")
+            )
+        elif key == "breadth":
+            code = "breadth_check"
+            action = ("review_strategy", "Review the validation results on other coins")
+        blockers.append(_blocker(f"{check['label']}: {check['detail']}", code,
+                                 "evidence", "probation_gate", action, check=key))
+    blockers.sort(key=lambda b: b["action"]["key"] == "wait")
+    return blockers
+
+
+def _current_workflow_blocker(row: dict | None) -> dict | None:
+    """Interpret the current step before proposing another run of the same work."""
+    if row and row["status"] in {"pending", "running"}:
+        step = row.get("current_step_key")
+        step_label = str(step or "validation").replace("_", " ")
+        if row["collecting"]:
+            code = "awaiting_collection"
+            reason = f"Validation finished · {step_label}"
+            action = "Wait for the scheduler to collect the result"
+        elif row["status"] == "pending":
+            code = "validation_queued"
+            reason = f"Queued for {step_label}"
+            action = "Wait for the scheduler to start the next step"
+        else:
+            code = "validation_in_flight"
+            reason = f"Validation in progress · {step_label}"
+            action = "Wait for this validation to finish"
+        return _blocker(reason, code, "evidence", "gauntlet_workflow", ("wait", action),
+                        workflow_status=row["status"], step=step)
     if row is None or row["status"] not in {
-        "blocked_data", "blocked_runtime", "blocked_operator", "cancelled", "failed_gate", "running",
+        "blocked_data", "blocked_runtime", "blocked_operator", "cancelled", "failed_gate",
     }:
         return None
     status = row["status"]
     try:
-        payload = json.loads(row["error_json"] or row["output_json"] or "{}")
+        payload = json.loads(row["error_json"] or "{}")
     except (ValueError, TypeError):
         payload = {}
     if not isinstance(payload, dict):
@@ -822,20 +888,66 @@ def _current_workflow_blocker(strategy_id: str) -> dict | None:
         "blocked_operator": ("review_strategy", "Review the workflow block before resuming validation"),
         "cancelled": ("review_strategy", "Workflow cancelled — review it before explicitly restarting validation"),
         "failed_gate": _DEFAULT_MERIT_ACTION,
-        "running": ("wait", "Wait — the workflow is processing this strategy"),
     }
-    code = str(payload.get("reason_code") or ("validation_in_flight" if status == "running" else status))
-    reason = str(payload.get("message") or f"Workflow {status} — current step: {row['current_step_key'] or 'none'}")
+    transition = payload["transition"] if isinstance(payload.get("transition"), dict) else {}
+    code = str(payload.get("reason_code") or transition.get("reason_code") or status)
+    # Older workflow records kept the gate's evidence code inside a generic
+    # transition failure. Prefer that code over the outer transport status.
+    if code in {status, "gate_failure", "gate_reject", "overfitting_guardrails"}:
+        code = str(transition.get("gate_reason_code") or code)
+    if status in {"blocked_data", "blocked_runtime", "failed_gate"} and code in _REASON_CODE_ACTIONS:
+        actions[status] = _REASON_CODE_ACTIONS[code]
+    blocked_step = row.get("blocking_step_key") or row["current_step_key"]
+    reason = str(payload.get("message") or f"Workflow {status} — step: {blocked_step or 'none'}")
     if status in {"blocked_data", "blocked_runtime"} and payload.get("retryable") is False:
         actions[status] = ("review_strategy", "Resolve the missing evidence or configuration before starting a new validation")
         if code == "insufficient_evidence":
             actions[status] = ("review_strategy", "Gather enough independent validation data, then start a new validation")
     kind = "merit" if status == "failed_gate" else "evidence"
-    if code == "gate_contention":
+    if status == "failed_gate":
+        from forven.policy import GateRejection, classify_rejection_reason
+
+        _, kind = classify_rejection_reason(GateRejection(reason, reason_code=code))
+        if payload.get("merit") is False:
+            kind = "evidence"
+        if kind == "evidence":
+            actions[status] = _REASON_CODE_ACTIONS.get(
+                code, ("review_strategy", "Resolve the missing validation evidence before retrying")
+            )
+    if code in {"gate_contention", "paper_queue_full"}:
         kind = "contention"
         actions[status] = ("wait", "Wait for pipeline capacity or resolve the pending slot decision")
-    return _blocker(reason, code, kind,
-                    "gauntlet_workflow", actions[status], workflow_status=status, step=row["current_step_key"])
+    from forven.gauntlet.models import REPAIRABLE_VALIDATION_STEPS, normalize_step_key
+
+    observed = payload.get("validation_steps") or transition.get("validation_steps")
+    steps = [normalize_step_key(key) for key in observed] if isinstance(observed, list) else []
+    steps = [key for key in steps if key in REPAIRABLE_VALIDATION_STEPS]
+    reruns = {}
+    if isinstance(payload.get("validation_reruns"), dict):
+        for key, state in payload["validation_reruns"].items():
+            key = normalize_step_key(key)
+            if key in REPAIRABLE_VALIDATION_STEPS and state in (
+                "scheduled", "held", "exhausted", "unavailable", "changed", "removed",
+            ):
+                reruns[key] = state
+    if reruns and status == "blocked_runtime":
+        # Only operator-required work should suggest a manual intervention.
+        manual = {key: state for key, state in reruns.items() if state not in {"scheduled", "changed"}}
+        if manual:
+            detail = ", ".join(f"{key.replace('_', ' ')} ({state})" for key, state in manual.items())
+            actions[status] = ("run_validation_suite", f"Review validation for {detail}. Check coverage before retrying.")
+        elif "changed" in reruns.values():
+            actions[status] = ("wait", "New evidence arrived. Wait for the gate to check it before starting another run.")
+        else:
+            actions[status] = ("wait", "The affected tests are scheduled. Wait for the workflow to collect their results.")
+    if "removed" in reruns.values():
+        actions[status] = ("review_strategy", "Review the cancelled or removed validation before retrying this step")
+    return _blocker(
+        reason, code, kind, "gauntlet_workflow", actions[status], workflow_status=status,
+        step=blocked_step, validation_steps=list(dict.fromkeys([*steps, *reruns])),
+        validation_reruns=reruns or None,
+        retryable=payload.get("retryable") if isinstance(payload.get("retryable"), bool) else None,
+    )
 
 
 def _explain_row(
@@ -851,12 +963,18 @@ def _explain_row(
     ``prefetched``: bulk-loaded fleet metadata so the fleet view does not open
     per-strategy SQLite connections."""
     from forven.policy import (
+        GateRejection,
         check_promotion_readiness,
         evaluate_promotion,
     )
 
     strategy_id = str(row.get("id") or "").strip()
-    stage = normalize_stage(str(row.get("stage") or row.get("status") or ""))
+    raw_stage = str(row.get("stage") or "").strip().lower() or str(row.get("status") or "").strip().lower()
+    stage = normalize_stage(raw_stage)
+    if raw_stage in REFERENCE_STAGES or (stage in PRE_PAPER and str(row.get("owner") or "").strip().lower() == "system"):
+        stage = "reference"
+    status_reason = str(row.get("status_reason") or "").strip()
+    untestable_code = None
     stage_changed_at = str(row.get("stage_changed_at") or "").strip() or None
     next_stage = _NEXT_STAGE.get(stage)
     # Live probation is a record beside live_graduated (forven.probation), shown
@@ -865,10 +983,13 @@ def _explain_row(
 
     promotable: bool | None = None
     gate_reason: str | None = None
+    deferral: dict[str, Any] = {}
     blockers: list[dict] = []
     seen_reasons: set[str] = set()
     readiness_steps: list[dict] = []
     gauntlet_summary: dict | None = None
+    workflow = None
+    comparisons: list[dict] = []
     in_flight = False
 
     evidence: dict[str, Any] = {}
@@ -877,26 +998,68 @@ def _explain_row(
     else:
         latest = _latest_result_times(strategy_id)
     if "backtest" in latest:
+        evidence["last_backtest_id"] = latest["backtest"]["result_id"]
         evidence["last_backtest_at"] = latest["backtest"]["at"]
         evidence["last_backtest_age_days"] = _age_days(latest["backtest"]["at"], now)
     if "optimization" in latest:
+        evidence["last_optimization_id"] = latest["optimization"]["result_id"]
         evidence["last_optimization_at"] = latest["optimization"]["at"]
         evidence["last_optimization_age_days"] = _age_days(latest["optimization"]["at"], now)
 
-    if stage == "quick_screen":
-        promotable, reason = evaluate_promotion(
-            strategy_id, stage, "gauntlet", record_rejection=False, dry_run=True
-        )
+    if stage not in ACTIVE_STAGES:
+        promotable = False
+        gate_reason = status_reason or f"{_STAGE_LABELS.get(stage, stage)} strategies are outside the active pipeline"
+        if stage == "archived" and is_untestable_reason(status_reason):
+            untestable_code = status_reason.split(":", 2)[1].strip().lower() or "unknown"
+            if any(token in untestable_code for token in ("history", "coverage", "data", "feed", "stream", "candles")):
+                action = ("fix_data", "Check the required market history and feeds before testing a new candidate")
+            else:
+                action = ("review_strategy", "Correct the testability issue before running a new candidate")
+            blockers.append(_blocker(gate_reason, f"untestable:{untestable_code}", "untestable", "stage", action))
+        else:
+            action = ("review_strategy", "Review the lifecycle history before considering a new candidate")
+            if stage == "reference":
+                action = ("new_candidate", "Create a strategy from this reference before testing it in the pipeline")
+            blockers.append(_blocker(gate_reason, stage, "terminal", "stage", action))
+            if stage in {"archived", "rejected"}:
+                from forven.policy import holdout_gate_reason
+
+                holdout = holdout_gate_reason(strategy_id, submit=False)
+                if holdout and holdout[1] == "holdout_reject":
+                    blockers.append(_blocker(holdout[0], holdout[1], "merit", "holdout_gate",
+                                             _REASON_CODE_ACTIONS["holdout_reject"]))
+                    blockers[0]["action"] = blockers[-1]["action"]
+
+    elif stage == "quick_screen":
+        with pipeline_comparisons.capture() as comparisons:
+            promotable, reason = evaluate_promotion(
+                strategy_id, stage, "gauntlet", record_rejection=False, dry_run=True
+            )
         gate_reason = str(reason)
+        if promotable and getattr(reason, "reason_code", None) in {"research_testing_mode", "paper_test_mode"}:
+            deferral = {"profitability_deferred": True, "gate_reason_code": reason.reason_code,
+                        "testing_notice": str(reason)}
         if not promotable:
             code, kind, action = _classify_gate_reason(reason)
             seen_reasons.add(gate_reason)
             blockers.append(_blocker(gate_reason, code, kind, "quick_screen_gate", action))
+        else:
+            from forven.transition_evidence import has_traded_backtest
+
+            with kv_read_scope() as conn:
+                if not has_traded_backtest(conn, strategy_id):
+                    promotable = False
+                    gate_reason = "Gauntlet entry requires a successful canonical backtest with at least one trade"
+                    blockers.append(_blocker(
+                        gate_reason, "canonical_backtest_required", "evidence", "quick_screen_gate",
+                        ("run_backtest", "Complete the Quick Screen backtest on the registered market and settings"),
+                    ))
 
     elif stage == "gauntlet":
         from forven.gauntlet.status import get_strategy_gauntlet_status
 
-        status_payload = get_strategy_gauntlet_status(strategy_id)
+        with pipeline_comparisons.capture() as comparisons:
+            status_payload = get_strategy_gauntlet_status(strategy_id)
         if status_payload.get("ok"):
             promotable = bool(status_payload.get("ready_for_paper"))
             gate_reason = status_payload.get("promotion_reason")
@@ -914,22 +1077,16 @@ def _explain_row(
             }
             evidence["validation_tests"] = _validation_evidence(status_payload.get("tests") or {}, now)
             if not promotable and gate_reason:
-                code, kind, action = _classify_gate_reason(gate_reason)
+                reason_code = status_payload.get("promotion_reason_code") or getattr(gate_reason, "reason_code", None)
+                steps = status_payload.get("validation_steps") or getattr(gate_reason, "validation_steps", ())
+                code, kind, action = _classify_gate_reason(GateRejection(str(gate_reason), reason_code=reason_code))
                 seen_reasons.add(str(gate_reason))
-                blockers.append(_blocker(str(gate_reason), code, kind, "gauntlet_gate", action))
-            if in_flight and status_payload.get("current_step"):
-                reason = f"Gauntlet workflow running — current step: {status_payload.get('current_step')}"
-                if reason not in seen_reasons:
-                    seen_reasons.add(reason)
-                    blockers.append(
-                        _blocker(
-                            reason,
-                            "validation_in_flight",
-                            "evidence",
-                            "gauntlet_workflow",
-                            ("wait", "Wait — the gauntlet is processing this strategy"),
-                        )
-                    )
+                blockers.append(_blocker(str(gate_reason), code, kind, "gauntlet_gate", action,
+                                         validation_steps=list(steps)))
+        else:
+            gate_reason = "Gauntlet status unavailable"
+            blockers.append(_blocker(gate_reason, "gate_unavailable", "evidence", "gauntlet_gate",
+                                     _REASON_CODE_ACTIONS["gate_unavailable"]))
         # The gauntlet status above already ran this gate; don't run it twice
         # per strategy on every fleet refresh.
         readiness = check_promotion_readiness(strategy_id, include_gate=False)
@@ -937,56 +1094,71 @@ def _explain_row(
         blockers.extend(_readiness_blockers(readiness_steps, "promotion_readiness", seen_reasons))
 
     elif stage == "paper":
-        # PROBATION-ONLY: the next gate from paper is live probation.
+        # The paper door leads only to reduced-size live probation. No read
+        # authorizes a transition or places an order.
         report = _probation_entry(strategy_id, probation_ready)
-        if report is not None:
-            promotable = bool(report.get("eligible"))
-            failing = report.get("failing") or []
-            gate_reason = (
-                "; ".join(f"{c['label']}: {c['detail']}" for c in failing)
-                or "Every probation check passes"
-            )
+        failing = (report or {}).get("failing") or []
+        if not report or (not report.get("eligible") and not failing):
+            gate_reason = "Probation entry checks are unavailable"
+            blockers.append(_blocker(gate_reason, "probation_unavailable", "evidence", "probation_gate",
+                                     ("retry", "Refresh the checks before considering live probation")))
+        else:
+            promotable = report.get("eligible") is True and not failing
             for check in failing:
                 kind, code, action = _PROBATION_CHECKS.get(
-                    check.get("key"), ("merit", "probation_check", _DEFAULT_MERIT_ACTION)
+                    check.get("key"), ("evidence", "probation_check", ("review_strategy", "Review this probation check"))
                 )
                 kind, code, action = _paper_check_override(check, kind, code, action)
                 reason = f"{check['label']}: {check['detail']}"
-                seen_reasons.add(reason)
                 blockers.append(_blocker(reason, code, kind, "probation_gate", action, check=check.get("key")))
+            # An actionable repair comes before passive progress on the same sample.
+            blockers.sort(key=lambda b: b["action"]["key"] == "wait")
+            gate_reason = "; ".join(b["reason"] for b in blockers) or "Every probation check passes"
             evidence["probation"] = _probation_entry_evidence(report, probation_knobs)
-        if prefetched is not None:
-            last_trade_at = prefetched["last_paper_trade"].get(strategy_id)
-        else:
-            last_trade_at = _last_paper_trade_at(strategy_id, stage_changed_at)
-        if last_trade_at:
-            evidence["paper"] = {
-                "last_trade_at": last_trade_at,
-                "last_trade_age_days": _age_days(last_trade_at, now),
-            }
+            comparisons = pipeline_comparisons.probation_entry(evidence["probation"])
+            last_trade_at = report.get("last_matched_at")
+            if "last_matched_at" not in report:
+                last_trade_at = (
+                    prefetched["last_paper_trade"].get(strategy_id) if prefetched is not None
+                    else _last_paper_trade_at(strategy_id, stage_changed_at)
+                )
+            if last_trade_at:
+                evidence["paper"] = {
+                    "last_trade_at": last_trade_at,
+                    "last_trade_age_days": _age_days(last_trade_at, now),
+                }
 
     elif stage == "live_graduated":
-        probation_view = _probation_live(strategy_id, detail=probation_ready is None)
+        probation_view, entry_block = _probation_live(strategy_id)
+        if entry_block:
+            evidence["live_entry_block"] = entry_block
+            blockers.append(_blocker(
+                entry_block, "live_entries_blocked", "evidence", "probation_gate",
+                ("review_probation", "Review live authorization and lifecycle history before taking new entries"),
+            ))
+            gate_reason = entry_block
         if probation_view is not None:
             pipeline_stage = "probation"
             next_stage = "live_graduated"
             evidence["probation"] = probation_view
-            graduation = probation_view.get("graduation")
-            if graduation is not None:
-                promotable = bool(graduation.get("eligible"))
-                for check in graduation.get("failing") or []:
-                    blockers.append(_blocker(
-                        f"{check['label']}: {check['detail']}", "probation_graduation",
-                        "evidence", "probation_gate", ("wait", "Keep trading in probation"),
-                        check=check.get("key"),
-                    ))
+            comparisons = pipeline_comparisons.graduation(probation_view)
+            blockers.extend(_graduation_blockers(probation_view))
+            graduation = probation_view.get("graduation") or {}
+            promotable = graduation.get("eligible") is True and not blockers
+            gate_reason = "; ".join(b["reason"] for b in blockers) or "Graduation checks pass"
 
-    if stage in {"quick_screen", "gauntlet"}:
-        workflow_blocker = _current_workflow_blocker(strategy_id)
+    if stage in PRE_PAPER:
+        if prefetched is not None:
+            workflow = prefetched["workflows"].get(strategy_id)
+        else:
+            with get_db() as conn:
+                workflow = current_workflows(conn, [strategy_id], details=True).get(strategy_id)
+        workflow_blocker = _current_workflow_blocker(workflow)
         if workflow_blocker:
-            # The current data/runtime/cancellation condition explains what the
-            # operator can do now. A downstream "no metrics" message does not.
-            blockers.insert(0, workflow_blocker)
+            # Stale or incomplete evidence while a workflow is in progress is
+            # not an instruction to launch another job. Keep the checklist as
+            # supporting detail, but only surface the current stopping point.
+            blockers = [workflow_blocker]
             promotable = False
             gate_reason = workflow_blocker["reason"]
             in_flight = workflow_blocker["workflow_status"] == "running"
@@ -1017,7 +1189,9 @@ def _explain_row(
             f"Review pending approval #{pending_approval['id']} ({pending_approval.get('approval_type') or 'approval'})",
         )
     elif status == "ready" and stage == "paper":
-        next_action = _action_payload("start_probation", "Ready — start probation on the strategy page")
+        next_action = _action_payload("start_probation", "Review reduced-size live probation and its risks on the strategy page")
+    elif pipeline_stage == "probation" and promotable:
+        next_action = _action_payload("review_graduation", "Review graduation to full live size and its risks")
     elif status == "ready" and next_stage:
         next_action = _action_payload("promote", f"Ready — promote to {_STAGE_LABELS.get(next_stage, next_stage)}")
     elif blockers:
@@ -1031,7 +1205,7 @@ def _explain_row(
             "trigger": _TRANSITION_TRIGGERS.get(pipeline_stage),
         }
     elif stage == "live_graduated":
-        next_transition = {"to_stage": None, "label": "Live", "trigger": _LIVE_STANDING_NOTE}
+        next_transition = {"to_stage": None, "label": "Live", "trigger": gate_reason or _LIVE_STANDING_NOTE}
 
     return {
         "id": strategy_id,
@@ -1042,6 +1216,12 @@ def _explain_row(
         "type": row.get("type"),
         "stage": stage,
         "pipeline_stage": pipeline_stage,
+        "lifecycle_status": row.get("status"),
+        "workflow": {
+            "id": workflow.get("workflow_id"), "status": workflow["status"],
+            "current_step": workflow.get("current_step_key"), "collecting": bool(workflow.get("collecting")),
+        } if workflow else None,
+        "untestable_code": untestable_code,
         "stage_label": _STAGE_LABELS.get(pipeline_stage, pipeline_stage),
         "stage_changed_at": stage_changed_at,
         "days_in_stage": _age_days(stage_changed_at, now),
@@ -1049,10 +1229,12 @@ def _explain_row(
         "status": status,
         "promotable": promotable,
         "gate_reason": gate_reason,
+        **deferral,
         "blockers": blockers,
         "next_action": next_action,
         "next_transition": next_transition,
         "evidence": evidence,
+        "comparisons": comparisons,
         "readiness_steps": readiness_steps,
         "gauntlet": gauntlet_summary,
         "pending_approval": pending_approval,
@@ -1063,10 +1245,27 @@ def _explain_row(
 
 _STAGE_RANK = {"quick_screen": 1, "gauntlet": 2, "paper": 3, "live_graduated": 4}
 
-_STRATEGY_COLUMNS = (
-    "id, display_id, name, display_name, type, symbol, timeframe, stage, status, "
-    "status_reason, demotion_count, stage_changed_at, created_at, updated_at"
-)
+
+def _data_issues(strategy_id: str) -> dict:
+    """Look up source and feed repairs for a single affected strategy, never in a fleet poll."""
+    try:
+        from forven.dataeng.contracts import strategy_contract
+
+        contract = strategy_contract(strategy_id)
+        return {
+            "verdict": contract["verdict"],
+            "summary": contract["summary"],
+            "requirements": [
+                item for item in contract["requirements"] if item["status"] in {"missing", "blocked", "warn"}
+            ],
+        }
+    except Exception as exc:
+        log.debug("Data readiness unavailable for %s: %s", strategy_id, exc)
+        return {
+            "verdict": "unavailable",
+            "summary": "Check the strategy market and timeframe, then retry data readiness.",
+            "requirements": [],
+        }
 
 
 def explain_strategy(strategy_id: str) -> dict:
@@ -1078,12 +1277,20 @@ def explain_strategy(strategy_id: str) -> dict:
         return {"ok": False, "error": "strategy_id_required", "strategy_id": strategy_id}
     with get_db() as conn:
         row = conn.execute(
-            f"SELECT {_STRATEGY_COLUMNS} FROM strategies WHERE id = ?", (clean_id,)
+            f"SELECT {STRATEGY_COLUMNS} FROM strategies WHERE id = ?", (clean_id,)
         ).fetchone()
     if not row:
         return {"ok": False, "error": "strategy_not_found", "strategy_id": clean_id}
     now = datetime.now(timezone.utc)
-    payload = _explain_row(dict(row), now)
+    try:
+        with kv_read_scope():
+            payload = _explain_row(dict(row), now)
+        if (payload.get("next_action") or {}).get("key") == "fix_data":
+            payload["evidence"]["data_readiness"] = _data_issues(clean_id)
+    except Exception as exc:
+        log.warning("Pipeline evidence unavailable for %s: %s", clean_id, exc)
+        return {"ok": False, "error": "evidence_unavailable", "strategy_id": clean_id,
+                "detail": "Check the backend and data sources in Diagnostics, then retry."}
     return sanitize_non_finite({"ok": True, "generated_at": now.isoformat(), "strategy": payload})
 
 
@@ -1096,46 +1303,34 @@ def explain_pipeline(stage: str | None = None, limit: int = 200) -> dict:
     from forven.gauntlet.store import sanitize_non_finite
 
     requested: tuple[str, ...] = ACTIVE_STAGES
+    stage = str(stage or "").strip().lower()
     if stage:
-        requested = (normalize_stage(stage),)
+        requested = ("probation" if stage == "probation" else normalize_stage(stage),)
     try:
         cap = max(1, min(int(limit), 1000))
     except (TypeError, ValueError):
         cap = 200
 
-    placeholders = ",".join("?" for _ in _TERMINAL_STAGE_ALIASES)
     with get_db() as conn:
-        rows = conn.execute(
-            f"""SELECT {_STRATEGY_COLUMNS} FROM strategies
-                WHERE LOWER(TRIM(COALESCE(stage, status, ''))) NOT IN ({placeholders})
-                ORDER BY datetime(COALESCE(stage_changed_at, updated_at, created_at)) ASC""",
-            _TERMINAL_STAGE_ALIASES,
-        ).fetchall()
-
+        rows = active_rows(conn, details=True)
+    # Preserve the historical live_graduated filter (all live records). The
+    # new probation filter selects only those trading at probation size.
+    matching = [r for r in rows if r["stage"] in requested or r["pipeline_stage"] in requested]
+    selected = [(r, r["stage"]) for r in matching[:cap]]
     now = datetime.now(timezone.utc)
-    probation_ready = _probation_ready_cache()
-    probation_knobs = _probation_knobs()
-    selected: list[tuple[dict, str]] = []
-    truncated = False
-    for raw in rows:
-        row = dict(raw)
-        row_stage = normalize_stage(str(row.get("stage") or row.get("status") or ""))
-        if row_stage not in requested:
-            continue
-        if len(selected) >= cap:
-            truncated = True
-            break
-        selected.append((row, row_stage))
-
-    prefetched = _fleet_prefetch(selected)
     strategies: list[dict] = []
     errors: list[dict] = []
-    for row, _row_stage in selected:
-        try:
-            strategies.append(_explain_row(row, now, probation_ready, probation_knobs, prefetched=prefetched))
-        except Exception as exc:  # one bad strategy must not blank the fleet view
-            log.warning("pipeline explain failed for %s: %s", row.get("id"), exc)
-            errors.append({"id": row.get("id"), "error": str(exc)})
+    with kv_read_scope():
+        has_paper = any(stage == "paper" for _, stage in selected)
+        probation_ready = _probation_ready_cache() if has_paper else {}
+        probation_knobs = _probation_knobs() if has_paper else None
+        prefetched = _fleet_prefetch(selected, probation_ready)
+        for row, _row_stage in selected:
+            try:
+                strategies.append(_explain_row(row, now, probation_ready, probation_knobs, prefetched=prefetched))
+            except Exception as exc:  # one bad strategy must not blank the fleet view
+                log.warning("pipeline explain failed for %s: %s", row.get("id"), exc)
+                errors.append({"id": row.get("id"), "error": str(exc)})
 
     strategies.sort(
         key=lambda s: (
@@ -1143,15 +1338,6 @@ def explain_pipeline(stage: str | None = None, limit: int = 200) -> dict:
             -(s.get("days_in_stage") or 0.0),
         )
     )
-
-    by_stage: dict[str, int] = {}
-    by_pipeline_stage: dict[str, int] = {}
-    by_status: dict[str, int] = {}
-    for s in strategies:
-        by_stage[str(s.get("stage"))] = by_stage.get(str(s.get("stage")), 0) + 1
-        ps = str(s.get("pipeline_stage") or s.get("stage"))
-        by_pipeline_stage[ps] = by_pipeline_stage.get(ps, 0) + 1
-        by_status[str(s.get("status"))] = by_status.get(str(s.get("status")), 0) + 1
 
     from forven import live_evidence, paper_door
     from forven.policy import load_pipeline_config
@@ -1176,8 +1362,14 @@ def explain_pipeline(stage: str | None = None, limit: int = 200) -> dict:
             "pipeline_preset": preset,
             "gates": gates,
             "stages": list(requested),
-            "counts": {"by_stage": by_stage, "by_pipeline_stage": by_pipeline_stage, "by_status": by_status},
-            "truncated": truncated,
+            "counts": {
+                "total": len(matching),
+                "shown": len(strategies),
+                "by_stage": dict(Counter(r["stage"] for r in matching)),
+                "by_pipeline_stage": dict(Counter(r["pipeline_stage"] for r in matching)),
+                "by_status": dict(Counter(r["status"] for r in strategies)),
+            },
+            "truncated": len(matching) > cap,
             "strategies": strategies,
             "errors": errors,
         }

@@ -2,7 +2,7 @@
 
 Targets the same REST API the MCP server and the Svelte/Tauri frontend use
 (default http://127.0.0.1:8003). Stdlib only (urllib) so it runs in any Python
-3.8+ environment an AI harness might have — no httpx/requests needed.
+3.11+ environment supported by Forven — no httpx/requests needed.
 
 Endpoint map mirrors forven/mcp_server/server.py (the proven set):
   GET  /api/health
@@ -12,12 +12,16 @@ Endpoint map mirrors forven/mcp_server/server.py (the proven set):
   POST /api/ai-dropzone/sessions[/{id}/close]
   GET  /api/strategies                         (?status=)
   GET  /api/strategies/{id}/container
-  GET  /api/lifecycle/strategies/{id}/readiness
+  GET  /api/lifecycle/strategies/{id}/gate-report
+  GET  /api/lifecycle/pipeline/activity
   GET  /api/data/readiness/strategy/{id}
   POST /api/data/readiness
   GET  /api/backtesting/runs                    (?limit=)
   GET  /api/results/{id}                        (and ?strategy=&limit=)
+  GET  /api/robustness/results/{id}
+  GET  /api/probation[/strategies/{id}]
   POST /api/strategies/intake/register-file
+  POST /api/lifecycle/strategies/{id}/enqueue
   POST /api/backtesting/run
   POST /api/backtesting/optimize
   POST /api/backtesting/verdict/run
@@ -27,12 +31,17 @@ Endpoint map mirrors forven/mcp_server/server.py (the proven set):
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any, Iterable
+
+from forven.agent.errors import access_denied, backtest_failure, http_hint
+from forven.agent.paths import route_id
+from forven.agent.promotions import promotion_request
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8003"
 
@@ -41,15 +50,11 @@ STAGE_QUICK_SCREEN = "quick_screen"
 STAGE_GAUNTLET = "gauntlet"
 STAGE_PAPER = "paper"
 
-# Quick-screen gate thresholds. The default fair-sample rule (2026-10 gate plan)
-# judges the WHOLE window (in-sample plus out-of-sample): 20+ trades, Sharpe above
-# 0, profit factor >= 1, drawdown < 30%, and an out-of-sample slice that does not
-# lose badly (Sharpe above -0.5). The gauntlet widens a thin window to up to 1,460
-# days before judging, so a short-of-trades pre-check is not a verdict. These mirror
-# the live pipeline config; treat them as guidance for pre-screening.
+# Optional estimates for offline comparison, shared with the TypeScript helper.
+# Read get_gate_report for the active preset and authoritative measurements.
 QUICK_SCREEN_THRESHOLDS = {
     "min_profit_factor": 1.0,    # whole window; aim >=1.3 ("fitness")
-    "min_sharpe": 0.0,           # whole window must be above; cost_stress later needs ~0.3+
+    "min_sharpe": 0.0,           # whole window must be above
     "max_sharpe": 5.0,           # leak guard, either slice
     "max_drawdown_pct": 0.30,
     "min_trades": 20,            # whole window, after widening
@@ -75,8 +80,8 @@ class ForvenAgentClient:
     Args:
         base_url: backend origin (default env FORVEN_API_URL or :8003).
         api_key / operator_key: optional auth headers (env FORVEN_API_KEY /
-            FORVEN_OPERATOR_KEY). Not needed for local calls; required only if
-            the backend is exposed beyond localhost with auth enabled.
+            FORVEN_OPERATOR_KEY). Protected operator routes, including gate
+            reports, require both keys even on a loopback installation.
         timeout: per-request seconds (backtests are slow; default 300).
     """
 
@@ -104,11 +109,12 @@ class ForvenAgentClient:
         headers = {"accept": "application/json"}
         if data is not None:
             headers["content-type"] = "application/json"
-        if self.api_key:
-            headers["x-api-key"] = self.api_key
-        if self.operator_key:
-            headers["x-operator-key"] = self.operator_key
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        # urllib copies ordinary headers to redirects, even to another origin.
+        if self.api_key:
+            req.add_unredirected_header("x-api-key", self.api_key)
+        if self.operator_key:
+            req.add_unredirected_header("x-operator-key", self.operator_key)
         try:
             with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
                 raw = resp.read()
@@ -140,20 +146,30 @@ class ForvenAgentClient:
                         params={"limit": limit, "include_closed": str(include_closed).lower()})
 
     def get_session(self, session_id: str) -> Any:
-        return self.get(f"/api/ai-dropzone/sessions/{session_id}")
+        return self.get(f"/api/ai-dropzone/sessions/{route_id(session_id)}")
 
     def list_strategies(self, status: str | None = None) -> Any:
         return self.get("/api/strategies", params={"status": status})
 
     def get_strategy(self, strategy_id: str) -> Any:
         """Full container for a strategy (includes status/stage/params/metrics)."""
-        return self.get(f"/api/strategies/{strategy_id}/container")
+        return self.get(f"/api/strategies/{route_id(strategy_id)}/container")
 
     def get_recent_runs(self, limit: int = 20) -> Any:
         return self.get("/api/backtesting/runs", params={"limit": limit})
 
     def get_result(self, result_id: str) -> Any:
-        return self.get(f"/api/results/{result_id}")
+        return self.get(f"/api/results/{route_id(result_id)}")
+
+    def get_robustness_result(self, result_id: str) -> Any:
+        """Read one persisted validation run."""
+        return self.get(f"/api/robustness/results/{route_id(result_id)}")
+
+    def get_probation(self, strategy_id: str | None = None) -> Any:
+        """Read operator probation evidence without changing trading state."""
+        if strategy_id is None:
+            return self.get("/api/probation")
+        return self.get(f"/api/probation/strategies/{route_id(strategy_id)}")
 
     def data_census(self, stream: str | None = None, limit_worst: int = 50) -> Any:
         """Freshness SLA census of every stored series (GET /api/data/sla)."""
@@ -178,37 +194,14 @@ class ForvenAgentClient:
         return self.get("/api/lifecycle/paper-pool/live-recheck")
 
     def get_gate_report(self, strategy_id: str) -> dict:
-        """Composite read: container + lifecycle readiness + latest result.
+        """The current transition, measurements, waits and actions from the real gate."""
+        from forven.agent.reports import fetch_gate_report
 
-        Mirrors the MCP forven_get_gate_report; use to diagnose why a strategy
-        is/ isn't promotable without driving the lifecycle. ``readiness`` is the
-        checklist for the next hop (``target_stage``): gauntlet->paper, or for
-        a paper strategy the paper->live checklist ending in the real gate.
-        """
-        report: dict[str, Any] = {"strategy_id": strategy_id}
-        stage = ""
-        try:
-            report["container"] = self.get(f"/api/strategies/{strategy_id}/container")
-            row = report["container"].get("strategy") if isinstance(report["container"], dict) else None
-            if isinstance(row, dict):
-                stage = str(row.get("stage") or "").strip().lower()
-        except ForvenAPIError as e:
-            report["container_error"] = str(e)
-        is_paper = stage.startswith("paper")
-        report["target_stage"] = "live_graduated" if is_paper else "paper"
-        path = "paper-live-readiness" if is_paper else "readiness"
-        try:
-            report["readiness"] = self.get(f"/api/lifecycle/strategies/{strategy_id}/{path}")
-        except ForvenAPIError:
-            report["readiness"] = None
-        try:
-            results = self.get("/api/results", params={"strategy": strategy_id, "limit": 1})
-            rows = results.get("results") if isinstance(results, dict) else results
-            if rows:
-                report["latest_result"] = rows[0]
-        except ForvenAPIError:
-            pass
-        return report
+        return fetch_gate_report(self.get, strategy_id)
+
+    def get_pipeline_activity(self) -> dict:
+        """Live inventory including pending, running and completed validation work."""
+        return self.get("/api/lifecycle/pipeline/activity")
 
     def get_data_readiness(self, strategy_id: str | None = None, *, symbol: str | None = None,
                            timeframe: str | None = None, streams: Iterable[str] | None = None,
@@ -223,7 +216,7 @@ class ForvenAgentClient:
         reads anything beyond candles.
         """
         if strategy_id:
-            return self.get(f"/api/data/readiness/strategy/{urllib.parse.quote(str(strategy_id), safe='')}")
+            return self.get(f"/api/data/readiness/strategy/{route_id(strategy_id)}")
         if not symbol or not timeframe:
             raise ValueError("pass strategy_id, or symbol and timeframe")
         body: dict[str, Any] = {"symbol": symbol, "timeframe": timeframe}
@@ -233,23 +226,33 @@ class ForvenAgentClient:
                 body[key] = value
         return self.post("/api/data/readiness", body)
 
-    def get_status(self, strategy_id: str) -> dict:
-        """Lightweight {id, stage, status} for a strategy (for polling).
+    def get_status(self, strategy_id: str, *, timeout: float | None = None) -> dict:
+        """Poll one current gate. The stored stage can outlive a failed workflow."""
+        from forven.agent.reports import fetch_gate_report
 
-        The container nests these under `configuration` (with `strategy` and
-        top-level as fallbacks across backend versions).
-        """
-        c = self.get_strategy(strategy_id)
-        stage = status = None
-        if isinstance(c, dict):
-            for key in ("configuration", "strategy"):
-                obj = c.get(key)
-                if isinstance(obj, dict) and (obj.get("stage") or obj.get("status")):
-                    stage, status = obj.get("stage"), obj.get("status")
-                    break
-            else:
-                stage, status = c.get("stage"), c.get("status")
-        return {"id": strategy_id, "stage": stage, "status": status}
+        def read(path: str) -> Any:
+            return self.get(path, timeout=timeout) if timeout is not None else self.get(path)
+
+        report = fetch_gate_report(read, strategy_id)
+        stage = report.get("stage")
+        status = report.get("lifecycle_status")
+        if report.get("legacy"):
+            container = report.get("container") or {}
+            for row in (container.get("configuration"), container.get("strategy"), container):
+                if isinstance(row, dict):
+                    status = status or row.get("status")
+        snapshot = {
+            "id": report["strategy_id"], "stage": stage, "status": status or stage,
+            "gate_status": report.get("status"), "gate_reason": report.get("gate_reason"),
+            "workflow": report.get("workflow"), "next_actions": report.get("next_actions", []),
+            **{key: report[key] for key in (
+                "pipeline_stage", "gate_reason_code", "manual_action_required", "next_action",
+                "blockers", "untestable_code", "execution", "profitability_deferred", "testing_notice",
+            ) if key in report},
+        }
+        if report.get("ok") is False:
+            snapshot["error"] = report.get("error") or "Gate report unavailable."
+        return snapshot
 
     # ── write tools ────────────────────────────────────────────────────
     def create_session(self, label: str = "", actor: str = "ai-agent", objective: str = "") -> Any:
@@ -257,7 +260,7 @@ class ForvenAgentClient:
                          {"label": label, "actor": actor, "objective": objective})
 
     def close_session(self, session_id: str) -> Any:
-        return self.post(f"/api/ai-dropzone/sessions/{session_id}/close")
+        return self.post(f"/api/ai-dropzone/sessions/{route_id(session_id)}/close")
 
     def register_file(self, file_path: str, session_id: str | None = None,
                       source: str = "ai_agent") -> Any:
@@ -299,17 +302,15 @@ class ForvenAgentClient:
 
     def promote(self, strategy_id: str, to_status: str, *, from_status: str | None = None,
                 reason: str = "", force: bool = False) -> Any:
-        body: dict[str, Any] = {"to_status": to_status, "reason": reason, "force": force}
-        if from_status:
-            body["from_status"] = from_status
-        return self.post(f"/api/strategies/{strategy_id}/promote", body)
+        body = promotion_request(to_status, from_status, reason, force)
+        return self.post(f"/api/strategies/{route_id(strategy_id)}/promote", body)
 
     # ── high-level helpers ─────────────────────────────────────────────
     @staticmethod
     def compact_result(result: Any) -> dict:
         """Reduce a backtest result to its in_sample/out_of_sample headline metrics."""
-        if not isinstance(result, dict):
-            return {"error": "non-dict result"}
+        if error := backtest_failure(result):
+            return error
         m = result.get("metrics") if isinstance(result.get("metrics"), dict) else result
         keys = ("profit_factor", "sharpe", "total_trades", "max_drawdown_pct",
                 "win_rate", "total_return_pct")
@@ -328,6 +329,8 @@ class ForvenAgentClient:
         Sharpe of the whole window are the slices' trade-weighted averages (the
         gate itself reads the summed gross profit and loss).
         """
+        if isinstance(compact, dict) and compact.get("error"):
+            return {"pass": None, "reasons": [compact["error"]]}
         t = {**QUICK_SCREEN_THRESHOLDS, **(thresholds or {})}
         reasons: list[str] = []
 
@@ -377,44 +380,37 @@ class ForvenAgentClient:
     def enqueue_candidate(self, file_path: str, dataset_id: str, *, session_id: str | None = None,
                           thresholds: dict | None = None, trade_mode: str | None = None,
                           parameters: dict | None = None) -> dict:
-        """Full genuine pipeline step: register -> backtest -> quick-screen -> promote to gauntlet.
+        """Register and request the canonical workflow. Enqueued does not mean passed.
 
-        Never forces a gate (force=False). Returns a structured verdict; the
-        background gauntlet Advancer then drives a genuine passer toward paper.
+        A supplied threshold override applies only to the offline quick_screen
+        helper. A caller wishing to experiment must do so before enqueueing.
         """
-        verdict: dict[str, Any] = {"file": file_path, "dataset_id": dataset_id}
+        verdict: dict[str, Any] = {"file": file_path, "dataset_id": dataset_id, "enqueued": False}
+        if thresholds:
+            return {**verdict, "error": "Use quick_screen() for local estimates. Enqueue uses server settings."}
         reg = self.register_file(file_path, session_id=session_id)
-        sid = reg.get("strategy_id") if isinstance(reg, dict) else None
-        verdict["strategy_id"] = sid
-        verdict["lookahead_blocked"] = reg.get("lookahead_blocked") if isinstance(reg, dict) else None
-        if not sid:
-            verdict["error"] = "registration returned no strategy_id"
-            return verdict
-        res = self.run_backtest(sid, dataset_id, trade_mode=trade_mode, parameters=parameters,
-                                session_id=session_id, compact=True)
-        verdict["metrics"] = res
-        screen = self.quick_screen(res, thresholds)
-        verdict["quick_screen"] = screen
-        if not screen["pass"]:
-            verdict["enqueued"] = False
-            return verdict
-        promo = self.promote(sid, STAGE_GAUNTLET, from_status=STAGE_QUICK_SCREEN,
-                             reason="ai_agent enqueue", force=False)
-        msg = json.dumps(promo) if not isinstance(promo, str) else promo
-        # A non-forced promotion races the Advancer; "found gauntlet" means it advanced.
-        verdict["promotion"] = promo
-        verdict["enqueued"] = bool(
-            (isinstance(promo, dict) and promo.get("ok")) or ("found gauntlet" in msg))
-        return verdict
+        if not isinstance(reg, dict) or not reg.get("strategy_id"):
+            message = reg.get("error") if isinstance(reg, dict) else None
+            return {**verdict, "error": message or "Registration returned no strategy ID. Check the file and retry."}
+        sid = reg["strategy_id"]
+        verdict.update(strategy_id=sid, lookahead_blocked=reg.get("lookahead_blocked"))
+        if reg.get("lookahead_blocked") or reg.get("untestable_reason") or reg.get("stage") in {"archived", "rejected"}:
+            return {**verdict, "error": reg.get("untestable_reason") or "Registration blocked. Review the gate report."}
+        body = {"dataset_id": dataset_id, "trade_mode": trade_mode, "parameters": parameters, "session_id": session_id}
+        response = self.post(f"/api/lifecycle/strategies/{route_id(sid)}/enqueue",
+                             {k: v for k, v in body.items() if v is not None})
+        if not isinstance(response, dict) or response.get("strategy_id") != sid or type(response.get("enqueued")) is not bool:
+            return {**verdict, "error": "Unexpected queue response. Read gate-report before submitting again."}
+        return {**verdict, **response}
 
     def get_breadth(self, strategy_id: str) -> Any:
         """The stored breadth test: the strategy's frozen rule on 15 coins (sealed data)."""
-        return self.get(f"/api/strategies/{strategy_id}/breadth")
+        return self.get(f"/api/strategies/{route_id(strategy_id)}/breadth")
 
     def breadth(self, strategy_id: str, *, refresh: bool = False, wait: bool = True,
                 timeout: float = 1800.0, interval: float = 15.0) -> Any:
         """Start (or reuse) a breadth test; with ``wait``, poll until it finishes."""
-        state = self.post(f"/api/strategies/{strategy_id}/breadth?refresh={'true' if refresh else 'false'}")
+        state = self.post(f"/api/strategies/{route_id(strategy_id)}/breadth?refresh={'true' if refresh else 'false'}")
         deadline = time.time() + timeout
         while wait and isinstance(state, dict) and state.get("status") == "running" and time.time() < deadline:
             time.sleep(interval)
@@ -423,23 +419,71 @@ class ForvenAgentClient:
 
     def wait_for_paper(self, strategy_ids: Iterable[str], *, timeout: float = 3600.0,
                        interval: float = 90.0) -> dict:
-        """Poll until each strategy reaches paper or a terminal (archived/failed) state.
+        """Stop on paper, a terminal gate decision, or a required operator action.
 
-        Returns {id: {"stage", "status"}} final snapshot. HTTP-only (no DB).
+        Preserve the last stage, gate decision and next steps on timeout.
         """
-        ids = list(strategy_ids)
-        deadline = time.time() + timeout
+        if not math.isfinite(interval) or interval <= 0 or not math.isfinite(timeout) or timeout < 0:
+            raise ValueError("Use a positive polling interval and a non-negative timeout.")
+        pending = list(dict.fromkeys(sid.strip() for sid in strategy_ids if sid.strip()))
+        if not pending:
+            raise ValueError("Pass at least one strategy ID.")
+        paper = {"paper", "paper_trading"}
+        live = {"probation", "live_graduated", "deployed", "live"}
+        terminal = paper | live | {"archived", "rejected", "failed", "backtest_failed"}
+        stopped = {"blocked_merit", "awaiting_operator", "untestable", "reference"}
+        deadline = time.monotonic() + timeout
         last: dict[str, dict] = {}
-        while time.time() < deadline:
-            snap = {}
-            for sid in ids:
+        while pending and time.monotonic() < deadline:
+            remaining = []
+            for sid in pending:
+                budget = deadline - time.monotonic()
+                if budget <= 0:
+                    remaining.append(sid)
+                    continue
                 try:
-                    snap[sid] = self.get_status(sid)
-                except ForvenAPIError:
-                    snap[sid] = {"id": sid, "status": "?"}
-            last = snap
-            done = all((s.get("status") in ("paper", "archived")) for s in snap.values())
-            if done:
-                break
-            time.sleep(interval)
+                    row = self.get_status(sid, timeout=min(self.timeout, budget))
+                except ForvenAPIError as exc:
+                    if access_denied(exc.status, exc.body) or (400 <= exc.status < 500 and exc.status not in (408, 429)):
+                        raise
+                    row = {"id": sid, "stage": None, "status": None, "error": f"HTTP {exc.status}",
+                           "next_actions": [http_hint(exc.status, exc.body)]}
+                except (TimeoutError, urllib.error.URLError) as exc:
+                    if not isinstance(getattr(exc, "reason", exc), TimeoutError):
+                        raise
+                    row = {"id": sid, "stage": None, "status": None,
+                           "error": "Gate check timed out. Check the API in Diagnostics."}
+                if row.get("error") and row["error"] != "strategy_not_found" and not row.get("stage") and sid in last:
+                    # Retain the last known location, never old permissions or decisions.
+                    row.update(stage=last[sid].get("stage"), status=last[sid].get("status"))
+                last[sid] = row
+                stage = str(row.get("stage") or row.get("status") or "").strip().lower()
+                if (
+                    stage not in terminal and row.get("gate_status") not in stopped
+                    and row.get("manual_action_required") is not True and row.get("error") != "strategy_not_found"
+                ):
+                    remaining.append(sid)
+            pending = remaining
+            if pending:
+                time.sleep(max(0.0, min(interval, deadline - time.monotonic())))
+        for sid in pending:
+            row = last.setdefault(sid, {"id": sid, "stage": None, "status": None})
+            row["timed_out"] = True
+            if not row.get("next_actions"):
+                row["next_actions"] = ["Check the gate report before retrying the wait."]
+        for row in last.values():
+            stage = str(row.get("stage") or row.get("status") or "").strip().lower()
+            if row.get("timed_out"):
+                outcome = "timed_out"
+            elif row.get("error"):
+                outcome = "error"
+            elif row.get("manual_action_required") is True or row.get("gate_status") == "awaiting_operator":
+                outcome = "manual_action_required"
+            elif stage in paper:
+                outcome = "paper"
+            elif stage in live:
+                outcome = "live"
+            else:
+                outcome = "decision"
+            row["wait_outcome"] = outcome
         return last

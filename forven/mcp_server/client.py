@@ -14,6 +14,12 @@ from typing import Any
 
 import httpx
 
+from forven.agent.errors import CONNECTION_HINT, TIMEOUT_HINT, access_denied, http_hint
+
+
+class ForvenAccessError(httpx.HTTPStatusError):
+    """Do not continue a multi-step tool call after access has been denied."""
+
 
 class ForvenClient:
     """Blocking httpx client bound to a single Forven backend."""
@@ -58,18 +64,24 @@ class ForvenClient:
 
     def get(self, path: str, params: dict[str, Any] | None = None) -> Any:
         clean_params = {k: v for k, v in (params or {}).items() if v is not None}
-        response = self._get_client().get(path, params=clean_params or None)
-        self._raise_for_status(response)
-        if not response.content:
-            return None
-        return response.json()
+        return self._request("GET", path, params=clean_params or None)
 
-    def post(self, path: str, json_body: dict[str, Any] | None = None) -> Any:
-        response = self._get_client().post(path, json=json_body or {})
+    def post(
+        self, path: str, json_body: dict[str, Any] | None = None, *, timeout: float | None = None,
+    ) -> Any:
+        if timeout is not None:
+            return self._request("POST", path, json=json_body or {}, timeout=timeout)
+        return self._request("POST", path, json=json_body or {})
+
+    def _request(self, method: str, path: str, **kwargs: Any) -> Any:
+        try:
+            response = self._get_client().request(method, path, **kwargs)
+        except httpx.TimeoutException as exc:
+            raise TimeoutError(f"Forven did not respond in time. {TIMEOUT_HINT}") from exc
+        except httpx.RequestError as exc:
+            raise ConnectionError(f"Could not reach Forven. {CONNECTION_HINT}") from exc
         self._raise_for_status(response)
-        if not response.content:
-            return None
-        return response.json()
+        return response.json() if response.content else None
 
     def _raise_for_status(self, response: httpx.Response) -> None:
         try:
@@ -78,8 +90,11 @@ class ForvenClient:
             body = response.text.strip()
             if len(body) > 1000:
                 body = body[:1000] + "..."
-            message = f"{exc} | response body: {body}" if body else str(exc)
-            raise httpx.HTTPStatusError(
+            message = f"HTTP {response.status_code}. {http_hint(response.status_code, body)}"
+            if body:
+                message += f" {body}"
+            error_type = ForvenAccessError if access_denied(response.status_code, body) else httpx.HTTPStatusError
+            raise error_type(
                 message,
                 request=exc.request,
                 response=exc.response,

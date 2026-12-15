@@ -328,7 +328,7 @@ def test_ceiling_rejects_nonpositive(forven_db):
         risk.set_live_notional_ceiling("", 100.0)
 
 
-def test_kernel_live_open_clamped_to_go_live_ceiling(forven_db, monkeypatch):
+def test_kernel_live_open_clamped_to_go_live_ceiling(forven_db, monkeypatch, liquid_market):
     """An order over the go-live ceiling is SIZED DOWN to it, not refused.
 
     SLICE-1 changed this contract deliberately, and the old assertion (BLOCKED,
@@ -436,7 +436,7 @@ def test_settings_section_persists_budget_keys(forven_db):
 # ---------------------------------------------------------------- kernel open site
 
 
-def test_kernel_live_open_blocked_by_budget(forven_db, monkeypatch):
+def test_kernel_live_open_blocked_by_budget(forven_db, monkeypatch, liquid_market):
     """The precise per-order gate in _kernel_open_live_trade: an order whose
     risk-to-stop would breach the total budget is refused BEFORE any trade row or
     exchange order is created."""

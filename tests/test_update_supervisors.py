@@ -31,7 +31,8 @@ function python3 {
 }
 function warn { :; }
 function info { :; }
-function kill { echo stop-vite; }
+function is_supervised_child { [[ "$1" == "$FRONTEND_PID" ]]; }
+function kill { [[ "$1" == -TERM && "$2" == "$FRONTEND_PID" ]] || exit 2; echo stop-vite; }
 function kill_port_listener { echo "stop-$1"; if [[ "$1" == back ]]; then exit 0; fi; }
 function wait_for_http { return 0; }
 function start_frontend { echo start-vite; }
@@ -51,6 +52,7 @@ for once in 1; do
         if failure == "none":
             assert events[-1] == "stop-back"
     assert not (tmp_path / ".tmp" / "restart.request").exists()
+    assert (tmp_path / ".tmp" / "restart.request.failed").exists() == (failure != "none")
 
 
 @pytest.mark.parametrize("filename", ["start_all.ps1", "watchdog.ps1"])

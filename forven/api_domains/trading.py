@@ -1,15 +1,21 @@
+import hashlib
 import json
+import math
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from typing import TYPE_CHECKING
 
 from forven.config import get_execution_mode
+from forven.control_plane.manual_reconcile import ReconcileScope
 from forven.db import (
     _now,
-    count_trades,
-    get_all_trades,
     get_db,
     get_open_trades,
     get_recent_trades,
+    get_trade_ledger_page,
     get_trades_stats,
     kv_get,
     log_activity,
@@ -22,7 +28,12 @@ from forven.trade_state import (
     is_local_only_paper_trade,
     mark_trade_pending_close_reconcile,
     parse_trade_signal_data,
+    trade_reached_exchange,
 )
+from forven.util import sanitize_json_floats
+
+if TYPE_CHECKING:
+    from forven.api_models import ForceCloseTradeBody
 
 log = logging.getLogger("forven.api")
 
@@ -143,17 +154,19 @@ def _extract_exchange_open_positions(testnet: bool = True, account_address: str 
     from forven.exchange.hyperliquid import get_positions
 
     payload = get_positions(testnet=testnet, account_address=account_address)
-    positions = payload.get("positions", []) if isinstance(payload, dict) else []
+    if (not isinstance(payload, dict) or payload.get("error") or payload.get("degraded")
+            or not isinstance(payload.get("positions"), list)):
+        raise ValueError("The exchange position snapshot is incomplete.")
+    positions = payload["positions"]
     normalized_positions: list[dict] = []
     for raw_position in positions:
         position = raw_position.get("position", raw_position) if isinstance(raw_position, dict) else {}
         coin = _normalize_asset_key(position.get("coin") or position.get("asset"))
-        if not coin:
-            continue
-        signed_size = _coerce_optional_float(position.get("szi"))
-        if signed_size is None:
-            signed_size = _coerce_optional_float(position.get("size"))
-        if signed_size is None or signed_size == 0:
+        raw_size = position.get("szi") if position.get("szi") is not None else position.get("size")
+        signed_size = _coerce_optional_float(raw_size)
+        if not coin or isinstance(raw_size, bool) or signed_size is None or not math.isfinite(signed_size):
+            raise ValueError("The exchange supplied an invalid position. Wait for reconciliation.")
+        if signed_size == 0:
             continue
         direction = "long" if signed_size > 0 else "short"
         abs_size = abs(signed_size)
@@ -207,50 +220,112 @@ def _extract_exchange_open_positions(testnet: bool = True, account_address: str 
                 "opened_at": opened_at,
             }
         )
-    return normalized_positions
+    # A malformed optional mark or return must not turn an otherwise
+    # attributable position into an unrenderable 500 response.
+    return sanitize_json_floats(normalized_positions)
+
+
+def _active_wallet_routes() -> dict[str, str | None]:
+    """Resolve named wallets even with direction books disabled. A read failure is not a flat account."""
+    from forven.exchange import books
+
+    settings = kv_get("forven:settings", {})
+    if not isinstance(settings, dict):
+        raise ValueError("Wallet routing is unavailable.")
+    routes: dict[str, str | None] = {"main": None}
+    routes.update(books.active_book_addresses(settings))
+    routes.update(books.named_wallets(settings))
+    return routes
+
+
+def _wallet_key(row: dict, routes: dict[str, str | None]) -> str | None:
+    """Collapse aliases on the same account without merging unrelated wallets."""
+    label = str(row.get("book") or "main").strip().lower()
+    if label not in routes:
+        return None
+    address = str(routes[label] or "").lower()
+    return next(name for name, other in routes.items() if str(other or "").lower() == address)
+
+
+@dataclass(frozen=True, slots=True)
+class _WalletSnapshot:
+    testnet: bool
+    routes: dict[str, str | None]
+    scope: str | None
+
+    @classmethod
+    def capture(cls) -> "_WalletSnapshot":
+        routes = _active_wallet_routes()
+        scope = current_account_scope()
+        if not scope:
+            try:
+                master = hl._configured_main_wallet()
+            except FileNotFoundError:  # No local credentials on a fresh install.
+                master = None
+            if master:
+                raise ValueError("Cannot confirm the configured wallet. Refresh positions.")
+        return cls(_resolve_exchange_testnet(), routes, scope)
+
+    def is_current(self) -> bool:
+        try:
+            return self == self.capture()
+        except Exception:
+            return False
+
+    def stamp(self, book: str) -> str:
+        """Bind a close control to both the master and the selected sub-account."""
+        address = str(self.routes[book] or "").strip().lower()
+        if not self.scope and not address:
+            return ""
+        return hashlib.sha256(f"{self.scope or ''}:{address}".encode()).hexdigest()[:20]
+
+
+@contextmanager
+def manual_reconciliation() -> Iterator[ReconcileScope]:
+    """Capture one authenticated account route for CLI and API reconciliation."""
+    from fastapi import HTTPException
+    from filelock import FileLock, Timeout
+
+    from forven import config, daemon
+    from forven.db import ensure_db_initialized
+    from forven.sim.clock import is_sim_active
+
+    ensure_db_initialized()
+    lock = FileLock(config.FORVEN_HOME / ".manual-reconcile.lock", timeout=0, mode=0o600)
+    try:
+        lock.acquire()
+    except Timeout as exc:
+        raise HTTPException(409, "Reconciliation is already running. Wait and refresh Live Trades.") from exc
+    try:
+        try:
+            wallet = _WalletSnapshot.capture()
+            state = kv_get("daemon_state", {})
+            if (
+                is_sim_active() or not wallet.scope or not isinstance(state, dict)
+                or wallet.testnet is not hl.resolve_configured_testnet()
+                or wallet.testnet is not daemon._get_testnet()
+            ):
+                raise ValueError("Cannot establish one exchange account")
+        except Exception as exc:
+            raise HTTPException(
+                503, "Could not verify the exchange wallet and network. Check Hyperliquid in Settings "
+                "and review open orders in Live Trades before retrying.",
+            ) from exc
+        yield ReconcileScope.capture(wallet, state, held=daemon._recovery_hold(state))
+    finally:
+        lock.release()
 
 
 def _extract_all_book_exchange_positions(testnet: bool = True) -> list[dict]:
-    """Open positions across the master wallet AND every active direction-book
-    sub-account, merged.
-
-    Live positions are held in per-direction sub-accounts (Approach C books), so a
-    master-only read reports a short/long that lives in a sub-account as ABSENT —
-    which made open-trade verification ghost-close still-live positions on every
-    poll (and re-recover them on restart, spamming trade history). Reading each
-    book address too means a sub-account position is correctly seen as present.
-    Deduped by (asset_key, direction); the first (master-preferred) wins.
-    """
-    seen: set[tuple[str, str]] = set()
+    """Collect a complete snapshot. One failed wallet makes absence unprovable."""
+    routes = _active_wallet_routes()
     merged: list[dict] = []
-
-    def _add(positions: list[dict]) -> None:
-        for pos in positions:
-            key = (str(pos.get("asset_key") or ""), _normalize_trade_direction(pos.get("direction")))
-            if not key[0] or key in seen:
-                continue
-            seen.add(key)
-            merged.append(pos)
-
-    _add(_extract_exchange_open_positions(testnet=testnet))
-
-    try:
-        from forven.exchange import books
-
-        if books.books_enabled():
-            for _label, address in books.active_book_addresses():
-                if not address:
-                    continue
-                try:
-                    _add(_extract_exchange_open_positions(testnet=testnet, account_address=address))
-                except Exception as exc:
-                    # A sub-account read failure must NOT be treated as "position
-                    # gone" — that's exactly the ghost-close trap. Skip silently;
-                    # the verify step fails OPEN (keeps the trade) on missing data.
-                    log.warning("Book sub-account position read failed (%s): %s", address, exc)
-    except Exception:
-        pass
-
+    for label, address in routes.items():
+        if _wallet_key({"book": label}, routes) != label:
+            continue
+        account = {"account_address": address} if address else {}
+        positions = _extract_exchange_open_positions(testnet=testnet, **account)
+        merged.extend({**position, "book": label} for position in positions)
     return merged
 
 
@@ -275,24 +350,16 @@ def _build_deployed_strategy_map() -> dict[str, dict]:
 
 
 def _append_exchange_only_positions(
-    trades: list[dict],
-    exchange_positions: list[dict],
-    testnet: bool,
+    trades: list[dict], exchange_positions: list[dict], *, wallet: _WalletSnapshot,
 ) -> list[dict]:
+    routes = wallet.routes
     existing_keys = {
-        (_normalize_asset_key(trade.get("asset")), _normalize_trade_direction(trade.get("direction")))
-        for trade in trades
+        (_wallet_key(trade, routes), _normalize_asset_key(trade.get("asset")),
+         _normalize_trade_direction(trade.get("direction")))
+        for trade in trades if not is_local_only_paper_trade(trade)
     }
-    existing_strategy_by_key: dict[tuple[str, str], tuple[str, str]] = {}
-    for trade in trades:
-        key = (_normalize_asset_key(trade.get("asset")), _normalize_trade_direction(trade.get("direction")))
-        strategy_label = str(trade.get("strategy") or "").strip()
-        strategy_id = str(trade.get("strategy_id") or strategy_label).strip()
-        if key[0] and key[1] and strategy_label and key not in existing_strategy_by_key:
-            existing_strategy_by_key[key] = (strategy_label, strategy_id)
-
     deployed_by_asset = _build_deployed_strategy_map()
-    network = "testnet" if testnet else "mainnet"
+    network = "testnet" if wallet.testnet else "mainnet"
     synthetic_rows: list[dict] = []
 
     for position in exchange_positions:
@@ -300,23 +367,21 @@ def _append_exchange_only_positions(
         direction = _normalize_trade_direction(position.get("direction"))
         if not asset_key:
             continue
-        key = (asset_key, direction)
-        if key in existing_keys:
+        book = _wallet_key(position, routes)
+        key = (book, asset_key, direction)
+        if not book or key in existing_keys:
             continue
-
+        existing_keys.add(key)
+        trade_id = f"hl:{network}:{asset_key}:{direction}"
+        stamp = wallet.stamp(book)
+        if stamp:
+            trade_id += f":{book}:{stamp}"
         strategy_label = ""
         strategy_id = ""
-        if key in existing_strategy_by_key:
-            strategy_label, strategy_id = existing_strategy_by_key[key]
-        else:
-            deployed = deployed_by_asset.get(asset_key)
-            if deployed:
-                strategy_id = str(deployed.get("id") or "").strip()
-                strategy_label = (
-                    str(deployed.get("display_id") or "").strip()
-                    or strategy_id
-                    or str(deployed.get("name") or "").strip()
-                )
+        deployed = deployed_by_asset.get(asset_key)
+        if deployed:
+            strategy_id = str(deployed.get("id") or "").strip()
+            strategy_label = str(deployed.get("display_id") or "").strip() or strategy_id
 
         if not strategy_label:
             strategy_label = f"{asset_key}-{network}"
@@ -325,7 +390,9 @@ def _append_exchange_only_positions(
 
         synthetic_rows.append(
             {
-                "id": f"hl:{network}:{asset_key}:{direction}",
+                "id": trade_id,
+                "book": book,
+                "execution_type": "live",
                 "strategy": strategy_label,
                 "strategy_id": strategy_id,
                 "asset": asset_key,
@@ -387,6 +454,8 @@ def _close_stale_open_trades(
     price_map: dict | None = None,
     *,
     cancel_reduce_only: bool = True,
+    verified_wallet: _WalletSnapshot | None = None,
+    observed_trades: list[dict] | None = None,
 ) -> None:
     # M3: ``cancel_reduce_only`` controls whether the closed trade's reduce-only
     # protective stop is cancelled on the exchange. The exchange-VERIFIED-missing
@@ -401,12 +470,10 @@ def _close_stale_open_trades(
 
     resolved_price_map = price_map if isinstance(price_map, dict) else {}
     closed_at = _now()
-    placeholders = ",".join("?" for _ in normalized_ids)
-    with get_db() as conn:
-        rows = conn.execute(
-            f"SELECT id, asset, signal_data FROM trades WHERE status='OPEN' AND id IN ({placeholders})",
-            tuple(normalized_ids),
-        ).fetchall()
+    requested = set(normalized_ids)
+    if observed_trades is None:
+        observed_trades = get_open_trades()
+    rows = [row for row in observed_trades if row.get("id") in requested]
 
     closed_ids: list[str] = []
     incomplete_ids: list[str] = []
@@ -417,11 +484,19 @@ def _close_stale_open_trades(
         if not trade_id:
             continue
         signal_data = _parse_trade_signal_data(trade)
+        if _trade_pending_open_reconcile(trade):
+            continue  # An unrelated position cannot establish that this order never filled.
+        if not cancel_reduce_only and (
+            trade.get("fill_entry_price") or trade_reached_exchange(trade) or _trade_pending_close_reconcile(trade)
+        ):
+            continue
         close_reason = (
             "pending_close_reconcile_confirmed"
             if bool(signal_data.get("pending_close_reconcile"))
             else "stale_missing_on_exchange"
         )
+        if verified_wallet and not verified_wallet.is_current():
+            break
         exit_price = _resolve_session_current_price(resolved_price_map, str(trade.get("asset") or ""))
         closed = close_trade_record(
             trade_id,
@@ -430,20 +505,31 @@ def _close_stale_open_trades(
             close_reason=close_reason,
             close_price_source="stale_price_map" if exit_price is not None else "missing_price",
             closed_at=closed_at,
+            expected_open_fields={key: trade.get(key) for key in (
+                "id", "book", "asset", "direction", "execution_type", "opened_at",
+                "size", "entry_price", "fill_entry_price", "fill_exit_price", "signal_data",
+            )},
         )
         if not closed or not closed.get("updated"):
             continue
         release(trade_id)
         if cancel_reduce_only:
             try:
-                cancelled_reduce_only_orders.extend(
-                    _cancel_reduce_only_orders_for_asset(
+                from forven.scanner import _resolve_trade_vault_address, _trade_stop_oids
+
+                owned = set(_trade_stop_oids(trade))
+                if owned and (not verified_wallet or verified_wallet.is_current()):
+                    retired, warning = _cancel_reduce_only_orders_for_asset(
                         str(trade.get("asset") or "").strip().upper(),
-                        testnet=_resolve_exchange_testnet(),
+                        testnet=verified_wallet.testnet if verified_wallet else _resolve_exchange_testnet(),
+                        vault_address=_resolve_trade_vault_address(trade_id, strict=True),
+                        only_oids=owned, wallet=verified_wallet,
                     )
-                )
-            except Exception:
-                pass
+                    cancelled_reduce_only_orders.extend(retired)
+                    if warning:
+                        log.warning("Trade %s: %s", trade_id, warning)
+            except Exception as exc:
+                log.warning("Could not verify protective order cleanup for %s (%s)", trade_id, type(exc).__name__)
         closed_ids.append(trade_id)
         if closed.get("close_incomplete"):
             incomplete_ids.append(trade_id)
@@ -466,9 +552,18 @@ def _pending_execution_trade_ids() -> set[str]:
     pending: set[str] = set()
     with get_db() as conn:
         rows = conn.execute(
-            "SELECT input_data FROM agent_tasks "
-            "WHERE agent_id='execution-trader' AND type='execution' "
-            "AND status IN ('pending', 'running')"
+            # Retiring a worker is not evidence that its venue order failed.
+            # Retain the original protection until the trade is reconciled.
+            """SELECT input_data FROM agent_tasks t
+               WHERE agent_id='execution-trader' AND LOWER(TRIM(type))='execution'
+                 AND (status IN ('pending','running','interrupted','paused_manual','queued') OR
+                      (status IN ('cancelled','failed') AND EXISTS (
+                         SELECT 1 FROM task_audit_log a WHERE a.task_id = printf('T%05d', t.id)
+                           AND a.agent_id=t.agent_id AND (
+                               (t.status='cancelled' AND a.tool_name='retire_agent_task') OR
+                               (t.status='failed' AND a.tool_name='execution_recovery_pending')
+                           )
+                      )))"""
         ).fetchall()
     for row in rows:
         payload = row["input_data"] if isinstance(row, dict) else row[0]
@@ -491,7 +586,14 @@ def _parse_trade_signal_data(trade: dict) -> dict:
 
 def _trade_pending_open_reconcile(trade: dict) -> bool:
     signal_data = _parse_trade_signal_data(trade)
-    return bool(signal_data.get("pending_open_reconcile"))
+    # A crash may happen after reserving the row but before the separate
+    # pending flag is recorded. A missing fill in that interval proves nothing.
+    return bool(
+        signal_data.get("pending_open_reconcile")
+        or signal_data.get("fill_persistence_failed")
+        or (str(trade.get("execution_type") or "live").lower() == "live"
+            and signal_data.get("entry_finalization_state") in ("order_pending", "reconcile_required"))
+    )
 
 
 def _trade_pending_close_reconcile(trade: dict) -> bool:
@@ -542,7 +644,7 @@ def _cleanup_stale_unfilled_open_trades(
         trade_id = str(trade.get("id") or "").strip()
         if not trade_id or trade_id in pending_execution_ids:
             continue
-        if _trade_pending_open_reconcile(trade):
+        if _trade_pending_open_reconcile(trade) or trade_reached_exchange(trade):
             continue
         if _trade_pending_close_reconcile(trade):
             continue
@@ -569,7 +671,7 @@ def _cleanup_stale_unfilled_open_trades(
             stale_trade_ids,
             "Auto-closed stale OPEN trades with no execution fill recorded",
             price_map=price_map,
-            cancel_reduce_only=False,
+            cancel_reduce_only=False, observed_trades=open_trades,
         )
         return get_open_trades()
 
@@ -601,7 +703,7 @@ def _resolve_open_trade_exchange_verification_mode(
     return mode in {"live", "mainnet"}
 
 
-def read_open_trades(verify_exchange: bool | None = None, stale_grace_seconds: int = 180):
+def read_open_trades(verify_exchange: bool | None = None, stale_grace_seconds: int = 180) -> list[dict]:
     open_trades = get_open_trades()
     open_trades = _ensure_recovered_trade_risk_rows(open_trades)
     daemon_state = kv_get("daemon_state", {}) or {}
@@ -621,32 +723,25 @@ def read_open_trades(verify_exchange: bool | None = None, stale_grace_seconds: i
     if not should_verify_exchange:
         return open_trades
 
-    preferred_testnet = _resolve_exchange_testnet()
-    testnet = preferred_testnet
-    network = "testnet" if testnet else "mainnet"
-    used_fallback_network = False
     try:
-        # Book-aware: aggregate master + every direction-book sub-account, so a
-        # position living in a sub-account is never mistaken for "missing" and
-        # ghost-closed (which spammed trade history on every poll/restart).
-        exchange_positions = _extract_all_book_exchange_positions(testnet=testnet)
-        if not exchange_positions:
-            alternate_testnet = not preferred_testnet
-            alternate_positions = _extract_all_book_exchange_positions(testnet=alternate_testnet)
-            if alternate_positions:
-                exchange_positions = alternate_positions
-                testnet = alternate_testnet
-                network = "testnet" if testnet else "mainnet"
-                used_fallback_network = True
+        wallet = _WalletSnapshot.capture()
+        routes = wallet.routes
+        network = "testnet" if wallet.testnet else "mainnet"
+        exchange_positions = _extract_all_book_exchange_positions(testnet=wallet.testnet)
+        if not wallet.is_current():
+            return open_trades
     except Exception as exc:
-        log.warning("Open-trade exchange verification skipped: %s", exc)
+        log.warning("Open-trade verification unavailable (%s). Keeping local positions.", type(exc).__name__)
         return open_trades
-    open_exchange_positions = {
-        (str(pos.get("asset_key") or ""), _normalize_trade_direction(pos.get("direction")))
-        for pos in exchange_positions
-        if str(pos.get("asset_key") or "")
-    }
 
+    # An empty or unavailable account on this network is not evidence from a
+    # different network. The authoritative reconciler can verify a flat book.
+    open_exchange_positions = {
+        (_wallet_key(pos, routes), str(pos.get("asset_key") or ""),
+         _normalize_trade_direction(pos.get("direction")))
+        for pos in exchange_positions
+    }
+    observed_books = {book for book, _, _ in open_exchange_positions if book is not None}
     # NETTING-1: with the shared-coins engine on, the exchange holds ONE net
     # position per coin for every strategy trading it. A long and a short on the
     # same coin net to nothing, and a trade against the net side never shows up,
@@ -671,11 +766,12 @@ def read_open_trades(verify_exchange: bool | None = None, stale_grace_seconds: i
             verified_open_trades.append(trade)
             continue
 
-        if (asset, direction) in open_exchange_positions:
+        book = _wallet_key(trade, routes)
+        if book not in observed_books or (book, asset, direction) in open_exchange_positions:
             verified_open_trades.append(trade)
             continue
 
-        if trade_id in pending_execution_ids:
+        if trade_id in pending_execution_ids or _trade_pending_open_reconcile(trade):
             verified_open_trades.append(trade)
             continue
 
@@ -685,11 +781,7 @@ def read_open_trades(verify_exchange: bool | None = None, stale_grace_seconds: i
             verified_open_trades.append(trade)
             continue
 
-        if netting_on:
-            verified_open_trades.append(trade)
-            continue
-
-        if used_fallback_network:
+        if netting_on and book == "main":
             verified_open_trades.append(trade)
             continue
 
@@ -704,22 +796,30 @@ def read_open_trades(verify_exchange: bool | None = None, stale_grace_seconds: i
 
         stale_trade_ids.append(trade_id)
 
-    if stale_trade_ids and not used_fallback_network:
+    if stale_trade_ids:
         _close_stale_open_trades(
             stale_trade_ids,
             f"Auto-closed stale OPEN trades missing from HyperLiquid {network} positions",
-            price_map=price_map,
+            price_map=price_map, verified_wallet=wallet, observed_trades=open_trades,
         )
+        # Keep positions whose current row no longer matches the earlier snapshot.
+        verified_open_trades = get_open_trades()
+        if not wallet.is_current():
+            return verified_open_trades
 
     if netting_on:
         # A coin's net position belongs to the trades already open on it; only a
         # coin with no open trade at all is shown as exchange-only.
-        held_assets = {_normalize_asset_key(trade.get("asset")) for trade in verified_open_trades}
+        held_assets = {
+            _normalize_asset_key(trade.get("asset")) for trade in verified_open_trades
+            if _wallet_key(trade, routes) == "main" and not is_local_only_paper_trade(trade)
+        }
         exchange_positions = [
             pos for pos in exchange_positions
-            if _normalize_asset_key(pos.get("asset_key") or pos.get("asset")) not in held_assets
+            if _wallet_key(pos, routes) != "main"
+            or _normalize_asset_key(pos.get("asset_key") or pos.get("asset")) not in held_assets
         ]
-    return _append_exchange_only_positions(verified_open_trades, exchange_positions, testnet=testnet)
+    return _append_exchange_only_positions(verified_open_trades, exchange_positions, wallet=wallet)
 
 
 def _live_netting_active() -> bool:
@@ -727,8 +827,8 @@ def _live_netting_active() -> bool:
         from forven import live_netting
 
         return bool(live_netting.active_for(None))
-    except Exception:  # noqa: BLE001
-        return False
+    except Exception:  # leave master positions for exchange-authoritative reconciliation
+        return True
 
 
 def read_recent_trades(limit: int = 20):
@@ -789,11 +889,12 @@ def read_all_trades(
         status, asset, strategy, direction, execution_type, opened_from, opened_to, search
     )
     sort_dir_norm = "asc" if str(sort_dir or "").strip().lower() == "asc" else "desc"
+    trades, total = get_trade_ledger_page(
+        filters, limit=safe_limit, offset=safe_offset, sort=sort, sort_dir=sort_dir_norm,
+    )
     return {
-        "trades": get_all_trades(
-            limit=safe_limit, offset=safe_offset, sort=sort, sort_dir=sort_dir_norm, **filters
-        ),
-        "total": count_trades(**filters),
+        "trades": trades,
+        "total": total,
         "limit": safe_limit,
         "offset": safe_offset,
         "status": filters["status"],
@@ -955,18 +1056,19 @@ def mark_trade_failed(trade_id: str, body) -> dict:
 
 def _parse_exchange_backed_trade_id(trade_id: str) -> dict[str, str] | None:
     parts = [segment.strip() for segment in str(trade_id or "").split(":")]
-    if len(parts) != 4 or parts[0].lower() != "hl":
+    if len(parts) not in (4, 6) or parts[0].lower() != "hl":
         return None
-
-    network = parts[1].lower()
-    asset = _normalize_asset_key(parts[2])
-    direction = _normalize_trade_direction(parts[3])
-    if network not in {"testnet", "mainnet"} or not asset:
+    network, asset, direction = parts[1].lower(), _normalize_asset_key(parts[2]), parts[3].lower()
+    if network not in {"testnet", "mainnet"} or not asset or asset != parts[2].upper():
+        return None
+    if direction not in {"long", "short"}:
+        return None
+    if len(parts) == 6 and (not parts[4] or not parts[5]):
         return None
     return {
-        "network": network,
-        "asset": asset,
-        "direction": direction,
+        "network": network, "asset": asset, "direction": direction,
+        "book": parts[4] if len(parts) == 6 else "main",
+        "stamp": parts[5] if len(parts) == 6 else "",
     }
 
 
@@ -1000,11 +1102,28 @@ def _calculate_closed_trade_pnl(
     return pnl_pct, pnl_usd
 
 
-def _cancel_reduce_only_orders_for_asset(asset: str, *, testnet: bool) -> list[dict]:
+def _local_claims_position(wallet: _WalletSnapshot, book: str, asset: str) -> bool:
+    return any(
+        _wallet_key(trade, wallet.routes) == book and _normalize_asset_key(trade.get("asset")) == asset
+        and not is_local_only_paper_trade(trade)
+        for trade in get_open_trades()
+    )
+
+
+def _cancel_reduce_only_orders_for_asset(
+    asset: str, *, testnet: bool, vault_address: str | None = None, only_oids: set[str] | None = None,
+    wallet: _WalletSnapshot | None = None, exchange_only_book: str | None = None,
+) -> tuple[list[dict], str | None]:
     from forven.exchange.hyperliquid import cancel_order, get_open_orders
 
     results: list[dict] = []
-    for order in get_open_orders(testnet=testnet):
+    account = {"account_address": vault_address} if vault_address else {}
+    route = {"vault_address": vault_address} if vault_address else {}
+    warning = None
+    orders = get_open_orders(testnet=testnet, **account)
+    if not isinstance(orders, list):
+        return [], "Could not verify protective orders. Review the wallet before reopening this position."
+    for order in orders:
         if not isinstance(order, dict):
             continue
         order_asset = _normalize_asset_key(order.get("coin") or order.get("asset"))
@@ -1014,12 +1133,24 @@ def _cancel_reduce_only_orders_for_asset(asset: str, *, testnet: bool) -> list[d
             continue
 
         raw_oid = order.get("oid") or order.get("orderId") or order.get("order_id")
-        try:
-            oid = int(raw_oid)
-        except Exception:
+        if not str(raw_oid).isdecimal() or (only_oids is not None and str(raw_oid) not in only_oids):
             continue
-
-        result = cancel_order(asset, oid, testnet=testnet)
+        oid = int(raw_oid)
+        # Fetching orders is a network round-trip. The account or local
+        # ownership can change while waiting for that snapshot or a prior cancel.
+        if wallet and (not wallet.is_current() or (
+            exchange_only_book and _local_claims_position(wallet, exchange_only_book, asset)
+        )):
+            return results, "The wallet or position changed. Review protective orders on the original account."
+        try:
+            result = cancel_order(asset, oid, testnet=testnet, **route)
+        except Exception:
+            return results, "Cancellation was not confirmed. Review the wallet for remaining protective orders."
+        if not (isinstance(result, dict) and not result.get("error") and (
+            result.get("status") == "ok" or result.get("ok") is True or result.get("cancelled") is True
+        )):
+            warning = "Some cancellations were not confirmed. Review the wallet for remaining protective orders."
+            continue
         results.append(
             {
                 "asset": asset,
@@ -1027,7 +1158,7 @@ def _cancel_reduce_only_orders_for_asset(asset: str, *, testnet: bool) -> list[d
                 "result": result,
             }
         )
-    return results
+    return results, warning
 
 
 def _close_rejected(
@@ -1080,15 +1211,31 @@ def _close_rejected(
     }
 
 
-def _force_close_exchange_backed_trade(trade_id: str, body) -> dict[str, object]:
+def _force_close_exchange_backed_trade(trade_id: str, body: "ForceCloseTradeBody") -> dict[str, object]:
     parsed = _parse_exchange_backed_trade_id(trade_id)
     if not parsed:
         return {"ok": False, "error": "Trade not found"}
 
     asset = parsed["asset"]
     direction = parsed["direction"]
-    testnet = parsed["network"] != "mainnet"
-    exchange_positions = _extract_exchange_open_positions(testnet=testnet)
+    testnet = parsed["network"] == "testnet"
+    book = parsed["book"]
+    changed = {"ok": False, "error": "The network or wallet changed. Refresh positions and review the close."}
+    try:
+        wallet = _WalletSnapshot.capture()
+        routes = wallet.routes
+        if testnet != wallet.testnet or _wallet_key(parsed, routes) != book:
+            return changed
+        if parsed["stamp"] != wallet.stamp(book):
+            return changed
+        vault = routes[book]
+        account = {"account_address": vault} if vault else {}
+        exchange_positions = _extract_exchange_open_positions(testnet=testnet, **account)
+        if _local_claims_position(wallet, book, asset):
+            return {"ok": False, "error": "A local trade now owns this position. Refresh and select that trade."}
+    except Exception:
+        return {"ok": False, "error": "Cannot verify this wallet. Check its connection and refresh positions."}
+    route = {"vault_address": vault} if vault else {}
     position = next(
         (
             candidate
@@ -1104,7 +1251,7 @@ def _force_close_exchange_backed_trade(trade_id: str, body) -> dict[str, object]
     size = _coerce_optional_float(position.get("size"))
     entry_price = _coerce_optional_float(position.get("entry_price"))
     leverage = _coerce_optional_float(position.get("leverage")) or 1.0
-    if size is None or size <= 0:
+    if size is None or not math.isfinite(size) or size <= 0:
         return {"ok": False, "error": "Exchange position size must be > 0"}
 
     close_side = "sell" if direction == "long" else "buy"
@@ -1112,10 +1259,13 @@ def _force_close_exchange_backed_trade(trade_id: str, body) -> dict[str, object]
         from forven import live_netting
         from forven.exchange.hyperliquid import close_position
 
-        if live_netting.active_for(None):
-            close_result = live_netting.close_position(asset, float(size), close_side, testnet=testnet)  # NETTING-1
+        netted = live_netting.active_for(vault)
+        if not wallet.is_current():
+            return changed
+        if netted:
+            close_result = live_netting.close_position(asset, float(size), close_side, testnet=testnet, **route)
         else:
-            close_result = close_position(asset, float(size), close_side, testnet=testnet)
+            close_result = close_position(asset, float(size), close_side, testnet=testnet, **route)
         if isinstance(close_result, dict) and close_result.get("error"):
             # HL-CLOSE-1: this branch now also catches a reduce-only IOC that came
             # back with NO FILL under a success-shaped payload — close_position fails
@@ -1127,8 +1277,9 @@ def _force_close_exchange_backed_trade(trade_id: str, body) -> dict[str, object]
                 trade_id, asset, direction, float(size),
                 error=str(close_result["error"]), source="exchange",
             )
-    except Exception as exc:
-        return {"ok": False, "error": str(exc)}
+    except Exception:
+        return {"ok": False, "pending_close_reconcile": True,
+                "error": "Close response unavailable. Check the venue and wait for reconciliation before retrying."}
 
     receipt = parse_close_receipt(close_result, float(size))
     if receipt.outcome != "filled" or receipt.fill_price is None:
@@ -1150,9 +1301,14 @@ def _force_close_exchange_backed_trade(trade_id: str, body) -> dict[str, object]
     cancelled_reduce_only_orders: list[dict] = []
     cancel_error: str | None = None
     try:
-        cancelled_reduce_only_orders = _cancel_reduce_only_orders_for_asset(asset, testnet=testnet)
-    except Exception as exc:
-        cancel_error = str(exc)
+        if wallet.is_current():
+            cancelled_reduce_only_orders, cancel_error = _cancel_reduce_only_orders_for_asset(
+                asset, testnet=testnet, wallet=wallet, exchange_only_book=book, **route,
+            )
+        else:
+            cancel_error = "The selected wallet changed. Check the original wallet for remaining protective orders."
+    except Exception:
+        cancel_error = "The position closed. Check the wallet for any remaining protective orders."
 
     pnl_pct, pnl_usd = _calculate_closed_trade_pnl(
         entry_price=entry_price,
@@ -1274,7 +1430,7 @@ def _force_close_local_paper_trade(trade_id: str, trade: dict, body) -> dict:
     }
 
 
-def force_close_trade(trade_id: str, body):
+def force_close_trade(trade_id: str, body: "ForceCloseTradeBody") -> dict[str, object]:
     trade_id = trade_id.strip()
     if not trade_id:
         return {"ok": False, "error": "trade_id is required"}
@@ -1291,10 +1447,12 @@ def force_close_trade(trade_id: str, body):
 
     asset = str(trade.get("asset") or "").strip().upper()
     direction = str(trade.get("direction") or "long").strip().lower()
-    size = float(trade.get("size") or 0.0)
+    size = _coerce_optional_float(trade.get("size"))
     if not asset:
         return {"ok": False, "error": "Trade asset is missing"}
-    if size <= 0:
+    if direction not in {"long", "short"}:
+        return {"ok": False, "error": "Trade direction is invalid. Refresh positions before closing."}
+    if size is None or not math.isfinite(size) or size <= 0:
         return {"ok": False, "error": "Trade size must be > 0"}
 
     # PAPER-CLOSE-1: a local-only paper row is a DB record, not a venue
@@ -1305,7 +1463,7 @@ def force_close_trade(trade_id: str, body):
     # carrying an exchange correlation id (including paper bot-test fills)
     # stay on the exchange path below — those DID place venue orders and must
     # be closed and reconciled there.
-    if is_local_only_paper_trade(trade):
+    if is_local_only_paper_trade(trade) or trade.get("execution_type") == "simulation":
         return _force_close_local_paper_trade(trade_id, trade, body)
 
     close_side = "sell" if direction == "long" else "buy"
@@ -1315,12 +1473,21 @@ def force_close_trade(trade_id: str, body):
         from forven import live_netting
         from forven.exchange.hyperliquid import close_position
 
-        if live_netting.active_for(None):
-            close_result = live_netting.close_position(  # NETTING-1
-                asset, size, close_side, testnet=testnet, trade_id=str(trade_id),
+        from forven.scanner import _resolve_trade_vault_address
+
+        vault = _resolve_trade_vault_address(trade_id, strict=True)
+        route = {"vault_address": vault} if vault else {}
+        netted = live_netting.active_for(vault)
+    except Exception:
+        return {"ok": False, "error": "Cannot verify the position wallet. Check routing and refresh positions."}
+
+    try:
+        if netted:
+            close_result = live_netting.close_position(
+                asset, size, close_side, testnet=testnet, trade_id=str(trade_id), **route,
             )
         else:
-            close_result = close_position(asset, size, close_side, testnet=testnet)
+            close_result = close_position(asset, size, close_side, testnet=testnet, **route)
         if isinstance(close_result, dict) and close_result.get("error"):
             # HL-CLOSE-1 (see _force_close_exchange_backed_trade): a rejected /
             # zero-fill reduce-only IOC arrives here as an error. The trade row stays
@@ -1330,9 +1497,16 @@ def force_close_trade(trade_id: str, body):
                 trade_id, asset, direction, size,
                 error=str(close_result["error"]), source="sqlite",
             )
-    except Exception as exc:
-        return {"ok": False, "error": str(exc)}
+    except Exception:
+        mark_trade_pending_close_reconcile(
+            trade_id, close_reason="manual_force_close", close_price_source="manual_close_requested",
+            extra_signal_data={"close_execution_outcome": "unknown", "close_requested_size": size},
+        )
+        return {"ok": False, "pending_close_reconcile": True,
+                "error": "Close response unavailable. Check the venue and wait for reconciliation before retrying."}
 
+    if not isinstance(close_result, dict):
+        close_result = {}
     close_order_id = close_result.get("order_id") or close_result.get("orderId") or close_result.get("oid")
     close_note = str(body.reason or "").strip() or None
     receipt = parse_close_receipt(close_result, size)
@@ -1385,13 +1559,6 @@ def force_close_trade(trade_id: str, body):
             "source": "sqlite",
         }
 
-    if receipt.outcome == "partial":
-        with get_db() as conn:
-            conn.execute(
-                "UPDATE trades SET size = ? WHERE id = ? AND status = 'OPEN'",
-                (round(receipt.residual_size, 8), trade_id),
-            )
-
     pending = mark_trade_pending_close_reconcile(
         trade_id,
         signal_exit_price=pending_close_price,
@@ -1409,6 +1576,11 @@ def force_close_trade(trade_id: str, body):
     )
     if not pending or not pending.get("updated"):
         return {"ok": False, "error": "Failed to mark force-close as pending reconciliation"}
+
+    if receipt.outcome == "partial" and receipt.filled_size and actual_exit_price:
+        from forven.api_domains.paper_control import _record_manual_reduction
+
+        _record_manual_reduction(trade, size, receipt.filled_size, actual_exit_price)
 
     log_activity(
         "warning",

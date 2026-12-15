@@ -6,6 +6,7 @@
 	 * an item whose cause is gone drops off the list by itself.
 	 */
 	import { createEventDispatcher, onMount } from 'svelte';
+	import DeskEngineReview from './DeskEngineReview.svelte';
 	import type { DeskMode } from '$lib/api/desk';
 	import type { AttentionItem, SideTab } from '$lib/utils/tradingDesk/attention';
 
@@ -63,7 +64,7 @@
 		return RANK[item.severity] <= (RANK[entry.severity] ?? 0);
 	}
 
-	$: visible = items.filter((item) => !isDismissed(item, dismissed));
+	$: visible = items.filter((item) => item.affected?.length || !isDismissed(item, dismissed));
 	$: hiddenCount = items.length - visible.length;
 
 	function toggle(): void {
@@ -123,28 +124,34 @@
 		{#if !collapsed}
 			<ul class="grid lg:grid-cols-2" id={listId}>
 				{#each visible as item (item.id)}
-					<li class="grid min-w-0 grid-cols-[4px_minmax(0,1fr)_auto_auto] items-start gap-2.5 border-b border-sc-line px-3 py-2 lg:[&:nth-child(odd)]:border-r">
-						<span class={`self-stretch rounded-sm ${BAR[item.severity]}`}></span>
-						<div class="min-w-0">
-							<div class="text-[13px] font-semibold text-sc-ink">
-								<span class={`mr-1.5 font-plex-cond text-[10.5px] font-semibold uppercase tracking-[0.08em] ${TAG[item.severity]}`}>{WORD[item.severity]}</span>{item.title}
+					{#if item.affected?.length}
+						<li class="border-b border-sc-line px-3 py-2 lg:col-span-2">
+							<DeskEngineReview {mode} {item} on:show />
+						</li>
+					{:else}
+						<li class="grid min-w-0 grid-cols-[4px_minmax(0,1fr)_auto_auto] items-start gap-2.5 border-b border-sc-line px-3 py-2 lg:[&:nth-child(odd)]:border-r">
+							<span class={`self-stretch rounded-sm ${BAR[item.severity]}`}></span>
+							<div class="min-w-0">
+								<div class="text-[13px] font-semibold text-sc-ink">
+									<span class={`mr-1.5 font-plex-cond text-[10.5px] font-semibold uppercase tracking-[0.08em] ${TAG[item.severity]}`}>{WORD[item.severity]}</span>{item.title}
+								</div>
+								<div class="text-[12px] text-sc-ink2">{item.body}</div>
 							</div>
-							<div class="text-[12px] text-sc-ink2">{item.body}</div>
-						</div>
-						{#if item.strategyId}
-							<button type="button" class="whitespace-nowrap text-[12px] text-sc-ink3 underline underline-offset-2 hover:text-sc-ink" on:click={() => dispatch('show', { strategyId: item.strategyId ?? '', tab: item.tab })}>Show</button>
-						{:else}
-							<span></span>
-						{/if}
-						<button
-							type="button"
-							class="whitespace-nowrap text-[12px] text-sc-ink3 hover:text-sc-ink"
-							title="Hide this for a week, or until it gets worse"
-							aria-label={`Dismiss: ${item.title}`}
-							on:click={() => dismiss(item)}
-							data-testid="desk-attention-dismiss"
-						>Dismiss</button>
-					</li>
+							{#if item.strategyId}
+								<button type="button" class="whitespace-nowrap text-[12px] text-sc-ink3 underline underline-offset-2 hover:text-sc-ink" on:click={() => dispatch('show', { strategyId: item.strategyId ?? '', tab: item.tab })}>Show</button>
+							{:else}
+								<span></span>
+							{/if}
+							<button
+								type="button"
+								class="whitespace-nowrap text-[12px] text-sc-ink3 hover:text-sc-ink"
+								title="Hide this for a week, or until it gets worse"
+								aria-label={`Dismiss: ${item.title}`}
+								on:click={() => dismiss(item)}
+								data-testid="desk-attention-dismiss"
+							>Dismiss</button>
+						</li>
+					{/if}
 				{/each}
 			</ul>
 		{/if}

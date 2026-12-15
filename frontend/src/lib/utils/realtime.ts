@@ -54,8 +54,11 @@ export function createRealtimeRefresh(
 	let refreshTimer: ReturnType<typeof setTimeout> | null = null;
 	let refreshInFlight = false;
 	let refreshQueued = false;
+	let active = false;
+	let generation = 0;
 
 	async function runRefresh(): Promise<void> {
+		if (!active) return;
 		if (typeof document !== 'undefined' && document.hidden) return;
 		if (refreshInFlight) {
 			refreshQueued = true;
@@ -63,20 +66,24 @@ export function createRealtimeRefresh(
 		}
 
 		refreshInFlight = true;
+		const started = generation;
 		try {
 			await refreshFn();
 		} catch (error) {
 			console.error('[RealtimeRefresh] refresh error:', error);
 		} finally {
-			refreshInFlight = false;
-			if (refreshQueued) {
-				refreshQueued = false;
-				scheduleRefresh();
+			if (started === generation) {
+				refreshInFlight = false;
+				if (refreshQueued) {
+					refreshQueued = false;
+					scheduleRefresh();
+				}
 			}
 		}
 	}
 
 	function scheduleRefresh(): void {
+		if (!active) return;
 		if (typeof document !== 'undefined' && document.hidden) return;
 		if (refreshTimer !== null) return;
 		refreshTimer = setTimeout(() => {
@@ -118,6 +125,8 @@ export function createRealtimeRefresh(
 	}
 
 	function start(): void {
+		if (active) return;
+		active = true;
 		const startedAt = Date.now();
 		syncFallbackPoller();
 		if (!options.seeded) void runRefresh();
@@ -136,7 +145,7 @@ export function createRealtimeRefresh(
 			wsConnectedHandler = () => {
 				syncFallbackPoller();
 				// Initial connection follows the mount read. Reconnect has its own event.
-				if (!options.seeded || Date.now() - startedAt > 2000) scheduleRefresh();
+				if (Date.now() - startedAt > 2000) scheduleRefresh();
 			};
 			window.addEventListener('forven:connected', wsConnectedHandler);
 		}
@@ -148,13 +157,16 @@ export function createRealtimeRefresh(
 
 		if (typeof document !== 'undefined' && !visibilityHandler) {
 			visibilityHandler = () => {
-				if (!document.hidden) scheduleRefresh();
+				// The fallback poller already refreshes on foreground.
+				if (!document.hidden && !poller) scheduleRefresh();
 			};
 			document.addEventListener('visibilitychange', visibilityHandler);
 		}
 	}
 
 	function stop(): void {
+		active = false;
+		generation++;
 		stopFallbackPoller();
 
 		if (refreshTimer !== null) {

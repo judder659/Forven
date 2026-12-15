@@ -164,6 +164,8 @@ def create_or_get_workflow(
     strategy_id: str,
     created_by: str = "system",
     settings_snapshot: dict[str, Any] | None = None,
+    expected_candidate: dict[str, Any] | None = None,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
     from forven.db import get_db
     from forven.engine_provenance import stamp_engine_version
@@ -175,6 +177,31 @@ def create_or_get_workflow(
 
     with get_db() as conn:
         init_gauntlet_schema(conn)
+        # Serialize competing auto-backfill, tick and manual creation requests.
+        conn.execute("BEGIN IMMEDIATE")
+        if expected_candidate is not None:
+            # The agent verified the requested market and parameters outside
+            # the writer lock. Do not race a stage, approval or parameter edit.
+            current = conn.execute(
+                "SELECT stage, symbol, timeframe, params, owner, stage_changed_at FROM strategies "
+                "WHERE id=? AND stage='quick_screen' AND NOT EXISTS ("
+                "SELECT 1 FROM approvals WHERE target_type='strategy' AND target_id=? AND status='pending_approval')",
+                (clean_strategy_id, clean_strategy_id),
+            ).fetchone()
+            if not current or dict(current) != expected_candidate:
+                raise ValueError("The strategy changed. Refresh its gate report before requesting a new workflow.")
+            if session_id:
+                from forven.ai_dropzone_sessions import record_strategy_in_session
+
+                if not conn.execute("SELECT 1 FROM ai_dropzone_sessions WHERE id=?", (session_id,)).fetchone():
+                    raise ValueError("Unknown Drop Zone session. Check the session ID and retry.")
+                record_strategy_in_session(conn, session_id=session_id, strategy_id=clean_strategy_id)
+            latest = conn.execute(
+                "SELECT * FROM gauntlet_workflows WHERE strategy_id=? ORDER BY definition_version DESC LIMIT 1",
+                (clean_strategy_id,),
+            ).fetchone()
+            if latest:
+                return dict(latest)
         existing = conn.execute(
             """
             SELECT *
@@ -269,7 +296,22 @@ def get_latest_workflow_for_strategy(strategy_id: str) -> dict[str, Any] | None:
 WORKFLOW_TERMINAL_STATUSES = frozenset({"passed", "failed_gate", "cancelled"})
 
 
-def has_active_workflow_for_strategy(strategy_id: str) -> bool:
+def latest_workflow_status(strategy_id: str, *, conn: sqlite3.Connection) -> str | None:
+    """Read just the latest status in a caller's transaction, without schema writes."""
+    try:
+        row = conn.execute(
+            """SELECT status FROM gauntlet_workflows WHERE strategy_id = ?
+               ORDER BY definition_version DESC, datetime(created_at) DESC LIMIT 1""",
+            (str(strategy_id or "").strip(),),
+        ).fetchone()
+    except sqlite3.OperationalError as exc:
+        if "no such table: gauntlet_workflows" in str(exc):
+            return None  # first use initializes the workflow store
+        raise
+    return str(row[0] or "").strip().lower() if row else None
+
+
+def has_active_workflow_for_strategy(strategy_id: str, *, conn: sqlite3.Connection | None = None) -> bool:
     """True when the strategy's latest gauntlet workflow is still non-terminal.
 
     Used by drivers OUTSIDE the workflow engine (e.g. the evolution testing
@@ -278,11 +320,14 @@ def has_active_workflow_for_strategy(strategy_id: str) -> bool:
     parallel promotion both judges pre-optimization evidence and cancels the
     workflow mid-run via cancel_param_locked_workflows.
     """
-    workflow = get_latest_workflow_for_strategy(strategy_id)
-    if not workflow:
-        return False
-    status = str(workflow.get("status") or "").strip().lower()
-    return status not in WORKFLOW_TERMINAL_STATUSES
+    if conn is None:
+        from forven.db import get_db
+
+        with get_db() as reader:
+            status = latest_workflow_status(strategy_id, conn=reader)
+    else:
+        status = latest_workflow_status(strategy_id, conn=conn)
+    return status is not None and status not in WORKFLOW_TERMINAL_STATUSES
 
 
 def _rescrub_json_text(text: Any) -> Any:
@@ -297,7 +342,8 @@ def _rescrub_json_text(text: Any) -> Any:
         return text
 
 
-def get_workflow_detail(workflow_id: str) -> dict[str, Any]:
+def get_workflow_detail(workflow_id: str, *, include_history: bool = True) -> dict[str, Any]:
+    """Read current steps, with past events and artifacts only for history views."""
     from forven.db import get_db
 
     _ensure_schema()
@@ -309,14 +355,16 @@ def get_workflow_detail(workflow_id: str) -> dict[str, Any]:
             "SELECT * FROM gauntlet_steps WHERE workflow_id = ? ORDER BY order_index",
             (workflow_id,),
         ).fetchall()
-        artifacts = conn.execute(
-            "SELECT * FROM gauntlet_artifacts WHERE workflow_id = ? ORDER BY id",
-            (workflow_id,),
-        ).fetchall()
-        events = conn.execute(
-            "SELECT * FROM gauntlet_events WHERE workflow_id = ? ORDER BY id",
-            (workflow_id,),
-        ).fetchall()
+        artifacts, events = [], []
+        if include_history:
+            artifacts = conn.execute(
+                "SELECT * FROM gauntlet_artifacts WHERE workflow_id = ? ORDER BY id",
+                (workflow_id,),
+            ).fetchall()
+            events = conn.execute(
+                "SELECT * FROM gauntlet_events WHERE workflow_id = ? ORDER BY id",
+                (workflow_id,),
+            ).fetchall()
     step_rows = []
     for step in steps:
         row = dict(step)

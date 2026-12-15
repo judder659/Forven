@@ -41,7 +41,7 @@ def get_update_runtime(response: Response) -> dict[str, str | None]:
 
 
 @router.get("/api/system/update/check")
-def get_update_check(fetch: bool = True):
+def get_update_check(fetch: bool = True) -> dict:
     return self_update.check_for_update(fetch=fetch)
 
 
@@ -50,12 +50,12 @@ class UpdateChannelBody(BaseModel):
 
 
 @router.get("/api/system/update/channel")
-def get_update_channel():
+def get_update_channel() -> dict:
     return self_update.get_channel()
 
 
 @router.post("/api/system/update/channel")
-def post_update_channel(body: UpdateChannelBody):
+def post_update_channel(body: UpdateChannelBody) -> dict:
     if self_update.get_channel()["locked"]:
         raise HTTPException(
             status_code=409,
@@ -65,6 +65,11 @@ def post_update_channel(body: UpdateChannelBody):
         return self_update.set_channel(body.channel)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Could not save the update channel. Check free space and write permissions for FORVEN_HOME.",
+        ) from exc
 
 
 class UpdateReview(BaseModel):
@@ -78,7 +83,7 @@ class UpdateReview(BaseModel):
 
 
 @router.post("/api/system/update/apply", status_code=202)
-async def post_update_apply(fetch: bool = True, expected: UpdateReview | None = None):
+async def post_update_apply(fetch: bool = True, expected: UpdateReview | None = None) -> dict:
     if expected is not None and (
         expected.install_id != _BOOT_RUNTIME["install_id"] or expected.current_sha != _BOOT_RUNTIME["boot_sha"]
     ):

@@ -22,9 +22,8 @@
 		<div class="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
 			<div>
 				<h1 class="text-[22px] font-semibold tracking-[-0.01em] text-sc-ink">Integrations</h1>
-				<p class="mt-1 max-w-3xl text-[11px] leading-5 text-sc-ink3">
-					One MCP control room: AI clients connect into Forven, while agent tool servers let
-					Forven agents connect out to external tools.
+				<p class="mt-1 max-w-3xl text-[13px] leading-5 text-sc-ink3">
+					Connect an assistant to Forven or give your agents access to external tools through MCP.
 				</p>
 			</div>
 
@@ -33,12 +32,12 @@
 					<a
 						href={tab.href}
 						class="min-w-[180px] border-l-2 px-3 py-2 transition-colors {active === tab.id
-							? 'border-l-sc-ink bg-sc-panel2 text-sc-ink'
+							? 'border-l-sc-accent bg-sc-panel2 text-sc-accent'
 							: 'border-l-transparent bg-sc-bg text-sc-ink2 hover:bg-sc-panel hover:text-sc-ink'}"
 						aria-current={active === tab.id ? 'page' : undefined}
 					>
 						<span class="block font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em]">{tab.label}</span>
-						<span class="mt-1 block text-[10px] leading-4 text-sc-ink3">{tab.description}</span>
+						<span class="mt-1 block text-xs leading-4 text-sc-ink3">{tab.description}</span>
 					</a>
 				{/each}
 			</nav>

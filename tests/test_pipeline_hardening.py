@@ -400,7 +400,7 @@ def test_untestable_archive_skips_ghost_protection_and_recovery_clears_reason(fo
     assert json.loads(events[-2]["details_json"])["motion"] == "untestable"
 
 
-def test_transition_stage_allows_forced_rejected_to_paper_without_backtests(forven_db):
+def test_transition_stage_blocks_forced_rejected_to_paper_without_backtests(forven_db):
     _insert_strategy("s-rejected-force", stage="rejected", owner="brain", metrics=None)
 
     transition = transition_stage(
@@ -412,7 +412,8 @@ def test_transition_stage_allows_forced_rejected_to_paper_without_backtests(forv
     )
 
     assert transition["from"] == "rejected"
-    assert transition["to"] == "paper"
+    assert transition["to"] == "rejected"
+    assert transition["reason_code"] == "quick_screen_required"
 
     with get_db() as conn:
         row = conn.execute(
@@ -424,11 +425,14 @@ def test_transition_stage_allows_forced_rejected_to_paper_without_backtests(forv
             ("s-rejected-force",),
         ).fetchone()
 
-    assert row["stage"] == "paper"
-    assert row["status"] == "paper"
+    assert row["stage"] == "rejected"
+    assert row["status"] == "rejected"
     assert event["from_state"] == "rejected"
-    assert event["to_state"] == "paper"
+    assert event["to_state"] == "rejected"
     assert event["actor"] == "manual"
+
+    restored = transition_stage("s-rejected-force", "quick_screen", actor="manual", reason="Revalidate")
+    assert restored["to"] == "quick_screen"
 
 
 def test_transition_stage_blocks_unforced_rejected_to_paper_without_backtests(forven_db):
@@ -1674,6 +1678,20 @@ def test_evaluate_promotion_blocks_unprofitable_robust_gauntlet_candidate(forven
     assert "return too low" in reason.lower()
 
 
+def _committed_matrix(strategy_id: str, matrix: dict) -> dict:
+    """Model the canonical baseline committed by each real matrix run."""
+    best = matrix["best"]
+    best["run_id"] = f"matrix-{strategy_id}-{time.time_ns()}"
+    with get_db() as conn:
+        conn.execute(
+            """INSERT INTO backtest_results
+               (result_id,strategy_id,result_type,symbol,timeframe,metrics_json,config_json,created_at)
+               VALUES (?,?,'backtest',?,?,?,'{}',datetime('now'))""",
+            (best["run_id"], strategy_id, best["symbol"], best["timeframe"], json.dumps(best["metrics"])),
+        )
+    return matrix
+
+
 def test_testing_step_does_not_synthesize_gauntlet_evidence_from_validation_backtest(forven_db, monkeypatch):
     _insert_strategy(
         "s-code-first-pass",
@@ -1688,7 +1706,7 @@ def test_testing_step_does_not_synthesize_gauntlet_evidence_from_validation_back
     )
 
     def _fake_validation_matrix(*_args, **_kwargs):
-        return {
+        return _committed_matrix(_kwargs["strategy_id"], {
             "contexts": [],
             "best": {
                 "symbol": "BTC/USDT",
@@ -1702,9 +1720,8 @@ def test_testing_step_does_not_synthesize_gauntlet_evidence_from_validation_back
                     "robustness_score": 80,
                     "win_rate": 0.56,
                 },
-                "result": {"result_id": "validation-only"},
             },
-        }
+        })
 
     monkeypatch.setattr("forven.evolution._run_backtest_validation_matrix_sync", _fake_validation_matrix)
 
@@ -1740,7 +1757,7 @@ def test_testing_step_keeps_gauntlet_stage_when_validation_backtest_is_not_artif
     )
 
     def _fake_validation_matrix(*_args, **_kwargs):
-        return {
+        return _committed_matrix(_kwargs["strategy_id"], {
             "contexts": [],
             "best": {
                 "symbol": "BTC/USDT",
@@ -1753,9 +1770,8 @@ def test_testing_step_keeps_gauntlet_stage_when_validation_backtest_is_not_artif
                     "max_drawdown_pct": 0.22,
                     "robustness_score": 40,
                 },
-                "result": {"result_id": "validation-only"},
             },
-        }
+        })
 
     monkeypatch.setattr("forven.evolution._run_backtest_validation_matrix_sync", _fake_validation_matrix)
 
@@ -1788,7 +1804,7 @@ def test_testing_step_dedupes_same_day_identical_gate_failures(forven_db, monkey
     )
 
     def _fake_validation_matrix(*_args, **_kwargs):
-        return {
+        return _committed_matrix(_kwargs["strategy_id"], {
             "contexts": [],
             "best": {
                 "symbol": "BTC/USDT",
@@ -1804,9 +1820,8 @@ def test_testing_step_dedupes_same_day_identical_gate_failures(forven_db, monkey
                     "robustness_score": 40,
                     "win_rate": 0.32,
                 },
-                "result": {"result_id": "validation-only"},
             },
-        }
+        })
 
     monkeypatch.setattr("forven.evolution._run_backtest_validation_matrix_sync", _fake_validation_matrix)
 
@@ -1846,7 +1861,7 @@ def test_testing_step_configured_threshold_still_dedupes_same_day_identical_fail
     )
 
     def _fake_validation_matrix(*_args, **_kwargs):
-        return {
+        return _committed_matrix(_kwargs["strategy_id"], {
             "contexts": [],
             "best": {
                 "symbol": "BTC/USDT",
@@ -1862,9 +1877,8 @@ def test_testing_step_configured_threshold_still_dedupes_same_day_identical_fail
                     "robustness_score": 40,
                     "win_rate": 0.32,
                 },
-                "result": {"result_id": "validation-only"},
             },
-        }
+        })
 
     monkeypatch.setattr("forven.evolution._run_backtest_validation_matrix_sync", _fake_validation_matrix)
 
@@ -1897,7 +1911,7 @@ def test_testing_step_archives_terminal_quick_screen_gate_failure_immediately(fo
     )
 
     def _fake_validation_matrix(*_args, **_kwargs):
-        return {
+        return _committed_matrix(_kwargs["strategy_id"], {
             "contexts": [],
             "best": {
                 "symbol": "ETH/USDT",
@@ -1913,9 +1927,8 @@ def test_testing_step_archives_terminal_quick_screen_gate_failure_immediately(fo
                     "robustness_score": 70,
                     "win_rate": 0.52,
                 },
-                "result": {"result_id": "validation-only"},
             },
-        }
+        })
 
     monkeypatch.setattr("forven.evolution._run_backtest_validation_matrix_sync", _fake_validation_matrix)
 
@@ -2346,19 +2359,23 @@ def test_backtest_sync_updates_metrics_and_promotes_quick_screen_when_gate_passe
         "sharpe": 1.6,
         "profit_factor": 1.7,
         "max_drawdown_pct": 0.08,
-        "total_return_pct": 12.0,
+        "total_return_pct": 0.12,
         "robustness_score": 65,
         "win_rate": 55.0,
         "in_sample": {
             "sharpe": 1.8,
             "profit_factor": 1.8,
             "total_trades": 72,
+            "max_drawdown_pct": 0.08,
+            "total_return_pct": 0.06,
         },
         "out_of_sample": {
             "sharpe": 1.4,
             "profit_factor": 1.5,
             "win_rate": 52.0,
             "total_trades": 48,
+            "max_drawdown_pct": 0.07,
+            "total_return_pct": 1.12 / 1.06 - 1,
         },
     }
 

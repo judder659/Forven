@@ -26,6 +26,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from forven.db import format_prefixed_id, get_db, kv_get
+from forven.operational_privacy import log_text, log_view
 from forven.roster import LIVE_AGENTS
 from forven.task_timeouts import REAPER_GRACE_MINUTES, resolve_agent_task_timeout_seconds
 
@@ -95,7 +96,7 @@ def _median(values: list[float]) -> float | None:
 def reason_key(text: object) -> str:
     """Group key for an error: ids, quoted names and numbers stripped, one line."""
     first = str(text or "").strip().splitlines()[0] if str(text or "").strip() else ""
-    key = _QUOTED.sub("…", first)
+    key = _QUOTED.sub("…", log_text(first))
     key = _IDS.sub("#", key)
     key = _NUMBERS.sub("#", key)
     key = _SPACES.sub(" ", key).strip()
@@ -524,7 +525,7 @@ def build_fleet(window: str = "24h", *, now: datetime | None = None) -> dict[str
         "spend_d7": round(sum(float(agent["spend"]["d7"]) for agent in agents), 4),
         "spend_d30": round(sum(float(agent["spend"]["d30"]) for agent in agents), 4),
     }
-    return {
+    return log_view({
         "generated_at": _iso(current),
         "window": window_key,
         "window_start": _iso(window_start),
@@ -540,7 +541,7 @@ def build_fleet(window: str = "24h", *, now: datetime | None = None) -> dict[str
             "brain_failed": brain_failed_recent[-5:],
         },
         "autonomy": _autonomy(),
-    }
+    })
 
 
 def _verdict_text(notes: object) -> str | None:
@@ -665,7 +666,7 @@ def recent_runs(limit: int = 40) -> list[dict[str, Any]]:
             "summary": response or None,
         })
     runs.sort(key=lambda run: run["completed_at"] or "", reverse=True)
-    return runs[:cap]
+    return log_view(runs[:cap])
 
 
 def _first_line(text: object) -> str:

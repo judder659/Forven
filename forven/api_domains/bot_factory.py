@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import sqlite3
 
 from forven.db import (
     clone_bot,
@@ -59,10 +61,17 @@ def _with_model_check(bot: dict | None) -> dict | None:
     if bot is None:
         return None
     from forven.bot_factory.manager import check_bot_model
-    from forven.bot_factory.rules import needs_ai
+    from forven.bot_factory.rules import SIGNAL, needs_ai, normalize_bot_type
 
+    params = bot.get("rule_params")
+    if normalize_bot_type(bot.get("bot_type")) == SIGNAL and (
+        ("signal_ai_approval" in bot and bot["signal_ai_approval"] is None)
+        or (params is not None and not isinstance(params, dict))
+    ):
+        bot["model_check"] = {"ok": False, "reason": "Review the saved signal rules before starting."}
+        return bot
     bot["model_check"] = (
-        check_bot_model(bot.get("model")) if needs_ai(bot)
+        check_bot_model(bot.get("model")) if bot.get("signal_ai_approval") or needs_ai(bot)
         else {"ok": True, "reason": None, "not_needed": True}
     )
     return bot
@@ -96,29 +105,51 @@ def api_create_bot(config: dict) -> dict:
 
 
 def api_update_bot(bot_id: str, updates: dict) -> dict | None:
-    # 0 clears the daily dollar cap (an update can't send None to mean "clear").
-    if updates.get("max_llm_cost_per_day") == 0:
-        updates["max_llm_cost_per_day"] = None
-    if "bot_type" in updates or "rule_params" in updates:
-        current = get_bot(bot_id) or {}
-        _check_rule_settings({
-            "bot_type": updates.get("bot_type", current.get("bot_type")),
-            "rule_params": updates.get("rule_params", current.get("rule_params")),
-        })
-    update_bot(bot_id, updates)
-    return _with_model_check(get_bot(bot_id))
+    """Apply a partial edit without reinterpreting legacy nulls as deletes."""
+    from typing import get_args
+
+    from forven.bot_factory.manager import bot_transition_lock
+    from forven.bot_factory.models import BotClearField
+
+    changes = {key: value for key, value in updates.items() if value is not None}
+    clear = changes.pop("clear_fields", [])
+    if not isinstance(clear, list) or any(key not in get_args(BotClearField) for key in clear):
+        raise ValueError("Only optional bot settings can be cleared.")
+    if any(key in changes for key in clear):
+        raise ValueError("Choose either a new value or a clear request for each setting.")
+    with bot_transition_lock(bot_id):
+        current = get_bot(bot_id)
+        if not current:
+            raise ValueError(f"Bot {bot_id} not found")
+        if "locked_pairs" in clear and changes.get("asset_mode", current.get("asset_mode")) != "free_roam":
+            raise ValueError("Select free roam before clearing the locked trading pairs.")
+        for key in clear:
+            changes[key] = _required_default_model() if key == "model" else None
+        if changes.get("max_llm_cost_per_day") == 0:
+            changes["max_llm_cost_per_day"] = None
+        if "bot_type" in changes or "rule_params" in changes:
+            _check_rule_settings({
+                "bot_type": changes.get("bot_type", current.get("bot_type")),
+                "rule_params": changes.get("rule_params", current.get("rule_params")),
+            })
+        update_bot(bot_id, changes)
+        return _with_model_check(get_bot(bot_id))
+
+
+def _required_default_model() -> str:
+    from forven.bot_factory.manager import default_model_key
+
+    key = default_model_key()
+    if not key:
+        raise ValueError("No default model is configured. Set one under Agents → Routing.")
+    return key
 
 
 def api_use_default_model(bot_id: str) -> dict:
     """Switch a bot to the operator's primary model (the Start-refusal fix)."""
-    from forven.bot_factory.manager import default_model_key
-
     if not get_bot(bot_id):
         raise LookupError(f"Bot {bot_id} not found")
-    key = default_model_key()
-    if not key:
-        raise ValueError("No default model is configured. Set one under Agents → Routing.")
-    update_bot(bot_id, {"model": key})
+    update_bot(bot_id, {"model": _required_default_model()})
     return _with_model_check(get_bot(bot_id))
 
 
@@ -186,37 +217,25 @@ def api_cost_estimate(
 
 
 def api_delete_bot(bot_id: str) -> dict:
-    # A bot holding OPEN live positions must not be deleted — its trades mirror
-    # REAL exchange positions, and dropping the config would orphan them with
-    # no owner to close them. Close them first (stop the bot / manual close).
-    if _open_live_trade_count(bot_id) > 0:
-        raise ValueError(
-            "Bot has open LIVE positions — close them before deleting the bot."
-        )
-    # Stop the bot first so we don't delete config out from under a live
-    # subprocess that's still writing trades.
-    try:
-        from forven.bot_factory.manager import BotManager
+    """Never remove attribution while a runner or unresolved position remains."""
+    from forven.bot_factory.manager import BotManager, bot_transition_lock
+    from forven.bot_factory.memory import BotMemory
+    from forven.db import close_open_bot_trades
 
-        BotManager.get_instance().stop_bot(bot_id)
-    except Exception:
-        pass
-    # Close any OPEN paper trades so they don't linger as phantom exposure once
-    # the config (and thus attribution) is gone.
-    try:
-        from forven.db import close_open_bot_trades
-
-        close_open_bot_trades(bot_id, reason="bot_deleted")
-    except Exception:
-        pass
-    # Delete active notes and prevent reimport from the archived snapshot.
-    try:
-        from forven.bot_factory.memory import BotMemory
-
-        BotMemory(bot_id).delete_collection()
-    except Exception:
-        pass
-    delete_bot(bot_id)
+    with bot_transition_lock(bot_id):
+        if _open_live_trade_count(bot_id) > 0:
+            raise ValueError("Bot has open LIVE positions — close them before deleting the bot.")
+        try:
+            result = BotManager.get_instance().stop_bot(bot_id)
+            if result.get("status") != "stopped":
+                raise ValueError("Stop the bot and confirm its exit before deleting it.")
+            close_open_bot_trades(bot_id, reason="bot_deleted")
+            with BotMemory(bot_id).deleting_collection():
+                delete_bot(bot_id)
+        except (sqlite3.Error, OSError, RuntimeError) as exc:
+            raise ValueError(
+                "Could not finish deleting this bot. Check its positions and storage, then refresh Bot Factory."
+            ) from exc
     return {"status": "deleted", "bot_id": bot_id}
 
 
@@ -228,7 +247,10 @@ def api_clone_bot(bot_id: str, new_name: str) -> dict:
 def api_start_bot(bot_id: str) -> dict:
     from forven.bot_factory.manager import BotManager
     manager = BotManager.get_instance()
-    return manager.start_bot(bot_id)
+    try:
+        return manager.start_bot(bot_id)
+    except OSError as exc:
+        raise ValueError("The bot worker could not start. Check its log and process permissions, then retry.") from exc
 
 
 def api_stop_bot(bot_id: str) -> dict:
@@ -284,6 +306,8 @@ def api_get_positions(bot_id: str) -> dict:
 
         prices, mark_age_seconds = load_price_snapshot()
         for pos in positions:
+            if pos.get("pending_open_reconcile"):
+                continue  # a signal price is not a confirmed fill for P&L
             coin = str(pos.get("asset") or pos.get("ticker") or "").strip().upper()
             coin = coin.split("/", 1)[0] if "/" in coin else coin
             mark = prices.get(coin)
@@ -323,10 +347,12 @@ def api_get_versions(bot_id: str) -> list[dict]:
     return get_bot_config_versions(bot_id)
 
 
-def api_get_memory(bot_id: str, limit: int = 50) -> list[dict]:
-    """Return recent entries from this bot's isolated ChromaDB collection."""
+def api_get_memory(bot_id: str, limit: int = 50, query: str | None = None) -> list[dict]:
+    """Read recent notes or search this bot's full index without importing data."""
     from forven.bot_factory.memory import BotMemory
-    return BotMemory(bot_id).list_recent(limit=limit)
+
+    memory = BotMemory(bot_id)
+    return memory.search(query, limit) if query is not None else memory.list_recent(limit)
 
 
 def api_diff_versions(bot_id: str, v1: int, v2: int) -> dict:
@@ -484,9 +510,10 @@ def _open_live_trade_count(bot_id: str) -> int:
 
     with get_db() as conn:
         row = conn.execute(
-            "SELECT COUNT(*) AS n FROM trades WHERE source = ? AND status = 'OPEN' "
-            "AND LOWER(COALESCE(execution_type, 'paper')) = 'live'",
-            (f"bot:{bot_id}",),
+            "SELECT COUNT(*) AS n FROM trades WHERE status = 'OPEN' "
+            "AND (source = ? OR (source = 'bot' AND strategy_id IN (?, ?))) "
+            "AND LOWER(TRIM(COALESCE(execution_type, 'paper'))) = 'live'",
+            (f"bot:{bot_id}", bot_id, f"bot:{bot_id}"),
         ).fetchone()
         return int(row["n"] or 0) if row else 0
 
@@ -494,18 +521,9 @@ def _open_live_trade_count(bot_id: str) -> int:
 def api_live_gate(bot_id: str) -> dict:
     """What the bot has shown against the live gate, check by check."""
     from forven.bot_factory import live_gate
-    from forven.db import get_bot_trade_ledger, list_bot_replays
+    from forven.db import get_bot_live_gate_evidence
 
-    bot = get_bot(bot_id)
-    if not bot:
-        raise LookupError(f"Bot {bot_id} not found")
-    versions = get_bot_config_versions(bot_id)
-    result = live_gate.evaluate(
-        ledger=get_bot_trade_ledger(bot_id),
-        replays=list_bot_replays(bot_id=bot_id, limit=20),
-        settings_changed_at=versions[0]["created_at"] if versions else None,
-        now=_now_utc(),
-    )
+    result = live_gate.evaluate(**get_bot_live_gate_evidence(bot_id), now=_now_utc())
     result["bot_id"] = bot_id
     return result
 
@@ -529,9 +547,18 @@ def api_go_live(bot_id: str, confirm: str | None, ceiling_usd, wallet: str | Non
     named sub-account wallet, isolating its capital from the strategy
     pipeline's wallet. None = legacy routing (direction books / master).
     """
-    from forven.db import log_activity, set_bot_execution_mode, set_bot_live_wallet
+    from forven.bot_factory.manager import bot_transition_lock
+
+    with bot_transition_lock(bot_id):
+        return _arm_bot(bot_id, confirm, ceiling_usd, wallet)
+
+
+def _arm_bot(bot_id: str, confirm: str | None, ceiling_usd: float, wallet: str | None) -> dict:
+    from forven.bot_factory.performance import finite_metric
+    from forven.db import log_activity, set_bot_execution_mode
     from forven.exchange import books
     from forven.exchange.risk import (
+        get_live_notional_ceilings,
         set_live_notional_ceiling,
         validate_go_live_confirmation,
     )
@@ -542,18 +569,19 @@ def api_go_live(bot_id: str, confirm: str | None, ceiling_usd, wallet: str | Non
     status = bot.get("runtime_status") or bot.get("status") or "stopped"
     if status == "running":
         raise ValueError("Stop the bot before changing its execution mode.")
-    from forven.bot_factory.rules import is_rule_bot
+    from forven.bot_factory.live_gate import supports_live_execution
 
-    if is_rule_bot(bot):
+    if not supports_live_execution(bot):
         # Grid and DCA exits are per-lot targets the live order path doesn't
         # place yet; rule bots stay on paper until they have a live gate.
         raise ValueError("Grid, DCA and Signal-follower bots run on paper only for now.")
     gate_problem = live_gate_refusal(bot_id)
     if gate_problem:
         raise ValueError(gate_problem)
-    if bot.get("stop_loss_pct") is None:
+    stop_pct = finite_metric(bot.get("stop_loss_pct"))
+    if stop_pct is None or not 0 < stop_pct < 100:
         raise ValueError(
-            "Live mode requires stop_loss_pct — every live order carries a "
+            "Live mode requires stop_loss_pct above 0 and below 100. Every live order carries a "
             "protective stop resting on the exchange."
         )
     wallet_label = str(wallet or "").strip().lower() or None
@@ -566,11 +594,28 @@ def api_go_live(bot_id: str, confirm: str | None, ceiling_usd, wallet: str | Non
     if error:
         raise ValueError(error)
 
-    set_live_notional_ceiling(
-        f"bot:{bot_id}", float(ceiling_usd), actor="bot_factory_go_live"
-    )
-    set_bot_live_wallet(bot_id, wallet_label)
-    set_bot_execution_mode(bot_id, "live")
+    if float(ceiling_usd) < 0.01:
+        raise ValueError("Set the live notional ceiling to at least $0.01.")
+    if get_open_bot_positions(bot_id):
+        raise ValueError("Close all open bot positions before arming live execution.")
+
+    sid = f"bot:{bot_id}"
+    previous = get_live_notional_ceilings().get(sid) or {}
+    recorded = set_live_notional_ceiling(sid, float(ceiling_usd), actor="bot_factory_go_live")
+    try:
+        set_bot_execution_mode(bot_id, "live", expected_bot=bot, live_wallet=wallet_label)
+    except Exception:
+        # A new run, edit or fill won the race. Restore only our own ceiling,
+        # never a new operator ceiling recorded since our write.
+        try:
+            if get_live_notional_ceilings().get(sid) == recorded:
+                set_live_notional_ceiling(
+                    sid, previous.get("ceiling_usd"), asset=previous.get("asset"),
+                    actor=previous.get("set_by") or "bot_factory_go_live_rollback",
+                )
+        except Exception:
+            logging.getLogger(__name__).exception("Could not restore the prior ceiling for bot %s", bot_id)
+        raise
     log_activity(
         "warning", "bot_factory",
         f"Bot '{bot.get('name', bot_id)}' armed for LIVE execution "
@@ -588,6 +633,13 @@ def api_go_paper(bot_id: str) -> dict:
     a paper-mode runner would stop managing them while they sit as real
     exchange exposure.
     """
+    from forven.bot_factory.manager import bot_transition_lock
+
+    with bot_transition_lock(bot_id):
+        return _disarm_bot(bot_id)
+
+
+def _disarm_bot(bot_id: str) -> dict:
     from forven.db import log_activity, set_bot_execution_mode
     from forven.exchange.risk import set_live_notional_ceiling
 
@@ -721,13 +773,24 @@ def api_bot_write(bot_id: str, token: str | None, op: str, args: dict | None) ->
     from forven.bot_factory.bot_writes import OPS
     from forven.bot_factory.manager import bot_process_is_live, verify_bot_token
 
-    if not verify_bot_token(bot_id, token) or not bot_process_is_live(bot_id):
+    maintenance = op in {
+        "close_bot_trade", "heartbeat_bot", "set_bot_status", "resume_bot_after_daily_cap",
+        "log_bot_decision", "log_activity", "accrue_bot_funding", "reconcile_bot_realized_pnl",
+        "update_bot_equity_state", "reset_bot_errors",
+    }
+    if not verify_bot_token(bot_id, token) or not bot_process_is_live(bot_id, maintenance=maintenance):
         raise PermissionError("invalid bot token")
     if op not in OPS:
         raise ValueError(f"unknown bot write {op!r}")
     args = dict(args or {})
     if "bot_id" in args and args["bot_id"] != bot_id:
         raise PermissionError("a bot may only write its own rows")
+    if op == "set_bot_status":
+        if "pid" in args or args.get("status") not in ("stopped", "paused", "error"):
+            raise PermissionError("Only the manager can start or reassign a bot.")
+        current = db.get_bot_status(bot_id) or {}
+        if current.get("status") == "paused" and db.bot_daily_pause(args.get("error_message")):
+            raise PermissionError("A daily cap cannot replace an existing pause.")
     if op == "close_bot_trade" and not _bot_owns_trade(bot_id, args.get("trade_id")):
         raise PermissionError("not this bot's paper trade")
     if op == "execute_bot_trade":
@@ -755,7 +818,7 @@ def api_bot_read(bot_id: str, token: str | None, op: str, args: dict | None) -> 
     from forven.bot_factory.bot_writes import READ_OPS
     from forven.bot_factory.manager import bot_process_is_live, verify_bot_token
 
-    if not verify_bot_token(bot_id, token) or not bot_process_is_live(bot_id):
+    if not verify_bot_token(bot_id, token) or not bot_process_is_live(bot_id, maintenance=True):
         raise PermissionError("invalid bot token")
     if op not in READ_OPS:
         raise ValueError(f"unknown bot read {op!r}")
@@ -789,7 +852,8 @@ def api_bot_live(bot_id: str, token: str | None, op: str, args: dict | None) -> 
     from forven.bot_factory.bot_writes import LIVE_OPS
     from forven.bot_factory.manager import bot_process_is_live, verify_bot_token
 
-    if not verify_bot_token(bot_id, token) or not bot_process_is_live(bot_id):
+    maintenance = op in {"close_live", "flatten_live_positions"}
+    if not verify_bot_token(bot_id, token) or not bot_process_is_live(bot_id, maintenance=maintenance):
         raise PermissionError("invalid bot token")
     if op not in LIVE_OPS:
         raise ValueError(f"unknown bot live op {op!r}")
@@ -799,17 +863,32 @@ def api_bot_live(bot_id: str, token: str | None, op: str, args: dict | None) -> 
     args = dict(args or {})
     reason = str(args.get("reason") or "bot_close")[:80]
 
+    from forven.bot_factory.performance import finite_metric
+
     if op == "open_live":
+        from forven.bot_factory.live_gate import supports_live_execution
+
+        if not supports_live_execution(bot):
+            raise ValueError("This bot type runs on paper only. Close existing positions in the live desk.")
+        # A late broker delivery cannot turn a simulated signal into permission
+        # to place an order, even if test mode has since expired.
+        metadata = args.get("signal_data", {})
+        if (not isinstance(metadata, dict)
+                or any(item.get("forced_test_signal") or item.get("paper_test_simulation")
+                       or item.get("execution_type", "live") != "live" or item.get("execution_mode", "live") != "live"
+                       for item in (args, metadata))):
+            raise ValueError("Paper simulation signals cannot open live positions. Wait for a new signal.")
         direction = str(args.get("direction") or "").strip().lower()
         if direction not in {"long", "short"}:
             raise ValueError("direction must be long or short")
-        try:
-            qty, ref_price = float(args.get("qty")), float(args.get("ref_price"))
-        except (TypeError, ValueError) as e:
-            raise ValueError("qty and ref_price must be numbers") from e
+
+        qty, ref_price = finite_metric(args.get("qty")), finite_metric(args.get("ref_price"))
+        if qty is None or ref_price is None or qty <= 0 or ref_price <= 0:
+            raise ValueError("qty and ref_price must be positive finite numbers")
         position, message = live_exec.open_live(
             bot, ticker=str(args.get("ticker") or ""), direction=direction, qty=qty,
-            ref_price=ref_price, reasoning=(str(args["reasoning"])[:4000] if args.get("reasoning") else None),
+            ref_price=ref_price, size_pct=args.get("size_pct", 100.0),
+            reasoning=(str(args["reasoning"])[:4000] if args.get("reasoning") else None),
         )
         return {"result": [position, message]}
 
@@ -825,11 +904,8 @@ def api_bot_live(bot_id: str, token: str | None, op: str, args: dict | None) -> 
         )
         if position is None:
             return {"result": {"state": "noop", "message": f"no open live position {trade_id} for this bot"}}
-        try:
-            mark = float(args.get("current_price") or 0)
-        except (TypeError, ValueError):
-            mark = 0.0
-        if mark > 0:
+        mark = finite_metric(args.get("current_price"))
+        if mark is not None and mark > 0:
             position["current_price"] = mark
         return {"result": live_exec.close_live(bot, position=position, reason=reason)}
 

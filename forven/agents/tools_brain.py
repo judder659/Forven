@@ -5,6 +5,7 @@ import json
 import logging
 
 from forven import brain_memory as _brain_memory
+from forven.agent.promotions import AGENT_TARGETS, proposed_target
 from forven.db import get_db
 from forven.agents.context import _current_agent_id_var, _current_task_display_id_var
 from forven.agents.tool_definitions import BRAIN_AGENT_IDS
@@ -191,8 +192,8 @@ def _tool_assign_agent_task(params: dict) -> str:
 @register_tool(
     name="promote_strategy",
     description=(
-        "Promote or retire a strategy to a new lifecycle status. "
-        "Valid statuses: quick_screen, gauntlet, paper, live_graduated, archived, rejected."
+        "Request a gated non-live lifecycle change or retirement. Check the current gate report first. "
+        "Leave live probation and graduation to the operator."
     ),
     input_schema={
         "type": "object",
@@ -201,7 +202,7 @@ def _tool_assign_agent_task(params: dict) -> str:
             "new_status": {
                 "type": "string",
                 "description": "New status",
-                "enum": ["quick_screen", "gauntlet", "paper", "live_graduated", "archived", "rejected"],
+                "enum": list(AGENT_TARGETS),
             },
         },
         "required": ["strategy_id", "new_status"],
@@ -212,8 +213,13 @@ def _tool_promote_strategy(params: dict) -> str:
     """Promote/retire a strategy (Brain-only tool)."""
     from forven.brain import promote_strategy
 
-    strategy_id = params["strategy_id"]
-    new_status = params["new_status"]
+    strategy_id = str(params.get("strategy_id") or "").strip()
+    if not strategy_id:
+        return "Error: specify the strategy ID from the gate report."
+    try:
+        new_status = proposed_target(params)
+    except ValueError as exc:
+        return f"Error: {exc}"
 
     success, msg = promote_strategy(strategy_id, new_status)
     if success:
@@ -229,7 +235,7 @@ def _tool_promote_strategy(params: dict) -> str:
         except Exception:
             pass
         return f"Strategy {strategy_id} promoted to {new_status}"
-    return f"Strategy {strategy_id} promotion failed: {msg}"
+    return f"Error: Strategy {strategy_id} promotion failed: {msg}"
 
 
 @register_tool(

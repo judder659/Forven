@@ -112,7 +112,7 @@ def test_operator_batch_forces_bypass(monkeypatch):
     assert captured["actor"] == "ui"
 
 
-def test_batch_promotion_to_capital_stage_does_not_force_the_gate(monkeypatch):
+def test_batch_promotion_to_capital_stage_does_not_force_the_gate(forven_db, monkeypatch):
     """A batch transition to a CAPITAL stage (paper/live_graduated/deployed) must NOT pass
     force=True — that would bypass evaluate_promotion (transition_stage only runs the gate
     when force is False), letting any caller bulk-promote unvetted strategies straight to
@@ -126,7 +126,10 @@ def test_batch_promotion_to_capital_stage_does_not_force_the_gate(monkeypatch):
 
     monkeypatch.setattr(brain, "transition_stage", fake_transition_stage)
 
-    for cap in ("paper", "live_graduated", "deployed"):
+    for cap in (
+        "gauntlet", "backtesting", "validation", "testing", "paper", "paper_running", "paper_queued",
+        "paper-trading", "papertrading", "live_graduated", "deployed", "live", "execution", "promoted",
+    ):
         batch_transition_strategies(BatchTransitionBody(ids=["a"], stage=cap))
         assert forced[cap] is False, f"{cap} must NOT be force-promoted (gate bypass)"
     # Non-capital moves (e.g. the frontend's hardcoded Archive) still force, as before.
@@ -175,3 +178,27 @@ def test_raised_exception_still_caught_as_failure(monkeypatch):
     assert len(resp["failed"]) == 1
     assert resp["failed"][0]["id"] == "boom"
     assert "Invalid transition" in resp["failed"][0]["error"]
+
+
+def test_batch_rejects_missing_and_unconfirmed_writes(monkeypatch):
+    results = {"none": None, "partial": {"id": "partial"}, "unchanged": {"to": "quick_screen"}}
+    monkeypatch.setattr(brain, "transition_stage", lambda **kw: results[kw["strategy_id"]])
+    result = batch_transition_strategies(BatchTransitionBody(ids=list(results), stage="archived"))
+    assert not result["ok"] and not result["transitioned"]
+    assert {entry["id"] for entry in result["failed"]} == set(results)
+    assert all("Transition blocked" in entry["error"] for entry in result["failed"])
+
+
+def test_mixed_batch_checks_each_direction_independently(forven_db):
+    from forven.db import get_db
+
+    with get_db() as conn:
+        for sid, stage in (("S-DOWN", "live_graduated"), ("S-UP", "gauntlet")):
+            conn.execute("INSERT INTO strategies (id, name, type, stage, status, symbol) VALUES (?, ?, 'ema_cross', ?, ?, 'BTC')",
+                         (sid, sid, stage, stage))
+    result = batch_transition_strategies(BatchTransitionBody(ids=["S-DOWN", "S-UP"], stage="paper_running"))
+    assert not result["ok"] and result["transitioned"] == ["S-DOWN"]
+    assert result["failed"][0]["id"] == "S-UP" and result["failed"][0]["reason_code"] == "verification_failure"
+    with get_db() as conn:
+        assert conn.execute("SELECT stage FROM strategies WHERE id='S-DOWN'").fetchone()[0] == "paper"
+        assert conn.execute("SELECT stage FROM strategies WHERE id='S-UP'").fetchone()[0] == "gauntlet"

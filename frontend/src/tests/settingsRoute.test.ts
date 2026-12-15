@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mount, unmount } from 'svelte';
+import SettingsPage from '../routes/settings/+page.svelte';
 
 import { get } from 'svelte/store';
 import { clearDirty, dirtyFields, markField, originalValues, pendingValues } from '../lib/settings/dirty';
+import { readSettings, refreshSettings } from '../lib/settings/read';
 
 const apiMocks = vi.hoisted(() => ({
 	getSettings: vi.fn(),
@@ -43,7 +45,7 @@ beforeEach(() => {
 	apiMocks.getSettings.mockResolvedValue({
 		exchange: 'hyperliquid',
 		trading_mode: 'paper',
-		max_daily_loss: 150,
+		max_daily_loss_pct: 1.5,
 		risk: {},
 		pipeline: {},
 	});
@@ -63,8 +65,45 @@ afterEach(() => {
 });
 
 describe('Settings page shell', () => {
+	it('coalesces reads and ignores late pre-save responses without wiping newer drafts', async () => {
+		let resolveOld!: (value: unknown) => void;
+		apiMocks.getSettings.mockReturnValueOnce(new Promise((resolve) => { resolveOld = resolve; }));
+		target = document.createElement('div');
+		document.body.appendChild(target);
+		instance = mount(SettingsPage, { target });
+		await flush();
+		const old = readSettings();
+		expect(apiMocks.getSettings).toHaveBeenCalledTimes(1);
+		markField('risk.max_daily_loss_pct', 0.85);
+		refreshSettings();
+		await flush();
+		expect(apiMocks.getSettings).toHaveBeenCalledTimes(2);
+		resolveOld({ max_daily_loss_pct: 5 });
+		await old;
+		await flush();
+		expect(get(originalValues)['risk.max_daily_loss_pct']).toBe(1.5);
+		expect(get(pendingValues)['risk.max_daily_loss_pct']).toBe(0.85);
+		expect(get(dirtyFields).has('risk.max_daily_loss_pct')).toBe(true);
+	});
+
+	it('opens field areas without fetching the overview and retries a failed settings read', async () => {
+		window.location.hash = '#trading';
+		apiMocks.getSettings.mockRejectedValueOnce(new Error('temporary failure'));
+		target = document.createElement('div');
+		document.body.appendChild(target);
+		instance = mount(SettingsPage, { target });
+		await flush();
+		expect(target.textContent).toContain('temporary failure');
+		const retry = [...target.querySelectorAll('button')].find((button) => button.textContent?.includes('Retry'));
+		expect(retry).toBeTruthy();
+		retry!.click();
+		await flush();
+		expect(target.textContent).toContain('Real money');
+		expect(apiMocks.getForvenDashboard).not.toHaveBeenCalled();
+		expect(apiMocks.getSettingsAuditLog).not.toHaveBeenCalled();
+	});
+
 	it('renders the sidebar with area labels', async () => {
-		const SettingsPage = (await import('../routes/settings/+page.svelte')).default;
 		target = document.createElement('div');
 		document.body.appendChild(target);
 		instance = mount(SettingsPage, { target, props: {} });
@@ -81,7 +120,6 @@ describe('Settings page shell', () => {
 	});
 
 	it('defaults to the Home section when no hash is set', async () => {
-		const SettingsPage = (await import('../routes/settings/+page.svelte')).default;
 		target = document.createElement('div');
 		document.body.appendChild(target);
 		instance = mount(SettingsPage, { target, props: {} });
@@ -94,7 +132,6 @@ describe('Settings page shell', () => {
 
 	it('switches to the Trading section when hash is #trading', async () => {
 		window.location.hash = '#trading';
-		const SettingsPage = (await import('../routes/settings/+page.svelte')).default;
 		target = document.createElement('div');
 		document.body.appendChild(target);
 		instance = mount(SettingsPage, { target, props: {} });
@@ -106,7 +143,6 @@ describe('Settings page shell', () => {
 	});
 
 	it('calls getSettings on mount', async () => {
-		const SettingsPage = (await import('../routes/settings/+page.svelte')).default;
 		target = document.createElement('div');
 		document.body.appendChild(target);
 		instance = mount(SettingsPage, { target, props: {} });
@@ -116,7 +152,6 @@ describe('Settings page shell', () => {
 	});
 
 	it('"Discard & leave" really discards the pending edits', async () => {
-		const SettingsPage = (await import('../routes/settings/+page.svelte')).default;
 		target = document.createElement('div');
 		document.body.appendChild(target);
 		instance = mount(SettingsPage, { target, props: {} });

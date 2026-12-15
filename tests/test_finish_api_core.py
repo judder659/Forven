@@ -208,6 +208,9 @@ def test_patching_result_data_dirs_on_api_core_redirects_artifact_reads(tmp_path
 
 def test_patching_ensure_result_data_dir_on_api_core_redirects_artifact_writes(tmp_path, monkeypatch):
     """The write half of the same seam (_write_backtest_result_artifacts' too)."""
+    from types import SimpleNamespace
+
+    monkeypatch.setattr("shutil.disk_usage", lambda _: SimpleNamespace(free=20 * 1024**3))
     monkeypatch.setattr(core, "_ensure_result_data_dir", lambda: str(tmp_path))
 
     bt._write_backtest_chart_artifacts("seam-rid", "seam-job", {"bars": [], "strategy_name": "S"})

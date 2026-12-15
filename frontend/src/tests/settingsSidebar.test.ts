@@ -19,6 +19,22 @@ async function flush(): Promise<void> {
 }
 
 describe('SettingsSidebar', () => {
+	it('offers all visible areas and the changes list in the compact chooser', async () => {
+		const onChange = vi.fn();
+		target = document.createElement('div');
+		document.body.appendChild(target);
+		instance = mount(SettingsSidebar, { target, props: { active: 'trading', hiddenAreas: ['data'], onChange } });
+		await flush();
+		const select = target.querySelector('select[aria-label="Settings area"]') as HTMLSelectElement;
+		expect(select.value).toBe('trading');
+		expect(Array.from(select.options, (o) => o.value)).toEqual([
+			...SETTINGS_AREAS.filter((area) => area.id !== 'data').map((area) => area.id), 'changed'
+		]);
+		select.value = 'changed';
+		select.dispatchEvent(new Event('change', { bubbles: true }));
+		expect(onChange).toHaveBeenCalledWith('changed');
+	});
+
 	it('renders manifest areas in order, Home first and Danger last', async () => {
 		target = document.createElement('div');
 		document.body.appendChild(target);

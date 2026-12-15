@@ -1,12 +1,13 @@
 from typing import Any
 
-from fastapi import APIRouter, Depends, Header
+from fastapi import APIRouter, Depends, Header, Query
 
 from forven import api_core as core
 from forven.api_domains import paper as paper_domain
 from forven.api_domains import paper_control as paper_control_domain
 from forven.api_desk_review import bind_review
 from forven.api_security import require_operator_access
+from forven.paper_revalidation import PaperRevalidationStatus
 
 router = APIRouter(tags=["paper"], dependencies=[Depends(require_operator_access)])
 
@@ -28,6 +29,15 @@ def get_paper_sessions(
         session_limit=session_limit,
         trades_limit=trades_limit,
     )
+
+
+@router.get("/api/paper/revalidation")
+def paper_revalidation_queue(
+    limit: int = Query(50, ge=1, le=250), offset: int = Query(0, ge=0),
+    status: PaperRevalidationStatus | None = None,
+) -> dict[str, Any]:
+    """Read the current engine's paper validation queue without starting work."""
+    return paper_domain.get_paper_revalidation_queue(limit, offset, status)
 
 
 @router.get("/api/paper/summary")

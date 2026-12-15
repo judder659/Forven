@@ -562,26 +562,27 @@ def ensure_seed_data_bootstrapped() -> int:
     if not source_root.is_dir():
         return 0
 
+    from forven.sample_data import seed_if_absent
+
     target_root = Path(home_env) / "data" / "ohlcv"
+    override = os.environ.get("FORVEN_DATA_DIR", "").strip()
+    if override and Path(override).expanduser().resolve() != target_root.resolve():
+        # An explicit external library must never be populated on startup.
+        return 0
     target_root.mkdir(parents=True, exist_ok=True)
 
     copied = 0
     for symbol_dir in sorted(source_root.iterdir()):
-        if not symbol_dir.is_dir():
+        if not symbol_dir.is_dir() or symbol_dir.is_symlink():
             continue
         dest_symbol = target_root / symbol_dir.name
-        dest_symbol.mkdir(parents=True, exist_ok=True)
-        for seed_file in sorted(symbol_dir.iterdir()):
-            if not seed_file.is_file():
+        for seed_file in sorted(symbol_dir.glob("*.parquet")):
+            if not seed_file.is_file() or seed_file.is_symlink():
                 continue
             dest_file = dest_symbol / seed_file.name
-            if dest_file.exists():
-                # Respect existing data: either the daemon already wrote fresher
-                # bars or a previous install seeded this same file.
-                continue
             try:
-                shutil.copyfile(seed_file, dest_file)
-                copied += 1
+                if seed_if_absent(seed_file, dest_file):
+                    copied += 1
             except OSError:
                 # Best-effort: one unreadable seed file shouldn't abort the rest.
                 continue

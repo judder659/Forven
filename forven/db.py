@@ -1,5 +1,6 @@
 """SQLite database — single source of truth for all Forven state."""
 
+import hashlib
 import json
 import importlib
 import logging
@@ -9,12 +10,15 @@ import shutil
 import sqlite3
 import threading
 import time
-from contextlib import contextmanager
-from collections.abc import Iterator
+from contextlib import closing, contextmanager, nullcontext
+from collections.abc import Callable, Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
+from filelock import FileLock
+
+from forven.util import assert_db_access_allowed as _assert_db_access_allowed
 from forven.config import (
     AUTH_FILE,
     FORVEN_DB,
@@ -24,6 +28,9 @@ from forven.config import (
     ensure_dirs,
 )
 from forven.roster import (
+    DEPRECATED_AGENT_IDS,
+    retired_builtin_identity,
+    LEGACY_REVIEW_STAGES,
     RETIRED_OWNER_SUCCESSORS as _RETIRED_OWNER_SUCCESSORS,
     STAGE_OWNER_GUARD as _STAGE_TO_OWNER_FOR_LOCK,
     STAGE_TO_AGENT as _STAGE_TO_AGENT,
@@ -32,15 +39,18 @@ from forven.roster import (
     normalize_stage_key as _normalize_stage_for_lock,
 )
 
-SCHEMA_VERSION = 28
+# Both 0.6 and 0.7 used 28 despite differences in indexes. The GA boundary
+# records the first upgrade protected before bulk and named migrations alike.
+SCHEMA_VERSION = 29
+_REVIEW_REVALIDATION = "Legacy review is not live approval. Revalidate the strategy through Quick Screen."
 DEFAULT_ID_WIDTH = 5
 ID_WIDTH_BY_PREFIX = {
     "E": 4,
 }
 log = logging.getLogger("forven.db")
-_WAL_CONFIGURED_PATHS: set[str] = set()
 _DB_DIRS_READY: set[tuple[str, str, str]] = set()
 _KV_READ_LOCAL = threading.local()
+_KV_WRITE_LOCAL = threading.local()
 _DB_INIT_LOCK = threading.Lock()
 _INITIALIZED_DATABASES: set[tuple[str, int, int, int]] = set()
 
@@ -68,7 +78,7 @@ def ensure_db_initialized() -> None:
     with _DB_INIT_LOCK:
         identity = _database_identity()
         if identity is None or identity not in _INITIALIZED_DATABASES:
-            init_db()
+            init_runtime_db()
 
 
 def _connect_db(timeout: float, isolation_level: str | None = "") -> sqlite3.Connection:
@@ -90,42 +100,24 @@ def _connect_db(timeout: float, isolation_level: str | None = "") -> sqlite3.Con
 
 
 @contextmanager
-def kv_read_scope() -> Iterator[sqlite3.Connection]:
+def kv_read_scope(*, connection: sqlite3.Connection | None = None) -> Iterator[sqlite3.Connection]:
     """Reuse a connection for synchronous KV reads in one diagnostic request.
 
     This caches no values, opens no explicit read transaction, and never reuses
-    the connection for writes. Thread-local storage preserves SQLite affinity.
+    the connection for writes. An explicitly supplied connection stays owned
+    by its caller. Thread-local storage preserves SQLite affinity.
     """
     _assert_db_access_allowed()
     previous = getattr(_KV_READ_LOCAL, "connection", None)
-    if previous is not None:
+    if previous is not None and connection is None:
         yield previous
         return
-    with get_db() as conn:
+    with (get_db() if connection is None else nullcontext(connection)) as conn:
         _KV_READ_LOCAL.connection = conn
         try:
             yield conn
         finally:
-            _KV_READ_LOCAL.connection = None
-
-# Untrusted strategy code runs ONLY inside the out-of-process strategy worker
-# (forven.sandbox.strategy_worker sets FORVEN_IN_STRATEGY_WORKER). That worker must
-# never reach the production database: the confused-deputy modules it can still
-# import (forven.scanner re-exports get_db/kv_get/kv_set; forven.data/data_manager)
-# funnel DB reads, secret decryption (kv_get), trade tampering and settings /
-# kill-switch writes through the connection factories below. Refusing a connection
-# here is the boundary that makes a guard bypass inert (see
-# the 2026-06 strategy-import security audit, R3). The parent process never
-# sets this flag, so the guard is a no-op outside the sandbox.
-_STRATEGY_WORKER_FLAG = "FORVEN_IN_STRATEGY_WORKER"
-
-
-def _assert_db_access_allowed() -> None:
-    if os.environ.get(_STRATEGY_WORKER_FLAG):
-        raise RuntimeError(
-            "database access is disabled inside the strategy sandbox "
-            "(forven.db connection requested from the isolated strategy worker)"
-        )
+            _KV_READ_LOCAL.connection = previous
 
 
 FACTORY_RESET_CATEGORIES = {
@@ -488,68 +480,50 @@ def _repair_strategy_generic_placeholders(conn: sqlite3.Connection, now_iso: str
 
 
 @contextmanager
-def get_db():
-    """Get a database connection with WAL mode and foreign keys."""
+def _configured_db_connection(
+    timeout: float, *, immediate: bool = False, best_effort: bool = False,
+) -> Iterator[sqlite3.Connection]:
+    """Own the handle through setup, transaction completion and failed acquisition."""
     _assert_db_access_allowed()
-    db_key = str(FORVEN_DB)
-    conn = _connect_db(timeout=60)
-    conn.row_factory = sqlite3.Row
-    if db_key not in _WAL_CONFIGURED_PATHS:
+    isolation = None if immediate else ""
+    with closing(_connect_db(timeout=timeout, isolation_level=isolation)) as conn, conn:
+        conn.row_factory = sqlite3.Row
+        if best_effort:
+            conn.execute(f"PRAGMA busy_timeout={max(1, int(timeout * 1000))}")
+        # A restore can replace the file or reset its journal mode in place.
+        # SQLite preserves WAL on reopen, but a cached path cannot prove it.
         try:
             conn.execute("PRAGMA journal_mode=WAL")
         except sqlite3.OperationalError as exc:
             if "database is locked" not in str(exc).lower() and "database is busy" not in str(exc).lower():
                 raise
-        else:
-            _WAL_CONFIGURED_PATHS.add(db_key)
-    conn.execute("PRAGMA foreign_keys=ON")
-    conn.execute("PRAGMA wal_autocheckpoint=1000")
-    try:
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA wal_autocheckpoint=1000")
+        if immediate:
+            conn.execute("BEGIN IMMEDIATE")
         yield conn
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
 
 
 @contextmanager
-def get_db_best_effort(timeout_seconds: float = 0.25):
+def get_db() -> Iterator[sqlite3.Connection]:
+    """Get a database connection with WAL mode and foreign keys."""
+    with _configured_db_connection(60) as conn:
+        yield conn
+
+
+@contextmanager
+def get_db_best_effort(timeout_seconds: float = 0.25) -> Iterator[sqlite3.Connection]:
     """Get a short-timeout SQLite connection for non-critical writes.
 
     Use this only for telemetry/state writes where dropping an update is better
     than blocking an async loop behind SQLite contention.
     """
-    _assert_db_access_allowed()
-    timeout = max(float(timeout_seconds), 0.0)
-    busy_timeout_ms = max(1, int(timeout * 1000))
-    db_key = str(FORVEN_DB)
-    conn = _connect_db(timeout=timeout)
-    conn.row_factory = sqlite3.Row
-    if db_key not in _WAL_CONFIGURED_PATHS:
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-        except sqlite3.OperationalError as exc:
-            if "database is locked" not in str(exc).lower() and "database is busy" not in str(exc).lower():
-                raise
-        else:
-            _WAL_CONFIGURED_PATHS.add(db_key)
-    conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
-    conn.execute("PRAGMA foreign_keys=ON")
-    conn.execute("PRAGMA wal_autocheckpoint=1000")
-    try:
+    with _configured_db_connection(max(float(timeout_seconds), 0.0), best_effort=True) as conn:
         yield conn
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
 
 
 @contextmanager
-def get_db_immediate():
+def get_db_immediate(*, timeout_seconds: float = 60.0) -> Iterator[sqlite3.Connection]:
     """Get a DB connection that opens a BEGIN IMMEDIATE transaction upfront.
 
     H-D4: use for state-machine transitions where a read-then-write pattern
@@ -559,34 +533,11 @@ def get_db_immediate():
     hitting SQLITE_BUSY after partial reads.
 
     Use sparingly — an IMMEDIATE txn serializes writers, so it should wrap
-    only the critical section that must be atomic.
+    only the critical section that must be atomic. A caller with a shorter
+    shutdown deadline can bound its wait without changing other connections.
     """
-    _assert_db_access_allowed()
-    db_key = str(FORVEN_DB)
-    conn = _connect_db(timeout=60, isolation_level=None)
-    conn.row_factory = sqlite3.Row
-    if db_key not in _WAL_CONFIGURED_PATHS:
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-        except sqlite3.OperationalError as exc:
-            if "database is locked" not in str(exc).lower() and "database is busy" not in str(exc).lower():
-                raise
-        else:
-            _WAL_CONFIGURED_PATHS.add(db_key)
-    conn.execute("PRAGMA foreign_keys=ON")
-    conn.execute("PRAGMA wal_autocheckpoint=1000")
-    conn.execute("BEGIN IMMEDIATE")
-    try:
+    with _configured_db_connection(max(float(timeout_seconds), 0.0), immediate=True) as conn:
         yield conn
-        conn.execute("COMMIT")
-    except Exception:
-        try:
-            conn.execute("ROLLBACK")
-        except Exception:
-            pass
-        raise
-    finally:
-        conn.close()
 
 
 def checkpoint_wal(mode: str = "TRUNCATE") -> tuple[int, int, int]:
@@ -612,13 +563,25 @@ def backup_db(destination: str | Path) -> Path:
     Uses sqlite3's backup API which holds a read-lock during copy and
     handles WAL pages atomically. Safe to call while the app is running.
     """
+    _assert_db_access_allowed()
+    source = Path(FORVEN_DB).resolve(strict=True)
     target = Path(destination)
+    if target.exists() and source.samefile(target):
+        raise ValueError("Choose a backup destination different from the source database")
     target.parent.mkdir(parents=True, exist_ok=True)
-    src = sqlite3.connect(str(FORVEN_DB), timeout=30)
+    # A default connection silently creates an empty source after a move,
+    # mount failure or deletion. Never publish it over the last good backup.
+    src = sqlite3.connect(source.as_uri() + "?mode=ro", uri=True, timeout=30)
     try:
+        if not src.execute("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").fetchone():
+            raise sqlite3.DatabaseError("Backup source contains no tables. Check the active profile.")
         dst = sqlite3.connect(str(target), timeout=30)
         try:
             src.backup(dst)
+            # Online backup copies pages. It can succeed with damaged data,
+            # so check the copy before managed retention can trust it.
+            if dst.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
+                raise sqlite3.DatabaseError("Backup failed SQLite quick_check. Preserve the source and prior copies.")
         finally:
             dst.close()
     finally:
@@ -656,7 +619,7 @@ def _record_schema_migration_failures(
                 "db.init_db",
                 "Schema migration failure(s): "
                 + ", ".join(str(f.get("migration")) for f in failures)
-                + " — the app may be running on an incomplete schema. "
+                + " — runtime startup requires a successful retry. "
                 f"Details in kv key '{SCHEMA_MIGRATION_FAILED_KV_KEY}'.",
                 payload,
                 conn=conn,
@@ -669,68 +632,144 @@ def _record_schema_migration_failures(
         log.exception("Failed to record schema-migration failure flag.")
 
 
-def _snapshot_before_pending_migrations(conn: sqlite3.Connection) -> None:
-    """Take a managed DB snapshot iff named migrations are actually pending.
+def _snapshot_before_pending_migrations(path: Path) -> None:
+    """Inspect the previous schema without changing journal mode or creating any tables."""
+    from forven.migrations import pending_migrations
 
-    HARDEN-DATA-OPS / OPS-7. Deliberately cheap on the common path: init_db runs
-    on EVERY startup path (api, cli, agents, bot, every spawned worker), so the
-    snapshot is gated on there being unapplied migrations — a steady-state boot
-    pays one `schema_migrations` lookup and nothing else.
-
-    Worker subprocesses skip it entirely: they re-run init_db concurrently with
-    the main writer, and six children each copying a multi-GB file the moment a
-    migration lands would be its own outage (same class as the JOB-SWEEP-1
-    import-time-side-effect-in-every-pool-worker defect). The parent takes the
-    snapshot; children just apply.
-
-    Never raises into startup — a missing snapshot must not brick the app — but
-    it logs loudly, because migrating without one is the risk this exists to
-    remove.
-    """
-    try:
-        import multiprocessing
-
-        if multiprocessing.parent_process() is not None:
+    if not path.exists():
+        return
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=60)) as source:
+        tables = {row[0] for row in source.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not tables:
+            return  # First install. There is no data to preserve yet.
+        version = 0
+        if "schema_version" in tables:
+            version = source.execute("SELECT max(version) FROM schema_version").fetchone()[0]
+            if not isinstance(version, int) or version < 0:
+                raise RuntimeError("Cannot verify the database version. Restore a compatible backup before retrying.")
+            if version > SCHEMA_VERSION:
+                raise RuntimeError(
+                    f"Database schema {version} is newer than supported schema {SCHEMA_VERSION}. "
+                    "Use the matching Forven version or restore its earlier backup into a separate profile."
+                )
+        # An old installation can have retired migration names. Only currently
+        # required and unapplied names matter. Do not create the tracker here.
+        pending = pending_migrations(source) if "schema_migrations" in tables else ["migration tracking"]
+        if version == SCHEMA_VERSION and not pending:
             return
-        from forven.migrations import pending_migrations
 
-        pending = pending_migrations(conn)
-    except Exception:
-        log.exception("Could not determine pending migrations; skipping pre-migration snapshot.")
-        return
-    if not pending:
-        return
+    from forven.backups import InsufficientBackupSpace, create_managed_db_backup
+
     try:
-        from forven.backups import create_managed_db_backup
-
-        # backup_db reads through its own connection; in WAL mode that snapshots
-        # the last COMMITTED state — i.e. exactly the pre-migration database.
-        target = create_managed_db_backup("pre-migration")
-        log.warning(
-            "Pre-migration DB snapshot written to %s before applying %d migration(s): %s",
-            target, len(pending), ", ".join(pending),
-        )
-    except Exception:
-        log.exception(
-            "Pre-migration DB snapshot FAILED; applying %d migration(s) with no rollback copy: %s",
-            len(pending), ", ".join(pending),
-        )
+        target = create_managed_db_backup("pre-migration", backup_root=FORVEN_HOME / "backups" / "database")
+    except InsufficientBackupSpace as exc:
+        raise RuntimeError(f"Upgrade paused before migration. Free space for a verified backup. {exc}") from exc
+    except Exception as exc:
+        raise RuntimeError(
+            "Upgrade paused before migration because the database backup failed. "
+            "Check disk space, permissions and database integrity, then retry."
+        ) from exc
+    log.info("Saved database backup %s before upgrading schema %d to %d (%d pending migrations).",
+             target, version, SCHEMA_VERSION, len(pending))
 
 
 _NAMED_MIGRATION_BUSY_ATTEMPTS = 4
 _NAMED_MIGRATION_BUSY_BACKOFF_SECONDS = 0.25
 
 
-def init_db():
-    """Create all tables if they don't exist."""
+_WORKER_SCHEMA_KEY = "runtime:verified_schema"
+
+
+def _schema_receipt(conn: sqlite3.Connection, path: Path) -> str | None:
+    """Bind successful migration to this file, the migration code and actual DDL."""
+    from forven.migrations import MIGRATIONS
+
     identity = _database_identity()
-    if identity is not None:
-        _INITIALIZED_DATABASES.discard(identity)
-    # B-21: schema-init failures below must be LOUD, not swallowed. They are
-    # NOT re-raised (init_db runs on every startup path — api, cli, agents,
-    # bot — and a long-standing benign failure must not brick startup);
-    # instead they are surfaced via the persistent kv flag + activity log,
-    # and the named-migration step is additionally wrapped in a SAVEPOINT so
+    if not identity or identity[0] != str(path) or not identity[-1]:
+        return None
+    package = Path(__file__).parent
+    digest = hashlib.sha256()
+    try:
+        for filename in ("db.py", "migrations.py", "gauntlet/store.py"):
+            digest.update((package / filename).read_bytes())
+    except OSError:  # A sourceless installation can always run the full checks.
+        return None
+    ddl = conn.execute("SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name")
+    digest.update(json.dumps([tuple(row) for row in ddl]).encode())
+    digest.update(json.dumps([identity[0], *identity[2:], SCHEMA_VERSION, [m.name for m in MIGRATIONS]]).encode())
+    return digest.hexdigest()
+
+
+def _reuse_worker_schema(path: Path, *, worker: bool) -> bool:
+    """Called under the migration lock, after the pre-upgrade snapshot check.
+
+    A worker can observe a completed migration without competing for the
+    SQLite writer. Invalidate the receipt *before* any repair, including
+    explicit initialization, so a crash or busy retry cannot certify it.
+    """
+    if not path.exists():
+        return False
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=60)) as conn:
+        conn.execute("BEGIN")
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='kv'").fetchone():
+            return False
+        rows = dict(conn.execute("SELECT key,value FROM kv WHERE key IN (?,?)",
+                                 (_WORKER_SCHEMA_KEY, SCHEMA_MIGRATION_FAILED_KV_KEY)))
+        if _WORKER_SCHEMA_KEY not in rows:
+            return False
+        if worker and isinstance(rows[_WORKER_SCHEMA_KEY], str) and SCHEMA_MIGRATION_FAILED_KV_KEY not in rows:
+            from forven.migrations import is_applied, pending_migrations
+
+            tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if ({"schema_version", "schema_migrations"} <= tables
+                    and conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] == SCHEMA_VERSION
+                    and is_applied(conn, f"legacy_bulk_v{SCHEMA_VERSION}")
+                    and not pending_migrations(conn)
+                    and rows[_WORKER_SCHEMA_KEY] == _schema_receipt(conn, path)):
+                return True
+    with get_db() as conn:
+        conn.execute("DELETE FROM kv WHERE key=?", (_WORKER_SCHEMA_KEY,))
+    return False
+
+
+def init_db(*, reuse_verified: bool = False) -> None:
+    """Serialize upgrade checks through migration so processes share one verified snapshot."""
+    _assert_db_access_allowed()
+    path = Path(FORVEN_DB).resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(path.with_name(f".{path.name}.migration.lock"), timeout=300, mode=0o600):
+        identity = _database_identity()
+        if identity is not None:
+            _INITIALIZED_DATABASES.discard(identity)
+        _snapshot_before_pending_migrations(path)
+        if _reuse_worker_schema(path, worker=reuse_verified) and identity is not None:
+            _INITIALIZED_DATABASES.add(identity)
+            return
+        _initialize_schema(worker=reuse_verified)
+
+
+def init_runtime_db(*, worker: bool = False) -> None:
+    """Run migrations and require completion before launching any workers.
+
+    The diagnostic init_db path records errors and allows inspection of a
+    partially upgraded database. Exhausted busy retries do not set a failure
+    flag, so require the positive, file-specific completion marker instead.
+    """
+    if worker:
+        init_db(reuse_verified=True)
+    else:
+        init_db()
+    identity = _database_identity()
+    if identity is None or identity not in _INITIALIZED_DATABASES:
+        raise RuntimeError(
+            "Database schema upgrade is incomplete. Stop other Forven writers, "
+            "check the migration log and retry startup before running any jobs."
+        )
+
+
+def _initialize_schema(*, worker: bool = False) -> None:
+    # B-21: preserve a persistent kv flag and activity log for diagnosis.
+    # The named-migration step is additionally wrapped in a SAVEPOINT so
     # a mid-migration failure cannot leave half-applied DML that get_db's
     # clean-exit commit would silently persist.
     failures: list[dict] = []
@@ -756,14 +795,6 @@ def init_db():
                     "error": f"{type(exc).__name__}: {exc}",
                 }
             )
-        # HARDEN-DATA-OPS (no-backup-before-destructive-migration): named
-        # migrations run row-touching DML against the multi-GB DB that holds
-        # every trade, position, verdict and equity record, and there is NO
-        # downgrade path — a migration that mangles rows is only recoverable
-        # from a snapshot, and nothing was taking one. Snapshot BEFORE the
-        # SAVEPOINT opens (the savepoint only unwinds the current batch's DML,
-        # not a semantically wrong-but-successful migration).
-        _snapshot_before_pending_migrations(conn)
         # H-D3: record the legacy bulk migration in the named-migrations
         # tracking table so operators can see what's been applied, then run
         # any new-style migrations registered in forven.migrations.
@@ -820,6 +851,11 @@ def init_db():
             conn.commit()
             time.sleep(_NAMED_MIGRATION_BUSY_BACKOFF_SECONDS * attempt)
         _record_schema_migration_failures(conn, failures)
+        if worker and ready and not failures:
+            receipt = _schema_receipt(conn, Path(FORVEN_DB).resolve())
+            if receipt is not None:
+                conn.execute("INSERT OR REPLACE INTO kv(key,value,updated_at) VALUES (?,?,?)",
+                             (_WORKER_SCHEMA_KEY, receipt, _now()))
 
     if ready and not failures:
         identity = _database_identity()
@@ -851,6 +887,48 @@ def is_auto_resumable(task_type: object, checkpoint_count: int) -> bool:
 # A task re-queued by this many restarts in a row is failed instead, so a task
 # that crashes the process can't bring it down on every start.
 _MAX_RESTART_REQUEUES = 2
+
+
+def _legacy_order_task(agent_id: object, task_type: object) -> bool:
+    return str(agent_id or "").strip().lower() == "execution-trader" and str(task_type or "").strip().lower() == "execution"
+
+
+def agent_task_is_retired(conn: sqlite3.Connection, agent_id: object, task_type: object) -> bool:
+    """A custom developer can share the former worker's ID, never its orders."""
+    return _legacy_order_task(agent_id, task_type) or agent_is_retired(conn, str(agent_id or ""))
+
+
+def task_approval_blocks_resume(conn: sqlite3.Connection, task_id: int, display_id: str | None) -> bool:
+    """Both numeric and display IDs identified task approvals on older installs."""
+    row = conn.execute(
+        """SELECT status, decision FROM approvals
+           WHERE (target_type='task' OR approval_type='task_approval')
+             AND (target_id IN (?, ?) OR CASE WHEN json_valid(payload) THEN
+                  json_extract(payload,'$.task_id')=CAST(? AS INTEGER)
+                  OR json_extract(payload,'$.task_display_id')=? END)
+           ORDER BY status IN ('pending','pending_approval','in_progress') DESC, id DESC LIMIT 1""",
+        (str(task_id), display_id or None, task_id, display_id or None),
+    ).fetchone()
+    # A new explicit approval may supersede a prior denial. An outstanding
+    # decision or a task completed manually must never enqueue a new attempt.
+    return bool(row and (row["status"] != "approved" or row["decision"] == "completed_by_user"))
+
+
+def _fail_retired_task(conn: sqlite3.Connection, row: sqlite3.Row, note: str, now: str) -> int:
+    """Fail an abandoned worker without treating its order as a venue refusal."""
+    changed = conn.execute(
+        """UPDATE agent_tasks SET status='failed', error=COALESCE(error, ?), completed_at=COALESCE(completed_at, ?)
+           WHERE id=? AND status='running' AND started_at IS ?""",
+        (note, now, row["id"], row["started_at"]),
+    ).rowcount
+    if changed and _legacy_order_task(row["agent_id"], row["type"]):
+        conn.execute(
+            """INSERT INTO task_audit_log (task_id,agent_id,tool_name,input_json,output_summary,created_at)
+               VALUES (?,?,'execution_recovery_pending',?,?,?)""",
+            (f"T{row['id']:05d}", row["agent_id"], json.dumps({"previous_status": "running"}),
+             "An execution task stopped. Check Live Trades and reconcile the original wallet.", now),
+        )
+    return changed
 
 
 def recover_dangling_runtime_tasks() -> dict[str, int]:
@@ -906,13 +984,16 @@ def recover_dangling_runtime_tasks() -> dict[str, int]:
 
         agent_rows = conn.execute(
             """
-            SELECT t.id, t.type, t.output_data,
+            SELECT t.id, t.agent_id, t.type, t.started_at, t.output_data,
                    (SELECT COUNT(*) FROM task_checkpoints c WHERE c.task_id = t.id) AS checkpoint_count
             FROM agent_tasks t WHERE t.status = 'running'
             """
         ).fetchall()
         agent_ids = []
         for row in agent_rows:
+            if agent_task_is_retired(conn, row["agent_id"], row["type"]):
+                recovered["agent_failed"] += _fail_retired_task(conn, row, agent_note, now)
+                continue
             try:
                 output = json.loads(row["output_data"]) if row["output_data"] else {}
             except (TypeError, ValueError):
@@ -935,7 +1016,7 @@ def recover_dangling_runtime_tasks() -> dict[str, int]:
                 f"UPDATE agent_tasks SET status='failed', error=?, completed_at=? WHERE id IN ({placeholders})",
                 (agent_note, now, *agent_ids),
             )
-            recovered["agent_failed"] = len(agent_ids)
+            recovered["agent_failed"] += len(agent_ids)
 
         brain_rows = conn.execute(
             "SELECT id, source FROM tasks WHERE status = 'running'"
@@ -1558,6 +1639,10 @@ POST_MIGRATION_INDEXES_SQL = """
 CREATE INDEX IF NOT EXISTS idx_trades_strategy_id ON trades (strategy_id);
 CREATE INDEX IF NOT EXISTS idx_trades_strategy ON trades (strategy);
 CREATE INDEX IF NOT EXISTS idx_trades_status ON trades (status);
+-- The ledger falls back to the import date and breaks ties by ID. The
+-- recent activity feed intentionally keeps unstamped rows last, in row order.
+CREATE INDEX IF NOT EXISTS idx_trades_ledger_page ON trades (COALESCE(opened_at, created_at) DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_trades_recent ON trades (opened_at DESC);
 -- Partial composite index for _has_open_book_routed_trades(), which runs on
 -- every settings mutation: SELECT 1 FROM trades WHERE status = 'OPEN' AND book
 -- IS NOT NULL AND book != '' AND book != 'main'. idx_trades_status alone forces
@@ -2065,10 +2150,88 @@ def _ensure_strategy_recovery_tables(conn: sqlite3.Connection) -> None:
     conn.executescript(STRATEGY_RECOVERY_SCHEMA_SQL)
 
 
+def _normalize_strategy_identifiers(conn: sqlite3.Connection) -> None:
+    """Keep durable strategy owners immutable, even if their original key was not numeric.
+
+    Generated containers use S numbers. An older strategy's actual ID also
+    owns signed execution records, historical settings, lab observations and
+    probation sizing. A copy/delete rename would cascade through its evidence
+    and strand those non-FK references. Only standalone system templates have
+    a separate verified alias resolver.
+    """
+    from forven.config import FORVEN_LAB_DB
+    from forven.migrations import normalize_report_references
+
+    rows = conn.execute(
+        """SELECT id,base_id,display_id,stage,status,owner,source
+           FROM strategies ORDER BY created_at,id"""
+    ).fetchall()
+    if not rows:
+        return
+    counter = conn.execute("SELECT next_val FROM container_counters WHERE prefix='S'").fetchone()[0]
+    # Reserve real S numbers before considering a legacy base_id or display
+    # label. A template inserted first must never take a later owner's ID.
+    canonical = {
+        row["id"]: int(row["id"][1:]) for row in rows
+        if isinstance(row["id"], str) and re.fullmatch(r"[Ss][0-9]{1,18}", row["id"])
+        and int(row["id"][1:]) > 0
+    }
+    reserved = set(canonical.values())
+    # An old S1 can coexist with S00001. Let the canonical spelling keep 1.
+    rows.sort(key=lambda r: r["id"] not in canonical or
+              r["id"] != format_prefixed_id("S", canonical[r["id"]]))
+    assigned: set[int] = set()
+    next_base = max(counter, max(reserved, default=0) + 1)
+    templates: dict[str, str] = {}
+    for row in rows:
+        sid = row["id"]
+        base = canonical.get(sid)
+        if base is None or base in assigned:
+            base = row["base_id"]
+            if not isinstance(base, int) or base <= 0:
+                base = _extract_numeric_suffix(row["display_id"], expected_prefix="S")
+            if not base or base in reserved or base >= 2**63 - 1:
+                base = None
+        if base is None or base in assigned:
+            while next_base in assigned:
+                next_base += 1
+            base = next_base
+            next_base += 1
+        assigned.add(base)
+        if (row["owner"] == "system" and row["source"] in {"prebuilt", "manual_adhoc"}
+                and row["stage"] == row["status"] == "prebuilt" and sid not in canonical
+                and isinstance(sid, str)):
+            templates[sid] = format_prefixed_id("S", base)
+        conn.execute(
+            "UPDATE strategies SET base_id=?,display_id=id,last_prefix='S' WHERE id=? "
+            "AND (base_id IS NOT ? OR display_id IS NOT id OR last_prefix IS NOT 'S')", (base, sid, base),
+        )
+    conn.execute(
+        "UPDATE container_counters SET next_val=MAX(next_val,?) WHERE prefix='S'", (max(assigned) + 1,),
+    )
+    normalize_report_references(conn, templates, FORVEN_LAB_DB)
+
+
 def _run_migrations(conn: sqlite3.Connection):
     """Run additive schema migrations for existing databases."""
     version_row = conn.execute("SELECT MAX(version) AS version FROM schema_version").fetchone()
     current_version = int(version_row["version"] or 0) if version_row else 0
+    # The retired schema-v10 reset deleted every strategy, cascading through
+    # its evidence. Preserve research histories. A pre-v10 execution book
+    # needs explicit reconciliation before any newer worker can start it.
+    if current_version < 10:
+        columns = {row["name"] for row in conn.execute("PRAGMA table_info(strategies)")}
+        live = any(conn.execute(
+            f"SELECT 1 FROM strategies WHERE lower(trim({field})) IN "
+            "('live','deployed','live_graduated','graduated','probation') LIMIT 1"
+        ).fetchone() for field in ("stage", "status") if field in columns)
+        if live or conn.execute("SELECT 1 FROM portfolio_positions LIMIT 1").fetchone() or conn.execute(
+            "SELECT 1 FROM trades WHERE upper(trim(status))='OPEN' LIMIT 1"
+        ).fetchone():
+            raise RuntimeError(
+                "Upgrade paused. Reconcile the pre-v10 execution book with the original account and "
+                "use the matching application and profile backup before retrying."
+            )
     now_iso = _now()
 
     _ensure_column(conn, "agents", "discord_token", "TEXT")
@@ -2121,6 +2284,10 @@ def _run_migrations(conn: sqlite3.Connection):
     # that originated it. Used by outcome backfill (P1-T07) to map terminal
     # strategy transitions back to the decision and update outcome_observed.
     _ensure_column(conn, "agent_tasks", "brain_decision_id", "INTEGER")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_agent_tasks_brain_decision "
+        "ON agent_tasks(brain_decision_id) WHERE brain_decision_id IS NOT NULL"
+    )
     _ensure_column(conn, "agent_tasks", "dismissed_at", "TEXT")
     _ensure_column(conn, "agent_tasks", "dismissed_by", "TEXT")
     _ensure_column(conn, "agent_tasks", "dismissed_note", "TEXT")
@@ -2460,6 +2627,22 @@ def _run_migrations(conn: sqlite3.Connection):
         """
     )
 
+    # An old review request never granted permission to deploy. Preserve a
+    # real stage if only its status alias is stale. Keep operator evidence and
+    # decisions intact, including approvals that have not yet been reviewed.
+    review_params = tuple(sorted(LEGACY_REVIEW_STAGES))
+    review_slots = ",".join("?" for _ in review_params)
+    conn.execute(
+        "UPDATE strategies SET stage='quick_screen', status='quick_screen', owner='simulation-agent', "
+        "status_reason=COALESCE(NULLIF(TRIM(status_reason), ''), ?) "
+        f"WHERE LOWER(TRIM(COALESCE(NULLIF(TRIM(stage), ''), status, ''))) IN ({review_slots})",
+        (_REVIEW_REVALIDATION, *review_params),
+    )
+    conn.execute(
+        f"UPDATE strategies SET status=stage WHERE LOWER(TRIM(status)) IN ({review_slots})",
+        review_params,
+    )
+
     conn.execute(
         "UPDATE strategies "
         "SET stage = CASE "
@@ -2478,7 +2661,7 @@ def _run_migrations(conn: sqlite3.Connection):
         "    ELSE 'quick_screen' "
         "END "
         "ELSE TRIM(stage) "
-        "END"
+        "END WHERE NULLIF(TRIM(stage), '') IS NULL OR stage <> TRIM(stage)"
     )
     conn.execute(
         "UPDATE strategies "
@@ -2489,7 +2672,8 @@ def _run_migrations(conn: sqlite3.Connection):
         "AND LOWER(TRIM(stage)) <> 'quick_screen' "
         "THEN TRIM(stage) "
         "ELSE TRIM(status) "
-        "END"
+        "END WHERE NULLIF(TRIM(status), '') IS NULL OR status <> TRIM(status) "
+        "OR (LOWER(TRIM(status))='quick_screen' AND LOWER(TRIM(stage)) <> 'quick_screen')"
     )
     conn.execute(
         "UPDATE strategies "
@@ -2502,14 +2686,13 @@ def _run_migrations(conn: sqlite3.Connection):
         "WHEN 'paper-trading' THEN 'paper' "
         "WHEN 'paper_trading' THEN 'paper' "
         "WHEN 'deployed' THEN 'live_graduated' "
-        "WHEN 'review' THEN 'live_graduated' "
-        "WHEN 'ceo_review' THEN 'live_graduated' "
-        "WHEN 'ceoreview' THEN 'live_graduated' "
-        "WHEN 'ceo-review' THEN 'live_graduated' "
         "WHEN 'retired' THEN 'archived' "
         "WHEN 'trash' THEN 'archived' "
         "WHEN 'killed' THEN 'archived' "
-        "ELSE stage END"
+        "ELSE stage END "
+        "WHERE LOWER(stage) IN ('researching','developing','backtesting','papertrading',"
+        "'paper-trading','paper_trading','deployed','retired','trash','killed') "
+        "OR (LOWER(stage)='paper' AND stage<>'paper')"
     )
     conn.execute(
         "UPDATE strategies "
@@ -2522,14 +2705,13 @@ def _run_migrations(conn: sqlite3.Connection):
         "WHEN 'paper-trading' THEN 'paper' "
         "WHEN 'paper_trading' THEN 'paper' "
         "WHEN 'deployed' THEN 'live_graduated' "
-        "WHEN 'review' THEN 'live_graduated' "
-        "WHEN 'ceo_review' THEN 'live_graduated' "
-        "WHEN 'ceoreview' THEN 'live_graduated' "
-        "WHEN 'ceo-review' THEN 'live_graduated' "
         "WHEN 'retired' THEN 'archived' "
         "WHEN 'trash' THEN 'archived' "
         "WHEN 'killed' THEN 'archived' "
-        "ELSE status END"
+        "ELSE status END "
+        "WHERE LOWER(status) IN ('researching','developing','backtesting','papertrading',"
+        "'paper-trading','paper_trading','deployed','retired','trash','killed') "
+        "OR (LOWER(status)='paper' AND status<>'paper')"
     )
     conn.execute(
         "UPDATE strategies "
@@ -2556,19 +2738,6 @@ def _run_migrations(conn: sqlite3.Connection):
     conn.execute(
         "UPDATE agent_tasks SET audit_log = '[]' WHERE audit_log IS NULL OR TRIM(audit_log) = ''"
     )
-
-    if current_version < 10:
-        archived_at = _now()
-        existing_rows = conn.execute("SELECT * FROM strategies").fetchall()
-        for row in existing_rows:
-            conn.execute(
-                "INSERT OR IGNORE INTO archived_strategies (id, original_data, archived_at, archived_by, reason) "
-                "VALUES (?, ?, ?, 'migration', 'Schema v10 fresh start')",
-                (row["id"], json.dumps(dict(row)), archived_at),
-            )
-        if existing_rows:
-            conn.execute("DELETE FROM strategies")
-        conn.execute("UPDATE container_counters SET next_val = 1 WHERE prefix = 'S'")
 
     # Normalize all task IDs to canonical T00001 format.
     all_task_rows = conn.execute(
@@ -2613,39 +2782,7 @@ def _run_migrations(conn: sqlite3.Connection):
                 *stale_ids,
             ),
         )
-    max_base_row = conn.execute("SELECT MAX(base_id) AS max_base FROM strategies").fetchone()
-    max_base_id = int(max_base_row["max_base"] or 0) if max_base_row else 0
-    strategy_rows = conn.execute(
-        "SELECT id, base_id, display_id, stage, status FROM strategies ORDER BY created_at, id"
-    ).fetchall()
-    used_base_ids: set[int] = set()
-    next_base_id = max_base_id + 1 if max_base_id > 0 else 1
-    for strategy_row in strategy_rows:
-        strategy_id = str(strategy_row["id"])
-        base_id = int(strategy_row["base_id"] or 0)
-        if base_id <= 0:
-            parsed = _extract_numeric_suffix(strategy_row["display_id"])
-            if parsed is None:
-                parsed = _extract_numeric_suffix(strategy_id, expected_prefix="S")
-            base_id = int(parsed or 0)
-        if base_id <= 0 or base_id in used_base_ids:
-            base_id = next_base_id
-            next_base_id += 1
-        used_base_ids.add(base_id)
-
-        display_id = format_prefixed_id("S", base_id)
-
-        conn.execute(
-            "UPDATE strategies SET base_id = ?, display_id = ?, last_prefix = ? WHERE id = ?",
-            (base_id, display_id, "S", strategy_id),
-        )
-
-    if used_base_ids:
-        max_used_base = max(used_base_ids)
-        conn.execute(
-            "UPDATE container_counters SET next_val = ? WHERE prefix = 'S'",
-            (max_used_base + 1,),
-        )
+    _normalize_strategy_identifiers(conn)
 
     hypothesis_rows = conn.execute(
         "SELECT id, display_id FROM hypotheses ORDER BY datetime(created_at) ASC, id ASC"
@@ -2675,78 +2812,6 @@ def _run_migrations(conn: sqlite3.Connection):
         "UPDATE container_counters SET next_val = ? WHERE prefix = 'H'",
         ((max(used_hypothesis_numbers) + 1) if used_hypothesis_numbers else 1,),
     )
-
-    strategy_id_columns = [
-        str(col["name"])
-        for col in conn.execute("PRAGMA table_info(strategies)").fetchall()
-        if str(col["name"]) != "id"
-    ]
-    strategy_column_sql = ", ".join(strategy_id_columns)
-    strategy_placeholder_sql = ", ".join("?" for _ in strategy_id_columns)
-    strategy_ref_columns = (
-        ("trades", "strategy_id"),
-        ("portfolio_positions", "strategy_id"),
-        ("trade_slippage_audit", "strategy_id"),
-        ("strategy_decay_audit", "strategy_id"),
-        ("strategy_events", "strategy_id"),
-        ("agent_tasks", "strategy_id"),
-        ("backtest_runs", "strategy_id"),
-        ("backtest_results", "strategy_id"),
-    )
-    strategy_rows = conn.execute(
-        "SELECT id, base_id FROM strategies ORDER BY created_at, id"
-    ).fetchall()
-    for strategy_row in strategy_rows:
-        old_strategy_id = str(strategy_row["id"] or "").strip()
-        base_id = int(strategy_row["base_id"] or 0)
-        if not old_strategy_id or base_id <= 0:
-            continue
-        new_strategy_id = format_prefixed_id("S", base_id)
-        if old_strategy_id == new_strategy_id:
-            continue
-        if conn.execute(
-            "SELECT 1 FROM strategies WHERE id = ?",
-            (new_strategy_id,),
-        ).fetchone():
-            continue
-        row = conn.execute(
-            f"SELECT {strategy_column_sql} FROM strategies WHERE id = ?",
-            (old_strategy_id,),
-        ).fetchone()
-        if not row:
-            continue
-        conn.execute(
-            f"INSERT INTO strategies (id, {strategy_column_sql}) VALUES (?, {strategy_placeholder_sql})",
-            (new_strategy_id, *[row[col] for col in strategy_id_columns]),
-        )
-        for table_name, column_name in strategy_ref_columns:
-            conn.execute(
-                f"UPDATE {table_name} SET {column_name} = ? WHERE {column_name} = ?",
-                (new_strategy_id, old_strategy_id),
-            )
-        conn.execute(
-            "UPDATE approvals SET target_id = ? "
-            "WHERE target_id = ? AND LOWER(TRIM(COALESCE(target_type, ''))) = 'strategy'",
-            (new_strategy_id, old_strategy_id),
-        )
-        conn.execute(
-            "UPDATE trades SET strategy = ? WHERE strategy = ?",
-            (new_strategy_id, old_strategy_id),
-        )
-        conn.execute(
-            "UPDATE portfolio_positions SET strategy = ? WHERE strategy = ?",
-            (new_strategy_id, old_strategy_id),
-        )
-        conn.execute(
-            "UPDATE trade_slippage_audit SET strategy = ? WHERE strategy = ?",
-            (new_strategy_id, old_strategy_id),
-        )
-        conn.execute(
-            "DELETE FROM strategies WHERE id = ?",
-            (old_strategy_id,),
-        )
-
-    conn.execute("UPDATE strategies SET display_id = id, last_prefix = 'S'")
 
     # Ensure table exists before normalizing backtest run IDs on clean installs.
     conn.execute(
@@ -2817,128 +2882,20 @@ def _run_migrations(conn: sqlite3.Connection):
         (max_backtest_number + 1,),
     )
 
-    # Normalize execution IDs on trades to canonical E0001 format.
-    trade_rows = conn.execute(
-        "SELECT id, status FROM trades ORDER BY opened_at, id"
-    ).fetchall()
-    used_execution_numbers: set[int] = set()
-    execution_id_map: list[tuple[str, str]] = []
-    execution_number = 0
-    for trade_row in trade_rows:
-        old_trade_id = str(trade_row["id"] or "").strip()
-        if not old_trade_id:
-            continue
-        # Never renumber a CURRENTLY-OPEN trade. The rename below is an
-        # INSERT-new-id-copy then delete-old, which transiently creates a second
-        # OPEN row with the same (strategy, asset, direction) — violating the
-        # partial unique index idx_trades_unique_open and crashing init_db so the
-        # backend cannot boot. An open live trade also holds runtime/exchange
-        # references to its id, so renumbering it mid-flight is unsafe regardless.
-        # Leave it on its existing id; it normalizes on a later run once closed.
-        if str(trade_row["status"] or "").strip().upper() == "OPEN":
-            continue
-        execution_number += 1
-        used_execution_numbers.add(execution_number)
-        new_trade_id = format_prefixed_id("E", execution_number)
-        if new_trade_id != old_trade_id:
-            execution_id_map.append((old_trade_id, new_trade_id))
-    if execution_id_map:
-        trade_columns = [
-            str(col["name"])
-            for col in conn.execute("PRAGMA table_info(trades)").fetchall()
-            if str(col["name"]) != "id"
-        ]
-        trade_column_sql = ", ".join(trade_columns)
-        trade_placeholder_sql = ", ".join("?" for _ in trade_columns)
-        for old_trade_id, new_trade_id in execution_id_map:
-            if conn.execute(
-                "SELECT 1 FROM trades WHERE id = ?",
-                (new_trade_id,),
-            ).fetchone():
-                continue
-            row = conn.execute(
-                f"SELECT {trade_column_sql} FROM trades WHERE id = ?",
-                (old_trade_id,),
-            ).fetchone()
-            if not row:
-                continue
-            conn.execute(
-                f"INSERT INTO trades (id, {trade_column_sql}) VALUES (?, {trade_placeholder_sql})",
-                (new_trade_id, *[row[col] for col in trade_columns]),
-            )
-            conn.execute(
-                "UPDATE portfolio_positions SET trade_id = ? WHERE trade_id = ?",
-                (new_trade_id, old_trade_id),
-            )
-            conn.execute(
-                "UPDATE trade_slippage_audit SET trade_id = ? WHERE trade_id = ?",
-                (new_trade_id, old_trade_id),
-            )
-            task_rows = conn.execute(
-                "SELECT id, input_data, title, description FROM agent_tasks "
-                "WHERE input_data LIKE ? OR title LIKE ? OR description LIKE ?",
-                (f"%{old_trade_id}%", f"%{old_trade_id}%", f"%{old_trade_id}%"),
-            ).fetchall()
-            for task_row in task_rows:
-                task_id = int(task_row["id"])
-                title = str(task_row["title"] or "")
-                description = str(task_row["description"] or "")
-                new_title = title.replace(old_trade_id, new_trade_id)
-                new_description = description.replace(old_trade_id, new_trade_id)
-
-                input_data = task_row["input_data"]
-                parsed_input = None
-                if isinstance(input_data, str):
-                    try:
-                        parsed_input = json.loads(input_data)
-                    except json.JSONDecodeError:
-                        parsed_input = None
-                elif isinstance(input_data, dict):
-                    parsed_input = input_data
-
-                payload_changed = False
-                if isinstance(parsed_input, dict):
-                    existing_trade_id = str(parsed_input.get("trade_id") or "").strip()
-                    if existing_trade_id == old_trade_id:
-                        parsed_input["trade_id"] = new_trade_id
-                        payload_changed = True
-
-                if payload_changed and (new_title != title or new_description != description):
-                    conn.execute(
-                        "UPDATE agent_tasks SET input_data = ?, title = ?, description = ? WHERE id = ?",
-                        (json.dumps(parsed_input), new_title, new_description, task_id),
-                    )
-                elif payload_changed:
-                    conn.execute(
-                        "UPDATE agent_tasks SET input_data = ? WHERE id = ?",
-                        (json.dumps(parsed_input), task_id),
-                    )
-                elif new_title != title or new_description != description:
-                    conn.execute(
-                        "UPDATE agent_tasks SET title = ?, description = ? WHERE id = ?",
-                        (new_title, new_description, task_id),
-                    )
-
-            conn.execute(
-                "DELETE FROM trades WHERE id = ?",
-                (old_trade_id,),
-            )
-    # The counter must clear EVERY id still occupying the E-space — including the
-    # OPEN trades intentionally skipped from renumbering above (e.g. E0020, E0028).
-    # Using only the renumbered (closed) set left next_val pointing at a live id, so
-    # next_container_id() re-issued it and every open INSERT collided on the PK —
-    # mis-reported as "duplicate open prevented", silently blocking ALL trade opens.
-    final_max_row = conn.execute(
-        "SELECT MAX(CAST(SUBSTR(id, 2) AS INTEGER)) AS max_id FROM trades WHERE id GLOB 'E[0-9]*'"
-    ).fetchone()
-    max_execution_number = max(
-        max(used_execution_numbers) if used_execution_numbers else 0,
-        int(final_max_row["max_id"] or 0) if final_max_row else 0,
-    )
-    conn.execute(
-        "UPDATE container_counters SET next_val = ? WHERE prefix = 'E'",
-        (max_execution_number + 1,),
-    )
+    # Execution keys are immutable. Renumbering a closed row by its place in
+    # history would break recovery links, logs and external audit references.
+    # Honor every historical decimal E key and any already-reserved counter.
+    # SQLite saturates an overflowing CAST at INT64_MAX. Such imported labels
+    # (and labels with a suffix, e.g. E0042-partial) are opaque, not counters.
+    conn.execute("""
+        UPDATE container_counters SET next_val = MAX(next_val, (
+            SELECT COALESCE(MAX(CAST(SUBSTR(id, 2) AS INTEGER)), 0) + 1
+            FROM trades
+            WHERE id GLOB 'E[0-9]*'
+              AND SUBSTR(id, 2) NOT GLOB '*[^0-9]*'
+              AND CAST(SUBSTR(id, 2) AS INTEGER) < 9223372036854775807
+        )) WHERE prefix = 'E'
+    """)
 
     conn.execute("UPDATE approvals SET owner = 'ceo' WHERE owner IS NULL OR TRIM(owner) = ''")
     for row in conn.execute(
@@ -2947,21 +2904,13 @@ def _run_migrations(conn: sqlite3.Connection):
         if _normalize_approval_owner(row["owner"]) is None:
             conn.execute("UPDATE approvals SET owner = 'ceo' WHERE id = ?", (row["id"],))
 
-    # CEO manual review lane removed: promote legacy CEO-owned strategies directly to deployment.
+    # Transfer oversight only. A historical owner is neither a promotion
+    # nor a deployment decision, even on a genuinely live strategy.
     conn.execute(
-        "UPDATE strategies "
-        "SET stage = 'live_graduated', status = 'live_graduated', owner = 'risk-manager', stage_changed_at = ?, updated_at = ? "
-        "WHERE LOWER(TRIM(COALESCE(owner, ''))) = 'ceo' "
-        "OR LOWER(TRIM(COALESCE(stage, status, ''))) IN ('ceo_review', 'ceoreview', 'ceo-review', 'review')",
-        (now_iso, now_iso),
-    )
-    conn.execute(
-        "UPDATE approvals "
-        "SET status = 'approved', decision = 'approved', "
-        "feedback = COALESCE(NULLIF(TRIM(feedback), ''), 'Auto-approved: CEO review removed'), "
-        "updated_at = ?, decided_at = COALESCE(decided_at, ?) "
-        "WHERE approval_type = 'deploy_strategy' AND status IN ('pending', 'pending_approval')",
-        (now_iso, now_iso),
+        "UPDATE strategies SET owner = CASE "
+        "WHEN LOWER(TRIM(stage)) IN ('quick_screen','gauntlet') THEN 'simulation-agent' "
+        "WHEN LOWER(TRIM(stage)) IN ('paper','live','live_graduated') THEN 'risk-manager' "
+        "ELSE owner END WHERE LOWER(TRIM(COALESCE(owner, ''))) = 'ceo'"
     )
     conn.execute(
         "UPDATE trades SET strategy_id = COALESCE(strategy_id, strategy) "
@@ -3532,17 +3481,9 @@ def _run_migrations(conn: sqlite3.Connection):
         "ON skill_outcome_events (skill_name, strategy_id, triggered_by)"
     )
 
-    # brain_lessons removed 2026-07-02: the KB never gained an autonomous writer
-    # (0 rows after months), so the module, endpoints, and prompt blocks were
-    # deleted. Drop the leftover tables on existing installs.
-    conn.execute("DROP TABLE IF EXISTS brain_lessons_fts")
-    conn.execute("DROP TABLE IF EXISTS brain_lessons")
-
-    # Memory Bank removed 2026-07-02: the operator curation layer was never
-    # used (0 annotations/events after months). Page, router, and domain module
-    # are gone; drop the leftover overlay tables on existing installs.
-    conn.execute("DROP TABLE IF EXISTS memory_annotations")
-    conn.execute("DROP TABLE IF EXISTS memory_events")
+    # The retired memory overlays and lessons are no longer created or
+    # queried. Leave operator-authored rows, FTS indexes and triggers in place
+    # on existing profiles. They may still be needed for recovery or export.
 
     # Hermes-inspired Phase 4 (P4-T01): MCP client server registry + per-agent
     # grants. Operational state, separate from brain_* memory tables.
@@ -3934,21 +3875,73 @@ def _bump_kv_write_generation() -> None:
     _KV_WRITE_GENERATION += 1
 
 
-def kv_set(key: str, value):
+@contextmanager
+def kv_write_scope(*, timeout_seconds: float | None = None) -> Iterator[sqlite3.Connection]:
+    """Serialize a short synchronous KV decision from its first read to commit.
+
+    Normal kv_get/set/set_many/delete calls join this writer on the same thread.
+    A read scope alone never enlists writes. Keep external I/O and post-commit
+    hooks outside the scope, and let failures propagate to roll back the group.
+    """
+    if getattr(_KV_WRITE_LOCAL, "connection", None) is not None:
+        raise RuntimeError("A nested KV transaction cannot acquire a second SQLite writer")
+    writer = get_db_immediate() if timeout_seconds is None else get_db_immediate(timeout_seconds=timeout_seconds)
+    with writer as conn, kv_read_scope(connection=conn):
+        _KV_WRITE_LOCAL.connection = conn
+        try:
+            yield conn
+            changed = conn.total_changes > 0
+        finally:
+            _KV_WRITE_LOCAL.connection = None
+    if changed:
+        _bump_kv_write_generation()
+
+
+@contextmanager
+def _kv_writer(*, timeout_seconds: float | None = None) -> Iterator[sqlite3.Connection]:
+    writer = getattr(_KV_WRITE_LOCAL, "connection", None)
+    if writer is not None and timeout_seconds is None:
+        yield writer
+        return
+    context = get_db() if timeout_seconds is None else get_db_best_effort(timeout_seconds=timeout_seconds)
+    with context as conn:
+        yield conn
+    _bump_kv_write_generation()
+
+
+def kv_set(key: str, value: object) -> None:
     """Set a value in the key-value store."""
-    with get_db() as conn:
+    with _kv_writer() as conn:
         conn.execute(
             "INSERT OR REPLACE INTO kv (key, value, updated_at) VALUES (?, ?, ?)",
             (key, json.dumps(value), _now()),
         )
-    _bump_kv_write_generation()
+
+
+def kv_replace_if_unchanged(key: str, expected: object, value: object) -> bool:
+    """Repair a JSON setting only if its original value still wins.
+
+    Compare JSON types and content independently of object order or indentation.
+    The conditional UPDATE also checks the exact bytes read, so a concurrent
+    change between SELECT and UPDATE cannot be lost. Join a caller's KV writer.
+    """
+    original = json.dumps(expected, sort_keys=True)
+    replacement = json.dumps(value)
+    with _kv_writer() as conn:
+        row = conn.execute("SELECT value FROM kv WHERE key = ?", (key,)).fetchone()
+        if not row or json.dumps(json.loads(row["value"]), sort_keys=True) != original:
+            return False
+        changed = conn.execute(
+            "UPDATE kv SET value = ?, updated_at = ? WHERE key = ? AND value = ?",
+            (replacement, _now(), key, row["value"]),
+        )
+        return changed.rowcount == 1
 
 
 def kv_delete(key: str) -> None:
     """Remove a key from the key-value store (a later kv_get returns its default)."""
-    with get_db() as conn:
+    with _kv_writer() as conn:
         conn.execute("DELETE FROM kv WHERE key = ?", (key,))
-    _bump_kv_write_generation()
 
 
 def kv_set_many(items: dict) -> None:
@@ -3974,13 +3967,11 @@ def _write_kv_items(items: dict, *, timeout_seconds: float | None) -> None:
     # Serialize before acquiring SQLite's only writer, even for large settings.
     now = _now()
     rows = [(str(key), json.dumps(value), now) for key, value in items.items()]
-    context = get_db() if timeout_seconds is None else get_db_best_effort(timeout_seconds=timeout_seconds)
-    with context as conn:
+    with _kv_writer(timeout_seconds=timeout_seconds) as conn:
         conn.executemany(
             "INSERT OR REPLACE INTO kv (key, value, updated_at) VALUES (?, ?, ?)",
             rows,
         )
-    _bump_kv_write_generation()
 
 
 def kv_set_many_best_effort(items: dict, *, timeout_seconds: float = 0.25) -> bool:
@@ -4260,29 +4251,91 @@ def save_migration_snapshot(conn: sqlite3.Connection, strategy_id: str, reason: 
     return snapshot_id
 
 
+def _snapshot_research_stage(strategy: dict) -> str:
+    """A single-row migration snapshot contains no admission or position state."""
+    stage = str(strategy.get("stage") or "").strip().lower()
+    status = str(strategy.get("status") or stage).strip().lower()
+    if (stage in LEGACY_REVIEW_STAGES or status in LEGACY_REVIEW_STAGES
+            or _normalize_stage_for_lock(stage) not in {"quick_screen", "gauntlet"}
+            or _normalize_stage_for_lock(status) != _normalize_stage_for_lock(stage)):
+        raise ValueError(
+            "A strategy snapshot can only restore matching research stages. "
+            "Use the pipeline for admission and the live desk to reconcile positions."
+        )
+    return _normalize_stage_for_lock(stage)
+
+
+def _snapshot_matches_strategy(snapshot: dict, current: dict) -> bool:
+    """Compare the saved identity, accepting only the matching startup repairs."""
+    identity = ("created_at", "type", "timeframe", "params", "source_ref")
+    if not str(snapshot.get("created_at") or "").strip() or any(
+        snapshot.get(key) != current[key] for key in identity
+    ):
+        return False
+    saved_type = snapshot.get("runtime_type")
+    if saved_type != current["runtime_type"]:
+        if str(saved_type or "").strip() or current["runtime_type"] != str(snapshot.get("type") or "").strip():
+            return False
+    if snapshot.get("symbol") == current["symbol"]:
+        return True
+    # Only the generic-placeholder migration can repair this field. Never
+    # accept its last-resort default as evidence for the original market.
+    market = str(snapshot.get("symbol") or "").strip().upper()
+    if market not in {"", "GENERIC"} and not str(snapshot.get("name") or "").strip().upper().startswith("GENERIC-"):
+        return False
+    params = _parse_json_value(snapshot.get("params"))
+    repaired = normalize_strategy_symbol_strict(market, params if isinstance(params, dict) else None)
+    return repaired is not None and repaired == current["symbol"]
+
+
 def restore_migration_snapshot(snapshot_id: str) -> dict:
-    """Restore a strategy's stage/status from a migration snapshot and log the event."""
-    with get_db() as conn:
+    """Restore one research-stage migration, capturing an undo point in the same transaction."""
+    with get_db_immediate() as conn:
         row = conn.execute(
-            "SELECT * FROM migration_snapshots WHERE snapshot_id = ?", (snapshot_id,)
+            "SELECT strategy_id, snapshot_json FROM migration_snapshots WHERE snapshot_id = ?", (snapshot_id,)
         ).fetchone()
         if not row:
-            raise ValueError(f"Snapshot not found: {snapshot_id}")
-        snap = json.loads(row["snapshot_json"])
-        strategy_id = snap["id"]
+            raise ValueError("Snapshot not found. Check the ID in the active profile.")
+        try:
+            snap = json.loads(row["snapshot_json"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Invalid strategy snapshot. Check the original profile backup.") from exc
+        strategy_id = row["strategy_id"]
+        if not isinstance(snap, dict) or not strategy_id or snap.get("id") != strategy_id:
+            raise ValueError("Snapshot identity mismatch. Check the original strategy and profile.")
+        stored = conn.execute("SELECT * FROM strategies WHERE id = ?", (strategy_id,)).fetchone()
+        if not stored:
+            raise ValueError("Strategy no longer exists. Check the original profile backup.")
+        current = dict(stored)
+        # Local IDs can repeat after a reset or across profiles. A snapshot is
+        # not evidence for a replacement strategy or an edited configuration.
+        if not _snapshot_matches_strategy(snap, current):
+            raise ValueError(
+                "Snapshot no longer matches the strategy. Check the original profile or rerun Quick Screen."
+            )
+        target = _snapshot_research_stage(snap)
+        original = _snapshot_research_stage(current)
+        active = conn.execute(
+            """SELECT 1 FROM trades WHERE status = 'OPEN' AND COALESCE(NULLIF(strategy_id,''),strategy) = ?
+               UNION ALL SELECT 1 FROM portfolio_positions WHERE COALESCE(NULLIF(strategy_id,''),strategy) = ?
+               UNION ALL SELECT 1 FROM strategy_probation WHERE strategy_id = ? AND state != 'demoted'
+               LIMIT 1""",
+            (strategy_id, strategy_id, strategy_id),
+        ).fetchone()
+        if active:
+            raise ValueError("Strategy has an open position or live allocation. Reconcile it before restoring.")
+        recovery = save_migration_snapshot(conn, strategy_id, f"Before restoring {snapshot_id}")
         now = _now()
         conn.execute(
-            "UPDATE strategies SET stage = ?, status = ?, updated_at = ? WHERE id = ?",
-            (snap.get("stage", "quick_screen"), snap.get("status", "quick_screen"), now, strategy_id),
+            "UPDATE strategies SET stage = ?, status = ?, stage_changed_at = ?, updated_at = ? WHERE id = ?",
+            (target, target, now, now, strategy_id),
         )
         conn.execute(
             "INSERT INTO strategy_events "
-            "(strategy_id, from_state, to_state, actor, reason, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (strategy_id, "restored", snap.get("stage", "quick_screen"), "operator",
-             f"Restored from snapshot {snapshot_id}", now),
+            "(strategy_id, from_state, to_state, actor, reason, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (strategy_id, original, target, "operator", f"Restored {snapshot_id}. Undo with {recovery}", now),
         )
-    return {"ok": True, "strategy_id": strategy_id, "restored_stage": snap.get("stage")}
+    return {"ok": True, "strategy_id": strategy_id, "restored_stage": target, "recovery_snapshot_id": recovery}
 
 
 def get_session_trades(limit: int = 5000) -> list[dict]:
@@ -4313,7 +4366,7 @@ def get_recent_trades(limit: int = 20) -> list[dict]:
                    pnl_pct, pnl_usd, net_pnl_pct, fees_pct, regime, signal_data, opened_at, closed_at,
                    timeframe, source, created_at
             FROM trades
-            ORDER BY opened_at DESC
+            ORDER BY opened_at DESC, rowid ASC
             LIMIT ?
             """,
             (limit,),
@@ -4441,25 +4494,72 @@ def get_all_trades(
     Powers the operator trade-ledger blotter. ``get_open_trades`` only returns OPEN
     and ``get_recent_trades`` has no filter/sort/pagination — this is the full ledger.
     """
+    filters = dict(
+        status=status, asset=asset, strategy=strategy, direction=direction,
+        execution_type=execution_type, opened_from=opened_from, opened_to=opened_to, search=search,
+    )
+    return get_trade_ledger_page(
+        filters, limit=limit, offset=offset, sort=sort, sort_dir=sort_dir, include_total=False,
+    )[0]
+
+
+def get_trade_ledger_page(
+    filters: dict[str, str | None], *, limit: int, offset: int, sort: str | None,
+    sort_dir: str | None, include_total: bool = True,
+) -> tuple[list[dict], int | None]:
+    """Read the page and its optional filtered count from the same snapshot."""
     safe_limit = max(1, min(int(limit or 200), 1000))
     safe_offset = max(0, int(offset or 0))
-    where, params = _build_trade_filters(
-        status=status, asset=asset, strategy=strategy, direction=direction,
-        execution_type=execution_type, opened_from=opened_from, opened_to=opened_to,
-        search=search,
-    )
+    where, params = _build_trade_filters(**filters)
     sort_expr = _TRADE_SORT_COLUMNS.get(
         str(sort or "").strip().lower(), _TRADE_SORT_COLUMNS["opened_at"]
     )
     sort_sql = "ASC" if str(sort_dir or "").strip().lower() == "asc" else "DESC"
     query_params = list(params) + [safe_limit, safe_offset]
+    order = f"{sort_expr} {sort_sql}, id DESC"
+    if include_total and (filters.get("search") or filters.get("strategy")):
+        # Substring matches require a scan. Reuse just the matching keys for
+        # both count and pagination, reading signal payloads only on this page.
+        # The outer join retains the total even for an out-of-range offset.
+        sql = f"""
+            WITH matched AS (
+                SELECT rowid AS rid, {sort_expr} AS sort_key, id AS trade_id FROM trades {where}
+                LIMIT -1 OFFSET 0
+            )
+            SELECT totals.n, selected.rid, {_ALL_TRADE_COLUMNS}
+            FROM (SELECT COUNT(*) AS n FROM matched) totals
+            LEFT JOIN (
+                SELECT rid FROM matched ORDER BY sort_key {sort_sql}, trade_id DESC LIMIT ? OFFSET ?
+            ) selected ON 1
+            LEFT JOIN trades ON trades.rowid = selected.rid
+            ORDER BY {order}
+        """
+        with get_db() as conn:
+            rows = conn.execute(sql, query_params).fetchall()
+        trades = []
+        for row in rows:
+            if row["rid"] is not None:
+                data = dict(row)
+                del data["n"], data["rid"]
+                trades.append(data)
+        return trades, int(rows[0]["n"])
+    page = f"FROM trades {where} ORDER BY {order} LIMIT ? OFFSET ?"
+    if sort_expr == _TRADE_SORT_COLUMNS["opened_at"] and sort_sql == "DESC":
+        # The time index supplies the complete order, even for a deep offset.
+        sql = f"SELECT {_ALL_TRADE_COLUMNS} {page}"
+    else:
+        # Sort compact integer keys, never the entire history of signal JSON.
+        # IN does not preserve order, so repeat it on the bounded final page.
+        sql = (f"SELECT {_ALL_TRADE_COLUMNS} FROM trades "
+               f"WHERE rowid IN (SELECT rowid {page}) ORDER BY {order}")
     with get_db() as conn:
-        rows = conn.execute(
-            f"SELECT {_ALL_TRADE_COLUMNS} FROM trades {where} "
-            f"ORDER BY {sort_expr} {sort_sql}, id DESC LIMIT ? OFFSET ?",
-            tuple(query_params),
-        ).fetchall()
-        return [dict(r) for r in rows]
+        if include_total:
+            conn.execute("BEGIN")
+        trades = [dict(row) for row in conn.execute(sql, tuple(query_params))]
+        total = None
+        if include_total:
+            total = int(conn.execute(f"SELECT COUNT(*) FROM trades {where}", params).fetchone()[0])
+        return trades, total
 
 
 def count_trades(
@@ -4511,21 +4611,30 @@ def get_trades_stats(
     pnl = importlib.import_module("forven.trade_accounting").net_pnl_sql()
     closed = "UPPER(COALESCE(status, '')) = 'CLOSED'"
     notional = "ABS(COALESCE(size, 0) * COALESCE(fill_entry_price, entry_price, signal_entry_price, 0))"
+    # The aggregate uses the same net amount for seven metrics. OFFSET 0
+    # keeps SQLite from flattening this streaming subquery and re-evaluating
+    # the full JSON cost expression on each use. Preserve the original sum order.
     sql = f"""
         SELECT
           COUNT(*) AS total,
-          SUM(CASE WHEN UPPER(COALESCE(status,'')) = 'OPEN' THEN 1 ELSE 0 END) AS open_count,
-          SUM(CASE WHEN {closed} THEN 1 ELSE 0 END) AS closed_count,
-          SUM(CASE WHEN UPPER(COALESCE(status,'')) = 'FAILED' THEN 1 ELSE 0 END) AS failed_count,
-          SUM(CASE WHEN UPPER(COALESCE(status,'')) = 'OPEN' THEN {notional} ELSE 0 END) AS open_exposure,
-          SUM(CASE WHEN {closed} AND {pnl} IS NOT NULL THEN {pnl} ELSE 0 END) AS net_pnl,
-          SUM(CASE WHEN {closed} AND {pnl} > 0 THEN {pnl} ELSE 0 END) AS gross_profit,
-          SUM(CASE WHEN {closed} AND {pnl} < 0 THEN {pnl} ELSE 0 END) AS gross_loss,
-          SUM(CASE WHEN {closed} AND {pnl} > 0 THEN 1 ELSE 0 END) AS wins,
-          SUM(CASE WHEN {closed} AND {pnl} < 0 THEN 1 ELSE 0 END) AS losses,
-          MAX(CASE WHEN {closed} THEN {pnl} END) AS best,
-          MIN(CASE WHEN {closed} THEN {pnl} END) AS worst
-        FROM trades {where}
+          SUM(state = 'OPEN') AS open_count,
+          SUM(state = 'CLOSED') AS closed_count,
+          SUM(state = 'FAILED') AS failed_count,
+          SUM(exposure) AS open_exposure,
+          SUM(COALESCE(net, 0)) AS net_pnl,
+          SUM(CASE WHEN net > 0 THEN net ELSE 0 END) AS gross_profit,
+          SUM(CASE WHEN net < 0 THEN net ELSE 0 END) AS gross_loss,
+          SUM(CASE WHEN net > 0 THEN 1 ELSE 0 END) AS wins,
+          SUM(CASE WHEN net < 0 THEN 1 ELSE 0 END) AS losses,
+          MAX(net) AS best,
+          MIN(net) AS worst
+        FROM (
+          SELECT UPPER(COALESCE(status,'')) AS state,
+                 CASE WHEN UPPER(COALESCE(status,'')) = 'OPEN' THEN {notional} ELSE 0 END AS exposure,
+                 CASE WHEN {closed} THEN {pnl} END AS net
+          FROM trades {where}
+          ORDER BY rowid LIMIT -1 OFFSET 0
+        )
     """
     with get_db() as conn:
         row = conn.execute(sql, tuple(params)).fetchone()
@@ -4584,7 +4693,7 @@ def get_open_trades(exclude_bots: bool = False) -> list[dict]:
             "SELECT id, display_id, strategy, strategy_id, strategy_name, asset, symbol, direction, size, "
             "entry_price, signal_entry_price, fill_entry_price, exit_price, signal_exit_price, "
             "fill_exit_price, status, execution_type, pnl, pnl_pct, pnl_usd, net_pnl_pct, fees_pct, "
-            "regime, signal_data, opened_at, closed_at, timeframe, source, leverage, created_at "
+            "regime, signal_data, opened_at, closed_at, timeframe, source, leverage, book, created_at "
             f"FROM trades WHERE status = 'OPEN'{bot_filter} ORDER BY opened_at DESC"
         ).fetchall()
         return [dict(r) for r in rows]
@@ -4799,7 +4908,7 @@ def list_approvals(
 
     with get_db() as conn:
         rows = conn.execute(
-            f"SELECT * FROM approvals{where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+            f"SELECT * FROM approvals{where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
             (*params, max(int(limit), 0), max(int(offset), 0)),
         ).fetchall()
 
@@ -4826,13 +4935,16 @@ def update_approval(
     error: str | None = None,
     owner: str | None = None,
     expected_current_status: str | tuple[str, ...] | None = None,
+    *,
+    require_unexpired: bool = False,
 ) -> dict | None:
     """Update approval state and return the updated row.
 
     When ``expected_current_status`` is provided, the UPDATE adds a
     ``AND status IN (...)`` predicate. If zero rows are affected the call
     raises ``ApprovalTransitionConflict`` instead of silently overwriting
-    a state set by a concurrent decision.
+    a state set by a concurrent decision. The optional deadline check runs
+    in that same UPDATE, including when a scheduler is offline.
     """
     now = _now()
     status_value = _normalize_approval_status(status) if status is not None else None
@@ -4881,6 +4993,10 @@ def update_approval(
         placeholders = ",".join("?" * len(normalized_expected))
         where_sql = f"WHERE id = ? AND status IN ({placeholders})"
         values.extend(normalized_expected)
+    if require_unexpired:
+        # A missing deadline is supported for legacy rows. A malformed
+        # deadline must never implicitly authorize an expired request.
+        where_sql += " AND (expires_at IS NULL OR expires_at = '' OR julianday(expires_at) > julianday('now'))"
 
     with get_db() as conn:
         cursor = conn.execute(
@@ -4888,10 +5004,10 @@ def update_approval(
             tuple(values),
         )
         affected = cursor.rowcount
-    if expected_current_status is not None and affected == 0:
+    if (expected_current_status is not None or require_unexpired) and affected == 0:
         raise ApprovalTransitionConflict(
             f"approval {approval_id} could not transition to {status_value!r}: "
-            f"current status is not in {expected_current_status!r}"
+            "the request changed or expired"
         )
     return get_approval(approval_id)
 
@@ -5529,9 +5645,10 @@ def create_strategy_container(
         "papertrading": "paper",
         "paper-trading": "paper",
         "deployed": "live_graduated",
-        "ceo_review": "live_graduated",
-        "review": "live_graduated",
     }
+    if normalized_stage in LEGACY_REVIEW_STAGES:
+        normalized_stage = "quick_screen"
+        status_reason = status_reason or _REVIEW_REVALIDATION
     normalized_stage = stage_aliases.get(normalized_stage, normalized_stage)
     display_id = final_strategy_id
     generated_name = build_strategy_container_name(
@@ -5578,6 +5695,14 @@ def create_strategy_container(
     return final_strategy_id, display_id, base_id
 
 
+def agent_is_retired(conn: sqlite3.Connection, agent_id: str) -> bool:
+    """Do not dispatch a retired worker or conflate it with a custom agent."""
+    if agent_id.strip().lower() not in DEPRECATED_AGENT_IDS:
+        return False
+    row = conn.execute("SELECT name, role FROM agents WHERE id = ?", (agent_id,)).fetchone()
+    return row is None or retired_builtin_identity(agent_id, row["name"], row["role"])
+
+
 def create_task_container(
     conn: sqlite3.Connection,
     agent_id: str,
@@ -5594,6 +5719,8 @@ def create_task_container(
 
     normalized_agent = str(agent_id or "").strip()
     normalized_type = str(task_type or "").strip()
+    if agent_task_is_retired(conn, normalized_agent, normalized_type):
+        raise ValueError("This agent is retired. Review the original task and choose an active agent.")
     normalized_title = str(title or "").strip()
     normalized_strategy = str(strategy_id or "").strip() or None
     normalized_source = normalize_task_source(source)
@@ -5988,6 +6115,13 @@ def claim_pending_agent_tasks(agent_id: str, limit: int | None = None) -> list[d
     # LLM spend, duplicated tool side effects on live containers). The
     # compare-and-set guard on the UPDATE is the second belt (see below).
     with get_db_immediate() as conn:
+        # A worker can be disabled between the fleet query and this claim.
+        agent = conn.execute("SELECT enabled FROM agents WHERE id=?", (agent_id,)).fetchone()
+        if (agent is not None and agent["enabled"] != 1) or agent_is_retired(conn, agent_id):
+            return []
+        if agent_id.strip().lower() == "execution-trader":
+            # A custom developer may have inherited the slug, never old orders.
+            source_clause += " AND LOWER(TRIM(type)) <> 'execution' "
         rows = conn.execute(
             "SELECT * FROM agent_tasks WHERE agent_id = ? AND status = 'pending' "
             "AND (retry_at IS NULL OR retry_at <= ?) "
@@ -6161,7 +6295,7 @@ def recover_stale_running_tasks(
 
     with get_db() as conn:
         stale_agent_rows = conn.execute(
-            "SELECT id, agent_id, title FROM agent_tasks WHERE status='running' "
+            "SELECT id, agent_id, type, started_at FROM agent_tasks WHERE status='running' "
             "AND (started_at IS NULL OR started_at < ?)",
             (cutoff_iso,),
         ).fetchall()
@@ -6169,26 +6303,35 @@ def recover_stale_running_tasks(
         retry_ids: list[str] = []
         fail_ids: list[str] = []
         for row in stale_agent_rows:
-            if row["agent_id"] in fail_agents:
+            if agent_task_is_retired(conn, row["agent_id"], row["type"]):
+                recovered["agent_failed"] += _fail_retired_task(conn, row, note, _now())
+                continue
+            # The old Hub permitted a custom developer to use the same ID.
+            # Only its ordinary read-mostly work gets the normal retry policy.
+            custom_research = (
+                row["agent_id"] == "execution-trader"
+                and str(row["type"]).strip().lower() in _IDEMPOTENT_RESUMABLE_TASK_TYPES
+            )
+            if row["agent_id"] in fail_agents and not custom_research:
                 fail_ids.append(str(row["id"]))
             else:
                 retry_ids.append(str(row["id"]))
 
         if retry_ids:
             placeholders = ",".join("?" for _ in retry_ids)
-            conn.execute(
-                f"UPDATE agent_tasks SET status='pending', error=?, retry_at=?, started_at=NULL WHERE id IN ({placeholders})",
-                (note, _next_retry_at(datetime.now(timezone.utc), note), *retry_ids),
-            )
-            recovered["agent_requeued"] = len(retry_ids)
+            recovered["agent_requeued"] = conn.execute(
+                f"UPDATE agent_tasks SET status='pending', error=?, retry_at=?, started_at=NULL WHERE id IN ({placeholders}) "
+                "AND status='running' AND (started_at IS NULL OR started_at < ?)",
+                (note, _next_retry_at(datetime.now(timezone.utc), note), *retry_ids, cutoff_iso),
+            ).rowcount
 
         if fail_ids:
             placeholders = ",".join("?" for _ in fail_ids)
-            conn.execute(
-                f"UPDATE agent_tasks SET status='failed', error=?, completed_at=? WHERE id IN ({placeholders})",
-                (note, datetime.now(timezone.utc).isoformat(), *fail_ids),
-            )
-            recovered["agent_failed"] = len(fail_ids)
+            recovered["agent_failed"] += conn.execute(
+                f"UPDATE agent_tasks SET status='failed', error=?, completed_at=? WHERE id IN ({placeholders}) "
+                "AND status='running' AND (started_at IS NULL OR started_at < ?)",
+                (note, datetime.now(timezone.utc).isoformat(), *fail_ids, cutoff_iso),
+            ).rowcount
 
         active_agent_keys = {
             (str(row["strategy_id"]).strip(), str(row["type"]).strip())
@@ -6199,7 +6342,7 @@ def recover_stale_running_tasks(
             ).fetchall()
         }
         failed_agent_rows = conn.execute(
-            "SELECT id, error, completed_at, created_at, strategy_id, type FROM agent_tasks "
+            "SELECT id, agent_id, error, completed_at, created_at, strategy_id, type FROM agent_tasks "
             "WHERE status='failed' AND error IS NOT NULL "
             "ORDER BY id DESC",
         ).fetchall()
@@ -6208,19 +6351,24 @@ def recover_stale_running_tasks(
                 continue
             if not (_is_stale_ts(row["completed_at"]) and _is_stale_ts(row["created_at"])):
                 continue
+            if agent_task_is_retired(conn, row["agent_id"], row["type"]):
+                continue
             strategy_id = str(row["strategy_id"] or "").strip()
             task_type = str(row["type"] or "").strip()
             active_key = (strategy_id, task_type) if strategy_id and task_type else None
             if active_key is not None and active_key in active_agent_keys:
                 continue
-            conn.execute(
-                "UPDATE agent_tasks SET status='pending', error=?, retry_at=?, started_at=NULL, completed_at=NULL WHERE id=?",
+            changed = conn.execute(
+                "UPDATE agent_tasks SET status='pending', error=?, retry_at=?, started_at=NULL, completed_at=NULL "
+                "WHERE id=? AND status='failed' AND error IS ? AND completed_at IS ?",
                 (
                     _compose_recovery_error(row["error"]),
                     _next_retry_at(datetime.now(timezone.utc), row["error"]),
-                    str(row["id"]),
+                    str(row["id"]), row["error"], row["completed_at"],
                 ),
-            )
+            ).rowcount
+            if not changed:
+                continue
             recovered["agent_requeued"] += 1
             if active_key is not None:
                 active_agent_keys.add(active_key)
@@ -6346,6 +6494,9 @@ def reap_long_running_agent_tasks(timeout_minutes: int = 30) -> int:
         reaped = 0
         for row, effective_timeout_minutes in orphaned_rows:
             note = f"Timed out after {effective_timeout_minutes} minutes (reaper cancellation)"
+            if agent_task_is_retired(conn, row["agent_id"], row["type"]):
+                reaped += _fail_retired_task(conn, row, note, now_iso)
+                continue
             cursor = conn.execute(
                 "UPDATE agent_tasks "
                 "SET status='failed', error=?, completed_at=?, retry_at=NULL "
@@ -6891,17 +7042,66 @@ def _factory_reset_delete_file(path: Path) -> None:
         pass
 
 
-def _factory_reset_delete_directory_contents(path: Path) -> None:
-    if not path.exists() or not path.is_dir():
-        return
-    for item in path.iterdir():
-        try:
-            if item.is_file():
-                item.unlink()
-            elif item.is_dir():
-                shutil.rmtree(item, ignore_errors=True)
-        except OSError:
-            continue
+class FactoryResetBlocked(ValueError):
+    """An operator must resolve live work before wiping its local evidence."""
+
+
+def _factory_reset_has_exposure(conn: sqlite3.Connection) -> bool:
+    """Read under the reset writer lock. Only proven local paper rows are disposable."""
+    if conn.execute(
+        """SELECT 1 FROM portfolio_positions
+           WHERE lower(trim(coalesce(execution_type,''))) NOT IN ('paper','paper_challenger') LIMIT 1"""
+    ).fetchone():
+        return True
+    for mode, raw in conn.execute(
+        """SELECT execution_type, signal_data FROM trades
+           WHERE upper(trim(coalesce(status,''))) NOT IN ('CLOSED','FAILED','CANCELLED','CANCELED')"""
+    ):
+        if str(mode or "").strip().lower() not in {"paper", "paper_challenger"}:
+            return True
+        signal = {} if raw in (None, "") else _parse_json_value(raw)
+        if not isinstance(signal, dict):
+            return True
+        if (signal.get("pending_open_reconcile") or signal.get("pending_close_reconcile")
+                or signal.get("fill_persistence_failed") or signal.get("protective_cancel_pending_order_ids")
+                or signal.get("entry_finalization_state") in ("order_pending", "reconcile_required")):
+            return True
+        for key in ("entry_exchange_order_id", "entry_exchange_client_order_id"):
+            if str(signal.get(key)).strip() not in {"", "None", "null", "0"}:
+                return True
+
+    if conn.execute(
+        """SELECT 1 FROM agent_tasks WHERE agent_id='execution-trader' AND lower(trim(type))='execution'
+           AND status IN ('pending','running','interrupted','paused_manual','queued') LIMIT 1"""
+    ).fetchone():
+        return True
+    if conn.execute("SELECT 1 FROM kv WHERE key GLOB 'forven:live_netting:stop:*' LIMIT 1").fetchone():
+        return True
+    state = conn.execute("SELECT value FROM kv WHERE key='daemon_state'").fetchone()
+    if state:
+        recovery = _parse_json_value(state[0])
+        if (not isinstance(recovery, dict)
+                or any(recovery.get(key) for key in (
+                    "recovery_active", "recovery_requires_operator", "recovery_discrepancy_count",
+                    "recovery_position_count", "recovery_open_order_count",
+                ))
+                or str(recovery.get("recovery_status") or "").lower() in {"checking", "blocked", "error"}):
+            return True
+    # Netting tables are created lazily. A close claim expires after 20 seconds
+    # (live_netting.CLOSE_CLAIM_SECONDS). Never clear a mismatch, stop or carry.
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    checks = {
+        "live_netting_stops": "coalesce(trim(oid),'') <> '' OR error IS NOT NULL",
+        "live_netting_carry": "units IS NULL OR units <> 0",
+        "live_netting_closing": "at IS NULL OR at > :expiry",
+        "live_netting_mismatch": "1",
+    }
+    for table, condition in checks.items():
+        if table in tables and conn.execute(
+            f"SELECT 1 FROM {table} WHERE {condition} LIMIT 1", {"expiry": time.time() - 20},
+        ).fetchone():
+            return True
+    return False
 
 
 def factory_reset(keep_categories: list[str] | None = None, *, allow_credentials_wipe: bool = False) -> dict:
@@ -6955,7 +7155,21 @@ def factory_reset(keep_categories: list[str] | None = None, *, allow_credentials
 
     ensure_dirs()
 
-    with get_db() as conn:
+    result_files = None
+    if any(FACTORY_RESET_CATEGORIES[category].get("results_dir") for category in wiped):
+        from forven.workspace import plan_result_reset
+
+        result_files = plan_result_reset(FORVEN_HOME)
+
+    with get_db_immediate() as conn:
+        if (wipe_set.intersection({"pipeline_data", "trade_history", "agent_task_history", "settings",
+                                   "credentials", "scheduler_jobs"}) and _factory_reset_has_exposure(conn)):
+            raise FactoryResetBlocked(
+                "Factory reset blocked. Pause live entries, resolve open orders and positions, "
+                "then reconcile the account in Diagnostics before retrying."
+            )
+        if result_files is not None:
+            result_files.select(conn)
         for category in wiped:
             config = FACTORY_RESET_CATEGORIES[category]
             for table in config.get("tables", []):
@@ -6973,17 +7187,6 @@ def factory_reset(keep_categories: list[str] | None = None, *, allow_credentials
                 for key in keys:
                     conn.execute("DELETE FROM kv WHERE key = ?", (key,))
 
-            # Surgically wipe results artifacts
-            if config.get("results_dir"):
-                from forven.config import repo_results_dir
-
-                dirs = [
-                    repo_results_dir(),
-                    FORVEN_HOME / "data" / "results",
-                ]
-                for d in dirs:
-                    _factory_reset_delete_directory_contents(d)
-
         if "pipeline_data" in wipe_set:
             next_task_counter = 1
             if "agent_task_history" in keep_set:
@@ -6999,6 +7202,11 @@ def factory_reset(keep_categories: list[str] | None = None, *, allow_credentials
                 (max(next_task_counter, 1),),
             )
             conn.execute("INSERT OR REPLACE INTO container_counters (prefix, next_val) VALUES ('E', 1)")
+
+    # A late constraint, disk error or failed commit must leave every
+    # saved result in place. No filesystem cleanup inside the transaction.
+    if result_files is not None:
+        result_files.retire()
 
     if "ai_memory" in wipe_set:
         # Clean the legacy ChromaDB store left behind by old installs (the
@@ -7392,7 +7600,9 @@ def capital_adjacent_pin_asset_conflict(
     return True, stage, current_symbol
 
 
-def auto_assign_best_symbol_timeframe(strategy_id: str) -> tuple[str, str] | None:
+def auto_assign_best_symbol_timeframe(
+    strategy_id: str, *, guard: Callable[[sqlite3.Connection], bool] | None = None,
+) -> tuple[str, str] | None:
     """Assign the best symbol/timeframe context from stored backtest results."""
     best_symbol, best_timeframe, fitness, _ = resolve_best_symbol_timeframe(strategy_id)
     if not best_symbol or not best_timeframe or fitness <= 0:
@@ -7471,6 +7681,12 @@ def auto_assign_best_symbol_timeframe(strategy_id: str) -> tuple[str, str] | Non
             type_=str(row["type"] or ""),
             strategy_id=strategy_id,
         )
+        # Score outside the writer lock. The submitting job can then verify
+        # that no newer run or operator decision invalidated this assignment.
+        if guard is not None:
+            conn.execute("BEGIN IMMEDIATE")
+            if not guard(conn):
+                return None
         now = _now()
         conn.execute(
             "UPDATE strategies SET symbol = ?, timeframe = ?, name = ?, updated_at = ? WHERE id = ?",
@@ -7496,9 +7712,12 @@ def auto_assign_best_symbol_timeframe(strategy_id: str) -> tuple[str, str] | Non
     return best_symbol, best_timeframe
 
 
-def auto_assign_best_symbol(strategy_id: str) -> str | None:
+def auto_assign_best_symbol(
+    strategy_id: str, *, guard: Callable[[sqlite3.Connection], bool] | None = None,
+) -> str | None:
     """Compatibility wrapper preserving previous symbol-only return contract."""
-    assigned = auto_assign_best_symbol_timeframe(strategy_id)
+    assigned = (auto_assign_best_symbol_timeframe(strategy_id) if guard is None
+                else auto_assign_best_symbol_timeframe(strategy_id, guard=guard))
     if not assigned:
         return None
     return assigned[0]
@@ -7919,17 +8138,19 @@ def get_bot(bot_id: str) -> dict | None:
                WHERE c.id = ?""",
             (bot_id,),
         ).fetchone()
-        if not row:
-            return None
-        d = dict(row)
-        _zero_stale_daily_usage(d)
-        for key in ("session_hours", "locked_pairs", "tools", "web_allowlist", "data_sources", "rule_params"):
-            if d.get(key) and isinstance(d[key], str):
-                try:
-                    d[key] = json.loads(d[key])
-                except (json.JSONDecodeError, TypeError):
-                    pass
-        return d
+    return _bot_config_row(row) if row else None
+
+
+def _bot_config_row(row: sqlite3.Row) -> dict:
+    d = dict(row)
+    _zero_stale_daily_usage(d)
+    for key in ("session_hours", "locked_pairs", "tools", "web_allowlist", "data_sources", "rule_params"):
+        if d.get(key) and isinstance(d[key], str):
+            try:
+                d[key] = json.loads(d[key])
+            except (json.JSONDecodeError, TypeError):
+                pass
+    return d
 
 
 def _zero_stale_daily_usage(d: dict) -> None:
@@ -7956,7 +8177,14 @@ def list_bots() -> list[dict]:
                       c.max_llm_cost_per_day, c.decision_cadence, c.timeframe, c.max_position_pct,
                       c.max_concurrent_positions, s.run_id, s.llm_calls_reset_date,
                       s.llm_cost_today, c.cooldown_seconds, s.funding_accrued,
-                      s.equity_state_started_at, c.bot_type
+                      s.equity_state_started_at, c.bot_type,
+                      CASE
+                          WHEN lower(trim(c.bot_type)) != 'signal' OR c.rule_params IS NULL THEN 0
+                          WHEN NOT json_valid(c.rule_params) THEN NULL
+                          WHEN json_type(c.rule_params) != 'object' THEN NULL
+                          WHEN json_type(c.rule_params, '$.ai_approval') IN ('object', 'array') THEN NULL
+                          ELSE coalesce(json_extract(c.rule_params, '$.ai_approval'), 0)
+                      END AS signal_ai_approval
                FROM bot_configs c
                LEFT JOIN bot_status s ON c.id = s.bot_id
                ORDER BY c.created_at DESC"""
@@ -7978,6 +8206,10 @@ def list_bots() -> list[dict]:
                     d["locked_pairs"] = json.loads(d["locked_pairs"])
                 except (json.JSONDecodeError, TypeError):
                     pass
+            # The compact roster omits the private rule configuration. Expose
+            # only the model dependency, or unknown for malformed legacy rows.
+            if d["signal_ai_approval"] is not None:
+                d["signal_ai_approval"] = bool(d["signal_ai_approval"])
             digest = digests.get(f"bot:{d['id']}") or {}
             d["open_positions"] = int(digest.get("open_positions") or 0)
             d["closed_trades"] = int(digest.get("closed_trades") or 0)
@@ -7989,12 +8221,32 @@ def list_bots() -> list[dict]:
 
 def update_bot(bot_id: str, updates: dict) -> None:
     """Update bot config and auto-create a version snapshot."""
-    with get_db() as conn:
+    with get_db_immediate() as conn:
         existing = conn.execute(
             "SELECT * FROM bot_configs WHERE id = ?", (bot_id,)
         ).fetchone()
         if not existing:
             raise ValueError(f"Bot {bot_id} not found")
+
+        # A mode-only editor save must not invent a new config version or
+        # invalidate a replay. Normalize the two forms of empty collection
+        # produced by the create and edit forms before comparing settings.
+        current = _bot_config_row(existing)
+        json_fields = {"session_hours", "locked_pairs", "tools", "web_allowlist", "data_sources", "rule_params"}
+        changes = {}
+        for key, value in updates.items():
+            if key not in current or key in {"id", "created_at", "updated_at", "status", "execution_mode", "live_wallet"}:
+                continue
+            if current[key] == value or (key in json_fields and not current[key] and not value):
+                continue
+            if str(current.get("execution_mode") or "").strip().lower() == "live":
+                raise ValueError(
+                    "This bot is LIVE-armed. Stop it, close any live positions and switch to paper "
+                    "before changing its settings. Replay the saved changes before arming it again."
+                )
+            changes[key] = value
+        if not changes:
+            return
 
         # Snapshot current config before update
         version_count = conn.execute(
@@ -8012,24 +8264,13 @@ def update_bot(bot_id: str, updates: dict) -> None:
             (bot_id, version_count + 1, json.dumps(snapshot)),
         )
 
-        # Build SET clause from updates
-        json_fields = {"session_hours", "locked_pairs", "tools", "web_allowlist", "data_sources", "rule_params"}
         set_parts = []
         values = []
-        for key, val in updates.items():
-            # execution_mode and live_wallet are deliberately NOT settable
-            # through the generic update path — both are armed atomically by
-            # the typed go-live confirmation (dedicated endpoint); a plain
-            # config PUT must never flip a bot live or redirect its orders.
-            if key in ("id", "created_at", "execution_mode", "live_wallet"):
-                continue
+        for key, val in changes.items():
             if key in json_fields and val is not None and not isinstance(val, str):
-                val = json.dumps(val)
+                val = json.dumps(val, allow_nan=False)
             set_parts.append(f"{key} = ?")
             values.append(val)
-
-        if not set_parts:
-            return
 
         set_parts.append("updated_at = ?")
         values.append(_now_utc())
@@ -8040,7 +8281,7 @@ def update_bot(bot_id: str, updates: dict) -> None:
             values,
         )
 
-        new_capital = updates.get("capital_allocation")
+        new_capital = changes.get("capital_allocation")
         capital_changed = (
             new_capital is not None
             and float(new_capital or 0) != float(existing["capital_allocation"] or 0)
@@ -8054,12 +8295,18 @@ def update_bot(bot_id: str, updates: dict) -> None:
 
 def delete_bot(bot_id: str) -> None:
     """Delete a bot. Must be stopped first."""
-    with get_db() as conn:
-        status_row = conn.execute(
-            "SELECT status FROM bot_status WHERE bot_id = ?", (bot_id,)
-        ).fetchone()
-        if status_row and status_row["status"] in ("running",):
+    with get_db_immediate() as conn:
+        status = conn.execute("SELECT status, pid, run_id FROM bot_status WHERE bot_id = ?", (bot_id,)).fetchone()
+        if status and (status["status"] == "running" or status["pid"] or status["run_id"]):
             raise ValueError("Cannot delete a running bot. Stop it first.")
+        # An entry or restart can arrive between the operator's request and
+        # the close sweep. The writer lock also serializes execute_bot_trade.
+        if conn.execute(
+            """SELECT 1 FROM trades WHERE status = 'OPEN'
+               AND (source = ? OR (source = 'bot' AND strategy_id IN (?, ?))) LIMIT 1""",
+            (f"bot:{bot_id}", bot_id, f"bot:{bot_id}"),
+        ).fetchone():
+            raise ValueError("The bot still has open positions. Reconcile and close them before deleting it.")
         conn.execute("DELETE FROM bot_decision_details WHERE bot_id = ?", (bot_id,))
         conn.execute("DELETE FROM bot_decisions WHERE bot_id = ?", (bot_id,))
         conn.execute("DELETE FROM bot_config_versions WHERE bot_id = ?", (bot_id,))
@@ -8146,37 +8393,81 @@ def get_bot_run_id(bot_id: str) -> str | None:
 
 
 def set_bot_live_wallet(bot_id: str, wallet: str | None) -> None:
-    """Set (or clear, with None) the named wallet a live bot routes orders to.
-
-    Only the go-live endpoint calls this — the generic update path strips
-    live_wallet. Registration validity is the caller's job (api_go_live checks
-    the label against the wallet registry)."""
+    """Preselect the registered wallet for a paper bot, never redirect a live bot."""
     cleaned = str(wallet or "").strip().lower() or None
-    with get_db() as conn:
-        cur = conn.execute(
+    with get_db_immediate() as conn:
+        row = conn.execute("SELECT execution_mode FROM bot_configs WHERE id = ?", (bot_id,)).fetchone()
+        if row is None:
+            raise ValueError(f"Bot {bot_id} not found")
+        if str(row["execution_mode"] or "").strip().lower() == "live":
+            raise ValueError("Bot is LIVE-armed. Switch to paper before changing its wallet.")
+        conn.execute(
             "UPDATE bot_configs SET live_wallet = ?, updated_at = ? WHERE id = ?",
             (cleaned, _now_utc(), bot_id),
         )
-        if cur.rowcount == 0:
-            raise ValueError(f"Bot {bot_id} not found")
 
 
-def set_bot_execution_mode(bot_id: str, mode: str) -> None:
-    """Set a bot's execution mode ('paper' | 'live').
+def paper_test_blocks_orders(settings: object) -> bool:
+    """Only an explicitly inactive or absent simulation flag allows real entries."""
+    if not isinstance(settings, dict):
+        return True
+    value = settings.get("paper_test_mode_enabled", False)
+    if value is False or (isinstance(value, (int, float)) and value == 0):
+        return False
+    return not (isinstance(value, str) and value.strip().lower() in {"0", "false", "no", "off", "n"})
 
-    Only the go-live / go-paper endpoints call this — the generic update path
-    strips execution_mode so live can never be armed by a plain config PUT.
+
+def _paper_test_in_snapshot(conn: sqlite3.Connection) -> bool:
+    row = conn.execute("SELECT value FROM kv WHERE key='forven:settings'").fetchone()
+    if row is None:
+        return False
+    try:
+        return paper_test_blocks_orders(json.loads(row["value"]))
+    except (TypeError, ValueError):
+        return True
+
+
+def set_bot_execution_mode(
+    bot_id: str, mode: str, *, expected_bot: dict | None = None, live_wallet: str | None = None,
+) -> None:
+    """Change mode and, for an approved live transition, its routing together.
+
+    Recheck ownership, settings and exposure under the writer lock. An edit or
+    new run between the gate read and this transaction invalidates the approval.
     """
     normalized = str(mode or "").strip().lower()
     if normalized not in ("paper", "live"):
         raise ValueError(f"invalid execution_mode {mode!r} (expected 'paper' or 'live')")
-    with get_db() as conn:
-        cur = conn.execute(
+    with get_db_immediate() as conn:
+        row = conn.execute("SELECT * FROM bot_configs WHERE id = ?", (bot_id,)).fetchone()
+        if row is None:
+            raise ValueError(f"Bot {bot_id} not found")
+        status = conn.execute("SELECT status, run_id FROM bot_status WHERE bot_id = ?", (bot_id,)).fetchone()
+        if row["status"] == "running" or (status and status["status"] == "running"):
+            raise ValueError("Stop the bot before changing its execution mode.")
+        position = conn.execute(
+            """SELECT 1 FROM trades WHERE source = ? AND status = 'OPEN'
+                 AND (? = 'live' OR LOWER(COALESCE(execution_type, 'paper')) = 'live') LIMIT 1""",
+            (f"bot:{bot_id}", normalized),
+        ).fetchone()
+        if position:
+            if normalized == "live":
+                raise ValueError("Close all open bot positions before arming live execution.")
+            raise ValueError("Bot has open LIVE positions. Close them before switching to paper.")
+        if normalized == "live" and row["bot_type"] != "ai":
+            raise ValueError("This bot type runs on paper only.")
+        if normalized == "live" and _paper_test_in_snapshot(conn):
+            raise ValueError("Stop paper test mode in the trading desk before arming live execution.")
+        if normalized == "live" and expected_bot is not None:
+            if not status or status["run_id"]:
+                raise ValueError("Stop the bot and confirm the previous run has ended before arming it.")
+            if any(expected_bot.get(k) != v for k, v in _bot_config_row(row).items()):
+                raise ValueError("The bot changed during approval. Review the saved settings and try again.")
+            conn.execute("UPDATE bot_configs SET live_wallet = ? WHERE id = ?", (live_wallet, bot_id))
+        conn.execute(
             "UPDATE bot_configs SET execution_mode = ?, updated_at = ? WHERE id = ?",
             (normalized, _now_utc(), bot_id),
         )
-        if cur.rowcount == 0:
-            raise ValueError(f"Bot {bot_id} not found")
 
 
 def get_bot_status(bot_id: str) -> dict | None:
@@ -8188,14 +8479,50 @@ def get_bot_status(bot_id: str) -> dict | None:
         return dict(row) if row else None
 
 
-def get_running_bots() -> list[dict]:
-    """Get all bots with status='running'."""
+def bot_daily_pause(message: object) -> bool:
+    """Only the three generated AI budget messages are recoverable pauses."""
+    return str(message or "").startswith((
+        "Daily LLM cap reached:", "Daily AI spend cap reached:", "Daily AI cap reached (auto-resumes",
+    ))
+
+
+def resume_bot_after_daily_cap(bot_id: str, run_id: str) -> bool:
+    """Atomically release this run's expired UTC budget pause, preserving its risk state."""
+    if not run_id:
+        return False
+    with get_db_immediate() as conn:
+        row = conn.execute(
+            """SELECT s.error_message, s.llm_calls_reset_date
+               FROM bot_status s JOIN bot_configs c ON c.id = s.bot_id
+               WHERE s.bot_id = ? AND s.run_id = ? AND s.status = 'paused'
+                 AND s.consecutive_errors < c.max_consecutive_errors""",
+            (bot_id, run_id),
+        ).fetchone()
+        if not row or not bot_daily_pause(row["error_message"]):
+            return False
+        try:
+            day = datetime.strptime(row["llm_calls_reset_date"], "%Y-%m-%d").date()
+        except (ValueError, TypeError):
+            return False
+        if day.isoformat() >= _today_utc():
+            return False
+        conn.execute(
+            "UPDATE bot_status SET status='running', error_message=NULL, last_heartbeat=? WHERE bot_id=?",
+            (_now_utc(), bot_id),
+        )
+        conn.execute("UPDATE bot_configs SET status='running' WHERE id=?", (bot_id,))
+        return True
+
+
+def get_running_bots(*, include_paused: bool = False) -> list[dict]:
+    """Include paused workers when stopping all processes, never for new decisions."""
     with get_db() as conn:
         rows = conn.execute(
             """SELECT s.*, c.name, c.model
                FROM bot_status s
                JOIN bot_configs c ON s.bot_id = c.id
-               WHERE s.status = 'running'"""
+               WHERE s.status = 'running' OR (? AND s.status = 'paused')""",
+            (include_paused,),
         ).fetchall()
         return [dict(r) for r in rows]
 
@@ -8541,7 +8868,7 @@ def execute_bot_trade(
     bot_id: str,
     ticker: str,
     direction: str,
-    qty: int,
+    qty: float,
     price: float | None = None,
     reasoning: str | None = None,
     signal_price: float | None = None,
@@ -8555,6 +8882,7 @@ def execute_bot_trade(
     risk_pct: float | None = None,
     leverage: float | None = None,
     asset: str | None = None,
+    pending_live_entry: bool = False,
 ) -> str:
     """Record a bot OPEN trade in the trades table. Returns trade ID.
 
@@ -8568,14 +8896,17 @@ def execute_bot_trade(
     while `ticker` stays the bot's pair ("BTC/USDT", kept in signal_data.pair
     so the runner and UI can map the row back to its market-data feed);
     `book`/`risk_pct`/`leverage` mirror what register() needs for the live
-    risk budget.
+    risk budget. For a new live intent, pending_live_entry keeps the signal
+    separate from the fill until the scanner persists exchange confirmation.
     """
-    with get_db() as conn:
+    with get_db_immediate() as conn:
         bot = conn.execute(
-            "SELECT name, capital_allocation, max_position_pct FROM bot_configs WHERE id = ?",
+            "SELECT name, execution_mode, max_concurrent_positions, live_wallet, bot_type FROM bot_configs WHERE id = ?",
             (bot_id,),
         ).fetchone()
-        bot_name = bot["name"] if bot else bot_id
+        if bot is None:
+            raise ValueError("The bot was deleted. Refresh Bot Factory before retrying.")
+        bot_name = bot["name"]
         # NOTE: Bot Factory trades intentionally do NOT carry the strategy-pipeline
         # provenance stamp (data_source / execution_venue=hyperliquid / execution_mode)
         # used on scanner + recovered trades. Bots are a separate, isolated product
@@ -8590,6 +8921,30 @@ def execute_bot_trade(
             "bot_name": bot_name,
             "reasoning": reasoning,
         }
+        if _paper_test_in_snapshot(conn):
+            if pending_live_entry:
+                raise ValueError("Stop paper test mode in the trading desk before placing a live order.")
+            if exec_type == "paper":
+                signal_data["paper_test_simulation"] = True
+        if pending_live_entry:
+            if bot["bot_type"] != "ai":
+                raise ValueError("This bot type runs on paper only.")
+            if exec_type != "live" or bot["execution_mode"] != "live":
+                raise ValueError("The bot is no longer armed for live orders.")
+            if bot["live_wallet"] and bot["live_wallet"] != book:
+                raise ValueError("The live wallet changed. Review the bot before retrying.")
+            # A concurrent request may have reserved the final slot while
+            # the caller checked the account. Recheck before reserving ours.
+            existing = conn.execute(
+                "SELECT signal_data FROM trades WHERE source = ? AND status = 'OPEN'", (f"bot:{bot_id}",),
+            ).fetchall()
+            if len(existing) >= int(bot["max_concurrent_positions"] or 0):
+                raise ValueError("The bot is at its maximum number of open positions.")
+            for position in existing:
+                previous = json.loads(position["signal_data"] or "{}")
+                if not isinstance(previous, dict) or _bot_entry_pending(previous):
+                    raise ValueError("Wait for the previous entry to reconcile before opening another position.")
+            signal_data["entry_finalization_state"] = "order_pending"
         if asset_value != ticker:
             signal_data["pair"] = ticker
         if entry_fee_bps is not None:
@@ -8626,7 +8981,7 @@ def execute_bot_trade(
                         direction.lower(),
                         price or 0,
                         sig_price or 0,
-                        price or 0,
+                        None if pending_live_entry else (price or 0),
                         float(entry_slippage_bps) if entry_slippage_bps is not None else None,
                         qty,
                         float(risk_pct) if risk_pct is not None else None,
@@ -8829,17 +9184,69 @@ def rebase_bot_equity_watermark(bot_id: str) -> None:
         )
 
 
-def get_open_followed_trades(strategy_id: str) -> list[dict]:
-    """A strategy's open trades (paper or live), for a signal-follower bot.
-    Bots' own trades never count."""
+def get_followed_trade_history(
+    strategy_id: str, *, window: tuple[str, str] | None = None,
+) -> list[dict]:
+    """Confirmed strategy lots, currently open or overlapping a replay window."""
+    params = [strategy_id]
+    condition = "status = 'OPEN' AND closed_at IS NULL"
+    if window is not None:
+        start, end = window
+        condition = """julianday(opened_at) < julianday(?)
+            AND ((status = 'OPEN' AND closed_at IS NULL)
+                 OR (status = 'CLOSED' AND julianday(closed_at) > julianday(?)
+                     AND julianday(closed_at) > julianday(opened_at)))"""
+        params.extend((end, start))
     with get_db() as conn:
         rows = conn.execute(
-            """SELECT asset, direction, opened_at FROM trades
-                WHERE strategy_id = ? AND status = 'OPEN'
-                  AND COALESCE(source, '') NOT LIKE 'bot:%'""",
-            (strategy_id,),
+            f"""SELECT asset, direction, opened_at, closed_at, signal_data, execution_type,
+                       entry_price, fill_entry_price, size
+                  FROM trades
+                 WHERE strategy_id = ? AND {condition}
+                   AND LOWER(TRIM(COALESCE(source, ''))) <> 'bot'
+                   AND TRIM(COALESCE(source, '')) NOT LIKE 'bot:%'
+                   AND execution_type IN ('paper', 'paper_challenger', 'live')""",
+            params,
         ).fetchall()
-    return [dict(r) for r in rows]
+
+    confirmed = []
+    for row in rows:
+        try:
+            signal = json.loads(row["signal_data"] or "{}")
+        except (ValueError, TypeError):
+            continue
+        if (not isinstance(signal, dict) or _bot_entry_pending(signal)
+                or signal.get("paper_test_simulation") or signal.get("forced_test_signal")):
+            continue
+        # An intent's reference price cannot substitute for a venue fill.
+        # Legacy local paper lots stored their modeled price in entry_price.
+        raw_price = row["fill_entry_price"]
+        if raw_price is None and row["execution_type"] == "paper":
+            raw_price = row["entry_price"]
+        # Reject corrupt SQLite values before exposing the lot to a worker.
+        # Both REAL columns can still contain text in pre-migration profiles.
+        if not all(isinstance(value, (float, int)) and 0 < value < float("inf")
+                   for value in (raw_price, row["size"])):
+            continue
+        try:
+            datetime.fromisoformat(row["opened_at"])
+            if row["closed_at"] is not None:
+                datetime.fromisoformat(row["closed_at"])
+        except (TypeError, ValueError):
+            continue
+        direction = str(row["direction"]).strip().lower()
+        if direction not in ("long", "short"):
+            continue
+        lot = {"asset": row["asset"], "direction": direction, "opened_at": row["opened_at"]}
+        if window is not None:
+            lot["closed_at"] = row["closed_at"]
+        confirmed.append(lot)
+    return confirmed
+
+
+def get_open_followed_trades(strategy_id: str) -> list[dict]:
+    """Return only the public fields a signal follower needs for its strategy."""
+    return get_followed_trade_history(strategy_id)
 
 
 def get_recent_strategy_signals(coins: list[str], since: str) -> list[dict]:
@@ -8860,6 +9267,13 @@ def get_recent_strategy_signals(coins: list[str], since: str) -> list[dict]:
             (since, *coins),
         ).fetchall()
     return [dict(r) for r in rows]
+
+
+def _bot_entry_pending(signal: dict) -> bool:
+    return bool(
+        signal.get("pending_open_reconcile") or signal.get("fill_persistence_failed")
+        or signal.get("entry_finalization_state") in ("order_pending", "reconcile_required")
+    )
 
 
 def get_open_bot_positions(bot_id: str) -> list[dict]:
@@ -8886,7 +9300,7 @@ def get_open_bot_positions(bot_id: str) -> list[dict]:
                     sig = json.loads(sig)
                 except (json.JSONDecodeError, TypeError):
                     sig = {}
-            sig = sig or {}
+            sig = sig if isinstance(sig, dict) else {}
             entry = d.get("fill_entry_price") or d.get("entry_price") or d.get("signal_entry_price") or 0
             positions.append({
                 "trade_id": d["id"],
@@ -8898,6 +9312,7 @@ def get_open_bot_positions(bot_id: str) -> list[dict]:
                 "direction": d.get("direction") or "long",
                 "qty": d.get("size") or 0,
                 "entry_price": entry,
+                "pending_open_reconcile": _bot_entry_pending(sig),
                 # No live mark is persisted in the DB (the runner marks to market
                 # in-process), so expose None rather than echoing entry as a
                 # fake-flat "current" price. The runner handles None safely and
@@ -9054,7 +9469,7 @@ def close_open_bot_trades(bot_id: str, reason: str = "bot_deleted") -> list[str]
         rows = conn.execute(
             "SELECT id, fill_entry_price, entry_price, signal_entry_price "
             "FROM trades WHERE source = ? AND status = 'OPEN' "
-            "AND LOWER(COALESCE(execution_type, 'paper')) != 'live'",
+            "AND LOWER(TRIM(COALESCE(execution_type, 'paper'))) = 'paper'",
             (source,),
         ).fetchall()
         targets = [
@@ -9067,8 +9482,9 @@ def close_open_bot_trades(bot_id: str, reason: str = "bot_deleted") -> list[str]
     closed: list[str] = []
     for tid, entry in targets:
         try:
-            close_bot_trade(tid, exit_price=float(entry or 0), reason=reason)
-            closed.append(tid)
+            result = close_bot_trade(tid, exit_price=float(entry or 0), reason=reason)
+            if result and result.get("updated"):
+                closed.append(tid)
         except Exception as e:
             log.warning("Failed to close bot trade %s on delete: %s", tid, e)
     return closed
@@ -9261,13 +9677,13 @@ def finish_bot_replay(replay_id: str, *, result: dict | None = None, error: str 
     with get_db() as conn:
         conn.execute(
             """UPDATE bot_replays SET status = ?, error = ?, summary = ?, curve = ?, benchmark = ?,
-                   trades = ?, finished_at = ? WHERE id = ?""",
+                   trades = ?, finished_at = ? WHERE id = ? AND status = 'running'""",
             (
                 "failed" if error else "done", error,
-                json.dumps(result.get("summary")) if result.get("summary") is not None else None,
-                json.dumps(result.get("curve")) if result.get("curve") is not None else None,
-                json.dumps(result.get("benchmark")) if result.get("benchmark") is not None else None,
-                json.dumps(result.get("trades")) if result.get("trades") is not None else None,
+                json.dumps(result.get("summary"), allow_nan=False) if result.get("summary") is not None else None,
+                json.dumps(result.get("curve"), allow_nan=False) if result.get("curve") is not None else None,
+                json.dumps(result.get("benchmark"), allow_nan=False) if result.get("benchmark") is not None else None,
+                json.dumps(result.get("trades"), allow_nan=False) if result.get("trades") is not None else None,
                 _now_utc(), replay_id,
             ),
         )
@@ -9291,6 +9707,52 @@ def get_bot_replay(replay_id: str) -> dict | None:
     with get_db() as conn:
         row = conn.execute("SELECT * FROM bot_replays WHERE id = ?", (replay_id,)).fetchone()
     return _replay_row(row, full=True) if row else None
+
+
+def get_bot_live_gate_evidence(bot_id: str) -> dict:
+    """Read the bot, its forward record and latest completed replay in one snapshot.
+
+    Keep charts, model traces and old config snapshots out of the live gate.
+    """
+    with get_db() as conn:
+        conn.execute("BEGIN")
+        bot = conn.execute(
+            """SELECT c.*, s.funding_accrued FROM bot_configs c
+               LEFT JOIN bot_status s ON s.bot_id = c.id WHERE c.id = ?""", (bot_id,),
+        ).fetchone()
+        if bot is None:
+            raise LookupError(f"Bot {bot_id} not found")
+        changed = conn.execute(
+            """SELECT created_at FROM bot_config_versions WHERE bot_id = ?
+                 ORDER BY version DESC LIMIT 1""", (bot_id,),
+        ).fetchone()
+        latest = conn.execute(
+            """SELECT status, config, summary, created_at, window_start, window_end
+                 FROM bot_replays WHERE bot_id = ? AND status = 'done'
+                 ORDER BY created_at DESC, rowid DESC LIMIT 1""", (bot_id,),
+        ).fetchone()
+        test_mode = _paper_test_in_snapshot(conn)
+        # Project the evidence flags, never the bot's private decision text.
+        # NULL indicates an invalid payload, so it cannot silently hide a loss.
+        trades = conn.execute(
+            """SELECT status, pnl_usd, opened_at, execution_type,
+                      CASE WHEN signal_data IS NULL OR TRIM(signal_data) = '' THEN 0
+                           WHEN json_valid(signal_data) THEN
+                             CASE WHEN json_type(signal_data) = 'object' THEN
+                               COALESCE(json_extract(signal_data, '$.paper_test_simulation'), 0) != 0 OR
+                               COALESCE(json_extract(signal_data, '$.forced_test_signal'), 0) != 0
+                             END
+                      END AS test_signal
+               FROM trades WHERE source = ?""", (f"bot:{bot_id}",),
+        ).fetchall()
+    return {
+        "paper_test_active": test_mode,
+        "current_config": _bot_config_row(bot),
+        "settings_changed_at": changed["created_at"] if changed else bot["created_at"],
+        "funding_accrued": bot["funding_accrued"],
+        "ledger": [dict(t) for t in trades],
+        "replays": [_replay_row(latest, full=True)] if latest else [],
+    }
 
 
 def list_bot_replays(

@@ -97,14 +97,15 @@ export function strategyPerformance(input: {
 	session: PaperTradingSession;
 	stats: TradeStats;
 	legs: Leg[];
-	legMath: LegMath[];
+	legMath: (LegMath | null)[];
 	stageSince: unknown;
 	sliceUsd?: number | null;
 	now: number;
 }): StrategyPerformance {
 	const { mode, session, stats, legs, now } = input;
 	const serverOpen = legs.reduce((sum, leg) => sum + (leg.serverPnl ?? 0), 0);
-	const open = input.legMath.length ? input.legMath.reduce((sum, math) => sum + math.pnl, 0) : serverOpen;
+	const open = input.legMath.length ? input.legMath.reduce((sum, math, index) =>
+		sum + (math?.pnl ?? legs[index]?.serverPnl ?? 0), 0) : serverOpen;
 	const since = inception(input.stageSince, stats.firstOpened);
 	const realized = stats.net;
 	const shared = {

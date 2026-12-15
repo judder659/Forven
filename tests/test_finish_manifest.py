@@ -31,24 +31,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 MANIFEST_PATH = REPO_ROOT / "frontend" / "src" / "lib" / "settings" / "manifest.ts"
 GENERATED_PATH = REPO_ROOT / "frontend" / "src" / "lib" / "settings" / "backendDefaults.generated.json"
 
-# The three fields that render a fraction-shaped backend rail in whole percent.
-# policy._RATIO_THRESHOLD_PATHS accepts either form on write, but
-# policy._UI_PERCENT_THRESHOLD_PATHS (which converts 0.30 -> 30 at the settings
-# READ boundary) does not list them, so the backend serves 0.4 for a field
-# labelled "%". They opt out of the overlay via `defaultFromBackend: false`
-# rather than caption a fraction under a percent sign. Fixing this properly means
-# adding the three paths to _UI_PERCENT_THRESHOLD_PATHS in forven/policy.py.
-_UNIT_MIRROR_PATHS = {
-    "gauntlet.mc_max_dd_p95",
-    "robustness_thresholds.wfa_fold_pass_rate_min",
-    "robustness_thresholds.param_jitter_pass_rate_min",
-}
+# Every percentage input now uses the same display units as the API.
+_UNIT_MIRROR_PATHS: set[str] = set()
 
-# The one entry whose LITERAL is knowingly stale. tests/test_arch_wiring.py
-# asserts that this divergence still exists (_KNOWN_MANIFEST_DEFAULT_DRIFT), so
-# the literal cannot be corrected without editing that file in the same change.
-# The overlay already makes the page show the engine's 1.0, so the operator is
-# not misled; what remains is a dead literal plus a stale exemption.
 # Manifest literals knowingly allowed to disagree with the engine. EMPTY, and it
 # must stay that way: the last entry (quick_screen.min_profit_factor, captioned
 # 1.05 against an engine running 1.0) was corrected once the frontend assertion
@@ -118,9 +103,6 @@ def test_manifest_default_values_reads_the_engines_own_dicts():
         == DEFAULT_PIPELINE_CONFIG["paper_trading"]["min_profit_factor_live"]
     )
     assert values["safety_floors.wfa_min_folds"] == DEFAULT_PIPELINE_CONFIG["safety_floors"]["wfa_min_folds"]
-    # `dethrone` is not in api_core._PIPELINE_THRESHOLD_SETTING_KEYS, so the
-    # settings blob never surfaces it; the manifest still points at it, so the
-    # defaults map has to answer for it.
     assert values["dethrone.paper_min_soak_days"] == DEFAULT_PIPELINE_CONFIG["dethrone"]["paper_min_soak_days"]
 
     # Main settings blob.
@@ -131,7 +113,7 @@ def test_manifest_default_values_reads_the_engines_own_dicts():
 def test_ratio_rails_are_served_in_the_units_the_settings_read_boundary_uses():
     """The map must mirror GET /api/settings, not the raw config.
 
-    policy.pipeline_thresholds_for_display converts four drawdown/decay rails
+    policy.pipeline_thresholds_for_display converts ratio thresholds
     from fraction to whole percent at the settings read boundary. A default map
     that skipped that conversion would caption 0.3 under a field rendering 30.
     """
@@ -141,6 +123,9 @@ def test_ratio_rails_are_served_in_the_units_the_settings_read_boundary_uses():
     assert DEFAULT_PIPELINE_CONFIG["quick_screen"]["max_drawdown_pct"] == 0.30
     assert values["quick_screen.max_drawdown_pct"] == 30
     assert values["live_graduated.decay_kill_switch_pct"] == 30
+    assert values["gauntlet.mc_max_dd_p95"] == 40
+    assert values["robustness_thresholds.wfa_fold_pass_rate_min"] == 33
+    assert values["robustness_thresholds.param_jitter_pass_rate_min"] == 50
 
 
 def test_pipeline_config_never_shadows_the_risk_kill_switch():
@@ -231,12 +216,7 @@ def test_manifest_reader_still_matches_the_file():
 @pytest.mark.dsr_gate_default
 @pytest.mark.gate_plan_defaults
 def test_no_manifest_literal_disagrees_with_the_backend():
-    """The remaining literals are offline fallbacks; a wrong one is still a lie.
-
-    Exempt: the %-shaped unit mirrors (documented above, and pinned by the
-    frontend suite so the exemption cannot spread) and the one literal that
-    tests/test_arch_wiring.py holds stale on purpose.
-    """
+    """Offline fallback literals must agree with the engine, including percent units."""
     values = settings_manifest.manifest_default_values()
     drift: list[str] = []
     for entry in _parse_manifest_entries():
@@ -268,13 +248,9 @@ def test_no_manifest_literal_disagrees_with_the_backend():
     )
 
 
-def test_unit_mirror_exemptions_are_exactly_the_documented_ones():
-    """An exemption that outlives its reason is how the next drift gets in."""
+def test_every_unit_uses_the_backend_overlay() -> None:
     opted_out = {e["backend_path"] for e in _parse_manifest_entries() if e["opts_out"]}
-    assert opted_out == _UNIT_MIRROR_PATHS, (
-        "defaultFromBackend: false is only for %-shaped mirrors of fraction rails "
-        f"(expected {sorted(_UNIT_MIRROR_PATHS)}, found {sorted(opted_out)})"
-    )
+    assert opted_out == _UNIT_MIRROR_PATHS == set()
 
 
 def test_no_stale_literal_exemptions_remain():

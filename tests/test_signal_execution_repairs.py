@@ -254,20 +254,45 @@ def test_changed_module_invalidates_captured_evidence(monkeypatch) -> None:
     assert not identity.stale_source_identity({})
 
 
-@pytest.mark.parametrize("direction", ["long", "short"])
-def test_affected_custom_variant_emits_explicit_entries_and_opposite_exits(direction: str) -> None:
-    module_path = Path(__file__).parents[1] / "forven/strategies/custom/btc_donchian_macro_trend_funding_crowding.py"
-    if not module_path.exists():
-        pytest.skip("Operator's custom module is not shipped with the repository")
-    from forven.strategies.custom.btc_donchian_macro_trend_funding_crowding import DonchianMacroTrendFundingCrowding
+_LOCAL_VARIANT = Path(__file__).parents[1] / "forven/strategies/custom/btc_donchian_macro_trend_funding_crowding.py"
+_SIGNAL_SOURCES = ["creator"] + (["operator"] if _LOCAL_VARIANT.is_file() else [])
 
+
+def _directional_strategy(source: str, *, permissive: bool = False) -> BaseStrategy:
+    if source == "operator":
+        # Preserve the original private strategy regression when installed.
+        # Never substitute a guessed implementation for the operator's code.
+        from forven.strategies.custom.btc_donchian_macro_trend_funding_crowding import DonchianMacroTrendFundingCrowding
+
+        params = {"holdingfee_z_entry_long": 100., "holdingfee_z_entry_short": -100.} if permissive else {}
+        return DonchianMacroTrendFundingCrowding("audit", params)
+
+    from forven.strategies.builtin.rule_engine import RuleEngineStrategy
+
+    # A separate, real Strategy Creator contract. Each price-only exit must
+    # remain independent of the data needed to authorize a new position.
+    up = {"left": "close", "op": ">", "right": "open"}
+    down = {"left": "close", "op": "<", "right": "open"}
+    funding = {"left": "funding_rate", "op": ">=", "right": -1.0}
+    interest = {"left": "open_interest", "op": ">=", "right": 0.0}
+    return RuleEngineStrategy("audit", {"spec": {
+        "entry_long": {"conditions": [up, funding, interest]},
+        "entry_short": {"conditions": [down, funding, interest]},
+        "exit_long": {"conditions": [down]},
+        "exit_short": {"conditions": [up]},
+    }})
+
+
+@pytest.mark.parametrize("source", _SIGNAL_SOURCES)
+@pytest.mark.parametrize("direction", ["long", "short"])
+def test_explicit_entries_and_opposite_price_exits(source: str, direction: str) -> None:
     df = pd.DataFrame({"open": [100.] * 800, "high": [101.] * 800, "low": [99.] * 800,
                        "close": [100.] * 800, "volume": [1.] * 800,
                        "funding_rate": [.001] * 800, "open_interest": [1000.] * 800},
                       index=pd.date_range("2026-08-01", periods=800, freq="1h", tz="UTC"))
     df.iloc[-1, df.columns.get_loc("close")] = 90 if direction == "short" else 110
     df.iloc[-1, df.columns.get_loc("funding_rate")] = .1 if direction == "short" else -.1
-    strategy = DonchianMacroTrendFundingCrowding("audit", {})
+    strategy = _directional_strategy(source)
     signals = strategy.generate_signals(df)
     scalar = strategy.generate_signal(df)
     assert scalar.entry_signal is True and scalar.direction == direction
@@ -277,17 +302,13 @@ def test_affected_custom_variant_emits_explicit_entries_and_opposite_exits(direc
     assert bool(signals.short_exits.iloc[-1]) == (direction == "long")
 
 
+@pytest.mark.parametrize("source", _SIGNAL_SOURCES)
 @pytest.mark.parametrize("direction", ["long", "short"])
 @pytest.mark.parametrize("feature", ["funding_rate", "open_interest"])
 @pytest.mark.parametrize("unavailable", ["missing_column", "missing_value", "infinite_value"])
-def test_custom_variant_missing_entry_features_preserve_price_exits(
-    direction: str, feature: str, unavailable: str,
+def test_missing_entry_features_preserve_price_exits(
+    source: str, direction: str, feature: str, unavailable: str,
 ) -> None:
-    module_path = Path(__file__).parents[1] / "forven/strategies/custom/btc_donchian_macro_trend_funding_crowding.py"
-    if not module_path.exists():
-        pytest.skip("Operator's custom module is not shipped with the repository")
-    from forven.strategies.custom.btc_donchian_macro_trend_funding_crowding import DonchianMacroTrendFundingCrowding
-
     df = pd.DataFrame({"open": [100.] * 800, "high": [101.] * 800, "low": [99.] * 800,
                        "close": [100.] * 800, "volume": [1.] * 800,
                        "funding_rate": [.001] * 800, "open_interest": [1000.] * 800},
@@ -298,9 +319,7 @@ def test_custom_variant_missing_entry_features_preserve_price_exits(
     else:
         df.iloc[-1, df.columns.get_loc(feature)] = float("nan") if unavailable == "missing_value" else float("inf")
     # Even permissive thresholds cannot turn unavailable features into entries.
-    strategy = DonchianMacroTrendFundingCrowding("audit", {
-        "holdingfee_z_entry_long": 100., "holdingfee_z_entry_short": -100.,
-    })
+    strategy = _directional_strategy(source, permissive=True)
     signals = strategy.generate_signals(df)
     scalar = strategy.generate_signal(df)
     assert not signals.long_entries.any()

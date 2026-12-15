@@ -84,8 +84,9 @@ def test_load_reuses_read_connection_and_rechecks_each_strategy(forven_db, monke
         )
     checks = {}
 
-    def evidence(conn, strategy_id):
+    def evidence(conn: sqlite3.Connection, strategy_id: str, *, include_paper_recheck: bool) -> dict:
         assert not conn.in_transaction
+        assert include_paper_recheck is True
         checks[strategy_id] = conn
         if strategy_id == "S00002":
             raise sqlite3.OperationalError("evidence unavailable")

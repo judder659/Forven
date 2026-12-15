@@ -1,7 +1,7 @@
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from forven import strategy_lifecycle as lifecycle
 from forven.api_security import require_operator_access
@@ -81,6 +81,15 @@ def read_gauntlet_status(strategy_id: str):
     return get_strategy_gauntlet_status(strategy_id)
 
 
+@router.get("/api/lifecycle/pipeline/activity")
+def read_pipeline_activity() -> dict[str, Any]:
+    """Current pipeline counts, queue, blocked steps and scheduler worker sample."""
+    from forven.db import get_db
+    from forven.pipeline_activity import pipeline_activity
+
+    return pipeline_activity(get_db)
+
+
 @router.get("/api/lifecycle/pipeline/explain")
 def read_pipeline_explain(stage: str | None = None, limit: int = 200, fresh: bool = False) -> dict[str, Any]:
     """Fleet-wide pipeline explanation.
@@ -107,97 +116,44 @@ def read_strategy_explain(strategy_id: str):
     return explain_strategy(strategy_id)
 
 
+@router.get("/api/lifecycle/strategies/{strategy_id}/gate-report")
+def read_strategy_gate_report(strategy_id: str) -> dict[str, Any]:
+    """Actionable stage, gate and data evidence shared by all research clients."""
+    from forven.gate_report import strategy_gate_report
+
+    return strategy_gate_report(strategy_id)
+
+
+class EnqueueCandidateBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    dataset_id: str | None = None
+    trade_mode: str | None = None
+    parameters: dict[str, Any] | None = None
+    session_id: str | None = None
+
+
+@router.post("/api/lifecycle/strategies/{strategy_id}/enqueue")
+def enqueue_research_candidate(strategy_id: str, body: EnqueueCandidateBody) -> dict[str, Any]:
+    """Explicitly start or reuse a registered candidate's canonical research workflow."""
+    from forven.agent_queue import enqueue_candidate
+
+    return enqueue_candidate(strategy_id, **body.model_dump())
+
+
 @router.get("/api/lifecycle/strategies/{strategy_id}/paper-live-readiness")
 def read_paper_live_readiness(strategy_id: str):
-    """Return a paper-to-live readiness checklist for a strategy.
-
-    Covers paper trading metrics (duration, trades, return, drawdown),
-    optimization gates (optimization, params applied, confirmation backtest),
-    and the real paper->live gate as a dry run (``live_gate``).
-    """
+    """Preview the paper evidence checks. Probation admission and graduation remain separate decisions."""
     from forven.policy import check_paper_live_readiness
 
     return check_paper_live_readiness(strategy_id, include_gate=True)
 
 
 @router.post("/api/lifecycle/strategies/{strategy_id}/run-timeframe-sweep")
-def run_timeframe_sweep(strategy_id: str):
-    """Kick off backtests across all configured timeframes for a strategy.
+def run_timeframe_sweep(strategy_id: str) -> dict[str, Any]:
+    """Run the configured timeframes still missing evidence for this strategy."""
+    from forven.evolution import run_missing_timeframe_sweep
 
-    Returns the list of timeframes that will be tested so the frontend can
-    track progress.
-    """
-    from forven.db import get_db
-    from forven.api_core import _load_pipeline_settings_payload
-
-    ps = _load_pipeline_settings_payload()
-    sweep_tfs = ps.get("gate_sweep_timeframes", ["1h", "4h", "1d"])
-
-    with get_db() as conn:
-        row = conn.execute(
-            "SELECT id, type, symbol, params FROM strategies WHERE id = ?",
-            (strategy_id,),
-        ).fetchone()
-
-    if not row:
-        return {"ok": False, "error": "Strategy not found"}
-
-    symbol = str(row["symbol"] or "BTC/USDT").strip()
-    raw_params = row["params"]
-
-    import json as _json
-    try:
-        params = _json.loads(raw_params) if isinstance(raw_params, str) else (raw_params or {})
-    except Exception:
-        params = {}
-
-    # Submit a backtest for each timeframe that doesn't already have a result
-    from forven.api_core import post_backtest_submit, BacktestSubmitBody
-    import logging as _logging
-    _log = _logging.getLogger("forven.routers.lifecycle")
-
-    submitted = []
-    skipped = []
-    errors = []
-
-    with get_db() as conn:
-        existing = conn.execute(
-            """SELECT DISTINCT LOWER(TRIM(timeframe)) AS tf
-               FROM backtest_results
-               WHERE strategy_id = ?
-                 AND LOWER(TRIM(COALESCE(result_type, 'backtest'))) = 'backtest'
-                 AND (deleted_at IS NULL OR TRIM(COALESCE(deleted_at, '')) = '')""",
-            (strategy_id,),
-        ).fetchall()
-    existing_tfs = {r["tf"] for r in existing}
-
-    for tf in sweep_tfs:
-        if tf.lower() in existing_tfs:
-            skipped.append(tf)
-            continue
-        try:
-            body = BacktestSubmitBody(
-                strategy_id=strategy_id,
-                symbol=symbol,
-                timeframe=tf,
-                params=params,
-            )
-            post_backtest_submit(body, skip_auto_trash=True)
-            submitted.append(tf)
-        except Exception as exc:
-            _log.warning(
-                "TF sweep backtest failed for %s/%s: %s", strategy_id, tf, exc
-            )
-            errors.append({"timeframe": tf, "error": str(exc)})
-
-    return {
-        "ok": True,
-        "strategy_id": strategy_id,
-        "submitted": submitted,
-        "skipped": skipped,
-        "errors": errors,
-        "total_timeframes": len(sweep_tfs),
-    }
+    return run_missing_timeframe_sweep(strategy_id)
 
 
 # --- Paper pool (2026-10 gate plan, forven.paper_pool) ---------------------------

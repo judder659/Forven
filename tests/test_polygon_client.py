@@ -106,6 +106,13 @@ def test_validate_key_failure(mock_client: PolygonClient):
     assert mock_client.validate_key() is False
 
 
+def test_unauthorized_key_fails_without_retrying(mock_client: PolygonClient) -> None:
+    mock_client._client = MagicMock()
+    mock_client._client.request.return_value.status_code = 401
+    assert mock_client.validate_key() is False
+    assert mock_client._client.request.call_count == 1
+
+
 def test_context_manager():
     with patch("forven.polygon_client.get_polygon_api_key", return_value="test_key_1234"):
         with PolygonClient(api_key="test_key_1234") as client:

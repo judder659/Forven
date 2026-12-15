@@ -14,6 +14,7 @@ Strategies:
 
 import contextvars
 import copy
+import hashlib
 import json
 import logging
 import math
@@ -21,6 +22,8 @@ import sqlite3
 import threading
 import time
 from typing import TYPE_CHECKING
+from weakref import WeakValueDictionary
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
 from datetime import datetime, timezone
@@ -80,7 +83,10 @@ from forven.strategies.certification import (
 )
 from forven.strategies.params import canonicalize_params_with_metadata, resolve_strategy_family
 from forven.strategies.base import normalize_trade_mode
-from forven.trade_state import close_trade_record, mark_trade_pending_close_reconcile, parse_trade_signal_data
+from forven.trade_state import (
+    claim_live_entry, close_trade_record, confirm_live_entry, mark_trade_pending_close_reconcile,
+    parse_trade_signal_data,
+)
 
 log = logging.getLogger("forven.scanner")
 
@@ -1267,7 +1273,7 @@ def execute_trade_intent(intent: dict) -> dict[str, object]:
     trade_id = str(intent.get("trade_id") or "").strip()
     strategy_id = str(intent.get("strategy_id") or intent.get("strategy") or "").strip()
     asset = str(intent.get("asset") or "").strip().upper()
-    side = _normalize_execution_side(intent.get("side"), "long")
+    side = _normalize_execution_side(intent.get("side"), "")
     source = str(intent.get("source") or "scanner").strip() or "scanner"
 
     if action not in {"open", "close"}:
@@ -1275,17 +1281,13 @@ def execute_trade_intent(intent: dict) -> dict[str, object]:
     if not trade_id or not strategy_id or not asset:
         raise ValueError("trade execution task requires action, trade_id, strategy_id, and asset")
 
-    try:
-        price = float(intent.get("price") or 0.0)
-    except Exception as exc:
-        raise ValueError(f"invalid execution price for trade {trade_id}: {exc}") from exc
-    try:
-        size = float(intent.get("size") or 0.0)
-    except Exception as exc:
-        raise ValueError(f"invalid execution size for trade {trade_id}: {exc}") from exc
-    if size <= 0:
-        raise ValueError(f"trade execution size must be positive for trade {trade_id}")
-
+    for field in ("price", "size", "stop_loss", "take_profit", "leverage"):
+        value = intent.get(field)
+        if value is None and field not in ("price", "size"):
+            continue
+        if isinstance(value, bool) or _coerce_positive_float(value) is None:
+            raise ValueError(f"Trade {trade_id} requires a finite positive {field}")
+    price, size = float(intent["price"]), float(intent["size"])
     stop_loss = _coerce_positive_float(intent.get("stop_loss"))
     take_profit = _coerce_positive_float(intent.get("take_profit"))
     leverage = float(intent.get("leverage") or 1.0)
@@ -1295,6 +1297,10 @@ def execute_trade_intent(intent: dict) -> dict[str, object]:
             """
             SELECT
                 id,
+                strategy,
+                strategy_id,
+                status,
+                size,
                 asset,
                 direction,
                 leverage,
@@ -1315,23 +1321,26 @@ def execute_trade_intent(intent: dict) -> dict[str, object]:
         raise ValueError(f"trade {trade_id} not found")
 
     trade = dict(trade_row)
-    trade_direction = _normalize_execution_side(trade.get("direction"), side)
-    trade_leverage = float(trade.get("leverage") or leverage or 1.0)
-
+    trade_direction = _normalize_execution_side(trade.get("direction"), "")
+    if (trade.get("status") != "OPEN" or (trade.get("strategy_id") or trade.get("strategy")) != strategy_id
+            or trade.get("asset") != asset or trade.get("execution_type") != "live" or not trade_direction):
+        raise ValueError(f"Trade {trade_id} does not match the requested live position. Refresh before submitting.")
+    trade_leverage = float(trade.get("leverage") or leverage)
+    if action == "open":
+        if side != trade_direction:
+            raise ValueError(f"Trade {trade_id} direction does not match the requested side")
+        stop_loss, take_profit = _guard_open_trade_execution_intent(
+            trade_id=trade_id, strategy_id=strategy_id, asset=asset, direction=trade_direction,
+            size=size, price=price, stop_loss=stop_loss, take_profit=take_profit,
+            leverage=trade_leverage, trade=trade,
+        )
+    if (_coerce_positive_float(trade["size"]) is None or size > float(trade["size"])
+            or (action == "open" and price != _coerce_positive_float(trade["entry_price"]))):
+        raise ValueError(f"Trade {trade_id} price or size exceeds the approved intent. Refresh before submitting.")
+    if action == "open":
+        claim_live_entry(trade)
+    failure = None
     try:
-        if action == "open":
-            stop_loss, take_profit = _guard_open_trade_execution_intent(
-                trade_id=trade_id,
-                strategy_id=strategy_id,
-                asset=asset,
-                direction=trade_direction,
-                size=size,
-                price=price,
-                stop_loss=stop_loss,
-                take_profit=take_profit,
-                leverage=trade_leverage,
-                trade=trade,
-            )
         result = _execute_direct(
             action=action,
             trade_id=trade_id,
@@ -1345,24 +1354,38 @@ def execute_trade_intent(intent: dict) -> dict[str, object]:
             leverage=trade_leverage,
         )
     except Exception as exc:
-        _update_trade_signal_data(
-            trade_id,
-            {
-                "pending_execution_action": None,
-                "pending_execution_task_id": None,
-                "pending_execution_requested_at": None,
-                "pending_execution_source": None,
-                "last_execution_error": str(exc),
-                "last_execution_error_at": get_now().isoformat(),
-            },
-        )
-        _report_execution_failure(
-            strategy_id=strategy_id,
-            action=action,
-            trade_id=trade_id,
-            reason=str(exc),
-        )
-        raise
+        if action == "open" and not isinstance(exc, LiveOpenRefused):
+            failure = f"Entry response unavailable ({type(exc).__name__}). Wait for reconciliation."
+            result = {}
+        else:
+            _update_trade_signal_data(
+                trade_id,
+                {
+                    "pending_execution_action": None,
+                    "pending_execution_task_id": None,
+                    "pending_execution_requested_at": None,
+                    "pending_execution_source": None,
+                    "last_execution_error": str(exc),
+                    "last_execution_error_at": get_now().isoformat(),
+                },
+            )
+            _report_execution_failure(
+                strategy_id=strategy_id,
+                action=action,
+                trade_id=trade_id,
+                reason=str(exc),
+            )
+            raise
+
+    if action == "open":
+        receipt = confirm_live_entry(trade_id, error=failure)
+        if receipt is None:
+            return {
+                "ok": False, "action": action, "trade_id": trade_id,
+                "pending_open_reconcile": True,
+                "error": failure or "Entry fill unconfirmed. Wait for reconciliation.",
+            }
+        price, size = receipt
 
     if action == "close":
         close_state = str((result or {}).get("_close_reconcile_state") or "").strip().lower()
@@ -1507,9 +1530,7 @@ def _normalize_strategy_stage(value: object, fallback: str = "quick_screen") -> 
         return fallback
     if normalized.startswith("paper"):
         return "paper"
-    if normalized.startswith("deploy"):
-        return "deployed"
-    if normalized.startswith("live"):
+    if normalized in {"live", "live_graduated"}:
         return "live_graduated"
     return normalized
 
@@ -1541,17 +1562,15 @@ def _paper_test_mode_enabled() -> bool:
     if expires_at > datetime.now(timezone.utc):
         return enabled
 
-    state["high_activity_test"] = False
-    state["high_activity_test_expired_at"] = get_now().isoformat()
-    state["updated_at"] = get_now().isoformat()
-    kv_set("paper_service_state", state)
     try:
-        from forven.api_domains.paper import _apply_paper_test_settings
+        from forven.api_domains.paper import _expire_paper_test_settings
 
-        _apply_paper_test_settings(False)
+        _expire_paper_test_settings(expires_at_raw)
     except Exception as exc:
         log.warning("Could not auto-disable expired paper test mode: %s", exc)
-    return False
+    # Only a later scan may resume non-test execution. A stale timer, a
+    # concurrent settings change or a write failure cannot arm this scan.
+    return True
 
 
 def _paper_test_bypass_gates_enabled() -> bool:
@@ -1578,9 +1597,10 @@ def _paper_test_local_execution_for(strat: dict) -> bool:
     """
     stage = str(strat.get("stage") or strat.get("status") or "").strip().lower()
     is_paper_stage = stage in ("paper", "paper_trading")
-    if is_paper_stage and _paper_stage_local_execution_only_enabled():
+    if is_paper_stage and (_paper_stage_local_execution_only_enabled() or not _resolve_hyperliquid_testnet()):
         return True
-    return _paper_test_mode_enabled() and _scanner_bool_setting("paper_test_local_execution_only", True)
+    # The retired local-only toggle must never authorize a real test order.
+    return bool(strat.get("paper_test_simulation")) or _paper_test_mode_enabled()
 
 
 # ─── Strategy Definitions ─────────────────────────────────────────────────────
@@ -2022,46 +2042,77 @@ def _enrich_scan_frame(df: pd.DataFrame, asset: str, timeframe: str) -> pd.DataF
 # copy. Entries live for one pass (TTL), and concurrent legs wait for the one
 # computing instead of repeating it. Live legs keep enriching fresh.
 _ENRICHED_FRAME_TTL_SECONDS = 120.0
-_ENRICHED_FRAME_CACHE: dict[tuple, tuple[float, pd.DataFrame]] = {}
-_ENRICHED_FRAME_LOCKS: dict[tuple, threading.Lock] = {}
+_ENRICHED_FRAME_MAX_ENTRIES = 128
+_ENRICHED_FRAME_CACHE: OrderedDict[tuple, tuple[float, tuple, pd.DataFrame]] = OrderedDict()
+_ENRICHED_FRAME_LOCKS: WeakValueDictionary[tuple, threading.Lock] = WeakValueDictionary()
 _ENRICHED_FRAME_GUARD = threading.Lock()
+
+
+def _scan_frame_signature(df: pd.DataFrame) -> tuple:
+    """Identify all closed inputs, including restatements that leave the last bar unchanged."""
+    # Most scanner inputs are homogeneous OHLCV, so hash the underlying
+    # numbers directly. Avoid a lossy common dtype for mixed columns.
+    types = tuple(df.dtypes)
+    if (
+        isinstance(df.index, pd.DatetimeIndex) and types and len(set(types)) == 1
+        and isinstance(types[0], np.dtype) and types[0].kind in "biuf"
+    ):
+        values = df.to_numpy(copy=False)
+        digest = hashlib.sha256(df.index.asi8.tobytes())
+        digest.update(values.tobytes())
+        content = (tuple(df.columns), values.dtype.str, digest.digest())
+    else:
+        from forven.strategies.experiment_evidence import frame_fingerprint
+
+        content = frame_fingerprint(df)
+    return (
+        df.shape, str(df.index.dtype), df.index.name, content,
+        json.dumps(df.attrs.get("forven_candle_source"), sort_keys=True, default=str),
+        str(_scanner_settings().get("market_data_source", "binance")),
+    )
 
 
 def _enriched_frame_key(df: pd.DataFrame, asset: str, timeframe: str) -> tuple | None:
     try:
-        last = df.iloc[-1]
         return (
             str(asset or "").strip().upper(), str(timeframe or "").strip().lower(),
-            str(df.index[0]), str(df.index[-1]), len(df),
-            tuple(float(last[col]) for col in ("open", "high", "low", "close", "volume") if col in last),
+            _scan_frame_signature(df),
         )
     except Exception:
+        # Unhashable or transient inputs are evaluated fresh, never reused.
         return None
 
 
 def _shared_enriched_scan_frame(df: pd.DataFrame, asset: str, timeframe: str) -> pd.DataFrame:
-    """``_enrich_scan_frame(df.copy(), ...)``, computed once per identical frame."""
+    """Compute enrichment once per market and identical input frame."""
     if df is None or df.empty:
         return _enrich_scan_frame(df, asset, timeframe)
     key = _enriched_frame_key(df, asset, timeframe)
     if key is None:
         return _enrich_scan_frame(df.copy(), asset, timeframe)
+    market, signature = key[:2], key[2]
+    # Only in-flight callers need a strong reference to a market lock.
     with _ENRICHED_FRAME_GUARD:
-        lock = _ENRICHED_FRAME_LOCKS.setdefault(key[:2], threading.Lock())
+        lock = _ENRICHED_FRAME_LOCKS.setdefault(market, threading.Lock())
     with lock:
         now = time.monotonic()
         with _ENRICHED_FRAME_GUARD:
-            hit = _ENRICHED_FRAME_CACHE.get(key)
-        if hit is not None and (now - hit[0]) <= _ENRICHED_FRAME_TTL_SECONDS:
-            return hit[1].copy()
+            hit = _ENRICHED_FRAME_CACHE.get(market)
+            if hit is not None and (now - hit[0]) > _ENRICHED_FRAME_TTL_SECONDS:
+                del _ENRICHED_FRAME_CACHE[market]
+                hit = None
+            if hit is not None and hit[1] == signature:
+                _ENRICHED_FRAME_CACHE.move_to_end(market)
+        if hit is not None and hit[1] == signature:
+            return hit[2].copy()
         enriched = _enrich_scan_frame(df.copy(), asset, timeframe)
         if enriched is not None and not enriched.empty:
             stored = enriched.copy()
             with _ENRICHED_FRAME_GUARD:
-                # One entry per coin and timeframe: a new bar replaces the old frame.
-                for stale in [k for k in _ENRICHED_FRAME_CACHE if k[:2] == key[:2] and k != key]:
-                    del _ENRICHED_FRAME_CACHE[stale]
-                _ENRICHED_FRAME_CACHE[key] = (now, stored)
+                _ENRICHED_FRAME_CACHE[market] = (time.monotonic(), signature, stored)
+                _ENRICHED_FRAME_CACHE.move_to_end(market)
+                if len(_ENRICHED_FRAME_CACHE) > _ENRICHED_FRAME_MAX_ENTRIES:
+                    _ENRICHED_FRAME_CACHE.popitem(last=False)
         return enriched
 
 
@@ -2949,6 +3000,7 @@ def _sandbox_latest_signal(
     dict shape so the signal matrix / paper trigger sees the real entry/exit."""
     from forven.sandbox.strategy_worker import (
         compute_directional_signals_isolated,
+        StrategySignalIndexError,
         StrategyWorkerError,
     )
 
@@ -2970,7 +3022,9 @@ def _sandbox_latest_signal(
         # Worker text can include untrusted strategy output. Keep diagnostics
         # distinct from an ordinary quiet bar without forwarding that text.
         failure = "Strategy worker could not evaluate the signal"
-        if "strategy class origin mismatch" in str(exc):
+        if isinstance(exc, StrategySignalIndexError):
+            failure = StrategySignalIndexError.message
+        elif "strategy class origin mismatch" in str(exc):
             failure = "Strategy class origin mismatch. Check the imported source and revalidate it."
         log.error("sandbox signal generation failed for %s: %s", rt, failure)
 
@@ -3677,13 +3731,9 @@ def _pause_after_live_fill_persistence_failure(
 def _fail_unfilled_open_trade(trade_id: str | None, reason: str | None) -> None:
     """Terminate an OPEN trade whose exchange open never filled, and release its slot.
 
-    When an open raises before the exchange returns order IDs (e.g. HyperLiquid
-    returns no correlation IDs), the trade row was already inserted as OPEN and a
-    ``portfolio_positions`` slot reserved. Left untouched it becomes a phantom: it
-    holds a risk slot forever, never trades, and the next exit scan tries to CLOSE a
-    position that does not exist (cascading into more execution failures). Mark it
-    ``FAILED`` — NOT ``CLOSED``: there is no fill, so writing a P&L would fabricate an
-    outcome and pollute the paper track record — and free the slot.
+    Call only after a definitive refusal or local validation failure. Timeouts
+    and missing correlation IDs leave live risk reserved for reconciliation.
+    A failed order has no P&L and must never count as a closed trade.
 
     Idempotent and conservative: no-op if the trade already left OPEN, or if the entry
     actually filled (a real position whose failure is post-fill must never be converted
@@ -3742,9 +3792,9 @@ def _fail_unfilled_open_trade(trade_id: str | None, reason: str | None) -> None:
                         "open_execution_failed_at": get_now().isoformat(),
                     }
                 )
-                conn.execute(
+                updated = conn.execute(
                     "UPDATE trades SET status = 'FAILED', closed_at = ?, failure_reason = ?, signal_data = ? "
-                    "WHERE id = ? AND status = 'OPEN'",
+                    "WHERE id = ? AND status = 'OPEN' AND COALESCE(fill_entry_price, 0) <= 0",
                     (
                         get_now().isoformat(),
                         str(reason or "execution open failed"),
@@ -3752,6 +3802,8 @@ def _fail_unfilled_open_trade(trade_id: str | None, reason: str | None) -> None:
                         tid,
                     ),
                 )
+                if updated.rowcount != 1:
+                    return  # reconciliation confirmed a fill or resolved the row
             marked_failed = True
             break
         except Exception as exc:  # noqa: PERF203 — retry loop is the point
@@ -3821,8 +3873,8 @@ def _notify_live_open_blocked(strat_id: str, asset: str, reason: str, reason_cla
 
 def _report_execution_failure(strategy_id: str | None, action: str, trade_id: str | None, reason: str | None = None) -> None:
     """Hand execution failures back to strategy development for post-mortem review."""
-    # Self-heal an OPEN that never filled: the exchange leg raised before returning
-    # order IDs, leaving a phantom OPEN trade that holds a risk slot and never trades.
+    # A definitive refusal can leave an unfilled trade holding a risk slot.
+    # Ambiguous submissions must go to reconciliation before any release.
     # Only open-side actions ("open", "open_queue"); a close-side failure is a REAL
     # position whose exit failed and must stay OPEN for retry/reconciliation. Runs
     # before the strategy_id guard so the trade row is cleaned even without a strategy.
@@ -3916,6 +3968,22 @@ def _exchange_margin_leverage(leverage: object) -> int | None:
     return max(1, math.ceil(lev - 1e-9))
 
 
+class LiveOpenRefused(RuntimeError):
+    """A definitive refusal before submission or an explicit venue rejection."""
+
+
+def _check_order_simulation_scope(trade_id: str) -> None:
+    """Check the committed test flag, bypassing the scan's timed settings cache."""
+    from forven.db import paper_test_blocks_orders
+
+    try:
+        settings = kv_get("forven:settings", {})
+    except Exception as exc:
+        raise LiveOpenRefused(f"refusing to open {trade_id}: cannot verify paper test settings") from exc
+    if paper_test_blocks_orders(settings):
+        raise LiveOpenRefused(f"refusing to open {trade_id}: stop paper test mode or check settings")
+
+
 def _execute_direct(
     action: str,
     trade_id: str,
@@ -3928,12 +3996,15 @@ def _execute_direct(
     take_profit: float | None = None,
     leverage: float = 1.0,
     close_reason: str | None = None,
+    testnet_only: bool = False,
 ) -> dict:
     """Execute directly on exchange and update DB with the fill."""
     from forven.exchange.hyperliquid import close_position, market_order
     from forven.sim.clock import is_sim_active
 
     testnet = _resolve_hyperliquid_testnet()
+    if action == "open" and testnet_only and testnet is not True:
+        raise LiveOpenRefused(f"refusing to open {trade_id}: paper orders are limited to testnet")
     # Route to the trade's direction sub-account (Approach C). The book was
     # stored at OPEN time and persists for the CLOSE, so a position always
     # closes on the SAME account that holds it. NULL book (paper/legacy) and an
@@ -4006,8 +4077,20 @@ def _execute_direct(
         return fill_value, exchange_order_text, metadata
 
     if action == "open":
+        if direction not in ("long", "short"):
+            raise LiveOpenRefused(f"refusing to open {trade_id}: invalid direction")
         if stop_loss is None and not is_sim_active():
-            raise ValueError(f"refusing to open {trade_id} without a protective stop")
+            raise LiveOpenRefused(f"refusing to open {trade_id} without a protective stop")
+        inputs = {"size": size, "price": price}
+        if stop_loss is not None:
+            inputs["stop_loss"] = stop_loss
+        if take_profit is not None:
+            inputs["take_profit"] = take_profit
+        if leverage is not None:
+            inputs["leverage"] = leverage
+        for name, value in inputs.items():
+            if isinstance(value, bool) or _coerce_positive_float(value) is None:
+                raise LiveOpenRefused(f"refusing to open {trade_id}: {name} must be finite and positive")
         # H8: re-assert the trading halt at EXECUTION time. can_open checked it
         # earlier, but the kill-switch / daily-loss halt may have fired in the
         # window since; never open a NEW position into an active halt.
@@ -4015,7 +4098,7 @@ def _execute_direct(
             from forven.exchange.risk import is_trading_allowed
             _halt_ok, _halt_reason = is_trading_allowed()
             if not _halt_ok:
-                raise RuntimeError(f"refusing to open {trade_id}: trading halted — {_halt_reason}")
+                raise LiveOpenRefused(f"refusing to open {trade_id}: trading halted — {_halt_reason}")
         # LIVE-CLAMP-1 backstop: no real-capital open may risk more than the
         # per-trade cap of real account equity at its protective stop, whichever
         # caller sized it — kernel mirror-parity sizing deliberately skips the
@@ -4033,7 +4116,7 @@ def _execute_direct(
                 equity=_real_equity,
             )
             if not _clamp_ok:
-                raise RuntimeError(f"refusing to open {trade_id}: {_clamp_why}")
+                raise LiveOpenRefused(f"refusing to open {trade_id}: {_clamp_why}")
             # ORDER-BOUND-1: the operator's typed GO-LIVE ceiling and the
             # account-level portfolio budget belong at the ORDER, not only at the
             # callers that remember to run them. The kernel live path checks both
@@ -4052,21 +4135,21 @@ def _execute_direct(
             )
             _cl_ok, _cl_why = check_live_strategy_ceiling(strat_id, _add_notional)
             if not _cl_ok:
-                raise RuntimeError(f"refusing to open {trade_id}: {_cl_why}")
+                raise LiveOpenRefused(f"refusing to open {trade_id}: {_cl_why}")
             _pb_ok, _pb_why = check_live_portfolio_budget(
                 asset, direction, add_risk_usd=_add_risk, add_notional_usd=_add_notional,
                 equity=_real_equity, exclude_trade_ids={str(trade_id)},
             )
             if not _pb_ok:
-                raise RuntimeError(f"refusing to open {trade_id}: {_pb_why}")
+                raise LiveOpenRefused(f"refusing to open {trade_id}: {_pb_why}")
         # B2: set + confirm leverage/margin mode on the routed account BEFORE the
         # entry, so the position uses the leverage our risk/stop math assumes
         # instead of the venue default (often 20-40x). Fail closed if it can't be
         # set — opening at an unknown leverage silently invalidates the stop math.
         # LEV-EXACT-1: every live lane maps a fractional leverage UP here (see
         # _exchange_margin_leverage) instead of set_leverage's round-to-nearest,
-        # which silently went DOWN (1.3 -> 1). Unusable values keep the old 1x
-        # fallback; the kernel lane refuses them before reaching this point.
+        # which silently went DOWN (1.3 -> 1). An omitted leverage keeps
+        # the legacy 1x default. Explicit malformed values were refused above.
         exchange_leverage = _exchange_margin_leverage(leverage) or 1
         if netting_on:
             # The coin's margin setting is shared: never lower it under a row
@@ -4074,9 +4157,10 @@ def _execute_direct(
             exchange_leverage = max(exchange_leverage, int(_netting.coin_leverage(asset) or 0))
         if not is_sim_active():
             from forven.exchange.hyperliquid import set_leverage
+            _check_order_simulation_scope(trade_id)
             lev_res = set_leverage(asset, exchange_leverage, testnet=testnet, vault_address=vault_address)
             if isinstance(lev_res, dict) and lev_res.get("error"):
-                raise RuntimeError(
+                raise LiveOpenRefused(
                     f"refusing to open {trade_id}: could not set exchange leverage for {asset}: {lev_res.get('error')}"
                 )
         market_order_kwargs = {
@@ -4091,29 +4175,39 @@ def _execute_direct(
             market_order_kwargs["vault_address"] = vault_address
         if take_profit is not None:
             market_order_kwargs["take_profit_price"] = take_profit
-        if netting_on:
-            result = _netting.market_order(
-                asset, direction, size, idempotency_key=f"{trade_id}:open", testnet=testnet,
-            )
-        else:
-            result = market_order(**market_order_kwargs)
-        fill = None
+        from forven.execution_results import definitive_open_refusal, parse_open_receipt
+
+        # A separate process may change modes while the venue confirms leverage.
+        if not is_sim_active():
+            _check_order_simulation_scope(trade_id)
+            if testnet_only and _resolve_hyperliquid_testnet() is not True:
+                raise LiveOpenRefused(f"refusing to open {trade_id}: paper orders are limited to testnet")
+        try:
+            if netting_on:
+                result = _netting.market_order(
+                    asset, direction, size, idempotency_key=f"{trade_id}:open", testnet=testnet,
+                )
+            else:
+                result = market_order(**market_order_kwargs)
+        except RuntimeError as exc:
+            # Only the adapter's explicit exchange rejection proves no order
+            # was accepted. A disconnected response or absent ID does not.
+            if definitive_open_refusal(exc):
+                raise LiveOpenRefused(str(exc)) from exc
+            raise
         if isinstance(result, dict):
             if result.get("error"):
-                raise RuntimeError(result.get("error"))
-            fill, exchange_order_id, order_meta = _extract_order_meta(result)
-            # LIVE-6: a missing avgPx means the fill price is UNKNOWN — an IOC that didn't
-            # fill, or a filled response that omitted avgPx. Do NOT record the aggressive
-            # 2% limit as the real entry (it mis-prices PnL/stop distance) or book an
-            # unfilled IOC as a full position. Treat the fill as unknown and mark
-            # pending_open_reconcile so the periodic reconcile verifies the real position +
-            # avgPx (confirming the true fill) or cleans up a genuine no-fill. The entry
-            # order id (if any) is still recorded below so the reconcile can match it.
-            if result.get("fill_price_unknown") and not is_sim_active():
+                if definitive_open_refusal(result):
+                    raise LiveOpenRefused(str(result["error"]))
+                raise RuntimeError(result["error"])
+            _, exchange_order_id, order_meta = _extract_order_meta(result)
+            receipt = parse_open_receipt(result, size, netting=netting_on)
+            fill, filled_size_f = receipt if receipt else (None, None)
+            if not receipt:
+                result["fill_price_unknown"] = True
                 order_meta["pending_open_reconcile"] = True
                 order_meta["pending_open_reconcile_at"] = get_now().isoformat()
-                order_meta["open_fill_unconfirmed_price"] = fill
-                fill = None
+                order_meta["entry_finalization_state"] = "reconcile_required"
             if netting_on:
                 # No resting order belongs to this trade: say so, so nothing
                 # later looks for one or reports the position as unprotected.
@@ -4130,11 +4224,6 @@ def _execute_direct(
                     order_meta["exchange_take_profit_price"] = float(take_profit)
                 order_meta["exchange_take_profit_requested"] = take_profit is not None
             order_meta["exchange_leverage"] = exchange_leverage
-            filled_size = result.get("filled_size")
-            try:
-                filled_size_f = float(filled_size) if filled_size is not None else None
-            except (TypeError, ValueError):
-                filled_size_f = None
             venue_size = _coerce_positive_float(result.get("requested_size")) or float(size)
             # The adapter reports its lot-rounded order quantity. Keep that
             # separate from strategy sizing and from an actual partial fill.
@@ -4250,9 +4339,14 @@ def _execute_direct(
                             })
                     except Exception as _exc:
                         log.warning("[%s] re-arm take-profit after rejected bracket leg failed for %s trade=%s: %s", strat_id, asset, trade_id, _exc)
+        else:
+            raise RuntimeError("Missing entry acknowledgement. Wait for exchange reconciliation.")
         if netting_on:
             _netting.after_fill(asset, testnet=testnet)
-        log_activity("trade", "scanner", f"OPEN {strat_id} {asset} trade={trade_id} fill={fill}")
+        if fill is not None and not result.get("fill_persistence_failed"):
+            log_activity("trade", "scanner", f"OPEN {strat_id} {asset} trade={trade_id} fill={fill}")
+        else:
+            log_activity("warning", "scanner", f"Entry {trade_id} awaits exchange reconciliation")
         return result
 
     if action == "close":
@@ -4374,21 +4468,26 @@ def _execute_direct(
 
 # ─── Position Manager ─────────────────────────────────────────────────────────
 
-# Same rows as ``COALESCE(strategy_id, strategy) = ?`` (bind the id twice), but
+# The indexed history path also resolves blank legacy IDs through strategy
+# (bind the id twice). Unlike the OPEN-only path it spans all statuses, so
 # SQLite can answer it from the strategy_id/strategy indexes. The COALESCE form
 # can't use either, so each paper strategy's per-scan trade reads walked the
 # status index (every OPEN+CLOSED row for the recorded-trades read: the whole
 # table) once per strategy per pass; that cost grew with trade history. A
 # ``+status`` keeps the planner off the status index.
-_TRADES_FOR_STRATEGY_SQL = "(strategy_id = ? OR (strategy_id IS NULL AND strategy = ?))"
+_TRADES_FOR_STRATEGY_SQL = "(strategy_id = ? OR ((strategy_id IS NULL OR strategy_id='') AND strategy = ?))"
 
 
 def _get_open_trades(strat_id: str) -> list[dict]:
     """Get open trades for a specific strategy from SQLite."""
     with get_db() as conn:
         rows = conn.execute(
-            f"SELECT * FROM trades WHERE {_TRADES_FOR_STRATEGY_SQL} AND +status='OPEN'",
-            (strat_id, strat_id),
+            # Prefer the strategy key in the partial OPEN index. Otherwise SQLite
+            # can scan every open trade per strategy. A planner hint also leaves
+            # recovery databases without the unique index readable.
+            "SELECT * FROM trades WHERE likely(status='OPEN') AND COALESCE(NULLIF(strategy_id, ''), strategy) = ? "
+            "ORDER BY NULLIF(strategy_id, '') IS NULL, rowid",
+            (strat_id,),
         ).fetchall()
         return [dict(r) for r in rows]
 
@@ -4560,19 +4659,20 @@ def _resolve_trade_vault_address(trade_id, *, strict: bool = False) -> str | Non
 
 
 def _retire_trade_protection_orders(
-    asset: str, vault_address: str | None = None, *, stop_oids=None
+    asset: str, vault_address: str | None = None, *, stop_oids: list[str] | None = None,
 ) -> list[dict]:
     """Cancel a closed trade's protective reduce-only orders.
 
     ``stop_oids`` (M10): when the closing trade's own stop/TP order ids are
-    known, cancel ONLY those — never strip a coexisting trade's stop on the same
-    asset/book. Falls back to cancel-all-reduce-only-for-asset when no oid is
-    recorded (sim/legacy rows, or a trade whose stop id wasn't captured).
+    known, cancel ONLY those. Never broaden missing IDs into an asset-wide
+    cancellation that could strip another position's protection.
     """
     normalized_asset = str(asset or "").strip().upper()
-    if not normalized_asset:
+    if not normalized_asset or not isinstance(stop_oids, (list, tuple, set, frozenset)):
         return []
-    only_oids = {str(o) for o in (stop_oids or []) if o} or None
+    only_oids = {str(o) for o in stop_oids if o}
+    if not only_oids:
+        return []
     try:
         return cancel_reduce_only_orders_for_asset(
             normalized_asset,
@@ -4598,10 +4698,11 @@ def _trade_stop_oids(trade: dict) -> list[str]:
         sd = parse_trade_signal_data(trade.get("signal_data"))
     except Exception:
         return []
+    recovered = sd.get("recovery_open_order_ids")
     candidates = [
         sd.get("exchange_stop_order_id"),
         sd.get("exchange_take_profit_order_id"),
-        *(sd.get("recovery_open_order_ids") or []),
+        *(recovered if isinstance(recovered, (list, tuple)) else []),
     ]
     return [str(o) for o in candidates if o]
 
@@ -4891,19 +4992,24 @@ def manage_positions(
     direction_label = direction.upper()
     mode = get_execution_mode()
     mode_label = mode.upper()
-    paper_test_bypass_gates = _paper_test_bypass_gates_enabled()
-    paper_test_local_execution = _paper_test_local_execution_for(strat)
+    forced_test_signal = bool(signal.get("forced_test_signal"))
+    paper_test_local_execution = forced_test_signal or _paper_test_local_execution_for(strat)
+    paper_test_bypass_gates = paper_test_local_execution and _paper_test_bypass_gates_enabled()
     stop_loss_pct = _coerce_positive_float(p.get("stop_loss_pct"))
     take_profit_pct = _coerce_positive_float(p.get("take_profit_pct"))
     min_risk_reward_ratio, risk_fee_bps, risk_slippage_bps = _resolve_trade_assumptions(p)
     if account_equity is None or account_equity <= 0:
         account_equity = _get_account_equity()
 
+    def _local_close(trade: dict) -> bool:
+        lane = _recorded_row_execution_lane(trade)
+        return lane == "paper" or (paper_test_local_execution and lane is None)
+
     def _close_via_execution(trade, exit_price: float, pnl_pct: float, close_reason: str | None = None) -> bool:
         # LANE-1: a paper-typed row must NEVER receive a real exchange close, even when
         # the STRATEGY is live-stage (a promotion with an open paper position) — the
         # order would reject on a flat wallet or reduce an unrelated real position.
-        if paper_test_local_execution or _recorded_row_execution_lane(trade) == "paper":
+        if _local_close(trade):
             # Simulate fill recording for paper trades
             _update_trade_fill(
                 trade_id=str(trade["id"]),
@@ -4950,7 +5056,7 @@ def manage_positions(
         size: float,
         stop_loss: float | None,
         take_profit: float | None,
-    ) -> tuple[bool, str | None]:
+    ) -> tuple[tuple[float, float] | None, str | None]:
         if paper_test_local_execution:
             # Record the simulated fill for paper trades. Must use fill_kind="entry"
             # (the kind _update_trade_fill actually handles); "open" hit the silent
@@ -4963,7 +5069,7 @@ def manage_positions(
                 fill_kind="entry",
                 signal_price=price,
             )
-            return True, None
+            return (price, size), None
         try:
             result = _execute_direct(
                 action="open",
@@ -4976,19 +5082,24 @@ def manage_positions(
                 stop_loss=stop_loss,
                 take_profit=take_profit,
                 leverage=p.get("leverage", 1.0),
+                **({"testnet_only": True} if execution_type in ("paper", "paper_challenger") else {}),
             )
-            if isinstance(result, dict) and result.get("fill_persistence_failed"):
-                return False, _CONFIRMED_FILL_PERSISTENCE_ERROR
-            return True, None
-        except Exception as e:
-            log.error("Direct open failed for %s %s: %s", strat_id, trade_asset, e)
+        except Exception as exc:
+            if execution_type == "live" and not isinstance(exc, LiveOpenRefused):
+                reason = f"Entry response unavailable ({type(exc).__name__}). Wait for reconciliation."
+                return confirm_live_entry(trade_id, error=reason), reason
             _report_execution_failure(
-                strategy_id=strat_id,
-                action="open",
-                trade_id=trade_id,
-                reason=str(e),
+                strategy_id=strat_id, action="open", trade_id=trade_id, reason=str(exc),
             )
-            return False, str(e)
+            if execution_type == "live":
+                raise
+            return None, str(exc)
+        if execution_type == "live":
+            receipt = confirm_live_entry(trade_id)
+            return receipt, None if receipt else "Entry fill unconfirmed. Wait for reconciliation."
+        if isinstance(result, dict) and result.get("fill_persistence_failed"):
+            return None, _CONFIRMED_FILL_PERSISTENCE_ERROR
+        return (price, size), None
 
     # Check exits
     for trade in open_trades:
@@ -5004,6 +5115,15 @@ def manage_positions(
         if _trade_pending_close_reconcile(trade) or _close_held_for_reconcile(trade):
             strategy_diag["execution_decision"] = "close_pending_reconcile"
             actions.append(f"PENDING close {trade['asset']} reconcile")
+            continue
+
+        if (paper_test_local_execution and _recorded_row_execution_lane(trade) == "live"
+                and (forced_test_signal or mode != "live")):
+            # Never simulate a wallet exit, or act on synthetic test signals.
+            # Genuine exits for an authorized live position remain available.
+            strategy_diag["execution_decision"] = "manage_existing_only"
+            strategy_diag["blocked_reason"] = "Real position held. Use the live desk to reconcile or close it."
+            actions.append(f"HELD {trade['asset']} — real position during paper simulation")
             continue
 
         exit_price = signal.get("price")
@@ -5093,13 +5213,15 @@ def manage_positions(
 
         try:
             _close_trade_db(trade["id"], exit_price, pnl_pct, pnl_usd, close_reason=exit_reason)
-            _close_vault = _resolve_trade_vault_address(trade["id"])
-            _stop_oids = _trade_stop_oids(trade)  # M10: cancel only THIS trade's stop
-            retired_orders = (
-                _retire_trade_protection_orders(trade.get("asset"), _close_vault, stop_oids=_stop_oids)
-                if _close_vault
-                else _retire_trade_protection_orders(trade.get("asset"), stop_oids=_stop_oids)
-            )
+            retired_orders = []
+            if not _local_close(trade):
+                _close_vault = _resolve_trade_vault_address(trade["id"])
+                _stop_oids = _trade_stop_oids(trade)  # M10: cancel only THIS trade's stop
+                retired_orders = (
+                    _retire_trade_protection_orders(trade.get("asset"), _close_vault, stop_oids=_stop_oids)
+                    if _close_vault
+                    else _retire_trade_protection_orders(trade.get("asset"), stop_oids=_stop_oids)
+                )
             if retired_orders:
                 _update_trade_signal_data(
                     str(trade["id"]),
@@ -5237,7 +5359,7 @@ def manage_positions(
             strat.get("stage") or strat.get("status") or "quick_screen",
             fallback="quick_screen",
         )
-        if strat_stage in {"deployed", "ceo_review", "review"}:
+        if strat_stage == "deployed":
             strat_stage = "live_graduated"
         execution_type = "paper_challenger" if strat_stage == "paper" else "live"
 
@@ -5391,6 +5513,8 @@ def manage_positions(
                 log.info("[%s] Size reduced: %.1f%% -> %.1f%% | %s",
                          strat_id, risk_pct * 100, alloc_risk * 100, reason)
             signal_data = {k: v for k, v in signal.items() if k not in ("entry_signal", "exit_signal")}
+            if forced_test_signal or strat.get("paper_test_simulation") or paper_test_bypass_gates:
+                signal_data["paper_test_simulation"] = True
             signal_data["runtime_diagnostics"] = {
                 "runtime_source": strategy_diag["runtime_source"],
                 "runtime_type": strategy_diag["runtime_type"],
@@ -5816,25 +5940,35 @@ def manage_positions(
                 if diagnostics is not None:
                     diagnostics[strat_id] = strategy_diag
                 return actions
-            register(
-                trade_id, strat["asset"], direction, strat_id, alloc_risk, price,
-                execution_type=execution_type, **_open_extra,
-            )
+            try:
+                register(
+                    trade_id, strat["asset"], direction, strat_id, alloc_risk, price,
+                    execution_type=execution_type, **_open_extra,
+                )
+            except Exception:
+                reason = "Risk registration failed. Check Diagnostics before retrying."
+                _fail_unfilled_open_trade(trade_id, reason)
+                strategy_diag.update(execution_decision="blocked", blocked_reason=reason)
+                actions.append(f"BLOCKED {strat['asset']} — {reason}")
+                if diagnostics is not None:
+                    diagnostics[strat_id] = strategy_diag
+                return actions
 
-            opened_ok, open_error = _open_via_execution(
-                trade_id,
-                strat["asset"],
-                price,
-                size,
-                stop_loss,
-                take_profit,
-            )
+            try:
+                receipt, open_error = _open_via_execution(
+                    trade_id, strat["asset"], price, size, stop_loss, take_profit,
+                )
+            except LiveOpenRefused as exc:
+                strategy_diag.update(execution_decision="blocked", blocked_reason=str(exc))
+                actions.append(f"BLOCKED {strat['asset']} — {exc}")
+                if diagnostics is not None:
+                    diagnostics[strat_id] = strategy_diag
+                return actions
             _remember_entry_signal(
-                strat_id,
-                entry_fingerprint,
-                "opened" if opened_ok else "pending_open_reconcile",
+                strat_id, entry_fingerprint, "opened" if receipt else "pending_open_reconcile",
             )
-            if opened_ok:
+            if receipt:
+                price, size = receipt
                 strategy_diag["execution_decision"] = "opened"
                 log.info("[%s] OPENED %s %s @ $%.2f | size=%s | risk=$%.2f [%s]",
                          strat_id, direction_label, strat["asset"], price, size, risk_usd, mode_label)
@@ -5872,23 +6006,20 @@ def manage_positions(
             else:
                 strategy_diag["execution_decision"] = "pending_open_reconcile"
                 strategy_diag["last_runtime_error"] = str(open_error or "open execution failed")
-                _update_trade_signal_data(
-                    trade_id,
-                    {
-                        "pending_open_reconcile": True,
-                        "pending_open_reconcile_at": get_now().isoformat(),
-                        "open_execution_failure_reason": open_error,
-                        "entry_finalization_state": "reconcile_required",
-                    },
-                )
-                # M2: free the risk slot immediately so a failed open doesn't
-                # block same-asset reopen for the whole reconcile grace window.
-                # The trades row stays OPEN (for exchange-verify adoption if the
-                # order actually filled); _rebuild_portfolio_positions skips
-                # re-adding this position while it's pending_open_reconcile
-                # without an exchange order id, so the release is durable.
-                if open_error != _CONFIRMED_FILL_PERSISTENCE_ERROR:
-                    release(str(trade_id))
+                # The live receipt check has already reserved unresolved risk
+                # atomically. A later write here could overwrite a reconciled fill.
+                if execution_type != "live":
+                    _update_trade_signal_data(
+                        trade_id,
+                        {
+                            "pending_open_reconcile": True,
+                            "pending_open_reconcile_at": get_now().isoformat(),
+                            "open_execution_failure_reason": open_error,
+                            "entry_finalization_state": "reconcile_required",
+                        },
+                    )
+                    if open_error != _CONFIRMED_FILL_PERSISTENCE_ERROR:
+                        release(str(trade_id))
                 log.warning(
                     "[%s] OPEN execution failed; keeping local trade %s open pending reconcile",
                     strat_id,
@@ -5975,10 +6106,17 @@ def _load_deployed_strategies() -> dict:
         try:
             conn = stack.enter_context(get_db())
             rows = conn.execute(
-                "SELECT * FROM strategies "
-                "WHERE LOWER(COALESCE(stage, '')) LIKE 'paper%' "
-                "OR LOWER(COALESCE(stage, '')) LIKE 'live%' "
-                "OR LOWER(COALESCE(stage, '')) LIKE 'deploy%' "
+                """
+                SELECT s.*, held.sid IS NOT NULL AS has_open_live
+                FROM strategies s LEFT JOIN (
+                    SELECT DISTINCT COALESCE(NULLIF(strategy_id, ''), strategy) AS sid FROM trades
+                    WHERE status='OPEN' AND COALESCE(source, '') NOT LIKE 'bot:%'
+                      AND LOWER(COALESCE(execution_type,'live')) NOT IN ('paper','paper_challenger','simulation')
+                ) held ON held.sid=s.id
+                WHERE LOWER(TRIM(s.stage)) LIKE 'paper%'
+                   OR LOWER(TRIM(s.stage)) IN ('live','live_graduated','deployed')
+                   OR held.sid IS NOT NULL
+                """
             ).fetchall()
         except Exception as e:
             # DB fetch failed entirely — there's nothing to scan. Log at error
@@ -6018,6 +6156,7 @@ def _resolve_deployed_strategies(rows: list[sqlite3.Row], conn: sqlite3.Connecti
 
             stype = str(row.get("type") or "").strip()
             raw_stage = _normalize_strategy_stage(row.get("stage") or row.get("status") or "")
+            exits_only = bool(row.get("has_open_live")) and raw_stage not in {"live_graduated", "deployed"}
             diagnostic = {
                 "strategy_id": sid,
                 "family_type": resolve_strategy_family(stype),
@@ -6132,7 +6271,7 @@ def _resolve_deployed_strategies(rows: list[sqlite3.Row], conn: sqlite3.Connecti
             #         log.warning("Skipping market pot gate for %s: %s", sid, exc)
 
             certified_for_paper = certification.certified
-            if raw_stage == "paper" and not certified_for_paper:
+            if raw_stage == "paper" and not certified_for_paper and not exits_only:
                 blocked_reason = (
                     certification.primary_blocking_reason()
                     or "paper strategy is outside the certified subset"
@@ -6151,7 +6290,12 @@ def _resolve_deployed_strategies(rows: list[sqlite3.Row], conn: sqlite3.Connecti
 
             execution_contract, binding_error = execution_binding(row, read_conn=conn)
             identity_error = identity_error or binding_error
+            if exits_only:
+                # Both dispatch paths check this before a new entry. Never
+                # promote a row simply to keep its existing position managed.
+                identity_error = "Live exits only. Reconcile the existing position and revalidate before new entries."
             merged[sid] = {
+                "manage_live_exits_only": exits_only,
                 "name": row.get("name", sid),
                 "asset": asset,
                 "symbol": row.get("symbol"),
@@ -6700,7 +6844,7 @@ def _is_kernel_paper_strategy(strat: dict) -> bool:
     """Kernel paper execution applies to PAPER-stage strategies only; live keeps the
     legacy path until the live-consistency phase."""
     stage = str(strat.get("stage") or strat.get("status") or "").strip().lower()
-    return stage in ("paper", "paper_trading")
+    return stage in ("paper", "paper_trading") and not strat.get("manage_live_exits_only")
 
 
 def _resolve_kernel_trade_mode(strat: dict, strategy_instance) -> str:
@@ -6880,6 +7024,8 @@ def _kernel_open_paper_trade(strat_id: str, strat: dict, action, *, sizing_equit
             "leverage": leverage, "mirror_sized": True,
         },
     }
+    if strat.get("paper_test_simulation"):
+        signal_data["paper_test_simulation"] = True
     if strat.get("container_coins"):
         # One leg of a multi-coin container: sized on this share of the strategy's
         # equity, which the gates use to pool its record per day (forven.multi_coin).
@@ -7724,7 +7870,7 @@ def _kernel_row_dispatch(action, is_live: bool) -> str:
 
 def _is_live_kernel_stage(strat: dict) -> bool:
     stage = str(strat.get("stage") or strat.get("status") or "").strip().lower()
-    return stage in ("live", "live_graduated", "deployed")
+    return stage in ("live", "live_graduated", "deployed") or bool(strat.get("manage_live_exits_only"))
 
 
 def _kernel_open_live_trade(strat_id: str, strat: dict, action, *, sizing_equity: float, leverage: float,
@@ -7740,6 +7886,13 @@ def _kernel_open_live_trade(strat_id: str, strat: dict, action, *, sizing_equity
     from forven.strategies import sizing as _sizing
 
     asset = str(strat.get("asset") or "")
+    stage = str(strat.get("stage") or strat.get("status") or "").strip().lower()
+    if strat.get("manage_live_exits_only") or (stage and stage not in {"live", "deployed", "live_graduated"}):
+        return f"BLOCKED {asset} open — live admission required. Existing exits stay available."
+    if strat.get("execution_identity_error"):
+        return f"BLOCKED {asset} open — {strat['execution_identity_error']}"
+    if _paper_test_local_execution_for(strat):
+        return f"BLOCKED {asset} open — a simulation cannot place a live order."
     direction = action.direction
     pos, kernel_entry_price, _late = _kernel_entry_geometry(strat, action, current_price)
     ref_price = _coerce_positive_float(pos.get("entry_price"))
@@ -7751,8 +7904,10 @@ def _kernel_open_live_trade(strat_id: str, strat: dict, action, *, sizing_equity
     # move the strategy back to paper once (forven.live_liquidity).
     from forven import live_liquidity as _live_liq
 
-    _vol = _live_liq.volume_floor(asset)
-    if _vol is not None and not _vol["ok"]:
+    _vol = _live_liq.volume_floor(asset, include_pending=True)
+    if _vol is not None and _vol["ok"] is None:
+        return f"BLOCKED {asset} live — 24h volume unavailable. Check public market data and retry."
+    if _vol is not None and _vol["ok"] is False:
         _thin = _live_liq.handle_thin_coin(strat_id, asset, _vol)
         log.warning("[%s] %s", strat_id, _thin)
         return _thin
@@ -7787,12 +7942,11 @@ def _kernel_open_live_trade(strat_id: str, strat: dict, action, *, sizing_equity
     except Exception:  # noqa: BLE001 — provenance only; never block an order on it
         _live_slice_meta = None
 
-    books_on = False
     try:
         books_on = books.books_enabled()
+        open_book, book_skip_reason = (books.resolve_open_book(direction) if books_on else (None, None))
     except Exception:
-        books_on = False
-    open_book, book_skip_reason = (books.resolve_open_book(direction) if books_on else (None, None))
+        return f"BLOCKED {asset} live — account routing unavailable. Check the direction books."
     if books_on:
         if open_book is None:
             log.warning("[%s] LONG-ONLY: skipping %s live short — %s", strat_id, asset, book_skip_reason)
@@ -8082,6 +8236,7 @@ def _kernel_open_live_trade(strat_id: str, strat: dict, action, *, sizing_equity
         "kernel_trail_pct": float(kernel_trail_pct) if kernel_trail_pct else None,
         "kernel_regime": pos.get("regime"),
         "direction": direction, "source": "scanner.kernel.live",
+        "entry_finalization_state": "order_pending",
         "expected_entry_price": pos.get("expected_entry_price") if getattr(action, "pending", False) else kernel_entry_price,
         "entry_reference_unavailable": bool(getattr(action, "pending", False) and pos.get("expected_entry_price") is None),
         "pending_entry": bool(getattr(action, "pending", False)),
@@ -8107,21 +8262,26 @@ def _kernel_open_live_trade(strat_id: str, strat: dict, action, *, sizing_equity
     try:
         register(trade_id, asset, direction, strat_id, risk_pct, ref_price, execution_type="live", **_open_extra)
     except Exception:
-        pass
-    # LIVE-1 / DIRECTION-BOOKS-2: a failed real open must NOT leave a phantom OPEN
-    # trade holding a risk slot (and later book a fabricated CLOSE). Wrap the
-    # exchange call and, on failure, hand it to _report_execution_failure — which
-    # self-heals the unfilled OPEN (marks it FAILED, frees the slot) and alerts the
-    # operator — mirroring the legacy _open_via_execution path.
+        reason = "risk registration failed. Check Diagnostics before retrying."
+        _fail_unfilled_open_trade(trade_id, reason)
+        return f"BLOCKED {asset} live — {reason}"
+    failure = None
     try:
         _execute_direct("open", trade_id, strat_id, asset, direction, units, ref_price,
                         stop_loss=stop_price, take_profit=target_price, leverage=float(leverage))
-    except Exception as exc:
-        log.error("[%s] live kernel open failed for %s trade=%s: %s", strat_id, asset, trade_id, exc)
+    except LiveOpenRefused as exc:
         _report_execution_failure(strat_id, "open", trade_id, str(exc))
         return f"LIVE-KERNEL-OPEN {asset} FAILED — {exc}"
+    except Exception as exc:
+        failure = f"Entry response unavailable ({type(exc).__name__}). Wait for reconciliation."
+        log.warning("[%s] live entry %s: %s", strat_id, trade_id, failure)
+
+    confirmed = confirm_live_entry(trade_id, error=failure)
+    if confirmed is None:
+        return f"LIVE-KERNEL-OPEN {asset} pending reconciliation — verify entry {trade_id} before retrying"
+    _, filled_units = confirmed
     _book_tag = f" [{open_book}]" if open_book and open_book != books.MAIN_BOOK else ""
-    return f"LIVE-KERNEL-OPEN {asset} {direction} x{units}{_book_tag}"
+    return f"LIVE-KERNEL-OPEN {asset} {direction} x{filled_units}{_book_tag}"
 
 
 def _kernel_close_live_trade(
@@ -8297,7 +8457,7 @@ def _resolve_kernel_strategy_instance(
 # closed bars and its settings, so the same key gives the same result; what
 # depends on the live mark (fills, stops, refreshes) still runs every scan.
 # Live strategies always walk fresh. The TTL bounds staleness from anything the
-# key can't see (an edited strategy file, a corrected candle).
+# key cannot see, such as newly downloaded supplementary data.
 #
 # The TTL is at least one bar of the strategy's timeframe. A flat hour made every
 # 4h strategy walk twice per bar: once at the close and again when the hour ran
@@ -8305,7 +8465,8 @@ def _resolve_kernel_strategy_instance(
 # expired together and the execution scan ran past its limit on a chain of
 # passes ~65 minutes apart after every 4h close (2026-11-05: 15 a day). A new
 # bar changes the key anyway, so staleness stays bounded by one bar.
-_KERNEL_WALK_CACHE: dict[tuple, tuple[float, "pd.DataFrame", object]] = {}
+_KERNEL_WALK_CACHE_MAX_ENTRIES = 1024
+_KERNEL_WALK_CACHE: OrderedDict[tuple, tuple[float, tuple, pd.DataFrame, object]] = OrderedDict()
 _KERNEL_WALK_CACHE_LOCK = threading.Lock()
 _KERNEL_WALK_CACHE_TTL_SECONDS = 3600.0
 # Lookups since start, read as a per-scan delta in the scan timings log line.
@@ -8324,21 +8485,23 @@ def _kernel_walk_cache_stats() -> dict[str, int]:
 
 def _kernel_walk_cache_key(
     strat_id: str, strat: dict, contract: dict, params: dict, asset: str, timeframe: str,
-    closed_frame: "pd.DataFrame",
+    closed_frame: "pd.DataFrame", *, leverage: float | None = None, assumptions: dict | None = None,
 ) -> tuple | None:
     if closed_frame is None or closed_frame.empty:
         return None
     try:
-        last = closed_frame.iloc[-1]
-        bars = (
-            str(closed_frame.index[0]), str(closed_frame.index[-1]), len(closed_frame),
-            tuple(float(last[col]) for col in ("open", "high", "low", "close", "volume") if col in last),
-        )
+        if leverage is None:
+            from forven.strategies.backtest import resolve_leverage
+
+            leverage = float(contract["leverage"]) if contract else resolve_leverage(params)
+        bars = _scan_frame_signature(closed_frame)
         inputs = json.dumps(
             {
-                "params": params, "contract": contract, "assumptions": _kernel_execution_assumptions(strat),
+                "params": params, "contract": contract, "assumptions": assumptions or _kernel_execution_assumptions(strat),
                 "type": strat.get("runtime_type") or strat.get("type"), "symbol": strat.get("symbol"),
-                "trade_mode": strat.get("trade_mode"), "settings_leverage": strat.get("leverage"),
+                "trade_mode": strat.get("trade_mode"), "resolved_leverage": leverage,
+                "per_bar_kernel_adapter": _scanner_bool_setting("per_bar_kernel_adapter", True),
+                "identity_error": strat.get("execution_identity_error"),
             },
             sort_keys=True, default=str,
         )
@@ -8347,34 +8510,53 @@ def _kernel_walk_cache_key(
     return (strat_id, asset.upper(), timeframe, bars, inputs)
 
 
+_SCALAR_TRADE_TYPES = frozenset((type(None), str, int, float, bool))
+
+
+def _copy_walk_result(result: object) -> object:
+    """Copy mutable positions, orders and trades without recursively visiting every scalar."""
+    # Realized kernel trade dictionaries normally contain only scalar values.
+    # Seed deepcopy's memo with those safe copies. Nested or custom payloads
+    # still use its ordinary recursive copy and preserve reference sharing.
+    memo = {
+        id(trade): trade.copy()
+        for trade in getattr(result, "closed_trades", ()) or ()
+        if type(trade) is dict and all(type(v) in _SCALAR_TRADE_TYPES for v in trade.values())
+    }
+    return copy.deepcopy(result, memo)
+
+
 def _kernel_walk_cache_get(key: tuple | None) -> tuple["pd.DataFrame", object] | None:
     if key is None:
         return None
+    leg = key[:3]
     with _KERNEL_WALK_CACHE_LOCK:
-        hit = _KERNEL_WALK_CACHE.get(key)
-        if hit is None:
+        hit = _KERNEL_WALK_CACHE.get(leg)
+        if hit is None or hit[1] != key[3:]:
             _KERNEL_WALK_CACHE_STATS["miss"] += 1
-        elif (time.monotonic() - hit[0]) > _kernel_walk_cache_ttl(key[2]):
+            return None
+        if (time.monotonic() - hit[0]) > _kernel_walk_cache_ttl(key[2]):
+            del _KERNEL_WALK_CACHE[leg]
             _KERNEL_WALK_CACHE_STATS["expired"] += 1
-            hit = None
-        else:
-            _KERNEL_WALK_CACHE_STATS["hit"] += 1
-    if hit is None:
-        return None
-    # Callers mutate the result (pending entries, funding on closed trades): hand out copies.
-    return hit[1].copy(), copy.deepcopy(hit[2])
+            return None
+        _KERNEL_WALK_CACHE.move_to_end(leg)
+        _KERNEL_WALK_CACHE_STATS["hit"] += 1
+    # Callers mutate pending entries and closed trades. Keep the snapshot private.
+    return hit[2].copy(), _copy_walk_result(hit[3])
 
 
 def _kernel_walk_cache_put(key: tuple | None, df: "pd.DataFrame", res: object) -> None:
     if key is None or res is None:
         return
-    now = time.monotonic()
-    entry = (now, df.copy(), copy.deepcopy(res))
+    leg = key[:3]
+    entry = (time.monotonic(), key[3:], df.copy(), _copy_walk_result(res))
     with _KERNEL_WALK_CACHE_LOCK:
-        # One entry per strategy leg: a new bar replaces the previous walk.
-        for stale in [k for k in _KERNEL_WALK_CACHE if k[:3] == key[:3] and k != key]:
-            del _KERNEL_WALK_CACHE[stale]
-        _KERNEL_WALK_CACHE[key] = entry
+        # Replacing a leg is constant-time, independent of the number of other
+        # strategies. Retired legs cannot accumulate without bound.
+        _KERNEL_WALK_CACHE[leg] = entry
+        _KERNEL_WALK_CACHE.move_to_end(leg)
+        if len(_KERNEL_WALK_CACHE) > _KERNEL_WALK_CACHE_MAX_ENTRIES:
+            _KERNEL_WALK_CACHE.popitem(last=False)
 
 
 def manage_positions_via_kernel(strat_id: str, strat: dict, *, account_equity=None, execution_type: str = "paper", diagnostics=None) -> list[str] | None:
@@ -8397,8 +8579,27 @@ def manage_positions_via_kernel(strat_id: str, strat: dict, *, account_equity=No
             }
         return KERNEL_SKIP_SCAN
 
-    p = dict(strat.get("params") or {})
-    contract = strat.get("execution_contract") or {}
+    try:
+        p = dict(strat.get("params") or {})
+        contract = strat.get("execution_contract") or {}
+        # Use the same resolved inputs for both the cache key and the walk.
+        # In particular the operator default applies to undeclared leverage.
+        leverage = float(contract["leverage"]) if contract else _bt.resolve_leverage(p)
+        assumptions = _kernel_execution_assumptions(strat)
+        fee_bps = float(assumptions["fee_bps"])
+        slippage_bps = float(assumptions["slippage_bps"])
+        initial_capital = float(contract.get("initial_capital", _PAPER_SANDBOX_INITIAL_CAPITAL))
+        KERNEL_WARMUP = int(contract.get("warmup", EXECUTION_WARMUP))
+        if (
+            not all(math.isfinite(value) for value in (leverage, fee_bps, slippage_bps, initial_capital))
+            or leverage <= 0 or initial_capital <= 0 or fee_bps < 0 or slippage_bps < 0 or KERNEL_WARMUP < 0
+            or not isinstance(contract.get("params", p), dict)
+        ):
+            raise ValueError("invalid execution inputs")
+    except (ValueError, TypeError, OverflowError, AttributeError, KeyError):
+        return _skip(
+            "Invalid execution contract. Check the parameters, leverage and costs, then rerun the confirmation backtest."
+        )
     asset = str(strat.get("asset") or "").strip()
     if not asset:
         return _skip("no asset on strategy")
@@ -8414,6 +8615,7 @@ def manage_positions_via_kernel(strat_id: str, strat: dict, *, account_equity=No
             walk_cache_key = _kernel_walk_cache_key(
                 strat_id, strat, contract, p, asset, timeframe,
                 _trim_unclosed_latest_candle(reference_frame, timeframe),
+                leverage=leverage, assumptions=assumptions,
             )
             cached_walk = _kernel_walk_cache_get(walk_cache_key)
         if cached_walk is not None:
@@ -8441,28 +8643,14 @@ def manage_positions_via_kernel(strat_id: str, strat: dict, *, account_equity=No
                 "could not resolve strategy instance" + (f" ({resolve_error})" if resolve_error else "")
             )
 
-    # Resolve via the shared engine default so the kernel paper run matches the
-    # confirmation backtest's leverage (operator default_leverage when undeclared).
-    leverage = float(contract["leverage"]) if contract else _bt.resolve_leverage(p)
-    # Source fees/slippage from the SAME backtest settings the confirmation backtest
-    # uses (not risk_fee_bps), so the kernel's round_trip_drag — and therefore net
-    # pnl_pct — matches the validated backtest exactly.
-    assumptions = _kernel_execution_assumptions(strat)
-    fee_bps = float(assumptions["fee_bps"])
-    slippage_bps = float(assumptions["slippage_bps"])
     p = dict(contract.get("params", p))
     ec = contract.get("execution_controls") or _bt.execution_controls_from_params(p) or None
-    # Sizing initial_capital MUST equal the confirmation backtest's (10k, since its
-    # body.initial_capital is None). Reading execution_profile.initial_capital here
-    # would diverge 'fixed'-mode sizing from the validated backtest.
-    initial_capital = float(contract.get("initial_capital", _PAPER_SANDBOX_INITIAL_CAPITAL))
     strategy_type = str(strat.get("runtime_type") or strat.get("type") or "").strip() or None
 
     # The kernel's simulate() skips the first KERNEL_WARMUP+1 bars, so the EARLIEST
     # entry it can reproduce is df.index[KERNEL_WARMUP+1]. The orphan-close guard below
     # must use that as window_start — using df.index[0] would treat a still-valid open
     # whose entry fell in the warmup band as an orphan and converge-close it.
-    KERNEL_WARMUP = int(contract.get("warmup", EXECUTION_WARMUP))
     # Fund the kernel walk IN-LINE (same opt-in the backtest uses) so paper's kelly
     # sizing evidence (res.closed_gross) is funding-aware — matching the backtest's
     # funding-aware Kelly instead of learning price-only returns. Each kernel-funded
@@ -8535,14 +8723,16 @@ def manage_positions_via_kernel(strat_id: str, strat: dict, *, account_equity=No
     _part_started = _add_item_part("kernel_walk", _part_started)
 
     is_live = str(execution_type).strip().lower() == "live"
-    # Honor the paper-test "no real orders" contract the legacy path enforces: a
-    # live-typed strategy running under paper-test LOCAL execution must record a
-    # SIMULATED fill (paper appliers), never place a real Hyperliquid order. Without
-    # this, flipping live_kernel_execution ON would route such a strategy to the real
-    # _kernel_open_live_trade path. Downgrade to the paper path (sim fills, paper
-    # sizing) exactly as _open_via_execution/_close_via_execution do.
     if is_live and _paper_test_local_execution_for(strat):
-        is_live = False
+        from forven.config import get_execution_mode
+
+        # Synthetic entries are local only. Keep genuine exits and protection
+        # on their original wallet if the operator still permits live execution.
+        has_live = any(_recorded_row_execution_lane(row) == "live" for row in _get_open_trades(strat_id))
+        is_live = has_live and get_execution_mode() == "live"
+        strat = {**strat, "paper_test_simulation": True}
+        if has_live:
+            strat["manage_live_exits_only"] = True
     # LIVE sizes off REAL equity only; if unavailable, OPENs fail closed below
     # (never size real money off the _ACCOUNT_FALLBACK constant), but close/refresh
     # actions still run so a live position can always be managed/exited.
@@ -8665,7 +8855,7 @@ def manage_positions_via_kernel(strat_id: str, strat: dict, *, account_equity=No
         actions_plan = [a for a in actions_plan if a.kind != "orphan_close"]
     # A paused container leg (its strategy trades live on the home coin) only
     # exits what it already holds: no new or backfilled trades on this coin.
-    if strat.get("paper_exits_only"):
+    if strat.get("paper_exits_only") or strat.get("manage_live_exits_only"):
         actions_plan = [a for a in actions_plan if a.recorded is not None]
     open_applier = _kernel_open_live_trade if is_live else _kernel_open_paper_trade
     label = "live" if is_live else "paper"
@@ -9350,6 +9540,11 @@ def _force_high_activity_signals(signal_rows: list[dict]) -> list[dict]:
 
         signal = dict(item.get("signal") or {})
         open_trades = _get_open_trades(strat_id)
+        strategy = {**(item.get("strategy") or {}), "paper_test_simulation": True}
+        if any(_recorded_row_execution_lane(row) == "live" for row in open_trades):
+            # Leave real exit signals intact. Never manufacture a live exit.
+            forced_rows.append({**item, "strategy": strategy, "signal": signal})
+            continue
         has_open_trade = len(open_trades) > 0
 
         price = _coerce_positive_float(signal.get("price"))
@@ -9373,7 +9568,7 @@ def _force_high_activity_signals(signal_rows: list[dict]) -> list[dict]:
         forced_rows.append(
             {
                 "strategy_id": strat_id,
-                "strategy": item.get("strategy") or {},
+                "strategy": strategy,
                 "signal": signal,
             }
         )
@@ -9560,6 +9755,25 @@ def _apply_execution_actions(
     return all_actions
 
 
+def _confirmed_flat_entry_hold(item: dict, before: dict | None) -> str | None:
+    """Avoid a historical replay only when it cannot manage or open anything."""
+    strat = item.get("strategy") or {}
+    sid = str(item.get("strategy_id") or "")
+    reason = strat.get("execution_identity_error")
+    if (
+        not sid or not reason or not strat.get("from_db") or strat.get("manage_live_exits_only")
+        or before is None or any(r.get("status") not in {"FAILED", "CLOSED"} for r in before.values())
+    ):
+        return None
+    # The audit snapshot is best effort and intentionally excludes legacy
+    # empty IDs. Recheck all coins and both lanes with the exit reader. If the
+    # ledger is busy we still have to attempt normal management.
+    try:
+        return None if _get_open_trades(sid) else str(reason)
+    except (sqlite3.Error, OSError):
+        return None
+
+
 def _apply_execution_action_item(
     item: dict, account_equity: float, diagnostics_out: dict[str, dict] | None,
     part_seconds: dict[str, float] | None = None,
@@ -9571,7 +9785,14 @@ def _apply_execution_action_item(
     marks = [time.monotonic()]
     before = trade_snapshot(sid)
     marks.append(time.monotonic())
-    actions = _dispatch_execution_action_item(item, account_equity, diagnostics)
+    hold = _confirmed_flat_entry_hold(item, before)
+    if hold:
+        diagnostics[sid] = {
+            "strategy_id": sid, "execution_decision": "manage_existing_only", "blocked_reason": hold,
+        }
+        actions = []
+    else:
+        actions = _dispatch_execution_action_item(item, account_equity, diagnostics)
     marks.append(time.monotonic())
     actions = [*actions, *_manage_paused_paper_legs(sid, item.get("strategy"), account_equity, diagnostics)]
     marks.append(time.monotonic())
@@ -9874,7 +10095,7 @@ def _open_position_strategy_ids() -> set[str]:
     try:
         with get_db() as conn:
             rows = conn.execute(
-                "SELECT DISTINCT COALESCE(strategy_id, strategy) AS sid FROM trades WHERE status = 'OPEN'"
+                "SELECT DISTINCT COALESCE(NULLIF(strategy_id, ''), strategy) AS sid FROM trades WHERE status = 'OPEN'"
             ).fetchall()
         return {str(r["sid"]) for r in rows if r["sid"]}
     except Exception as exc:
@@ -9929,6 +10150,10 @@ def _run_scan_impl(*, execute_positions: bool = True, time_budget_seconds: float
     _step("load_strategies")
     relaxed_trade_filters = _scanner_bool_setting("relaxed_trade_filters_enabled", False)
     paper_test_mode = _paper_test_mode_enabled()
+    if paper_test_mode:
+        active_strategies = {
+            sid: {**strat, "paper_test_simulation": True} for sid, strat in active_strategies.items()
+        }
     paper_test_bypass_gates = _paper_test_bypass_gates_enabled()
     paper_test_high_activity = _paper_test_high_activity_enabled()
     paper_stage_local_execution_only = _paper_stage_local_execution_only_enabled()
@@ -10255,6 +10480,7 @@ def sweep_pending_close_reconcile() -> dict:
     3. If still open: retry close.
     4. Record reconciliation outcome telemetry.
     """
+    from forven import live_netting as _netting
     from forven.db import get_db, log_activity, kv_set
     from forven.trade_state import (
         _coerce_optional_float,
@@ -10296,23 +10522,12 @@ def sweep_pending_close_reconcile() -> dict:
                 payload = get_positions(
                     testnet=testnet, **({"account_address": vault} if vault else {})
                 )
-                raw = payload.get("positions") if isinstance(payload, dict) else payload
-                by_asset: dict[str, float] = {}
-                for item in (raw if isinstance(raw, list) else []):
-                    if not isinstance(item, dict):
-                        continue
-                    pos = item.get("position", item)
-                    if not isinstance(pos, dict):
-                        continue
-                    coin = str(pos.get("coin") or pos.get("asset") or "").strip().upper()
-                    if not coin:
-                        continue
-                    try:
-                        szi = abs(float(pos.get("szi") or pos.get("size") or 0))
-                    except (TypeError, ValueError):
-                        szi = 0.0
-                    if szi > 0:
-                        by_asset[coin] = szi
+                # Validate the complete routed wallet. A malformed position is
+                # unknown, never confirmation that this pending exit filled.
+                by_asset = {
+                    str(row["asset"]): float(row["size"])
+                    for row in _netting.verified_exchange_positions(payload)
+                }
                 snap = {"ok": True, "by_asset": by_asset}
             except Exception as exc:
                 log.warning(
@@ -10406,8 +10621,6 @@ def sweep_pending_close_reconcile() -> dict:
             # still held" says nothing about ONE trade. The engine's own sweep
             # checks the coin's net position and frees a close that did not
             # happen, so this per-trade check stands aside.
-            from forven import live_netting as _netting
-
             if _netting.active_for(vault):
                 continue
             exchange_size = _exchange_open_size(asset, vault)

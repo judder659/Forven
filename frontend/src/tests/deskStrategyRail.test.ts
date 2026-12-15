@@ -63,6 +63,17 @@ function makeRow(overrides: Partial<DeskRow> = {}): DeskRow {
 	};
 }
 
+async function clickStrategyLink(link: HTMLElement) {
+	// Observe the real navigation request without asking jsdom to load a page.
+	const navigate = vi.fn((event: Event) => {
+		expect(event.defaultPrevented).toBe(false);
+		event.preventDefault();
+	});
+	link.addEventListener('click', navigate, { once: true });
+	await fireEvent.click(link);
+	expect(navigate).toHaveBeenCalledOnce();
+}
+
 describe('DeskStrategyRail strategy container links', () => {
 	afterEach(() => cleanup());
 
@@ -82,7 +93,7 @@ describe('DeskStrategyRail strategy container links', () => {
 		expect(link.textContent?.trim()).toBe('S20451');
 		expect(link.getAttribute('href')).toBe('/lab/strategy/S20451?returnTo=%2Fpaper-trades');
 
-		await fireEvent.click(link);
+		await clickStrategyLink(link);
 		expect(onSelect).not.toHaveBeenCalled();
 
 		await fireEvent.click(screen.getByTestId('desk-rail-item'));
@@ -103,7 +114,7 @@ describe('DeskStrategyRail strategy container links', () => {
 		const link = screen.getByTestId('desk-rail-strategy-link');
 		expect(link.getAttribute('href')).toBe('/lab/strategy/S20451?returnTo=%2Flive-trades');
 
-		await fireEvent.click(link);
+		await clickStrategyLink(link);
 		expect(onSelect).not.toHaveBeenCalled();
 	});
 
@@ -133,7 +144,7 @@ describe('DeskStrategyRail strategy container links', () => {
 		const link = screen.getByTestId('desk-rail-strategy-link');
 		expect(link.getAttribute('href')).toBe('/lab/strategy/S20451?returnTo=%2Fpaper-trades');
 
-		await fireEvent.click(link);
+		await clickStrategyLink(link);
 		expect(onSelectArchived).not.toHaveBeenCalled();
 	});
 });

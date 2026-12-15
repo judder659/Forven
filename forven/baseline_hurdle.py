@@ -299,7 +299,7 @@ def hurdle_thresholds(gauntlet_cfg: dict | None) -> dict[str, Any]:
     def _num(key: str, default: float) -> float:
         try:
             value = float(cfg.get(key, default))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return default
         return value if math.isfinite(value) else default
 
@@ -312,30 +312,60 @@ def hurdle_thresholds(gauntlet_cfg: dict | None) -> dict[str, Any]:
     }
 
 
-def evaluate_baseline_hurdle(block: dict | None, gauntlet_cfg: dict | None) -> dict[str, Any]:
-    """Classify a measured block: pass, fail, insufficient_evidence or error.
+def _observation(value: object) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        measured = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return measured if math.isfinite(measured) else None
 
-    Classification is stage-independent. What a failure blocks is decided per
-    stage by ``baseline_hurdle_gate_reason``.
-    """
+
+def evaluate_baseline_hurdle(block: dict | None, gauntlet_cfg: dict | None) -> dict[str, Any]:
+    """Classify the raw measurement again whenever the operator changes the hurdle."""
     thresholds = hurdle_thresholds(gauntlet_cfg)
     out = dict(block or {})
+    # A stored, short-window decision isn't a measurement. A genuine warmup
+    # shortfall, by contrast, never produced an alpha and retains its reason.
+    if out.get("status") == "insufficient_evidence" and out.get("thresholds") and "alpha_pct" in out:
+        out.pop("insufficient_reason", None)
+    out.pop("reasons", None)
+    out.pop("invalid_fields", None)
     out["thresholds"] = {k: thresholds[k] for k in ("min_alpha_pct", "min_alpha_t", "min_oos_days")}
     out["paper_mode"] = thresholds["paper_mode"]
     out["live_mode"] = thresholds["live_mode"]
     if out.get("error"):
         out["status"] = "error"
         return out
-    n_days = int(out.get("n_days") or 0)
+
+    days = _observation(out.get("n_days", 0 if "alpha_pct" not in out else None))
+    alpha_pct = _observation(out.get("alpha_pct"))
+    alpha_t = _observation(out.get("alpha_t"))
+    for key, value in (("n_days", days), ("alpha_pct", alpha_pct), ("alpha_t", alpha_t)):
+        if key in out:
+            out[key] = value
+    if days is None or days < 0 or not days.is_integer():
+        out.update(status="invalid_evidence", invalid_fields=["n_days"])
+        return out
+    n_days = int(days)
+    out["n_days"] = n_days
     if out.get("insufficient_reason") or n_days < thresholds["min_oos_days"] or "alpha_pct" not in out:
         out["status"] = "insufficient_evidence"
         out.setdefault(
             "insufficient_reason",
-            f"{n_days} out-of-sample days < {thresholds['min_oos_days']} required",
+            f"{n_days} out-of-sample days < {thresholds['min_oos_days']} required"
+            if n_days < thresholds["min_oos_days"] else "no out-of-sample alpha measured",
         )
         return out
-    alpha_pct = float(out["alpha_pct"])
-    alpha_t = float(out.get("alpha_t") or 0.0)
+    invalid = []
+    if alpha_pct is None:
+        invalid.append("alpha_pct")
+    if thresholds["min_alpha_t"] > 0 and alpha_t is None:
+        invalid.append("alpha_t")
+    if invalid:
+        out.update(status="invalid_evidence", invalid_fields=invalid)
+        return out
     reasons: list[str] = []
     if alpha_pct <= thresholds["min_alpha_pct"]:
         reasons.append(
@@ -362,9 +392,18 @@ def baseline_hurdle_gate_reason(wfa_payload: dict | None, gauntlet_cfg: dict | N
     block = wfa_payload.get("baseline_hurdle")
     if not isinstance(block, dict):
         return None
-    evaluated = evaluate_baseline_hurdle(block, gauntlet_cfg)
+    return evaluated_hurdle_reason(evaluate_baseline_hurdle(block, gauntlet_cfg), stage=stage)
+
+
+def evaluated_hurdle_reason(evaluated: dict, *, stage: str) -> str | None:
+    """Give enforced, corrupted measurements a repair path separate from merit."""
     mode = evaluated["live_mode"] if stage == "live" else evaluated["paper_mode"]
-    if mode != "enforce" or evaluated.get("status") != "fail":
+    if mode != "enforce":
         return None
     label = "Live gate" if stage == "live" else "Paper gate"
+    if evaluated.get("status") == "invalid_evidence":
+        fields = ", ".join(evaluated["invalid_fields"])
+        return f"{label}: invalid baseline evidence ({fields}). Re-run walk-forward validation."
+    if evaluated.get("status") != "fail":
+        return None
     return f"{label}: baseline hurdle failed — " + "; ".join(evaluated.get("reasons") or ["no OOS alpha"])

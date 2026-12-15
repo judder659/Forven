@@ -10,10 +10,12 @@ const isVitest = process.env.VITEST === 'true';
 
 export default defineConfig({
 	plugins: [sveltekit(), lanGuard()],
+	// Browser credentials must never reach the build or Vite's dev client.
+	envPrefix: 'VITE_API_BASE',
 	// Prepare lazy UI dependencies together before serving a page. Discovering
 	// charts or markdown dependencies later replaces chunks an open tab still needs.
 	optimizeDeps: {
-		include: ['marked', 'lightweight-charts', 'dompurify', 'mermaid', 'svelte-dnd-action']
+		include: ['marked', 'lightweight-charts', 'dompurify', 'svelte-dnd-action']
 	},
 	resolve: isVitest
 		? {
@@ -21,30 +23,22 @@ export default defineConfig({
 		}
 		: undefined,
 	build: {
-		// ECharts is intentionally bundled as a dedicated heavy chunk.
-		chunkSizeWarningLimit: 1200,
 		rollupOptions: {
-			onwarn(warning, warn) {
-				const code = typeof warning === 'string' ? '' : warning.code;
-				const message = typeof warning === 'string' ? warning : String(warning.message || '');
-				const sourceId = typeof warning === 'string' ? '' : String((warning as { id?: string }).id || '');
-				const isKnownSvelteRuntimeExportNoise =
-					code === 'MISSING_EXPORT' &&
-					sourceId.includes('@sveltejs/kit/src/runtime/client/client.js') &&
-					/(untrack|fork|settled)/.test(message);
-
-				if (isKnownSvelteRuntimeExportNoise) return;
-				warn(warning);
-			},
 			output: {
 				manualChunks(id) {
-					if (id.includes('node_modules/echarts')) return 'vendor-echarts';
 					if (id.includes('node_modules/lightweight-charts')) return 'vendor-lightweight-charts';
 				}
 			}
 		}
 	},
 	server: {
+		warmup: {
+			clientFiles: [
+				'./src/routes/+layout.svelte', './src/routes/+page.svelte',
+				'./src/routes/live-trades/+page.svelte', './src/routes/paper-trades/+page.svelte',
+				'./src/lib/components/trading/desk/TradingDesk.svelte',
+			],
+		},
 		proxy: {
 			'/api': {
 				target: backendOrigin,

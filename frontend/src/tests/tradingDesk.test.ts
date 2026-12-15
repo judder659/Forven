@@ -273,6 +273,30 @@ describe('attention', () => {
 		};
 	}
 
+	it.each(['paper', 'live'] as const)('groups engine-only entry holds on the %s desk without hiding exit or settings alerts', mode => {
+		const engine = 'Execution differs from its promotion backtest: engine changed; revalidation required';
+		const affected = Array.from({ length: 637 }, (_, i) => `S${1000 + i}`);
+		const fleet = {
+			generated_at: '', stale_after_seconds: 1800, live_bots_armed: 0, recent_fills: [],
+			realized: {} as LiveFleet['realized'], capacity: null,
+			strategies: [
+				...affected.map((id, i) => strategy({ strategy_id: id, state: i === 0 ? 'exit_blocked' : 'blocked', symbol: i === 636 ? 'XRP/USDT' : 'BTC/USDT' })),
+				strategy({ strategy_id: 'S2' }),
+			],
+		} as LiveFleet;
+		const items = buildAttention({ mode, dashboard: null, risk: null, fleet, journal: [], expectations: {},
+			sessionBlocks: { ...Object.fromEntries(affected.map(id => [id, engine])), S2: 'Execution differs from its promotion backtest: parameters changed' }, now: NOW });
+		expect(items).toHaveLength(3);
+		expect(items[0].id).toBe('exit-blocked-S1000');
+		expect(items.find(item => item.id === 'blocked-S2')?.strategyId).toBe('S2');
+		const group = items.find(item => item.id === 'engine-change');
+		expect(group?.title).toContain(`637 ${mode} strategies`);
+		expect(group?.affected?.map(row => row.strategyId)).toEqual(affected);
+		expect(group?.affected?.at(-1)?.label).toContain('XRP');
+		expect(group?.body).toContain(mode === 'live' ? 'operator' : 'paper');
+		expect(buildAttention({ mode, dashboard: null, risk: null, fleet: null, journal: [], expectations: {}, sessionBlocks: { S1: engine }, now: NOW })[0].affected).toHaveLength(1);
+	});
+
 	it('puts a stuck exit first and keeps live-only items off the paper desk', () => {
 		const fleet = {
 			generated_at: '', stale_after_seconds: 1800, live_bots_armed: 0, recent_fills: [],

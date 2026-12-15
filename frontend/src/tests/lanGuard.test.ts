@@ -4,7 +4,7 @@ import { createServer, type Server } from 'node:http';
 import { connect } from 'node:net';
 import { networkInterfaces } from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { dashboardAllowsNetwork, guardServer, isLoopbackAddress } from '../../lan-guard';
+import { dashboardAllowsNetwork, guardServer, isLoopbackAddress, lanGuard } from '../../lan-guard';
 
 describe('isLoopbackAddress', () => {
 	it('accepts IPv4, IPv6 and mapped loopback', () => {
@@ -104,5 +104,55 @@ describe('dashboard connection policy before request handling', () => {
 		expect(handled).toEqual([true, true, false, false, false]);
 		expect(warning).toHaveBeenCalledTimes(2);
 		expect(warning.mock.calls[0][0]).toContain('FORVEN_BIND_HOST');
+	});
+});
+
+describe('public Vite proxy checks', () => {
+	const env = { FORVEN_BIND_HOST: '0.0.0.0', FORVEN_API_KEY: 'fixture-api', FORVEN_OPERATOR_KEY: 'fixture-op' };
+	const target = 'http://127.0.0.1:8003';
+	const expected = { configured: true, granted: false, api_required: true, operator_required: true };
+	async function configure(values: Record<string, string>, preview = false, api = target) {
+		const plugin = lanGuard(values);
+		const config = { proxy: { '/api': { target: api } } };
+		const server = { httpServer: new EventEmitter(), config: { server: config, preview: config } };
+		const hook = preview ? plugin.configurePreviewServer : plugin.configureServer;
+		if (typeof hook !== 'function') throw new Error('Expected a server hook');
+		await (hook as (s: unknown) => unknown)(server);
+		return server;
+	}
+	afterEach(() => vi.unstubAllGlobals());
+
+	it('never probes on a local launch, even with a wildcard command line', async () => {
+		const probe = vi.fn();
+		vi.stubGlobal('fetch', probe);
+		const { httpServer } = await configure({});
+		expect(httpServer.listenerCount('connection')).toBe(1);
+		expect(probe).not.toHaveBeenCalled();
+	});
+
+	it.each([true, false])('refuses a public listener without both keys, preview=%s', async (preview) => {
+		const probe = vi.fn();
+		vi.stubGlobal('fetch', probe);
+		for (const key of ['FORVEN_API_KEY', 'FORVEN_OPERATOR_KEY']) {
+			await expect(configure({ ...env, [key]: ' ' }, preview)).rejects.toThrow(/both/);
+		}
+		expect(probe).not.toHaveBeenCalled();
+	});
+
+	it.each([{}, { ...expected, granted: true }, { ...expected, api_required: false },
+		{ ...expected, operator_required: false }, { ...expected, configured: false }])('refuses an unprotected API (%j)', async (access) => {
+		vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json(access)));
+		await expect(configure(env)).rejects.toThrow(/access/);
+	});
+
+	it('checks the exact API without sending secrets or following redirects', async () => {
+		const probe = vi.fn().mockResolvedValue(Response.json(expected));
+		vi.stubGlobal('fetch', probe);
+		await expect(configure(env, false, 'http://other.invalid:8003')).rejects.toThrow(/address/);
+		expect(probe).not.toHaveBeenCalled();
+		const { httpServer } = await configure(env, true);
+		expect(httpServer.listenerCount('connection')).toBe(0);
+		expect(probe).toHaveBeenCalledWith(target + '/api/health/access', expect.objectContaining({ redirect: 'error', credentials: 'omit' }));
+		expect(JSON.stringify(probe.mock.calls)).not.toContain('fixture-');
 	});
 });

@@ -58,6 +58,46 @@ def lake(tmp_path):
 
 
 class TestQualityGate:
+    @pytest.mark.parametrize("first_offset, count, missing", [(0, 60, 40), (40, 60, 40), (110, 10, 100)])
+    def test_historical_coverage_includes_missing_window_edges(
+        self, lake, first_offset: int, count: int, missing: int,
+    ) -> None:
+        from forven.dataeng.quality_gate import check_series_quality
+
+        start = _closed_start(400)
+        data_mod.save_parquet(_bars(start + timedelta(hours=first_offset), count), SYMBOL, TF)
+        verdict = check_series_quality(SYMBOL, TF, window_start=start, window_end=start + timedelta(hours=99))
+        assert not verdict.ok
+        assert verdict.details["expected_bars"] == 100
+        assert verdict.details["observed_bars"] == 100 - missing
+        assert verdict.details["completeness"] == (100 - missing) / 100
+        assert verdict.details["worst_gap_bars"] == missing
+        assert any(r.startswith("completeness:") for r in verdict.reasons)
+
+    def test_historical_window_counts_only_candle_opens_inside_the_bounds(self, lake) -> None:
+        from forven.dataeng.quality_gate import check_series_quality
+
+        start = _closed_start(400)
+        data_mod.save_parquet(_bars(start, 80), SYMBOL, TF)
+        verdict = check_series_quality(
+            SYMBOL, TF, window_start=start + timedelta(minutes=10), window_end=start + timedelta(hours=79, minutes=59)
+        )
+        assert verdict.ok, verdict.reasons
+        assert verdict.details["expected_bars"] == verdict.details["observed_bars"] == 79
+        reversed_range = check_series_quality(SYMBOL, TF, window_start=start + timedelta(hours=1), window_end=start)
+        assert not reversed_range.ok
+        assert any(r.startswith("window:") for r in reversed_range.reasons)
+
+    def test_historical_gap_at_end_blocks_even_when_the_percentage_rounds_high(self, lake) -> None:
+        from forven.dataeng.quality_gate import check_series_quality
+
+        start = _closed_start(2000)
+        data_mod.save_parquet(_bars(start, 988), SYMBOL, TF)
+        verdict = check_series_quality(SYMBOL, TF, window_start=start, window_end=start + timedelta(hours=999))
+        assert verdict.details["completeness"] == 0.988
+        assert not verdict.ok
+        assert any(r.startswith("max_gap:") for r in verdict.reasons)
+
     def test_clean_fresh_series_passes(self, lake):
         from forven.dataeng.quality_gate import check_series_quality
 
@@ -65,6 +105,20 @@ class TestQualityGate:
         data_mod.save_parquet(_bars(save_start, 101), SYMBOL, TF)
         verdict = check_series_quality(SYMBOL, TF, window_start=_closed_start(50))
         assert verdict.ok, verdict.reasons
+
+    def test_warmup_counts_actual_bars_not_calendar_span(self, lake) -> None:
+        from forven.dataeng.quality_gate import check_series_quality
+
+        start = _closed_start(400)
+        frame = _bars(start, 100, gap_at=24, gap_bars=14)
+        data_mod.save_parquet(frame, SYMBOL, TF)
+        verdict = check_series_quality(
+            SYMBOL, TF, window_start=start + timedelta(hours=40),
+            window_end=start + timedelta(hours=99), warmup_bars=40,
+        )
+        assert not verdict.ok
+        assert verdict.details["completeness"] == 1.0
+        assert verdict.reasons == ["warmup: 26 bars of pre-window history, 40 required"]
 
     def test_gap_inside_window_fails(self, lake):
         from forven.dataeng.quality_gate import check_series_quality

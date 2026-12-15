@@ -510,6 +510,27 @@ describe('API Client', () => {
 		});
 	});
 
+	describe('backtest report identifiers', () => {
+		it('keeps punctuation inside a single URL path segment', async () => {
+			mockFetch.mockResolvedValue({ ok: true, json: async () => ({}) });
+			const id = 'manual #4?check=1&asset=BTC';
+			await api.getResult(id);
+			await api.getResultChartContext(id);
+			await api.deleteResult(id);
+			expect(mockFetch.mock.calls.map(([url]) => url)).toEqual([
+				'/api/results/manual%20%234%3Fcheck%3D1%26asset%3DBTC',
+				'/api/results/manual%20%234%3Fcheck%3D1%26asset%3DBTC/chart-context',
+				'/api/results/manual%20%234%3Fcheck%3D1%26asset%3DBTC',
+			]);
+		});
+
+		it.each(['', ' ', '.', '..'])('rejects unusable path segments (%j) before sending a request', async id => {
+			await expect(api.getResult(id)).rejects.toThrow(/identifier/i);
+			await expect(api.deleteResult(id)).rejects.toThrow(/identifier/i);
+			expect(mockFetch).not.toHaveBeenCalled();
+		});
+	});
+
 	describe('getStrategyContainer', () => {
 		it('should fetch unified strategy container payload', async () => {
 			mockFetch.mockResolvedValueOnce({

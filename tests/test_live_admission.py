@@ -171,17 +171,21 @@ def test_forced_go_live_is_refused_on_a_coin_side_conflict(forven_db):
     assert f"{live_btc} already trades BTC long live" in (result.get("blocked_reason") or "")
 
 
-def test_forced_go_live_proceeds_without_conflicts_or_shortfall(forven_db):
+def test_forced_go_live_without_conflicts_or_shortfall_still_requires_probation(forven_db):
     _wallets(long_usd=5_000.0, short_usd=5_000.0)
     with get_db() as conn:
         live_btc = _strategy(conn, "BTC/USDT", "long_only", period=20)
         candidate = _strategy(conn, "ETH/USDT", "short_only", stage="paper", period=30)
         for sid in (live_btc, candidate):
             _traded_fraction(conn, sid, 0.5)
+        assert go_live_refusal(conn, candidate) is None
 
     result = _promote(candidate, force=True)
 
-    assert result.get("to") == "live_graduated", result
+    assert result["to"] == "paper" and result["reason_code"] == "probation_required"
+    with get_db() as conn:
+        assert conn.execute("SELECT stage FROM strategies WHERE id=?", (candidate,)).fetchone()[0] == "paper"
+        assert not conn.execute("SELECT 1 FROM strategy_probation WHERE strategy_id=?", (candidate,)).fetchone()
 
 
 def test_opposite_sides_on_one_coin_do_not_conflict(forven_db):

@@ -211,7 +211,7 @@
 </script>
 
 <svelte:head>
-	<title>All Backtests | Forven</title>
+	<title>Backtest history | Forven</title>
 	<meta name="description" content="Sortable backtest result inventory for strategy containers." />
 </svelte:head>
 
@@ -219,19 +219,17 @@
 	<div class="px-4 py-3 bg-sc-panel border-b border-sc-line flex-shrink-0">
 		<div class="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
 			<div>
-				<div class="mb-1">
-					<a href="/lab" class="text-xs text-sc-ink3 uppercase tracking-wider transition-colors hover:text-sc-ink">The Forge</a>
-				</div>
-				<h1 class="text-[22px] font-semibold tracking-[-0.01em] text-sc-ink">All Backtests</h1>
+				<h1 class="text-[22px] font-semibold tracking-[-0.01em] text-sc-ink">Backtest history</h1>
 				<p role="status" class="mt-1 text-xs text-sc-ink3">{loadedSummary}</p>
 				{#if remoteCapped}<p class="text-xs text-amber-300">Remote history is limited to the latest 5,000 remote results.</p>{/if}
 			</div>
-			<div class="flex items-center gap-2 self-start md:self-auto">
+			<div class="flex flex-wrap items-center gap-2 self-start md:self-auto">
+				<a href="/backtest/new" class="terminal-button-primary">New backtest</a>
 				<a
 					href="/lab"
-					class="text-xs border border-sc-line2 px-3 py-1.5 text-sc-ink2 transition-colors hover:border-sc-ink hover:text-sc-ink"
+					class="terminal-button"
 				>
-					Back to Forge
+					The Forge
 				</a>
 				<button
 					type="button"
@@ -335,8 +333,9 @@
 										strategyId={strategyId}
 										label={result.strategy_name || strategyId || 'Unknown Strategy'}
 										returnTo="/lab/backtests"
+										resultId={result.id}
 										className="max-w-full truncate bg-transparent border-0 px-0 py-0 text-left text-sc-ink hover:text-emerald-400"
-										titlePrefix="Open strategy container"
+										titlePrefix="Open backtest report"
 									/>
 									{#if strategyId}
 										<div class="mt-0.5 font-mono text-[10px] text-sc-ink3">{strategyId}</div>

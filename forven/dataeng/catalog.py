@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import timezone
@@ -12,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import duckdb
+from filelock import FileLock
 import pandas as pd
 
 from forven import config as forven_config
@@ -59,15 +61,10 @@ class CoverageRow:
     row_count: int
 
 
-# DuckDB is SINGLE-WRITER per database file, and every Catalog method opens a
-# fresh connection — two concurrent operations (a UI /universe read racing the
-# catch-up's registry refresh, or the seed thread) collide with "file is being
-# used by another process", killing whichever came second. One process-wide
-# lock serializes in-process access; a short retry absorbs the rare
-# cross-process race (scripts touching the catalog while the backend runs).
+# The daemon and API workers are separate processes. Cooperate before
+# opening DuckDB so a stream of short-lived writers cannot starve readers.
 _catalog_io_lock = threading.Lock()
-_CATALOG_OPEN_RETRIES = 4
-_CATALOG_RETRY_SLEEP_SECONDS = 0.3
+_CATALOG_LOCK_SECONDS = 8.0
 # Catalog files whose schema this process already ensured: every Catalog()
 # used to re-run the DDL batch under the lock, and the Data Manager reads the
 # registry/quality tables on request paths.
@@ -85,20 +82,25 @@ class Catalog:
         _initialized_paths.add(key)
 
     @contextmanager
-    def connect(self):
-        with _catalog_io_lock:
-            last_exc: Exception | None = None
-            for attempt in range(_CATALOG_OPEN_RETRIES):
+    def connect(self) -> Iterator[duckdb.DuckDBPyConnection]:
+        path = self.path.resolve()
+        lock = FileLock(path.with_name(f".{path.name}.lock"), timeout=_CATALOG_LOCK_SECONDS, mode=0o600)
+        with _catalog_io_lock, lock:
+            # Tools and older workers may still hold DuckDB directly.
+            deadline = time.monotonic() + _CATALOG_LOCK_SECONDS
+            delay = 0.05
+            while True:
                 try:
-                    con = duckdb.connect(str(self.path))
+                    con = duckdb.connect(str(path))
                     break
-                except Exception as exc:  # duckdb.IOException on file lock
-                    last_exc = exc
-                    if "being used by another process" not in str(exc) and "Could not set lock" not in str(exc):
+                except duckdb.IOException as exc:
+                    if not any(msg in str(exc) for msg in ("being used by another process", "Could not set lock")):
                         raise
-                    time.sleep(_CATALOG_RETRY_SLEEP_SECONDS * (attempt + 1))
-            else:
-                raise last_exc  # type: ignore[misc]
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise
+                    time.sleep(min(delay, remaining))
+                    delay = min(0.4, delay * 2)
             try:
                 yield con
             finally:
@@ -435,19 +437,33 @@ class Catalog:
         quote_volume_24h: float | None = None,
         asset_class: str | None = None,
     ) -> None:
-        # INSERT OR REPLACE resets every unlisted column, so callers pass the
-        # full row (including a previously stored asset_class).
+        self.update_symbol_registry([
+            (symbol, market, status, inception_ts, delist_ts, quote_volume_24h, asset_class),
+        ])
+
+    def update_symbol_registry(self, rows: list[tuple]) -> None:
+        """Publish the refresh in a single transaction, without per-symbol opens."""
+        if not rows:
+            return
+        # executemany still runs a separate upsert for every market and can
+        # exhaust a concurrent reader's lock timeout. Keep only the last
+        # update per symbol, matching sequential replacement semantics.
+        updates = list({row[0]: row for row in rows}.values())
+        columns = "symbol, market, status, inception_ts, delist_ts, quote_volume_24h, asset_class, updated_at"
         with self.connect() as con:
-            con.execute(
-                """
-                INSERT OR REPLACE INTO symbol_registry (
-                    symbol, market, status, inception_ts, delist_ts,
-                    quote_volume_24h, asset_class, updated_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, now())
-                """,
-                [symbol, market, status, inception_ts, delist_ts, quote_volume_24h, asset_class],
-            )
+            con.execute("BEGIN TRANSACTION")
+            try:
+                for offset in range(0, len(updates), 256):
+                    batch = updates[offset:offset + 256]
+                    placeholders = ", ".join(["(?, ?, ?, ?, ?, ?, ?, now())"] * len(batch))
+                    con.execute(
+                        f"INSERT OR REPLACE INTO symbol_registry ({columns}) VALUES {placeholders}",
+                        [value for row in batch for value in row],
+                    )
+                con.execute("COMMIT")
+            except Exception:
+                con.execute("ROLLBACK")
+                raise
 
     def list_symbol_registry(self) -> list[dict[str, Any]]:
         with self.connect() as con:

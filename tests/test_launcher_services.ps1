@@ -39,6 +39,9 @@ try {
     foreach ($leaf in @('launcher.backend.stopped','launcher.all.stopped')) {
         Remove-Item -LiteralPath (Join-Path $testRoot ".tmp/$leaf") -ErrorAction SilentlyContinue
     }
-    Remove-Item -LiteralPath (Join-Path $testRoot '.tmp') -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath (Join-Path $testRoot '.tmp') -Force -ErrorAction Stop
     Remove-Item -LiteralPath $testRoot -ErrorAction SilentlyContinue
 }
+
+& (Join-Path $PSScriptRoot 'test_launcher_ownership.ps1')
+& (Join-Path $PSScriptRoot 'test_launcher_bootstrap.ps1')

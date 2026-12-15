@@ -2,14 +2,11 @@
 // each falls back to — loaded from four endpoints, edited as one draft, saved
 // in one pass:
 //  - an agent's model is PATCHed only when it changed;
-//  - every set background-task model is sent, and one the operator cleared is
-//    sent as {provider: null, model_id: null} so the backend drops the slot;
-//  - the backup is written only when it changed, so a backup that follows its
-//    provider's default model is not pinned by an unrelated save;
-//  - one model-policy write carries every chain (`agent:<id>`, `aux:<kind>`)
-//    and the Brain-derived primary, with the Brain's provider first in
-//    provider_priority. A stored `backup` chain rides along untouched: nothing
-//    at runtime reads it, so the page does not offer it.
+//  - versioned task slots and fallback lists are patched only when edited;
+//  - a task's credentials are private. Clearing them requires an explicit
+//    decision against the same revision the operator reviewed;
+//  - backups that follow a provider default stay unpinned;
+//  - only a deliberate Brain model change sets a new primary model.
 
 import {
 	getBrainAuxiliary,
@@ -42,6 +39,10 @@ export const AUX_META: Record<BrainAuxiliaryTaskKind, { label: string; help: str
 export interface Slot {
 	key: string;
 	fallbacks: string[];
+	revision?: string;
+	hasCredentials?: boolean;
+	credentialLabel?: string;
+	clearCredentials?: boolean;
 }
 
 export interface RoutingDraft {
@@ -87,7 +88,7 @@ function keysToChain(keys: string[]): ForvenModelPolicyFallbackEntry[] {
 }
 
 export function cloneDraft(draft: RoutingDraft): RoutingDraft {
-	const copy = (slot: Slot): Slot => ({ key: slot.key, fallbacks: [...slot.fallbacks] });
+	const copy = (slot: Slot): Slot => ({ ...slot, fallbacks: [...slot.fallbacks] });
 	return {
 		agents: Object.fromEntries(Object.entries(draft.agents).map(([id, slot]) => [id, copy(slot)])),
 		aux: Object.fromEntries(AUX_KINDS.map((kind) => [kind, copy(draft.aux[kind])])) as Record<BrainAuxiliaryTaskKind, Slot>,
@@ -117,7 +118,16 @@ export function draftFromServer(
 	const aux = {} as Record<BrainAuxiliaryTaskKind, Slot>;
 	for (const kind of AUX_KINDS) {
 		const entry = auxiliary?.[kind];
-		aux[kind] = { key: toKey(entry?.provider, entry?.model_id), fallbacks: chainToKeys(chains[`aux:${kind}`]) };
+		// Do not retain private values even when talking to a pre-1.0 server.
+		const key = Boolean(entry?.api_key_configured || entry?.api_key);
+		const endpoint = Boolean(entry?.base_url_configured || entry?.base_url);
+		aux[kind] = {
+			key: toKey(entry?.provider, entry?.model_id),
+			fallbacks: chainToKeys(chains[`aux:${kind}`]),
+			revision: entry?.revision,
+			hasCredentials: key || endpoint,
+			credentialLabel: key && endpoint ? 'key and endpoint' : key ? 'key' : 'endpoint',
+		};
 	}
 	const backup: Slot = { key: backupKey(settings, policy?.default_models), fallbacks: chainToKeys(chains.backup) };
 	return { agents: rows, draft: { agents: draftAgents, aux, backup } };
@@ -183,7 +193,7 @@ export interface RoutingChange {
 	slot: string;
 	/** Who or what the slot is, in words. */
 	who: string;
-	what: 'model' | 'fallbacks';
+	what: 'model' | 'fallbacks' | 'credentials';
 	before: string;
 	after: string;
 }
@@ -205,6 +215,9 @@ export function routingChanges(
 		if (!before || !after) return;
 		if (before.key !== after.key) {
 			changes.push({ slot, who, what: 'model', before: before.key ? label(before.key) : unset, after: after.key ? label(after.key) : unset });
+		}
+		if (before.hasCredentials && after.clearCredentials) {
+			changes.push({ slot, who, what: 'credentials', before: 'saved', after: 'clear on save' });
 		}
 		if (!sameList(before.fallbacks, after.fallbacks)) {
 			changes.push({ slot, who, what: 'fallbacks', before: list(before.fallbacks), after: list(after.fallbacks) });
@@ -228,6 +241,11 @@ function withDerivedPrimary(payload: ForvenModelPolicyUpdatePayload, brainKey: s
 	};
 }
 
+/** A saved credential may remain only on its existing provider. */
+export function credentialConflict(before: Slot, after: Slot): boolean {
+	return Boolean(before.hasCredentials && !after.clearCredentials && providerOfKey(before.key) !== providerOfKey(after.key));
+}
+
 /** Persist the draft. Refuses without a loaded policy: saving then would wipe the stored chains. */
 export async function saveRouting(
 	base: RoutingDraft,
@@ -237,6 +255,33 @@ export async function saveRouting(
 ): Promise<ForvenModelPolicyResponse> {
 	if (!policy) throw new Error('The model policy has not loaded, so saving would overwrite the stored fallback chains. Reload and try again.');
 
+	// Check all private slot edits before writing any agent or backup. A stale
+	// revision is rejected in the server's transaction, before further writes.
+	const auxPayload: Partial<Record<BrainAuxiliaryTaskKind, BrainAuxiliaryEntry>> = {};
+	for (const kind of AUX_KINDS) {
+		const before = base.aux[kind];
+		const after = draft.aux[kind];
+		if (credentialConflict(before, after)) {
+			throw new Error(`${AUX_META[kind].label} has saved credentials. Keep its provider or confirm clearing them.`);
+		}
+		if (before.revision || before.hasCredentials) {
+			if (after.key === before.key && !after.clearCredentials) continue;
+			if (!before.revision) throw new Error('Update the server before changing private task settings.');
+			auxPayload[kind] = {
+				...(fromKey(after.key) ?? { provider: null, model_id: null }),
+				expected_revision: before.revision,
+				clear_credentials: Boolean(after.clearCredentials),
+			};
+		} else if (after.key || before.key) {
+			// Old servers expect full public assignments with explicit nulls.
+			auxPayload[kind] = {
+				...(fromKey(after.key) ?? { provider: null, model_id: null }),
+				base_url: null, api_key: null,
+			};
+		}
+	}
+	if (Object.keys(auxPayload).length > 0) await updateBrainAuxiliary(auxPayload);
+
 	for (const agent of agents) {
 		const next = draft.agents[agent.id]?.key ?? '';
 		if (next === (base.agents[agent.id]?.key ?? '')) continue;
@@ -244,14 +289,6 @@ export async function saveRouting(
 		if (!entry) continue;
 		await updateForvenAgentModel(agent.id, { model: entry.provider as ForvenProvider, model_id: entry.model_id });
 	}
-
-	const auxPayload: Partial<Record<BrainAuxiliaryTaskKind, BrainAuxiliaryEntry>> = {};
-	for (const kind of AUX_KINDS) {
-		const entry = fromKey(draft.aux[kind].key);
-		if (entry) auxPayload[kind] = { provider: entry.provider, model_id: entry.model_id, base_url: null, api_key: null };
-		else if (base.aux[kind].key) auxPayload[kind] = { provider: null, model_id: null, base_url: null, api_key: null };
-	}
-	if (Object.keys(auxPayload).length > 0) await updateBrainAuxiliary(auxPayload);
 
 	if (draft.backup.key !== base.backup.key) {
 		const backup = fromKey(draft.backup.key);
@@ -261,8 +298,17 @@ export async function saveRouting(
 		});
 	}
 
-	const fallback_chains: Record<string, ForvenModelPolicyFallbackEntry[]> = { ...(policy.fallback_chains ?? {}) };
-	for (const agent of agents) fallback_chains[`agent:${agent.id}`] = keysToChain(draft.agents[agent.id]?.fallbacks ?? []);
-	for (const kind of AUX_KINDS) fallback_chains[`aux:${kind}`] = keysToChain(draft.aux[kind].fallbacks);
-	return updateForvenModelPolicy(withDerivedPrimary({ fallback_chains }, draft.agents[BRAIN_ID]?.key ?? '', policy));
+	// Legacy servers replace the complete map. Current servers patch only
+	// the supplied chains so a concurrent edit to another slot survives.
+	const partial = AUX_KINDS.some((kind) => base.aux[kind].revision);
+	const fallback_chains: Record<string, ForvenModelPolicyFallbackEntry[]> = partial ? {} : { ...policy.fallback_chains };
+	const saveChain = (id: string, before: Slot, after: Slot) => {
+		if (!partial || !sameList(before.fallbacks, after.fallbacks)) fallback_chains[id] = keysToChain(after.fallbacks);
+	};
+	for (const { id } of agents) saveChain(`agent:${id}`, base.agents[id], draft.agents[id]);
+	for (const kind of AUX_KINDS) saveChain(`aux:${kind}`, base.aux[kind], draft.aux[kind]);
+	const brainKey = draft.agents[BRAIN_ID]?.key ?? '';
+	const primaryChanged = Boolean(brainKey && brainKey !== base.agents[BRAIN_ID]?.key);
+	if (!primaryChanged && Object.keys(fallback_chains).length === 0) return policy;
+	return updateForvenModelPolicy(primaryChanged ? withDerivedPrimary({ fallback_chains }, brainKey, policy) : { fallback_chains });
 }

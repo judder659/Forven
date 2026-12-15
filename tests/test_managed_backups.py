@@ -168,3 +168,84 @@ def test_retention_protects_new_copy_after_clock_rollback(tmp_path: Path, monkey
     fresh = backups.create_managed_db_backup("scheduled", backup_root=tmp_path, retain=1)
     assert fresh.read_bytes() == b"new"
     assert not prior.exists()
+
+
+@pytest.mark.parametrize("source", ["missing", "empty", "no_tables"])
+def test_unusable_source_is_never_published_or_used_to_prune(
+    source: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+    from contextlib import closing
+
+    from forven import backups, db
+
+    live = tmp_path / "profile #1.db"
+    root = tmp_path / "recovery"
+    root.mkdir()
+    prior = root / "forven-scheduled-20260101T000000000000Z.db"
+    prior.write_bytes(b"last good copy")
+    monkeypatch.setattr(db, "FORVEN_DB", live)
+    monkeypatch.setattr(backups, "FORVEN_DB", live)
+    if source == "empty":
+        live.touch()
+    elif source == "no_tables":
+        with closing(sqlite3.connect(live)) as conn:
+            conn.execute("VACUUM")
+
+    with pytest.raises((FileNotFoundError, sqlite3.DatabaseError)):
+        backups.create_managed_db_backup("scheduled", backup_root=root, retain=1)
+    assert prior.read_bytes() == b"last good copy"
+    assert list(root.glob("*.db")) == [prior]
+    assert not list(root.glob("*.partial*"))
+    if source == "missing":
+        assert not live.exists()
+    elif source == "empty":
+        assert live.stat().st_size == 0
+
+
+def test_snapshot_must_pass_sqlite_quick_check_before_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+    from contextlib import closing
+
+    from forven import backups, db
+
+    live = tmp_path / "profile #1.db"
+    monkeypatch.setattr(db, "FORVEN_DB", live)
+    monkeypatch.setattr(backups, "FORVEN_DB", live)
+    with closing(sqlite3.connect(live)) as conn:
+        conn.execute("CREATE TABLE evidence (n INTEGER CHECK(n > 0))")
+        conn.execute("INSERT INTO evidence VALUES (1)")
+        conn.commit()
+        root = tmp_path / "snapshots"
+        prior = backups.create_managed_db_backup("scheduled", backup_root=root, retain=1)
+        # An SQLite online copy can succeed even if a CHECK constraint was violated.
+        conn.execute("PRAGMA ignore_check_constraints=ON")
+        conn.execute("INSERT INTO evidence VALUES (-1)")
+        conn.commit()
+        with pytest.raises(sqlite3.DatabaseError, match="quick_check"):
+            backups.create_managed_db_backup("scheduled", backup_root=root, retain=1)
+    assert list(root.glob("*.db")) == [prior]
+    assert not list(root.glob("*.partial*"))
+    with closing(sqlite3.connect(prior)) as reader:
+        assert reader.execute("SELECT n FROM evidence").fetchall() == [(1,)]
+
+
+def test_backup_refuses_same_source_and_sandbox_access_before_opening_sqlite(
+    forven_db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven import backups, db
+
+    def unexpected_connection(*args: object, **kwargs: object) -> None:
+        pytest.fail("backup opened SQLite before checking its source and caller")
+
+    monkeypatch.setattr(db.sqlite3, "connect", unexpected_connection)
+    with pytest.raises(ValueError, match="source"):
+        db.backup_db(forven_db)
+    monkeypatch.setenv("FORVEN_IN_STRATEGY_WORKER", "1")
+    with pytest.raises(RuntimeError, match="strategy sandbox"):
+        db.backup_db(tmp_path / "copy.db")
+    with pytest.raises(RuntimeError, match="strategy sandbox"):
+        backups.create_managed_db_backup("manual", backup_root=tmp_path / "backups")
+    assert not (tmp_path / "backups").exists()

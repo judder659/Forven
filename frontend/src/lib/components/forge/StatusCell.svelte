@@ -10,6 +10,7 @@
 	export let error: string | null = null;
 	/** Live strategies read their state from the live fleet. */
 	export let forward: ForwardRecord | null = null;
+	export let compact = false;
 	export let stage = '';
 
 	$: meta = entryStatusMeta(entry, loading ? null : 'unknown');
@@ -40,7 +41,7 @@
 			<span class="truncate text-[11px] text-sc-ink2" title={line.full}>{line.text}</span>
 		{/if}
 		{#if progress.length > 0}
-			<div class="mt-0.5 flex flex-wrap gap-x-3 gap-y-0.5">
+			<div class={compact ? "hidden" : "mt-0.5 flex flex-wrap gap-x-3 gap-y-0.5"}>
 				{#each progress as item (item.key)}
 					<span class="inline-flex items-center gap-1.5 text-[10.5px] text-sc-ink3" title={`${item.label}: ${item.current} of ${item.threshold} ${item.unit} needed to start probation`}>
 						{item.label}

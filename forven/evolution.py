@@ -36,7 +36,10 @@ from forven.db import (
     normalize_strategy_symbol_strict,
 )
 from forven.util import normalize_stage
-from forven.policy import evaluate_promotion, score_strategy, compute_live_metrics, check_promotion_readiness
+from forven.policy import (
+    GateRejection, check_promotion_readiness, classify_rejection_reason,
+    compute_live_metrics, evaluate_promotion, score_strategy,
+)
 
 log = logging.getLogger("forven.evolution")
 _TESTING_STEP_LOCK = threading.Lock()
@@ -473,7 +476,8 @@ def _attempt_stage_promotion(
                 to_state=from_stage,
                 actor="system",
                 reason=f"Gate failure: {gate_reason}",
-                details={"requested_stage": to_stage, "motion": "gate_failure"},
+                details={"requested_stage": to_stage, "motion": "gate_failure",
+                         "gate_reason_code": classify_rejection_reason(gate_reason)[0]},
             )
         return False, gate_reason
 
@@ -490,8 +494,71 @@ def _attempt_stage_promotion(
             transition.get("blocked_reason")
             or f"Transition blocked; strategy remains in {actual_target or from_stage}"
         ).strip()
+        code = transition.get("gate_reason_code") or transition.get("reason_code")
+        if code and code not in {"gate_failure", "overfitting_guardrails"}:
+            return False, GateRejection(blocked_reason, reason_code=code)
         return False, blocked_reason or "transition blocked"
     return True, "promoted"
+
+
+_INTERVAL_SWEEPS: set[str] = set()
+_INTERVAL_SWEEP_LOCK = threading.Lock()
+
+
+def run_missing_timeframe_sweep(strategy_id: str) -> dict:
+    """Submit only missing measured intervals, without restoring operator trash."""
+    from forven.api_core import BacktestSubmitBody, _load_pipeline_settings_payload, post_backtest_submit
+    from forven.market_data import INTERVAL_TO_MS
+    from forven.policy import timeframe_evidence
+    from forven.transition_evidence import result_object
+
+    with _INTERVAL_SWEEP_LOCK:
+        if strategy_id in _INTERVAL_SWEEPS:
+            return {"ok": False, "error": "A sweep is already running. Refresh the strategy to check progress."}
+        _INTERVAL_SWEEPS.add(strategy_id)
+    try:
+        row, measured, inflight = timeframe_evidence(strategy_id, include_pending=True)
+        if not row:
+            return {"ok": False, "error": "Strategy not found"}
+        params = result_object(row.get("params"))
+        symbol = str(row.get("symbol") or "").strip()
+        if params is None or not symbol or symbol.upper() == "GENERIC":
+            return {"ok": False, "error": "Check the saved market and parameters before running this sweep."}
+        configured = _load_pipeline_settings_payload().get("gate_sweep_timeframes")
+        if isinstance(configured, str):
+            configured = configured.split(",")
+        if not isinstance(configured, (tuple, list)):
+            configured = []
+        intervals = dict.fromkeys(str(item).strip().lower() for item in configured if str(item).strip())
+        if not intervals:
+            return {"ok": False, "error": "Choose sweep timeframes in Settings, then retry."}
+        submitted, skipped, pending, errors = [], [], [], []
+        for tf in intervals:
+            if tf not in INTERVAL_TO_MS:
+                errors.append({"timeframe": tf, "error": "Choose a supported timeframe in Settings."})
+                continue
+            if tf in measured or tf in inflight:
+                skipped.append(tf)
+                if tf in inflight:
+                    pending.append(tf)
+                continue
+            try:
+                body = BacktestSubmitBody(strategy_id=strategy_id, symbol=symbol, timeframe=tf, params=params)
+                outcome = post_backtest_submit(body, skip_auto_trash=True)
+                if (not isinstance(outcome, dict) or outcome.get("error") or outcome.get("status") != "succeeded"
+                        or not outcome.get("result_id")):
+                    raise ValueError("The interval backtest did not produce a completed result.")
+                submitted.append(tf)
+            except Exception as exc:
+                log.warning("Timeframe sweep failed for %s/%s (%s)", strategy_id, tf, type(exc).__name__)
+                errors.append({"timeframe": tf, "error": "Check market history and Diagnostics, then retry."})
+        return {
+            "ok": True, "strategy_id": strategy_id, "submitted": submitted, "skipped": skipped,
+            "pending": pending, "errors": errors, "total_timeframes": len(intervals),
+        }
+    finally:
+        with _INTERVAL_SWEEP_LOCK:
+            _INTERVAL_SWEEPS.discard(strategy_id)
 
 
 def _execute_gauntlet_step(
@@ -510,55 +577,17 @@ def _execute_gauntlet_step(
     """
     # ── Step 1: Multi-TF Backtest Sweep ──────────────────────────────
     if action == "run_timeframe_sweep":
-        from forven.api_core import _load_pipeline_settings_payload, post_backtest_submit, BacktestSubmitBody
-
-        ps = _load_pipeline_settings_payload()
-        sweep_tfs = ps.get("gate_sweep_timeframes", ["1h", "4h", "1d"])
-
-        with get_db() as conn:
-            # First, recover any previously auto-trashed sweep backtests so
-            # the readiness check can see them.
-            recovered = conn.execute(
-                """UPDATE backtest_results SET deleted_at = NULL
-                   WHERE strategy_id = ?
-                     AND LOWER(TRIM(COALESCE(result_type, 'backtest'))) = 'backtest'
-                     AND deleted_at IS NOT NULL
-                     AND TRIM(COALESCE(deleted_at, '')) != ''""",
-                (strategy_id,),
-            ).rowcount
-            if recovered:
-                log.info("TF sweep: recovered %d trashed backtests for %s", recovered, strategy_id)
-
-            # Now check which TFs already have live (non-deleted) results.
-            existing = conn.execute(
-                """SELECT DISTINCT LOWER(TRIM(timeframe)) AS tf
-                   FROM backtest_results
-                   WHERE strategy_id = ?
-                     AND LOWER(TRIM(COALESCE(result_type, 'backtest'))) = 'backtest'
-                     AND (deleted_at IS NULL OR TRIM(COALESCE(deleted_at, '')) = '')""",
-                (strategy_id,),
-            ).fetchall()
-        existing_tfs = {r["tf"] for r in existing}
-
-        submitted = []
-        for tf in sweep_tfs:
-            if tf.lower() in existing_tfs:
-                continue
-            try:
-                body = BacktestSubmitBody(
-                    strategy_id=strategy_id,
-                    symbol=symbol,
-                    timeframe=tf,
-                    params=params,
-                )
-                post_backtest_submit(body, skip_auto_trash=True)
-                submitted.append(tf)
-            except Exception as exc:
-                log.warning("TF sweep submit failed for %s/%s: %s", strategy_id, tf, exc)
-
-        return {"action": "run_timeframe_sweep", "submitted": submitted,
-                "recovered": recovered,
-                "detail": f"Submitted {len(submitted)} new backtests, recovered {recovered} trashed"}
+        outcome = run_missing_timeframe_sweep(strategy_id)
+        result = {"action": action, "recovered": 0, **outcome}
+        if not outcome["ok"]:
+            return {**result, "detail": outcome["error"], "error": True}
+        submitted = len(outcome["submitted"])
+        detail = f"Submitted {submitted} new interval backtests"
+        if outcome["errors"]:
+            return {**result, "detail": f"{detail}. {outcome['errors'][0]['error']}", "error": True}
+        if outcome["pending"]:
+            detail += f". Waiting for {len(outcome['pending'])} interval backtests already in progress."
+        return {**result, "detail": detail}
 
     # ── Step 2: Optimization ─────────────────────────────────────────
     if action == "run_optimization":
@@ -1083,19 +1112,64 @@ def _advance_paper_live_readiness(
         continue
 
 
-def _load_strategy_metrics(strategy_id: str) -> dict:
+def _publish_matrix_metrics(
+    candidate: dict, *, run_id: str, symbol: str, timeframe: str, metrics: dict, fitness: float,
+) -> dict | None:
+    """Only the unchanged, still eligible candidate may receive this run's observations."""
+    from forven.backtest_publication import matrix_run_metrics, metrics_for_new_run, strategy_snapshot
+    from forven.gauntlet.store import WORKFLOW_TERMINAL_STATUSES, latest_workflow_status
+
+    strategy_id = candidate["id"]
+    previous = candidate.get("metrics")
+    if isinstance(previous, str):
+        try:
+            previous = json.loads(previous)
+        except ValueError:
+            previous = None
+    observed = metrics_for_new_run(metrics, previous)
+    observed["fitness"] = fitness
+    data = json.dumps(observed)
+    name = build_strategy_container_name(symbol=symbol, type_=candidate.get("type", ""), strategy_id=strategy_id)
+    expected = strategy_snapshot(candidate)
     with get_db() as conn:
-        row = conn.execute(
-            "SELECT metrics FROM strategies WHERE id = ?",
+        # A matrix can take minutes. Never update a newly promoted book's
+        # metrics, even if the selected asset has not changed.
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM strategies WHERE id=?", (strategy_id,)).fetchone()
+        if not row:
+            return None
+        current = dict(row)
+        if not _is_pipeline_candidate_strategy(current):
+            return None
+        current["stage"] = _strategy_stage(current)  # match get_strategies
+        if (
+            current["stage"] not in {"quick_screen", "gauntlet"}
+            or strategy_snapshot(current) != expected
+            or current["metrics"] != candidate.get("metrics")
+            or current["owner"] != candidate.get("owner")
+            or current["name"] != candidate.get("name")
+        ):
+            return None
+        workflow = latest_workflow_status(strategy_id, conn=conn)
+        if workflow is not None and (
+            workflow not in WORKFLOW_TERMINAL_STATUSES
+            or (current["stage"] == "gauntlet" and workflow != "passed")
+        ):
+            return None
+        if conn.execute(
+            "SELECT 1 FROM approvals WHERE target_type='strategy' AND target_id=? AND status='pending_approval'",
             (strategy_id,),
-        ).fetchone()
-    if not row:
-        return {}
-    try:
-        payload = json.loads(row["metrics"]) if isinstance(row["metrics"], str) else (row["metrics"] or {})
-    except Exception:
-        payload = {}
-    return payload if isinstance(payload, dict) else {}
+        ).fetchone():
+            return None
+        if matrix_run_metrics(conn, strategy_id, run_id, symbol, timeframe) != metrics:
+            return None
+        if block_cross_asset_symbol_rehome(conn, strategy_id, symbol, source="evolution_context_select"):
+            return None
+        conn.execute(
+            "UPDATE strategies SET metrics=?, symbol=?, timeframe=?, name=?, updated_at=? WHERE id=?",
+            (data, symbol, timeframe, name, datetime.now(timezone.utc).isoformat(), strategy_id),
+        )
+    return observed
 
 
 def _load_recent_execution_metrics(
@@ -1169,6 +1243,8 @@ def _run_backtest_validation_matrix_sync(
     timeframe: str,
     params: dict | None = None,
 ) -> dict:
+    from forven.backtest_publication import matrix_run_metrics
+
     contexts = _build_validation_contexts(symbol, timeframe, params=params)
 
     def _validate_one_context(ctx: tuple[str, str]) -> dict:
@@ -1201,12 +1277,23 @@ def _run_backtest_validation_matrix_sync(
                 "bars": candidate_bars, "fitness": 0.0, "error": str(result.get("error")),
             }
 
-        metrics = result.get("metrics") if isinstance(result.get("metrics"), dict) else {}
+        # A failed save cannot borrow a previous run's baseline to pass a
+        # gate. Rank only committed, visible measurements from this market.
+        run_id = str(result.get("run_id") or "")
+        metrics = None
+        if run_id and not result.get("persist_failed") and result.get("metrics"):
+            with get_db() as conn:
+                metrics = matrix_run_metrics(conn, strategy_id, run_id, candidate_symbol, candidate_timeframe)
+        if not metrics:
+            return {
+                "symbol": candidate_symbol, "timeframe": candidate_timeframe,
+                "bars": candidate_bars, "fitness": 0.0, "error": "validation_result_unavailable",
+            }
         fitness = float(score_strategy(metrics))
         return {
             "symbol": candidate_symbol, "timeframe": candidate_timeframe,
             "bars": candidate_bars, "fitness": fitness, "metrics": metrics,
-            "result": result, "error": None,
+            "run_id": run_id, "error": None,
         }
 
     configured_workers = _backtest_matrix_workers()
@@ -1215,37 +1302,26 @@ def _run_backtest_validation_matrix_sync(
     attempts: list[dict] = []
     best: dict | None = None
 
-    if max_workers <= 1 or len(contexts) <= 1:
-        # Sequential fallback — single worker or single context
-        for ctx in contexts:
-            entry = _validate_one_context(ctx)
-            attempts.append({k: v for k, v in entry.items() if k not in ("result", "metrics")})
-            if entry.get("error") is None:
-                if best is None or _is_better_validation_candidate(
-                    entry["fitness"], entry["metrics"],
-                    float(best["fitness"]), best["metrics"],
-                ):
-                    best = entry
+    if max_workers == 1:
+        entries = [_validate_one_context(ctx) for ctx in contexts]
     else:
-        # Parallel execution — each thread waits on a subprocess backtest
         log.info(
             "Matrix validation: %d contexts with %d parallel workers for %s",
             len(contexts), max_workers, strategy_id,
         )
+        # map runs in parallel but yields in preference order. An exact tie
+        # must never change the selected market just because a worker was fast.
         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-            future_to_ctx = {
-                executor.submit(_validate_one_context, ctx): ctx
-                for ctx in contexts
-            }
-            for future in concurrent.futures.as_completed(future_to_ctx):
-                entry = future.result()
-                attempts.append({k: v for k, v in entry.items() if k not in ("result", "metrics")})
-                if entry.get("error") is None:
-                    if best is None or _is_better_validation_candidate(
-                        entry["fitness"], entry["metrics"],
-                        float(best["fitness"]), best["metrics"],
-                    ):
-                        best = entry
+            entries = list(executor.map(_validate_one_context, contexts))
+
+    for entry in entries:
+        attempts.append({k: v for k, v in entry.items() if k != "metrics"})
+        if entry.get("error") is not None:
+            continue
+        if best is None or _is_better_validation_candidate(
+            entry["fitness"], entry["metrics"], float(best["fitness"]), best["metrics"],
+        ):
+            best = entry
 
     return {
         "contexts": attempts,
@@ -1349,9 +1425,14 @@ _PENDING_EVIDENCE_GATE_MARKERS = (
     "no gauntlet metrics",
     "canonical backtest",
     "strategy not found",
+    "dataqualityhold",
+    "rerun the screen backtest",
+    "trades over the whole screen window",
+    "statistically meaningless at this sample size",
     # Research holdout: waiting on the one-shot test, or on the next quarterly
     # roll once the family's test budget is spent. A completed held-back FAIL
     # ("Held-back test failed") is merit and still archives.
+    "held-back test needs operator review",
     "held-back test pending",
     "held-back test budget",
     # Deflated-Sharpe gate: the DSR could not be computed (e.g. a compacted trades
@@ -1361,8 +1442,37 @@ _PENDING_EVIDENCE_GATE_MARKERS = (
 
 
 def _is_pending_evidence_gate_reason(reason: str) -> bool:
-    text = str(reason or "").lower()
-    return any(marker in text for marker in _PENDING_EVIDENCE_GATE_MARKERS)
+    """Keep the policy classification intact through fallback testing and its history."""
+    if getattr(reason, "reason_code", None) not in (None, "", "gate_reject"):
+        return classify_rejection_reason(reason)[1] == "evidence"
+    text = _normalize_gate_failure_text(reason).lower()
+    return (classify_rejection_reason(text)[1] == "evidence"
+            or any(marker in text for marker in _PENDING_EVIDENCE_GATE_MARKERS))
+
+
+def _merit_attempts(strategy_id: str, threshold: int) -> int:
+    """Count measured failures in this stage tenure, once per UTC date and message."""
+    attempts: set[tuple[str, str]] = set()
+    with get_db() as conn:
+        events = conn.execute(
+            """SELECT DATE(se.created_at) AS day, se.reason,
+                      CASE WHEN json_valid(se.details_json)
+                           THEN json_extract(se.details_json, '$.gate_reason_code') END AS code
+               FROM strategy_events se JOIN strategies s ON s.id=se.strategy_id
+               WHERE se.strategy_id=? AND (se.reason LIKE 'Gate failure:%'
+                                            OR se.reason LIKE '%gauntlet blocked: Gate%')
+                 AND se.reason NOT LIKE '%canonical backtest%'
+                 AND se.created_at >= COALESCE(s.stage_changed_at, '1970-01-01')""", (strategy_id,),
+        )
+        for event in events:
+            if not event["day"] or _is_pending_evidence_gate_reason(GateRejection(event["reason"], event["code"])):
+                continue
+            attempts.add((event["day"], event["reason"][:300]))
+            if len(attempts) >= threshold:
+                break
+    return len(attempts)
+
+
 # Strategies in these stages must have a loadable runtime: gauntlet needs it
 # to backtest, paper needs it to evaluate live bars. A strategy whose runtime
 # cannot load sits silently forever (it can never trade, so trade/duration
@@ -1625,7 +1735,9 @@ def _sweep_pipeline_hygiene() -> dict[str, int]:
             rows = conn.execute(
                 """SELECT s.id, s.stage, s.metrics, s.stage_changed_at, s.created_at,
                           (
-                            SELECT se.reason
+                            SELECT json_object('reason', se.reason, 'code',
+                                CASE WHEN json_valid(se.details_json)
+                                THEN json_extract(se.details_json, '$.gate_reason_code') END)
                             FROM strategy_events se
                             WHERE se.strategy_id = s.id
                               AND (
@@ -1755,9 +1867,12 @@ def _sweep_pipeline_hygiene() -> dict[str, int]:
                         )
 
             elif stage == "quick_screen":
-                latest_gate_reason = str(row["latest_gate_reason"] or "")
+                event = json.loads(row["latest_gate_reason"] or "{}")
+                latest_gate_reason = GateRejection(event.get("reason") or "", event.get("code"))
 
-                # Rule 1: Hard terminal gate failures archive immediately.
+                # A prior evidence hold can quote a failed metric without issuing a verdict.
+                if latest_gate_reason and _is_pending_evidence_gate_reason(latest_gate_reason):
+                    continue
                 if _is_terminal_quick_screen_gate_failure(latest_gate_reason):
                     reason = f"Terminal gate failure: {_normalize_gate_failure_text(latest_gate_reason)}"
 
@@ -2157,42 +2272,16 @@ def _run_testing_step_impl(code_first: bool = True) -> dict:
                 selected_timeframe = _normalize_timeframe(str(best_validation.get("timeframe") or timeframe).strip(), timeframe)
                 metrics = best_validation.get("metrics") if isinstance(best_validation.get("metrics"), dict) else {}
                 context_fitness = _to_float(best_validation.get("fitness"), 0.0)
-                stored_metrics = _load_strategy_metrics(strat_id)
-                merged_metrics = dict(stored_metrics)
-                merged_metrics.update(metrics)
-                merged_metrics["fitness"] = context_fitness
-                updated_name = build_strategy_container_name(
-                    symbol=selected_symbol,
-                    type_=strat_type,
-                    strategy_id=strat_id,
+                observed = _publish_matrix_metrics(
+                    candidate, run_id=best_validation["run_id"], symbol=selected_symbol, timeframe=selected_timeframe,
+                    metrics=metrics, fitness=context_fitness,
                 )
-                with get_db() as conn:
-                    # Traded-asset freeze: if this strategy is already paper/live, keep
-                    # its promoted asset — still refresh metrics, but do not re-home it
-                    # onto a higher-scoring cross-asset context.
-                    if block_cross_asset_symbol_rehome(
-                        conn, strat_id, selected_symbol, source="evolution_context_select"
-                    ):
-                        conn.execute(
-                            "UPDATE strategies SET metrics = ?, updated_at = ? WHERE id = ?",
-                            (
-                                json.dumps(merged_metrics),
-                                datetime.now(timezone.utc).isoformat(),
-                                strat_id,
-                            ),
-                        )
-                    else:
-                        conn.execute(
-                            "UPDATE strategies SET metrics = ?, symbol = ?, timeframe = ?, name = ?, updated_at = ? WHERE id = ?",
-                            (
-                                json.dumps(merged_metrics),
-                                selected_symbol,
-                                selected_timeframe,
-                                updated_name,
-                                datetime.now(timezone.utc).isoformat(),
-                                strat_id,
-                            ),
-                        )
+                if observed is None:
+                    superseded = list(outcome.get("validation_superseded_ids") or [])
+                    superseded.append(strat_id)
+                    outcome["validation_superseded_ids"] = superseded
+                    outcome["reason"] = outcome.get("reason") or "validation_superseded"
+                    continue
 
                 promoted_now = False
                 gate_reason = "No gate evaluation recorded"
@@ -2205,7 +2294,7 @@ def _run_testing_step_impl(code_first: bool = True) -> dict:
                         reason=f"Auto-promoted after {stage_name} validation",
                     )
                 except Exception as exc:
-                    gate_reason = f"Promotion error: {exc}"
+                    gate_reason = GateRejection(f"Promotion error: {exc}", reason_code="verification_failure")
                     log.warning("Evolution post-validation promotion failed for %s: %s", strat_id, exc)
 
                 gate_results = list(outcome.get("gate_results") or [])
@@ -2222,7 +2311,7 @@ def _run_testing_step_impl(code_first: bool = True) -> dict:
                         "symbol": selected_symbol,
                         "timeframe": selected_timeframe,
                         "fitness": context_fitness,
-                        "metrics": merged_metrics,
+                        "metrics": observed,
                         "verdict_status": None,
                         "contexts": validation_matrix.get("contexts") if isinstance(validation_matrix, dict) else [],
                     }
@@ -2253,7 +2342,9 @@ def _run_testing_step_impl(code_first: bool = True) -> dict:
                         }
                     )
                     log_activity("info", "evolution", f"Testing step: validated and promoted {strat_id}")
-                elif stage_name in {"quick_screen", "gauntlet"} and not str(gate_reason).lower().startswith("no "):
+                elif (stage_name in {"quick_screen", "gauntlet"}
+                      and not str(gate_reason).lower().startswith("no ")
+                      and not _is_pending_evidence_gate_reason(gate_reason)):
                     if (
                         stage_name == "quick_screen"
                         and _is_terminal_quick_screen_gate_failure(gate_reason)
@@ -2284,32 +2375,7 @@ def _run_testing_step_impl(code_first: bool = True) -> dict:
                         try:
                             base_attempts = _pipeline_gate_failure_archive_attempts()
                             archive_attempts = min(2, base_attempts) if stage_name == "gauntlet" else base_attempts
-                            with get_db() as _conn:
-                                # Count DISTINCT calendar-day gate failures since the strategy
-                                # last entered its current stage (stage_changed_at).
-                                # Rules:
-                                #   1. Only match genuine gate-block messages (not infrastructure
-                                #      blocks like canonical-backtest guards).
-                                #   2. Deduplicate: identical failure on the same UTC date counts
-                                #      once — prevents rapid scheduler ticks from inflating the
-                                #      counter and causing premature auto-archive.
-                                #   3. Only count failures that occurred after the strategy was
-                                #      placed in its current stage, so a revived strategy starts
-                                #      fresh without inheriting historical failure counts.
-                                _attempts_row = _conn.execute(
-                                    """SELECT COUNT(DISTINCT DATE(se.created_at) || '|' || SUBSTR(se.reason, 1, 300)) AS cnt
-                                       FROM strategy_events se
-                                       JOIN strategies s ON s.id = se.strategy_id
-                                       WHERE se.strategy_id = ?
-                                         AND (
-                                             se.reason LIKE 'Gate failure:%'
-                                             OR se.reason LIKE '%gauntlet blocked: Gate%'
-                                         )
-                                         AND se.reason NOT LIKE '%canonical backtest%'
-                                         AND se.created_at >= COALESCE(s.stage_changed_at, '1970-01-01')""",
-                                    (strat_id,),
-                                ).fetchone()
-                                _attempt_count = int(_attempts_row["cnt"] if _attempts_row else 0)
+                            _attempt_count = _merit_attempts(strat_id, archive_attempts)
                             from forven.gauntlet.store import has_active_workflow_for_strategy
 
                             if _attempt_count >= archive_attempts and not has_active_workflow_for_strategy(strat_id):
@@ -2913,13 +2979,14 @@ def paper_admit_from_queue(config: dict | None = None) -> list[dict]:
     knobs = paper_pool.settings(config)
     with get_db() as conn:
         paper_pool.prune_queue(conn)
-        occupied = len(paper_pool.paper_rows(conn))
-        waiting = [entry["strategy_id"] for entry in paper_pool.queue_snapshot(conn, 100000)]
+        occupied = paper_pool.occupied_slots(conn) if knobs["max_strategies"] else 0
+        waiting = paper_pool.queue_snapshot(conn, 100000)
     free = (knobs["max_strategies"] - occupied) if knobs["max_strategies"] else len(waiting)
     out: list[dict] = []
-    for strategy_id in waiting:
+    for entry in waiting:
         if free <= 0:
             break
+        strategy_id = entry["strategy_id"]
         try:
             # The full door runs again: evidence may have gone stale while waiting.
             result = transition_stage(
@@ -2935,6 +3002,11 @@ def paper_admit_from_queue(config: dict | None = None) -> list[dict]:
         out.append({"strategy_id": strategy_id, "admitted": admitted, "detail": (result or {}).get("blocked_reason")})
         if admitted:
             free -= 1
+        elif result and result.get("gate_reason_code") != "paper_queue_full" and result.get("blocked_reason"):
+            # Recheck on the next sweep. A stale or otherwise ineligible
+            # candidate must not strand a free slot ahead of valid evidence.
+            with get_db() as conn:
+                paper_pool.defer_waiter(conn, entry, str(result["blocked_reason"]))
     return out
 
 

@@ -24,6 +24,9 @@ vi.mock('$lib/api', () => ({
 
 import {
 	updateStatus,
+	refreshUpdateStatus,
+	updateChecking,
+	updateError,
 	updateProgress,
 	updatePanelOpen,
 	runUpdate,
@@ -108,6 +111,7 @@ beforeEach(() => {
 	applyUpdateMock.mockReset();
 	checkHealthMock.mockReset().mockResolvedValue({ status: 'ok' });
 	updateStatus.set(null);
+	updateError.set(null);
 	updateProgress.set(null);
 	updatePanelOpen.set(false);
 });
@@ -119,7 +123,74 @@ afterEach(() => {
 	vi.useRealTimers();
 });
 
+describe('Update checks', () => {
+	it('keeps failed remote checks eligible for retry and never claims to be current', async () => {
+		const failed = stableStatus({
+			update_available: false, can_apply: false, cached: true, fetch_failed: true,
+			reason: 'Check your Git remote and retry.', checked_at: '2026-12-02T03:04:05Z'
+		});
+		getUpdateStatusMock.mockResolvedValue(failed);
+		await runScheduledUpdateCheck();
+		await runScheduledUpdateCheck();
+		expect(getUpdateStatusMock.mock.calls).toEqual([[true], [true]]);
+		updatePanelOpen.set(true);
+		render(UpdatePanel);
+		render(WhatsNewPanel);
+		expect(target.textContent).toContain(failed.reason);
+		expect(target.textContent?.toLowerCase()).not.toContain('up to date');
+		expect(target.textContent).not.toContain('Last checked');
+	});
+
+	it('reports cached details and shows the package build separately from the last release', async () => {
+		updateStatus.set(stableStatus({
+			current_version: '0.7.0', commits_past_release: 15, package_version: '1.0.0',
+			update_available: false, can_apply: false, cached: true
+		}));
+		render(UpdatePanel);
+		expect(target.textContent).toContain('1.0.0');
+		expect(target.textContent).toContain('0.7.0');
+		expect(target.textContent?.toLowerCase()).toContain('cached');
+		expect(target.textContent?.toLowerCase()).not.toContain('up to date');
+	});
+
+	it('ignores an older response after a newer check has completed', async () => {
+		let resolve!: (status: UpdateStatus) => void;
+		getUpdateStatusMock.mockReturnValueOnce(new Promise<UpdateStatus>((ok) => { resolve = ok; }));
+		const older = refreshUpdateStatus(false, true);
+		const fresh = stableStatus();
+		getUpdateStatusMock.mockResolvedValueOnce(fresh);
+		await refreshUpdateStatus(true, true);
+		resolve(stableStatus({ update_available: false, cached: true }));
+		await older;
+		expect(get(updateStatus)).toEqual(fresh);
+		expect(get(updateChecking)).toBe(false);
+	});
+
+	it('keeps a failed recheck visible even if there is no cached offer', async () => {
+		const reason = 'The update server is offline.';
+		getUpdateStatusMock.mockResolvedValue(stableStatus({ update_available: false, fetch_failed: true, reason }));
+		await runUpdate();
+		expect(get(updateProgress)).toMatchObject({ step: 0, failed: true, error: reason });
+		expect(applyUpdateMock).not.toHaveBeenCalled();
+	});
+});
+
 describe('runUpdate', () => {
+	it('only verifies after the update is installed but a manual restart is needed', async () => {
+		getUpdateStatusMock.mockResolvedValue(stableStatus());
+		applyUpdateMock.mockResolvedValue({ ...APPLIED, status: 'failed', restart_pending: false, reason: 'Restart manually.' });
+		await runUpdate();
+		expect(get(updateProgress)).toMatchObject({ step: 2, failed: true, error: 'Restart manually.' });
+		getUpdateRuntimeMock.mockResolvedValue(NEW);
+		vi.useFakeTimers();
+		const reload = vi.fn();
+		const retry = runUpdate(reload);
+		await vi.advanceTimersByTimeAsync(10_000);
+		await retry;
+		expect(applyUpdateMock).toHaveBeenCalledTimes(1);
+		expect(reload).toHaveBeenCalledOnce();
+	});
+
 	it('walks Download, Install, Restart, Back online and reloads', async () => {
 		vi.useFakeTimers();
 		getUpdateStatusMock.mockResolvedValue(stableStatus());

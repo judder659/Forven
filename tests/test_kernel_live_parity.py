@@ -35,7 +35,7 @@ def test_live_kernel_execution_can_be_disabled(forven_db):
     assert scanner._live_kernel_execution_enabled() is False
 
 
-def test_kernel_open_live_places_real_order(forven_db, monkeypatch):
+def test_kernel_open_live_places_real_order(forven_db, monkeypatch, liquid_market):
     calls = {}
     from tests.live_authorization import authorize_full_size
 
@@ -71,7 +71,7 @@ def test_kernel_open_live_places_real_order(forven_db, monkeypatch):
     assert "LIVE-KERNEL-OPEN" in msg
 
 
-def test_kernel_open_live_blocked_by_can_open(monkeypatch):
+def test_kernel_open_live_blocked_by_can_open(monkeypatch, liquid_market):
     placed = {"called": False}
     monkeypatch.setattr("forven.exchange.risk.can_open", lambda *a, **k: (False, 0.0, "kill-switch active"))
     monkeypatch.setattr(scanner, "_execute_direct", lambda *a, **k: placed.__setitem__("called", True))
@@ -226,7 +226,7 @@ def test_kernel_refresh_live_respects_manual_stop(monkeypatch):
     assert "place" not in calls
 
 
-def test_kernel_open_live_trailing_only_derives_initial_stop(forven_db, monkeypatch):
+def test_kernel_open_live_trailing_only_derives_initial_stop(forven_db, monkeypatch, liquid_market):
     calls = {}
     from tests.live_authorization import authorize_full_size
 

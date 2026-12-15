@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mount, tick, unmount } from 'svelte';
 import { fireEvent } from '@testing-library/svelte';
+import { goto } from '$app/navigation';
 import { normalizeStrategyPayload } from '$lib/api/strategies';
 
 const api = vi.hoisted(() => {
@@ -15,6 +16,7 @@ const api = vi.hoisted(() => {
 		ApiError,
 		getJob: vi.fn(),
 		getManualBacktestDefaults: vi.fn(),
+		installBacktestExample: vi.fn(),
 		getPrebuiltStrategies: vi.fn(),
 		getResult: vi.fn(),
 		getStrategies: vi.fn(),
@@ -136,6 +138,111 @@ afterEach(async () => {
 });
 
 describe('Manual Backtest page', () => {
+	const runsKey = 'forven.manualBacktest.runs.v1';
+	const viewedKey = 'forven.manualBacktest.viewed.v1';
+	const stored = {
+		resultId: 'R1', jobId: 'bt_1', strategyKey: 'stochastic', label: 'Stochastic LONG',
+		market: 'BTC/USDT · 1h', requestedStart: '2025-01-01', requestedEnd: '2025-06-01',
+		overrides: [], submittedAt: Date.now() - 40 * 60_000, status: 'running',
+	};
+
+	it('anchors quick dates to the example candles while allowing edits up to the holdout', async () => {
+		api.getManualBacktestDefaults.mockResolvedValue({
+			holdout_cutoff: '2026-07-01T00:00:00Z',
+			example: { source: 'local', start_date: '2026-01-22', end_date: '2026-04-22' },
+		});
+		await start('http://localhost/backtest/new?example=1');
+		expect(button('3M').getAttribute('aria-pressed')).toBe('true');
+		await fireEvent.click(button('1M'));
+		await settle();
+		expect(target.querySelector<HTMLInputElement>('#bt-date-start')?.value).toBe('2026-03-22');
+		expect(target.querySelector<HTMLInputElement>('#bt-date-end')?.value).toBe('2026-04-22');
+		expect(target.querySelector<HTMLInputElement>('#bt-date-end')?.max).toBe('2026-07-01');
+	});
+
+	it('checks the server before timing out a restored job and can retry its result', async () => {
+		sessionStorage.setItem(runsKey, JSON.stringify([stored]));
+		sessionStorage.setItem(viewedKey, 'R1');
+		api.getJob.mockResolvedValue({ id: 'bt_1', status: 'succeeded' });
+		api.getResult.mockRejectedValueOnce(new Error('Read timed out')).mockResolvedValue(result);
+		await start();
+		expect(api.getJob).toHaveBeenCalledWith('bt_1', expect.any(AbortSignal));
+		expect(text()).toContain('Read timed out');
+		await fireEvent.click(button('Retry result'));
+		await settle();
+		expect(button(/Open full report/)).toBeTruthy();
+		expect(JSON.parse(sessionStorage.getItem(runsKey)!)[0]).toMatchObject({ status: 'succeeded' });
+	});
+
+	it('discards corrupt or duplicate session rows without losing a valid report', async () => {
+		const complete = { ...stored, status: 'succeeded' };
+		sessionStorage.setItem(runsKey, JSON.stringify([
+			null, { resultId: 'bad' }, { ...stored, resultId: 'bad2', jobId: '../settings' },
+			{ ...stored, resultId: 'bad3', overrides: {} }, complete, complete,
+		]));
+		sessionStorage.setItem(viewedKey, 'R1');
+		api.getResult.mockResolvedValue(result);
+		await start();
+		expect(api.getJob).not.toHaveBeenCalled();
+		expect(button(/Open full report/)).toBeTruthy();
+		expect(JSON.parse(sessionStorage.getItem(runsKey)!)).toHaveLength(1);
+	});
+
+	it('does not write stale job status or fetch the result after navigation', async () => {
+		sessionStorage.setItem(runsKey, JSON.stringify([{ ...stored, submittedAt: Date.now() }]));
+		let finish!: (value: unknown) => void;
+		api.getJob.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+		await start();
+		await unmount(app!);
+		app = null;
+		sessionStorage.setItem(runsKey, '[]');
+		finish({ id: 'bt_1', status: 'succeeded' });
+		await settle();
+		expect(api.getResult).not.toHaveBeenCalled();
+		expect(sessionStorage.getItem(runsKey)).toBe('[]');
+	});
+
+	it('prepares an offline example without writing candles until the user opts in', async () => {
+		const example = { source: 'bundled', start_date: '2026-01-22', end_date: '2026-04-22' };
+		const defaults = { holdout_cutoff: '2026-07-01T00:00:00Z', example };
+		api.getManualBacktestDefaults.mockResolvedValue(defaults);
+		api.installBacktestExample.mockResolvedValue({ ...defaults, example: { ...example, source: 'local' } });
+		await start('http://localhost/backtest/new?example=1');
+		expect(api.getManualBacktestDefaults).toHaveBeenCalledWith(true);
+		expect(api.installBacktestExample).not.toHaveBeenCalled();
+		expect((target.querySelector('#bt-date-start') as HTMLInputElement).value).toBe(example.start_date);
+		expect((target.querySelector('#bt-date-end') as HTMLInputElement).value).toBe(example.end_date);
+		expect(button('Run backtest').disabled).toBe(true);
+		await fireEvent.click(button('Use bundled BTC history'));
+		await settle();
+		expect(api.installBacktestExample).toHaveBeenCalledTimes(1);
+		expect(button('Run backtest').disabled).toBe(false);
+		expect(api.submitBacktest).not.toHaveBeenCalled();
+		expect(text()).toContain('Historical example');
+		api.submitBacktest.mockResolvedValue({ job_id: 'example', result_id: 'E1', status: 'queued' });
+		api.getJob.mockResolvedValue({ id: 'example', status: 'queued' });
+		await fireEvent.click(button('Run backtest'));
+		await settle();
+		expect(api.submitBacktest.mock.calls[0][0]).toMatchObject({
+			offline_example: true, symbol: 'BTC/USDT', timeframe: '1h', preserve_result: true,
+		});
+	});
+
+	it('keeps edited dates and explains a conflict while importing the example', async () => {
+		const example = { source: 'bundled', start_date: '2026-01-22', end_date: '2026-04-22' };
+		api.getManualBacktestDefaults.mockResolvedValue({ example });
+		api.installBacktestExample.mockRejectedValue(new api.ApiError(409, 'Existing data. Reload to check its history.'));
+		await start('http://localhost/backtest/new?example=1');
+		const startField = target.querySelector('#bt-date-start') as HTMLInputElement;
+		await fireEvent.input(startField, { target: { value: '2026-02-02' } });
+		await fireEvent.change(startField);
+		await fireEvent.click(button('Use bundled BTC history'));
+		await settle();
+		expect(startField.value).toBe('2026-02-02');
+		expect(text()).toContain('Reload to check its history.');
+		expect(button('Run backtest').disabled).toBe(true);
+	});
+
 	it('lists built-ins without fetching the full strategy table', async () => {
 		await start();
 		expect(api.getPrebuiltStrategies).toHaveBeenCalledTimes(1);
@@ -207,6 +314,8 @@ describe('Manual Backtest page', () => {
 		// CAGR is a fraction: -0.42921 is -42.92%, not -0.43%.
 		expect(text()).toContain('-42.92%');
 		expect(text()).toContain('Runs this session');
+		await fireEvent.click(button(/Open full report/));
+		expect(goto).toHaveBeenCalledWith('/lab/strategy/S07239?returnTo=%2Fbacktest%2Fnew&resultId=R1');
 		// The run survives a reload of the page.
 		expect(JSON.parse(sessionStorage.getItem('forven.manualBacktest.runs.v1') ?? '[]')[0]).toMatchObject({
 			resultId: 'R1', status: 'succeeded', summary: { trades: 50 },
@@ -265,9 +374,16 @@ describe('Manual Backtest page', () => {
 		await settle();
 		expect(button('Run backtest').disabled).toBe(false);
 		expect(text()).toContain('Stopped waiting');
+		expect(JSON.parse(sessionStorage.getItem(runsKey)!)[0].status).toBe('detached');
 		const polls = api.getJob.mock.calls.length;
 		await vi.advanceTimersByTimeAsync(10_000);
-		expect(api.getJob.mock.calls.length).toBeLessThanOrEqual(polls + 1);
+		expect(api.getJob.mock.calls.length).toBe(polls);
+		api.getJob.mockResolvedValue({ id: 'bt_1', status: 'succeeded' });
+		api.getResult.mockResolvedValue(result);
+		await fireEvent.click(button('Check status'));
+		await settle();
+		expect(button(/Open full report/)).toBeTruthy();
+		expect(api.submitBacktest).toHaveBeenCalledTimes(1);
 	});
 
 	it('explains a full backtest queue', async () => {

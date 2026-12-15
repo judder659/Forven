@@ -198,6 +198,10 @@ describe('ReadinessChip', () => {
 		flushSync();
 		await vi.advanceTimersByTimeAsync(600);
 		expect(chip()?.className).toContain('opacity-60'); // the old verdict stays while it re-checks
+		expect(chip()?.disabled).toBe(true);
+		expect(chip()?.textContent).toContain('Checking data');
+		expect(chip()?.textContent).not.toContain('Data ready');
+		expect(chip()?.dataset.verdict).toBeUndefined();
 		api.checkReadiness.mockResolvedValueOnce(BLOCKED);
 		harness.setQuery({ symbol: 'BTC/USDT', timeframe: '1d' });
 		flushSync();
@@ -207,5 +211,19 @@ describe('ReadinessChip', () => {
 		await settle();
 		expect(chip()?.dataset.verdict).toBe('blocked');
 		expect(chip()?.className).not.toContain('opacity-60');
+	});
+
+	it('lets the operator retry an unavailable check without showing an old verdict', async () => {
+		const query = { symbol: 'BTC/USDT', timeframe: '1h', start_date: '2024-01-01', end_date: '2024-01-31' };
+		api.checkReadiness.mockRejectedValueOnce(new Error('Network error')).mockResolvedValueOnce(READY);
+		await mountWith({ query });
+		expect(chip()).toBeNull();
+		const retry = target.querySelector<HTMLButtonElement>('[data-testid="readiness-retry"]')!;
+		expect(retry.textContent).toContain('Retry');
+		retry.click();
+		await settle();
+		expect(api.checkReadiness).toHaveBeenLastCalledWith(query);
+		expect(chip()?.dataset.verdict).toBe('ready');
+		expect(target.querySelector('[data-testid="readiness-retry"]')).toBeNull();
 	});
 });

@@ -12,6 +12,7 @@ import asyncio
 import logging
 import os
 import threading
+import time
 from collections.abc import Awaitable, Callable
 
 log = logging.getLogger("forven.api")
@@ -20,6 +21,8 @@ log = logging.getLogger("forven.api")
 # not restarted (a restarted daemon would re-run its boot reconcile against the
 # exchange while the process is stopping).
 STOPPING = threading.Event()
+_THREAD_TASKS: dict[threading.Thread, asyncio.Task] = {}
+_THREAD_TASKS_LOCK = threading.Lock()
 
 
 def env_int(name: str, default: int, *, minimum: int = 1, maximum: int | None = None) -> int:
@@ -105,6 +108,7 @@ def spawn_supervised_runtime_thread(
     *,
     initial_delay_seconds: float = 0.0,
     cpu_tier: str | None = None,
+    start_barrier: threading.Event | None = None,
 ) -> threading.Thread:
     """Run a long-lived runtime coroutine on its own thread and event loop.
 
@@ -117,16 +121,38 @@ def spawn_supervised_runtime_thread(
         mark_runtime_thread_declined, track_runtime_thread,
     )
 
+    async def _run() -> None:
+        task = asyncio.current_task()
+        if task is None:
+            raise RuntimeError("Runtime supervision requires an event loop")
+        thread = threading.current_thread()
+        with _THREAD_TASKS_LOCK:
+            if STOPPING.is_set():
+                return
+            _THREAD_TASKS[thread] = task
+        try:
+            await supervise_background_loop(name, factory)
+        except asyncio.CancelledError:
+            if not STOPPING.is_set():
+                raise
+        finally:
+            with _THREAD_TASKS_LOCK:
+                _THREAD_TASKS.pop(thread, None)
+
     def _runner() -> None:
         try:
+            if start_barrier is not None:
+                start_barrier.wait()
+                if STOPPING.is_set():
+                    mark_runtime_thread_declined(threading.current_thread())
+                    return
             if cpu_tier:
                 # forven.cpu_priority: research loops yield to the live scanner.
                 from forven.cpu_priority import lower_thread_priority
 
                 lower_thread_priority(cpu_tier)
-            if initial_delay_seconds > 0:
-                threading.Event().wait(initial_delay_seconds)
-            asyncio.run(supervise_background_loop(name, factory))
+            if not STOPPING.wait(max(0.0, initial_delay_seconds)):
+                asyncio.run(_run())
             mark_runtime_thread_declined(threading.current_thread())
         except BaseException:
             log.exception("%s runtime thread crashed", name)
@@ -137,83 +163,149 @@ def spawn_supervised_runtime_thread(
     return thread
 
 
+def prepare_runtime() -> None:
+    """Recover interrupted work exactly once, under the runtime worker lock."""
+    from forven.daemon import mark_boot_recovery_pending
+    from forven.db import kv_set_many, recover_dangling_runtime_tasks
+    from forven.lifecycle import resume_interrupted_tasks_on_startup
+    from forven.runtime_worker import _bot_runtime_active
+    from forven.scheduler import on_scheduled_backup, reset_scheduler_job_locks
+    from forven.storage_archive.jobs import after_backup
+    from forven.system_mode_policy import reconcile_manual_mode_backlog
+
+    # A failed stamp must prevent dispatch. A clean shutdown can otherwise
+    # leave an old, permissive recovery flag in place until the daemon runs.
+    mark_boot_recovery_pending()
+    on_scheduled_backup(after_backup)
+    STOPPING.clear()
+    if _bot_runtime_active():
+        log.info("The gateway owns the task queues. Preserving its active work.")
+        return
+    resumed = resume_interrupted_tasks_on_startup()
+    recovered = recover_dangling_runtime_tasks()
+    manual = reconcile_manual_mode_backlog()
+    locks = reset_scheduler_job_locks()
+    kv_set_many({
+        "forven:simulation:active": False,
+        "simulation_state": {"active": False, "phase": "idle"},
+    })
+    if resumed or any(recovered.values()) or manual.get("total") or locks:
+        log.info(
+            "Runtime startup resumed %s interrupted tasks, recovered %s, reconciled %s manual rows "
+            "and cleared %s inherited job locks.", resumed, recovered, manual.get("total"), locks,
+        )
+
+
+def interrupt_runtime_tasks() -> None:
+    """Called after workers stop and before handing the lock to a successor."""
+    from forven.lifecycle import mark_in_flight_tasks_interrupted
+    from forven.runtime_worker import _bot_runtime_active
+
+    if not _bot_runtime_active():
+        mark_in_flight_tasks_interrupted()
+
+
+def finish_runtime_shutdown(
+    threads: list[threading.Thread], release_lock: Callable[[], None], *,
+    timeout_seconds: float = 15.0, interrupt_tasks: bool = True,
+) -> None:
+    """Drain the owning process's loops before a replacement can claim work."""
+    STOPPING.set()
+    deadline = time.monotonic() + timeout_seconds
+    with _THREAD_TASKS_LOCK:
+        tasks = [(thread, _THREAD_TASKS.get(thread)) for thread in threads]
+    for thread, task in tasks:
+        if task is None:
+            continue
+        try:
+            if thread.name == "forven-daemon-loop":
+                from forven.daemon import shutdown
+
+                task.get_loop().call_soon_threadsafe(shutdown.set)
+            task.get_loop().call_soon_threadsafe(task.cancel)
+        except RuntimeError:
+            # Event loop closed in the interval between snapshot and wake-up.
+            pass
+    for thread in threads:
+        thread.join(timeout=max(0.0, deadline - time.monotonic()))
+    pending = [thread for thread in threads if thread.is_alive()]
+
+    def _handoff() -> None:
+        for thread in pending:
+            thread.join()
+        try:
+            if interrupt_tasks:
+                interrupt_runtime_tasks()
+        except Exception:
+            log.exception("Could not record interrupted tasks during runtime shutdown")
+        finally:
+            release_lock()
+
+    if pending:
+        # A blocking call cannot be forcibly cancelled. Preserve the lock until
+        # it returns or the OS closes this process, whichever happens first.
+        log.warning("Waiting for runtime threads before handoff: %s", [t.name for t in pending])
+        threading.Thread(target=_handoff, name="forven-runtime-drain", daemon=True).start()
+    else:
+        _handoff()
+
+
 def start_runtime_threads(*, where: str = "API") -> list[threading.Thread]:
     """Start scheduler, agent loop, brain loop and data/risk daemon on threads.
 
     The caller must already hold the runtime worker lock
     (forven.runtime_worker.acquire_runtime_worker_lock)."""
     from forven.runtime_worker import run_headless_agent_loop, run_headless_brain_loop
-    from forven.scheduler import reset_scheduler_job_locks, run_scheduler_loop
+    from forven.scheduler import run_scheduler_loop
 
-    recovered_job_locks = reset_scheduler_job_locks()
-    if recovered_job_locks:
-        log.info("%s runtime worker cleared %d inherited scheduler job lock(s) at startup", where, recovered_job_locks)
-
+    prepare_runtime()
     agent_concurrency = env_int("FORVEN_HEADLESS_AGENT_CONCURRENCY", 3, minimum=1, maximum=8)
     brain_limit = env_int("FORVEN_HEADLESS_BRAIN_LIMIT", 2, minimum=1, maximum=8)
     start_delay = env_float("FORVEN_API_RUNTIME_START_DELAY_SECONDS", 5.0, minimum=0.0, maximum=60.0)
-    # BOOT-1: close the startup-recovery gate BEFORE the scheduler/scanner thread
-    # can run a live execution scan, so a stale recovery_active=False persisted by
-    # a cleanly-exited prior run can't let a live entry through during the boot
-    # window before the daemon's boot reconcile re-verifies the exchange.
+
+    # Thread creation can fail under memory or resource pressure. No loop
+    # may claim work until the caller can account for every started thread.
+    ready = threading.Event()
+    threads: list[threading.Thread] = []
+
+    def start(name: str, factory: Callable[[], Awaitable[object]], *, cpu_tier: str | None = None) -> None:
+        threads.append(spawn_supervised_runtime_thread(
+            name, factory, initial_delay_seconds=start_delay, cpu_tier=cpu_tier, start_barrier=ready,
+        ))
+
     try:
-        from forven.daemon import mark_boot_recovery_pending
-
-        mark_boot_recovery_pending()
-    except Exception:
-        log.warning("Could not stamp boot recovery gate", exc_info=True)
-
-    threads = [
-        spawn_supervised_runtime_thread(
-            "scheduler-loop",
-            lambda: run_scheduler_loop(interval_seconds=30),
-            initial_delay_seconds=start_delay,
-        ),
-        spawn_supervised_runtime_thread(
+        start("scheduler-loop", lambda: run_scheduler_loop(interval_seconds=30))
+        start(
             "headless-agent-loop",
             lambda: run_headless_agent_loop(poll_seconds=5.0, concurrency=agent_concurrency),
-            initial_delay_seconds=start_delay,
             cpu_tier="agents",
-        ),
-        spawn_supervised_runtime_thread(
-            "headless-brain-loop",
-            lambda: run_headless_brain_loop(poll_seconds=20.0, limit=brain_limit),
-            initial_delay_seconds=start_delay,
-        ),
-    ]
-
-    # The data/risk daemon drives the market feed, price ticks and the
-    # daemon_state heartbeat. It holds its own file lock so an external
-    # `forven daemon start` wins if it's already running.
-    try:
-        from forven.daemon import run_in_loop as run_daemon_in_loop
-
-        threads.append(
-            spawn_supervised_runtime_thread(
-                "daemon-loop",
-                run_daemon_in_loop,
-                initial_delay_seconds=start_delay,
-            )
         )
-        log.info(
-            "%s runtime worker started: scheduler + headless agent loop (concurrency=%d) + "
-            "headless brain loop (limit=%d) + data/risk daemon (thread_mode=True, start_delay=%.1fs)",
-            where, agent_concurrency, brain_limit, start_delay,
-        )
-    except Exception:
-        log.exception("Failed to start in-process daemon loop.")
-        # BOOT-1: no daemon will run its boot reconcile in this process, so
-        # release the startup-recovery gate we stamped above (else paper trading
-        # is wedged forever). Live still fails closed on missing real equity.
+        start("headless-brain-loop", lambda: run_headless_brain_loop(poll_seconds=20.0, limit=brain_limit))
+
+        # An external daemon may own the data and risk lock. If the local
+        # thread cannot start, only a simple paper checking stamp can clear.
         try:
-            from forven.daemon import clear_boot_recovery_pending
+            from forven.daemon import run_in_loop as run_daemon_in_loop
 
-            clear_boot_recovery_pending("daemon_unavailable")
+            start("daemon-loop", run_daemon_in_loop)
         except Exception:
-            log.warning("Could not release boot recovery gate after daemon-start failure", exc_info=True)
-        log.info(
-            "%s runtime worker started: scheduler + headless agent loop (concurrency=%d) + "
-            "headless brain loop (limit=%d) (daemon unavailable, thread_mode=True, start_delay=%.1fs)",
-            where, agent_concurrency, brain_limit, start_delay,
-        )
+            log.exception("Failed to start in-process daemon loop.")
+            try:
+                from forven.daemon import clear_boot_recovery_pending
+
+                clear_boot_recovery_pending("daemon_unavailable")
+            except Exception:
+                log.warning("Could not release boot recovery gate after daemon-start failure", exc_info=True)
+    except BaseException:
+        STOPPING.set()
+        ready.set()
+        for thread in threads:
+            thread.join()
+        raise
+
+    ready.set()
+    log.info(
+        "%s runtime worker started %d threads (agent concurrency=%d, brain limit=%d, start delay=%.1fs)",
+        where, len(threads), agent_concurrency, brain_limit, start_delay,
+    )
     return threads

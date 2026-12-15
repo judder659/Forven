@@ -1,6 +1,7 @@
 import math
 import os
 import sqlite3
+from collections.abc import Callable
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -12,6 +13,7 @@ from forven.config import get_execution_mode
 from forven.db import _now, get_db, kv_get, kv_read_scope
 from forven.circuit_breaker import hl_account_breaker, hl_price_breaker, hl_trade_breaker
 from forven.exchange.risk import get_risk_status, is_trading_allowed
+from forven.price_snapshot import finite_number, fresh_prices
 from forven.runtime_health import compute_runtime_code_fingerprint, normalize_daemon_state
 from forven.system_mode_policy import get_paused_manual_counts
 from forven.system_pause import get_system_pause_state
@@ -417,16 +419,38 @@ def _build_paper_trades_nav_indicator(open_trades: list[dict[str, Any]]) -> dict
     )
 
 
-def _build_approvals_nav_indicator(approvals: list[dict[str, Any]]) -> dict[str, object]:
-    if not approvals:
+def _approval_badge(count: int, item_ids: list[object]) -> dict[str, object]:
+    if not count:
         return _empty_nav_indicator()
     return _build_nav_indicator(
         "count",
         "warn",
-        str(len(approvals)),
-        f"{_pluralize(len(approvals), 'approval')} waiting",
-        count=len(approvals),
-        item_ids=[item.get("id") or item.get("approval_id") or item.get("strategy_id") for item in approvals],
+        str(count),
+        f"{_pluralize(count, 'approval')} waiting",
+        count=count,
+        item_ids=item_ids,
+    )
+
+
+def _pending_approval_badge(conn: sqlite3.Connection) -> dict[str, object]:
+    # Total and ids must come from one snapshot, independent of pagination.
+    # Use the same deadline semantics as the approval decision itself.
+    rows = conn.execute(
+        """SELECT id, COUNT(*) OVER () AS total FROM approvals
+           WHERE status = 'pending_approval'
+           AND (expires_at IS NULL OR expires_at = '' OR julianday(expires_at) > julianday('now'))
+           ORDER BY created_at DESC, id DESC LIMIT ?""",
+        (_NAV_ITEM_ID_LIMIT,),
+    ).fetchall()
+    return _approval_badge(rows[0]["total"] if rows else 0, [row["id"] for row in rows])
+
+
+def _build_approvals_nav_indicator(approvals: list[dict[str, Any]]) -> dict[str, object]:
+    if len(approvals) >= 100 or any(item.get("expires_at") for item in approvals):
+        with get_db() as conn:
+            return _pending_approval_badge(conn)
+    return _approval_badge(
+        len(approvals), [item.get("id") or item.get("approval_id") or item.get("strategy_id") for item in approvals],
     )
 
 
@@ -456,16 +480,10 @@ def _build_ops_nav_indicator(notification_summary: dict[str, Any]) -> dict[str, 
     )
 
 
-def _build_bot_factory_nav_indicator() -> dict[str, object]:
-    """Running Bot Factory bots. Own tiny query — the heartbeat doesn't
-    otherwise carry bot state."""
-    try:
-        with get_db() as conn:
-            rows = conn.execute(
-                "SELECT bot_id FROM bot_status WHERE LOWER(COALESCE(status, '')) = 'running'"
-            ).fetchall()
-    except Exception:
-        return _empty_nav_indicator()
+def _running_bot_badge(conn: sqlite3.Connection) -> dict[str, object]:
+    rows = conn.execute(
+        "SELECT bot_id FROM bot_status WHERE LOWER(COALESCE(status, '')) = 'running'"
+    ).fetchall()
     if not rows:
         return _empty_nav_indicator()
     bot_ids = [str(r["bot_id"]) for r in rows]
@@ -477,6 +495,14 @@ def _build_bot_factory_nav_indicator() -> dict[str, object]:
         count=len(bot_ids),
         item_ids=bot_ids,
     )
+
+
+def _build_bot_factory_nav_indicator() -> dict[str, object]:
+    try:
+        with get_db() as conn:
+            return _running_bot_badge(conn)
+    except sqlite3.Error:
+        return _empty_nav_indicator()
 
 
 def _build_nav_indicators(
@@ -549,6 +575,16 @@ def _extract_runtime_code_payload(daemon: dict[str, Any]) -> dict[str, object]:
     }
 
 
+# Read-only API keys can fetch status. Task input, error logs, instructions and
+# approval notes belong to the operator endpoints, even on the full heartbeat.
+_HEARTBEAT_TASK_FIELDS = (
+    "id", "agent_id", "type", "source", "status", "priority", "created_at",
+    "started_at", "completed_at", "retry_at", "retry_count",
+)
+_HEARTBEAT_APPROVAL_FIELDS = (
+    "id", "approval_type", "target_type", "target_id", "status", "created_at", "expires_at",
+)
+
 # What the heartbeat keeps of each paper session card: identity, state and the
 # headline numbers. Trades, positions, params and diagnostics stay on
 # /api/paper/sessions.
@@ -569,6 +605,68 @@ _HEARTBEAT_SESSION_FIELDS = (
 )
 
 
+def get_shell_heartbeat() -> dict[str, object]:
+    """Refresh shared state independently of task and research histories.
+
+    Return an explicit gap for an unavailable section. An empty list of
+    positions is a positive observation and must never mean a read failed.
+    """
+    try:
+        with kv_read_scope() as conn:
+            return _read_shell_heartbeat(conn)
+    except sqlite3.Error:
+        raise HTTPException(
+            status_code=503,
+            detail="Status storage is unavailable. Check Diagnostics and retry the refresh.",
+        ) from None
+
+
+def _read_shell_heartbeat(conn: sqlite3.Connection) -> dict[str, object]:
+    from forven.api_domains import trading as trading_domain
+    from forven.notifications import get_actionable_notification_summary
+
+    unavailable: list[str] = []
+    badges: dict[str, object] = {}
+    result: dict[str, object] = {"unavailable": unavailable, "nav_indicators": badges}
+
+    def read(section: str, fetch: Callable[[], Any]) -> Any:
+        try:
+            value = fetch()
+            if section == "open_trades":
+                if not isinstance(value, list) or not all(isinstance(row, dict) for row in value):
+                    raise ValueError("Invalid position list")
+            elif not isinstance(value, dict):
+                raise ValueError("Invalid status section")
+            return value
+        except Exception as exc:
+            core.log.warning("Heartbeat section %s unavailable (%s)", section, type(exc).__name__)
+            unavailable.append(section)
+            return None
+
+    for name, reader in (
+        ("dashboard", get_dashboard),
+        ("risk", get_risk),
+        ("sentiment", get_sentiment),
+        ("regime", get_regime),
+        ("scanner_state", get_scanner_state),
+    ):
+        result[name] = read(name, reader)
+    trades = read("open_trades", lambda: trading_domain.read_open_trades(verify_exchange=None))
+    result["open_trades"] = trades
+    if trades is not None:
+        badges["/paper-trades"] = _build_paper_trades_nav_indicator(trades)
+        badges["/live-trades"] = _build_live_trades_nav_indicator(trades)
+    for route, fetch in (
+        ("/agents", lambda: _pending_approval_badge(conn)),
+        ("/bot-factory", lambda: _running_bot_badge(conn)),
+        ("/diagnostics", lambda: _build_ops_nav_indicator(get_actionable_notification_summary())),
+    ):
+        badge = read(route, fetch)
+        if badge is not None:
+            badges[route] = badge
+    return result
+
+
 def get_system_heartbeat() -> dict[str, object]:
     """Aggregated control-plane data for the frontend refresh cycle."""
     from forven.api_domains import analytics as analytics_domain
@@ -585,7 +683,10 @@ def get_system_heartbeat() -> dict[str, object]:
     regime = get_regime()
     scanner_state = get_scanner_state()
     open_trades = trading_domain.read_open_trades(verify_exchange=None)
-    agent_tasks = tasks_domain.get_agent_tasks()
+    agent_tasks = [
+        {key: task[key] for key in _HEARTBEAT_TASK_FIELDS if key in task}
+        for task in tasks_domain.get_agent_tasks() if isinstance(task, dict)
+    ]
     datasets = data_domain.get_cached_datasets_stub()
     research_metrics = analytics_domain.get_research_feed_metrics_stub()
     scans = analytics_domain.list_scanner_scans_stub()
@@ -600,7 +701,10 @@ def get_system_heartbeat() -> dict[str, object]:
         if isinstance(session, dict)
     ]
     strategies: list[dict[str, object]] = []
-    approvals = get_approvals_list(status="pending_approval")
+    approvals = [
+        {key: approval[key] for key in _HEARTBEAT_APPROVAL_FIELDS if key in approval}
+        for approval in get_approvals_list(status="pending_approval") if isinstance(approval, dict)
+    ]
 
     try:
         notification_summary = get_actionable_notification_summary()
@@ -783,7 +887,8 @@ def get_dashboard(require_account_connection: bool = False) -> dict[str, object]
         "recovery": recovery,
         "account": account,
         "runtime_code": _extract_runtime_code_payload(daemon),
-        "prices": daemon.get("last_prices", {}),
+        "prices": fresh_prices(daemon),
+        "prices_as_of": finite_number(daemon.get("last_tick_ts")),
         "scan_count": daemon.get("scan_count", 0),
         "daemon_running": daemon.get("running", False),
         "started_at": daemon.get("started_at"),
@@ -991,6 +1096,7 @@ __all__ = [
     "get_risk",
     "get_scanner_state",
     "get_sentiment",
+    "get_shell_heartbeat",
     "get_system_heartbeat",
     "get_system_status",
     "health_check",

@@ -24,6 +24,7 @@ def test_default_limit_overridable_via_env(monkeypatch):
 
 def test_health_paths_are_exempt():
     assert rate_limiting.is_exempt_path("/api/health")
+    assert not rate_limiting.is_exempt_path("/api/health/access")
     assert rate_limiting.is_exempt_path("/api/health/live")
     assert rate_limiting.is_exempt_path("/api/status")
     assert rate_limiting.is_exempt_path("/api/ws/topic")

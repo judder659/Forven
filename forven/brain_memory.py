@@ -15,6 +15,7 @@ Hard rules:
 """
 from __future__ import annotations
 
+import hashlib
 import sqlite3
 from typing import Any
 
@@ -23,6 +24,15 @@ from forven.db import get_db
 MAX_MEMORY_CHARS = 2000
 _EXCERPT_CHARS = 200
 _NOW_SQL = "strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now')"
+
+
+class BrainMemoryConflict(ValueError):
+    """The notes have changed since the operator opened this editor."""
+
+
+def _revision(body: str) -> str:
+    # Timestamps are second-resolution and cannot identify a concurrent edit.
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 
 class BrainMemoryTooLargeError(ValueError):
@@ -41,6 +51,41 @@ def _excerpt(body: str) -> str:
     return (body or "")[:_EXCERPT_CHARS]
 
 
+def _excerpt_pair(before: str, after: str) -> tuple[str, str]:
+    """Return bounded 200-char excerpts centered on the first differing region.
+
+    Falls back to simple prefix excerpts when either body is empty or when the
+    first change occurs near the start, keeping full compatibility with prefix
+    expectations while making deep-in-body edits visible in history.
+    """
+    b = before or ""
+    a = after or ""
+    if not b or not a:
+        return _excerpt(b), _excerpt(a)
+
+    min_len = min(len(b), len(a))
+    diff_idx = 0
+    while diff_idx < min_len and b[diff_idx] == a[diff_idx]:
+        diff_idx += 1
+
+    if diff_idx < 40:
+        return _excerpt(b), _excerpt(a)
+
+    start = max(0, diff_idx - 30)
+
+    def _window(text: str) -> str:
+        if start >= len(text):
+            return ""
+        prefix = "…" if start > 0 else ""
+        avail = _EXCERPT_CHARS - len(prefix)
+        chunk = text[start : start + avail]
+        if start + avail < len(text) and avail > 1:
+            chunk = chunk[:-1] + "…"
+        return prefix + chunk
+
+    return _window(b), _window(a)
+
+
 def _read_body(conn: sqlite3.Connection) -> str:
     row = conn.execute("SELECT body FROM brain_memory WHERE id = 1").fetchone()
     if row is None:
@@ -57,6 +102,7 @@ def _write_body(
     mutation_type: str,
     mutated_by: str | None,
 ) -> None:
+    before_ex, after_ex = _excerpt_pair(before_body, new_body)
     conn.execute(
         f"UPDATE brain_memory SET body = ?, updated_at = {_NOW_SQL}, updated_by = ? WHERE id = 1",
         (new_body, mutated_by),
@@ -65,7 +111,7 @@ def _write_body(
         "INSERT INTO brain_memory_history "
         "(mutation_type, before_excerpt, after_excerpt, mutated_by) "
         "VALUES (?, ?, ?, ?)",
-        (mutation_type, _excerpt(before_body), _excerpt(new_body), mutated_by),
+        (mutation_type, before_ex, after_ex, mutated_by),
     )
 
 
@@ -84,6 +130,7 @@ def get_memory_with_meta() -> dict[str, Any]:
         if row is None:
             return {
                 "body": "",
+                "revision": _revision(""),
                 "updated_at": None,
                 "updated_by": None,
                 "char_count": 0,
@@ -92,6 +139,7 @@ def get_memory_with_meta() -> dict[str, Any]:
         body = row["body"] or ""
         return {
             "body": body,
+            "revision": _revision(body),
             "updated_at": row["updated_at"],
             "updated_by": row["updated_by"],
             "char_count": len(body),
@@ -104,6 +152,7 @@ def set_memory(
     *,
     mutated_by: str | None,
     mutation_type: str = "replace",
+    expected_revision: str | None = None,
 ) -> dict[str, Any]:
     """Full overwrite. Validates the cap, writes one history row."""
     body = new_body or ""
@@ -115,7 +164,10 @@ def set_memory(
         raise BrainMemoryTooLargeError(len(current), len(body))
 
     with get_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         before = _read_body(conn)
+        if expected_revision is not None and _revision(before) != expected_revision:
+            raise BrainMemoryConflict("Working notes changed. Review the current notes and merge your draft before saving.")
         _write_body(
             conn,
             new_body=body,

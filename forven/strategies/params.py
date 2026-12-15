@@ -10,11 +10,15 @@ import logging
 
 from dataclasses import dataclass, field
 
-
+from forven.strategies.sizing import HONORED_EXECUTION_CONTROL_FIELDS
 
 log = logging.getLogger("forven.strategies.params")
 _EMITTED_UNKNOWN_PARAM_WARNINGS: set[tuple[str, tuple[str, ...], tuple[str, ...]]] = set()
 _NOVEL_FAMILY_LOGGED: set[str] = set()
+# The Gauntlet persists the normalized sizing profile, including two derived
+# ATR fields. Recognize it only at the top level. The shared allowlist is also
+# used to extract indicators from rule blobs, which must never set trade risk.
+_PROFILE_FIELDS = frozenset(HONORED_EXECUTION_CONTROL_FIELDS) | {"needs_atr", "atr_period"}
 
 
 __all__ = [
@@ -706,6 +710,10 @@ def canonicalize_params(family_type: str, params: dict) -> CanonicalParams:
     canonical_params = {}
 
     for key, value in params.items():
+
+        if key == "execution_profile" and isinstance(value, dict) and _PROFILE_FIELDS.issuperset(value):
+            canonical_params[key] = value
+            continue
 
         # Check if it's a rule blob key (special case)
 

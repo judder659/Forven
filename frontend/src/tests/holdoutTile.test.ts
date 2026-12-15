@@ -95,4 +95,58 @@ describe('HoldoutTile', () => {
 		expect(target.textContent).toContain('RUNNING');
 		expect(target.querySelector('[data-testid="holdout-run"]')).toBeNull();
 	});
+
+	it('explains why an earlier draw needs review and offers no second attempt', async () => {
+		api.getHoldoutSummary.mockResolvedValue({
+			enabled: true, cutoff: '2026-01-01', paper_mode: 'enforce', holdout_stage: 'live',
+			state: 'review', reason: 'The original test used a different backtest engine.', result_id: 'H-1',
+			latest: { result_id: 'H-1', result: { verdict: 'PASS', out_of_sample: { total_return_pct: 0.85 } } },
+		});
+		app = mount(HoldoutTile, { target, props: { strategyId: 'S3' } });
+		await settle();
+		expect(target.textContent).toContain('OPERATOR REVIEW');
+		expect(target.textContent).toContain('before live trading');
+		expect(target.textContent).toContain('different backtest engine');
+		expect(target.textContent).toContain('H-1');
+		expect(target.textContent).not.toMatch(/85.0%|PASSED|FAILED/);
+		expect(target.querySelector('[data-testid="holdout-run"]')).toBeNull();
+		expect(api.submitHoldout).not.toHaveBeenCalled();
+	});
+
+	it('recovers a lost submission response by checking the original record', async () => {
+		api.getHoldoutSummary
+			.mockResolvedValueOnce({ enabled: true, holdout_stage: 'paper', state: 'missing' })
+			.mockResolvedValueOnce({ enabled: true, holdout_stage: 'paper', state: 'pass' });
+		api.submitHoldout.mockRejectedValue(new Error('Connection interrupted'));
+		app = mount(HoldoutTile, { target, props: { strategyId: 'S4' } });
+		await settle();
+		expect(target.textContent).toContain('checks for paper trading');
+		target.querySelector<HTMLButtonElement>('[data-testid="holdout-run"]')?.click();
+		await settle();
+		expect(target.querySelector('[role="alert"]')?.textContent).toContain('Connection interrupted');
+		expect(target.querySelector('[data-testid="holdout-run"]')).toBeNull();
+		target.querySelector<HTMLButtonElement>('[role="alert"] button')?.click();
+		await settle();
+		expect(target.textContent).toContain('PASSED');
+		expect(api.submitHoldout).toHaveBeenCalledTimes(1);
+	});
+
+	it('checks only an active running test and stops after a verdict', async () => {
+		vi.useFakeTimers();
+		try {
+			api.getHoldoutSummary
+				.mockResolvedValueOnce({ enabled: true, state: 'running' })
+				.mockResolvedValueOnce({ enabled: true, state: 'fail' });
+			app = mount(HoldoutTile, { target, props: { strategyId: 'S5' } });
+			await settle();
+			expect(target.textContent).toContain('RUNNING');
+			await vi.advanceTimersByTimeAsync(5000);
+			await settle();
+			expect(target.textContent).toContain('FAILED');
+			await vi.advanceTimersByTimeAsync(30000);
+			expect(api.getHoldoutSummary).toHaveBeenCalledTimes(2);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
 });

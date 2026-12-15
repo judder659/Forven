@@ -18,6 +18,17 @@ describe('strategyLinks', () => {
 		expect(href).toBe('/lab/strategy/S%2042%2Falpha?returnTo=%2Flab%3Ftab%3D247%26stage%3Dbacktesting');
 	});
 
+	it('links to a specific run and preserves the return query', () => {
+		const href = buildStrategyHref('S2', {
+			returnTo: '/backtest/new?example=1', resultId: 'row-1 & #2',
+		});
+		const url = new URL(href, 'http://localhost');
+		expect(url.pathname).toBe('/lab/strategy/S2');
+		expect(url.searchParams.get('returnTo')).toBe('/backtest/new?example=1');
+		expect(url.searchParams.get('resultId')).toBe('row-1 & #2');
+		expect(buildStrategyHref('..')).toBe('');
+	});
+
 	it('returns empty href for missing ids', () => {
 		expect(buildStrategyHref('')).toBe('');
 		expect(buildStrategyHref(undefined)).toBe('');

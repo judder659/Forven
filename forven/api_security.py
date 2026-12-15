@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import ipaddress
 import logging
 import os
 import secrets
@@ -18,9 +20,11 @@ log = logging.getLogger("forven.security")
 _API_KEY_HEADER = "x-api-key"
 _OPERATOR_KEY_HEADER = "x-operator-key"
 _AUTHORIZATION_HEADER = "authorization"
-_API_EXEMPT_PATH_PREFIXES = (
+_PUBLIC_PATHS = frozenset({
     "/api/health",
-    "/api/webhooks/",
+    "/api/health/access",  # Returns only access requirements and the result of checking the supplied headers.
+    "/api/webhooks/github",
+    "/api/webhooks/github/health",
     # /api/shutdown has its own 127.0.0.1-only check and is called by the
     # local launcher/controller on close; keeping it auth-exempt lets a local
     # process trigger a graceful uvicorn teardown without needing the per-launch
@@ -29,10 +33,8 @@ _API_EXEMPT_PATH_PREFIXES = (
     # Origin backstop in the handler, so the residual is only a genuine local
     # process triggering our own teardown.
     "/api/shutdown",
-    # Bot subprocesses carry no API key. This endpoint checks a per-bot token
-    # and a loopback client itself (routers/bot_factory.bot_credential).
-    "/api/bot-factory/internal/",
-)
+})
+WS_PROTOCOL = "forven.v1"
 
 _TRUTHY = {"1", "true", "yes", "on"}
 
@@ -80,14 +82,15 @@ def _request_secret_matches(
         if bearer:
             candidates.append(bearer)
 
-    return any(secrets.compare_digest(candidate, normalized_expected) for candidate in candidates)
+    return any(secrets.compare_digest(candidate.encode(), normalized_expected.encode()) for candidate in candidates)
 
 
 def _is_api_key_exempt_path(path: str) -> bool:
     normalized_path = str(path or "").strip()
     if not normalized_path.startswith("/api/"):
         return True
-    return any(normalized_path.startswith(prefix) for prefix in _API_EXEMPT_PATH_PREFIXES)
+    # The internal router checks the bot-specific token and loopback client.
+    return normalized_path in _PUBLIC_PATHS or normalized_path.startswith("/api/bot-factory/internal/bots/")
 
 
 def _auth_required() -> bool:
@@ -97,7 +100,13 @@ def _auth_required() -> bool:
 def is_loopback_host(host: str) -> bool:
     """True if *host* keeps the API reachable only from the local machine."""
     h = (host or "").strip().lower().strip("[]")
-    return h in {"127.0.0.1", "::1", "localhost", ""} or h.startswith("127.")
+    if h in {"localhost", ""}:
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        # A hostname starting with "127." is not a literal loopback address.
+        return False
 
 
 def resolved_bind_host() -> str:
@@ -130,7 +139,7 @@ def assert_safe_bind_host(bind_host: str) -> None:
     """
     if is_loopback_host(bind_host):
         return
-    has_api = bool(_read_env_secret("FORVEN_API_KEY")) or _auth_required()
+    has_api = bool(_read_env_secret("FORVEN_API_KEY"))
     has_operator = bool(_read_env_secret("FORVEN_OPERATOR_KEY"))
     if has_api and has_operator:
         return
@@ -201,14 +210,35 @@ def require_operator_access(request: HTTPConnection) -> None:
     raise HTTPException(status_code=401, detail="Invalid or missing operator key")
 
 
+def browser_access(request: HTTPConnection) -> dict[str, bool]:
+    """Give the dashboard just enough information to prompt before starting its pollers."""
+    api_required = bool(_read_env_secret("FORVEN_API_KEY")) or _auth_required()
+    operator_required = bool(_read_env_secret("FORVEN_OPERATOR_KEY")) or api_required
+    configured = True
+    try:
+        require_operator_access(request)
+        granted = True
+    except HTTPException:
+        granted = False
+        configured = (not api_required or bool(_read_env_secret("FORVEN_API_KEY"))) and (
+            not operator_required or bool(_read_env_secret("FORVEN_OPERATOR_KEY"))
+        )
+    return {
+        "granted": granted,
+        "api_required": api_required,
+        "operator_required": operator_required,
+        "configured": configured,
+    }
+
+
 async def require_api_access_ws(ws: HTTPConnection) -> bool:
     """Authorize a WebSocket handshake (audit 2026-06-22, L3).
 
     Starlette's BaseHTTPMiddleware only sees ``http`` scopes, so the live WS
     endpoints bypass ApiKeyMiddleware entirely. This restores parity: fail-open
     when no FORVEN_API_KEY is set (the default localhost setup), but when a key
-    IS configured, require it via a ``?key=``/``?api_key=`` query param, the
-    ``x-api-key`` header, or a Bearer token. Returns True if allowed; on mismatch
+    IS configured, require the browser protocol credential, ``x-api-key``
+    header or Bearer token. Retain query support for legacy clients. On mismatch
     it closes the socket (1008) and returns False so the caller just returns.
 
     ws-no-origin-check: the key was the ONLY thing checked here, so in the keyless
@@ -228,8 +258,16 @@ async def require_api_access_ws(ws: HTTPConnection) -> bool:
         return False
 
     expected = _read_env_secret("FORVEN_API_KEY")
-    if not expected:
+    if not expected and not _auth_required():
         return True
+
+    # Browsers cannot set X-API-Key. Offer a separate credential alongside the
+    # public subprotocol. Only the public name may be echoed to the client.
+    protocols = getattr(ws, "scope", {}).get("subprotocols", [])
+    if expected and WS_PROTOCOL in protocols:
+        encoded = base64.urlsafe_b64encode(expected.encode()).rstrip(b"=")
+        if any(secrets.compare_digest(p.encode(), b"forven.auth." + encoded) for p in protocols):
+            return True
 
     candidates: list[str] = []
     try:
@@ -250,7 +288,7 @@ async def require_api_access_ws(ws: HTTPConnection) -> bool:
     except Exception:  # noqa: BLE001
         pass
 
-    if any(secrets.compare_digest(candidate, expected) for candidate in candidates):
+    if expected and any(secrets.compare_digest(candidate.encode(), expected.encode()) for candidate in candidates):
         return True
     try:
         await ws.close(code=1008)

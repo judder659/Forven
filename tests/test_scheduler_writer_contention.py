@@ -71,3 +71,29 @@ def test_heartbeat_rollback_on_later_insert_failure(forven_db: Path) -> None:
     assert db.kv_get("scheduler:last_successful_tick") is None
     assert db.kv_get("scheduler:last_progress_at") is None
     assert db.kv_write_generation() == generation
+
+
+def test_gauntlet_worker_count_is_sampled_in_the_scheduler_process(
+    forven_db: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven.gauntlet import worker
+
+    monkeypatch.setattr(worker, "runtime_status", lambda: {"active_steps": 2})
+    scheduler._record_scheduler_tick_progress(started=True)
+    assert db.kv_get("scheduler:gauntlet_workers") == {
+        "checked_at": db.kv_get("scheduler:last_tick_started"), "active": 2,
+    }
+    monkeypatch.setattr(worker, "runtime_status", lambda: {"active_steps": 0})
+    scheduler._record_scheduler_tick_success()
+    assert db.kv_get("scheduler:gauntlet_workers") == {
+        "checked_at": db.kv_get("scheduler:last_successful_tick"), "active": 0,
+    }
+
+    def unavailable() -> dict:
+        raise RuntimeError("worker status unavailable")
+
+    monkeypatch.setattr(worker, "runtime_status", unavailable)
+    scheduler._record_scheduler_tick_progress()
+    assert db.kv_get("scheduler:gauntlet_workers") == {
+        "checked_at": db.kv_get("scheduler:last_progress_at"), "active": None,
+    }

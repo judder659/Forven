@@ -10,7 +10,7 @@ import os
 import signal
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 # Ensure forven package is importable
@@ -20,6 +20,7 @@ import psutil
 
 from forven.bot_factory.inputs import InputSources, enrich_snapshot, normalize_inputs
 from forven.bot_factory import rules
+from forven.bot_factory.performance import finite_metric, funding_cost
 import forven.db as _db
 from forven.bot_factory import bot_writes
 from forven.bot_factory.bot_writes import routed, routed_read
@@ -37,6 +38,7 @@ heartbeat_bot = routed(_db, "heartbeat_bot")
 log_bot_decision = routed(_db, "log_bot_decision")
 reconcile_bot_realized_pnl = routed(_db, "reconcile_bot_realized_pnl")
 set_bot_status = routed(_db, "set_bot_status")
+resume_bot_after_daily_cap = routed(_db, "resume_bot_after_daily_cap")
 update_bot_equity_state = routed(_db, "update_bot_equity_state")
 
 logger = logging.getLogger(__name__)
@@ -203,20 +205,7 @@ def _accrue_funding_cost(
         return 0.0
     if last_accrual_ts is None or now_ts <= last_accrual_ts:
         return 0.0
-    elapsed_days = (now_ts - last_accrual_ts) / 86400.0
-    if elapsed_days <= 0:
-        return 0.0
-    rate_fraction = (float(rate_bps_per_day) / 10000.0) * elapsed_days
-    total = 0.0
-    for p in open_positions:
-        entry = p.get("entry_price") or 0
-        qty = p.get("qty") or 0
-        if not entry or not qty:
-            continue
-        notional = abs(entry * qty)
-        cost = notional * rate_fraction
-        total += cost if p.get("direction") == "long" else -cost
-    return total
+    return sum(funding_cost(p, now_ts - last_accrual_ts, rate_bps_per_day) for p in open_positions)
 
 
 def _build_memory_query(
@@ -273,14 +262,16 @@ _signal_rows = routed_read(_db, "get_recent_strategy_signals")
 _followed_trades = routed_read(_db, "get_open_followed_trades")
 
 
-def _input_sources() -> InputSources:
+def _input_sources(now: datetime) -> InputSources:
     """Forven's own data behind the optional bot inputs."""
     import forven.market_data_collector as collector
     from forven.data import load_parquet
     from forven.regime import _classify
 
     return InputSources(
-        load_candles=lambda pair, tf: _indexed_by_time(load_parquet(pair, tf)),
+        load_candles=lambda pair, tf: _indexed_by_time(
+            load_parquet(pair, tf, end=_closed_candle_open_expected(now, _db.BOT_TIMEFRAME_MINUTES[tf]))
+        ),
         funding_series=routed_read(collector, "get_funding_rate_series"),
         open_interest_series=routed_read(collector, "get_open_interest_series"),
         signal_rows=_signal_rows,
@@ -315,6 +306,10 @@ class BotRunner:
         self.parent_pid = parent_pid
         self.run_id = run_id
         self._shutdown = False
+        self._preserve_run = False
+        self._reported_status: str | None = None
+        self._held_pairs: set[str] = set()
+        self._scan_for_entries = True
         # True once another run owns this bot: this process stops without
         # touching the bot's status, which belongs to the newer run.
         self._superseded = False
@@ -396,11 +391,15 @@ class BotRunner:
         """set_bot_status, unless a newer run owns the bot."""
         if self._owns_bot(require_read=True):
             set_bot_status(self.bot_id, status, **kwargs)
+            self._reported_status = status
 
     def _setup_signal_handlers(self):
         """Handle SIGTERM gracefully."""
         def _handle_signal(signum, frame):
             logger.info("Bot %s received signal %s, shutting down", self.bot_id, signum)
+            # A manager shutdown is recoverable. An explicit operator Stop
+            # records its own terminal status after this process exits.
+            self._preserve_run = signum in (signal.SIGTERM, getattr(signal, "SIGBREAK", None))
             self._shutdown = True
 
         if os.name != "nt":
@@ -463,6 +462,7 @@ class BotRunner:
                         "Parent PID %d is dead AND backend unreachable (%d checks) — bot %s shutting down",
                         self.parent_pid, _consecutive_backend_failures, self.bot_id,
                     )
+                    self._preserve_run = True
                     self._shutdown = True
                     return
                 else:
@@ -490,50 +490,35 @@ class BotRunner:
         except Exception:
             return False
 
-    async def _sleep_until_utc_day_change(self) -> None:
-        """Sleep until just after the next UTC midnight, waking every 60s so a
-        shutdown signal is honored promptly (used to auto-resume a daily-capped bot)."""
-        from datetime import datetime, timezone, timedelta
+    def _in_session_hours(self, at: datetime | None = None) -> bool:
+        """An overnight session belongs to the day on which it opened."""
+        session = (self._config or {}).get("session_hours")
+        if not session:
+            return True
 
-        now = datetime.now(timezone.utc)
-        target = (now + timedelta(days=1)).replace(hour=0, minute=0, second=5, microsecond=0)
-        remaining = max(60.0, (target - now).total_seconds())
-        slept = 0.0
-        while slept < remaining and not self._shutdown:
-            chunk = min(60.0, remaining - slept)
-            await asyncio.sleep(chunk)
-            slept += chunk
-
-    def _in_session_hours(self) -> bool:
-        """Check if current time is within the bot's configured session hours."""
-        session_hours = (self._config or {}).get("session_hours")
-        if not session_hours:
-            return True  # No session hours configured = always active
-
-        from datetime import datetime
         import zoneinfo
 
+        def minutes(value: str) -> int:
+            hour, minute = map(int, value.split(":"))
+            if not 0 <= hour <= 23 or not 0 <= minute <= 59:
+                raise ValueError("expected a time of day in HH:MM format")
+            return hour * 60 + minute
+
         try:
-            tz_name = session_hours.get("timezone", "America/New_York")
-            tz = zoneinfo.ZoneInfo(tz_name)
-            now = datetime.now(tz)
-            day_name = now.strftime("%A").lower()
-
-            days = session_hours.get("days", ["monday", "tuesday", "wednesday", "thursday", "friday"])
-            if day_name not in [d.lower() for d in days]:
+            tz = zoneinfo.ZoneInfo(session.get("timezone", "America/New_York"))
+            now = at.astimezone(tz) if at else datetime.now(tz)
+            start = minutes(session.get("start", "09:30"))
+            end = minutes(session.get("end", "16:00"))
+            current = now.hour * 60 + now.minute
+            if end <= start:
+                if current < end:
+                    now -= timedelta(days=1)
+                elif current < start:
+                    return False
+            elif not start <= current < end:
                 return False
-
-            start_str = session_hours.get("start", "09:30")
-            end_str = session_hours.get("end", "16:00")
-            start_h, start_m = map(int, start_str.split(":"))
-            end_h, end_m = map(int, end_str.split(":"))
-            start_minutes = start_h * 60 + start_m
-            end_minutes = end_h * 60 + end_m
-            now_minutes = now.hour * 60 + now.minute
-            if end_minutes <= start_minutes:
-                # Overnight window (e.g. 22:00–04:00) — active across midnight.
-                return now_minutes >= start_minutes or now_minutes < end_minutes
-            return start_minutes <= now_minutes < end_minutes
+            days = session.get("days", ["monday", "tuesday", "wednesday", "thursday", "friday"])
+            return now.strftime("%A").lower() in [day.lower() for day in days]
         except Exception as e:
             # Malformed config: fail CLOSED (idle) rather than silently trading
             # 24/7 against the operator's intent.
@@ -603,11 +588,11 @@ class BotRunner:
         Returns a dict with candle data for each pair, suitable for
         injection into the LLM prompt.
         """
-        pairs = self._get_pairs()
+        watched = self._get_pairs() if self._scan_for_entries else []
+        exit_only = self._held_pairs.difference(watched)
+        pairs = [*watched, *sorted(exit_only)]
         if not pairs:
             return None
-
-        from datetime import timedelta
 
         from forven.db import BOT_TIMEFRAME_MINUTES, normalize_bot_timeframe
 
@@ -621,9 +606,17 @@ class BotRunner:
         now = datetime.now(timezone.utc)
         expected_open = _closed_candle_open_expected(now, bar_minutes)
         stale_before = expected_open - timedelta(minutes=bar_minutes * (_STALE_AFTER_BARS - 1))
+        # Both normal and refresh reads need at most the indicator history.
+        # The inclusive upper bound also excludes forming and future bars.
+        first_open = expected_open - timedelta(minutes=bar_minutes * (max(window, 250) - 1))
 
         for pair in pairs:
             try:
+                if pair in exit_only:
+                    price = finite_metric(self._fetch_live_price(pair))
+                    if price and price > 0:
+                        snapshot["pairs"][pair] = {"current_price": price, "exit_only": True}
+                        continue
                 # Stored candles are closed bars only (the downloader drops the
                 # forming one). Read the cache, and top it up from the exchange
                 # when its newest closed candle is missing — the cache has no
@@ -631,7 +624,7 @@ class BotRunner:
                 from forven.data import fetch_ohlcv_chunked, load_parquet
                 from forven.market_data import dataframe_to_ohlcv_rows
 
-                df = _indexed_by_time(load_parquet(pair, timeframe))
+                df = _indexed_by_time(load_parquet(pair, timeframe, start=first_open, end=expected_open))
                 last_at = None
                 if df is not None and not df.empty:
                     tail = dataframe_to_ohlcv_rows(df.tail(1), max_rows=1)
@@ -642,7 +635,7 @@ class BotRunner:
                         self._candle_refresh_attempts[pair] = time.time()
                         try:
                             fetch_ohlcv_chunked(pair, timeframe, limit=max(50, window + 10))
-                            df = _indexed_by_time(load_parquet(pair, timeframe))
+                            df = _indexed_by_time(load_parquet(pair, timeframe, start=first_open, end=expected_open))
                         except Exception as fe:
                             logger.info("Bot %s candle refresh failed for %s: %s", self.bot_id, pair, fe)
 
@@ -658,10 +651,11 @@ class BotRunner:
 
                     frames[pair] = df.tail(max(window, 250))
                     # Get live price, fall back to last candle close
-                    live_price = self._fetch_live_price(pair)
+                    live_price = finite_metric(self._fetch_live_price(pair)) if pair not in exit_only else None
                     last_row = rows[-1] if rows else {}
                     snapshot["pairs"][pair] = {
-                        "current_price": live_price or last_row.get("close"),
+                        "current_price": live_price if live_price and live_price > 0 else last_row.get("close"),
+                        **({"exit_only": True} if pair in exit_only else {}),
                         "high_24h": max((r.get("high", 0) for r in rows[-bars_per_day:]), default=0),
                         "low_24h": min((r.get("low", float("inf")) for r in rows[-bars_per_day:]), default=0),
                         "volume_24h": sum(r.get("volume", 0) for r in rows[-bars_per_day:]),
@@ -675,8 +669,14 @@ class BotRunner:
 
         snapshot["fetched_at"] = now.isoformat()
         inputs = normalize_inputs((self._config or {}).get("data_sources"))
-        if inputs and snapshot["pairs"]:
-            enrich_snapshot(snapshot, frames, inputs, timeframe=timeframe, sources=_input_sources(), now=now)
+        if inputs and frames and self._scan_for_entries:
+            enrich_snapshot(snapshot, frames, inputs, timeframe=timeframe, sources=_input_sources(now), now=now)
+        # A stale candle must not suppress a live protective quote. Never
+        # expose a quote without candle context as eligible for entry.
+        for pair in self._held_pairs.difference(snapshot["pairs"], exit_only):
+            mark = finite_metric(self._fetch_live_price(pair))
+            if mark and mark > 0:
+                snapshot["pairs"][pair] = {"current_price": mark, "exit_only": True}
         if not snapshot["pairs"]:
             # Keep the stale report so the loop can say why it skipped.
             return snapshot if snapshot.get("stale_pairs") else None
@@ -695,8 +695,8 @@ class BotRunner:
             pair_data = pairs.get(pos.get("ticker"))
             if not pair_data:
                 continue
-            current = pair_data.get("current_price")
-            if current is not None:
+            current = finite_metric(pair_data.get("current_price"))
+            if current is not None and current >= 0:
                 pos["current_price"] = current
 
     def _execute_open(
@@ -742,6 +742,9 @@ class BotRunner:
             take_profit_price=tp_price,
             reasoning=reasoning,
         )
+        if not trade_id:
+            logger.warning("Bot %s paper trade was not acknowledged. Refresh the ledger.", self.bot_id)
+            return None
         logger.info(
             "Bot %s opened %s %s x%s @ $%.4f (mid $%.4f, slip %.1f bps, fee $%.2f, SL $%s, TP $%s, trade %s)",
             self.bot_id, action, ticker, qty, fill_price, market_price,
@@ -786,7 +789,7 @@ class BotRunner:
                 ticker=ticker, action=action, qty=qty,
                 market_price=market_price, reasoning=reasoning, levels=levels,
             )
-            return pos, None
+            return pos, None if pos else "No paper trade acknowledgement. Check the ledger before retrying."
         # Live orders keep the bot's configured stop and target: the live
         # path places them on the exchange and changes only with the
         # operator's go-ahead.
@@ -797,6 +800,7 @@ class BotRunner:
         pos, message = bot_writes.live(
             "open_live", lambda **order: open_live(self._config, **order),
             ticker=ticker, direction=direction, qty=qty, ref_price=market_price, reasoning=reasoning,
+            size_pct=(levels or {}).get("size_pct", 100.0),
         )
         if pos is None:
             logger.warning("Bot %s live open %s %s refused: %s", self.bot_id, action, ticker, message)
@@ -921,14 +925,44 @@ class BotRunner:
             )
         return rules.decide_signal(config, params, market_event, open_positions, self._followed, state, realized_pnl)
 
+    def _may_decide(self, fresh: dict) -> bool:
+        """A pause disables entries and model calls, never ongoing risk checks."""
+        from forven.bot_factory.circuit_breaker import check_circuit_breaker, check_llm_daily_cap
+
+        paused = fresh["runtime_status"] == "paused"
+        daily = paused and _db.bot_daily_pause(fresh.get("error_message"))
+        if paused:
+            self._reported_status = "paused"
+            if not daily:
+                return False
+        try:
+            if not check_circuit_breaker(self.bot_id):
+                self._set_status("paused", error_message="Circuit breaker tripped")
+                return False
+            if rules.needs_ai(fresh) and not check_llm_daily_cap(self.bot_id):
+                if not daily:
+                    self._set_status("paused", error_message="Daily AI cap reached (auto-resumes at UTC midnight)")
+                return False
+            if daily:
+                # The ledger rechecks the exact owner, pause and UTC date
+                # under a writer lock. Re-read the full config next tick.
+                if self.run_id and resume_bot_after_daily_cap(self.bot_id, self.run_id):
+                    self._reported_status = "running"
+                return False
+            return self._in_session_hours()
+        except Exception as exc:
+            logger.warning("Bot %s cannot verify decision limits (%s)", self.bot_id, type(exc).__name__)
+            return False
+
     async def _event_loop(self):
         """Main event loop — runs decision cycles on a timer.
 
         Each tick fetches fresh market data, enforces SL/TP, accrues funding,
         checks the drawdown limit, then feeds everything to the LLM.
         """
-        from forven.bot_factory.circuit_breaker import check_circuit_breaker, check_llm_daily_cap
-        from forven.bot_factory.engine import MIN_LLM_INTERVAL_SECONDS, run_decision_cycle, run_rule_cycle
+        from forven.bot_factory.engine import (
+            MIN_LLM_INTERVAL_SECONDS, check_risk_limits, run_decision_cycle, run_rule_cycle,
+        )
         from forven.bot_factory.memory import BotMemory
 
         logger.info(
@@ -975,36 +1009,10 @@ class BotRunner:
         while not self._shutdown:
             if not self._owns_bot():
                 break
-            # Check circuit breaker before doing any work
-            if not check_circuit_breaker(self.bot_id):
-                logger.warning("Bot %s circuit breaker tripped, pausing", self.bot_id)
-                self._set_status("paused", error_message="Circuit breaker tripped")
-                break
-
-            if not check_llm_daily_cap(self.bot_id):
-                # LIFE-2: daily cap is a RECOVERABLE pause. Sleep until the next
-                # UTC day (the counter resets read-side) and resume, instead of
-                # exiting the subprocess permanently and never coming back.
-                logger.info("Bot %s daily AI cap reached — sleeping until UTC reset", self.bot_id)
-                self._set_status(
-                    "paused",
-                    error_message="Daily AI cap reached (auto-resumes at UTC midnight)",
-                )
-                await self._sleep_until_utc_day_change()
-                if self._shutdown or not self._owns_bot():
-                    break
-                self._set_status("running")
-                continue
-
-            # Session hours check
-            if not self._in_session_hours():
-                await asyncio.sleep(60)
-                continue
-
             # Reload config for hot-updatable fields
             try:
                 fresh = get_bot(self.bot_id)
-                if (not fresh or fresh.get("id") != self.bot_id or fresh.get("runtime_status") != "running"
+                if (not fresh or fresh.get("id") != self.bot_id or fresh.get("runtime_status") not in ("running", "paused")
                         or fresh.get("execution_mode") not in ("live", "paper")
                         or fresh["execution_mode"] != self._config.get("execution_mode")):
                     raise ValueError("bot configuration unavailable or mode changed")
@@ -1068,14 +1076,21 @@ class BotRunner:
                 await asyncio.sleep(cooldown)
                 continue
 
-            if rules.normalize_bot_type(self._config.get("bot_type")) == rules.SIGNAL:
+            may_decide = self._may_decide(fresh)
+            if not may_decide and not open_positions:
+                if fresh["runtime_status"] == "paused" and not _db.bot_daily_pause(fresh.get("error_message")):
+                    return
+                await asyncio.sleep(min(cooldown, _RISK_TICK_SECONDS))
+                continue
+            self._held_pairs = {p["ticker"] for p in open_positions if p.get("ticker")}
+            if may_decide and rules.normalize_bot_type(self._config.get("bot_type")) == rules.SIGNAL:
                 try:
                     self._followed = self._load_followed_trades()
                 except Exception as e:
                     logger.warning("Bot %s cannot refresh followed trades (%s)", self.bot_id, type(e).__name__)
-                    await asyncio.sleep(cooldown)
-                    continue
+                    may_decide = False
 
+            self._scan_for_entries = may_decide
             # Fetch market data (run in thread to avoid blocking heartbeat)
             market_event = None
             try:
@@ -1125,6 +1140,10 @@ class BotRunner:
                 await asyncio.sleep(cooldown)
                 continue
             self._stale_noted = False
+            valid_marks = {
+                pair for pair, data in market_event["pairs"].items()
+                if (value := finite_metric(data.get("current_price"))) is not None and value >= 0
+            }
 
             # Funding cost accrual (perp-style configs only). Deducted from
             # realized_pnl so it flows through the drawdown gate. Ticks where
@@ -1163,6 +1182,8 @@ class BotRunner:
                 # (the daemon's mark watcher also covers them tick-level).
                 if str(pos.get("execution_type") or "paper").lower() == "live":
                     continue
+                if pos.get("ticker") not in valid_marks:
+                    continue
                 reason = _check_sl_tp_trigger(pos)
                 if not reason:
                     continue
@@ -1197,19 +1218,27 @@ class BotRunner:
             # Max-drawdown circuit breaker (peak-to-trough, session-scoped).
             # Done after the market update + auto-closes so unrealized P&L
             # reflects fresh prices. Persisted so restart can't reset it.
+            if any(p.get("ticker") not in valid_marks for p in open_positions):
+                logger.warning("Bot %s missing a fresh mark for an open lot. Skipping decisions", self.bot_id)
+                await asyncio.sleep(min(cooldown, _RISK_TICK_SECONDS))
+                continue
             unrealized = _compute_unrealized_pnl(open_positions)
             current_equity = starting_capital + realized_pnl + unrealized
+            max_dd = finite_metric(self._config.get("max_drawdown_pct", 3))
+            if not math.isfinite(current_equity) or not max_dd or not 0 < max_dd <= 100:
+                logger.warning("Bot %s invalid equity or drawdown limit. Check settings", self.bot_id)
+                await asyncio.sleep(min(cooldown, _RISK_TICK_SECONDS))
+                continue
             if current_equity > peak_equity:
                 peak_equity = current_equity
                 try:
                     update_bot_equity_state(self.bot_id, peak_equity=peak_equity)
                 except Exception:
                     pass
-            max_dd = float(self._config.get("max_drawdown_pct", 3) or 3)
             dd_pct = _drawdown_pct(peak_equity, current_equity)
-            if dd_pct > max_dd:
+            if dd_pct >= max_dd:
                 msg = (
-                    f"Max drawdown breached: {dd_pct:.2f}% > {max_dd:.2f}% "
+                    f"Max drawdown breached: {dd_pct:.2f}% >= {max_dd:.2f}% "
                     f"(peak ${peak_equity:,.2f} → now ${current_equity:,.2f})"
                 )
                 logger.warning("Bot %s %s — pausing", self.bot_id, msg)
@@ -1245,6 +1274,13 @@ class BotRunner:
                         )
                 self._set_status("paused", error_message=msg)
                 break
+
+            if not may_decide or (
+                not rules.is_rule_bot(self._config)
+                and all(pair.get("exit_only") for pair in market_event["pairs"].values())
+            ):
+                await asyncio.sleep(min(cooldown, _RISK_TICK_SECONDS))
+                continue
 
             # Rule bots decide in code every tick: no model, no candle gate.
             if rules.is_rule_bot(self._config):
@@ -1318,7 +1354,8 @@ class BotRunner:
 
                 if result.action_type == "paused":
                     logger.info("Bot %s paused: %s", self.bot_id, result.error)
-                    break
+                    await asyncio.sleep(min(cooldown, _RISK_TICK_SECONDS))
+                    continue
 
                 lost_ownership = False
                 for trade_data in result.trades():
@@ -1336,6 +1373,10 @@ class BotRunner:
                     if not self._owns_bot():
                         lost_ownership = True
                         break
+                    if is_open:
+                        pair_data = market_event.get("pairs", {}).get(ticker)
+                        if not pair_data or pair_data.get("exit_only"):
+                            continue
                     if ticker and (qty or is_close):
                         # Fetch live spot price for accurate entry/exit
                         price = self._fetch_live_price(ticker) or 0.0
@@ -1354,21 +1395,31 @@ class BotRunner:
                                 logger.warning("Bot %s discarded an outdated or unverifiable decision", self.bot_id)
                                 break
                             if is_open:
-                                # BUY → long, SHORT → short. Routed by execution
-                                # mode: paper = modeled fill, live = real order
-                                # through the sanctioned gate stack.
-                                new_pos, blocked_reason = self._execute_open_routed(
-                                    ticker=ticker,
-                                    action=action,
-                                    qty=qty,
-                                    market_price=price,
-                                    reasoning=trade_data.get("reasoning") or result.reasoning,
-                                    levels={
-                                        k: trade_data[k]
-                                        for k in ("stop_loss_pct", "take_profit_pct")
-                                        if k in trade_data
-                                    },
+                                # Pricing can move after the decision and earlier fills
+                                # in this cycle can consume remaining slots.
+                                allowed, reason = check_risk_limits(
+                                    trade_data, self._config, open_positions,
+                                    {"pairs": {ticker: {"current_price": price}}},
+                                    realized_pnl=realized_pnl,
                                 )
+                                if allowed is None:
+                                    new_pos, blocked_reason = None, reason
+                                else:
+                                    # BUY → long, SHORT → short. Routed by execution
+                                    # mode: paper = modeled fill, live = real order
+                                    # through the sanctioned gate stack.
+                                    new_pos, blocked_reason = self._execute_open_routed(
+                                        ticker=ticker,
+                                        action=action,
+                                        qty=qty,
+                                        market_price=price,
+                                        reasoning=trade_data.get("reasoning") or result.reasoning,
+                                        levels={
+                                            k: trade_data[k]
+                                            for k in ("stop_loss_pct", "take_profit_pct", "size_pct")
+                                            if k in trade_data
+                                        },
+                                    )
                                 if new_pos:
                                     open_positions.append(new_pos)
                                     memory.store(
@@ -1385,7 +1436,7 @@ class BotRunner:
                                     # Feed the refusal back so the LLM stops
                                     # re-proposing an open the gates will refuse.
                                     memory.store(
-                                        f"{action} {ticker} x{qty} REFUSED by live risk gates: "
+                                        f"{action} {ticker} x{qty} REFUSED: "
                                         f"{blocked_reason}",
                                         {"type": "trade_blocked", "ticker": ticker},
                                     )
@@ -1486,7 +1537,7 @@ class BotRunner:
 
         logger.info("Bot %s event loop stopped", self.bot_id)
 
-    async def run(self):
+    async def run(self) -> None:
         """Main entry point for the bot subprocess."""
         self._setup_signal_handlers()
 
@@ -1506,21 +1557,30 @@ class BotRunner:
             self.bot_id, self._config.get("name"), self._config.get("model"),
         )
 
-        # Run heartbeat, parent check, and event loop concurrently
+        # The decision loop and both monitors form one worker. A stopped
+        # decision loop must never be kept apparently healthy by a heartbeat.
+        tasks = [
+            asyncio.create_task(task())
+            for task in (self._heartbeat_loop, self._parent_check_loop, self._event_loop)
+        ]
         try:
-            await asyncio.gather(
-                self._heartbeat_loop(),
-                self._parent_check_loop(),
-                self._event_loop(),
-            )
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
         except asyncio.CancelledError:
             logger.info("Bot %s tasks cancelled", self.bot_id)
+            raise
         except Exception as e:
             logger.error("Bot %s crashed: %s", self.bot_id, e)
-            self._set_status("error", error_message=str(e))
+            if self._reported_status != "paused":
+                self._set_status("error", error_message=str(e))
         finally:
+            self._shutdown = True
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
             logger.info("Bot %s shutting down", self.bot_id)
-            if not self._superseded:
+            if not self._superseded and not self._preserve_run and self._reported_status not in ("paused", "error"):
                 self._set_status("stopped")
 
 

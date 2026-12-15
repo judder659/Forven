@@ -94,11 +94,12 @@ def _frame(first: pd.Timestamp, last: pd.Timestamp, freq: str = "h", close: floa
 
 
 def _write(path: Path, frame: pd.DataFrame, *, meta: dict[bytes, bytes] | None = None, **kwargs: Any) -> None:
-    import pyarrow as pa
     import pyarrow.parquet as pq
 
+    from forven.columnar import frame_to_arrow
+
     path.parent.mkdir(parents=True, exist_ok=True)
-    table = pa.Table.from_pandas(frame, preserve_index=False)
+    table = frame_to_arrow(frame)
     table = table.replace_schema_metadata({**(table.schema.metadata or {}), **(meta or {})})
     pq.write_table(table, path, **kwargs)
 
@@ -495,6 +496,109 @@ def test_reports_are_cached_per_data_fingerprint(lake_root, monkeypatch):
     _write(path, _frame(_full_history(now), now))  # the file changes -> fresh report and gate run
     second = contracts.spec_contract("BTC-USDT", "1h")
     assert second is not first and len(calls) == 2
+
+
+def test_fixed_window_checks_the_requested_history_without_claiming_live_freshness(
+    client, lake_root, monkeypatch,
+) -> None:
+    from forven.dataeng.contracts import spec_contract
+
+    monkeypatch.setattr("forven.research_contract.research_read_cutoff", lambda: None)
+    start = pd.Timestamp("2024-01-01", tz="UTC")
+    _ohlcv(lake_root, "BTC-USDT", "1h", start - 220 * H, start + 30 * D)
+    payload = {"symbol": "BTC/USDT", "timeframe": "1h", "start_date": "2024-01-01", "end_date": "2024-01-31"}
+    response = client.post("/api/data/readiness", json=payload)
+    assert response.status_code == 200
+    ready = response.json()
+    assert ready["verdict"] == "ready", ready
+    assert "2024-01-01" in ready["summary"] and "2024-01-31" in ready["summary"]
+    assert "current" not in ready["summary"] and not _by_kind(ready, "freshness")
+    assert "721/721" in _by_kind(ready, "series")[0]["detail"]
+    longer = spec_contract(**{**payload, "end_date": "2024-02-29"})
+    assert longer["verdict"] == "needs_data"
+    repair = _by_kind(longer, "series")[0]["fix"]["request"]
+    assert repair["history"] == {"mode": "range", "start": "2023-12-23", "end": "2024-02-29"}
+    assert spec_contract("BTC", "1h", history_days=30)["verdict"] == "needs_data"
+
+
+def test_fixed_window_uses_the_same_shift_and_exclusive_cutoff_as_research(lake_root, monkeypatch) -> None:
+    from forven.dataeng.contracts import spec_contract
+
+    cutoff = pd.Timestamp("2024-02-01", tz="UTC")
+    monkeypatch.setattr("forven.research_contract.research_read_cutoff", lambda: cutoff)
+    _ohlcv(lake_root, "BTC-USDT", "1h", cutoff - 60 * D, cutoff + 90 * D)
+    report = spec_contract("BTC", "1h", start_date="2024-03-01", end_date="2024-04-01")
+    assert report["verdict"] == "ready"
+    assert "2024-01-01" in report["summary"] and "2024-02-01" in report["summary"]
+    assert "744/744" in _by_kind(report, "series")[0]["detail"]
+    assert "holdout" in report["summary"].lower()
+
+
+def test_fixed_window_feed_ending_before_the_window_is_not_complete(lake_root, monkeypatch) -> None:
+    from forven.dataeng.contracts import spec_contract
+
+    monkeypatch.setattr("forven.research_contract.research_read_cutoff", lambda: None)
+    start = pd.Timestamp("2024-01-01", tz="UTC")
+    _ohlcv(lake_root, "BTC-USDT", "1h", start - 220 * H, start + 90 * D)
+    _stream(lake_root, "funding/BTC-USDT/history.parquet", "funding_rate", start - 30 * D, start - D, freq="8h")
+    report = spec_contract("BTC", "1h", start_date="2024-01-01", end_date="2024-01-31", streams=["funding"])
+    req = _stream_req(report, "funding")
+    assert req["status"] == "missing" and "0%" in req["detail"]
+    assert req["fix"]["request"]["streams"] == ["funding"]
+    assert req["fix"]["request"]["history"]["mode"] == "range"
+
+
+def test_unverifiable_quality_never_returns_ready_or_exposes_internal_error(lake_root, monkeypatch) -> None:
+    from forven.dataeng import contracts, quality_gate
+
+    now = _now()
+    _ohlcv(lake_root, "BTC-USDT", "1h", _full_history(now), now - H)
+    original = quality_gate.check_series_quality
+    monkeypatch.setattr(quality_gate, "check_series_quality", lambda *a, **k: quality_gate.QualityVerdict(
+        False, ["error: could not open /private/home/data"],
+    ))
+    report = contracts.spec_contract("BTC", "1h")
+    assert report["verdict"] == "blocked"
+    assert "retry" in _by_kind(report, "series")[0]["detail"].lower()
+    assert "/private/home" not in str(report)
+    monkeypatch.setattr(quality_gate, "check_series_quality", original)
+    assert contracts.spec_contract("BTC", "1h")["verdict"] == "ready"
+
+
+def test_readiness_cache_stays_bounded_during_a_burst() -> None:
+    from forven.dataeng.contracts import _remember
+
+    cache = {}
+    for i in range(500):
+        _remember(cache, (i,), str(i), 900)
+    assert len(cache) == 256
+    assert (0,) not in cache
+    assert cache[(499,)][1] == "499"
+
+
+def test_cached_window_is_invalidated_by_a_tail_only_repair(lake_root, monkeypatch) -> None:
+    from forven.data import tail_path
+    from forven.dataeng.contracts import spec_contract
+
+    monkeypatch.setattr("forven.research_contract.research_read_cutoff", lambda: None)
+    start = pd.Timestamp("2024-01-01", tz="UTC")
+    _ohlcv(lake_root, "BTC-USDT", "1h", start - 220 * H, start + 12 * D)
+    params = {"start_date": "2024-01-01", "end_date": "2024-01-31"}
+    assert spec_contract("BTC", "1h", **params)["verdict"] == "needs_data"
+    _write(tail_path("BTC-USDT", "1h"), _frame(start + 12 * D + H, start + 30 * D))
+    assert spec_contract("BTC", "1h", **params)["verdict"] == "ready"
+
+
+@pytest.mark.parametrize("change", [
+    {"start_date": None}, {"end_date": None}, {"start_date": "2024-03-02"},
+    {"end_date": "2024-01-01"}, {"end_date": "2041-01-01"},
+    {"history_days": 30}, {"start_date": "bogus"},
+])
+def test_fixed_window_rejects_ambiguous_or_invalid_dates(client, change: dict) -> None:
+    query = {"symbol": "BTC", "timeframe": "1h", "start_date": "2024-01-01", "end_date": "2024-02-01"}
+    response = client.post("/api/data/readiness", json={**query, **change})
+    assert response.status_code in (400, 422)
+    assert response.json()["detail"]
 
 
 # ---------------------------------------------------------------- venue divergence

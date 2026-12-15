@@ -72,6 +72,9 @@ def test_reconcile_exchange_positions_closes_ghost_trade_with_price(forven_db, m
     )
 
     monkeypatch.setattr("forven.exchange.hyperliquid.get_positions", lambda testnet=True: {"positions": []})
+    # Confirm verified absence, including orders. Missing local credentials
+    # must no longer make an unavailable orders endpoint look empty.
+    monkeypatch.setattr("forven.exchange.hyperliquid.get_open_orders", lambda testnet=True: [])
     monkeypatch.setattr("forven.exchange.hyperliquid.get_all_mids", lambda testnet=True: {"BTC": 110.0})
     monkeypatch.setattr(risk_mod, "log_activity", lambda *_args, **_kwargs: None)
 
@@ -110,6 +113,9 @@ def test_reconcile_exchange_positions_marks_incomplete_when_price_missing(forven
     )
 
     monkeypatch.setattr("forven.exchange.hyperliquid.get_positions", lambda testnet=True: {"positions": []})
+    # Confirm verified absence, including orders. Missing local credentials
+    # must no longer make an unavailable orders endpoint look empty.
+    monkeypatch.setattr("forven.exchange.hyperliquid.get_open_orders", lambda testnet=True: [])
     monkeypatch.setattr("forven.exchange.hyperliquid.get_all_mids", lambda testnet=True: {})
     monkeypatch.setattr(risk_mod, "log_activity", lambda *_args, **_kwargs: None)
 

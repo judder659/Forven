@@ -5,6 +5,7 @@ import {
 	isNotFoundError,
 } from './core';
 import { getForvenStrategiesQuery } from './forven';
+import { normalizeStage } from '$lib/utils/strategy';
 import { parseCoinBreakdown, parseMultiCoin, type CoinForward, type MultiCoinInfo } from './multiCoin';
 import type { ManualScannerRunResponse } from './forven';
 
@@ -91,14 +92,7 @@ function extractMetrics(value: unknown): Record<string, unknown> {
 }
 
 function strategyStageFromRow(row: Record<string, unknown>): string {
-	const raw = String(row.stage ?? row.status ?? 'quick_screen').trim().toLowerCase().replace(/-/g, '_');
-	if (!raw) return 'quick_screen';
-	if (raw === 'researching' || raw === 'developing') return 'quick_screen';
-	if (raw === 'backtesting') return 'gauntlet';
-	if (raw === 'paper_trading' || raw === 'papertrading') return 'paper';
-	if (raw === 'deployed' || raw === 'review' || raw === 'ceo_review' || raw === 'ceoreview') return 'live_graduated';
-	if (raw === 'retired' || raw === 'killed' || raw === 'trash') return 'archived';
-	return raw;
+	return normalizeStage(String(row.stage || row.status || 'quick_screen'));
 }
 
 function normalizeDashboardAction(raw: unknown, index: number): DashboardActionItem | null {

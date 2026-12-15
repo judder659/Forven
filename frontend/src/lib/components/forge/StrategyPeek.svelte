@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { createEventDispatcher, onMount } from 'svelte';
-	import type { PipelineExplainStrategy } from '$lib/api/lifecycle';
+	import type { PipelineExplainStrategy, PipelineExplainValidationEvidence } from '$lib/api/lifecycle';
 	import type { ManagerRow } from '$lib/utils/strategy';
 	import { stageClass } from '$lib/utils/strategy';
 	import type { ForwardRecord } from '$lib/utils/forge/forward';
@@ -64,6 +64,20 @@
 		return key.replace(/_/g, ' ').replace(/^\w/, (c) => c.toUpperCase());
 	}
 
+	function testResult(test: PipelineExplainValidationEvidence) {
+		if (test.stale_engine || test.stale) {
+			return { text: test.stale_engine ? 'Stale engine' : 'Stale', tone: 'text-[#e7b24a]' };
+		}
+		const state = test.status?.toLowerCase();
+		const verdict = test.verdict?.toUpperCase();
+		if (state === 'passed' || state === 'succeeded' || state === 'failed_gate') {
+			if (verdict === 'PASS' && state !== 'failed_gate') return { text: verdict, tone: 'text-[#3cc48f]' };
+			if (verdict === 'FAIL') return { text: verdict, tone: 'text-[#f2956f]' };
+			return { text: 'No verdict', tone: 'text-sc-ink3' };
+		}
+		return { text: state ? testLabel(state) : '—', tone: 'text-sc-ink2' };
+	}
+
 	function onKey(event: KeyboardEvent) {
 		if (event.key === 'Escape') dispatch('close');
 	}
@@ -81,7 +95,7 @@
 		{ label: 'Win rate', value: fmtPct(row.win_rate, 1, false), tone: '' },
 		{ label: 'Profit factor', value: row.profit_factor_is_infinite ? '∞' : fmtNum(row.profit_factor, 2), tone: '' },
 		{ label: 'Trades', value: row.total_trades === null ? '—' : String(Math.round(row.total_trades)), tone: '' },
-		{ label: 'Robustness', value: row.robustness_score === null ? '—' : `${Math.round(row.robustness_score)}`, tone: '' },
+		{ label: 'Weighted score', value: fmtNum(row.robustness_score, 1), tone: '' },
 		{ label: 'Deflated Sharpe', value: fmtNum(row.deflated_sharpe, 2), tone: '' },
 	];
 </script>
@@ -250,14 +264,14 @@
 							<dd class="m-0 text-right font-plex-mono text-sc-ink2">{gauntlet.tests_passed ?? 0}/{gauntlet.tests_total} passed</dd>
 						{/if}
 						{#if gauntlet && gauntlet.composite_robustness_score !== null}
-							<dt class="text-sc-ink3">Robustness score</dt>
-							<dd class="m-0 text-right font-plex-mono text-sc-ink2">{Math.round(gauntlet.composite_robustness_score)}{#if gauntlet.min_robustness_score !== null}<span class="text-sc-ink3"> / min {Math.round(gauntlet.min_robustness_score)}</span>{/if}</dd>
+							<dt class="text-sc-ink3" title="Used to rank strategies. Check the required tests for promotion.">Weighted score</dt>
+							<dd class="m-0 text-right font-plex-mono text-sc-ink2">{fmtNum(gauntlet.composite_robustness_score, 1)} / 100</dd>
 						{/if}
 						{#each tests as [key, test] (key)}
+							{@const result = testResult(test)}
 							<dt class="text-sc-ink3">{testLabel(key)}</dt>
 							<dd class="m-0 text-right text-sc-ink2">
-								<span class={String(test.verdict ?? test.status ?? '').toLowerCase().includes('pass') ? 'text-[#3cc48f]' : String(test.verdict ?? test.status ?? '').toLowerCase().includes('fail') ? 'text-[#f2956f]' : ''}>{test.verdict ?? test.status ?? '—'}</span>
-								{#if test.stale || test.stale_engine}<span class="ml-1 rounded border border-[#e7b24a]/40 px-1 text-[10px] text-[#e7b24a]">stale</span>{/if}
+								<span class={result.tone}>{result.text}</span>
 								{#if test.age_days !== null && test.age_days !== undefined}<span class="text-sc-ink3"> · {daysLabel(test.age_days)} old</span>{/if}
 							</dd>
 						{/each}

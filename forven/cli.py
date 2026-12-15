@@ -5,14 +5,40 @@
 
 import click
 
+from forven import __version__
 from forven.config import ensure_dirs
 
 
 @click.group()
-@click.version_option(package_name="forven")
+@click.version_option(version=__version__, prog_name="forven")
 def cli():
     """Forven — Algorithmic trading operations framework."""
     ensure_dirs()
+
+
+@cli.group()
+def storage() -> None:
+    """Recover files copied by Settings > Data > Storage & archives."""
+
+
+@storage.command("restore")
+@click.argument("archive", type=click.Path(exists=True, dir_okay=False))
+@click.option("--to", "destination", type=click.Path(file_okay=False), required=True,
+              help="A new local directory. Existing directories and live files are never replaced.")
+def storage_restore(archive: str, destination: str) -> None:
+    """Verify and unpack one .fva file into a new, separate directory."""
+    from pathlib import Path
+
+    from forven.storage_archive.codec import ArchiveError, restore
+
+    try:
+        phrase = click.prompt("Recovery passphrase", hide_input=True)
+        receipt = restore(Path(archive), Path(destination), phrase)
+    except ArchiveError as exc:
+        raise click.ClickException(str(exc)) from exc
+    except OSError as exc:
+        raise click.ClickException("Check the drive, read permissions and free space in the recovery folder.") from exc
+    click.echo(f"Verified and restored {receipt.name} ({receipt.size} bytes). SHA-256 {receipt.sha256}")
 
 
 # --- Auth commands ---
@@ -88,11 +114,19 @@ def db():
     """Database operations."""
 
 
+def _prepare_runtime_db() -> None:
+    from forven.db import init_runtime_db
+
+    try:
+        init_runtime_db()
+    except RuntimeError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
 @db.command("init")
 def db_init():
     """Initialize the SQLite database."""
-    from forven.db import init_db
-    init_db()
+    _prepare_runtime_db()
     click.echo("Database initialized.")
 
 
@@ -100,9 +134,9 @@ def db_init():
 def db_migrate():
     """Import existing JSON state from OpenClaw into SQLite."""
     from forven.config import OPENCLAW_WORKSPACE
-    from forven.db import init_db, migrate_from_openclaw
+    from forven.db import migrate_from_openclaw
 
-    init_db()
+    _prepare_runtime_db()
     data_dir = OPENCLAW_WORKSPACE / "trading" / "data"
     if not data_dir.exists():
         click.echo(f"Data directory not found: {data_dir}")
@@ -113,13 +147,14 @@ def db_migrate():
 @db.command("restore-snapshot")
 @click.argument("snapshot_id")
 def db_restore_snapshot(snapshot_id):
-    """Restore a strategy's stage/status from a migration snapshot."""
-    from forven.db import init_db, restore_migration_snapshot
+    """Restore Quick Screen or Gauntlet for the original strategy and print the undo ID."""
+    from forven.db import restore_migration_snapshot
 
-    init_db()
+    _prepare_runtime_db()
     try:
         result = restore_migration_snapshot(snapshot_id)
         click.echo(f"Restored {result['strategy_id']} to stage={result['restored_stage']}")
+        click.echo(f"Undo snapshot ID {result['recovery_snapshot_id']}")
     except ValueError as exc:
         click.echo(f"Error: {exc}", err=True)
         raise SystemExit(1)
@@ -418,6 +453,10 @@ def bot():
 def bot_start():
     """Start the Discord bot (foreground)."""
     from forven.bot import run_bot
+    from forven.scheduler import on_scheduled_backup
+    from forven.storage_archive.jobs import after_backup
+
+    on_scheduled_backup(after_backup)
     run_bot()
 
 
@@ -531,10 +570,9 @@ def scheduler_disable(job_id):
 def scheduler_run(job_id):
     """Force-run a scheduler job now."""
     import asyncio
-    from forven.db import init_db
     from forven.scheduler import run_job
 
-    init_db()
+    _prepare_runtime_db()
 
     with __import__("forven.db", fromlist=["get_db"]).get_db() as conn:
         row = conn.execute("SELECT * FROM scheduler_jobs WHERE id = ?", (job_id,)).fetchone()
@@ -935,22 +973,35 @@ def team_list():
 @click.option("--model-id", default=None, help="Specific model ID")
 @click.option("--schedule", default=None, help="Schedule (cron expr or interval in ms)")
 @click.option("--schedule-type", default="on_demand", type=click.Choice(["cron", "interval", "on_demand"]))
-def team_create(agent_id, name, role, model, model_id, schedule, schedule_type):
+def team_create(
+    agent_id: str, name: str, role: str, model: str, model_id: str | None, schedule: str | None, schedule_type: str,
+) -> None:
     """Create a new agent."""
-    from forven.agents.manager import create_agent
-    result = create_agent(agent_id, name, role, model, model_id, schedule_type, schedule)
+    from forven.agents.manager import RESERVED_AGENT_IDS, AgentIdentityError, create_agent
+
+    if agent_id.strip().lower() in RESERVED_AGENT_IDS:
+        raise click.ClickException("This agent ID is reserved. Choose a different ID for your agent.")
+    try:
+        result = create_agent(agent_id, name, role, model, model_id, schedule_type, schedule)
+    except AgentIdentityError as exc:
+        raise click.ClickException(str(exc)) from None
     click.echo(f"Created agent: {result['name']} ({result['id']})")
+
+
+_UNKNOWN_TEAM_MEMBER = "Agent not found. Run forven team list and choose an existing ID."
 
 
 @team.command("inspect")
 @click.argument("agent_id")
-def team_inspect(agent_id):
+def team_inspect(agent_id: str) -> None:
     """Show detailed agent info."""
     from forven.agents.manager import inspect_agent
+    from forven.db import ensure_db_initialized
+
+    ensure_db_initialized()
     info = inspect_agent(agent_id)
     if "error" in info:
-        click.echo(info["error"])
-        return
+        raise click.ClickException(_UNKNOWN_TEAM_MEMBER)
     click.echo(f"Name: {info['name']}")
     click.echo(f"Role: {info['role']}")
     click.echo(f"Model: {info.get('model', '?')}/{info.get('model_id', '?')}")
@@ -968,29 +1019,56 @@ def team_inspect(agent_id):
 @click.argument("task_description")
 @click.option("--type", "task_type", default="research", help="Task type")
 @click.option("--title", default=None, help="Task title")
-def team_assign(agent_id, task_description, task_type, title):
-    """Queue a task for an agent (Brain assigns)."""
+def team_assign(agent_id: str, task_description: str, task_type: str, title: str | None) -> None:
+    """Queue an operator request through the Brain's normal approval checks."""
     from forven.brain import assign_task
-    title = title or task_description[:60]
-    assign_task(agent_id, task_type, title, task_description)
-    click.echo(f"Assigned task to {agent_id}: {title}")
+    from forven.db import agent_is_retired, ensure_db_initialized, get_db
+
+    ensure_db_initialized()
+    with get_db() as conn:
+        agent = conn.execute("SELECT enabled FROM agents WHERE id=?", (agent_id,)).fetchone()
+        if not agent:
+            raise click.ClickException(_UNKNOWN_TEAM_MEMBER)
+        if agent_is_retired(conn, agent_id) or task_type.strip().lower() == "execution":
+            raise click.ClickException("Agent execution is retired. Assign research to an active agent in Agents.")
+        if agent["enabled"] != 1:
+            raise click.ClickException("This agent is disabled. Enable it first or choose another agent.")
+    task_id = assign_task(agent_id, task_type, title or task_description[:60], task_description, source="user")
+    with get_db() as conn:
+        row = conn.execute("SELECT display_id, agent_id, status FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+    if not row:
+        raise click.ClickException("Could not verify the task. Review Tasks in Agents before trying again.")
+    if row["agent_id"] != agent_id or row["status"] in {"cancelled", "failed"}:
+        raise click.ClickException(f"Task {row['display_id']} was not assigned. Review its status in Agents.")
+    status = "waiting for approval" if row["status"] == "blocked" else row["status"]
+    click.echo(f"Task {row['display_id']} for {agent_id} is {status}.")
+
+
+def _set_team_enabled(agent_id: str, enabled: bool) -> None:
+    from forven.agents.manager import RetiredAgent, update_agent
+    from forven.db import ensure_db_initialized
+
+    ensure_db_initialized()
+    try:
+        if not update_agent(agent_id, enabled=enabled):
+            raise click.ClickException(_UNKNOWN_TEAM_MEMBER)
+    except RetiredAgent as exc:
+        raise click.ClickException(str(exc)) from None
 
 
 @team.command("enable")
 @click.argument("agent_id")
-def team_enable(agent_id):
+def team_enable(agent_id: str) -> None:
     """Enable an agent."""
-    from forven.agents.manager import update_agent
-    update_agent(agent_id, enabled=1)
+    _set_team_enabled(agent_id, True)
     click.echo(f"Enabled agent: {agent_id}")
 
 
 @team.command("disable")
 @click.argument("agent_id")
-def team_disable(agent_id):
+def team_disable(agent_id: str) -> None:
     """Disable an agent."""
-    from forven.agents.manager import update_agent
-    update_agent(agent_id, enabled=0)
+    _set_team_enabled(agent_id, False)
     click.echo(f"Disabled agent: {agent_id}")
 
 
@@ -1250,161 +1328,31 @@ def execution():
 
 @execution.command("mode")
 @click.argument("mode", required=False)
-def execution_mode(mode):
-    """Get or set execution mode (paper/live).
+def execution_mode(mode: str | None) -> None:
+    """Show the effective mode and network, or select paper trading."""
+    from forven.cli_execution import select_paper, show_mode
 
-    Paper mode: trades executed on HyperLiquid TESTNET (fake money).
-    Live mode: trades executed on HyperLiquid TESTNET (mainnet reserved for future).
-    """
-    from rich.console import Console
-    from forven.config import get_execution_mode, set_execution_mode
-
-    console = Console()
-
-    if not mode:
-        current = get_execution_mode()
-        color = "green" if current == "live" else "yellow"
-        console.print(f"\nExecution mode: [{color}]{current.upper()}[/{color}]")
-        if current == "paper":
-            console.print("[dim]Trades execute on HyperLiquid testnet (fake money).[/dim]")
-        else:
-            console.print("[bold red]LIVE MODE — orders sent to HyperLiquid testnet[/bold red]")
-        return
-
-    if mode not in ("paper", "live"):
-        console.print("[red]Invalid mode. Use 'paper' or 'live'.[/red]")
-        return
-
-    if mode == "live":
-        console.print("\n[bold red]WARNING: Live mode sends REAL orders to HyperLiquid testnet.[/bold red]")
-        console.print("The execution-trader agent will place market/limit orders on your behalf.")
-        if not click.confirm("Are you sure you want to enable live trading?"):
-            console.print("Cancelled.")
-            return
-
-    set_execution_mode(mode)
-    color = "green" if mode == "live" else "yellow"
-    console.print(f"\nExecution mode set to: [{color}]{mode.upper()}[/{color}]")
+    if mode is not None:
+        if mode != "paper":
+            raise click.ClickException("This command supports only paper. Review the network in Settings.")
+        select_paper()
+    show_mode()
 
 
 @execution.command("status")
-def execution_status():
-    """Show execution system status — mode, pending tasks, exchange positions."""
-    from rich.console import Console
-    from rich.table import Table
-    from forven.config import get_execution_mode
-    from forven.db import get_db, init_db
+def execution_status() -> None:
+    """Show the execution network, recovery state and verified wallet positions."""
+    from forven.cli_execution import show_execution_status
 
-    init_db()
-    console = Console()
-
-    mode = get_execution_mode()
-    color = "green" if mode == "live" else "yellow"
-    console.print("\n[bold]Execution Status[/bold]")
-    console.print(f"Mode: [{color}]{mode.upper()}[/{color}]\n")
-
-    # Pending execution tasks
-    with get_db() as conn:
-        pending = conn.execute(
-            "SELECT * FROM agent_tasks WHERE agent_id='execution-trader' AND status='pending' ORDER BY created_at DESC LIMIT 10"
-        ).fetchall()
-        running = conn.execute(
-            "SELECT * FROM agent_tasks WHERE agent_id='execution-trader' AND status='running'"
-        ).fetchall()
-        recent = conn.execute(
-            "SELECT * FROM agent_tasks WHERE agent_id='execution-trader' AND status IN ('done', 'failed') ORDER BY completed_at DESC LIMIT 5"
-        ).fetchall()
-
-    if pending:
-        table = Table(title=f"Pending Execution Tasks ({len(pending)})")
-        table.add_column("ID")
-        table.add_column("Title")
-        table.add_column("Created")
-        for t in pending:
-            table.add_row(str(t["id"]), t["title"][:60], t["created_at"])
-        console.print(table)
-    else:
-        console.print("[dim]No pending execution tasks[/dim]")
-
-    if running:
-        console.print(f"[yellow]Running: {len(running)} task(s)[/yellow]")
-
-    if recent:
-        table = Table(title="Recent Executions")
-        table.add_column("ID")
-        table.add_column("Title")
-        table.add_column("Status")
-        table.add_column("Completed")
-        for t in recent:
-            status_color = "green" if t["status"] == "done" else "red"
-            table.add_row(str(t["id"]), t["title"][:60], f"[{status_color}]{t['status']}[/{status_color}]", t["completed_at"] or "")
-        console.print(table)
-
-    # Exchange positions (testnet — shown for all modes)
-    try:
-        from forven.exchange.hyperliquid import get_positions, get_account_value
-        acct = get_account_value(testnet=True)
-        console.print("\n[bold]Exchange Account (Testnet)[/bold]")
-        console.print(f"  Equity: ${acct['accountValue']:,.2f}")
-        console.print(f"  Margin: ${acct['totalMarginUsed']:,.2f}")
-        console.print(f"  Available: ${acct['totalRawUsd']:,.2f}")
-
-        positions = get_positions(testnet=True)
-        pos_list = positions.get("positions", [])
-        active = [p for p in pos_list if float(p.get("position", p).get("szi", 0)) != 0]
-        if active:
-            table = Table(title="Exchange Positions (Testnet)")
-            table.add_column("Asset")
-            table.add_column("Direction")
-            table.add_column("Size")
-            table.add_column("Entry")
-            table.add_column("uPnL")
-            for pos in active:
-                p = pos.get("position", pos)
-                szi = float(p.get("szi", 0))
-                table.add_row(
-                    p.get("coin", ""),
-                    "LONG" if szi > 0 else "SHORT",
-                    f"{abs(szi):.6f}",
-                    f"${float(p.get('entryPx', 0)):,.2f}",
-                    f"${float(p.get('unrealizedPnl', 0)):,.2f}",
-                )
-            console.print(table)
-        else:
-            console.print("[dim]No open positions on exchange[/dim]")
-    except Exception as e:
-        console.print(f"[red]Exchange query failed: {e}[/red]")
+    show_execution_status()
 
 
 @execution.command("reconcile")
-def execution_reconcile():
-    """Run position reconciliation between SQLite and exchange."""
-    from rich.console import Console
-    from forven.exchange.risk import reconcile_all_books
-    from forven.db import init_db
+def execution_reconcile() -> None:
+    """Reconcile local positions against the selected network without adopting new trades."""
+    from forven.cli_execution import reconcile_positions
 
-    init_db()
-    console = Console()
-
-    result = reconcile_all_books()
-    if result.get("error"):
-        console.print(f"[red]{result['error']}[/red]")
-        return
-
-    if result.get("note"):
-        console.print(f"[dim]{result['note']}[/dim]")
-        return
-
-    console.print("\n[bold]Position Reconciliation[/bold]")
-    console.print(f"  SQLite open trades: {result['sqlite_open']}")
-    console.print(f"  Exchange positions:  {result['exchange_open']}")
-
-    if result["synced"]:
-        console.print("[green]Positions are in sync.[/green]")
-    else:
-        console.print(f"\n[red]{len(result['discrepancies'])} discrepancies found:[/red]")
-        for d in result["discrepancies"]:
-            console.print(f"  [{d['type']}] {d['details']}")
+    reconcile_positions()
 
 
 # --- Strategy optimize (shortcut) ---
@@ -1450,11 +1398,9 @@ def status():
     console = Console()
     console.print("\n[bold]Forven System Status[/bold]\n")
 
-    # Execution mode
-    from forven.config import get_execution_mode
-    mode = get_execution_mode()
-    mode_color = "green" if mode == "live" else "yellow"
-    console.print(f"Execution: [{mode_color}]{mode.upper()}[/{mode_color}]")
+    from forven.cli_execution import show_mode
+
+    show_mode()
 
     # Auth
     from forven.auth.store import get_status_rows

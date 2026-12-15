@@ -9,6 +9,7 @@
 		AUX_META,
 		BRAIN_ID,
 		cloneDraft,
+		credentialConflict,
 		loadRouting,
 		providerOfKey,
 		routingChanges,
@@ -36,6 +37,8 @@
 	let loading = true;
 	let saving = false;
 	let showChanges = false;
+	let saveError = '';
+	let needsReload = false;
 	let bulkKey = '';
 	let bulkFallbacks: string[] = [];
 
@@ -48,11 +51,15 @@
 	};
 	$: changes = base && draft ? routingChanges(base, draft, agents, labelOf) : [];
 	$: onDirtyChange?.(changes.length > 0);
-	$: policyMissing = !$agentsConfig.policy;
+	$: incomplete = !$agentsConfig.policy || loadErrors.length > 0;
+	$: needsConfirmation = base && draft && AUX_KINDS.some((kind) => credentialConflict(base!.aux[kind], draft!.aux[kind]));
 
 	async function load() {
 		loading = true;
-		await agentsConfig.ensureLoaded();
+		saveError = '';
+		if (needsReload) await agentsConfig.load();
+		else await agentsConfig.ensureLoaded();
+		needsReload = false;
 		const snapshot = await loadRouting($agentsConfig.policy);
 		agents = snapshot.agents;
 		base = snapshot.draft;
@@ -93,23 +100,29 @@
 	}
 
 	async function save() {
-		if (!base || !draft || changes.length === 0) return;
+		if (!base || !draft || !changes.length || saving || incomplete || needsReload || needsConfirmation) return;
+		const count = changes.length;
+		saveError = '';
 		saving = true;
 		try {
 			const updated = await saveRouting(base, draft, agents, $agentsConfig.policy);
 			agentsConfig.setPolicy(updated);
-			base = cloneDraft(draft);
 			showChanges = false;
+			// Read the server's new revision and private-setting flags. A queued
+			// clear must not survive into the next edit.
+			await load();
 			void agentsConfig.load();
-			addToast(`Saved ${changes.length} change${changes.length === 1 ? '' : 's'}.`, 'success');
+			addToast(`Saved ${count} change${count === 1 ? '' : 's'}.`, 'success');
 		} catch (error) {
-			addToast(error instanceof Error ? error.message : 'Could not save the model changes.', 'error', undefined, 9000);
+			needsReload = error instanceof Error && (('status' in error && error.status === 409) || error.name === 'ApiOutcomeUnknownError');
+			saveError = error instanceof Error ? error.message : 'Could not save the model changes. Check the saved assignments before retrying.';
 		} finally {
 			saving = false;
 		}
 	}
 
 	function discard() {
+		saveError = '';
 		if (base) draft = cloneDraft(base);
 		showChanges = false;
 	}
@@ -168,7 +181,7 @@
 	}
 </script>
 
-<div class="grid gap-4" data-testid="setup-agent-models">
+<div class="grid min-w-0 gap-4" data-testid="setup-agent-models" inert={saving} aria-busy={saving}>
 	<section class="grid gap-px overflow-hidden rounded-md border border-sc-line bg-sc-line md:grid-cols-3" aria-label="Setup checklist">
 		<div class="bg-sc-panel px-3.5 py-3">
 			<p class="m-0 flex items-center gap-2 text-[12.5px] font-medium text-sc-ink">
@@ -202,8 +215,8 @@
 
 	{#if loadErrors.length > 0}
 		<p class="m-0 rounded-md border border-[#e7b24a]/40 bg-[#e7b24a]/10 px-3 py-2 text-[12px] text-[#e7b24a]" role="alert">
-			Could not load {loadErrors.join(', ')}.{#if policyMissing}{' '}Saving is off until it loads, so stored fallbacks are never overwritten.{/if}
-			<button type="button" class="ml-1 underline" on:click={() => void load()}>Retry</button>
+			Could not load {loadErrors.join(', ')}. Saving is off until all assignments load.
+			<button type="button" class="ml-1 underline" on:click={() => void load()}>{changes.length ? 'Reload and discard edits' : 'Retry'}</button>
 		</p>
 	{/if}
 
@@ -264,7 +277,7 @@
 		<section class="overflow-hidden rounded-md border border-sc-line bg-sc-panel" aria-label="Background tasks">
 			<header class="border-b border-sc-line px-3.5 py-2.5">
 				<h3 class="m-0 text-[13px] font-semibold text-sc-ink">Background tasks</h3>
-				<p class="m-0 text-[11.5px] text-sc-ink3">Small jobs the Brain hands off. Left on the built-in default, they use OpenRouter models; if OpenRouter is not connected the call moves to a connected model, or fails.</p>
+				<p class="m-0 text-[11.5px] text-sc-ink3">Small jobs the Brain hands off. The built-in default uses OpenRouter. If it’s unavailable, Forven can use another connected, selected model. Otherwise the task stops.</p>
 			</header>
 			<ul class="m-0 list-none divide-y divide-sc-line p-0">
 				{#each AUX_KINDS as kind (kind)}
@@ -275,11 +288,26 @@
 							<p class="m-0 truncate text-[12.5px] font-medium text-sc-ink">{AUX_META[kind].label}</p>
 							<p class="m-0 text-[11px] text-sc-ink3">{AUX_META[kind].help}</p>
 						</div>
-						<ModelSelect value={slot.key} {options} {shortlist} unsetLabel="Built-in default" ariaLabel={`${AUX_META[kind].label} model`} on:change={(event) => setAux(kind, { key: event.detail.value })} />
+						<ModelSelect value={slot.key} {options} {shortlist} unsetLabel="Built-in default" ariaLabel={`${AUX_META[kind].label} model`} on:change={(event) => setAux(kind, { key: event.detail.value, clearCredentials: false })} />
 						<FallbackList fallbacks={slot.fallbacks} primary={slot.key} {options} {shortlist} ariaLabel={`${AUX_META[kind].label} fallback`} on:change={(event) => setAux(kind, { fallbacks: event.detail.fallbacks })} />
 						<p class={`m-0 flex items-center gap-1.5 text-[11.5px] ${TONE_TEXT[status.tone]}`} title={status.help}>
 							{#if status.text}<span class={`h-1.5 w-1.5 shrink-0 rounded-full ${TONE_DOT[status.tone]}`} aria-hidden="true"></span>{status.text}{:else}<span class="text-sc-ink3">built-in default</span>{/if}
 						</p>
+						{#if slot.hasCredentials && base}
+							{@const blocked = credentialConflict(base.aux[kind], slot)}
+							<div class="grid min-w-0 gap-1 rounded-md border border-sc-line bg-sc-panel2 px-3 py-2 text-[12px] text-sc-ink2 lg:col-span-full">
+								<p class="m-0">Saved {slot.credentialLabel} · private to this task</p>
+								{#if blocked}
+									<p class="m-0 font-medium text-sc-ink" role="alert">Keep the original provider or confirm removal before switching.</p>
+								{/if}
+								<label class="flex cursor-pointer items-start gap-2 py-0.5 text-sc-ink">
+									<input type="checkbox" class="mt-0.5 shrink-0" checked={Boolean(slot.clearCredentials)}
+										aria-label={`Clear saved credentials for ${AUX_META[kind].label}`}
+										on:change={(event) => setAux(kind, { clearCredentials: event.currentTarget.checked })} />
+									Remove the saved {slot.credentialLabel} when I save changes
+								</label>
+							</div>
+						{/if}
 					</li>
 				{/each}
 			</ul>
@@ -305,24 +333,33 @@
 	{/if}
 
 	{#if changes.length > 0}
-		<div class="sticky bottom-0 z-10 rounded-md border border-sc-line2 bg-sc-panel2 shadow-2xl" data-testid="setup-review">
+		<div class="sticky bottom-0 z-10 max-h-[45dvh] overflow-y-auto rounded-md border border-sc-line2 bg-sc-panel2 shadow-2xl" data-testid="setup-review">
+			{#if saveError}
+				<p class="m-0 border-b border-sc-line px-3.5 py-2 text-[12px] text-sc-ink" role="alert">
+					{saveError}
+					<button type="button" class="ml-1 underline" on:click={() => void load()}>Reload and discard edits</button>
+				</p>
+			{/if}
+			{#if needsConfirmation}
+				<p class="m-0 border-b border-sc-line px-3.5 py-2 text-[12px] text-sc-ink">Review the saved credentials under Background tasks.</p>
+			{/if}
 			{#if showChanges}
-				<ul class="m-0 max-h-56 list-none divide-y divide-sc-line overflow-y-auto border-b border-sc-line p-0 text-[12px]">
+				<ul class="m-0 max-h-[22dvh] list-none divide-y divide-sc-line overflow-y-auto border-b border-sc-line p-0 text-[12px]">
 					{#each changes as change (change.slot + change.what)}
-						<li class="grid grid-cols-[minmax(0,180px)_minmax(0,1fr)] gap-3 px-3.5 py-1.5">
-							<span class="truncate text-sc-ink2">{change.who} · {change.what === 'model' ? 'model' : 'fallbacks'}</span>
-							<span class="min-w-0 truncate font-plex-mono text-[11.5px]"><span class="text-sc-ink3 line-through">{change.before}</span> <span class="text-sc-ink3">→</span> <span class="text-sc-ink">{change.after}</span></span>
+						<li class="grid min-w-0 gap-0.5 px-3.5 py-1.5 [overflow-wrap:anywhere] sm:grid-cols-[minmax(0,180px)_minmax(0,1fr)] sm:gap-3">
+							<span class="text-sc-ink2">{change.who} · {change.what}</span>
+							<span class="min-w-0 font-plex-mono text-[11.5px]"><span class="text-sc-ink3 line-through">{change.before}</span> <span class="text-sc-ink3">→</span> <span class="text-sc-ink">{change.after}</span></span>
 						</li>
 					{/each}
 				</ul>
 			{/if}
-			<div class="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5">
+			<div class="sticky bottom-0 flex flex-wrap items-center justify-between gap-2 bg-sc-panel2 px-3.5 py-2.5">
 				<button type="button" class="text-[12.5px] text-sc-ink hover:underline" on:click={() => (showChanges = !showChanges)}>
 					{changes.length} unsaved change{changes.length === 1 ? '' : 's'} · {showChanges ? 'hide' : 'review'}
 				</button>
 				<div class="flex gap-2">
-					<button type="button" class="rounded-md border border-sc-line2 px-3 py-1 text-[12px] text-sc-ink2 hover:text-sc-ink disabled:opacity-40" disabled={saving} on:click={discard}>Discard</button>
-					<button type="button" class="rounded-md bg-sc-ink px-3 py-1 text-[12px] font-medium text-black hover:bg-white disabled:opacity-40" disabled={saving || policyMissing} on:click={save}>{saving ? 'Saving…' : 'Save changes'}</button>
+					<button type="button" class="rounded-md border border-sc-line2 px-3 py-1 text-[12px] text-sc-ink2 hover:text-sc-ink disabled:opacity-40" disabled={saving || needsReload} on:click={discard}>Discard</button>
+					<button type="button" class="rounded-md bg-sc-ink px-3 py-1 text-[12px] font-medium text-sc-bg hover:opacity-90 disabled:opacity-40" disabled={saving || incomplete || needsReload || Boolean(needsConfirmation)} on:click={save}>{saving ? 'Saving…' : 'Save changes'}</button>
 				</div>
 			</div>
 		</div>

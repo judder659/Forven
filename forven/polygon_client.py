@@ -14,7 +14,7 @@ from typing import Any
 import httpx
 import pandas as pd
 
-from forven.config import get_polygon_api_key, redact_api_key
+from forven.config import get_polygon_api_key
 from forven.rate_limiter import RateLimiter
 from forven.symbol_mapping import AssetClass, detect_asset_class, timeframe_to_polygon, to_polygon
 
@@ -63,7 +63,6 @@ class PolygonClient:
             timeout=_DEFAULT_TIMEOUT,
             headers={"Authorization": f"Bearer {self._api_key}"},
         )
-        log.info("PolygonClient initialized (key: %s)", redact_api_key(self._api_key))
 
     def close(self) -> None:
         self._client.close()
@@ -197,15 +196,16 @@ class PolygonClient:
         return self._request("GET", "/v1/marketstatus/now")
 
     def validate_key(self) -> bool:
-        """Test if the API key is valid by making a lightweight call."""
+        """Return a verdict only on a recognized response or explicit denial."""
         try:
-            self._request("GET", "/v1/marketstatus/now")
-            return True
+            data = self._request("GET", "/v1/marketstatus/now", probe=True)
         except PolygonAuthError:
             return False
-        except Exception:
-            # Network errors etc. don't mean the key is invalid
-            return True
+        if (not isinstance(data, dict) or not isinstance(data.get("market"), str)
+                or not data["market"].strip() or data.get("error")
+                or str(data.get("status") or "").lower() in {"error", "failed"}):
+            raise PolygonError("Market status was unavailable. Retry the key check.")
+        return True
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -216,17 +216,21 @@ class PolygonClient:
         method: str,
         path: str,
         params: dict[str, Any] | None = None,
+        *,
+        probe: bool = False,
     ) -> dict[str, Any]:
         """Make a rate-limited, retrying HTTP request to Polygon."""
         last_error: Exception | None = None
 
-        for attempt in range(_MAX_RETRIES):
+        for attempt in range(1 if probe else _MAX_RETRIES):
             self._rate_limiter.acquire()
             try:
-                resp = self._client.request(method, path, params=params)
+                resp = self._client.request(method, path, params=params, timeout=8.0 if probe else _DEFAULT_TIMEOUT)
 
-                if resp.status_code == 403:
+                if resp.status_code in (401, 403):
                     raise PolygonAuthError("Invalid Polygon API key")
+                if probe and resp.status_code != 200:
+                    raise PolygonError("Market status was unavailable. Retry the key check.")
                 if resp.status_code == 429:
                     wait = _RETRY_BACKOFF_BASE ** (attempt + 1)
                     log.warning("Polygon rate limit hit, waiting %.1fs", wait)
@@ -248,12 +252,12 @@ class PolygonClient:
             except (PolygonAuthError, PolygonRateLimitError):
                 raise
             except httpx.HTTPStatusError as e:
-                last_error = PolygonError(f"HTTP {e.response.status_code}: {e.response.text[:200]}")
-                if attempt < _MAX_RETRIES - 1:
+                last_error = PolygonError(f"Polygon returned HTTP {e.response.status_code}. Check access and retry.")
+                if not probe and attempt < _MAX_RETRIES - 1:
                     time.sleep(_RETRY_BACKOFF_BASE ** attempt)
-            except httpx.HTTPError as e:
-                last_error = PolygonError(f"Network error: {e}")
-                if attempt < _MAX_RETRIES - 1:
+            except httpx.HTTPError:
+                last_error = PolygonError("Could not reach Polygon. Check your connection and retry.")
+                if not probe and attempt < _MAX_RETRIES - 1:
                     time.sleep(_RETRY_BACKOFF_BASE ** attempt)
 
         raise last_error or PolygonError("Request failed after retries")

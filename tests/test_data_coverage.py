@@ -211,14 +211,15 @@ def test_get_coverage_drops_deleted_series(tmp_path):
 
 def test_coverage_entry_falls_back_without_statistics(tmp_path):
     """Files written without column statistics still yield correct rows/dates."""
-    import pyarrow as pa
     import pyarrow.parquet as pq
+
+    from forven.columnar import frame_to_arrow
 
     import forven.data as fd
 
     path = tmp_path / "ohlcv" / "NOSTATS" / "1h.parquet"
     path.parent.mkdir(parents=True)
-    pq.write_table(pa.Table.from_pandas(_make_ohlcv(11)), path, write_statistics=False)
+    pq.write_table(frame_to_arrow(_make_ohlcv(11)), path, write_statistics=False)
 
     _reset_coverage_cache()
     entry = fd.coverage_entry(path)

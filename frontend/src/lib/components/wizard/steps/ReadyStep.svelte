@@ -18,18 +18,18 @@
 	$: connectedNames = connectedProviderIds.map((id) => providerLabel(id)).join(', ');
 
 	$: LAUNCH_ACTIONS = [
-		...(!dataReady ? [{
-			href: activeDownloadJobs || starterDataStarted ? '/data/jobs' : '/data/setup',
-			title: activeDownloadJobs || starterDataStarted ? 'Check download progress' : 'Set up market data',
-			badge: 'Start here',
-			description: 'A backtest needs historical prices. Choose a preset or check your active downloads.',
-		}] : []),
 		{
 			href: '/backtest/new?example=1',
 			title: 'Run a Manual Backtest',
-			badge: dataReady ? 'Start here' : 'Preview only until data is ready',
-			description: 'Open a built-in example with a three-month BTC window. No AI provider required.',
+			badge: 'Start here',
+			description: 'Try a built-in strategy with local or bundled BTC history. No AI provider or exchange account required.',
 		},
+		...(!dataReady ? [{
+			href: activeDownloadJobs || starterDataStarted ? '/data/jobs' : '/data/setup',
+			title: activeDownloadJobs || starterDataStarted ? 'Check download progress' : 'Set up market data',
+			badge: 'More markets',
+			description: 'Choose a market data preset or check your active downloads.',
+		}] : []),
 		{
 			href: '/lab',
 			title: 'Open The Forge',
@@ -61,7 +61,7 @@
 				{#if aiReady}
 					Connected to {connectedNames}. Check market data below before starting a test.
 				{:else}
-					Explore without AI. A manual test needs historical prices. Connect an AI provider whenever you want agents to brainstorm ideas or use the chat assistant.
+					Try the manual backtest below with bundled historical prices. You can connect AI later in Agents → Setup.
 				{/if}
 			</p>
 		</div>
@@ -78,13 +78,14 @@
 					<span class="w-5 h-5 rounded-full bg-emerald-500/15 border border-emerald-500/40 text-emerald-400 flex items-center justify-center text-[11px] flex-shrink-0" aria-hidden="true">✓</span>
 					<div class="min-w-0">
 						<p class="text-[12.5px] font-medium text-sc-ink">Trading mode</p>
-						<p class="text-[11.5px] text-sc-ink3 truncate">
-							{#if hyperliquidConfigured && tradingMode === 'hyperliquid'}
-								Hyperliquid configured ({hyperliquidTestnet ? 'Testnet · play money' : 'Mainnet'})
-							{:else if hyperliquidConfigured}
-								Paper Trading selected (Hyperliquid keys also saved)
+						<p class="text-xs leading-relaxed text-sc-ink2">
+							{#if hyperliquidConfigured}
+								{tradingMode === 'paper' ? 'Paper guide · saved network unchanged' : 'Hyperliquid credentials saved'}
+								<strong class={hyperliquidTestnet ? 'text-emerald-400' : 'text-red-400'}>
+									{hyperliquidTestnet ? 'Testnet · simulated orders' : 'Mainnet · real funds'}
+								</strong>
 							{:else}
-								Paper Trading — simulated $10,000 sandboxes, zero real funds at risk
+								Paper Trading · simulated funds
 							{/if}
 						</p>
 					</div>
@@ -108,11 +109,11 @@
 					{/if}
 					<div class="min-w-0">
 						<p class="text-[12.5px] font-medium text-sc-ink">AI Brain</p>
-						<p class="text-[11.5px] text-sc-ink3 truncate">
+						<p class="text-[11.5px] text-sc-ink3 break-words">
 							{#if aiReady}
 								Connected: {connectedNames}
 							{:else}
-								Not connected yet — needed for AI strategy creation &amp; chat
+								Optional for backtests
 							{/if}
 						</p>
 					</div>
@@ -136,7 +137,7 @@
 					{/if}
 					<div class="min-w-0">
 						<p class="text-[12.5px] font-medium text-sc-ink">Market data</p>
-						<p class="text-[11.5px] text-sc-ink3 truncate">
+						<p class="text-[11.5px] text-sc-ink3 break-words">
 							{#if activeDownloadJobs > 0}
 								Starter download running in background ({activeDownloadJobs} active)
 							{:else if datasetCount > 0}
@@ -144,7 +145,7 @@
 							{:else if starterDataStarted}
 								Starter download queued in background
 							{:else}
-								None downloaded yet — you can fetch free candles anytime on the Data page
+								Bundled example available
 							{/if}
 						</p>
 					</div>

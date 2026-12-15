@@ -1,5 +1,6 @@
 from pydantic import BaseModel, Field
 
+from forven.position_caps import LivePositionCap
 from forven.task_timeouts import recommended_stale_recovery_minutes
 
 
@@ -11,7 +12,7 @@ class ApprovalDecisionBody(BaseModel):
     # confirmation phrase ("GO LIVE") and an initial per-asset notional ceiling
     # in USD (enforced per live order by forven.exchange.risk).
     confirm: str | None = Field(default=None, max_length=32)
-    live_notional_ceiling_usd: float | None = Field(default=None, gt=0)
+    live_notional_ceiling_usd: LivePositionCap | None = None
 
 
 class ApprovalHandoffBody(BaseModel):
@@ -25,7 +26,7 @@ class ApprovalTroubleshootBody(BaseModel):
 
 class ExecutionModeBody(BaseModel):
     mode: str
-    confirm: bool
+    confirm: bool = Field(strict=True)
 
 
 class SystemModeBody(BaseModel):
@@ -33,11 +34,15 @@ class SystemModeBody(BaseModel):
 
 
 class ConfirmBody(BaseModel):
-    confirm: bool
+    confirm: bool = Field(strict=True)
+
+
+class KillSwitchToggleBody(BaseModel):
+    enabled: bool = Field(strict=True)
 
 
 class RecoveryRollbackBody(BaseModel):
-    confirm: bool
+    confirm: bool = Field(strict=True)
     batch_id: str = Field(..., min_length=1, max_length=128)
 
 

@@ -1,3 +1,5 @@
+import { persistedStage } from './lifecyclePresentation';
+
 /**
  * Utility functions for strategy and metrics handling in the Forven frontend.
  */
@@ -51,17 +53,19 @@ export interface ManagerRow {
 	sharpe_is_approximation: boolean;
 	max_drawdown_is_approximation: boolean;
 	backtest_months: number | null;
+	backtest_start?: string | null;
+	backtest_end?: string | null;
 }
 
 /**
  * Backtest trades per month: how active a strategy is, comparable across
  * strategies tested over different window lengths. Null when either input is
- * missing or the window is empty.
+ * missing or the window is shorter than one month.
  */
 export function tradesPerMonth(row: Pick<ManagerRow, 'total_trades' | 'backtest_months'>): number | null {
 	const trades = row.total_trades;
 	const months = row.backtest_months;
-	if (trades === null || months === null || !Number.isFinite(trades) || !Number.isFinite(months) || months <= 0) {
+	if (trades === null || months === null || !Number.isFinite(trades) || !Number.isFinite(months) || months < 1 || trades < 0 || !Number.isInteger(trades)) {
 		return null;
 	}
 	return trades / months;
@@ -133,6 +137,8 @@ function normalizePercentValue(bag: Record<string, unknown>, key: string, value:
 	const percentLikeKey = key.endsWith('_pct') || key === 'total_return' || key === 'pnl_pct' || key === 'max_drawdown';
 	if (percentLikeKey && ratioScale === true) return value * 100;
 	if (percentLikeKey && ratioScale === false) return value;
+	// Canonical engine metrics store ratios even when a sample has no win rate.
+	if (key.endsWith('_pct') && ('backtest_months' in bag || 'start_date' in bag)) return value * 100;
 	if (key.endsWith('_pct') && Math.abs(value) <= 1) return value * 100;
 	return value;
 }
@@ -179,6 +185,45 @@ export function readNestedMetricFromSources(
 	return fallback;
 }
 
+const MONTH_MS = 30.4375 * 86_400_000;
+
+function utcTime(value: unknown): number | null {
+	if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}(?:[T ]|$)/.test(value)) return null;
+	const iso = value.length === 10 || /(?:Z|[+-]\d{2}:?\d{2})$/i.test(value) ? value : value + 'Z';
+	const t = Date.parse(iso);
+	return Number.isFinite(t) ? t : null;
+}
+
+/** Only the result supplying the totals may supply their denominator. */
+function comparisonWindow(metrics: Record<string, unknown>, totalPercent: number | null) {
+	const first = asMetricRecord(metrics.in_sample);
+	const last = asMetricRecord(metrics.out_of_sample);
+	const split = Object.keys(first).length > 0 && Object.keys(last).length > 0;
+	const parts = split ? [first, last] : [metrics];
+	const start = utcTime(parts[0].start_date);
+	const end = utcTime(parts[parts.length - 1].end_date);
+	const valid = start !== null && end !== null && end > start;
+	const span = (part: Record<string, unknown>): number | null => {
+		const reported = parseMetric(part.backtest_months);
+		if (reported !== null) return reported > 0 ? reported : null;
+		const a = utcTime(part.start_date);
+		const b = utcTime(part.end_date);
+		return a !== null && b !== null && b > a ? (b - a) / MONTH_MS : null;
+	};
+	const durations = parts.map(span);
+	const months = durations.every(m => m !== null) ? durations.reduce((sum, m) => sum + m, 0) : null;
+	const totalKnown = !split || parts.every(part => parseMetric(part.total_return_pct) !== null);
+	const reliable = months !== null && months >= 3 && (split || metrics.annualized_return_reliable !== false);
+	const rate = reliable && totalKnown && totalPercent !== null && totalPercent >= -100
+		? Math.expm1(Math.log1p(totalPercent / 100) * (12 / months)) * 100 : null;
+	return {
+		backtest_months: months,
+		backtest_start: valid ? new Date(start).toISOString().slice(0, 10) : null,
+		backtest_end: valid ? new Date(end).toISOString().slice(0, 10) : null,
+		annualized_return: rate !== null && Number.isFinite(rate) ? rate : null,
+	};
+}
+
 /**
  * Normalizes a strategy row from the API into a consistent ManagerRow format.
  */
@@ -196,14 +241,18 @@ export function parseManagerRow(raw: any, deletedAt?: string): ManagerRow {
 	];
 
 	const sharpe = readMetricFromSources(row, metricSources, ['sharpe_ratio', 'sharpe']);
-	const cagr = readPercentMetricFromSources(row, metricSources, ['annualized_return_pct'], null);
-	const ret = readPercentMetricFromSources(row, metricSources, ['total_return_pct', 'pnl_pct', 'return_pct', 'total_return']);
+	const returnKeys = ['total_return_pct', 'pnl_pct', 'return_pct', 'total_return'];
+	const countKeys = ['total_trades', 'trades', 'trade_count'];
+	const basis = [row, ...metricSources].find(source =>
+		[...returnKeys, ...countKeys].some(key => parseMetric(source[key]) !== null)) ?? {};
+	const ret = readPercentMetricFromSources(basis, [], returnKeys);
+	const period = comparisonWindow(basis, ret);
 	const ddRaw = readPercentMetricFromSources(row, metricSources, ['max_drawdown_pct', 'drawdown_pct', 'max_drawdown']);
 	const dd = ddRaw !== null && Number.isFinite(ddRaw)
 		? Math.max(0, Math.min(Math.abs(ddRaw), 100))
 		: null;
 	const wr = readPercentMetricFromSources(row, metricSources, ['win_rate', 'winRate']);
-	const trades = readMetricFromSources(row, metricSources, ['total_trades', 'trades', 'trade_count']);
+	const trades = readMetricFromSources(basis, [], countKeys);
 	const pfRaw = readMetricFromSources(row, metricSources, ['profit_factor', 'profitFactor', 'pf']);
 	const pf = pfRaw !== null && Number.isFinite(pfRaw) ? pfRaw : null;
 
@@ -219,14 +268,10 @@ export function parseManagerRow(raw: any, deletedAt?: string): ManagerRow {
 		return null;
 	};
 
-	const backtestMonths = readMetricFromSources(row, metricSources, ['backtest_months']);
 	const profitFactorIsInfinite =
 		readBooleanFromSources('profit_factor_is_infinite') === true ||
 		(pfRaw !== null && !Number.isFinite(pfRaw));
-	const cagrReliableFlag = readBooleanFromSources('annualized_return_reliable');
 	const sharpeReliableFlag = readBooleanFromSources('sharpe_is_reliable');
-	const cagrIsReliable =
-		cagrReliableFlag !== null ? cagrReliableFlag : backtestMonths === null || backtestMonths >= 1;
 	const sharpeIsReliable =
 		sharpeReliableFlag !== null
 			? sharpeReliableFlag
@@ -318,7 +363,7 @@ export function parseManagerRow(raw: any, deletedAt?: string): ManagerRow {
 		recovery_attempt_count: Number(raw.recovery_attempt_count ?? 0),
 		recovery_last_error: typeof raw.recovery_last_error === 'string' ? raw.recovery_last_error : null,
 		recovery_cooldown_until: typeof raw.recovery_cooldown_until === 'string' ? raw.recovery_cooldown_until : null,
-		annualized_return: cagr,
+		...period,
 		in_sample_cagr: inSampleCagr,
 		out_of_sample_cagr: outOfSampleCagr,
 		sharpe_ratio: sharpe,
@@ -332,70 +377,15 @@ export function parseManagerRow(raw: any, deletedAt?: string): ManagerRow {
 		total_trades: trades,
 		profit_factor: pf,
 		profit_factor_is_infinite: profitFactorIsInfinite,
-		cagr_is_reliable: cagrIsReliable,
+		cagr_is_reliable: period.annualized_return !== null,
 		sharpe_is_reliable: sharpeIsReliable,
 		sharpe_is_approximation: readBooleanFromSources('sharpe_is_approximation') === true,
 		max_drawdown_is_approximation: readBooleanFromSources('max_drawdown_is_approximation') === true,
-		backtest_months: backtestMonths
 	};
 }
 
-/**
- * Maps any lifecycle alias to the 4 canonical stages + 2 terminal states.
- */
 export function normalizeStage(value: string | null | undefined): string {
-	const normalized = (value || '').trim().toLowerCase();
-	if (!normalized) return 'quick_screen';
-
-	const aliases: Record<string, string> = {
-		// quick_screen
-		researching: 'quick_screen',
-		developing: 'quick_screen',
-		ideation: 'quick_screen',
-		candidate: 'quick_screen',
-		generated: 'quick_screen',
-
-		// Retired research_only ("Parked") lane: legacy spellings read as the graveyard.
-		research_only: 'archived',
-		'research-only': 'archived',
-		
-		// gauntlet
-		backtesting: 'gauntlet',
-		testing: 'gauntlet',
-		validation: 'gauntlet',
-		ranked: 'gauntlet',
-		
-		// paper
-		paper_trading: 'paper',
-		papertrading: 'paper',
-		'paper-trading': 'paper',
-		paper_queued: 'paper',
-		paper_running: 'paper',
-		paper_evaluated: 'paper',
-		paper_staging: 'paper',
-		
-		// live_graduated
-		deployed: 'live_graduated',
-		live: 'live_graduated',
-		execution: 'live_graduated',
-		review: 'live_graduated',
-		ceo_review: 'live_graduated',
-		ceoreview: 'live_graduated',
-		'ceo-review': 'live_graduated',
-		promoted: 'live_graduated',
-		
-		// Terminal
-		retired: 'archived',
-		trash: 'archived',
-		killed: 'archived',
-		deprecated: 'archived',
-		graveyard: 'archived',
-		failed: 'rejected',
-	};
-
-	const mapped = aliases[normalized] || normalized;
-	const valid = new Set(['quick_screen', 'gauntlet', 'paper', 'live_graduated', 'archived', 'rejected', 'backtest_failed']);
-	return valid.has(mapped) ? mapped : 'quick_screen';
+	return persistedStage(value) ?? 'quick_screen';
 }
 
 export function isArchivedStage(stage: string): boolean {

@@ -18,7 +18,7 @@
 	];
 	$: base = held?.baseline ?? null;
 	$: verdictCls = held?.verdict === 'PASS' ? 'border-[#3cc48f]/40 bg-[#3cc48f]/10 text-[#3cc48f]' : held?.verdict === 'FAIL' ? 'border-[#e5574f]/45 bg-[#e5574f]/10 text-[#e5574f]' : 'border-sc-line2 text-sc-ink2';
-	$: verdictText = held?.verdict === 'PASS' ? '✓ Pass' : held?.verdict === 'FAIL' ? '× Fail' : held?.state === 'exempt' ? 'Exempt' : held?.state === 'running' ? 'Running' : 'Not run';
+	$: verdictText = held?.verdict === 'PASS' ? '✓ Pass' : held?.verdict === 'FAIL' ? '× Fail' : held?.label ?? 'Unavailable';
 </script>
 
 <div class="grid gap-3" data-testid="held-back-card">
@@ -26,10 +26,8 @@
 		<div class="text-[11px] text-sc-ink3">
 			{#if held?.start}
 				{fmtDateUtc(held.start)} – {fmtDateUtc(held.end)}{isNum(held.bars) ? ` · ${held.bars.toLocaleString('en-US')} bars sealed from research` : ''}{isNum(held.shot) ? ` · shot ${held.shot}${isNum(held.maxShots) ? ` of ${held.maxShots}` : ''}${held.family ? ` for the ${held.family} family` : ''}` : ''}
-			{:else if held?.state === 'exempt'}
-				Exempt: this strategy predates the held-back rule.
 			{:else}
-				Runs once, automatically, as the last check before paper.
+				{held?.guidance ?? 'Refresh the held-back status.'}
 			{/if}
 		</div>
 		<span class={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[12px] font-semibold ${verdictCls}`} data-testid="held-back-verdict">{verdictText}</span>

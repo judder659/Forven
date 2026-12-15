@@ -4,6 +4,8 @@ and the strategy's own signal function (no guessed reimplementation)."""
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -140,21 +142,15 @@ def test_resolve_trigger_trade_mode():
     assert paper_domain._resolve_trigger_trade_mode(None, {}) == "long_only"
 
 
-def test_short_only_strategy_emits_full_history_triggers():
+_LOCAL_SHORT = Path(__file__).parents[1] / "forven/strategies/custom/ETH_emabreakatrshort_s157270.py"
+
+
+@pytest.mark.parametrize("source", ["creator"] + (["operator"] if _LOCAL_SHORT.is_file() else []))
+def test_short_only_strategy_emits_full_history_triggers(source: str) -> None:
     """Regression: the chart replay used to default trade_mode=long_only, so a SHORT-
     only strategy produced ZERO trades → NO trigger triangles (the 'no triangles on the
     chart' bug). The trade mode must be resolved from the strategy."""
-    import numpy as np
-
-    # forven/strategies/custom/ is gitignored user scratch: this module exists only
-    # on a machine that authored it, so a clean checkout (CI, a fresh clone) cannot
-    # import it. Skip rather than fail — the regression is real, but it can only be
-    # exercised where the strategy file is present.
-    custom = pytest.importorskip(
-        "forven.strategies.custom.ETH_emabreakatrshort_s157270",
-        reason="local custom strategy module not present in this checkout",
-    )
-    STRATEGY_CLASS = custom.STRATEGY_CLASS
+    from forven.strategies.builtin.rule_engine import RuleEngineStrategy
 
     n = 600
     idx = pd.date_range("2026-05-01", periods=n, freq="1h", tz="UTC")
@@ -162,13 +158,30 @@ def test_short_only_strategy_emits_full_history_triggers():
     frame = pd.DataFrame(
         {"open": close, "high": close + 6, "low": close - 6, "close": close, "volume": 1000.0}, index=idx
     )
-    strat = STRATEGY_CLASS("S-SHORT", {"_asset": "BTC", "ema_fast": 16, "ema_slow": 40, "atr_period": 12, "exit_k": 1.2})
+    if source == "operator":
+        # Run the original custom implementation as an additional case on
+        # profiles where its owner has supplied it. Import errors must fail.
+        from forven.strategies.custom.ETH_emabreakatrshort_s157270 import STRATEGY_CLASS
+
+        strat = STRATEGY_CLASS("S-SHORT", {
+            "_asset": "BTC", "ema_fast": 16, "ema_slow": 40, "atr_period": 12, "exit_k": 1.2,
+        })
+        strategy_type = "emabreakatrshort_r3l12_h"
+    else:
+        # A shipped Strategy Creator short-only rule, with no trade_mode hint.
+        strat = RuleEngineStrategy("S-SHORT", {"spec": {
+            "indicators": [{"id": "avg", "kind": "ema", "params": {"length": 8}}],
+            "entry_short": {"conditions": [{"left": "close", "op": "crosses_below", "right": "avg"}]},
+            "exit_short": {"conditions": [{"left": "close", "op": "crosses_above", "right": "avg"}]},
+        }})
+        strategy_type = strat.strategy_type
     assert paper_domain._resolve_trigger_trade_mode(strat, strat.params) == "short_only"
 
     entries, exits = paper_domain._kernel_trigger_markers(
-        strat, frame, params=strat.params, leverage=2.0, strategy_type="emabreakatrshort_r3l12_h", cutoff=None,
+        strat, frame, params=strat.params, leverage=2.0, strategy_type=strategy_type, cutoff=None,
     )
     assert entries, "short-only strategy emitted no triggers (trade_mode regression)"
+    assert exits, "short-only strategy emitted no cover markers"
     # Short opens are SHORT (red ▼), closes are COVER (green ▲).
     assert all(m["action"] == "short" for m in entries)
     assert all(m["action"] == "cover" for m in exits)

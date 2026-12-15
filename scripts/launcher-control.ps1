@@ -7,7 +7,7 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'launcher-services.ps1')
 $backendPort = if ($env:FORVEN_PORT) { [int]$env:FORVEN_PORT } else { 8003 }
-$frontendPort = if ($env:VITE_PORT) { [int]$env:VITE_PORT } else { 5173 }
+$frontendPort = if ($env:VITE_PORT) { [int]$env:VITE_PORT } elseif ($env:FRONTEND_PORT) { [int]$env:FRONTEND_PORT } else { 5173 }
 function Get-ServiceProbe {
     param([string]$Url)
     try {
@@ -28,8 +28,9 @@ $ownerLock = $null
 try {
     $owned = @(Get-LauncherOwnedProcesses -Root $root)
     if ($Action -eq 'status') {
-        $api = Get-ServiceProbe "http://127.0.0.1:$backendPort/api/health"
-        $web = Get-ServiceProbe "http://127.0.0.1:$frontendPort/"
+        $probeHost = Get-LauncherProbeHost
+        $api = Get-ServiceProbe "http://${probeHost}:$backendPort/api/health"
+        $web = Get-ServiceProbe "http://${probeHost}:$frontendPort/"
         $health = if ($api.ok) { $api.body | ConvertFrom-Json } else { $null }
         $rows = @()
         foreach ($name in @('backend','frontend')) {
@@ -62,7 +63,7 @@ try {
             # even for a single-service action.
             $port = if ($name -eq 'backend') { $backendPort } else { $frontendPort }
             foreach ($listener in @(Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue)) {
-                if ([int]$listener.OwningProcess -notin @($owned | ForEach-Object { $_.Id })) {
+                if ([int]$listener.OwningProcess -notin @($owned | Where-Object Role -eq $name | ForEach-Object { $_.Id })) {
                     throw "Port $port belongs to a process that cannot be verified as this Forven installation. No processes were stopped."
                 }
             }

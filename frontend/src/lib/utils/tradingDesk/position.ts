@@ -5,6 +5,10 @@ import { assetOf } from './market';
 
 export interface Leg {
 	positionReview?: string;
+	entryUnconfirmed?: boolean;
+	pendingOpen?: boolean;
+	pendingClose?: boolean;
+	warning?: string | null;
 	id: string;
 	/** The leg's own market; differs from the session's for another coin of a multi-coin container. */
 	symbol?: string | null;
@@ -33,6 +37,10 @@ function toLeg(position: PaperPosition, primary: boolean): Leg | null {
 	if ((side !== 'long' && side !== 'short') || size === null || size <= 0 || entry === null) return null;
 	return {
 		positionReview: position.position_review,
+		entryUnconfirmed: position.entry_fill_unconfirmed,
+		pendingOpen: position.pending_open_reconcile,
+		pendingClose: position.pending_close_reconcile,
+		warning: position.warning,
 		id: String(position.id ?? ''),
 		symbol: String(position.symbol ?? '').trim() || null,
 		side,
@@ -47,7 +55,7 @@ function toLeg(position: PaperPosition, primary: boolean): Leg | null {
 		manualPause: Boolean(position.manual_pause),
 		source: position.source ?? null,
 		serverMark: num(position.current_price),
-		serverPnl: num(position.unrealized_pnl),
+		serverPnl: position.entry_fill_unconfirmed ? null : num(position.unrealized_pnl),
 		primary,
 	};
 }
@@ -66,7 +74,8 @@ export function legsOf(session: PaperTradingSession | null | undefined): Leg[] {
 	}
 	const legs: Leg[] = [];
 	for (const position of raw) {
-		const leg = toLeg(position, legs.length === 0);
+		// A malformed first leg cannot transfer action ownership to another asset.
+		const leg = toLeg(position, position === raw[0]);
 		if (leg) legs.push(leg);
 	}
 	return legs;

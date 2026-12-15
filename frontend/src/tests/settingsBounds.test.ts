@@ -30,6 +30,22 @@ describe('settings number bounds', () => {
 		}
 	});
 
+	it('needs at least one real trade before scoring a walk-forward fold', () => {
+		const bounds = numberBounds('pipeline.robustness_thresholds.wfa_min_fold_trades');
+		expect(outOfRange(0, bounds)).toBe(true);
+		expect(outOfRange(1, bounds)).toBe(false);
+	});
+
+	it('configures measurable jitter sweeps within the worker budget', () => {
+		const jitter = (field: string) => numberBounds('pipeline.robustness_thresholds.param_jitter_' + field);
+		expect(outOfRange(9, jitter('max_iterations'))).toBe(true);
+		expect(outOfRange(10, jitter('max_iterations'))).toBe(false);
+		expect(outOfRange(719, jitter('max_bars'))).toBe(true);
+		expect(outOfRange(720, jitter('max_bars'))).toBe(false);
+		expect(outOfRange(0, jitter('deadline_seconds'))).toBe(false);
+		expect(outOfRange(1081, jitter('deadline_seconds'))).toBe(true);
+	});
+
 	it('describes ranges in words', () => {
 		expect(describeRange({ min: 0, max: 100, step: 'any' })).toBe('0 to 100');
 		expect(describeRange({ min: 1, step: 1 })).toBe('at least 1');

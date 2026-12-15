@@ -31,12 +31,16 @@ On by default: an install that has never chosen is switched over by the daemon
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
+import math
+import sqlite3
 import threading
 import time
 from datetime import datetime, timedelta, timezone
 
-from forven.db import get_db, kv_get, kv_set
+from forven.db import get_db, get_db_immediate, kv_delete, kv_get, kv_set, kv_write_scope
 
 log = logging.getLogger("forven.live_netting")
 
@@ -344,7 +348,9 @@ def _take_over_open_positions(rows: list[dict]) -> dict:
         for coin, stop in _tracked_stops().items():
             if stop.get("oid"):
                 _cancel_stop(coin, stop["oid"], testnet)
-        with get_db() as conn:
+        with kv_write_scope() as conn:
+            for row in conn.execute("SELECT coin FROM live_netting_stops"):
+                kv_delete(_stop_receipt_key(row["coin"]))
             conn.execute("DELETE FROM live_netting_stops")
         # Back to exactly what was stored before: an install that had never
         # chosen is still on the default and is tried again later.
@@ -686,24 +692,24 @@ def disaster_level(rows: list[dict], net_units: float, gap_pct: float) -> tuple[
 # --- reading the exchange --------------------------------------------------------
 
 
-def _parse_positions(payload: object) -> dict[str, float]:
-    raw = payload.get("positions") if isinstance(payload, dict) else payload
+def verified_exchange_positions(payload: object) -> list[dict[str, object]]:
+    """Validate every row before any consumer infers that a position is absent."""
+    from forven.exchange.risk import _normalize_exchange_positions
+
+    if not isinstance(payload, dict) or payload.get("error") or payload.get("degraded"):
+        raise ValueError("Exchange positions are unavailable. Verify the account and retry.")
+    return _normalize_exchange_positions(payload.get("positions"))
+
+
+def _parse_positions(rows: list[dict[str, object]]) -> dict[str, float]:
+    """Convert risk-normalized positions into signed sizes."""
     out: dict[str, float] = {}
-    for item in raw if isinstance(raw, list) else []:
-        if not isinstance(item, dict):
-            continue
-        pos = item.get("position", item)
-        if not isinstance(pos, dict):
-            continue
-        coin = coin_of(pos.get("coin") or pos.get("asset"))
-        if "szi" in pos:
-            size = _float(pos.get("szi"))
-        else:  # already normalized by risk._normalize_exchange_positions
-            size = _float(pos.get("size"))
-            if size is not None and str(pos.get("direction") or "").strip().lower() == "short":
-                size = -abs(size)
-        if coin and size:
-            out[coin] = out.get(coin, 0.0) + size
+    for row in rows:
+        coin = coin_of(row["asset"])
+        size = float(row["size"])
+        if row["direction"] == "short":
+            size = -size
+        out[coin] = out.get(coin, 0.0) + size
     return out
 
 
@@ -711,17 +717,27 @@ def exchange_positions(testnet: bool | None = None) -> dict[str, float]:
     """Signed net position per coin on the master wallet. Raises when unreadable."""
     from forven.exchange.hyperliquid import get_positions
 
-    return _parse_positions(get_positions(testnet=_testnet() if testnet is None else testnet))
+    payload = get_positions(testnet=_testnet() if testnet is None else testnet)
+    return _parse_positions(verified_exchange_positions(payload))
 
 
-def _open_order_ids(open_orders: list | None, coin: str) -> dict[str, dict]:
-    out: dict[str, dict] = {}
-    for order in open_orders if isinstance(open_orders, list) else []:
-        if not isinstance(order, dict) or coin_of(order.get("coin") or order.get("asset")) != coin:
-            continue
+def _orders_by_coin(open_orders: object) -> dict[str, dict[str, dict]]:
+    """Validate the whole snapshot before treating any missing stop as fired."""
+    incomplete = "Incomplete exchange orders. Wait for a complete wallet update."
+    if not isinstance(open_orders, list):
+        raise ValueError(incomplete)
+    out: dict[str, dict[str, dict]] = {}
+    for order in open_orders:
+        if not isinstance(order, dict):
+            raise ValueError(incomplete)
+        asset = order.get("coin") or order.get("asset")
         oid = order.get("oid") or order.get("orderId") or order.get("order_id")
-        if oid is not None:
-            out[str(oid)] = order
+        if (
+            not isinstance(asset, str) or not coin_of(asset)
+            or type(oid) not in (int, str) or not str(oid).strip()
+        ):
+            raise ValueError(incomplete)
+        out.setdefault(coin_of(asset), {})[str(oid).strip()] = order
     return out
 
 
@@ -744,8 +760,14 @@ def mismatches(*, confirmed_only: bool = False) -> dict[str, dict]:
 
 def coin_block_reason(coin: str) -> str | None:
     """Why no new entry may be taken on this coin now, or None."""
-    item = mismatches(confirmed_only=True).get(coin_of(coin))
+    item = mismatches().get(coin_of(coin))
     if not item:
+        return None
+    if item.get("note"):
+        # A vanished protective order or a changed wallet warrants an
+        # immediate entry hold, even during the normal two-sample check.
+        return f"{coin_of(coin)}: {item['note']}"
+    if not item["confirmed"]:
         return None
     return (
         f"the books and the exchange disagree on {coin_of(coin)} (books {item['book_units']:g}, "
@@ -788,8 +810,6 @@ def _clear_mismatch(coin: str) -> None:
 
 def _claim_close(trade_id: str) -> str | None:
     """Reserve the right to close this trade. Returns why not, or None when claimed."""
-    from forven.db import get_db_immediate
-
     _ensure_schema()
     now = time.time()
     with get_db_immediate() as conn:
@@ -876,8 +896,13 @@ def market_order(
     is_buy = str(side).strip().upper() in ("B", "BUY", "LONG")
     signed = abs(float(size)) * (1 if is_buy else -1)
     with _lock(coin):
+        held_before = exchange_positions(testnet).get(coin, 0.0)
+        stop = _tracked_stops().get(coin)
+        if stop and _stop_account_changed(stop, testnet, _stop_account(testnet)):
+            return {"error": f"entry skipped: verify the original {coin} wallet and network"}
+        if stop and stop.get("oid") and _same(held_before, 0.0) and not _same(expected_position(coin), 0.0):
+            return {"error": f"entry skipped: verify the {coin} protective stop fill in Live netting"}
         try:
-            held_before = exchange_positions(testnet).get(coin, 0.0)
             result = hl.market_order(coin, side, abs(float(size)), idempotency_key=idempotency_key, testnet=testnet)
             if isinstance(result, dict) and not result.get("error") and result.get("fill_price_unknown"):
                 result = _resolve_unknown_fill(result, coin, held_before, signed, testnet, "entry_price")
@@ -1014,8 +1039,13 @@ def _close_locked(coin: str, size: float, side: str, row_side: int, testnet: boo
         return bool(price) and size * price + 1e-9 < MIN_ORDER_USD
 
     with _lock(coin):
+        record_settle = True
         try:
             held = exchange_positions(testnet).get(coin, 0.0)
+            stop = _tracked_stops().get(coin)
+            if stop and _stop_account_changed(stop, testnet, _stop_account(testnet)):
+                record_settle = False
+                return {"error": f"{coin}: verify the original wallet and network; close held for retry"}
             same_side = held * row_side
             if same_side >= size or _same(same_side, size):
                 whole = _same(same_side, size)
@@ -1048,6 +1078,9 @@ def _close_locked(coin: str, size: float, side: str, row_side: int, testnet: boo
                         result = hl.close_position(coin, reducible, side, **close_kwargs)
                         mode = "reduce_available"
                     else:
+                        if stop and stop.get("oid"):
+                            record_settle = False
+                            return {"error": f"{coin}: awaiting the protective stop fill; close held for retry"}
                         if not mid():
                             return {"error": f"Could not get mid price for {coin}"}
                         result = {
@@ -1060,6 +1093,7 @@ def _close_locked(coin: str, size: float, side: str, row_side: int, testnet: boo
                             "nothing on that side to close", coin, size, held,
                         )
                 else:
+                    record_settle = False
                     return {
                         "error": (
                             f"{coin}: exchange position {held:g} does not match the books {books:g} yet; "
@@ -1080,7 +1114,8 @@ def _close_locked(coin: str, size: float, side: str, row_side: int, testnet: boo
                     _filled_closes[trade_id] = (coin, row_side * size, time.time())
             return result
         finally:
-            _last_order_at[coin] = time.time()
+            if record_settle:
+                _last_order_at[coin] = time.time()
 
 
 def _close_shape(raw: object, coin: str, held_before: float, signed_units: float, testnet: bool) -> dict:
@@ -1132,15 +1167,64 @@ def disaster_stop_oids(coin: str | None = None) -> set[str]:
     }
 
 
-def _save_stop(coin: str, *, oid: str | None, direction: str, size: float, price: float, error: str | None) -> None:
-    with get_db() as conn:
+def _stop_receipt_key(coin: str) -> str:
+    return f"forven:live_netting:stop:{coin}"
+
+
+def _stop_account(testnet: bool) -> str | None:
+    # The netting book holds the master account only. Attaching an unrelated
+    # named wallet must not change the identity of a protective master stop.
+    from forven.exchange.hyperliquid import _configured_main_wallet
+
+    try:
+        master = _configured_main_wallet().strip().lower()
+        if not master or testnet is not _testnet():
+            return None
+        return hashlib.sha256(f"{testnet}:{master}".encode()).hexdigest()
+    except Exception:
+        return None
+
+
+def _stop_account_changed(stop: dict | None, testnet: bool, account: str | None) -> bool:
+    if not stop or not stop.get("oid"):
+        return False
+    receipt = kv_get(_stop_receipt_key(stop["coin"]), None)
+    if receipt is None:
+        # Old stops stay in service. Lack of a receipt never authorizes
+        # automatic settlement against the currently selected account.
+        return False
+    return not (
+        isinstance(receipt, dict) and receipt.get("testnet") is testnet
+        and account and receipt.get("account") == account
+    )
+
+
+def _stop_book(rows: list[dict]) -> str:
+    identity = sorted((r["trade_id"], r["opened_at"], r["side"], r["size"]) for r in rows)
+    return hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
+
+
+def _save_stop(
+    coin: str, *, oid: str | None, direction: str, size: float, price: float, error: str | None,
+    testnet: bool, account: str | None, rows: list[dict],
+) -> None:
+    """Bind an accepted order to its original wallet and book before reporting it."""
+    placed = _iso()
+    with kv_write_scope() as conn:
         conn.execute(
             "INSERT INTO live_netting_stops (coin, oid, direction, size, price, placed_at, error) "
             "VALUES (?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(coin) DO UPDATE SET oid = excluded.oid, direction = excluded.direction, "
             "size = excluded.size, price = excluded.price, placed_at = excluded.placed_at, error = excluded.error",
-            (coin, oid, direction, size, price, _iso(), error),
+            (coin, oid, direction, size, price, placed, error),
         )
+        if oid:
+            kv_set(_stop_receipt_key(coin), {
+                "coin": coin, "oid": oid, "placed_at": placed, "direction": direction, "size": size,
+                "price": price, "testnet": testnet, "account": account, "book": _stop_book(rows),
+            })
+        else:
+            kv_delete(_stop_receipt_key(coin))
 
 
 def _cancel_stop(coin: str, oid: object, testnet: bool) -> None:
@@ -1173,10 +1257,17 @@ def refresh_disaster_stop(coin: str, *, testnet: bool | None = None, open_order_
 
         if want is None:
             if current:
+                if current_oid and _stop_account_changed(current, testnet, _stop_account(testnet)):
+                    return "wallet changed"
                 if current_oid:
                     _cancel_stop(coin, current_oid, testnet)
-                with get_db() as conn:
-                    conn.execute("DELETE FROM live_netting_stops WHERE coin = ?", (coin,))
+                with kv_write_scope() as conn:
+                    deleted = conn.execute(
+                        "DELETE FROM live_netting_stops WHERE coin = ? AND oid IS ? AND placed_at IS ?",
+                        (coin, current_oid, current["placed_at"]),
+                    ).rowcount
+                    if deleted:
+                        kv_delete(_stop_receipt_key(coin))
                 return "removed"
             return "none"
 
@@ -1190,6 +1281,9 @@ def refresh_disaster_stop(coin: str, *, testnet: bool | None = None, open_order_
         ):
             return "kept"
 
+        account = _stop_account(testnet)
+        if _stop_account_changed(current, testnet, account):
+            return "wallet changed"
         try:
             result = place_protective_stop(coin, direction, size, price, testnet=testnet)
         except Exception as exc:  # noqa: BLE001
@@ -1202,7 +1296,8 @@ def refresh_disaster_stop(coin: str, *, testnet: bool | None = None, open_order_
                 with get_db() as conn:
                     conn.execute("UPDATE live_netting_stops SET error = ? WHERE coin = ?", (error, coin))
             else:
-                _save_stop(coin, oid=None, direction=direction, size=size, price=price, error=error)
+                _save_stop(coin, oid=None, direction=direction, size=size, price=price, error=error,
+                           testnet=testnet, account=None, rows=rows)
             _notify(
                 "live_netting_disaster_stop_failed", coin,
                 f"Disaster stop not set ({coin})",
@@ -1211,8 +1306,12 @@ def refresh_disaster_stop(coin: str, *, testnet: bool | None = None, open_order_
                 severity="warning",
             )
             return "failed"
-        _save_stop(coin, oid=str(new_oid), direction=direction, size=size, price=price, error=None)
-        if current_oid and current_oid != str(new_oid):
+        # Never attribute an in-flight placement to a newly selected wallet.
+        if account != _stop_account(testnet):
+            account = None
+        _save_stop(coin, oid=str(new_oid), direction=direction, size=size, price=price, error=None,
+                   testnet=testnet, account=account, rows=rows)
+        if current_oid and current_oid != str(new_oid) and account:
             _cancel_stop(coin, current_oid, testnet)
         return "placed"
 
@@ -1229,20 +1328,56 @@ def after_fill(asset: str, *, testnet: bool | None = None) -> None:
 # --- the periodic sweep ----------------------------------------------------------
 
 
-def _fill_price_for_oid(oid: str, testnet: bool) -> float | None:
+def _stop_matches(
+    receipt: object, tracked: dict, rows: list[dict], testnet: bool, account: str | None,
+) -> bool:
+    """No current wallet or reused order ID can stand in for the original receipt."""
+    return bool(
+        isinstance(receipt, dict)
+        and account and receipt.get("account") == account and receipt.get("testnet") is testnet
+        and receipt.get("book") == _stop_book(rows)
+        and all(receipt.get(k) == tracked[k] for k in ("coin", "oid", "placed_at", "direction", "size", "price"))
+    )
+
+
+def _fill_price_for_oid(tracked: dict, testnet: bool) -> float | None:
+    """Only a full, unambiguous exit has a realizable weighted fill price."""
     try:
         from forven.exchange.hyperliquid import get_user_fills
 
+        fills = get_user_fills(testnet=testnet)
+        if not isinstance(fills, list) or tracked["direction"] not in ("long", "short"):
+            return None
+        side = "A" if tracked["direction"] == "long" else "B"
+        seen: set[tuple] = set()
         notional = units = 0.0
-        for fill in get_user_fills(testnet=testnet):
-            if str(fill.get("oid")) != str(oid):
+        for fill in fills:
+            if not isinstance(fill, dict):
+                return None
+            if str(fill.get("oid")) != str(tracked["oid"]):
                 continue
+            if (
+                str(fill.get("coin") or "").strip().upper() != tracked["coin"]
+                or ("side" in fill and fill["side"] != side)
+                or ("dir" in fill and str(fill["dir"]).strip().lower() != "close " + tracked["direction"])
+                or isinstance(fill.get("px"), bool) or isinstance(fill.get("sz"), bool)
+            ):
+                return None
             px, sz = _float(fill.get("px")), _float(fill.get("sz"))
-            if px and sz:
-                notional += px * sz
-                units += sz
-        return notional / units if units > 0 else None
-    except Exception:  # noqa: BLE001
+            if px is None or px <= 0 or sz is None or sz <= 0:
+                return None
+            tid = fill.get("tid")
+            key = ("tid", str(tid)) if tid is not None else (fill.get("hash"), fill.get("time"), px, sz)
+            if key in seen:
+                return None
+            seen.add(key)
+            notional += px * sz
+            units += sz
+        if not units or not math.isclose(units, tracked["size"], rel_tol=1e-9, abs_tol=1e-12):
+            return None
+        price = notional / units
+        return price if math.isfinite(price) and price > 0 else None
+    except Exception:  # Incomplete or unavailable history must keep the mismatch open.
         return None
 
 
@@ -1266,21 +1401,102 @@ def _close_rows_in_books(rows: list[dict], price: float | None, reason: str, sou
     return closed
 
 
-def _handle_disaster_fired(coin: str, rows: list[dict], tracked: dict, testnet: bool) -> list[str]:
-    """The disaster stop closed the whole position: close every row at its fill.
-
-    Selling the net of 3 long and 1 short is the same trade as closing all four
-    at that price, so booking each row out at the fill is exact.
-    """
-    price = _fill_price_for_oid(str(tracked.get("oid")), testnet) or _float(tracked.get("price"))
-    closed = _close_rows_in_books(
-        rows, price, "disaster_stop", "netting_disaster_stop",
-        {"netting_disaster_stop": True, "netting_disaster_stop_oid": tracked.get("oid")},
+def _has_unconfirmed_order(rows: list[dict]) -> bool:
+    return any(
+        row["signal_data"].get("pending_close_reconcile")
+        or row["signal_data"].get("pending_open_reconcile")
+        or row["signal_data"].get("fill_persistence_failed")
+        or row["signal_data"].get("entry_finalization_state") in ("order_pending", "reconcile_required")
+        for row in rows
     )
-    with get_db() as conn:
-        conn.execute("DELETE FROM live_netting_stops WHERE coin = ?", (coin,))
-    _set_carry(coin, 0.0)
-    _clear_mismatch(coin)
+
+
+def _verify_flat_after_fill(coin: str, oid: str, testnet: bool) -> bool:
+    """Fill history may arrive after the position or protective order changed."""
+    from forven.exchange.hyperliquid import get_open_orders
+
+    try:
+        orders = _orders_by_coin(get_open_orders(testnet=testnet))
+        return oid not in orders.get(coin, {}) and exchange_positions(testnet).get(coin, 0.0) == 0.0
+    except Exception:
+        return False
+
+
+def _settle_missing_stop(
+    coin: str, rows: list[dict], tracked: dict, testnet: bool, account: str,
+    price: float, *, operator: bool = False,
+) -> list[str]:
+    """Consume one confirmed exit once. The operator path records a separate manual mark."""
+    from forven.exchange.risk import release
+    from forven.trade_state import close_trade_record, trade_close_batch
+
+    changed = "The wallet, stop or trades changed. Refresh Live netting and verify the original account."
+    # Keep venue reads outside both the SQLite write transaction and the
+    # automatic close lock. An exit on a still-open position takes priority.
+    if account != _stop_account(testnet) or not _verify_flat_after_fill(coin, tracked["oid"], testnet):
+        raise ValueError(changed)
+    with _lock(coin):
+        if account != _stop_account(testnet):
+            raise ValueError(changed)
+        with trade_close_batch() as batch:
+            conn = batch.connection
+            current = conn.execute("SELECT * FROM live_netting_stops WHERE coin=?", (coin,)).fetchone()
+            if not current or dict(current) != tracked or open_rows(coin) != rows or _has_unconfirmed_order(rows):
+                raise ValueError(changed)
+            receipt = kv_get(_stop_receipt_key(coin), None)
+            if not (operator and receipt is None) and not _stop_matches(receipt, tracked, rows, testnet, account):
+                raise ValueError(changed)
+            if not operator:
+                position = tracked["size"] * (1 if tracked["direction"] == "long" else -1)
+                if (not math.isclose(position, book_net(coin, rows) + carry(coin), rel_tol=1e-9, abs_tol=1e-12)
+                        or not _same(position, expected_position(coin, rows))):
+                    raise ValueError(changed)
+            closed: list[str] = []
+            for row in rows:
+                if conn.execute(
+                    "SELECT 1 FROM live_netting_closing WHERE trade_id=? AND at>?",
+                    (row["trade_id"], time.time() - CLOSE_CLAIM_SECONDS),
+                ).fetchone():
+                    raise ValueError(changed)
+                result = close_trade_record(
+                    row["trade_id"], signal_exit_price=price if operator else tracked["price"], exit_price=price,
+                    close_reason="netting_books_closed" if operator else "disaster_stop",
+                    close_price_source="netting_operator" if operator else "netting_disaster_stop",
+                    extra_signal_data={"netting_operator_close": True} if operator else {
+                        "netting_disaster_stop": True, "netting_disaster_stop_oid": tracked["oid"],
+                    },
+                    batch=batch,
+                )
+                if not result or not result.get("updated") or result.get("exit_price") != price:
+                    raise ValueError(changed)
+                closed.append(row["trade_id"])
+            conn.execute("DELETE FROM live_netting_stops WHERE coin=?", (coin,))
+            conn.execute("DELETE FROM live_netting_carry WHERE coin=?", (coin,))
+            conn.execute("DELETE FROM live_netting_mismatch WHERE coin=?", (coin,))
+            kv_delete(_stop_receipt_key(coin))
+
+    for trade_id in closed:
+        try:
+            release(trade_id)
+        except Exception:
+            log.warning("live netting: risk release pending after settlement of %s", trade_id)
+    return closed
+
+
+def _handle_disaster_fired(coin: str, rows: list[dict], tracked: dict, testnet: bool) -> bool:
+    """A vanished trigger is not a fill. Leave all exposure held until proven."""
+    account = _stop_account(testnet)
+    receipt = kv_get(_stop_receipt_key(coin), None)
+    if not account or not _stop_matches(receipt, tracked, rows, testnet, account):
+        return False
+    price = _fill_price_for_oid(tracked, testnet)
+    if price is None:
+        return False
+    try:
+        closed = _settle_missing_stop(coin, rows, tracked, testnet, account, price)
+    except (ValueError, sqlite3.Error) as exc:
+        log.warning("live netting: holding %s for review after a settlement conflict (%s)", coin, type(exc).__name__)
+        return False
     _notify(
         "live_netting_disaster_stop_fired", f"{coin}:{tracked.get('oid')}",
         f"Disaster stop fired ({coin})",
@@ -1288,7 +1504,7 @@ def _handle_disaster_fired(coin: str, rows: list[dict], tracked: dict, testnet: 
         f"close the strategies' own stops first. {len(closed)} live trade(s) were closed in the books "
         "at that price.",
     )
-    return closed
+    return True
 
 
 def _clear_stale_pending_closes(rows: list[dict]) -> None:
@@ -1303,15 +1519,20 @@ def _clear_stale_pending_closes(rows: list[dict]) -> None:
             if marked.tzinfo is None:
                 marked = marked.replace(tzinfo=timezone.utc)
         except (TypeError, ValueError):
-            marked = None
-        if marked is not None and marked > cutoff:
+            continue  # Unknown age cannot prove the previous attempt expired.
+        if marked > cutoff:
             continue
         try:
-            from forven.scanner import _update_trade_signal_data
-
-            _update_trade_signal_data(row["trade_id"], {
-                "pending_close_reconcile": False, "netting_pending_close_cleared_at": _iso(),
-            })
+            with get_db_immediate() as conn:
+                current = conn.execute(
+                    "SELECT signal_data FROM trades WHERE id=? AND status='OPEN'", (row["trade_id"],),
+                ).fetchone()
+                if not current or json.loads(current["signal_data"] or "{}") != sd:
+                    continue  # A later request owns this row now.
+                updated = {**sd, "pending_close_reconcile": False, "netting_pending_close_cleared_at": _iso()}
+                conn.execute(
+                    "UPDATE trades SET signal_data=? WHERE id=?", (json.dumps(updated), row["trade_id"]),
+                )
         except Exception as exc:  # noqa: BLE001
             log.warning("live netting: could not clear pending close on %s: %s", row["trade_id"], exc)
 
@@ -1340,6 +1561,7 @@ def sweep(*, positions: dict[str, float] | None = None, open_orders: list | None
         from forven.exchange.hyperliquid import get_open_orders
 
         open_orders = get_open_orders(testnet=testnet)
+    orders_by_coin = _orders_by_coin(open_orders)
 
     by_coin: dict[str, list[dict]] = {}
     for row in rows:
@@ -1347,6 +1569,7 @@ def sweep(*, positions: dict[str, float] | None = None, open_orders: list | None
 
     out: dict = {"coins": 0, "mismatched": [], "confirmed": [], "disaster_fired": [], "stops": {}, "carry": {}}
     carried = carries()
+    account = _stop_account(testnet) if tracked else None
     now = time.time()
     for coin in sorted(set(by_coin) | set(tracked) | set(known) | set(positions) | set(carried)):
         out["coins"] += 1
@@ -1354,13 +1577,15 @@ def sweep(*, positions: dict[str, float] | None = None, open_orders: list | None
             continue  # an order of ours just went through: let the read catch up
         coin_rows = by_coin.get(coin, [])
         held = float(positions.get(coin, 0.0))
-        if coin in carried and not coin_rows and _same(held, 0.0):
+        stop = tracked.get(coin)
+        wrong_account = _stop_account_changed(stop, testnet, account)
+        if not wrong_account and coin in carried and not coin_rows and _same(held, 0.0):
             _set_carry(coin, 0.0)  # closed on the exchange (by hand, or the flatten below)
             carried.pop(coin, None)
         books = expected_position(coin, coin_rows)
-        order_ids = _open_order_ids(open_orders, coin)
+        order_ids = orders_by_coin.get(coin, {})
 
-        if _same(books, held):
+        if not wrong_account and _same(books, held):
             if coin in carried:
                 out["carry"][coin] = _settle_carry(coin, coin_rows, held, testnet)
             if coin in known:
@@ -1372,14 +1597,18 @@ def sweep(*, positions: dict[str, float] | None = None, open_orders: list | None
                 out["stops"][coin] = f"error: {exc}"
             continue
 
-        stop = tracked.get(coin)
         stop_gone = bool(stop and stop.get("oid") and str(stop["oid"]) not in order_ids)
-        seen = _record_mismatch(coin, books, held, "disaster stop no longer resting" if stop_gone else None)
+        note = None
+        if wrong_account:
+            note = "Verify the original wallet, network and stop fill history in Live netting."
+        elif stop_gone:
+            note = "The stop is no longer resting. Verify the original wallet and complete fill history in Live netting."
+        seen = _record_mismatch(coin, books, held, note)
         out["mismatched"].append(coin)
         if seen < MISMATCH_CONFIRM_SWEEPS:
             continue
-        if stop_gone and _same(held, 0.0) and coin_rows:
-            _handle_disaster_fired(coin, coin_rows, stop, testnet)
+        if (not wrong_account and stop_gone and held == 0.0 and coin_rows
+                and _handle_disaster_fired(coin, coin_rows, stop, testnet)):
             out["disaster_fired"].append(coin)
             continue
         out["confirmed"].append(coin)
@@ -1388,7 +1617,7 @@ def sweep(*, positions: dict[str, float] | None = None, open_orders: list | None
                 "live_netting_mismatch", coin,
                 f"Books and exchange disagree ({coin})",
                 f"Forven's live trades on {coin} add up to {books:g} but the exchange holds {held:g}. "
-                f"New entries on {coin} are paused. Open the Live netting page to resolve it.",
+                f"New entries on {coin} are paused. {note or 'Open the Live netting page to resolve it.'}",
             )
     try:
         kv_set(SWEEP_KV_KEY, {"at": _iso(), "positions": positions, **{k: v for k, v in out.items() if k != "stops"}})
@@ -1451,8 +1680,11 @@ def reconcile(snapshot: dict, *, testnet: bool) -> dict:
     the net position per coin; confirmed differences are returned as
     discrepancies, which is what pauses new entries until an operator acts.
     """
-    positions = _parse_positions(snapshot.get("positions") or snapshot.get("raw_positions") or [])
-    sweep(positions=positions, open_orders=list(snapshot.get("open_orders") or []), testnet=testnet)
+    rows = snapshot["positions"] if "positions" in snapshot else verified_exchange_positions(
+        {"positions": snapshot["raw_positions"]},
+    )
+    positions = _parse_positions(rows)
+    sweep(positions=positions, open_orders=snapshot["open_orders"], testnet=testnet)
     discrepancies = [
         {
             "type": "netting_position_mismatch",
@@ -1503,7 +1735,11 @@ def close_offset_rows_after_flatten(prices: dict[str, float] | None = None) -> l
     for row in open_rows():
         by_coin.setdefault(row["coin"], []).append(row)
     for coin, rows in by_coin.items():
-        if not _same(float(positions.get(coin, 0.0)), 0.0):
+        # One empty response does not prove the fate of unmatched orders.
+        # Only genuinely offsetting, settled entries qualify for this path.
+        if not _same(float(positions.get(coin, 0.0)), 0.0) or not _same(book_net(coin, rows), 0.0):
+            continue
+        if _has_unconfirmed_order(rows):
             continue
         _set_carry(coin, 0.0)
         price = _float((prices or {}).get(coin))
@@ -1533,15 +1769,31 @@ def resolve_mismatch(coin: str, action: str) -> dict:
     if not enabled():
         raise ValueError("The netting engine is off.")
     testnet = _testnet()
+    account = _stop_account(testnet)
     with _lock(coin):
         rows = open_rows(coin)
         books = book_net(coin, rows)
         held = exchange_positions(testnet).get(coin, 0.0)
-        mid = _float(hl.get_all_mids(testnet).get(coin))
+        raw_mid = hl.get_all_mids(testnet).get(coin)
+        mid = None if isinstance(raw_mid, bool) else _float(raw_mid)
+        stop = _tracked_stops().get(coin)
+        if _stop_account_changed(stop, testnet, account) or account != _stop_account(testnet):
+            raise ValueError("Verify the original wallet and network before resolving this stop.")
         if _same(books + carry(coin), held):
             _clear_mismatch(coin)
             refresh_disaster_stop(coin, testnet=testnet)
             return {"ok": True, "action": "none", "detail": f"{coin} already matches."}
+        if stop and stop.get("oid") and _same(held, 0.0) and action in {"trade_to_books", "close_books"}:
+            orders = _orders_by_coin(hl.get_open_orders(testnet=testnet))
+            if str(stop["oid"]) not in orders.get(coin, {}):
+                if action != "close_books":
+                    raise ValueError("Check the missing stop and fills before sending another order.")
+                if not account or account != _stop_account(testnet):
+                    raise ValueError("Verify the original wallet and network before closing these books.")
+                if not mid or mid <= 0:
+                    raise ValueError(f"No current price for {coin}. Refresh Live netting and retry.")
+                closed = _settle_missing_stop(coin, rows, stop, testnet, account, mid, operator=True)
+                return {"ok": True, "action": action, "closed_trades": closed}
         if action == "close_books":
             if not _same(held, 0.0):
                 raise ValueError(

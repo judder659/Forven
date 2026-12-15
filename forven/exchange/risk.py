@@ -13,8 +13,11 @@ import threading
 import time
 from datetime import datetime, timedelta
 
+from forven import position_caps
 from forven.db import (
+    _bump_kv_write_generation,
     get_db,
+    get_db_immediate,
     kv_get,
     kv_set,
     kv_set_best_effort,
@@ -1278,13 +1281,13 @@ def check_live_portfolio_budget(
 # surfaces which live strategies lack one.
 # --------------------------------------------------------------------------- #
 
-_LIVE_CEILINGS_KV_KEY = "forven:live:asset_ceilings"
+_LIVE_CEILINGS_KV_KEY = position_caps.KEY
 
 # The exact phrase the operator must type to promote a strategy into live.
 GO_LIVE_CONFIRM_PHRASE = "GO LIVE"
 
 
-def validate_go_live_confirmation(confirm: str | None, ceiling_usd) -> str | None:
+def validate_go_live_confirmation(confirm: str | None, ceiling_usd: object) -> str | None:
     """Validate the operator's explicit go-live acknowledgement.
 
     Returns an error message when invalid, None when the confirmation stands.
@@ -1295,25 +1298,29 @@ def validate_go_live_confirmation(confirm: str | None, ceiling_usd) -> str | Non
             f'going live requires the typed confirmation "{GO_LIVE_CONFIRM_PHRASE}" '
             "(confirm field)"
         )
-    try:
-        value = float(ceiling_usd)
-    except (TypeError, ValueError):
-        value = 0.0
-    if not (value > 0) or not math.isfinite(value):
+    if not position_caps.valid_amount(ceiling_usd):
         return (
-            "going live requires live_notional_ceiling_usd — the initial per-asset "
-            "notional ceiling (USD) this strategy may hold live"
+            "going live requires live_notional_ceiling_usd — a positive per-asset "
+            "notional ceiling in USD with at most two decimal places"
         )
     return None
 
 
 def get_live_notional_ceilings() -> dict:
-    """Map of strategy_id -> {ceiling_usd, asset, set_by, set_at}."""
+    """An absent cap permits system sizing. Unreadable caps block new orders."""
     try:
-        raw = kv_get(_LIVE_CEILINGS_KV_KEY, {})
-        return raw if isinstance(raw, dict) else {}
-    except Exception:
-        return {}
+        with get_db() as conn:
+            return position_caps.read_caps(conn)
+    except sqlite3.Error as exc:
+        raise position_caps.PositionCapsUnavailable() from exc
+
+
+def _audit_position_cap(conn: sqlite3.Connection, sid: str, value: float | None, actor: str | None) -> None:
+    change = "cleared" if value is None else f"set to ${value:,.2f}"
+    log_activity(
+        "info", "risk", f"Live notional ceiling for {sid} {change}",
+        {"strategy_id": sid, "ceiling_usd": value, "actor": actor}, conn=conn,
+    )
 
 
 def set_live_notional_ceiling(
@@ -1321,28 +1328,16 @@ def set_live_notional_ceiling(
 ) -> dict:
     """Set (or clear, with None) a strategy's live per-asset notional ceiling."""
     sid = str(strategy_id or "").strip()
-    if not sid:
-        raise ValueError("strategy_id is required")
-    ceilings = get_live_notional_ceilings()
-    if ceiling_usd is None:
-        ceilings.pop(sid, None)
-    else:
-        value = float(ceiling_usd)
-        if not (value > 0):
-            raise ValueError("ceiling_usd must be a positive dollar amount")
-        ceilings[sid] = {
-            "ceiling_usd": round(value, 2),
-            "asset": str(asset or "").strip().upper() or None,
-            "set_by": str(actor or "operator"),
-            "set_at": get_now().isoformat(),
-        }
-    kv_set(_LIVE_CEILINGS_KV_KEY, ceilings)
-    log_activity(
-        "info", "risk",
-        f"Live notional ceiling for {sid} " + ("cleared" if ceiling_usd is None else f"set to ${float(ceiling_usd):,.0f}"),
-        {"strategy_id": sid, "ceiling_usd": ceiling_usd, "actor": actor},
-    )
-    return ceilings.get(sid) or {}
+    try:
+        with get_db_immediate() as conn:
+            entry = position_caps.save_cap(
+                conn, sid, ceiling_usd, asset=asset, actor=actor, changed_at=get_now().isoformat(),
+            )
+            _audit_position_cap(conn, sid, ceiling_usd, actor)
+    except sqlite3.Error as exc:
+        raise position_caps.PositionCapsUnavailable() from exc
+    _bump_kv_write_generation()
+    return entry
 
 
 _TERMINAL_STRATEGY_STAGES = {"archived", "rejected", "backtest_failed"}
@@ -1799,25 +1794,16 @@ def revoke_dead_strategy_ceilings() -> list[str]:
     maintenance) reaps any that predate that hook or slipped past it.
     Bot ceilings (``bot:{id}`` keys) are managed by the Bot Factory and skipped.
     """
-    ceilings = get_live_notional_ceilings()
-    # Bot ceilings are managed by the Bot Factory; basket ceilings by the
-    # basket arming/disarm lifecycle. Neither id exists in the strategies
-    # table, so sweeping them here would revoke a LIVE armed cap — after
-    # which check_live_strategy_ceiling fails open.
-    sids = [s for s in ceilings if not str(s).startswith(("bot:", "basket:"))]
-    if not sids:
+    try:
+        with get_db_immediate() as conn:
+            dead = position_caps.revoke_terminal_caps(conn, _TERMINAL_STRATEGY_STAGES)
+            for sid in dead:
+                _audit_position_cap(conn, sid, None, "dead-strategy-reaper")
+    except (sqlite3.Error, position_caps.PositionCapsUnavailable) as exc:
+        log.warning("Could not verify terminal strategies. Position caps preserved (%s).", type(exc).__name__)
         return []
-    stages = _ceiling_stage_map(sids)
-    dead = [
-        sid for sid in sids
-        if stages.get(sid) is None or stages.get(sid) in _TERMINAL_STRATEGY_STAGES
-    ]
-    for sid in dead:
-        try:
-            set_live_notional_ceiling(sid, None, actor="dead-strategy-reaper")
-        except Exception as exc:
-            log.warning("could not revoke stale live ceiling for %s: %s", sid, exc)
     if dead:
+        _bump_kv_write_generation()
         log.info("Revoked stale live ceilings for terminal strategies: %s", ", ".join(dead))
     return dead
 
@@ -1899,16 +1885,21 @@ def check_live_strategy_ceiling(strategy_id: str, add_notional_usd: float) -> tu
     Returns (allowed, reason). No ceiling recorded → allowed (account-wide
     budget still bounds it); the risk snapshot flags the missing ceiling."""
     sid = str(strategy_id or "").strip()
-    entry = get_live_notional_ceilings().get(sid)
-    if not isinstance(entry, dict):
-        return True, "no per-strategy notional ceiling set"
     try:
-        ceiling = float(entry.get("ceiling_usd") or 0.0)
-    except (TypeError, ValueError):
-        ceiling = 0.0
-    if ceiling <= 0:
+        ceilings = get_live_notional_ceilings()
+    except (ValueError, sqlite3.Error):
+        return False, position_caps.UNAVAILABLE
+    if not sid or isinstance(add_notional_usd, bool) or not isinstance(add_notional_usd, (float, int)):
+        return False, "A strategy and a positive order size are required to check the live ceiling."
+    add_notional = float(add_notional_usd)
+    if not math.isfinite(add_notional) or add_notional <= 0:
+        return False, "A positive, finite order size is required to check the live ceiling."
+    if sid not in ceilings:
         return True, "no per-strategy notional ceiling set"
-    add_notional = max(float(add_notional_usd or 0.0), 0.0)
+    entry = ceilings[sid]
+    if not isinstance(entry, dict) or not position_caps.valid_amount(entry.get("ceiling_usd")):
+        return False, position_caps.UNAVAILABLE
+    ceiling = float(entry["ceiling_usd"])
     if add_notional > ceiling:
         return False, (
             f"go-live notional ceiling: order notional ${add_notional:,.0f} exceeds the "
@@ -1983,7 +1974,12 @@ def live_portfolio_budget_snapshot(equity: float | None = None) -> dict:
                 if book_eq else None
             ),
         }
-    ceilings = get_live_notional_ceilings()
+    ceiling_error = None
+    try:
+        ceilings = get_live_notional_ceilings()
+    except position_caps.PositionCapsUnavailable:
+        ceiling_error = position_caps.UNAVAILABLE
+        ceilings = {}
     # Annotate each ceiling with the strategy's CURRENT stage and hide terminal
     # zombies from the operator view (the reaper revokes them; this is the
     # belt-and-braces display filter so a stale KV entry can never render as
@@ -2006,6 +2002,8 @@ def live_portfolio_budget_snapshot(equity: float | None = None) -> dict:
                     "SELECT id FROM strategies WHERE LOWER(COALESCE(stage, status, '')) = 'live_graduated'"
                 ).fetchall()
             ]
+        if ceiling_error:
+            live_ids = []
         ceilings_missing = [sid for sid in live_ids if sid not in ceilings]
     except Exception as exc:
         log.debug("Could not enumerate live strategies for ceiling audit: %s", exc)
@@ -2039,6 +2037,7 @@ def live_portfolio_budget_snapshot(equity: float | None = None) -> dict:
         "equity_available": bool(eq),
         "limits_pct": limits_pct,
         "strategy_ceilings": annotated_ceilings,
+        "ceiling_error": ceiling_error,
         "ceilings_missing": ceilings_missing,
         # SLICE-1 sizing view. `strategy_sizing` is the operator-facing answer to
         # "how big will this strategy trade?", per strategy, with the reason.
@@ -2518,7 +2517,14 @@ def _rebuild_portfolio_positions(conn) -> int:
         # that window, so re-counting after the grace is safe.
         try:
             _sd = parse_trade_signal_data(t["signal_data"] if "signal_data" in t.keys() else None)
-            if _sd.get("pending_open_reconcile") and not (
+            # A transport timeout or failed fill write can leave a submitted
+            # live entry without an order ID. Retain that exposure until the
+            # venue reconciles it, including across a process restart.
+            awaiting_fill = execution_type == "live" and (
+                _sd.get("entry_finalization_state") in ("order_pending", "reconcile_required")
+                or _sd.get("fill_persistence_failed")
+            )
+            if _sd.get("pending_open_reconcile") and not awaiting_fill and not (
                 _sd.get("entry_exchange_order_id") or _sd.get("entry_exchange_client_order_id")
             ):
                 _pending_at = _sd.get("pending_open_reconcile_at")
@@ -2644,13 +2650,13 @@ def _extract_close_price(result: object) -> float | None:
         return None
     for key in ("exit_price", "mid"):
         raw_value = result.get(key)
-        if raw_value is None:
+        if raw_value is None or isinstance(raw_value, bool):
             continue
         try:
             close_price = float(raw_value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
-        if close_price > 0:
+        if math.isfinite(close_price) and close_price > 0:
             return close_price
     return None
 
@@ -2698,16 +2704,24 @@ def _close_result_error(result: object) -> str | None:
 
 
 def _normalize_exchange_positions(hl_positions: list[dict] | None) -> list[dict[str, object]]:
+    # Never drop a malformed row. A partial account would make just that
+    # asset look closed, bypassing even the consecutive empty-read guard.
+    if not isinstance(hl_positions, list):
+        raise ValueError("Missing exchange positions. Wait for a complete wallet update.")
     normalized_positions: list[dict[str, object]] = []
-    for raw_position in hl_positions or []:
-        position = raw_position.get("position", raw_position) if isinstance(raw_position, dict) else {}
-        asset = str(position.get("coin") or position.get("asset") or "").strip().upper()
-        if not asset:
-            continue
+    for raw_position in hl_positions:
+        position = raw_position.get("position", raw_position) if isinstance(raw_position, dict) else None
+        if not isinstance(position, dict):
+            raise ValueError("Invalid exchange position. Wait for a complete wallet update.")
+        coin = position.get("coin") or position.get("asset")
+        size = position.get("szi")
         try:
-            signed_size = float(position.get("szi", 0) or 0)
-        except Exception:
-            signed_size = 0.0
+            signed_size = float(size)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError("Invalid exchange size. Check Live Trades and retry.") from None
+        if not isinstance(coin, str) or not coin.strip() or isinstance(size, bool) or not math.isfinite(signed_size):
+            raise ValueError("Invalid exchange asset or size. Check Live Trades and retry.")
+        asset = coin.strip().upper()
         if signed_size == 0:
             continue
         leverage_raw = position.get("leverage")
@@ -2737,15 +2751,22 @@ def _snapshot_exchange_state(
     # (legacy) path calls these with their exact prior signature.
     pos_kwargs = {"account_address": account_address} if account_address else {}
     hl_data = get_positions(testnet=testnet, **pos_kwargs)
-    hl_positions = hl_data.get("positions", []) if isinstance(hl_data, dict) else []
+    if not isinstance(hl_data, dict) or hl_data.get("error") or hl_data.get("degraded"):
+        raise ValueError("Exchange positions are unavailable. Verify the account and retry.")
+    hl_positions = hl_data.get("positions")
+    normalized = _normalize_exchange_positions(hl_positions)
     resolved_open_orders = open_orders
     if resolved_open_orders is None:
         try:
             resolved_open_orders = get_open_orders(testnet=testnet, **pos_kwargs)
-        except Exception:
-            resolved_open_orders = []
-    if not isinstance(resolved_open_orders, list):
-        resolved_open_orders = []
+        except Exception as exc:
+            raise RuntimeError("Could not verify open orders. Check Live Trades and retry.") from exc
+    if not isinstance(resolved_open_orders, list) or any(
+        not isinstance(order, dict) or not (order.get("coin") or order.get("asset"))
+        or not (order.get("oid") or order.get("order_id"))
+        for order in resolved_open_orders
+    ):
+        raise ValueError("Incomplete exchange orders. Wait for a complete wallet update.")
 
     price_map: dict[str, float] = {}
     try:
@@ -2756,8 +2777,8 @@ def _snapshot_exchange_state(
         price_map = {}
 
     return {
-        "raw_positions": list(hl_positions or []),
-        "positions": _normalize_exchange_positions(hl_positions),
+        "raw_positions": list(hl_positions),
+        "positions": normalized,
         "open_orders": list(resolved_open_orders),
         "price_map": price_map,
     }
@@ -5537,88 +5558,83 @@ def close_all_positions() -> list[dict]:
     """
     from forven.exchange.hyperliquid import close_position, get_positions
 
-    def _normalize_strategy_id(value):
-        if not value:
-            return None
-        normalized = str(value).strip()
-        return normalized or None
+    from forven.emergency_ledger import BookExposure, position_snapshot
+    from forven.execution_results import parse_close_receipt
 
-    results = []
-    closed_assets: set[str] = set()
-    closed_price_by_asset: dict[str, float] = {}
-    open_strategy_by_asset: dict[str, list[str]] = {}
-    open_trade_ids_by_asset: dict[str, list[str]] = {}
+    results: list[dict] = []
+    closed_trades: dict[str, float] = {}
 
+    def report_gap(reason: str) -> None:
+        log.error("Kill-switch verification incomplete: %s", reason)
+        results.append({"error": reason, "close_pending": True})
+
+    # The emergency exit must still run if the local ledger is unavailable.
+    # Snapshot ids once so a concurrent new entry cannot inherit an older fill.
     try:
         with get_db() as conn:
-            # LIVE rows only: these ids feed the pending-close marking on a FAILED
-            # flatten and the strategy attribution — a PAPER trade must never be
-            # swept into the exchange-close reconcile machinery (same scoping as the
-            # post-close local sweep below).
             rows = conn.execute(
-                "SELECT id, COALESCE(strategy_id, strategy) as strategy_id, asset FROM trades "
+                "SELECT id, COALESCE(strategy_id, strategy) AS strategy_id, asset, book, "
+                "size, direction, signal_data FROM trades "
                 "WHERE status = 'OPEN' AND LOWER(COALESCE(execution_type, 'live')) = 'live'"
             ).fetchall()
-            for row in rows:
-                trade_id = str(row["id"] or "").strip()
-                sid = _normalize_strategy_id(row["strategy_id"])
-                if not sid:
-                    sid = None
-                asset = str(row["asset"]).upper()
-                if not asset:
-                    continue
-                open_strategy_by_asset.setdefault(asset, [])
-                if sid and sid not in open_strategy_by_asset[asset]:
-                    open_strategy_by_asset[asset].append(sid)
-                open_trade_ids_by_asset.setdefault(asset, [])
-                if trade_id and trade_id not in open_trade_ids_by_asset[asset]:
-                    open_trade_ids_by_asset[asset].append(trade_id)
+    except Exception:
+        rows = []
+        report_gap("Could not read the local trade ledger. Reconcile all wallets.")
 
+    try:
         # Sweep every account that may hold a live position: the master wallet
         # plus each funded direction sub-account (Approach C). With books off
         # this is just the master wallet (unchanged). A tripped kill-switch must
         # flatten sub-account positions too, not only the master's.
         close_accounts: list[str | None] = [None]
+        account_by_book: dict[str, str] = {"main": ""}
         try:
             from forven.exchange import books as _books_mod
-            # active_book_addresses covers direction books (when enabled) AND
-            # named wallets, which hold real positions (live bots, the armed
-            # basket) regardless of the direction-books switch — an emergency
-            # flatten that only empties the master with books off would leave
-            # every named-wallet position running. Sweep it unconditionally.
             seen_acc: set[str] = set()
-            for _lbl, _addr in _books_mod.active_book_addresses():
-                key = str(_addr).strip().lower() if _addr else ""
+            for label, address in _books_mod.active_book_addresses():
+                key = str(address or "").strip().lower()
+                account_by_book[label] = key
                 if key and key not in seen_acc:
                     seen_acc.add(key)
-                    close_accounts.append(_addr)
+                    close_accounts.append(address)
         except Exception:
-            pass
+            report_gap("Could not enumerate all trading wallets. Verify each account.")
 
-        positions_with_account: list[tuple[dict, str | None]] = []
+        exposure: dict[tuple[str, str], BookExposure] = {}
+        for row in rows:
+            book = str(row["book"] or "").strip().lower() or "main"
+            account = account_by_book.get(book)
+            if account is None:
+                report_gap("An open trade has no active wallet mapping. Review its book before reconciling.")
+                continue
+            key = (account, str(row["asset"] or "").strip().upper())
+            exposure.setdefault(key, BookExposure()).include(dict(row), parse_trade_signal_data(row["signal_data"]))
+
+        positions_with_account: list[tuple[str, float, str | None]] = []
         for close_acct in close_accounts:
             try:
                 acct_kwargs = {"account_address": close_acct} if close_acct else {}
                 snap = get_positions(**acct_kwargs)
-            except Exception as exc:
-                log.error("Kill-switch could not fetch positions for account %s: %s", close_acct or "master", exc)
+                if not isinstance(snap, dict) or snap.get("error") or not isinstance(snap.get("positions"), list):
+                    raise ValueError("Missing account snapshot")
+            except Exception:
+                report_gap("Could not verify a wallet's positions. Check the venue and reconcile.")
                 continue
-            for pos in (snap.get("positions", []) if isinstance(snap, dict) else []):
-                positions_with_account.append((pos, close_acct))
+            for pos in snap["positions"]:
+                parsed = position_snapshot(pos)
+                if parsed is None:
+                    report_gap("An exchange position could not be read. Verify the account.")
+                elif parsed[1] != 0:
+                    positions_with_account.append((*parsed, close_acct))
 
-        for pos, close_acct in positions_with_account:
-            pos_info = pos.get("position", pos)
-            coin = pos_info.get("coin", "")
-            szi = float(pos_info.get("szi", 0))
-
-            if szi == 0 or not coin:
-                continue
-
+        for coin, szi, close_acct in positions_with_account:
             side = "sell" if szi > 0 else "buy"
             size = abs(szi)
-            strategy_ids = open_strategy_by_asset.get(coin.upper(), [])
+            account_key = str(close_acct or "").strip().lower()
+            local = exposure.get((account_key, coin.upper()), BookExposure())
+            strategy_ids = local.strategy_ids
             strategy_id = _first_item(strategy_ids) if len(strategy_ids) == 1 else None
-            trade_ids = open_trade_ids_by_asset.get(coin.upper(), [])
+            trade_ids = local.trade_ids
 
             # KS-TIMEOUT-1: stamp pending_close_reconcile on this asset's trade rows
             # BEFORE the exchange close. The daemon wraps this whole call in a hard
@@ -5657,6 +5673,8 @@ def close_all_positions() -> list[dict]:
             close_error = None
             close_attempts = 0
             remaining_size = size  # M8: shrinks as partial fills land
+            fills: list[tuple[float, float]] = []
+            unpriced = False
             for attempt in range(1, _KILL_SWITCH_CLOSE_MAX_ATTEMPTS + 1):
                 close_attempts = attempt
                 # M8: widen the marketable limit each attempt so the flatten
@@ -5678,7 +5696,13 @@ def close_all_positions() -> list[dict]:
                         # M8: a no-error response can still be a PARTIAL fill —
                         # roll the residual into the next, wider slippage tier
                         # rather than declaring success and stranding it.
-                        residual = _close_residual_size(close_response, remaining_size)
+                        receipt = parse_close_receipt(close_response, remaining_size)
+                        residual = receipt.residual_size
+                        if receipt.filled_size:
+                            if receipt.fill_price is None:
+                                unpriced = True
+                            else:
+                                fills.append((receipt.filled_size, receipt.fill_price))
                         if residual <= 0:
                             break  # fully closed
                         if attempt >= _KILL_SWITCH_CLOSE_MAX_ATTEMPTS:
@@ -5710,10 +5734,16 @@ def close_all_positions() -> list[dict]:
                 )
                 time.sleep(backoff_seconds)
 
+            # Retry prices can differ. Never book the last partial price for
+            # the entire position, or a price from a different wallet.
+            if close_error is None and (unpriced or not fills):
+                close_error = "missing_confirmed_fill_price"
+            if close_error is None and not local.matches(szi):
+                close_error = "local_position_needs_reconciliation"
             if close_error is None:
-                close_px = _extract_close_price(close_response)
-                if close_px is not None:
-                    closed_price_by_asset[coin.upper()] = close_px
+                total = math.fsum(qty for qty, _ in fills)
+                close_px = math.fsum((qty / total) * price for qty, price in fills)
+                closed_trades.update((trade_id, close_px) for trade_id in trade_ids)
                 result_entry = {
                     "coin": coin,
                     "size": size,
@@ -5726,7 +5756,6 @@ def close_all_positions() -> list[dict]:
                 if strategy_ids:
                     result_entry["strategy_ids"] = strategy_ids
                 results.append(result_entry)
-                closed_assets.add(coin.upper())
                 continue
 
             log.error(
@@ -5739,18 +5768,22 @@ def close_all_positions() -> list[dict]:
             requested_exit_price = _extract_close_price(close_response)
             pending_trade_ids: list[str] = []
             for trade_id in trade_ids:
-                pending = mark_trade_pending_close_reconcile(
-                    trade_id,
-                    signal_exit_price=requested_exit_price,
-                    close_reason="kill_switch",
-                    close_price_source="kill_switch_close",
-                    requested_at=requested_at,
-                    extra_signal_data={
-                        "kill_switch_close_error": close_error,
-                        "kill_switch_close_attempts": close_attempts,
-                        "kill_switch_close_last_attempt_at": requested_at,
-                    },
-                )
+                try:
+                    pending = mark_trade_pending_close_reconcile(
+                        trade_id,
+                        signal_exit_price=requested_exit_price,
+                        close_reason="kill_switch",
+                        close_price_source="kill_switch_close",
+                        requested_at=requested_at,
+                        extra_signal_data={
+                            "kill_switch_close_error": close_error,
+                            "kill_switch_close_attempts": close_attempts,
+                            "kill_switch_close_last_attempt_at": requested_at,
+                        },
+                    )
+                except Exception:
+                    log.error("Kill-switch could not persist pending close for %s", trade_id)
+                    continue
                 if pending and pending.get("updated"):
                     pending_trade_ids.append(trade_id)
 
@@ -5772,37 +5805,11 @@ def close_all_positions() -> list[dict]:
                 result_entry["strategy_ids"] = strategy_ids
             results.append(result_entry)
 
-    except Exception as e:
-        log.error("Kill-switch get_positions failed: %s", e)
-        results.append({"error": f"Could not fetch positions: {e}"})
+    except Exception as exc:
+        log.error("Kill-switch sweep interrupted (%s)", type(exc).__name__)
+        report_gap("Emergency exit interrupted. Verify each wallet at the venue.")
 
-    # Clear local tracking only for assets successfully closed on exchange.
-    rows = []
-    if closed_assets:
-        with get_db() as conn:
-            placeholders = ",".join("?" for _ in closed_assets)
-            # LIVE rows only: the kill-switch flattened LIVE exchange positions, so only
-            # local trades that mirror an exchange position may be closed at the flatten
-            # price. A PAPER trade on the same asset never reached the exchange — closing
-            # it at another account's fill would fabricate PnL on the paper book (the
-            # promotion gate's input). Scoped by execution_type (schema default 'live').
-            # Bot Factory rows are NOT excluded: a live-armed bot's trades ARE real
-            # exchange positions the flatten just closed, and their ledger crediting
-            # happens at the close choke-point (close_trade_record); bot PAPER rows are
-            # already excluded by the execution_type scope.
-            rows = conn.execute(
-                f"SELECT id, asset FROM trades WHERE status='OPEN' "
-                f"AND UPPER(asset) IN ({placeholders}) "
-                f"AND LOWER(COALESCE(execution_type, 'live')) = 'live'",
-                tuple(closed_assets),
-            ).fetchall()
-    for row in rows:
-        trade = dict(row)
-        trade_id = str(trade.get("id") or "").strip()
-        if not trade_id:
-            continue
-        asset_key = str(trade.get("asset") or "").upper()
-        exit_price = closed_price_by_asset.get(asset_key)
+    for trade_id, exit_price in closed_trades.items():
         closed = close_trade_record(
             trade_id,
             signal_exit_price=exit_price,
@@ -5841,14 +5848,14 @@ def close_all_positions() -> list[dict]:
         except Exception as _offset_exc:
             log.error("Kill-switch could not close offsetting netted trades: %s", _offset_exc)
 
-    closed_count = len(closed_assets)
+    closed_count = sum(1 for entry in results if not (entry.get("close_pending") or entry.get("error")))
     if pending_results:
         log_activity(
             "critical",
             "risk",
             (
-                f"Kill-switch closed {closed_count} position(s); "
-                f"{len(pending_results)} position(s) remain pending exchange confirmation."
+                f"Kill-switch confirmed {closed_count} position close(s). "
+                f"{len(pending_results)} check(s) still need reconciliation."
             ),
         )
     else:

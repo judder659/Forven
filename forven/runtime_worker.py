@@ -10,22 +10,13 @@ import time
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 
-try:
-    import fcntl  # type: ignore
-except ImportError:  # pragma: no cover - Windows
-    fcntl = None
-
-try:
-    import msvcrt  # type: ignore
-except ImportError:  # pragma: no cover - POSIX
-    msvcrt = None
-
 from forven.config import FORVEN_HOME
+from forven.service_lock import ServiceLock
 
 log = logging.getLogger("forven.runtime_worker")
 
 _LOCK_BYTE_OFFSET = 1024
-_runtime_worker_lock_fd: int | None = None
+_runtime_worker_lock_fd: ServiceLock | None = None
 _agent_claim_cursor = 0
 _agent_claim_lock: asyncio.Lock | None = None
 _active_agent_tasks: set[asyncio.Task] = set()
@@ -1100,66 +1091,21 @@ def acquire_runtime_worker_lock(lock_name: str = "api_runtime_worker.lock") -> b
     """
     global _runtime_worker_lock_fd
 
-    if _runtime_worker_lock_fd is not None:
-        return True
-
-    FORVEN_HOME.mkdir(parents=True, exist_ok=True)
-    lock_path = FORVEN_HOME / lock_name
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-
-    try:
-        try:
-            if fcntl is not None:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            elif msvcrt is not None:
-                os.lseek(fd, _LOCK_BYTE_OFFSET, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-            else:  # pragma: no cover - unsupported platform
-                return False
-        except (BlockingIOError, OSError):
-            return False
-
-        try:
-            os.ftruncate(fd, 0)
-        except OSError:
-            pass
-        os.lseek(fd, 0, os.SEEK_SET)
-        os.write(fd, str(os.getpid()).encode("utf-8"))
-        _runtime_worker_lock_fd = fd
-        fd = -1  # ownership handed to the module global; prevent close in finally
-        return True
-    finally:
-        # H-R3: close the FD unless it was successfully promoted to the global.
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+    if _runtime_worker_lock_fd is not None and _runtime_worker_lock_fd.held:
+        return False
+    lock = ServiceLock(FORVEN_HOME / lock_name, offset=_LOCK_BYTE_OFFSET)
+    if not lock.try_acquire():
+        return False
+    _runtime_worker_lock_fd = lock
+    return True
 
 
 def release_runtime_worker_lock() -> None:
     global _runtime_worker_lock_fd
 
-    if _runtime_worker_lock_fd is None:
-        return
-
-    try:
-        os.ftruncate(_runtime_worker_lock_fd, 0)
-    except Exception:
-        pass
-    try:
-        if fcntl is not None:
-            fcntl.flock(_runtime_worker_lock_fd, fcntl.LOCK_UN)
-        elif msvcrt is not None:
-            os.lseek(_runtime_worker_lock_fd, _LOCK_BYTE_OFFSET, os.SEEK_SET)
-            msvcrt.locking(_runtime_worker_lock_fd, msvcrt.LK_UNLCK, 1)
-    except Exception:
-        pass
-    try:
-        os.close(_runtime_worker_lock_fd)
-    except Exception:
-        pass
-    _runtime_worker_lock_fd = None
+    lock, _runtime_worker_lock_fd = _runtime_worker_lock_fd, None
+    if lock is not None:
+        lock.release()
 
 
 async def process_agent_tasks_once(concurrency: int = 5) -> int:

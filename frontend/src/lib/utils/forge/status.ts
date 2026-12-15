@@ -115,8 +115,18 @@ export function entryStatusMeta(
 	fallbackStatus: string | null | undefined = null,
 ): StatusMeta {
 	const base = statusMeta(entry?.status ?? fallbackStatus);
-	if (!entry || base.key === 'awaiting_operator') return base;
+	if (!entry) return base;
 	const probation = entry.evidence?.probation;
+	if (entry.stage === 'paper' && probation?.failing?.includes('held_back') && probation.codes?.held_back === 'holdout_review') {
+		return {
+			...base,
+			label: 'Review held-back evidence',
+			short: 'review needed',
+			tone: 'caution',
+			help: 'The recorded held-back result cannot be verified. An operator must review its origin and parameters before probation. Keep this sample sealed.',
+		};
+	}
+	if (base.key === 'awaiting_operator') return base;
 	if (entry.pipeline_stage === 'probation' || base.key === 'probation') {
 		const size = probation?.size_pct;
 		const trades = probation?.live_trades;
@@ -127,19 +137,38 @@ export function entryStatusMeta(
 		return { ...STATUS_META.probation, label: `Probation${sizeText}${tradesText}${paused}` };
 	}
 	if (entry.stage !== 'paper' || !probation) return base;
-	if (base.key === 'ready') {
-		return { ...base, label: 'Ready for probation', short: 'ready', help: 'Every probation check passes. Start probation on the strategy page.' };
-	}
 	const failing = new Set(probation.failing ?? []);
+	if (base.key === 'ready') {
+		if (failing.size || probation.eligible === false) {
+			return { ...STATUS_META.waiting_evidence, label: 'Refresh probation checks', help: 'Open the strategy and refresh its eligibility checks.' };
+		}
+		return { ...base, label: 'Ready for probation', short: 'ready', help: 'Every probation check passes. Review the live size on the strategy page before confirming.' };
+	}
+	if (failing.has('deflated_sharpe')) {
+		const score = probation.deflated_sharpe;
+		const rejected = probation.codes?.deflated_sharpe === 'sharpe_reject';
+		const measured = typeof score?.current === 'number' && typeof score.required === 'number';
+		const reason = score?.unavailable_reason;
+		const help = rejected
+			? `${measured ? `Deflated Sharpe is ${score.current} and must reach ${score.required}. ` : ''}Review selection bias and the confirmed paper results before revising this strategy.`
+			: reason === 'insufficient_forward_returns'
+				? 'Wait for more matching paper trades with varying returns.'
+				: reason === 'insufficient_backtest_returns' || reason === 'confirmation_unavailable'
+					? 'Restore or rerun the confirmation backtest to measure Deflated Sharpe.'
+					: 'Check the confirmation backtest and matching paper trades, then refresh the probation checks.';
+		return {
+			...base, label: rejected ? 'Deflated Sharpe below target' : 'Deflated Sharpe pending',
+			tone: rejected ? 'fail' : 'wait', short: 'confidence', help,
+		};
+	}
 	const thin = failing.has('edge_covers_costs');
 	const held = paperHoldMeta(base, failing, probation);
 	if (held && thin) {
-		// A thin edge never changes on its own, but it is not what the strategy
-		// waits on while another check still holds it: name that check, tagged.
+		// Name the other outstanding check as well as the thin edge.
 		return {
 			...held,
 			label: `${held.label} · thin edge`,
-			help: `${held.help} Its backtest edge also covers costs less than twice, which probation asks for; you can bypass that when starting probation.`,
+			help: `${held.help} The strategy must also meet the configured cost coverage requirement before probation.`,
 		};
 	}
 	if (held) return held;
@@ -150,7 +179,7 @@ export function entryStatusMeta(
 			label: edgePaper.need ? `Edge thin · proving on paper ${edgePaper.trades}/${edgePaper.need}` : 'Edge thin · proving on paper',
 			short: 'edge thin',
 			tone: 'wait',
-			help: `The backtest edge per trade covers trading costs less than twice. Paper decides it: ${edgePaper.need ? `${edgePaper.need} matching paper trades averaging 2x costs pass it, and ` : ''}${edgePaper.retire_at} trades under 2x archive it automatically. You can start probation with a bypass if you trust it.`,
+			help: `Paper trades must show that the edge covers costs. ${edgePaper.need ? `Forven checks after ${edgePaper.need} matching trades. ` : ''}If it remains below the configured threshold after ${edgePaper.retire_at} trades, Forven archives the strategy.`,
 		};
 	}
 	if (thin && base.key === 'blocked_merit') {
@@ -159,7 +188,7 @@ export function entryStatusMeta(
 			label: 'Edge too thin',
 			short: 'edge thin',
 			tone: 'fail',
-			help: 'The backtest edge per trade covers trading costs less than twice, which probation asks for. It keeps paper trading; you can start probation with a bypass if you trust it.',
+			help: 'The measured edge falls short of the configured cost coverage requirement. Review the cost assumptions and paper results before revising this strategy.',
 		};
 	}
 	return base;
@@ -173,7 +202,10 @@ function paperHoldMeta(
 ): StatusMeta | null {
 	const pick = (label: string, short: string, tone: Tone, help: string): StatusMeta => ({ ...base, label, short, tone, help });
 	const codes = probation.codes ?? {};
-	if (failing.has('held_back') && codes.held_back !== 'holdout_budget_exhausted' && base.key === 'blocked_merit' && !failing.has('edge_covers_costs')) {
+	// Older servers did not send per-check codes. A verdict on a different
+	// check cannot establish that the held-back sample failed.
+	const soleLegacyFailure = !codes.held_back && failing.size === 1 && base.key === 'blocked_merit';
+	if (failing.has('held_back') && (codes.held_back === 'holdout_reject' || soleLegacyFailure)) {
 		return pick('Failed held-back data', 'held back', 'fail', 'It lost on the data kept back from research.');
 	}
 	if (codes.backtest_trades === 'backtest_rebuild_failed' || codes.backtest_trades === 'backtest_too_few_trades') {
@@ -197,7 +229,7 @@ function paperHoldMeta(
 			'Failed robustness',
 			'robustness',
 			'fail',
-			'Failed one or more robustness tests required for probation. It keeps paper trading; you can start probation with a bypass if you trust it.',
+			'One or more required robustness tests failed. Review the results in the strategy’s Gauntlet report before revising it. The strategy stays on paper.',
 		);
 	}
 	if (failing.has('paper_breakeven')) {
@@ -211,6 +243,20 @@ function paperHoldMeta(
 			'wait',
 			'Paper trades so far that matched what the backtest would have done. Probation needs this many.',
 		);
+	}
+	if (failing.has('coin_volume')) {
+		const current = probation.coin_volume?.current;
+		const floor = probation.coin_volume?.required;
+		const coin = probation.home_coin || 'The home market';
+		if (codes.coin_volume === 'low_market_volume') {
+			const observed = typeof current === 'number' && typeof floor === 'number'
+				? `${coin} traded $${current.toLocaleString('en-US')} in 24h. The live minimum is $${floor.toLocaleString('en-US')}. `
+				: '';
+			return pick('Market volume below floor', 'low volume', 'caution',
+				`${observed}Keep paper trading until volume recovers.`);
+		}
+		return pick('Market volume pending', 'volume', 'wait',
+			`24h volume for ${probation.home_coin || 'the home market'} is unavailable. Check public market data and refresh probation checks.`);
 	}
 	if (failing.has('held_back') && codes.held_back === 'holdout_budget_exhausted') {
 		return pick(

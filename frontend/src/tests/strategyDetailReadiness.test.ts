@@ -54,8 +54,16 @@ vi.mock('$lib/components/ui/PromotionReadiness.svelte', async () => {
 	const module = await import('./stubs/PromotionReadinessStub.svelte');
 	return { default: module.default };
 });
+// Vitest does not track an asynchronous mock factory in dynamicImportSettled.
+// Wait for the actual lazy request without importing or mounting the panel early.
+const runnerModule = vi.hoisted(() => {
+	let loaded!: () => void;
+	const ready = new Promise<void>((resolve) => { loaded = resolve; });
+	return { ready, loaded };
+});
 vi.mock('$lib/components/robustness/RobustnessPanel.svelte', async () => {
 	const module = await import('./stubs/RobustnessPanelStub.svelte');
+	runnerModule.loaded();
 	return { default: module.default };
 });
 
@@ -247,6 +255,25 @@ async function waitForCondition(predicate: () => boolean, attempts = 20): Promis
 	throw new Error('Timed out waiting for strategy detail route state.');
 }
 
+async function openRunners(target: HTMLElement, trigger: () => void): Promise<void> {
+	// <details> dispatches a non-bubbling toggle on the next task. Its Svelte
+	// binding then starts two lazy imports, which can be cold in a full run.
+	const opened = new Promise<void>((resolve) => {
+		function onToggle(event: Event) {
+			const node = event.target;
+			if (!(node instanceof HTMLDetailsElement) || node.id !== 'rb-run' || !node.open) return;
+			target.removeEventListener('toggle', onToggle, true);
+			resolve();
+		}
+		target.addEventListener('toggle', onToggle, true);
+	});
+	trigger();
+	await opened;
+	await tick();
+	await runnerModule.ready;
+	await vi.dynamicImportSettled();
+}
+
 describe('Strategy detail promotion readiness routing', () => {
 	let target: HTMLDivElement;
 	let app: MountedComponent | null = null;
@@ -292,11 +319,30 @@ describe('Strategy detail promotion readiness routing', () => {
 
 		const button = target.querySelector('[data-testid="trigger-validation-suite"]');
 		expect(button).not.toBeNull();
-		button?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+		await openRunners(target, () => button?.dispatchEvent(new MouseEvent('click', { bubbles: true })));
 
-		await waitForCondition(() => target.querySelector('[data-testid="robustness-panel-stub"]') !== null);
+		await vi.waitFor(() => expect(target.querySelector('[data-testid="robustness-panel-stub"]')).not.toBeNull());
 
 		expect(target.textContent).toContain('Robustness Panel Stub');
+		expect(target.querySelector<HTMLDetailsElement>('#rb-run')?.open).toBe(true);
+	});
+
+	it('loads the validation controls only on demand and preserves the form on collapse', async () => {
+		app = mount(StrategyDetailPage, { target });
+		await waitForCondition(() => target.querySelector('[data-testid="promotion-readiness-stub"]') !== null);
+		const tab = Array.from(target.querySelectorAll('button')).find((node) => node.textContent?.trim() === 'Robustness');
+		expect(tab).toBeDefined();
+		tab?.click();
+		await waitForCondition(() => target.querySelector('#rb-run') !== null);
+		const runners = target.querySelector<HTMLDetailsElement>('#rb-run')!;
+		expect(runners.open).toBe(false);
+		expect(target.querySelector('[data-testid="robustness-panel-stub"]')).toBeNull();
+		await openRunners(target, () => { runners.open = true; });
+		await vi.waitFor(() => expect(target.querySelector('[data-testid="robustness-panel-stub"]')).not.toBeNull());
+		const panel = target.querySelector('[data-testid="robustness-panel-stub"]');
+		runners.open = false;
+		await tick();
+		expect(target.querySelector('[data-testid="robustness-panel-stub"]')).toBe(panel);
 	});
 
 	it('passes the derived quick screen gate rows into PromotionReadiness', async () => {

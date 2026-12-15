@@ -1,10 +1,9 @@
 import type { Dataset } from './types';
 import {
-	API_BASE,
 	ApiError,
 	LONG_TIMEOUT_MS,
 	fetchApi,
-	fetchWithLimit,
+	fetchApiStream,
 	isNotFoundError,
 } from './core';
 
@@ -316,30 +315,22 @@ function exportFailureMessage(status: number, body: string): string {
 	return trimmed || 'Download failed';
 }
 
-export async function downloadDataset(symbol: string, timeframe: string, format: 'csv' | 'parquet' = 'csv'): Promise<Blob> {
-	const safeSymbol = encodeURIComponent(symbol);
-	const response = await fetchWithLimit(`${API_BASE}/datasets-export/${safeSymbol}/${timeframe}/download?format=${format}`, {
-		method: 'GET',
-		timeoutMs: LONG_TIMEOUT_MS,
-	});
-	if (!response.ok) {
-		const error = await response.text();
-		throw new Error(exportFailureMessage(response.status, error));
+async function exportDataset(endpoint: string): Promise<Blob> {
+	try {
+		const response = await fetchApiStream(endpoint, { method: 'GET', timeoutMs: LONG_TIMEOUT_MS });
+		return await response.blob();
+	} catch (error) {
+		if (error instanceof ApiError) throw new Error(exportFailureMessage(error.status, error.message));
+		throw error;
 	}
-	return response.blob();
+}
+
+export async function downloadDataset(symbol: string, timeframe: string, format: 'csv' | 'parquet' = 'csv'): Promise<Blob> {
+	return exportDataset(`/datasets-export/${encodeURIComponent(symbol)}/${encodeURIComponent(timeframe)}/download?format=${format}`);
 }
 
 export async function downloadAllTimeframes(symbol: string, format: 'csv' | 'parquet' = 'csv'): Promise<Blob> {
-	const safeSymbol = encodeURIComponent(symbol);
-	const response = await fetchWithLimit(`${API_BASE}/datasets-export/${safeSymbol}/download-all?format=${format}`, {
-		method: 'GET',
-		timeoutMs: LONG_TIMEOUT_MS,
-	});
-	if (!response.ok) {
-		const error = await response.text();
-		throw new Error(exportFailureMessage(response.status, error));
-	}
-	return response.blob();
+	return exportDataset(`/datasets-export/${encodeURIComponent(symbol)}/download-all?format=${format}`);
 }
 
 export interface DataQuality {
@@ -502,18 +493,7 @@ export async function uploadCSV(
 	if (timestampColumn) formData.append('timestamp_column', timestampColumn);
 	if (dateFormat) formData.append('date_format', dateFormat);
 
-	const response = await fetchWithLimit(`${API_BASE}/upload/csv`, {
-		method: 'POST',
-		body: formData,
-		timeoutMs: LONG_TIMEOUT_MS,
-	});
-
-	if (!response.ok) {
-		const error = await response.json().catch(() => ({ detail: 'Unknown error' }));
-		throw new Error(error.detail || `HTTP ${response.status}`);
-	}
-
-	return response.json();
+	return fetchApi('/upload/csv', { method: 'POST', body: formData, timeoutMs: LONG_TIMEOUT_MS });
 }
 
 // Preview CSV file before upload
@@ -521,18 +501,7 @@ export async function previewCSV(file: File): Promise<CSVPreview> {
 	const formData = new FormData();
 	formData.append('file', file);
 
-	const response = await fetchWithLimit(`${API_BASE}/upload/csv/preview`, {
-		method: 'POST',
-		body: formData,
-		timeoutMs: LONG_TIMEOUT_MS,
-	});
-
-	if (!response.ok) {
-		const error = await response.json().catch(() => ({ detail: 'Unknown error' }));
-		throw new Error(error.detail || `HTTP ${response.status}`);
-	}
-
-	return response.json();
+	return fetchApi('/upload/csv/preview', { method: 'POST', body: formData, timeoutMs: LONG_TIMEOUT_MS });
 }
 
 // Get extended data quality metrics

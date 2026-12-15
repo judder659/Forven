@@ -544,6 +544,7 @@ class TestLiveExecWalletRouting:
         set_live_notional_ceiling(f"bot:{bot_id}", 500.0, actor="test")
         return {
             "id": bot_id,
+            "execution_mode": "live",
             "stop_loss_pct": 2.0,
             "take_profit_pct": None,
             "live_wallet": wallet,

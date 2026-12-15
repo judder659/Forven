@@ -33,6 +33,8 @@ pydantic>=2.7,<3
 PyJWT>=2.8
 pytest>=8.0
 pytest-asyncio>=1.3,<2
+# Used only by the Starlette TestClient in tests.
+httpx2>=2.18.1,<2.19
 # TEST-3: CI runs the FULL suite (~6.2k tests) with `-n auto`. Without xdist
 # that step is a ~90-minute serial run and the job times out.
 # Floor from #104, upper bound from the dependency-pinning pass: a new major of

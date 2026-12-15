@@ -27,9 +27,10 @@
 	$: sessionBlocked = row.session.status === 'blocked' && Boolean(row.session.blocked_reason);
 	// A fix clears the check at once; the session's own flag waits for the scanner's next pass.
 	let fixedFor: string | null = null;
-	$: if (fixedFor && fixedFor !== row.sid) fixedFor = null;
+	$: checkKey = JSON.stringify([row.sid, row.session.status, row.session.blocked_reason, row.session.paper_revalidation?.updated_at]);
+	$: if (fixedFor && fixedFor !== checkKey) fixedFor = null;
 	function onChecked(event: CustomEvent<ExecutionCheck>): void {
-		if (event.detail.executable) fixedFor = row.sid;
+		if (event.detail.strategy_id === row.sid && event.detail.executable) fixedFor = checkKey;
 	}
 	$: items = buildItems(mode, row, dashboard, risk, fleet, recentRefusals, now);
 
@@ -115,10 +116,12 @@
 				}).join(' ')}${netting ? ' Shared coins is on: entries draw on live slots.' : ''}${slice ? ` Each order is sized from ${netting ? 'one slot' : 'a slice'} (${fmtUsd(slice)}).` : ''}` || 'Wallet figures are not available yet.',
 			});
 			const ceiling = num(session.live_notional_ceiling_usd);
+			const issue = session.ceiling_error || risk?.portfolio_budget_live?.ceiling_error;
 			list.push({
-				tone: ceiling !== null ? 'ok' : 'caution',
-				title: ceiling !== null ? `Ceiling ${fmtUsd(ceiling)}` : 'No notional ceiling',
-				body: ceiling !== null ? 'Orders above the ceiling are refused, not downsized.' : 'Nothing caps one order beyond the slice and account limits. Orders above a ceiling are refused, not downsized. Set it in Details.',
+				tone: !issue && ceiling !== null ? 'ok' : 'caution',
+				title: issue ? 'Position caps unavailable' : ceiling !== null ? `Ceiling ${fmtUsd(ceiling)}` : 'System sizing',
+				body: issue || (ceiling !== null ? 'Automatic sizing uses the lower of the cap and system allocation. Orders must still pass all account checks.'
+					: 'The system divides available capital across live strategies. Set a tighter cap in Details.'),
 			});
 		} else {
 			list.push({
@@ -152,11 +155,11 @@
 	<div class="mb-2 grid gap-2">
 		<ExecutionCheckPanel
 			strategyId={row.sid}
-			refreshKey={`${row.session.status}|${row.session.blocked_reason ?? ''}`}
+			refreshKey={checkKey}
 			forgeHref={`/lab/strategy/${encodeURIComponent(row.sid)}`}
 			on:changed={onChecked}
 		/>
-		{#if fixedFor === row.sid}
+		{#if fixedFor === checkKey}
 			<p class="text-[12px] text-[#3cc48f]" data-testid="desk-why-fixed">Execution check passed. The strategy card updates after the scanner's next pass, within a few minutes.</p>
 		{/if}
 	</div>

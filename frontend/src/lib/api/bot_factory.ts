@@ -1,5 +1,10 @@
 import { fetchApi } from './core';
 
+function pathKey(value: string): string {
+	if (!value || value === '.' || value === '..' || /[/?#\\]/.test(value)) throw new Error('Invalid Bot Factory link. Choose a bot from the list.');
+	return encodeURIComponent(value);
+}
+
 // ── Types ──────────────────────────────────────────────────────────
 
 export type BotDecisionCadence = 'candle_close' | 'interval';
@@ -60,6 +65,7 @@ export interface BotConfig {
 	take_profit_pct: number | null;
 	taker_fee_bps: number;
 	slippage_bps: number;
+	funding_rate_bps_per_day?: number;
 	cooldown_seconds: number;
 	session_hours: BotSessionHours | null;
 	reasoning_verbosity: string;
@@ -98,6 +104,8 @@ export interface BotConfig {
 	llm_cost_today: number | null;
 	/** Whether the bot's model can be called on this install. */
 	model_check?: BotModelCheck;
+	/** The roster omits rule_params. Null means a malformed legacy rule. */
+	signal_ai_approval?: boolean | null;
 	// List-endpoint trade digest (absent on getBot)
 	realized_pnl?: number;
 	open_positions?: number;
@@ -254,7 +262,7 @@ export async function listBots(): Promise<BotConfig[]> {
 }
 
 export async function getBot(id: string): Promise<BotConfig> {
-	return fetchApi(`/bot-factory/bots/${id}`);
+	return fetchApi(`/bot-factory/bots/${pathKey(id)}`);
 }
 
 export async function createBot(config: Partial<BotConfig>): Promise<BotConfig> {
@@ -264,26 +272,32 @@ export async function createBot(config: Partial<BotConfig>): Promise<BotConfig> 
 	});
 }
 
-export async function updateBot(id: string, updates: Partial<BotConfig>): Promise<BotConfig> {
-	return fetchApi(`/bot-factory/bots/${id}`, {
+export const botClearFields = [
+	'model', 'soul', 'context', 'strategy', 'guardrails', 'session_hours', 'locked_pairs',
+	'rule_params', 'stop_loss_pct', 'take_profit_pct',
+] as const;
+export type BotConfigUpdate = Partial<BotConfig> & { clear_fields?: (typeof botClearFields)[number][] };
+
+export async function updateBot(id: string, updates: BotConfigUpdate): Promise<BotConfig> {
+	return fetchApi(`/bot-factory/bots/${pathKey(id)}`, {
 		method: 'PUT',
 		body: JSON.stringify(updates),
 	});
 }
 
 export async function deleteBot(id: string): Promise<{ status: string }> {
-	return fetchApi(`/bot-factory/bots/${id}`, { method: 'DELETE' });
+	return fetchApi(`/bot-factory/bots/${pathKey(id)}`, { method: 'DELETE' });
 }
 
 // ── Bot Lifecycle ──────────────────────────────────────────────────
 
 export async function startBot(id: string): Promise<{ status: string; pid: number; run_id?: string }> {
-	return fetchApi(`/bot-factory/bots/${id}/start`, { method: 'POST' });
+	return fetchApi(`/bot-factory/bots/${pathKey(id)}/start`, { method: 'POST' });
 }
 
 /** Switch a bot to the operator's default model (the fix when Start refuses a retired model). */
 export async function useDefaultModel(id: string): Promise<BotConfig> {
-	return fetchApi(`/bot-factory/bots/${id}/use-default-model`, { method: 'POST' });
+	return fetchApi(`/bot-factory/bots/${pathKey(id)}/use-default-model`, { method: 'POST' });
 }
 
 export interface BotCostEstimate {
@@ -350,17 +364,25 @@ export interface BotFlattenResult {
 /** Stopping a LIVE bot flattens its open live positions (reduce-only closes);
  * `flattened` reports the outcome per position. Paper bots return []. */
 export async function stopBot(id: string): Promise<{ status: string; flattened?: BotFlattenResult[] }> {
-	return fetchApi(`/bot-factory/bots/${id}/stop`, { method: 'POST' });
+	return fetchApi(`/bot-factory/bots/${pathKey(id)}/stop`, { method: 'POST' });
 }
 
 export async function cloneBot(id: string, newName: string): Promise<BotConfig> {
-	return fetchApi(`/bot-factory/bots/${id}/clone`, {
+	return fetchApi(`/bot-factory/bots/${pathKey(id)}/clone`, {
 		method: 'POST',
 		body: JSON.stringify({ new_name: newName }),
 	});
 }
 
-export async function killAllBots(): Promise<{ stopped: number }> {
+export interface BotStopReceipt {
+	stopped: number;
+	failed_stops?: number;
+	closed_positions?: number;
+	pending_closes?: number;
+	failed_closes?: number;
+}
+
+export async function killAllBots(): Promise<BotStopReceipt> {
 	return fetchApi('/bot-factory/kill-all', { method: 'POST' });
 }
 
@@ -376,7 +398,7 @@ export async function goLiveBot(
 	liveNotionalCeilingUsd: number,
 	wallet: string | null = null
 ): Promise<BotConfig> {
-	return fetchApi(`/bot-factory/bots/${id}/go-live`, {
+	return fetchApi(`/bot-factory/bots/${pathKey(id)}/go-live`, {
 		method: 'POST',
 		body: JSON.stringify({
 			confirm,
@@ -388,14 +410,14 @@ export async function goLiveBot(
 
 /** Disarm live execution and return the bot to paper mode. */
 export async function goPaperBot(id: string): Promise<BotConfig> {
-	return fetchApi(`/bot-factory/bots/${id}/go-paper`, { method: 'POST' });
+	return fetchApi(`/bot-factory/bots/${pathKey(id)}/go-paper`, { method: 'POST' });
 }
 
 /** Set the wallet the bot's live orders will route to (null = master/books).
  * Only allowed while the bot is in paper mode — a live-armed bot's routing
  * changes go through GO LIVE re-arming. */
 export async function setBotWallet(id: string, wallet: string | null): Promise<BotConfig> {
-	return fetchApi(`/bot-factory/bots/${id}/wallet`, {
+	return fetchApi(`/bot-factory/bots/${pathKey(id)}/wallet`, {
 		method: 'POST',
 		body: JSON.stringify({ wallet }),
 	});
@@ -422,7 +444,7 @@ export interface BotTrade {
 }
 
 export async function getBotTrades(id: string, limit = 50): Promise<BotTrade[]> {
-	return fetchApi(`/bot-factory/bots/${id}/trades?limit=${limit}`);
+	return fetchApi(`/bot-factory/bots/${pathKey(id)}/trades?limit=${limit}`);
 }
 
 export interface BotStats {
@@ -442,24 +464,24 @@ export interface BotStats {
 }
 
 export async function getBotStats(id: string): Promise<BotStats> {
-	return fetchApi(`/bot-factory/bots/${id}/stats`);
+	return fetchApi(`/bot-factory/bots/${pathKey(id)}/stats`);
 }
 
 export async function getBotDecisions(id: string, limit = 50): Promise<BotDecision[]> {
-	return fetchApi(`/bot-factory/bots/${id}/decisions?limit=${limit}`);
+	return fetchApi(`/bot-factory/bots/${pathKey(id)}/decisions?limit=${limit}`);
 }
 
 export async function getBotDecision(id: string, decisionId: number): Promise<BotDecisionDetail> {
-	return fetchApi(`/bot-factory/bots/${id}/decisions/${decisionId}`);
+	return fetchApi(`/bot-factory/bots/${pathKey(id)}/decisions/${decisionId}`);
 }
 
 export async function getBotPerformance(id: string): Promise<BotPerformance> {
-	return fetchApi(`/bot-factory/bots/${id}/performance`);
+	return fetchApi(`/bot-factory/bots/${pathKey(id)}/performance`);
 }
 
 export async function getBotChart(id: string, pair?: string | null): Promise<BotChart> {
 	const qs = pair ? `?pair=${encodeURIComponent(pair)}` : '';
-	return fetchApi(`/bot-factory/bots/${id}/chart${qs}`);
+	return fetchApi(`/bot-factory/bots/${pathKey(id)}/chart${qs}`);
 }
 
 export async function getBotFleet(): Promise<BotFleet> {
@@ -528,6 +550,10 @@ export interface BotReplaySummary
 	pairs?: string[];
 	missing_pairs?: string[];
 	timeframe?: string;
+	funding_usd?: number | null;
+	funding_rate_bps_per_day?: number | null;
+	coverage_warning?: string | null;
+	coverage_complete?: boolean;
 	inputs_not_replayed?: string[];
 	note?: string;
 }
@@ -564,19 +590,20 @@ export interface BotReplayRequest {
 }
 
 export async function startBotReplay(id: string, body: BotReplayRequest): Promise<BotReplayStarted> {
-	return fetchApi(`/bot-factory/bots/${id}/replays`, { method: 'POST', body: JSON.stringify(body) });
+	return fetchApi(`/bot-factory/bots/${pathKey(id)}/replays`, { method: 'POST', body: JSON.stringify(body) });
 }
 
 export async function listBotReplays(id: string, limit = 20): Promise<BotReplay[]> {
-	return fetchApi(`/bot-factory/bots/${id}/replays?limit=${limit}`);
+	return fetchApi(`/bot-factory/bots/${pathKey(id)}/replays?limit=${limit}`);
 }
 
-export async function getBotReplay(replayId: string): Promise<BotReplay> {
-	return fetchApi(`/bot-factory/replays/${replayId}`);
+export async function getBotReplay(replayId: string, signal?: AbortSignal): Promise<BotReplay> {
+	return fetchApi(`/bot-factory/replays/${pathKey(replayId)}`, { signal });
 }
 
 export interface BotArenaRow {
 	rank: number | null;
+	unranked_reason?: string | null;
 	replay_id: string;
 	bot_id: string | null;
 	name: string | null;
@@ -629,8 +656,8 @@ export async function listBotArenas(limit = 10): Promise<BotArenaListItem[]> {
 	return fetchApi(`/bot-factory/arena?limit=${limit}`);
 }
 
-export async function getBotArena(id: string): Promise<BotArena> {
-	return fetchApi(`/bot-factory/arena/${id}`);
+export async function getBotArena(id: string, signal?: AbortSignal): Promise<BotArena> {
+	return fetchApi(`/bot-factory/arena/${pathKey(id)}`, { signal });
 }
 
 /** Latest replay per template id; refreshFree starts free replays for rule templates. */
@@ -642,7 +669,7 @@ export async function startTemplateReplay(
 	templateId: string,
 	body: { days?: number }
 ): Promise<BotReplayStarted> {
-	return fetchApi(`/bot-factory/templates/${templateId}/replays`, { method: 'POST', body: JSON.stringify(body) });
+	return fetchApi(`/bot-factory/templates/${pathKey(templateId)}/replays`, { method: 'POST', body: JSON.stringify(body) });
 }
 
 /** What a bot has shown against the live gate; GO LIVE is refused until it passes. */
@@ -653,16 +680,16 @@ export interface BotLiveGate {
 }
 
 export async function getBotLiveGate(id: string): Promise<BotLiveGate> {
-	return fetchApi(`/bot-factory/bots/${id}/live-gate`);
+	return fetchApi(`/bot-factory/bots/${pathKey(id)}/live-gate`);
 }
 
 /** Move an existing bot onto the recommended settings (decide on each new candle). */
 export async function applyRecommendedBotSettings(id: string): Promise<BotConfig> {
-	return fetchApi(`/bot-factory/bots/${id}/apply-recommended`, { method: 'POST' });
+	return fetchApi(`/bot-factory/bots/${pathKey(id)}/apply-recommended`, { method: 'POST' });
 }
 
 export async function getBotVersions(id: string): Promise<BotConfigVersion[]> {
-	return fetchApi(`/bot-factory/bots/${id}/versions`);
+	return fetchApi(`/bot-factory/bots/${pathKey(id)}/versions`);
 }
 
 export interface BotMemoryEntry {
@@ -683,8 +710,12 @@ export interface BotMemoryEntry {
 	};
 }
 
-export async function getBotMemory(id: string, limit = 50): Promise<BotMemoryEntry[]> {
-	return fetchApi(`/bot-factory/bots/${id}/memory?limit=${limit}`);
+export async function getBotMemory(
+	id: string, limit = 50, query = '', signal?: AbortSignal,
+): Promise<BotMemoryEntry[]> {
+	const params = new URLSearchParams({ limit: String(limit) });
+	if (query.trim()) params.set('q', query.trim());
+	return fetchApi(`/bot-factory/bots/${pathKey(id)}/memory?${params}`, { signal });
 }
 
 export interface BotOpenPosition {
@@ -719,11 +750,11 @@ export interface BotPositionsSnapshot {
 }
 
 export async function getBotPositions(id: string): Promise<BotPositionsSnapshot> {
-	return fetchApi(`/bot-factory/bots/${id}/positions`);
+	return fetchApi(`/bot-factory/bots/${pathKey(id)}/positions`);
 }
 
 export async function diffBotVersions(id: string, v1: number, v2: number): Promise<BotVersionDiff> {
-	return fetchApi(`/bot-factory/bots/${id}/versions/${v1}/diff/${v2}`);
+	return fetchApi(`/bot-factory/bots/${pathKey(id)}/versions/${v1}/diff/${v2}`);
 }
 
 export interface BotClosePositionResult {
@@ -740,7 +771,7 @@ export async function closeBotPosition(
 	tradeId: string,
 	reason?: string
 ): Promise<BotClosePositionResult> {
-	return fetchApi(`/bot-factory/bots/${botId}/positions/${tradeId}/close`, {
+	return fetchApi(`/bot-factory/bots/${pathKey(botId)}/positions/${pathKey(tradeId)}/close`, {
 		method: 'POST',
 		body: JSON.stringify({ reason: reason ?? null }),
 	});
@@ -754,7 +785,7 @@ export interface BotStrategyBridge {
 }
 
 export async function createBotFromStrategy(strategyId: string): Promise<BotStrategyBridge> {
-	return fetchApi(`/bot-factory/from-strategy/${strategyId}`);
+	return fetchApi(`/bot-factory/from-strategy/${pathKey(strategyId)}`);
 }
 
 // ── Templates ──────────────────────────────────────────────────────
@@ -764,7 +795,7 @@ export async function listTemplates(): Promise<BotTemplate[]> {
 }
 
 export async function getTemplate(id: string): Promise<BotTemplate> {
-	return fetchApi(`/bot-factory/templates/${id}`);
+	return fetchApi(`/bot-factory/templates/${pathKey(id)}`);
 }
 
 export async function createTemplate(name: string, description: string | null, config: Record<string, unknown>): Promise<BotTemplate> {
@@ -775,5 +806,5 @@ export async function createTemplate(name: string, description: string | null, c
 }
 
 export async function deleteTemplate(id: string): Promise<{ status: string }> {
-	return fetchApi(`/bot-factory/templates/${id}`, { method: 'DELETE' });
+	return fetchApi(`/bot-factory/templates/${pathKey(id)}`, { method: 'DELETE' });
 }

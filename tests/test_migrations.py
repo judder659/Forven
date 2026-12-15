@@ -152,22 +152,24 @@ def test_portfolio_position_execution_type_migration_backfills(in_memory_conn):
     ).fetchone()["execution_type"] == "paper_challenger"
 
 
-def test_live_max_concurrent_default_bump(in_memory_conn):
+def test_first_migration_preserves_a_one_position_limit(in_memory_conn: sqlite3.Connection) -> None:
+    """One is a legitimate operator ceiling, even before the old migration was recorded."""
     import json
 
     in_memory_conn.execute("CREATE TABLE kv (key TEXT PRIMARY KEY, value JSON, updated_at TEXT)")
-
-    # Legacy default of 1 -> bumped to 5; other keys preserved.
-    in_memory_conn.execute(
-        "INSERT INTO kv (key, value) VALUES ('forven:settings', ?)",
-        (json.dumps({"max_concurrent_positions": 1, "foo": "bar"}),),
-    )
-    mig._m_2026_06_live_max_concurrent_default_bump(in_memory_conn)
-    settings = json.loads(
-        in_memory_conn.execute("SELECT value FROM kv WHERE key='forven:settings'").fetchone()["value"]
-    )
-    assert settings["max_concurrent_positions"] == 5
-    assert settings["foo"] == "bar"
+    raw = json.dumps({"max_concurrent_positions": 1, "paper_max_concurrent_positions": 7, "foo": "bar"})
+    in_memory_conn.execute("INSERT INTO kv VALUES ('forven:settings', ?, 'original')", (raw,))
+    migration = "2026_06_live_max_concurrent_default_bump"
+    mig.ensure_migrations_table(in_memory_conn)
+    for item in mig.MIGRATIONS:
+        if item.name != migration:
+            mig.record_applied(in_memory_conn, item.name)
+    assert mig.apply_pending(in_memory_conn) == [migration]
+    assert mig.apply_pending(in_memory_conn) == []
+    saved = in_memory_conn.execute("SELECT value, updated_at FROM kv WHERE key='forven:settings'").fetchone()
+    assert json.loads(saved["value"])["max_concurrent_positions"] == 1
+    assert json.loads(saved["value"])["foo"] == "bar"
+    assert tuple(saved) == (raw, "original")
 
 
 def test_live_max_concurrent_default_bump_preserves_deliberate_value(in_memory_conn):

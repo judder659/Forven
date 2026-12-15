@@ -2,6 +2,9 @@
 
 import json
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
 
 from forven.api_domains.trading import _close_stale_open_trades
 from forven.db import get_db
@@ -218,3 +221,49 @@ def test_mark_trade_pending_close_reconcile_keeps_trade_open_until_confirmed(for
     final_signal_data = json.loads(final_row["signal_data"])
     assert "pending_close_reconcile" not in final_signal_data
     assert final_signal_data["close_reason"] == "pending_close_reconcile_confirmed"
+
+
+@pytest.mark.parametrize("abort", [True, False])
+def test_trade_close_batch_uses_a_single_durable_commit(
+    forven_db: Path, monkeypatch: pytest.MonkeyPatch, abort: bool,
+) -> None:
+    from forven import db, trade_state
+
+    _insert_open_trade("T1", asset="SOL", direction="long", entry_price=200, size=2, leverage=3.0)
+    _insert_open_trade("T2", asset="SOL", direction="short", entry_price=200, size=0.5)
+    with get_db() as conn:
+        conn.execute("UPDATE trades SET source='bot:alpha' WHERE id='T1'")
+    db.kv_set("stop_receipt", {"oid": 42})
+
+    def statuses() -> list[str]:
+        with get_db() as reader:
+            return [row[0] for row in reader.execute("SELECT status FROM trades ORDER BY id")]
+
+    ledgers: list[tuple[str, list[str]]] = []
+    alerts: list[tuple[str, list[str]]] = []
+    monkeypatch.setattr(db, "reconcile_bot_realized_pnl", lambda bot: ledgers.append((bot, statuses())))
+    monkeypatch.setattr(trade_state, "_notify_live_trade_closed", lambda row, **kw: alerts.append((row["id"], statuses())))
+    try:
+        with trade_state.trade_close_batch() as batch:
+            for trade_id in ("T1", "T2"):
+                closed = close_trade_record(trade_id, exit_price=184, signal_exit_price=185, batch=batch)
+                assert closed and closed["updated"]
+            db.kv_delete("stop_receipt")
+            assert statuses() == ["OPEN", "OPEN"]
+            assert not ledgers and not alerts
+            if abort:
+                raise RuntimeError("could not finalize both trades")
+    except RuntimeError as exc:
+        assert abort and str(exc) == "could not finalize both trades"
+    if abort:
+        assert statuses() == ["OPEN", "OPEN"] and not ledgers and not alerts
+        assert db.kv_get("stop_receipt") == {"oid": 42}
+        return
+    assert statuses() == ["CLOSED", "CLOSED"] and db.kv_get("stop_receipt") is None
+    assert ledgers == [("alpha", ["CLOSED", "CLOSED"])]
+    assert alerts == [(t, ["CLOSED", "CLOSED"]) for t in ("T1", "T2")]
+    with get_db() as conn:
+        booked = [tuple(row) for row in conn.execute(
+            "SELECT exit_price,signal_exit_price,pnl_usd FROM trades ORDER BY id",
+        )]
+    assert booked == [(184, 185, -32), (184, 185, 8)]

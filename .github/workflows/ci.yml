@@ -316,6 +316,10 @@ jobs:
             tests/test_bot_stale_recovery_loop.py \
             tests/test_daemon_startup_recovery.py \
             tests/test_watchdog_owner.py \
+            tests/test_release_worker_startup.py tests/test_release_data_contention.py \
+            tests/test_data_next_acquire.py::test_download_collects_perp_streams_after_the_candles \
+            tests/test_data_next_ops.py::test_delete_and_restore_through_a_junctioned_data_root \
+            tests/test_archive_folder_picker.py tests/test_archive_transfer.py \
             tests/test_runtime_health.py \
             tests/test_runtime_host.py \
             tests/test_selfheal.py \
@@ -415,7 +419,10 @@ jobs:
           /bin/bash -n start_all.sh
           python -m pytest -q tests/test_issue_315_quick_fixes.py tests/test_api_security.py \
             tests/test_scheduler_writer_contention.py tests/test_engine_upgrade_queue.py tests/test_self_update.py
+          python -m pytest -q tests/test_launcher_process_safety.py tests/test_archive_folder_picker.py \
+            tests/test_archive_transfer.py tests/test_release_worker_startup.py tests/test_release_data_contention.py
           python -I scripts/release_recovery.py
+          python -I scripts/release_recovery.py --base v0.7.0
 
   frontend:
     runs-on: ubuntu-24.04  # Playwright 1.58 has no chromium build for ubuntu-latest (26.04) yet

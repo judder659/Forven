@@ -5,78 +5,80 @@
 	import NavBadge from '$lib/components/NavBadge.svelte';
 
 	export let onNavigate: (() => void) | undefined = undefined;
-	export let connectionStatus: 'checking' | 'connected' | 'disconnected' | string = 'checking';
+	export let connectionStatus = 'checking';
 
-	interface NavLink {
+	interface Destination {
 		label: string;
 		href: string;
-		icon: string;
-		solidIcon?: string;
+		hint: string;
+		icon?: string;
 	}
 
-	const primaryLinks: NavLink[] = [
-		{
-			label: 'Dashboard',
-			href: '/',
-			icon: 'M3 13h8V3H3v10zm0 8h8v-6H3v6zm10 0h8V11h-8v10zm0-18v6h8V3h-8z'
-		},
-		{
-			label: 'Data',
-			href: '/data',
-			icon: 'M12 2C6.48 2 2 4.69 2 8v8c0 3.31 4.48 6 10 6s10-2.69 10-6V8c0-3.31-4.48-6-10-6zm0 2c4.42 0 8 1.79 8 4s-3.58 4-8 4-8-1.79-8-4 3.58-4 8-4zM4 16v-2.47c1.82 1.5 4.74 2.47 8 2.47s6.18-.97 8-2.47V16c0 2.21-3.58 4-8 4s-8-1.79-8-4z'
-		},
-		{
-			label: 'Strategy Creator',
-			href: '/strategy-creator',
-			icon: 'M19 9l1.25-2.75L23 5l-2.75-1.25L19 1l-1.25 2.75L15 5l2.75 1.25L19 9zm-7.5.5L9 4 6.5 9.5 1 12l5.5 2.5L9 20l2.5-5.5L17 12l-5.5-2.5zM19 15l-1.25 2.75L15 19l2.75 1.25L19 23l1.25-2.75L23 19l-2.75-1.25L19 15z'
-		},
-		{
-			label: 'Manual Backtest',
-			href: '/backtest/new',
-			icon: 'M19 3H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm-7 14l-5-5 1.41-1.41L12 14.17l4.59-4.58L18 11l-6 6z'
-		},
-		{
-			label: 'The Forge',
-			href: '/lab',
-			icon: 'M8 17l-5-5 5-5 1.41 1.41L5.83 12l3.58 3.59L8 17zm8 0l-1.41-1.41L18.17 12l-3.58-3.59L16 7l5 5-5 5zM10 19l4-14h2l-4 14h-2z'
-		},
-		{
-			label: 'Paper Trades',
-			href: '/paper-trades',
-			icon: 'M14 2H6c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V8l-6-6zm2 16H8v-2h8v2zm0-4H8v-2h8v2zm-3-5V3.5L18.5 9H13z'
-		},
-		{
-			label: 'Live Trades',
-			href: '/live-trades',
-			icon: 'M7 2v11h3v9l7-12h-4l4-8H7z'
-		},
-		{
-			label: 'Risk',
-			href: '/risk',
-			icon: 'M12 2L4 5v5c0 4.63 3.2 8.94 8 10 4.8-1.06 8-5.37 8-10V5l-8-3zm-1 11l-2.5-2.5 1.41-1.41L11 10.17l3.09-3.08 1.41 1.41L11 13z'
-		},
-		{
-			label: 'Propr',
-			href: '/propr',
-			icon: 'M20 6h-4V4c0-1.11-.89-2-2-2h-4c-1.11 0-2 .89-2 2v2H4c-1.11 0-2 .89-2 2v11c0 1.11.89 2 2 2h16c1.11 0 2-.89 2-2V8c0-1.11-.89-2-2-2zm-6 0h-4V4h4v2z'
-		},
-		{
-			label: 'Bot Factory',
-			href: '/bot-factory',
-			icon: 'M20 9V7c0-1.1-.9-2-2-2h-3c0-1.66-1.34-3-3-3S9 3.34 9 5H6c-1.1 0-2 .9-2 2v2c-1.66 0-3 1.34-3 3s1.34 3 3 3v4c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2v-4c1.66 0 3-1.34 3-3s-1.34-3-3-3zM7.5 11.5c0-.83.67-1.5 1.5-1.5s1.5.67 1.5 1.5S9.83 13 9 13s-1.5-.67-1.5-1.5zM16 17H8v-2h8v2zm-1-4c-.83 0-1.5-.67-1.5-1.5S14.17 10 15 10s1.5.67 1.5 1.5S15.83 13 15 13z'
-		},
+	const settings: Destination = { label: 'Settings', href: '/settings', hint: 'Configure the workspace, accounts and notifications', icon: 'M4 6h7m4 0h5M4 12h2m4 0h10M4 18h10m4 0h2M15 6a2 2 0 1 1-4 0 2 2 0 0 1 4 0M10 12a2 2 0 1 1-4 0 2 2 0 0 1 4 0M18 18a2 2 0 1 1-4 0 2 2 0 0 1 4 0' };
+	const sections: {title: string; links: Destination[]}[] = [
+		{ title: '', links: [
+			{ label: 'Dashboard', href: '/', hint: 'Overview of positions, performance and alerts', icon: 'M3 3h7v9H3zM14 3h7v5h-7zM3 16h7v5H3zM14 12h7v9h-7z' },
+		]},
+		{ title: 'Research', links: [
+			{ label: 'Data', href: '/data', hint: 'Check market data health and freshness', icon: 'M4 6a8 3 0 1 0 16 0 8 3 0 1 0-16 0v12a8 3 0 0 0 16 0V6M4 12a8 3 0 0 0 16 0' },
+			{ label: 'Strategy Creator', href: '/strategy-creator', hint: 'Build rules or write Python', icon: 'm8 6-6 6 6 6m8-12 6 6-6 6M14 3l-4 18' },
+			{ label: 'Manual Backtest', href: '/backtest/new', hint: 'Test a strategy on historical data', icon: 'M4 4v16h17M8 15l4-5 3 2 6-8' },
+			{ label: 'Backtest history', href: '/lab/backtests', hint: 'Find previous runs and results', icon: 'M3 11a9 9 0 1 1 2 7M3 5v6h6m3-4v5l3 2' },
+			{ label: 'The Forge', href: '/lab', hint: 'Track strategies through the research pipeline', icon: 'M3 5h18v4l-6 4v3l3 3v1H6v-1l3-3v-3L3 9zM3 9h18' },
+		]},
+		{ title: 'Trading', links: [
+			{ label: 'Paper Trades', href: '/paper-trades', hint: 'Monitor simulated positions', icon: 'M5 3h10l4 4v14H5zM14 3v5h5M9 12h6M9 16h4' },
+			{ label: 'Live Trades', href: '/live-trades', hint: 'Review exchange positions and orders', icon: 'M2 12h5l3-9 4 18 3-9h5' },
+			{ label: 'All Trades', href: '/all-trades', hint: 'Search trade history across accounts', icon: 'M3 4h18v16H3zM3 9h18M3 14h18M9 9v11' },
+			{ label: 'Risk', href: '/risk', hint: 'Check limits, exposure and the kill switch', icon: 'm12 2 8 3v6q0 7-8 11-8-4-8-11V5zM8 12l3 3 5-6' },
+			{ label: 'Propr', href: '/propr', hint: 'Manage linked accounts', icon: 'M3 7h18v13H3zM8 7V4h8v3M3 12h18' },
+		]},
+		{ title: 'Automation', links: [
+			{ label: 'Bot Factory', href: '/bot-factory', hint: 'Build and monitor trading bots', icon: 'M5 7h14q2 0 2 2v9q0 2-2 2H5q-2 0-2-2V9q0-2 2-2M12 7V3m-2 0h4M8 12v3m8-3v3' },
+			{ label: 'Agents', href: '/agents', hint: 'Manage AI workers, tasks and approvals', icon: 'M12 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M2 20v-1a6 5 0 0 1 12 0v1m2-16a4 4 0 0 1 0 8m1 3q5 0 5 5' },
+			{ label: 'Brain', href: '/brain', hint: 'Understand autonomous decisions and memory', icon: 'M12 5C10 1 5 3 5 7 1 9 2 15 5 16c0 6 7 6 7 2V5c2-4 7-2 7 2 4 2 3 8 0 9 0 6-7 6-7 2M5 7q4 0 4 4m10 5q-4 0-4-4' },
+		]},
+		{ title: 'System', links: [
+			{ label: 'Operations', href: '/pipeline?tab=pipeline', hint: 'Inspect background processes and code review', icon: 'M3 4h6v6H3zM15 14h6v6h-6zM9 7h9v7M6 10v7h9' },
+			{ label: 'Diagnostics', href: '/diagnostics', hint: 'Check system health and recover interrupted runs', icon: 'M3 18a10 10 0 1 1 18 0zM12 14l5-6M6 11l1 1m5-6v2' },
+			{ label: 'Integrations', href: '/integrations', hint: 'Connect AI clients and MCP servers', icon: 'M8 3v5m8-5v5M5 8h14v3a7 7 0 0 1-14 0zM12 18v4' },
+		]},
+		{ title: '', links: [settings] },
+	];
+	// Secondary destinations stay searchable without permanent sidebar rows.
+	const shortcuts: Destination[] = [
+		{ label: 'Try an example', href: '/backtest/new?example=1', hint: 'Start a simulated backtest' },
+		{ label: 'Data presets', href: '/data/setup', hint: 'Choose markets for initial setup' },
+		{ label: 'Storage', href: '/data/storage', hint: 'Review disk usage and retention' },
+		{ label: 'Data log', href: '/data/log', hint: 'Inspect collection events' },
+		{ label: 'Agent toolsets', href: '/agents/toolsets', hint: 'See what tools agents can use' },
+		{ label: 'Working notes', href: '/brain?tab=memory', hint: 'Read short-term memory' },
+		{ label: 'Decision history', href: '/brain?tab=decisions', hint: 'Review past Brain actions' },
+		{ label: 'New bot', href: '/bot-factory/editor', hint: 'Create a trading bot' },
+		{ label: 'Bot Arena', href: '/bot-factory/arena', hint: 'Compare replays' },
+		{ label: 'Get data', href: '/data/get', hint: 'Download market history' },
+		{ label: 'Import file', href: '/data/import', hint: 'Add local data from a CSV' },
+		{ label: 'Data catalog', href: '/data/catalog', hint: 'Browse saved markets and timeframes' },
+		{ label: 'Data coverage', href: '/data/coverage', hint: 'Find gaps in historical data' },
+		{ label: 'Data jobs', href: '/data/jobs', hint: 'Track downloads and imports' },
+		{ label: 'Approvals', href: '/agents#decisions', hint: 'Review pending decisions' },
+		{ label: 'Agent runs', href: '/agents?tab=tasks', hint: 'Find tasks and failures' },
+		{ label: 'Schedules', href: '/agents?tab=schedules', hint: 'Review scheduled jobs' },
+		{ label: 'AI providers', href: '/agents?tab=providers', hint: 'Manage model connections' },
+		{ label: 'Code Review', href: '/pipeline?tab=code-review', hint: 'Read agent suggestions' },
+		{ label: 'MCP servers', href: '/integrations/mcp', hint: 'Manage external tools' },
 	];
 
-	// PROPR-1: the Propr entry exists only when the hidden integration flag is
-	// on. The flag is env/config-only (FORVEN_PROPR_ENABLED) and deliberately
-	// has NO Settings-page control — an operator must know it exists.
 	let comfortable = false;
+	let proprEnabled = false;
+	let query = '';
+	let search: HTMLInputElement;
+	let navigation: HTMLElement;
 	function setDensity(enabled: boolean) {
 		comfortable = enabled;
 		document.documentElement.classList.toggle('comfortable', enabled);
 		try { localStorage.setItem('forven.density', enabled ? 'comfortable' : 'compact'); } catch { /* optional */ }
 	}
-	let proprEnabled = false;
 	onMount(async () => {
 		try { setDensity(localStorage.getItem('forven.density') === 'comfortable'); } catch { /* optional */ }
 		try {
@@ -86,164 +88,95 @@
 			proprEnabled = false;
 		}
 	});
-	$: visiblePrimaryLinks = primaryLinks.filter(
-		(l) => proprEnabled || l.href !== '/propr'
-	);
 
-	const managementLinks: NavLink[] = [
-		{
-			label: 'Agents',
-			href: '/agents',
-			icon: 'M16 11c1.66 0 2.99-1.34 2.99-3S17.66 5 16 5c-1.66 0-3 1.34-3 3s1.34 3 3 3zm-8 0c1.66 0 2.99-1.34 2.99-3S9.66 5 8 5C6.34 5 5 6.34 5 8s1.34 3 3 3zm0 2c-2.33 0-7 1.17-7 3.5V19h14v-2.5c0-2.33-4.67-3.5-7-3.5zm8 0c-.29 0-.62.02-.97.05 1.16.84 1.97 1.97 1.97 3.45V19h6v-2.5c0-2.33-4.67-3.5-7-3.5z'
-		},
-		{
-			label: 'Brain',
-			href: '/brain',
-			icon: 'M13 3a4 4 0 014 4v.18A4 4 0 0121 11v2a4 4 0 01-3 3.87V18a3 3 0 01-3 3h-1a3 3 0 01-3-3v-1H8a4 4 0 01-4-4v-2a4 4 0 014-4 4 4 0 014-4h1zm-2 4H8a2 2 0 00-2 2v4a2 2 0 002 2h3v3a1 1 0 001 1h1a1 1 0 001-1v-2h1a2 2 0 002-2v-2.18A4 4 0 0014 7.18V7a2 2 0 00-2-2h-1z'
-		},
-		{
-			label: 'Diagnostics',
-			href: '/diagnostics',
-			icon: 'M19 3H5c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm-2 12h-2v2h-2v-2h-2v-2h2v-2h2v2h2v2zm-1-6H8V7h8v2z'
-		},
-		{
-			label: 'Code Review',
-			href: '/pipeline?tab=code-review',
-			icon: 'M3 4h18v2H3zm0 7h18v2H3zm0 7h12v2H3z'
-		},
-		{
-			label: 'Processes',
-			href: '/pipeline?tab=pipeline',
-			icon: 'M22 11V3h-7v3H9V3H2v8h7V8h2v10h4v3h7v-8h-7v3h-2V8h2v3z'
-		},
-		{
-			label: 'Integrations',
-			href: '/integrations',
-			icon: 'M12 2L2 7v10l10 5 10-5V7l-10-5zm0 2.18L19.82 8 12 11.82 4.18 8 12 4.18zM4 9.5l7 3.5v7l-7-3.5v-7zm9 10.5v-7l7-3.5v7l-7 3.5z'
+	$: groups = sections.map(group => ({
+		...group, links: group.links.filter(link => proprEnabled || link.href !== '/propr'),
+	}));
+	$: destinations = groups.flatMap(group => group.links);
+	$: active = destinations.filter(({ href }) => {
+		const path = href.split('?')[0];
+		const current = $page.url.pathname;
+		return current === path || current.startsWith(path + '/') || (path === '/agents' && current.startsWith('/tasks/'));
+	}).sort((a, b) => b.href.length - a.href.length)[0];
+	$: if (active && $navIndicators) markNavSeen(active.href);
+	$: term = query.trim().toLowerCase();
+	$: matches = [...destinations, ...shortcuts].filter(link =>
+		(link.label + ' ' + link.hint).toLowerCase().includes(term)
+	).sort((a, b) => Number(b.label.toLowerCase().startsWith(term)) - Number(a.label.toLowerCase().startsWith(term)));
+	$: visible = term ? [{ title: 'Results', links: matches }] : groups;
+
+	function onSearchKey(event: KeyboardEvent) {
+		if (event.key === 'Escape' && query) {
+			event.preventDefault();
+			query = '';
+		} else if (event.key === 'Enter' && term && !event.isComposing) {
+			navigation.querySelector('a')?.click();
 		}
-	];
-
-	const settingsLink: NavLink = {
-		label: 'Settings',
-		href: '/settings',
-		icon: 'M19.14 12.94l1.57-1.22a1 1 0 00.26-1.31l-1.4-2.4a1 1 0 00-1.31-.4l-1.85.75a6.98 6.98 0 00-1.2-.7l-.33-1.97a1 1 0 00-.98-.83h-2.8a1 1 0 00-.97.83l-.34 1.97a7.17 7.17 0 00-1.2.7l-1.85-.75a1 1 0 00-1.31.4l-1.4 2.4a1 1 0 00.26 1.31l1.57 1.22a7.13 7.13 0 000 1.4l-1.57 1.22a1 1 0 00-.26 1.31l1.4 2.4a1 1 0 00.26.4 1 1 0 001.31.06l1.85-.75a7.1 7.1 0 001.2.7l.34 1.97a1 1 0 00.97.83h2.8a1 1 0 00.98-.83l.33-1.97a6.98 6.98 0 001.2-.7l1.85.75a1 1 0 001.31-.4l1.4-2.4a1 1 0 00-.26-1.31l-1.57-1.22a7.13 7.13 0 000-1.4zM12 15.5a3.5 3.5 0 110-7 3.5 3.5 0 010 7z'
-	};
-
-	const ledger = {label: 'All Trades', href: '/all-trades', icon: 'M3 4h18v2H3zm0 7h18v2H3zm0 7h18v2H3z'};
-	$: groups = [
-		{title:'Home', links:visiblePrimaryLinks.slice(0, 1)},
-		{title:'Research', links:visiblePrimaryLinks.slice(1, 5)},
-		{title:'Monitor', links:[...visiblePrimaryLinks.slice(5, 7), ledger, ...visiblePrimaryLinks.slice(7, -1)]},
-		{title:'Automation', links:[...visiblePrimaryLinks.slice(-1), ...managementLinks.slice(0, 2)]},
-		{title:'Operations', links:managementLinks.slice(2)}
-	];
-	const allNavHrefs = [...primaryLinks, ...managementLinks, settingsLink].map((link) => link.href);
-
-	function isRouteActive(href: string, pathname: string, tab = $page.url.searchParams.get('tab')): boolean {
-		if (href.startsWith('/pipeline?')) return pathname === '/pipeline'
-			&& href.endsWith(tab === 'code-review' ? 'code-review' : 'pipeline');
-		if (pathname.startsWith('/tasks/')) return href === '/agents';
-		if (href === '/') return pathname === '/';
-		if (pathname === href) return true;
-		if (!pathname.startsWith(`${href}/`)) return false;
-		return !allNavHrefs.some((other) =>
-			other !== href
-			&& other.length > href.length
-			&& (pathname === other || pathname.startsWith(`${other}/`))
-		);
 	}
-
-	// Depends on the facts store too (not just navigation): items that arrive
-	// while the operator is on the page are seen as they arrive, so leaving it
-	// never leaves a stale "new" behind. markNavSeen no-ops when nothing changed.
-	function markActiveRouteSeen(currentPath: string, ..._deps: unknown[]): void {
-		allNavHrefs.forEach((href) => {
-			if (isRouteActive(href, currentPath)) {
-				markNavSeen(href);
-			}
-		});
-	}
-
-	$: markActiveRouteSeen($page.url.pathname, $navIndicators);
 </script>
 
-<!-- No z-index: page overlays inside <main> must paint over the sidebar (see +layout.svelte). -->
-<aside class="relative w-60 h-full min-h-0 flex-shrink border-r border-sc-line bg-sc-bg flex flex-col">
-	<div class="px-3 py-4 border-b border-sc-line flex items-center justify-center gap-2">
-		<div class="w-2 h-2 bg-sc-ink shrink-0" title="forven"></div>
-		<div class="text-sm font-mono lowercase tracking-wide text-sc-ink">forven</div>
-	</div>
-
-	<nav aria-label="Primary navigation" class="flex-1 overflow-y-auto px-2 py-4 flex flex-col gap-4">
-		{#each groups as group}
-		<div class="space-y-1">
-			<div class="px-3 pb-1 text-[11px] font-semibold uppercase tracking-wider text-sc-ink3">{group.title}</div>
-			{#each group.links as link}
-				{@const isActive = isRouteActive(link.href, $page.url.pathname, $page.url.searchParams.get('tab'))}
-				<a
-					href={link.href}
-					on:click={() => { markNavSeen(link.href); onNavigate?.(); }}
-					data-sveltekit-preload-data="hover"
-					aria-label={link.label}
-					aria-current={isActive ? 'page' : undefined}
-					title={link.label}
-					class="group flex min-h-[40px] w-full items-center justify-start gap-3 border-l-2 px-3 py-2 transition-colors {isActive ? 'border-l-sc-ink text-sc-ink bg-sc-panel2' : 'border-l-transparent text-sc-ink2 hover:text-sc-ink hover:bg-sc-panel2'}"
-				>
-					<svg class="w-5 h-5 shrink-0" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-						<path d={link.icon} />
-					</svg>
-					<div class="min-w-0 flex-1">
-						<div class="truncate text-[13px] font-medium tracking-wide">{link.label}</div>
-					</div>
-					<NavBadge badge={$navBadges[link.href]} />
-				</a>
-			{/each}
-		</div>
-
-		{/each}
-	</nav>
-
-	<div class="px-2 pb-3 border-t border-sc-line">
-		<a
-			href={settingsLink.href} on:click={() => onNavigate?.()}
-			data-sveltekit-preload-data="hover"
-			aria-label={settingsLink.label}
-			aria-current={isRouteActive(settingsLink.href, $page.url.pathname) ? 'page' : undefined}
-			title={settingsLink.label}
-			class="group my-2 flex min-h-[40px] w-full items-center justify-start gap-3 border-l-2 px-3 py-2 transition-colors {isRouteActive(settingsLink.href, $page.url.pathname) ? 'border-l-sc-ink text-sc-ink bg-sc-panel2' : 'border-l-transparent text-sc-ink2 hover:text-sc-ink hover:bg-sc-panel2'}"
-		>
-			<svg class="w-5 h-5 shrink-0" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-				<path d={settingsLink.icon} />
-			</svg>
-			<div class="min-w-0 flex-1">
-				<div class="truncate text-[13px] font-medium tracking-wide">{settingsLink.label}</div>
-			</div>
+{#snippet navLinks(links: Destination[])}
+	{#each links as link (link.href)}
+		{@const current = active?.href === link.href}
+		<a href={link.href} on:click={() => { markNavSeen(link.href); query = ''; onNavigate?.(); }}
+			data-sveltekit-preload-data="hover" aria-label={link.label} aria-current={current ? 'page' : undefined}
+			title={link.hint} class="flex min-h-[42px] lg:min-h-[37px] items-center gap-2.5 rounded-md px-3 py-1 text-sm font-medium transition-colors {current ? 'bg-sc-accent/15 text-sc-accent' : 'text-sc-ink2 hover:bg-sc-raise hover:text-sc-ink'}">
+			{#if !term && link.icon}
+				<svg class="h-4 w-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d={link.icon}/></svg>
+			{/if}
+			<span class="min-w-0 flex-1">{link.label}
+				{#if term}<span class="block text-xs font-normal text-sc-ink3">{link.hint}</span>{/if}
+			</span>
+			<NavBadge badge={$navBadges[link.href]} />
 		</a>
-	</div>
+	{/each}
+{/snippet}
 
-	<label class="flex items-center gap-2 px-4 pb-2 text-sm text-sc-ink2">
-		<input type="checkbox" checked={comfortable} on:change={(e) => setDensity(e.currentTarget.checked)} />
-		Comfortable spacing
-	</label>
-	<div class="px-3 pb-2 text-center">
-		<a
-			href="https://github.com/judder659/Forven"
-			target="_blank"
-			rel="noopener noreferrer"
-			class="text-[10px] text-sc-ink3 hover:text-sc-ink2 transition-colors"
-			title="Forven source code (AGPL-3.0)"
-		>Source · AGPL-3.0</a>
+<aside class="flex h-full min-h-0 w-[218px] shrink-0 flex-col border-r border-sc-line bg-sc-panel">
+	<div class="flex items-center gap-2.5 px-5 py-5">
+		<svg class="h-6 w-6 text-sc-accent" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+			<path d="M2 2h21l-3 5H2zm0 8h15l-3 5H2zm0 8h9l-3 5H2z"/>
+		</svg>
+		<span class="text-xl font-semibold tracking-tight">Forven</span>
+		<span class="ml-auto h-2 w-2 rounded-full {connectionStatus === 'connected' ? 'bg-emerald-400' : connectionStatus === 'checking' ? 'bg-amber-400' : 'bg-red-400'}" title={`Backend ${connectionStatus}`}></span>
 	</div>
-
-	<div class="px-2 py-3 border-t border-sc-line flex items-center justify-center">
-		<div class="flex items-center">
-			<div
-				class="w-2 h-2 rounded-full"
-				title={`Status: ${connectionStatus}`}
-				class:bg-emerald-400={connectionStatus === 'connected'}
-				class:bg-red-500={connectionStatus === 'disconnected'}
-				class:bg-yellow-400={connectionStatus === 'checking'}
-			></div>
-		</div>
+	<div class="relative mx-3 mb-4">
+		<svg class="absolute left-2.5 top-2.5 h-4 w-4 text-sc-ink3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+		<input type="search" aria-label="Find a page or task" placeholder="Find a page or task" bind:this={search} bind:value={query}
+			on:keydown={onSearchKey} class="terminal-input pl-8" />
+	</div>
+	<nav bind:this={navigation} aria-label="Primary navigation" class="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
+		{#each visible as group}
+			{#if group.title === 'Automation' || group.title === 'System'}
+				<details class="group mt-1" open={group.links.includes(active)}>
+					<summary class="flex cursor-pointer list-none items-center gap-2.5 rounded-md px-3 py-2.5 text-sm font-medium text-sc-ink2 hover:bg-sc-raise">
+						<svg class="h-4 w-4 transition-transform group-open:rotate-90" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+						<span class="flex-1">{group.title}</span>
+						{#if group.title === 'Automation'}
+							<span class="group-open:hidden"><NavBadge badge={$navBadges['/agents']} /></span>
+						{/if}
+					</summary>
+					<div class="ml-3 border-l border-sc-line pl-1">{@render navLinks(group.links)}</div>
+				</details>
+			{:else}
+				{#if group.title}
+					<div class="px-3 pb-1 pt-5 text-xs font-medium text-sc-ink3">{group.title}</div>
+				{/if}
+				{@render navLinks(group.links)}
+				{#if group.title === 'Trading'}<hr class="mx-3 mb-2 mt-4 border-sc-line" />{/if}
+			{/if}
+		{/each}
+		{#if term && !matches.length}
+			<p role="status" class="px-3 text-sm text-sc-ink2">No pages found.</p>
+			<button type="button" class="px-3 py-2 text-sc-accent" on:click={() => { query = ''; search.focus(); }}>Clear search</button>
+		{/if}
+	</nav>
+	<div class="flex items-center justify-between gap-1 border-t border-sc-line px-3 py-2.5 text-xs text-sc-ink2">
+		<label class="flex items-center gap-2" title="Increase text size and table spacing">
+			<input type="checkbox" class="accent-sc-accent" checked={comfortable} on:change={(e) => setDensity(e.currentTarget.checked)} />
+			Comfortable spacing
+		</label>
+		<a href="https://github.com/judder659/Forven" target="_blank" rel="noopener noreferrer"
+			class="text-sc-ink3 hover:text-sc-ink" title="Forven source code (AGPL-3.0)">Source ↗</a>
 	</div>
 </aside>

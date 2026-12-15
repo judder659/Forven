@@ -7,7 +7,9 @@ import {
 	failingJobs,
 	formatAge,
 	groupConflicts,
+	dashboardMarks,
 	isLiveTrade,
+	liveActivity,
 } from '$lib/utils/liveDashboard';
 
 const NOW = Date.parse('2026-09-25T12:00:00Z');
@@ -61,7 +63,43 @@ describe('isLiveTrade', () => {
 		expect(isLiveTrade({ execution_type: 'live' })).toBe(true);
 		expect(isLiveTrade({ execution_type: 'LIVE' })).toBe(true);
 		expect(isLiveTrade({ execution_type: 'paper' })).toBe(false);
+		expect(isLiveTrade({ source: 'exchange' })).toBe(true);
+		expect(isLiveTrade({ source: 'exchange', execution_type: 'paper' })).toBe(false);
+		expect(isLiveTrade({ source: 'exchange', execution_type: 'replay' })).toBe(false);
 		expect(isLiveTrade({})).toBe(false);
+	});
+});
+
+describe('dashboard quotes', () => {
+	it('respects a socket clear and ages out fallback quotes', () => {
+		const account = { prices: { BTC: 100 }, prices_as_of: NOW / 1000 };
+		expect(dashboardMarks(account, {}, true, NOW)).toEqual({});
+		expect(dashboardMarks(account, { ETH: 2 }, true, NOW)).toEqual({ ETH: 2 });
+		expect(dashboardMarks(account, {}, false, NOW + 119000)).toEqual({ BTC: 100 });
+		expect(dashboardMarks(account, {}, false, NOW + 121000)).toEqual({});
+		expect(dashboardMarks(account, {}, false, NOW - 1000)).toEqual({});
+		expect(dashboardMarks({ prices: account.prices }, {}, false, NOW)).toEqual({});
+	});
+});
+
+describe('live exposure', () => {
+	const none = { live_strategy_count: 0, live_bot_count: 0, execution_mode: 'paper' };
+	it('requires verified account, risk and position reads to say paper', () => {
+		expect(liveActivity(none, {}, []).paperOnly).toBe(true);
+		expect(liveActivity({ ...none, execution_mode: undefined }, {}, []).paperOnly).toBe(false);
+		expect(liveActivity({ ...none, execution_mode: 'live' }, {}, []).paperOnly).toBe(false);
+		expect(liveActivity(none, null, []).paperOnly).toBe(false);
+		expect(liveActivity(none, {}, null).paperOnly).toBe(false);
+		expect(liveActivity(none, {}, [{}]).paperOnly).toBe(false);
+		expect(liveActivity(none, { recovery_active: true }, []).paperOnly).toBe(false);
+		expect(liveActivity(none, {}, [], null).paperOnly).toBe(false);
+		expect(liveActivity({ ...none, live_bot_count: -1 }, {}, []).paperOnly).toBe(false);
+	});
+	it('keeps positive risk and bot readings visible through missing strategy data', () => {
+		expect(liveActivity(null, { open_positions: 3 }, []).positionCount).toBe(3);
+		expect(liveActivity({ ...none, live_bot_count: 1 }, null, null)).toMatchObject({
+			live: true, botCount: 1, paperOnly: false,
+		});
 	});
 });
 

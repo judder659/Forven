@@ -97,3 +97,40 @@ describe('tradesPerMonth', () => {
 		expect(tradesPerMonth(row)).toBe(5);
 	});
 });
+
+describe('comparable backtest windows', () => {
+	it('uses the complete split instead of labeling the results with the held-out dates', () => {
+		const row = parseManagerRow({ metrics: {
+			total_return_pct: 0.21, win_rate: 0.4, backtest_months: 24, total_trades: 48,
+			start_date: '2025-10-01', end_date: '2026-01-01', annualized_return_reliable: false,
+			in_sample: { start_date: '2024-01-01T00:00:00Z', end_date: '2025-09-30', backtest_months: 21, total_return_pct: 0.1, total_trades: 44 },
+			out_of_sample: { start_date: '2025-10-01', end_date: '2026-01-01', backtest_months: 3, total_return_pct: 0.1, total_trades: 4 },
+		} });
+		expect(row.backtest_start).toBe('2024-01-01');
+		expect(row.backtest_end).toBe('2026-01-01');
+		expect(row.annualized_return).toBeCloseTo(10);
+		expect(tradesPerMonth(row)).toBe(2);
+	});
+
+	it('does not borrow duration or rates from a different result or annualize less than three months', () => {
+		for (const months of [undefined, 0, -1, 0.5, 2.9]) {
+			const row = parseManagerRow({ metrics: { total_return_pct: 0.2, total_trades: 4, annualized_return_pct: 999, backtest_months: months },
+				latest_metrics: { total_return_pct: 0.04, total_trades: 15, backtest_months: 14 } });
+			expect(row.annualized_return).toBeNull();
+			expect(row.cagr_is_reliable).toBe(false);
+			if (!months || months < 1) expect(tradesPerMonth(row)).toBeNull();
+		}
+	});
+
+	it('normalizes return ratios above 100%, zero trades and losses with the same units', () => {
+		const large = parseManagerRow({ metrics: { total_return_pct: 1.25, total_trades: 0, backtest_months: 24 } });
+		expect(large.total_return).toBe(125);
+		expect(large.annualized_return).toBeCloseTo(50);
+		expect(tradesPerMonth(large)).toBe(0);
+		const loss = parseManagerRow({ metrics: { total_return_pct: -0.19, backtest_months: 24, win_rate: 0.23 } });
+		expect(loss.annualized_return).toBeCloseTo(-10);
+		const dates = parseManagerRow({ metrics: { total_return_pct: 0.1, total_trades: 10, start_date: '2024-01-01', end_date: '2025-01-01' } });
+		expect(dates.backtest_months).toBeCloseTo(366 / 30.4375);
+		expect(dates.annualized_return).toBeCloseTo(9.98, 2);
+	});
+});

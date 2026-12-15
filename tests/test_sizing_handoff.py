@@ -42,6 +42,7 @@ def _live_capture(
     if live_id:
         authorize_full_size(live_id)
     calls: list[dict] = []
+    monkeypatch.setattr("forven.live_liquidity._fetch_ctx", lambda asset: {"dayNtlVlm": "250000000"})
     monkeypatch.setattr("forven.exchange.books.books_enabled", lambda: False)
     monkeypatch.setattr("forven.exchange.risk.can_open", lambda *a, **k: (True, .01, "ok"))
     monkeypatch.setattr("forven.exchange.risk.check_live_portfolio_budget", lambda *a, **k: (True, "ok"))

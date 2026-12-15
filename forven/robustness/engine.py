@@ -27,7 +27,8 @@ import os
 import threading
 import time
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from uuid import uuid4
 
 import numpy as np
@@ -110,7 +111,8 @@ _ROBUSTNESS_EXECUTOR = ThreadPoolExecutor(
 _robustness_system_running = 0
 _robustness_user_running = 0
 _robustness_lock = threading.Lock()
-_ROBUSTNESS_USER_RESERVED_SLOTS = 2  # always keep 2 slots free for user work
+_ROBUSTNESS_USER_RESERVED_SLOTS = 2  # keep two free for user work where capacity permits
+_late_workers: dict[threading.Thread, tuple[str, str]] = {}
 
 # Hard ceiling for parallel reruns within a single robustness step (e.g.
 # parameter jitter's ~30 backtests). The reruns are independent and DB-free and
@@ -296,26 +298,39 @@ def _cleanup_orphaned_running_jobs() -> None:
         pass
     try:
         from forven.db import get_db
+        from forven.gauntlet.worker import owner_is_alive
         import json as _json
 
         with get_db() as conn:
             rows = conn.execute(
-                "SELECT result_id, config_json FROM backtest_results "
-                "WHERE result_type IN ('walk_forward','monte_carlo','param_jitter','cost_stress','regime_split','optimization','backtest','holdout') "
-                "AND config_json LIKE '%\"status\":%\"running\"%'",
+                "SELECT result_id, config_json, metrics_json FROM backtest_results "
+                "WHERE result_type IN ('walk_forward','monte_carlo','param_jitter','cost_stress','regime_split','optimization','backtest','example','holdout') "
+                "AND (config_json LIKE '%\"status\":%\"running\"%' "
+                "OR (result_type IN ('backtest','example') AND config_json LIKE '%\"status\":%\"queued\"%'))",
             ).fetchall()
             for row in rows:
-                cfg = _json.loads(row["config_json"] or "{}")
-                if cfg.get("status") != "running":
+                try:
+                    cfg = _json.loads(row["config_json"] or "{}")
+                except (TypeError, ValueError):
+                    continue  # a single malformed historical row must not strand the whole queue
+                if not isinstance(cfg, dict):
+                    continue
+                manual_queue = cfg.get("status") == "queued" and cfg.get("background_submit")
+                if (cfg.get("status") != "running" and not manual_queue) or owner_is_alive(cfg):
                     continue
                 cfg["status"] = "failed"
                 cfg["error"] = "Server restarted while job was running"
                 cfg["completed_at"] = str(pd.Timestamp.now(tz="UTC").isoformat())
-                conn.execute(
-                    "UPDATE backtest_results SET config_json = ?, metrics_json = ? WHERE result_id = ?",
-                    (_json.dumps(cfg), _json.dumps({"error": cfg["error"]}), row["result_id"]),
+                changed = conn.execute(
+                    """UPDATE backtest_results SET config_json = ?, metrics_json = ?
+                       WHERE result_id = ? AND config_json IS ? AND metrics_json IS ?
+                         AND NULLIF(TRIM(deleted_at), '') IS NULL
+                         AND NOT EXISTS (SELECT 1 FROM backtest_result_trash t WHERE t.result_id=backtest_results.result_id)""",
+                    (_json.dumps(cfg), _json.dumps({"error": cfg["error"]}), row["result_id"],
+                     row["config_json"], row["metrics_json"]),
                 )
-                log.info("Cleaned up orphaned running job: %s", row["result_id"])
+                if changed.rowcount:
+                    log.info("Cleaned up orphaned running job: %s", row["result_id"])
     except Exception as exc:
         log.debug("Orphaned job cleanup skipped: %s", exc)
 
@@ -579,39 +594,59 @@ def _persist_placeholder_result(
 def _update_result_row(
     *,
     result_id: str,
+    job_id: str,
     status: str,
     metrics: dict | None,
     config_updates: dict | None,
-) -> None:
-    from forven.db import get_db
+) -> bool:
+    """Finish an owned, visible running job once, before exposing any side effects."""
+    from forven.db import get_db_immediate
+    from forven.gauntlet.worker import attempt_is_current
 
-    row = _load_result_row(result_id)
-    if not row:
-        raise HTTPException(404, f"Robustness result not found: {result_id}")
-    existing_config = _parse_json_blob(row["config_json"], {})
-    merged_config = dict(existing_config) if isinstance(existing_config, dict) else {}
-    if isinstance(config_updates, dict):
-        merged_config.update(config_updates)
-    merged_config["status"] = status
+    # Large result serialization belongs outside the writer lock.
+    metrics_json = json.dumps({**(metrics or {}), "status": status}, separators=(",", ":"), default=str)
+    with get_db_immediate() as conn:
+        row = conn.execute(
+            """SELECT b.strategy_id, b.config_json, b.metrics_json, b.start_date, b.end_date, b.result_type, s.params
+               FROM backtest_results b JOIN strategies s ON s.id=b.strategy_id
+               WHERE b.result_id=? AND NULLIF(TRIM(b.deleted_at), '') IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM backtest_result_trash t WHERE t.result_id=b.result_id)""",
+            (result_id,),
+        ).fetchone()
+        if not row:
+            return False
+        config = _parse_json_blob(row["config_json"], {})
+        if (not isinstance(config, dict) or config.get("status") != "running" or config.get("job_id") != job_id
+                or _parse_json_blob(row["metrics_json"], {}) != {"status": "running"}):
+            return False
 
-    metrics_payload = dict(metrics or {})
-    metrics_payload["status"] = status
+        reason = None
+        if status == "succeeded":
+            claim = config.get("gauntlet_attempt")
+            if claim and not attempt_is_current(conn, claim, row["strategy_id"]):
+                reason = "Gauntlet validation was cancelled or superseded. Review the current workflow."
+            elif config.get("params_hash") != _validation_params_hash(row["params"], row["result_type"]):
+                reason = "Strategy parameters changed during validation. Re-run validation for the current strategy."
 
-    with get_db() as conn:
+        config.update(config_updates or {})
+        config["status"] = status
+        if reason:
+            if row["result_type"] == "holdout":
+                config["holdout_spent"] = True
+            config.update(status="failed", error=reason)
+            metrics_json = json.dumps({"status": "failed", "error": reason})
         conn.execute(
-            """
-            UPDATE backtest_results
-            SET metrics_json = ?, config_json = ?, start_date = ?, end_date = ?
-            WHERE result_id = ?
-            """,
+            """UPDATE backtest_results SET metrics_json=?, config_json=?, start_date=?, end_date=?
+               WHERE result_id=?""",
             (
-                json.dumps(metrics_payload, separators=(",", ":"), default=str),
-                json.dumps(merged_config, separators=(",", ":"), default=str),
-                str(merged_config.get("start_date") or row["start_date"] or "").strip() or None,
-                str(merged_config.get("end_date") or row["end_date"] or "").strip() or None,
+                metrics_json,
+                json.dumps(config, separators=(",", ":"), default=str),
+                str(config.get("start_date") or row["start_date"] or "").strip() or None,
+                str(config.get("end_date") or row["end_date"] or "").strip() or None,
                 result_id,
             ),
         )
+    return reason is None
 
 
 def _make_job_id(result_type: str) -> str:
@@ -1283,8 +1318,14 @@ def _run_monte_carlo_analysis(body: MonteCarloBody) -> dict:
     )
 
 
+class JitterConfigurationError(HTTPException):
+    """A saved rerun budget prevents a meaningful sweep until the operator edits it."""
+
+
 def _run_param_jitter_analysis(body: ParamJitterBody, *, outer_budget_s: float | None = None) -> dict:
     from forven.api_core import get_backtest_result
+    from forven.gauntlet.legitimacy import PARAM_JITTER_MIN_RERUNS
+    from forven.gauntlet.settings import PARAM_JITTER_MIN_BARS, jitter_max_iterations
     from forven.strategies.backtest import backtest_strategy
 
     baseline_context = _result_context_from_detail(body.result_id)
@@ -1302,9 +1343,9 @@ def _run_param_jitter_analysis(body: ParamJitterBody, *, outer_budget_s: float |
     # backtests). Each rerun spans the baseline's actual window (capped), so these
     # keep the sweep under the step timeout instead of wedging the gauntlet at
     # param_jitter. All three are wired settings (Settings > Lab).
-    jitter_max_iterations = max(1, int(robustness_cfg.get("param_jitter_max_iterations", 30) or 30))
-    n_iters = min(max(int(body.n_iterations), 1), jitter_max_iterations)
-    jitter_max_bars = max(720, int(robustness_cfg.get("param_jitter_max_bars", 4380) or 4380))
+    iteration_cap = jitter_max_iterations(robustness_cfg)
+    n_iters = min(max(int(body.n_iterations), 1), iteration_cap)
+    jitter_max_bars = max(PARAM_JITTER_MIN_BARS, int(robustness_cfg.get("param_jitter_max_bars", 4380) or 4380))
     jitter_deadline_s = max(0.0, float(robustness_cfg.get("param_jitter_deadline_seconds", 240) or 0.0))
     baseline_trades = int(baseline_context.get("trade_count") or 0)
     if baseline_trades <= 0:
@@ -1355,6 +1396,13 @@ def _run_param_jitter_analysis(body: ParamJitterBody, *, outer_budget_s: float |
             "verdict_reason": "strategy exposes no numeric parameters to jitter",
             "iterations": [],
         }
+
+    if iteration_cap < PARAM_JITTER_MIN_RERUNS:
+        raise JitterConfigurationError(
+            422,
+            f"Parameter jitter is limited to {iteration_cap} reruns. In Settings, raise Max reruns "
+            f"to at least {PARAM_JITTER_MIN_RERUNS}, then retry parameter jitter.",
+        )
 
     # Rerun over the baseline's ACTUAL window (capped) so jitter sees the same
     # trades the baseline produced. The old fixed 720-bar (~30-day) recent window
@@ -1482,8 +1530,13 @@ def _run_param_jitter_analysis(body: ParamJitterBody, *, outer_budget_s: float |
             continue
 
         metrics = _extract_primary_backtest_metrics(run)
-        sharpe = round(_coerce_float(metrics.get("sharpe", metrics.get("sharpe_ratio")), 0.0), 5)
-        sharpes.append(sharpe)
+        raw = metrics.get("sharpe", metrics.get("sharpe_ratio"))
+        measured = _coerce_float(raw, float("nan"))
+        if isinstance(raw, bool) or not np.isfinite(measured):
+            iterations.append({"iteration": iteration_idx + 1, "params": perturbed_params, "error": "Missing Sharpe"})
+            continue
+        sharpe = round(measured, 5)
+        sharpes.append(measured)
         iterations.append(
             {
                 "iteration": iteration_idx + 1,
@@ -1508,8 +1561,6 @@ def _run_param_jitter_analysis(body: ParamJitterBody, *, outer_budget_s: float |
     # no verdict. Raising stores an errored row, which every reader skips, and the
     # gauntlet retries the step. A verdict here was a pass rate over as few as 4
     # reruns, which the evidence check (reading the planned count) then accepted.
-    from forven.gauntlet.legitimacy import PARAM_JITTER_MIN_RERUNS
-
     n_measured = int(sharpes_arr.size)
     needed = min(PARAM_JITTER_MIN_RERUNS, n_iters)
     if n_measured < needed:
@@ -1541,6 +1592,11 @@ def _run_param_jitter_analysis(body: ParamJitterBody, *, outer_budget_s: float |
             _ref_metrics.get("sharpe", _ref_metrics.get("sharpe_ratio")), original_sharpe
         )
     jitter_pass_rate = _jitter_pass_rate(sharpes_arr, reference_sharpe, allowed_degradation)
+    # A small manual probe may report its observations, but it cannot issue a
+    # quality verdict below the same evidence floor enforced on promotion.
+    verdict = "PASS" if jitter_pass_rate >= jitter_pass_rate_min else "FAIL"
+    if n_measured < PARAM_JITTER_MIN_RERUNS:
+        verdict = "INSUFFICIENT"
     return {
         "method": "rerun_parameter_jitter",
         "strategy_type": strategy_type,
@@ -1565,9 +1621,9 @@ def _run_param_jitter_analysis(body: ParamJitterBody, *, outer_budget_s: float |
             "p75": round(float(np.percentile(sharpes_arr, 75)), 3),
             "p95": round(float(np.percentile(sharpes_arr, 95)), 3),
         },
-        "pass_rate": round(jitter_pass_rate, 4),
+        "pass_rate": jitter_pass_rate,
         "allowed_degradation": round(allowed_degradation, 4),
-        "verdict": "PASS" if jitter_pass_rate >= jitter_pass_rate_min else "FAIL",
+        "verdict": verdict,
         "verdict_threshold": round(jitter_pass_rate_min, 3),
         "sharpe_values": [round(float(value), 3) for value in sharpes_arr.tolist()],
         "sharpe_histogram": _jitter_histogram(sharpes_arr),
@@ -2268,28 +2324,16 @@ def compute_composite_robustness_score(strategy_id: str) -> dict | None:
     ``{score, passed, canonical_total, avg_margin, measured_total, tests}``.
     """
     from forven.db import get_db
+    from forven.transition_evidence import is_nonresult_validation_row, result_object, validation_artifacts
 
+    current_hash = _current_params_hash(strategy_id)
     with get_db() as conn:
-        rows = conn.execute(
-            """SELECT result_type, metrics_json, config_json
-               FROM backtest_results
-               WHERE strategy_id = ?
-                 AND (deleted_at IS NULL OR TRIM(COALESCE(deleted_at, '')) = '')
-                 AND LOWER(TRIM(COALESCE(result_type, ''))) IN (
-                     'walk_forward', 'monte_carlo', 'param_jitter', 'cost_stress', 'regime_split'
-                 )
-               ORDER BY datetime(created_at) DESC""",
-            (strategy_id,),
-        ).fetchall()
+        rows = validation_artifacts(conn, strategy_id, current_hash)
 
     if not rows:
         return None
 
-    from forven.policy import (
-        is_nonresult_validation_row,
-        is_nonresult_wfa_row,
-        load_pipeline_config,
-    )
+    from forven.policy import is_nonresult_wfa_row, load_pipeline_config
 
     gauntlet_cfg = load_pipeline_config().get("gauntlet", {})
     min_trades = int(gauntlet_cfg.get("min_trades", 10) or 10)
@@ -2300,32 +2344,14 @@ def compute_composite_robustness_score(strategy_id: str) -> dict | None:
     # extractor. Counting an infra failure as `passed=False` here dragged
     # composite_robustness_score/robustness_tests_passed and the brain then
     # archived on a phantom merit fail (2026-07-11).
-    parsed = [
-        (
-            str(r["result_type"] or "").strip().lower(),
-            _parse_json_object(r["metrics_json"]),
-            _parse_json_object(r["config_json"]),
-        )
-        for r in rows
-    ]
-    # Mirror the paper-gate extractor's current-params preference: a re-run
-    # scored on since-changed params must not displace a current-params
-    # verdict here either (the two readers feed the same brain decisions).
-    current_hash = _current_params_hash(strategy_id)
-    if current_hash:
-        matching = [
-            p for p in parsed
-            if str((p[2] or {}).get("params_hash") or "").strip() == current_hash
-        ]
-        if matching:
-            parsed = matching + [p for p in parsed if p not in matching]
-
     seen = set()
     tests: list[dict] = []
-    for rt, metrics, config in parsed:
+    for row, config in rows:
+        rt = _canonicalize_required_validation_type(row["result_type"])
         if rt in seen:
             continue
-        if is_nonresult_validation_row(metrics, config):
+        metrics = result_object(row["metrics_json"])
+        if metrics is None or is_nonresult_validation_row(metrics, config):
             continue
         # A completed 0-fold/0-trade walk_forward measured nothing — same
         # rule as the paper-gate extractor (policy.is_nonresult_wfa_row).
@@ -2478,6 +2504,7 @@ def _latest_plain_backtest_metrics(conn, strategy_id: str) -> dict:
     Returns {} when no candidate row has a trade-count signal.
     """
     from forven.policy import _resolve_full_sample_trade_count
+    from forven.transition_evidence import VISIBLE_BASELINE_SQL, is_nonresult_validation_row, result_object
 
     strat = conn.execute(
         "SELECT timeframe FROM strategies WHERE id = ?", (strategy_id,)
@@ -2485,19 +2512,16 @@ def _latest_plain_backtest_metrics(conn, strategy_id: str) -> dict:
     strat_tf = str((strat["timeframe"] if strat else "") or "").strip().lower()
 
     rows = conn.execute(
-        """SELECT metrics_json, timeframe FROM backtest_results
-           WHERE strategy_id = ?
-             AND (deleted_at IS NULL OR TRIM(COALESCE(deleted_at, '')) = '')
-             AND LOWER(TRIM(COALESCE(result_type, 'backtest'))) IN ('backtest', '')
-           ORDER BY datetime(created_at) DESC
-           LIMIT 25""",
+        f"""SELECT metrics_json, config_json, timeframe FROM backtest_results br
+            WHERE br.strategy_id=? AND {VISIBLE_BASELINE_SQL}
+            ORDER BY julianday(created_at) DESC, created_at DESC, br.rowid DESC""",
         (strategy_id,),
-    ).fetchall()
-
+    )
     fallback: dict = {}
     for row in rows:
-        candidate = _parse_json_object(row["metrics_json"])
-        if not isinstance(candidate, dict) or not candidate:
+        candidate = result_object(row["metrics_json"])
+        config = result_object(row["config_json"])
+        if not candidate or config is None or is_nonresult_validation_row(candidate, config):
             continue
         if _resolve_full_sample_trade_count(candidate) is None:
             continue
@@ -2523,33 +2547,24 @@ def _canonicalize_required_validation_type(name: object) -> str:
 def _collect_succeeded_validation_types(strategy_id: str) -> set[str]:
     from forven.db import get_db
     from forven.policy import load_pipeline_config
+    from forven.transition_evidence import is_nonresult_validation_row, result_object, validation_artifacts
 
+    current_hash = _current_params_hash(strategy_id)
     with get_db() as conn:
-        rows = conn.execute(
-            """
-            SELECT result_type, metrics_json, config_json
-            FROM backtest_results
-            WHERE strategy_id = ?
-              AND (deleted_at IS NULL OR TRIM(COALESCE(deleted_at, '')) = '')
-              AND LOWER(TRIM(COALESCE(result_type, ''))) IN (
-                  'walk_forward', 'monte_carlo', 'param_jitter', 'cost_stress', 'regime_split'
-              )
-            ORDER BY datetime(created_at) DESC, result_id DESC
-            """,
-            (strategy_id,),
-        ).fetchall()
-    from forven.policy import is_nonresult_validation_row, is_nonresult_wfa_row
+        rows = validation_artifacts(conn, strategy_id, current_hash)
+    from forven.policy import is_nonresult_wfa_row
 
     gauntlet_cfg = load_pipeline_config().get("gauntlet", {})
     min_trades = int(gauntlet_cfg.get("min_trades", 10) or 10)
     seen: set[str] = set()
     passed_types: set[str] = set()
-    for row in rows:
+    for row, config in rows:
         rt = _canonicalize_required_validation_type(row["result_type"])
         if not rt or rt in seen:
             continue
-        metrics = _parse_json_object(row["metrics_json"])
-        config = _parse_json_object(row["config_json"])
+        metrics = result_object(row["metrics_json"])
+        if metrics is None:
+            continue
         # Non-result rows must not CLAIM the type: a newer errored/0-fold re-run
         # would otherwise hide an older genuine PASS from the auto-promotion
         # reconcile (same skip semantics as the paper-gate extractor).
@@ -2572,23 +2587,24 @@ def _collect_succeeded_validation_types(strategy_id: str) -> set[str]:
 def _has_paper_readiness_artifacts(strategy_id: str) -> bool:
     from forven.db import get_db
     from forven.policy import load_pipeline_config
+    from forven.transition_evidence import VISIBLE_EVIDENCE_SQL, is_nonresult_validation_row, result_object
 
     with get_db() as conn:
         rows = conn.execute(
-            """
+            f"""
             SELECT result_type, metrics_json, config_json
-            FROM backtest_results
+            FROM backtest_results br
             WHERE strategy_id = ?
-              AND (deleted_at IS NULL OR TRIM(COALESCE(deleted_at, '')) = '')
+              AND {VISIBLE_EVIDENCE_SQL}
               AND LOWER(TRIM(COALESCE(result_type, ''))) IN ('optimization', 'walk_forward')
-            ORDER BY datetime(created_at) DESC, result_id DESC
+            ORDER BY julianday(created_at) DESC, created_at DESC, br.rowid DESC
             """,
             (strategy_id,),
         ).fetchall()
     if not rows:
         return False
 
-    from forven.policy import is_nonresult_validation_row, is_nonresult_wfa_row
+    from forven.policy import is_nonresult_wfa_row
 
     gauntlet_cfg = load_pipeline_config().get("gauntlet", {})
     min_trades = int(gauntlet_cfg.get("min_trades", 10) or 10)
@@ -2597,8 +2613,10 @@ def _has_paper_readiness_artifacts(strategy_id: str) -> bool:
         rt = _canonicalize_required_validation_type(row["result_type"])
         if rt in seen:
             continue
-        metrics = _parse_json_object(row["metrics_json"])
-        config = _parse_json_object(row["config_json"])
+        metrics = result_object(row["metrics_json"])
+        config = result_object(row["config_json"])
+        if metrics is None or config is None:
+            continue
         # Same skip-don't-claim rule as the paper-gate extractor: an errored or
         # 0-fold re-run must not hide an older genuine artifact.
         if is_nonresult_validation_row(metrics, config):
@@ -2623,10 +2641,20 @@ def _has_paper_readiness_artifacts(strategy_id: str) -> bool:
 def _reconcile_stage_after_validation(strategy_id: str) -> None:
     from forven.brain import transition_stage
     from forven.db import get_db
+    from forven.gauntlet.store import latest_workflow_status
     from forven.policy import evaluate_promotion, load_pipeline_config
     from forven.util import normalize_stage
 
     with get_db() as conn:
+        # A single manual result cannot replace the workflow's promotion step
+        # or undo a cancellation while the operator is reviewing the strategy.
+        if latest_workflow_status(strategy_id, conn=conn) not in {None, "passed"}:
+            return
+        if conn.execute(
+            "SELECT 1 FROM approvals WHERE target_type='strategy' AND target_id=? AND status='pending_approval'",
+            (strategy_id,),
+        ).fetchone():
+            return
         row = conn.execute("SELECT stage, status FROM strategies WHERE id = ?", (strategy_id,)).fetchone()
     if not row:
         return
@@ -2674,7 +2702,21 @@ def _reconcile_stage_after_validation(strategy_id: str) -> None:
     )
 
 
-def _current_params_hash(strategy_id: object) -> str | None:
+def _validation_params_hash(raw: object, result_type: str) -> str | None:
+    """A built-in with no overrides has the same one-shot identity as an empty object."""
+    from forven.util import params_fingerprint
+
+    if result_type == "holdout":
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            raw = {}
+        elif isinstance(raw, str):
+            raw = _parse_json_blob(raw, None)
+        if not isinstance(raw, dict):
+            return None  # Malformed input is not an implicit default.
+    return params_fingerprint(raw)
+
+
+def _current_params_hash(strategy_id: object, *, result_type: str = "") -> str | None:
     """Fingerprint of the strategy's CURRENT default params.
 
     Stamped into each validation row's config at submission — the moment the
@@ -2686,13 +2728,12 @@ def _current_params_hash(strategy_id: object) -> str | None:
         return None
     try:
         from forven.db import get_db
-        from forven.util import params_fingerprint
 
         with get_db() as conn:
             row = conn.execute("SELECT params FROM strategies WHERE id = ?", (clean,)).fetchone()
         if not row:
             return None
-        return params_fingerprint(row["params"])
+        return _validation_params_hash(row["params"], result_type)
     except Exception:
         return None
 
@@ -2706,6 +2747,7 @@ def _run_inline_result(
     source: str = "user",
 ) -> dict:
     from forven.api_core import _now
+    from forven.gauntlet.worker import process_owner
     from forven.strategies.identity import strategy_source_identity
 
     if source == "user":
@@ -2721,6 +2763,8 @@ def _run_inline_result(
     config = {
         "job_id": job_id,
         "status": "running",
+        "source": source,
+        **process_owner(),
         "baseline_result_id": context.get("baseline_result_id"),
         "request": request_payload,
         "submitted_at": submitted_at,
@@ -2728,9 +2772,13 @@ def _run_inline_result(
         "error": None,
         "start_date": context.get("start_date"),
         "end_date": context.get("end_date"),
-        "params_hash": _current_params_hash(context.get("strategy_id")),
+        "params_hash": _current_params_hash(context.get("strategy_id"), result_type=result_type),
         "execution_identity": strategy_source_identity(str(context.get("strategy_id") or "")),
     }
+    if source == "gauntlet":
+        from forven.gauntlet.worker import current_attempt
+
+        config["gauntlet_attempt"] = current_attempt()
     _persist_placeholder_result(
         result_id=result_id,
         strategy_id=context["strategy_id"],
@@ -2747,8 +2795,8 @@ def _run_inline_result(
         result = runner()
         completed_at = _now()
         elapsed_ms = (time.perf_counter() - started_perf) * 1000.0
-        _update_result_row(
-            result_id=result_id,
+        accepted = _update_result_row(
+            result_id=result_id, job_id=job_id,
             status="succeeded",
             metrics=_compact_result_for_storage(result_type, result),
             config_updates={
@@ -2758,6 +2806,8 @@ def _run_inline_result(
                 "end_date": result.get("end_date") or context.get("end_date"),
             },
         )
+        if not accepted:
+            raise HTTPException(409, "Validation was cancelled or superseded. Review the current evidence before retrying.")
         _write_payload_artifact(result_id, job_id, result)
         _log_robustness_finalized(
             strategy_id=context["strategy_id"],
@@ -2767,7 +2817,8 @@ def _run_inline_result(
             elapsed_ms=elapsed_ms,
         )
         _recalculate_robustness_score(context["strategy_id"])
-        _reconcile_stage_after_validation(context["strategy_id"])
+        if source != "gauntlet":
+            _reconcile_stage_after_validation(context["strategy_id"])
         from forven.util import sanitize_json_floats
         response = dict(result)
         response["persisted_result_id"] = result_id
@@ -2776,7 +2827,7 @@ def _run_inline_result(
     except HTTPException as exc:
         completed_at = _now()
         _update_result_row(
-            result_id=result_id,
+            result_id=result_id, job_id=job_id,
             status="failed",
             metrics={"error": str(exc.detail)},
             config_updates={"completed_at": completed_at, "error": str(exc.detail)},
@@ -2785,7 +2836,7 @@ def _run_inline_result(
     except Exception as exc:
         completed_at = _now()
         _update_result_row(
-            result_id=result_id,
+            result_id=result_id, job_id=job_id,
             status="failed",
             metrics={"error": str(exc)},
             config_updates={"completed_at": completed_at, "error": str(exc)},
@@ -2793,17 +2844,77 @@ def _run_inline_result(
         raise HTTPException(500, f"{result_type} analysis failed: {exc}") from exc
 
 
+def _has_late_validation(strategy_id: str, kind: str, workers: int) -> bool:
+    """Called under _robustness_lock at reservation and before queued work starts."""
+    for thread in tuple(_late_workers):
+        if not thread.is_alive():
+            del _late_workers[thread]
+    return len(_late_workers) >= workers or (strategy_id, kind) in _late_workers.values()
+
+
+def _reserve_validation(source: str, strategy_id: str, kind: str) -> Callable[[], None]:
+    """Reserve before creating a result. No database writes run under the admission lock."""
+    global _robustness_system_running, _robustness_user_running
+
+    is_user = source == "user"
+    workers = _robustness_executor_workers()
+    with _robustness_lock:
+        if _has_late_validation(strategy_id, kind, workers):
+            raise HTTPException(503, "A timed-out validation is still stopping. Wait before retrying.")
+        # Keep at least one slot usable by one-shot holdouts on small installs.
+        if not is_user and _robustness_system_running >= max(1, workers - _ROBUSTNESS_USER_RESERVED_SLOTS):
+            raise HTTPException(503, "Robustness executor busy. Wait for the current validation to finish.")
+        if is_user:
+            _robustness_user_running += 1
+        else:
+            _robustness_system_running += 1
+    released = False
+
+    def release() -> None:
+        global _robustness_system_running, _robustness_user_running
+        nonlocal released
+        with _robustness_lock:
+            if released:
+                return
+            released = True
+            if is_user:
+                _robustness_user_running -= 1
+            else:
+                _robustness_system_running -= 1
+
+    return release
+
+
 def _submit_result(
     *,
     result_type: str,
     context: dict,
     request_payload: dict,
-    runner,
+    runner: Callable[[], dict],
     source: str = "user",
 ) -> dict:
-    global _robustness_system_running, _robustness_user_running
+    release = _reserve_validation(source, context["strategy_id"], result_type)
+    try:
+        return _enqueue_result(
+            result_type=result_type, context=context, request_payload=request_payload,
+            runner=runner, source=source, release=release,
+        )
+    except Exception:
+        release()
+        raise
 
+
+def _enqueue_result(
+    *,
+    result_type: str,
+    context: dict,
+    request_payload: dict,
+    runner: Callable[[], dict],
+    source: str,
+    release: Callable[[], None],
+) -> dict:
     from forven.api_core import _now
+    from forven.gauntlet.worker import process_owner
     from forven.strategies.identity import strategy_source_identity
 
     result_id = _make_result_id(result_type)
@@ -2812,6 +2923,8 @@ def _submit_result(
     config = {
         "job_id": job_id,
         "status": "running",
+        "source": source,
+        **process_owner(),
         "baseline_result_id": context.get("baseline_result_id"),
         "request": request_payload,
         "submitted_at": submitted_at,
@@ -2822,7 +2935,7 @@ def _submit_result(
         "strategy_id": context.get("strategy_id"),
         "symbol": context.get("symbol"),
         "timeframe": context.get("timeframe"),
-        "params_hash": _current_params_hash(context.get("strategy_id")),
+        "params_hash": _current_params_hash(context.get("strategy_id"), result_type=result_type),
         "execution_identity": strategy_source_identity(str(context.get("strategy_id") or "")),
     }
     _persist_placeholder_result(
@@ -2844,9 +2957,12 @@ def _submit_result(
         error_holder: list = []
         started_perf = time.perf_counter()
 
-        def _run_with_timeout():
+        def _run_with_timeout() -> None:
+            from forven.work_budget import work_budget
+
             try:
-                result_holder.append(runner())
+                with work_budget(time.monotonic() + timeout_secs):
+                    result_holder.append(runner())
             except Exception as exc:
                 error_holder.append(exc)
 
@@ -2861,14 +2977,18 @@ def _submit_result(
             )
             try:
                 _update_result_row(
-                    result_id=result_id,
+                    result_id=result_id, job_id=job_id,
                     status="failed",
                     metrics={"error": f"Timed out after {timeout_secs}s"},
                     config_updates={"completed_at": _now(), "error": f"Timed out after {timeout_secs}s"},
                 )
             except Exception as update_exc:
                 log.exception("Failed to update timed-out result %s: %s", result_id, update_exc)
-            worker.join()
+            # A Python thread cannot be killed safely. It has no publication
+            # path. Never leave an executor thread blocked on an unbounded join,
+            # and keep a late runner from being duplicated while it winds down.
+            with _robustness_lock:
+                _late_workers[worker] = (context["strategy_id"], result_type)
             return
 
         if error_holder:
@@ -2876,7 +2996,7 @@ def _submit_result(
             try:
                 if isinstance(exc, HTTPException):
                     _update_result_row(
-                        result_id=result_id,
+                        result_id=result_id, job_id=job_id,
                         status="failed",
                         metrics={"error": str(exc.detail)},
                         config_updates={"completed_at": _now(), "error": str(exc.detail)},
@@ -2884,7 +3004,7 @@ def _submit_result(
                 else:
                     log.exception("Robustness %s failed for %s: %s", result_type, context.get("strategy_id"), exc)
                     _update_result_row(
-                        result_id=result_id,
+                        result_id=result_id, job_id=job_id,
                         status="failed",
                         metrics={"error": str(exc)},
                         config_updates={"completed_at": _now(), "error": str(exc)},
@@ -2896,7 +3016,7 @@ def _submit_result(
         if not result_holder:
             try:
                 _update_result_row(
-                    result_id=result_id,
+                    result_id=result_id, job_id=job_id,
                     status="failed",
                     metrics={"error": "Runner returned no result"},
                     config_updates={"completed_at": _now(), "error": "Runner returned no result"},
@@ -2908,8 +3028,8 @@ def _submit_result(
         try:
             result = result_holder[0]
             elapsed_ms = (time.perf_counter() - started_perf) * 1000.0
-            _update_result_row(
-                result_id=result_id,
+            accepted = _update_result_row(
+                result_id=result_id, job_id=job_id,
                 status="succeeded",
                 metrics=_compact_result_for_storage(result_type, result),
                 config_updates={
@@ -2919,6 +3039,8 @@ def _submit_result(
                     "end_date": result.get("end_date") or context.get("end_date"),
                 },
             )
+            if not accepted:
+                return
             _write_payload_artifact(result_id, job_id, result)
             _log_robustness_finalized(
                 strategy_id=context["strategy_id"],
@@ -2932,60 +3054,47 @@ def _submit_result(
         except Exception as exc:
             log.exception("Robustness %s post-processing failed: %s", result_type, exc)
             _update_result_row(
-                result_id=result_id,
+                result_id=result_id, job_id=job_id,
                 status="failed",
                 metrics={"error": str(exc)},
                 config_updates={"completed_at": _now(), "error": str(exc)},
             )
 
-    is_user = source == "user"
-    max_workers = _robustness_executor_workers()
-
-    # Admission control: system jobs cannot use slots reserved for users
-    with _robustness_lock:
-        if not is_user:
-            available_for_system = max_workers - _ROBUSTNESS_USER_RESERVED_SLOTS - _robustness_system_running
-            if available_for_system <= 0:
-                _update_result_row(
-                    result_id=result_id,
-                    status="failed",
-                    metrics={"error": "robustness executor busy (user slots reserved)"},
-                    config_updates={"completed_at": _now(), "error": "robustness executor busy (user slots reserved)"},
-                )
-                raise HTTPException(status_code=503, detail="robustness executor busy — user priority") from None
-        if is_user:
-            _robustness_user_running += 1
-        else:
-            _robustness_system_running += 1
+    def _close_unstarted(message: str, *, status: str = "failed") -> None:
+        _update_result_row(
+            result_id=result_id, job_id=job_id, status=status, metrics={"error": message},
+            config_updates={"completed_at": _now(), "error": message},
+        )
 
     def _tracked_background() -> None:
-        global _robustness_system_running, _robustness_user_running
         try:
-            _background()
-        finally:
+            workers = _robustness_executor_workers()
             with _robustness_lock:
-                if is_user:
-                    _robustness_user_running = max(0, _robustness_user_running - 1)
-                else:
-                    _robustness_system_running = max(0, _robustness_system_running - 1)
+                late = _has_late_validation(context["strategy_id"], result_type, workers)
+            if late:
+                _close_unstarted("robustness executor waiting for a timed-out validation to stop")
+                return
+            _background()
+        except Exception as exc:
+            log.exception("Robustness worker failed for %s", result_id)
+            _close_unstarted(f"robustness executor failed to start: {exc}")
+        finally:
+            release()
+
+    def _cancelled(future: Future[None]) -> None:
+        if future.cancelled():
+            release()
+            _close_unstarted("robustness executor cancelled before execution", status="cancelled")
 
     try:
-        _ROBUSTNESS_EXECUTOR.submit(_tracked_background)
-    except RuntimeError as exc:
-        with _robustness_lock:
-            if is_user:
-                _robustness_user_running = max(0, _robustness_user_running - 1)
-            else:
-                _robustness_system_running = max(0, _robustness_system_running - 1)
-        _update_result_row(
-            result_id=result_id,
-            status="failed",
-            metrics={"error": f"robustness executor unavailable: {exc}"},
-            config_updates={"completed_at": _now(), "error": f"robustness executor unavailable: {exc}"},
-        )
-        raise HTTPException(status_code=503, detail="robustness executor unavailable") from exc
+        future = _ROBUSTNESS_EXECUTOR.submit(_tracked_background)
+    except Exception as exc:
+        _close_unstarted(f"robustness executor unavailable: {exc}")
+        raise HTTPException(status_code=503, detail="Robustness executor unavailable. Retry shortly.") from exc
+    if callable(getattr(future, "add_done_callback", None)):
+        future.add_done_callback(_cancelled)
 
-    if is_user:
+    if source == "user":
         try:
             from forven.db import set_user_active
             set_user_active()
@@ -3013,10 +3122,11 @@ def _submit_result(
 # ---------------------------------------------------------------------------
 
 
-def run_walk_forward_inline(body: WalkForwardBody | None = None, **kwargs) -> dict:
+def run_walk_forward_inline(body: WalkForwardBody | None = None, *, source: str = "user", **kwargs) -> dict:
     """Run walk-forward analysis now; persist the artifact; return the result."""
     body = body if body is not None else WalkForwardBody(**kwargs)
     return _run_inline_result(
+        source=source,
         result_type="walk_forward",
         context=_prepare_walk_forward_context(body),
         request_payload=_model_to_dict(body),
@@ -3035,10 +3145,11 @@ def run_walk_forward_submit(body: WalkForwardBody | None = None, **kwargs) -> di
     )
 
 
-def run_monte_carlo_inline(body: MonteCarloBody | None = None, **kwargs) -> dict:
+def run_monte_carlo_inline(body: MonteCarloBody | None = None, *, source: str = "user", **kwargs) -> dict:
     """Run the Monte Carlo bootstrap now; persist the artifact; return the result."""
     body = body if body is not None else MonteCarloBody(**kwargs)
     return _run_inline_result(
+        source=source,
         result_type="monte_carlo",
         context=_prepare_monte_carlo_context(body),
         request_payload=_model_to_dict(body),
@@ -3057,10 +3168,11 @@ def run_monte_carlo_submit(body: MonteCarloBody | None = None, **kwargs) -> dict
     )
 
 
-def run_param_jitter_inline(body: ParamJitterBody | None = None, **kwargs) -> dict:
+def run_param_jitter_inline(body: ParamJitterBody | None = None, *, source: str = "user", **kwargs) -> dict:
     """Run the parameter-jitter sweep now; persist the artifact; return the result."""
     body = body if body is not None else ParamJitterBody(**kwargs)
     return _run_inline_result(
+        source=source,
         result_type="param_jitter",
         context=_prepare_param_jitter_context(body),
         request_payload=_model_to_dict(body),
@@ -3077,16 +3189,17 @@ def run_param_jitter_submit(body: ParamJitterBody | None = None, **kwargs) -> di
         result_type="param_jitter",
         context=_prepare_param_jitter_context(body),
         request_payload=_model_to_dict(body),
-        # Submit path: the runner is hard-killed via worker.join(_robustness_timeout_seconds())
+        # Submit path: the worker receives the executor deadline (_robustness_timeout_seconds())
         # (600s default) with NO partial persistence, so cap the deadline below it.
         runner=lambda: _run_param_jitter_analysis(body, outer_budget_s=_robustness_timeout_seconds()),
     )
 
 
-def run_cost_stress_inline(body: CostStressBody | None = None, **kwargs) -> dict:
+def run_cost_stress_inline(body: CostStressBody | None = None, *, source: str = "user", **kwargs) -> dict:
     """Run the cost-stress rerun now; persist the artifact; return the result."""
     body = body if body is not None else CostStressBody(**kwargs)
     return _run_inline_result(
+        source=source,
         result_type="cost_stress",
         context=_prepare_cost_stress_context(body),
         request_payload=_model_to_dict(body),
@@ -3105,10 +3218,11 @@ def run_cost_stress_submit(body: CostStressBody | None = None, **kwargs) -> dict
     )
 
 
-def run_regime_split_inline(body: RegimeSplitBody | None = None, **kwargs) -> dict:
+def run_regime_split_inline(body: RegimeSplitBody | None = None, *, source: str = "user", **kwargs) -> dict:
     """Run the regime split now; persist the artifact; return the result."""
     body = body if body is not None else RegimeSplitBody(**kwargs)
     return _run_inline_result(
+        source=source,
         result_type="regime_split",
         context=_prepare_regime_split_context(body),
         request_payload=_model_to_dict(body),
@@ -3135,8 +3249,6 @@ def run_regime_split_submit(body: RegimeSplitBody | None = None, **kwargs) -> di
 # tests. A separate module importing the DB would join the import cycle that
 # tests/test_finish_db_layering.py ratchets.
 # ---------------------------------------------------------------------------
-
-_HOLDOUT_SUBMIT_LOCK = threading.Lock()  # one shot means one submission, even from racing callers
 
 
 def holdout_settings() -> dict:
@@ -3169,27 +3281,35 @@ def _holdout_family(row) -> str:
 
 
 def holdout_rows(strategy_id: str) -> list[dict]:
-    """This strategy's held-back test records, newest first."""
+    """Return the audit trail, including spent draws that are no longer visible."""
     from forven.db import get_db
     from forven.research_holdout import HOLDOUT_RESULT_TYPE
 
     with get_db() as conn:
         rows = conn.execute(
-            """SELECT result_id, metrics_json, config_json, created_at FROM backtest_results
-               WHERE strategy_id = ? AND result_type = ?
-                 AND (deleted_at IS NULL OR TRIM(COALESCE(deleted_at, '')) = '')
-               ORDER BY datetime(created_at) DESC, result_id DESC""",
+            """SELECT b.result_id, b.metrics_json, b.config_json, b.created_at, b.symbol, b.timeframe,
+                      (NULLIF(TRIM(b.deleted_at), '') IS NOT NULL OR EXISTS
+                       (SELECT 1 FROM backtest_result_trash t WHERE t.result_id=b.result_id)) AS hidden
+               FROM backtest_results b
+               WHERE b.strategy_id = ? AND b.result_type = ?
+               ORDER BY julianday(b.created_at) DESC, b.rowid DESC""",
             (strategy_id, HOLDOUT_RESULT_TYPE),
         ).fetchall()
-    return [
-        {
-            "result_id": row["result_id"],
-            "config": _parse_json_blob(row["config_json"], {}) or {},
-            "metrics": _parse_json_blob(row["metrics_json"], {}) or {},
-            "created_at": row["created_at"],
-        }
-        for row in rows
-    ]
+    records = []
+    for row in rows:
+        config = _parse_json_blob(row["config_json"], {})
+        metrics = _parse_json_blob(row["metrics_json"], {})
+        records.append({
+            "result_id": row["result_id"], "created_at": row["created_at"],
+            "symbol": row["symbol"], "timeframe": row["timeframe"], "hidden": bool(row["hidden"]),
+            "config": config if isinstance(config, dict) else {},
+            "metrics": metrics if isinstance(metrics, dict) else {},
+        })
+    return records
+
+
+def _holdout_spent(config: dict) -> bool:
+    return bool(config.get("holdout_spent")) or str(config.get("status") or "").lower() in {"running", "succeeded"}
 
 
 def holdout_family_shots(family: str, cutoff) -> int:
@@ -3199,19 +3319,63 @@ def holdout_family_shots(family: str, cutoff) -> int:
 
     with get_db() as conn:
         rows = conn.execute(
-            "SELECT config_json FROM backtest_results WHERE result_type = ? "
-            "AND (deleted_at IS NULL OR TRIM(COALESCE(deleted_at, '')) = '')",
+            "SELECT config_json FROM backtest_results WHERE result_type = ?",
             (HOLDOUT_RESULT_TYPE,),
         ).fetchall()
     spent = 0
     for row in rows:
-        config = _parse_json_blob(row["config_json"], {}) or {}
-        request = config.get("request") if isinstance(config.get("request"), dict) else {}
-        if request.get("family") != family or utc(request.get("cutoff")) != cutoff:
+        config = _parse_json_blob(row["config_json"], {})
+        if not isinstance(config, dict) or not _holdout_spent(config):
             continue
-        if str(config.get("status") or "").lower() in {"running", "succeeded"}:
+        request = config.get("request") if isinstance(config.get("request"), dict) else {}
+        if request.get("family") == family and utc(request.get("cutoff")) == cutoff:
             spent += 1
     return spent
+
+
+def _holdout_review_reason(record: dict, strategy: dict, cfg: dict) -> str | None:
+    """An unverified draw is spent. It supplies neither a PASS nor a merit strike."""
+    from forven.data_provenance import is_stale_data_artifact
+    from forven.engine_provenance import is_stale_engine_artifact
+    from forven.research_holdout import utc, verdict
+    from forven.strategies.identity import stale_source_identity
+
+    config, metrics = record["config"], record["metrics"]
+    request = config.get("request") if isinstance(config.get("request"), dict) else {}
+    if record.get("hidden") is not False:
+        return "The original test was removed from history."
+    if config.get("holdout_spent"):
+        return "The strategy changed before the test finished."
+    if (request.get("strategy_id") not in (None, strategy["id"])
+            or record["symbol"] != strategy["symbol"] or record["timeframe"] != strategy["timeframe"]):
+        return "The recorded candidate, market or timeframe differs from the strategy."
+    if is_stale_engine_artifact(config):
+        return "The original test used a different backtest engine."
+    identity = config.get("execution_identity")
+    if identity and (
+        not isinstance(identity, dict)
+        or identity.get("runtime_type") != (strategy.get("runtime_type") or strategy.get("type"))
+        or stale_source_identity(config)
+    ):
+        return "The original test used a different strategy implementation."
+    if is_stale_data_artifact(config, record["symbol"], record["timeframe"]):
+        return "The original market data has changed."
+    if str(config.get("status")).lower() == "running":
+        return None
+
+    observed = str(metrics.get("verdict") or "").upper()
+    if observed not in {"PASS", "FAIL"} or config.get("error") or metrics.get("error"):
+        return "The original record has no usable verdict."
+    if "cutoff" in metrics and (utc(metrics["cutoff"]) is None or utc(metrics["cutoff"]) != utc(request.get("cutoff"))):
+        return "The recorded test period differs from the reservation."
+    # Older summaries carried only an explicit PASS or FAIL. If measurements
+    # exist, a contradictory or invalid sample cannot authorize promotion.
+    if "out_of_sample" in metrics or "engine_version" in config:
+        hurdle = metrics.get("baseline_hurdle")
+        measured, _ = verdict(metrics, hurdle if isinstance(hurdle, dict) else {}, int(cfg["min_trades"]))
+        if measured == "REVIEW" or (observed == "PASS" and measured != "PASS"):
+            return "The recorded measurements do not support the verdict."
+    return None
 
 
 def holdout_state(
@@ -3220,7 +3384,7 @@ def holdout_state(
     """Where a strategy stands with its held-back test, without changing anything.
 
     ``state`` is one of: off, exempt, pass, fail, running, missing,
-    budget_exhausted, errored. Set ``check_budget=False`` when the caller only
+    budget_exhausted, errored, review. Set ``check_budget=False`` when the caller only
     needs the strategy's own verdict (e.g. retirement sweeps) and does not care
     whether an unspent shot is blocked by the family budget.
     """
@@ -3236,25 +3400,42 @@ def holdout_state(
         return {"state": "off"}
     if is_contaminated(dict(row), cfg):
         return {"state": "exempt", "reason": "created before the research holdout was established"}
-    params_hash = _current_params_hash(strategy_id)
-    attempts = [
-        r
-        for r in holdout_rows(strategy_id)
-        if r["config"].get("params_hash") == params_hash
-        # Refused at admission (executor busy): never ran, so not an attempt.
-        and not str(r["config"].get("error") or "").startswith("robustness executor")
-    ]
-    for record in attempts:
-        status = str(record["config"].get("status") or "").lower()
-        if status == "running":
-            return {"state": "running", "result_id": record["result_id"]}
-        if status == "succeeded":
-            passed = str(record["metrics"].get("verdict") or "").upper() == "PASS"
-            return {
-                "state": "pass" if passed else "fail",
-                "result_id": record["result_id"],
-                "reasons": list(record["metrics"].get("verdict_reasons") or []),
-            }
+    params_hash = _validation_params_hash(row["params"], "holdout")
+    if not params_hash:
+        return {"state": "review", "reason": "The strategy has no verifiable parameter identity."}
+    attempts = []
+    for record in holdout_rows(strategy_id):
+        config = record["config"]
+        if not config.get("params_hash"):
+            return {"state": "review", "reason": "A prior test has no verifiable parameter identity.",
+                    "result_id": record["result_id"]}
+        if config["params_hash"] != params_hash:
+            continue
+        status = str(config.get("status") or "").lower()
+        if status in {"cancelled", "canceled"}:
+            return {"state": "review", "reason": "The held-back test was cancelled.", "result_id": record["result_id"]}
+        if status == "failed" and str(config.get("error") or "").startswith("robustness executor"):
+            continue  # Refused at admission, never touched the data.
+        attempts.append(record)
+    draws = [r for r in attempts if _holdout_spent(r["config"])]
+    if len(draws) > 1:
+        return {"state": "review", "reason": "More than one draw was recorded for these parameters."}
+    if draws:
+        record = draws[0]
+        result_id = record["result_id"]
+        issue = _holdout_review_reason(record, dict(row), cfg)
+        if issue:
+            return {"state": "review", "reason": issue, "result_id": result_id}
+        if str(record["config"].get("status")).lower() == "running":
+            return {"state": "running", "result_id": result_id}
+        reasons = record["metrics"].get("verdict_reasons")
+        return {
+            "state": record["metrics"]["verdict"].lower(),
+            "result_id": result_id,
+            "reasons": [str(reason) for reason in reasons] if isinstance(reasons, list) else [],
+        }
+    if any(str(r["config"].get("status")).lower() not in {"error", "failed"} for r in attempts):
+        return {"state": "review", "reason": "A prior test has no verifiable completion status."}
     if len(attempts) >= MAX_ATTEMPTS:
         return {"state": "errored", "attempts": len(attempts)}
     family = _holdout_family(row)
@@ -3266,11 +3447,20 @@ def holdout_state(
 
 def ensure_holdout(strategy_id: str, *, source: str = "system") -> dict:
     """Submit the held-back test when a clean candidate still needs its one shot."""
-    with _HOLDOUT_SUBMIT_LOCK:
-        state = holdout_state(strategy_id)
-        if state["state"] != "missing":
-            return state
-        handle = run_holdout_submit(strategy_id, source=source)
+    from filelock import FileLock, Timeout
+
+    from forven.db import FORVEN_DB
+
+    # Both the runtime and API process can reach this function. Serialize the
+    # family-budget check through the durable reservation, never the evaluation.
+    try:
+        with FileLock(str(FORVEN_DB) + ".holdout.lock", timeout=0.25):
+            state = holdout_state(strategy_id)
+            if state["state"] != "missing":
+                return state
+            handle = run_holdout_submit(strategy_id, source=source)
+    except Timeout as exc:
+        raise HTTPException(503, "Another process is reserving a held-back test. Check again shortly.") from exc
     return {"state": "running", "result_id": handle.get("result_id"), "submitted": True}
 
 
@@ -3305,6 +3495,8 @@ def holdout_summary(strategy_id: str) -> dict:
     JSON-safe: a held-back result can carry an infinite profit factor (no losing
     trade) or a NaN ratio, which the JSON response rejects with HTTP 500.
     """
+    from forven.paper_door import holdout_at_paper
+    from forven.policy import load_pipeline_config
     from forven.research_holdout import current_cutoff
     from forven.util import sanitize_json_floats
 
@@ -3312,9 +3504,17 @@ def holdout_summary(strategy_id: str) -> dict:
     cutoff = current_cutoff(cfg)
     state = holdout_state(strategy_id, cfg) if cutoff is not None else {"state": "off"}
     latest = None
-    if state.get("result_id"):
+    if state.get("result_id") and state["state"] in {"pass", "fail"}:
+        # Only a completed, visible draw may be disclosed. A concurrent
+        # removal or status update between these reads also invalidates the
+        # previously computed reasons, which can themselves contain metrics.
         for record in holdout_rows(strategy_id):
-            if record["result_id"] == state["result_id"]:
+            if (
+                record["result_id"] == state["result_id"]
+                and record.get("hidden") is False
+                and str(record["config"].get("status")).lower() == "succeeded"
+                and str(record["metrics"].get("verdict")).lower() == state["state"]
+            ):
                 latest = {
                     "result_id": record["result_id"],
                     "status": record["config"].get("status"),
@@ -3322,11 +3522,17 @@ def holdout_summary(strategy_id: str) -> dict:
                     "result": record["metrics"],
                 }
                 break
+        if latest is None:
+            state = {
+                "state": "review", "result_id": state["result_id"],
+                "reason": "The original test changed or is no longer visible. Review its history.",
+            }
     return sanitize_json_floats({
         "enabled": bool(cfg.get("enabled")),
         "cutoff": cutoff.isoformat() if cutoff is not None else None,
         "roll": cfg.get("roll"),
         "paper_mode": cfg.get("paper_mode"),
+        "holdout_stage": "paper" if holdout_at_paper(load_pipeline_config()) else "live",
         "established_at": cfg.get("established_at") or None,
         "max_family_shots": cfg.get("max_family_shots"),
         **state,
@@ -3334,7 +3540,15 @@ def holdout_summary(strategy_id: str) -> dict:
     })
 
 
-def _run_holdout_analysis(strategy_id: str) -> dict:
+def _holdout_reservation(row: dict, cutoff: pd.Timestamp) -> tuple:
+    """Inputs that may change between admitting a draw and opening the sealed period."""
+    params_hash = _validation_params_hash(row["params"], "holdout")
+    if not params_hash:
+        raise HTTPException(409, "The held-back test requires verifiable strategy parameters.")
+    return (params_hash, row["symbol"], row["timeframe"], row["type"], row["runtime_type"], cutoff)
+
+
+def _run_holdout_analysis(strategy_id: str, *, reservation: tuple | None = None) -> dict:
     """The one-shot test: a walk-forward whose OOS fold is the held-back period."""
     from forven.baseline_hurdle import evaluate_baseline_hurdle
     from forven.policy import load_pipeline_config
@@ -3354,6 +3568,8 @@ def _run_holdout_analysis(strategy_id: str) -> dict:
     if cutoff is None:
         raise HTTPException(400, "Research holdout is not enabled")
     row = _load_strategy_row(strategy_id)
+    if reservation is not None and reservation != _holdout_reservation(row, cutoff):
+        raise HTTPException(409, "The held-back reservation changed. Verify the market, parameters and cutoff.")
     discover()
     strategy_type, params = _extract_strategy_info(row)
     symbol = str(row["symbol"] or "")
@@ -3431,6 +3647,7 @@ def run_holdout_submit(strategy_id: str, *, source: str = "system") -> dict:
     cutoff = current_cutoff(holdout_settings())
     if cutoff is None:
         raise HTTPException(400, "Research holdout is not enabled")
+    reservation = _holdout_reservation(row, cutoff)
     return _submit_result(
         result_type=HOLDOUT_RESULT_TYPE,
         context={
@@ -3442,6 +3659,6 @@ def run_holdout_submit(strategy_id: str, *, source: str = "system") -> dict:
             "baseline_result_id": None,
         },
         request_payload={"strategy_id": strategy_id, "cutoff": cutoff.isoformat(), "family": _holdout_family(row)},
-        runner=lambda: _run_holdout_analysis(strategy_id),
+        runner=lambda: _run_holdout_analysis(strategy_id, reservation=reservation),
         source=source,
     )

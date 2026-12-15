@@ -16,13 +16,18 @@
 		type IntakeRecentResponse,
 		type BacktestingRunSummary,
 	} from '$lib/api';
-	import { fetchApi } from '$lib/api/core';
+	import { apiUrl } from '$lib/api/core';
+	import ForvenAgent from '$lib/api/agent';
 	import { scanStrategy, type AstReport } from '$lib/api/strategyGuard';
 
 	const SESSION_STORAGE_KEY = 'forven:ai-dropzone:active-session-id';
 	const REFRESH_MS = 5000;
-	// Keep in sync with tests/test_mcp_server.py EXPECTED_TOOL_NAMES.
-	const MCP_TOOL_COUNT = 21;
+	let stopped = false;
+	let refreshing = false;
+	let failedSections: string[] = [];
+	let sessionRevision = 0;
+	let detailRevision = 0;
+	let detailError = false;
 
 	// ── State ────────────────────────────────────────────────────────────
 	let context: AiDropzoneContext | null = null;
@@ -251,71 +256,80 @@
 
 		await refreshAll();
 		loading = false;
-
-		refreshTimer = setInterval(refreshAll, REFRESH_MS);
+		if (!stopped) refreshTimer = setInterval(() => {
+			if (document.visibilityState !== 'hidden' && !sessionBusy) void refreshAll();
+		}, REFRESH_MS);
 	});
 
 	onDestroy(() => {
+		stopped = true;
+		sessionRevision++;
+		detailRevision++;
 		if (refreshTimer) clearInterval(refreshTimer);
 	});
 
 	async function refreshAll() {
-		await Promise.all([loadContext(), loadSessions(), loadActivity(), pingBackend()]);
-		if (activeSessionId) await loadActiveDetail();
-	}
-
-	async function pingBackend() {
+		if (refreshing || stopped) return;
+		refreshing = true;
 		try {
-			await checkHealth();
-			backendOk = true;
-		} catch {
-			backendOk = false;
-		}
-	}
-
-	async function loadContext() {
-		if (context) return; // static
-		try {
-			context = await getAiDropzoneContext();
-		} catch (e) {
-			// non-fatal — config card hides
+			const reads = await Promise.allSettled([
+				context ? Promise.resolve(context) : getAiDropzoneContext(),
+				loadSessions(), loadActivity(), checkHealth(),
+			]);
+			if (stopped) return;
+			const sections = ['setup instructions', 'sessions', 'recent activity', 'server connection'];
+			failedSections = sections.filter((_, index) => reads[index].status === 'rejected');
+			if (reads[0].status === 'fulfilled') context = reads[0].value;
+			backendOk = reads[3].status === 'fulfilled';
+			if (activeSessionId) await loadActiveDetail();
+		} finally {
+			refreshing = false;
 		}
 	}
 
 	async function loadSessions() {
-		try {
-			const r = await listAiDropzoneSessions({ limit: 40, includeClosed: true });
-			sessions = r.sessions || [];
-			if (activeSessionId && !sessions.find((s) => s.id === activeSessionId)) {
-				activeSessionId = '';
-				persistActive('');
-			}
-		} catch (e) {
-			error = `Failed to load sessions: ${(e as Error).message}`;
+		const request = ++sessionRevision;
+		const r = await listAiDropzoneSessions({ limit: 40, includeClosed: true });
+		if (request !== sessionRevision) return;
+		sessions = r.sessions || [];
+		if (activeSessionId && !sessions.some((s) => s.id === activeSessionId)) {
+			await selectSession('');
 		}
 	}
 
 	async function loadActiveDetail() {
-		if (!activeSessionId) {
-			activeDetail = null;
-			return;
-		}
+		const selected = activeSessionId;
+		const request = ++detailRevision;
+		if (!selected) return;
 		try {
-			activeDetail = await getAiDropzoneSession(activeSessionId);
-		} catch (e) {
+			const detail = await getAiDropzoneSession(selected);
+			if (request !== detailRevision || selected !== activeSessionId) return;
+			if (detail.id !== selected) throw new Error('Unexpected session.');
+			activeDetail = detail;
+			detailError = false;
+		} catch {
+			if (request !== detailRevision || selected !== activeSessionId) return;
 			activeDetail = null;
+			detailError = true;
 		}
 	}
 
+	let activityRevision = 0;
 	async function loadActivity() {
-		try {
-			const [intake, runs] = await Promise.all([
-				getRecentIntake(12).catch(() => null),
-				getBacktestingRuns(12).catch(() => ({ runs: [] })),
-			]);
-			recentIntake = intake;
-			recentRuns = runs.runs || [];
-		} catch {}
+		const request = ++activityRevision;
+		const [intake, runs] = await Promise.all([getRecentIntake(12), getBacktestingRuns(12)]);
+		if (request !== activityRevision || stopped) return;
+		if (runs.error) throw new Error(runs.error);
+		recentIntake = intake;
+		recentRuns = runs.runs || [];
+	}
+
+	// A failed follow-up read must not present a completed write as failed.
+	async function afterWrite() {
+		await Promise.allSettled([loadSessions(), loadActivity()]).then((results) => {
+			if (results.some((result) => result.status === 'rejected')) failedSections = ['latest activity'];
+		});
+		if (activeSessionId) await loadActiveDetail();
 	}
 
 	// ── Session actions ─────────────────────────────────────────────────
@@ -328,6 +342,8 @@
 
 	async function selectSession(id: string) {
 		activeSessionId = id;
+		activeDetail = null;
+		detailError = false;
 		persistActive(id);
 		await loadActiveDetail();
 	}
@@ -346,8 +362,8 @@
 			newSessionLabel = '';
 			newSessionObjective = '';
 			showNewSessionForm = false;
-			await loadSessions();
 			await selectSession(s.id);
+			await afterWrite();
 			success = `Session ${s.id} opened`;
 		} catch (e) {
 			error = `Create failed: ${(e as Error).message}`;
@@ -357,14 +373,15 @@
 	}
 
 	async function closeActiveSession() {
-		if (!activeSessionId || sessionBusy) return;
+		if (!activeSessionId || sessionBusy || sessionUnavailable) return;
+		const selected = activeSessionId;
 		if (!confirm(`Close session ${activeSessionId}?`)) return;
 		sessionBusy = true;
 		try {
-			await closeAiDropzoneSession(activeSessionId);
-			await loadSessions();
-			await loadActiveDetail();
-			success = `Session ${activeSessionId} closed`;
+			await closeAiDropzoneSession(selected);
+			activeDetail = null;
+			await afterWrite();
+			success = `Session ${selected} closed`;
 		} catch (e) {
 			error = `Close failed: ${(e as Error).message}`;
 		} finally {
@@ -375,7 +392,7 @@
 	// ── Manual register / backtest ───────────────────────────────────────
 	async function runScan() {
 		const path = registerFilePath.trim();
-		if (!path) return;
+		if (!path || scanBusy || registerBusy) return;
 		scanBusy = true;
 		scanError = null;
 		scanReport = null;
@@ -391,7 +408,7 @@
 
 	async function submitRegister() {
 		const path = registerFilePath.trim();
-		if (!path) return;
+		if (!path || registerBusy || sessionUnavailable || sessionBusy) return;
 		// AST gate: refuse to register a path that hasn't been scanned clean
 		// in this session. Forces operator awareness of forbidden imports
 		// before code lands in forven/strategies/custom/.
@@ -411,12 +428,16 @@
 				file_path: path,
 				session_id: activeSessionId || null,
 			});
+			if (!r.strategy_id || ('lookahead_blocked' in r && r.lookahead_blocked) || r.stage === 'archived' || r.stage === 'rejected') {
+				error = 'Registration did not produce a testable strategy. Review the file and its gate report in the Lab.';
+				return;
+			}
+			backtestStrategyId = r.strategy_id;
 			registerFilePath = '';
 			scanReport = null;
 			scannedPath = '';
 			success = `Registered ${r.strategy_id || r.module_name} (${r.stage})`;
-			await loadActivity();
-			if (activeSessionId) await loadActiveDetail();
+			await afterWrite();
 		} catch (e) {
 			error = `Register failed: ${(e as Error).message}`;
 		} finally {
@@ -427,22 +448,25 @@
 	async function submitBacktest() {
 		const sid = backtestStrategyId.trim();
 		const did = backtestDatasetId.trim();
-		if (!sid || !did) return;
+		if (!sid || !did || backtestBusy || sessionUnavailable || sessionBusy) return;
 		backtestBusy = true;
 		error = null;
 		success = null;
 		try {
-			const body: Record<string, unknown> = { strategy_id: sid, dataset_id: did };
-			if (activeSessionId) body.session_id = activeSessionId;
-			const r = await fetchApi<Record<string, unknown>>('/backtesting/run', {
-				method: 'POST',
-				body: JSON.stringify(body),
-			});
-			success = `Run submitted: ${r.result_id || r.job_id || 'ok'}`;
-			await loadActivity();
-			if (activeSessionId) await loadActiveDetail();
+			const r = await ForvenAgent.runBacktest(sid, did, { sessionId: activeSessionId || undefined });
+			if (!r || r.ok === false || r.error) {
+				error = String(r?.error || 'Backtest did not complete. Check the dataset and retry.');
+				return;
+			}
+			const id = r.result_id || ('job_id' in r && r.job_id);
+			if (!id) {
+				error = 'No result ID was returned. Check Backtest History before submitting again.';
+				return;
+			}
+			success = r.result_id ? `Backtest saved · ${id}` : `Backtest queued · ${id}`;
+			await afterWrite();
 		} catch (e) {
-			error = `Gauntlet failed: ${(e as Error).message}`;
+			error = `Backtest failed: ${(e as Error).message}`;
 		} finally {
 			backtestBusy = false;
 		}
@@ -450,8 +474,8 @@
 
 	// ── MCP config ───────────────────────────────────────────────────────
 	function backendUrl(): string {
-		const origin = typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:8003';
-		return origin.replace(/:\d+$/, ':8003');
+		const origin = typeof window !== 'undefined' ? window.location.href : 'http://127.0.0.1:8003';
+		return new URL(apiUrl('/api'), origin).href.replace(/\/api$/, '');
 	}
 
 	function serverSpec() {
@@ -460,8 +484,6 @@
 			args: ['-m', 'forven.mcp_server'],
 			env: {
 				FORVEN_API_URL: backendUrl(),
-				FORVEN_API_KEY: 'your-api-key',
-				FORVEN_OPERATOR_KEY: 'your-operator-key',
 			},
 		};
 	}
@@ -543,8 +565,6 @@
 		return (
 			`claude mcp add forven ` +
 			`-e FORVEN_API_URL=${backendUrl()} ` +
-			`-e FORVEN_API_KEY=your-api-key ` +
-			`-e FORVEN_OPERATOR_KEY=your-operator-key ` +
 			`-- python -m forven.mcp_server`
 		);
 	}
@@ -574,14 +594,16 @@
 	function httpCliSnippet(): string {
 		const base = backendUrl();
 		return [
-			'# Any shell — Claude Code, Codex, CI. JSON in / JSON out.',
+			'# Bash or zsh. Keep keys in your private environment.',
 			'# (set FORVEN_API_URL if the backend is not on this machine)',
 			`export FORVEN_API_URL=${base}`,
 			'python -m forven.agent health            # or: forven-agent health',
 			'python -m forven.agent list --status paper',
-			'python -m forven.agent backtest --strategy S00719 --dataset BTC/USDT-1h --compact',
-			'# write a strategy .py to forven/strategies/custom/, then run the full loop:',
+			'python -m forven.agent readiness --symbol BTC/USDT --timeframe 1h',
+			'# Use a strategy file accessible to the backend. Submit it once.',
 			'python -m forven.agent enqueue --file /abs/path/strategy.py --dataset BTC/USDT-1h',
+			'# Substitute the returned strategy ID for S00719.',
+			'python -m forven.agent gate-report S00719',
 			'python -m forven.agent wait-paper --strategies S00719 --timeout 1800',
 		].join('\n');
 	}
@@ -590,7 +612,7 @@
 			'from forven.agent import ForvenAgentClient',
 			'fc = ForvenAgentClient()   # FORVEN_API_URL / base_url override',
 			'fc.health()',
-			'# register -> 365d backtest -> quick-screen -> enqueue to gauntlet (force=false)',
+			'# Register once and queue the canonical screen. Follow the returned gate report.',
 			'verdict = fc.enqueue_candidate("/abs/path/strategy.py", "BTC/USDT-1h")',
 		].join('\n');
 	}
@@ -612,8 +634,8 @@
 		{ method: 'POST', path: '/api/robustness/cost-stress/submit', purpose: 'persisted cost stress' },
 		{ method: 'POST', path: '/api/robustness/param-jitter/submit', purpose: 'persisted param jitter' },
 		{ method: 'GET', path: '/api/robustness/results/{id}', purpose: 'poll a robustness run' },
-		{ method: 'GET', path: '/api/lifecycle/strategies/{id}/readiness', purpose: 'promotion checklist' },
-		{ method: 'POST', path: '/api/strategies/{id}/promote', purpose: 'advance lifecycle stage' },
+		{ method: 'POST', path: '/api/lifecycle/strategies/{id}/enqueue', purpose: 'queue the canonical screen' },
+		{ method: 'GET', path: '/api/lifecycle/strategies/{id}/gate-report', purpose: 'evidence, limits and next action' },
 	];
 
 	async function copyText(text: string, label: string) {
@@ -651,11 +673,14 @@
 	function fmtMetric(row: BacktestingRunSummary): string {
 		const m = row.metrics?.out_of_sample as Record<string, unknown> | undefined;
 		if (!m) return '—';
-		const r = Number(m.total_return_pct ?? m.total_return ?? 0);
-		const s = Number(m.sharpe ?? 0);
-		return `ret ${r.toFixed(1)}% · sh ${s.toFixed(2)}`;
+		const r = m.total_return_pct ?? m.total_return;
+		const s = m.sharpe;
+		const ret = typeof r === 'number' && Number.isFinite(r) ? `${r.toFixed(1)}%` : '—';
+		const sharpe = typeof s === 'number' && Number.isFinite(s) ? s.toFixed(2) : '—';
+		return `Return ${ret} · Sharpe ${sharpe}`;
 	}
 
+	$: sessionUnavailable = Boolean(activeSessionId) && (activeDetail?.id !== activeSessionId || activeDetail?.status !== 'active' || failedSections.includes('sessions'));
 	$: openSessions = sessions.filter((s) => s.status !== 'closed');
 	$: closedSessions = sessions.filter((s) => s.status === 'closed');
 </script>
@@ -664,12 +689,12 @@
 	<!-- Header ─────────────────────────────────────────────────────────── -->
 	<div class="border-b border-sc-line px-4 py-3 sticky top-0 bg-sc-bg z-10">
 		<div class="flex items-center justify-between gap-4 flex-wrap">
-			<div class="flex items-center gap-4">
+			<div class="flex flex-wrap items-center gap-x-5 gap-y-2">
 				<div>
 					<h1 class="text-sm tracking-widest uppercase text-sc-ink">AI Drop Zone</h1>
-					<p class="text-[10px] text-sc-ink3 mt-0.5">MCP &amp; HTTP cockpit — watch any AI client drive the lab</p>
+					<p class="text-[10px] text-sc-ink3 mt-0.5">Connect a research client and follow its work.</p>
 				</div>
-				<div class="flex items-center gap-3 ml-4">
+				<div class="flex flex-wrap items-center gap-3">
 					<div class="flex items-center gap-1.5">
 						<div class="w-1.5 h-1.5 rounded-full {backendOk ? 'bg-emerald-400' : 'bg-red-400'}"></div>
 						<span class="text-[10px] text-sc-ink3">Backend</span>
@@ -677,7 +702,7 @@
 					</div>
 					<div class="text-[10px] text-sc-ink3">
 						<span class="text-sc-ink2">{openSessions.length}</span> open /
-						<span class="text-sc-ink2">{sessions.length}</span> total
+						<span class="text-sc-ink2">{sessions.length}</span> recent
 						<span class="help-tip">?<span class="help-text">Sessions auto-open when an MCP client starts work, tag everything it does, and close on disconnect — or after ~6h idle (server sweep). Open = genuinely in use.</span></span>
 					</div>
 				</div>
@@ -688,7 +713,8 @@
 				<label for="adz-session-select" class="text-[10px] text-sc-ink3 uppercase tracking-widest">Session</label>
 				<select
 					id="adz-session-select"
-					class="bg-sc-panel2 border border-sc-line2 text-sc-ink text-xs px-2 py-1 rounded min-w-[220px]"
+					class="bg-sc-panel2 border border-sc-line2 text-sc-ink text-xs px-2 py-1 rounded min-w-0 max-w-full flex-1 sm:flex-none sm:min-w-[220px]"
+					disabled={sessionBusy || registerBusy || backtestBusy}
 					value={activeSessionId}
 					on:change={(e) => selectSession((e.currentTarget as HTMLSelectElement).value)}
 				>
@@ -712,7 +738,7 @@
 					class="text-[12px] px-2 py-1 border border-sc-line2 hover:border-emerald-500 hover:text-emerald-400 rounded"
 					on:click={() => (showNewSessionForm = !showNewSessionForm)}
 				>+ New</button>
-				{#if activeSessionId && activeDetail?.status !== 'closed'}
+				{#if activeSessionId && !sessionUnavailable}
 					<button
 						class="text-[12px] px-2 py-1 border border-sc-line2 hover:border-red-500 hover:text-red-400 rounded"
 						on:click={closeActiveSession}
@@ -747,14 +773,20 @@
 		{/if}
 	</div>
 
+	{#if failedSections.length > 0 || detailError}
+		<div class="mx-4 mt-3 rounded border border-[#e7b24a]/40 px-3 py-2 text-xs text-[#e7b24a]" role="alert">
+			Could not refresh {[...failedSections, ...(detailError ? ['selected session'] : [])].join(', ')}. Displayed activity may be out of date.
+			<button type="button" class="underline" disabled={refreshing} on:click={() => void refreshAll()}>Retry</button>
+		</div>
+	{/if}
 	{#if error}
-		<div class="mx-4 mt-3 border border-red-900 bg-red-950/40 text-red-300 text-xs px-3 py-2 rounded flex items-center justify-between">
+		<div role="alert" class="mx-4 mt-3 border border-red-900 bg-red-950/40 text-red-300 text-xs px-3 py-2 rounded flex items-center justify-between">
 			<span>{error}</span>
 			<button class="text-red-500 hover:text-red-300" on:click={() => (error = null)}>×</button>
 		</div>
 	{/if}
 	{#if success}
-		<div class="mx-4 mt-3 border border-emerald-900 bg-emerald-950/40 text-emerald-300 text-xs px-3 py-2 rounded flex items-center justify-between">
+		<div role="status" class="mx-4 mt-3 border border-emerald-900 bg-emerald-950/40 text-emerald-300 text-xs px-3 py-2 rounded flex items-center justify-between">
 			<span>{success}</span>
 			<button class="text-emerald-500 hover:text-emerald-300" on:click={() => (success = null)}>×</button>
 		</div>
@@ -769,10 +801,10 @@
 				class="w-full px-4 py-3 flex items-center justify-between hover:bg-sc-panel2"
 				on:click={() => (showMcpConfig = !showMcpConfig)}
 			>
-				<div class="flex items-center gap-3">
-					<div class="w-1.5 h-1.5 rounded-full {backendOk ? 'bg-emerald-400' : 'bg-sc-line2'}"></div>
+				<div class="flex flex-col items-start gap-1 text-left md:flex-row md:items-center md:gap-3">
+					<div class="hidden md:block w-1.5 h-1.5 rounded-full {backendOk ? 'bg-emerald-400' : 'bg-sc-line2'}"></div>
 					<span class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink2">Connect an MCP client</span>
-					<span class="text-[10px] text-sc-ink3">{MCP_TOOL_COUNT} MCP tools · the full loop: register → backtest → optimize → robustness → promote</span>
+					<span class="text-[10px] text-sc-ink3">Check data, submit a candidate once and read its gate report.</span>
 				</div>
 				<span class="text-sc-ink3 text-xs">{showMcpConfig ? '▼' : '▶'}</span>
 			</button>
@@ -824,9 +856,9 @@
 
 					<!-- Config snippet -->
 					<p class="text-[11px] text-sc-ink2 mb-1.5">
-						Merge this into the target file. Replace the
-						<code class="bg-sc-panel2 px-1.5 py-0.5 rounded text-sc-ink2">your-*-key</code>
-						placeholders if your backend requires auth — remove those env keys if it doesn't.
+						Use the Python environment where Forven is installed. If access keys are configured,
+						set FORVEN_API_KEY and FORVEN_OPERATOR_KEY privately in the client environment.
+						Keep credentials out of chat, commands and shared configuration files.
 					</p>
 					<pre class="bg-sc-panel border border-sc-line rounded p-3 text-[11px] text-sc-ink2 overflow-x-auto">{buildMcpConfig()}</pre>
 					<div class="flex items-center gap-2 mt-2 flex-wrap">
@@ -856,10 +888,10 @@
 				class="w-full px-4 py-3 flex items-center justify-between hover:bg-sc-panel2"
 				on:click={() => (showHttpConfig = !showHttpConfig)}
 			>
-				<div class="flex items-center gap-3">
-					<div class="w-1.5 h-1.5 rounded-full {backendOk ? 'bg-emerald-400' : 'bg-sc-line2'}"></div>
+				<div class="flex flex-col items-start gap-1 text-left md:flex-row md:items-center md:gap-3">
+					<div class="hidden md:block w-1.5 h-1.5 rounded-full {backendOk ? 'bg-emerald-400' : 'bg-sc-line2'}"></div>
 					<span class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink2">Connect over HTTP (no MCP)</span>
-					<span class="text-[10px] text-sc-ink3">Same tools via the REST API · for the Tauri app, Codex, sidecars &amp; CI</span>
+					<span class="text-[10px] text-sc-ink3">Use the CLI, Python or TypeScript client.</span>
 				</div>
 				<span class="text-sc-ink3 text-xs">{showHttpConfig ? '▼' : '▶'}</span>
 			</button>
@@ -958,7 +990,9 @@
 					{/if}
 				</div>
 
-				{#if !activeDetail}
+				{#if activeSessionId && !activeDetail}
+					<div class="p-6 text-center text-xs text-sc-ink3">{detailError ? 'Selected session unavailable.' : 'Checking selected session…'}</div>
+				{:else if !activeDetail}
 					<div class="p-6 text-center text-xs text-sc-ink3">
 						No session selected. Sessions open automatically when an MCP client starts working —
 						pick one above, or tell your assistant: <em class="text-sc-ink2">"Open a Forven session for X"</em>
@@ -988,7 +1022,7 @@
 
 					<!-- Runs -->
 					<div class="px-4 py-3 border-t border-sc-line">
-						<div class="text-[10px] text-sc-ink3 uppercase tracking-widest mb-2">Gauntlet runs in this session</div>
+						<div class="text-[10px] text-sc-ink3 uppercase tracking-widest mb-2">Backtests in this session</div>
 						{#if activeDetail.runs.length === 0}
 							<div class="text-[11px] text-sc-ink3 italic">None yet</div>
 						{:else}
@@ -1059,6 +1093,9 @@
 					For when you're not driving via MCP. Tags to the active session if one is selected.
 				</p>
 			</div>
+			{#if sessionUnavailable}
+				<p class="px-4 py-2 text-xs text-sc-ink2">Choose an open session or clear the selection to register a file or run a backtest.</p>
+			{/if}
 			<div class="grid grid-cols-1 md:grid-cols-2 gap-0">
 				<!-- Register file -->
 				<div class="px-4 py-3 border-b md:border-b-0 md:border-r border-sc-line">
@@ -1079,7 +1116,7 @@
 						<button
 							class="terminal-button text-[12px] disabled:opacity-40"
 							on:click={submitRegister}
-							disabled={registerBusy || !registerFilePath.trim() || !scanClean || scanStale}
+							disabled={sessionUnavailable || sessionBusy || registerBusy || !registerFilePath.trim() || !scanClean || scanStale}
 							title={!scanReport
 								? 'Run "Scan" first'
 								: scanStale
@@ -1145,7 +1182,7 @@
 						<button
 							class="terminal-button text-[12px] disabled:opacity-40"
 							on:click={submitBacktest}
-							disabled={backtestBusy || !backtestStrategyId.trim() || !backtestDatasetId.trim()}
+							disabled={sessionUnavailable || sessionBusy || backtestBusy || !backtestStrategyId.trim() || !backtestDatasetId.trim()}
 						>{backtestBusy ? '…' : 'Run'}</button>
 					</div>
 				</div>

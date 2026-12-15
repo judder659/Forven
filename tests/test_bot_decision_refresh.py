@@ -10,7 +10,7 @@ from forven.bot_factory import circuit_breaker, engine, runner
 @pytest.mark.parametrize("change", [
     "none", "owner", "owner_unreadable", "positions_unreadable", "equity_unreadable",
     "config_unreadable", "new_position", "new_equity", "mode", "limits", "stop",
-    "wrong_lot", "wrong_ticker", "wrong_side", "close", "bad_price", "partial_equity", "bad_qty", "wallet", "paused", "removed_lot",
+    "wrong_lot", "wrong_ticker", "wrong_side", "close", "price_gap", "bad_price", "partial_equity", "bad_qty", "wallet", "paused", "removed_lot",
 ])
 def test_recheck_before_dispatch(monkeypatch, change):
     bot = runner.BotRunner("B", parent_pid=1, run_id="abc")
@@ -26,6 +26,7 @@ def test_recheck_before_dispatch(monkeypatch, change):
     monkeypatch.setattr(runner, "get_bot", Mock(side_effect=OSError) if change == "config_unreadable" else lambda _: config.copy())
     monkeypatch.setattr(runner, "reconcile_bot_realized_pnl", lambda _: 0.0)
     monkeypatch.setattr(runner, "update_bot_equity_state", Mock())
+    monkeypatch.setattr(runner, "log_bot_decision", Mock())
     monkeypatch.setattr(runner, "get_open_bot_positions", Mock(side_effect=OSError) if change == "positions_unreadable"
                         else lambda _: [p.copy() for p in positions])
     monkeypatch.setattr(runner, "get_bot_equity_state", Mock(side_effect=OSError) if change == "equity_unreadable"
@@ -69,6 +70,8 @@ def test_recheck_before_dispatch(monkeypatch, change):
             equity["realized_pnl"] = -1000
         if change == "stop":
             bot._shutdown = True
+        if change == "price_gap":
+            return 5500.0
         return float("nan") if change == "bad_price" else 100.0
 
     bot._fetch_live_price = price

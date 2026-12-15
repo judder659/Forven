@@ -24,6 +24,10 @@ export function explainCheck(check: ExecutionCheck): CheckExplanation {
 	const live = isLiveStage(check.stage);
 	const noun = live ? 'live' : 'paper';
 	const title = `New ${noun} entries are blocked`;
+	const replay = !live && check.paper_revalidation;
+	if (replay && replay.strategy_id === check.strategy_id && replay.status !== 'passed') {
+		return { title, body: replay.message, fix: replay.action };
+	}
 	switch (check.kind) {
 		case 'params_changed':
 			return {
@@ -46,7 +50,9 @@ export function explainCheck(check: ExecutionCheck): CheckExplanation {
 						fix: 'Move it back to Gauntlet (stage control on its Forge page). The pipeline re-runs the gauntlet on the current settings and, if it passes, promotes it back to paper with fresh evidence. A Forge backtest alone does not verify paper, and there is no operator shortcut.',
 					};
 		case 'engine_changed':
-			return { title, body: 'The backtest engine changed since the settings were validated.', fix: live ? 'Run a fresh backtest of the current settings and accept it here.' : 'Move it back to Gauntlet so it re-validates on the current engine.' };
+			return { title, body: 'The backtest engine changed since the settings were validated.', fix: live
+				? (check.actions.accept_backtest ? 'Review the current-engine report before deciding whether to resume live entries.' : 'Run a fresh backtest of the saved settings. Review it here before resuming live entries.')
+				: 'Check the paper revalidation queue in Pipeline. New entries wait for the current engine to validate the saved settings.' };
 		case 'source_changed':
 			return { title, body: "The strategy's code changed since it was validated.", fix: live ? 'Run a fresh backtest of the current code and accept it here.' : 'Move it back to Gauntlet so it re-validates on the current code.' };
 		case 'source_unavailable':

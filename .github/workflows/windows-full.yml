@@ -4,6 +4,10 @@ name: Windows full suite
 # runner, so it runs nightly (and on demand from the Actions tab) instead of
 # on every PR; ci.yml's `windows` job covers the Windows-specific tests per PR.
 on:
+  # Verify the exact candidate before any merge. Main still requires its own
+  # scheduled or manually dispatched result before a major release.
+  push:
+    branches: ['review/forven-*-*']
   schedule:
     - cron: '0 6 * * *'
   workflow_dispatch:

@@ -281,3 +281,17 @@ describe('run actions', () => {
 		vi.doUnmock('$lib/api/core');
 	});
 });
+
+it('distinguishes a possible provider repair from a guaranteed fallback', () => {
+	const items = buildAttention(fleet(), {
+		runtime: [],
+		warnings: [
+			{ agent_id: 'brain', provider: 'openai', fallback: 'minimax' },
+			{ agent_id: 'simulation-agent', provider: 'openai', fallback: null },
+		],
+	}, NOW);
+	expect(items[0].title).toContain('not connected');
+	expect(items[0].detail).toContain('You can move this agent to MiniMax');
+	expect(items[1].detail).toContain('Connect a provider');
+	expect(items.map((row) => row.detail).join(' ')).not.toContain('runs fall back');
+});

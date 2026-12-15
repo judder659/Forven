@@ -527,6 +527,59 @@ def test_sweep_revives_archived_strategy_killed_by_old_engine(forven_db):
     assert resets[0] == 1
 
 
+def test_archival_rechecks_respect_pipeline_headroom_and_resume_without_spending_markers(forven_db) -> None:
+    from forven.db import kv_set
+    from forven.gauntlet.engine import _engine_rebaseline_marker_key, requeue_stale_engine_artifacts
+    from forven.gauntlet.settings import build_settings_snapshot
+    from forven.gauntlet.store import create_or_get_workflow
+
+    kv_set("forven:settings", {"pipeline_saturation_threshold": 2, "pipeline_resume_threshold": 1})
+    kv_set("pipeline:saturated", True)
+    active = [_strategy(stage="quick_screen", name=f"Active {i}") for i in range(2)]
+    _strategy(stage="paper", name="Does not count as queued work")
+    pending = [_strategy(stage="archived", name=f"Archived {i}") for i in range(2)]
+    for sid in [*pending, active[0]]:
+        w = create_or_get_workflow(strategy_id=sid, created_by="pytest", settings_snapshot=build_settings_snapshot())
+        with get_db() as conn:
+            conn.execute("UPDATE gauntlet_workflows SET status='failed_gate' WHERE id=?", (w["id"],))
+        _insert_result(sid, "walk_forward", result_id=f"historic-{sid}", verdict="FAIL", engine_version=STALE_VERSION)
+
+    assert requeue_stale_engine_artifacts() == {"revived": 0, "reset": 1, "converged": 0}
+    assert all(_stage(sid) == "archived" and kv_get(_engine_rebaseline_marker_key(sid)) is None for sid in pending)
+    with get_db() as conn:
+        conn.execute("UPDATE strategies SET stage='paper' WHERE id=?", (active[1],))
+    assert requeue_stale_engine_artifacts(revive_limit=5)["revived"] == 1
+    assert requeue_stale_engine_artifacts(revive_limit=5)["revived"] == 0
+    remaining = [sid for sid in pending if _stage(sid) == "archived"]
+    assert len(remaining) == 1 and kv_get(_engine_rebaseline_marker_key(remaining[0])) is None
+
+
+def test_recheck_defers_if_another_submission_takes_the_last_slot_during_probe(forven_db, monkeypatch) -> None:
+    from forven.db import kv_set
+    from forven.gauntlet import engine
+    from forven.gauntlet.settings import build_settings_snapshot
+    from forven.gauntlet.store import create_or_get_workflow
+
+    kv_set("pipeline:wip_cap:quick_screen", 1)
+    sid = _strategy(stage="archived", name="Last spot")
+    w = create_or_get_workflow(strategy_id=sid, created_by="pytest", settings_snapshot=build_settings_snapshot())
+    with get_db() as conn:
+        conn.execute("UPDATE gauntlet_workflows SET status='failed_gate' WHERE id=?", (w["id"],))
+    _insert_result(sid, "walk_forward", result_id="historic", verdict="FAIL", engine_version=STALE_VERSION)
+
+    def concurrent_submission(strategy_id: str) -> None:
+        assert strategy_id == sid
+        _strategy(stage="quick_screen", name="Operator submission")
+
+    monkeypatch.setattr(engine, "_strategy_reproducibly_crashes", concurrent_submission)
+    assert engine.requeue_stale_engine_artifacts()["revived"] == 0
+    assert _stage(sid) == "archived"
+    assert _workflow_status(w["id"]) == "failed_gate"
+    assert kv_get(engine._engine_rebaseline_marker_key(sid)) is None
+    with get_db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM strategies WHERE stage='quick_screen'").fetchone()[0] == 1
+
+
 def test_sweep_leaves_operator_archives_alone(forven_db):
     from forven.gauntlet.engine import requeue_stale_engine_artifacts
 

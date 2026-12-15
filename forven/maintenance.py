@@ -17,19 +17,43 @@ run :func:`vacuum_db` manually to reclaim file size after a large prune.
 from __future__ import annotations
 
 import logging
+import math
+import shutil
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from forven.db import (
     _is_likely_rate_limit_error,
     _is_likely_transient_provider_error,
     checkpoint_wal,
     get_db,
+    get_db_best_effort,
     kv_get,
+)
+from forven.result_artifacts import (
+    GIB,
+    MAX_MOVES,
+    RETENTION_ENABLED,
+    RETENTION_MARKER,
+    STORAGE_DEFAULTS,
+    archived_result,
+    compress_recovered,
+    existing_artifact_keys,
+    pending_references,
+    quarantine_expired,
+    removed_result_key,
+    result_artifact_candidate_ids,
+    storage_settings,
 )
 
 log = logging.getLogger("forven.maintenance")
+
+DEFAULT_RETENTION_ARCHIVED_RESULT_ARTIFACTS_DAYS = STORAGE_DEFAULTS["retention_archived_result_artifacts_days"]
+DEFAULT_RESULTS_ARTIFACTS_MAX_GB = STORAGE_DEFAULTS["results_artifacts_max_gb"]
+DEFAULT_RESULTS_MIN_FREE_DISK_GB = STORAGE_DEFAULTS["results_min_free_disk_gb"]
+DEFAULT_RESULT_ARTIFACT_MIN_AGE_SECONDS = 3600
 
 # Operator-configurable retention windows (days). Keys live in the pipeline
 # settings payload so they surface in Settings. 0 disables pruning for that table.
@@ -131,7 +155,7 @@ def _resolve_retention(settings: dict | None = None) -> dict[str, int]:
     for key, default in DEFAULT_RETENTION_DAYS.items():
         try:
             value = int(settings.get(key, default))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             value = default
         value = max(0, value)
         floor = _RETENTION_FLOOR_DAYS.get(key)
@@ -141,56 +165,178 @@ def _resolve_retention(settings: dict | None = None) -> dict[str, int]:
     return resolved
 
 
+def _result_storage_settings(settings: dict | None = None) -> dict[str, int | bool]:
+    if settings is None:
+        try:
+            settings = kv_get("forven:pipeline:settings", {})
+        except Exception:
+            # Optional chart caches must not cause a genuine backtest to fail.
+            settings = {}
+    return storage_settings(settings)
+
+
+def has_disk_headroom_for_chart_artifacts(
+    target_dir: str | Path, settings: dict | None = None, *, required_bytes: int = 0,
+) -> bool:
+    """Skip an optional chart if writing it would cross the free-space floor."""
+    floor = _result_storage_settings(settings)["results_min_free_disk_gb"]
+    if floor == 0:
+        return True
+    try:
+        return shutil.disk_usage(target_dir).free >= floor * GIB + max(0, required_bytes)
+    except OSError:
+        # Availability is unknown. The chart can be reconstructed on request.
+        return False
+
+
+def _resolve_results_dir(results_dir: Path | None = None) -> Path:
+    if results_dir is not None:
+        return Path(results_dir)
+    from forven.config import FORVEN_HOME, repo_results_dir
+
+    # Match the writer: a packaged install may only have a profile directory.
+    target = repo_results_dir()
+    profile = FORVEN_HOME / "data" / "results"
+    if not target.exists() and not target.is_symlink() and profile.is_dir():
+        return profile
+    return target
+
+
+def _resolve_result_storage_settings(settings: dict | None = None) -> tuple[int, int]:
+    values = _result_storage_settings(settings)
+    return values["results_artifacts_max_gb"], values["retention_archived_result_artifacts_days"]
+
+
+def prune_result_artifacts(
+    max_total_gb: float = DEFAULT_RESULTS_ARTIFACTS_MAX_GB,
+    archived_chart_days: int = DEFAULT_RETENTION_ARCHIVED_RESULT_ARTIFACTS_DAYS,
+    *,
+    results_dir: Path | None = None,
+    min_age_seconds: int = DEFAULT_RESULT_ARTIFACT_MIN_AGE_SECONDS,
+    max_files: int = MAX_MOVES,
+    _only_expired: bool = False,
+    _scheduled: bool = False,
+) -> int:
+    """Move eligible result caches to private recovery storage, never erase them.
+
+    An isolated stale backtest chart, an expired trash entry or a chart for an
+    archived/rejected strategy can age out. A separate soft size target retires
+    trash before archived charts and other archived data. Zero disables the
+    corresponding limit. Protected evidence can keep the folder above target.
+    """
+    try:
+        if isinstance(max_total_gb, bool) or not math.isfinite(max_total_gb) or max_total_gb < 0:
+            return 0
+        if any(type(value) is not int or value < 0 for value in (archived_chart_days, min_age_seconds, max_files)):
+            return 0
+        with get_db_best_effort() as conn:
+            moved = quarantine_expired(
+                conn, _resolve_results_dir(results_dir), budget=int(max_total_gb * GIB),
+                archived_days=archived_chart_days, minimum_age=min_age_seconds,
+                only_expired=_only_expired, limit=max_files, scheduled=_scheduled,
+            )
+    except (OSError, sqlite3.Error, ValueError, TypeError, OverflowError) as exc:
+        # A missing table, unreadable directory or concurrent writer is not
+        # evidence that the files are unreferenced. Retry on a future pass.
+        log.warning("Result storage maintenance deferred: %s", exc)
+        return 0
+    if moved:
+        compress_recovered(moved)
+        log.info("Moved %d result files to private recovery storage", len(moved))
+    return len(moved)
+
+
 def prune_trashed_backtest_results(
-    retention_days: int, *, batch: int = 500, max_batches: int = 400
+    retention_days: int, *, batch: int = 500, max_batches: int = 400, _defer_files: bool = False,
 ) -> int:
     """Hard-delete trashed backtest_results older than ``retention_days``.
 
     A result is "trashed" when it is tombstoned in backtest_result_trash or has
     its own ``deleted_at`` set. Pinned results (referenced by
-    ``strategies.pinned_backtest_id``) are always preserved. Deletes in bounded
+    ``strategies.pinned_backtest_id``) and one-shot held-back test records are
+    preserved. Removing a held-back record would grant a second draw from
+    the same period and reset the family's usage. Deletes in bounded
     batches, each its own short transaction, so the write lock is never held
     long enough to starve the daemon/scheduler. Returns rows deleted.
     """
-    if retention_days <= 0:
+    if retention_days <= 0 or batch <= 0:
         return 0
     cutoff = (_now() - timedelta(days=retention_days)).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+    # Normal ticks usually have no expired trash. Avoid inventorying a large
+    # result directory or reserving the writer when there is no work to do.
+    with get_db() as conn:
+        due = conn.execute(
+            """SELECT EXISTS(SELECT 1 FROM backtest_results
+                             WHERE deleted_at IS NOT NULL AND datetime(deleted_at) < datetime(?))
+                      OR EXISTS(SELECT 1 FROM backtest_result_trash WHERE datetime(deleted_at) < datetime(?))""",
+            (cutoff, cutoff),
+        ).fetchone()[0]
+    if not due:
+        return 0
+    known_files = existing_artifact_keys(_resolve_results_dir())
     deleted_total = 0
+    after = 0
     for _ in range(max_batches):
         with get_db() as conn:
-            cur = conn.execute(
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
                 """
-                DELETE FROM backtest_results
-                WHERE result_id IN (
-                    SELECT br.result_id
-                    FROM backtest_results br
-                    LEFT JOIN backtest_result_trash t ON t.result_id = br.result_id
-                    WHERE (t.result_id IS NOT NULL OR br.deleted_at IS NOT NULL)
-                      AND datetime(COALESCE(t.deleted_at, br.deleted_at, br.created_at)) < datetime(?)
-                      AND br.result_id NOT IN (
-                          SELECT pinned_backtest_id FROM strategies
-                          WHERE pinned_backtest_id IS NOT NULL
-                      )
-                    LIMIT ?
-                )
+                SELECT br.rowid, br.result_id, br.result_type, br.strategy_id,
+                       json_extract(br.config_json,'$.job_id'), s.status, s.stage
+                FROM backtest_results br
+                JOIN strategies s ON s.id = br.strategy_id
+                LEFT JOIN backtest_result_trash t ON t.result_id = br.result_id
+                WHERE br.rowid > ? AND (t.result_id IS NOT NULL OR br.deleted_at IS NOT NULL)
+                  AND LOWER(TRIM(br.result_type)) <> 'holdout'
+                  AND datetime(COALESCE(t.deleted_at, br.deleted_at, br.created_at)) < datetime(?)
+                  AND br.result_id NOT IN (
+                      SELECT pinned_backtest_id FROM strategies
+                      WHERE pinned_backtest_id IS NOT NULL
+                  )
+                  AND CASE WHEN json_valid(br.config_json) THEN
+                      json_type(br.config_json)='object'
+                      AND lower(trim(coalesce(json_extract(br.config_json,'$.status'),'')))
+                      IN ('','success','succeeded','completed','done','error','failed','canceled','cancelled') END
+                  AND CASE WHEN json_valid(br.metrics_json) THEN
+                      json_type(br.metrics_json)='object'
+                      AND lower(trim(coalesce(json_extract(br.metrics_json,'$.status'),'')))
+                      IN ('','success','succeeded','completed','done','error','failed','canceled','cancelled') END
+                ORDER BY br.rowid LIMIT ?
                 """,
-                (cutoff, int(batch)),
+                (after, cutoff, int(batch)),
+            ).fetchall()
+            if not rows:
+                break
+            after = rows[-1][0]
+            pending, busy = pending_references(conn)
+            expired = []
+            markers = []
+            for _, rid, kind, strategy, job, status, stage in rows:
+                aliases = result_artifact_candidate_ids(rid, {"job_id": job}, kind)
+                if strategy in busy or any(key.casefold() in pending for key in aliases):
+                    continue
+                expired.append((rid,))
+                can_move = archived_result(kind, status, stage)
+                for key in aliases:
+                    if key in known_files:
+                        markers.append((removed_result_key(key), RETENTION_MARKER if can_move else "true"))
+            # A missing local row can also mean an external result. Never
+            # resurrect a peer's trashed run during unrelated local maintenance.
+            conn.executemany(
+                """INSERT INTO kv (key,value) VALUES (?,?)
+                   ON CONFLICT(key) DO UPDATE SET value='true' WHERE excluded.value='true'""",
+                markers,
             )
-            deleted = cur.rowcount or 0
-        deleted_total += deleted
-        if deleted < batch:
+            conn.executemany("DELETE FROM backtest_results WHERE result_id=?", expired)
+            conn.executemany("DELETE FROM backtest_result_trash WHERE result_id=?", expired)
+        deleted_total += len(expired)
+        if len(rows) < batch:
             break
         time.sleep(0)  # yield between batches so other writers get the lock
-    # Drop orphaned tombstones whose result row is gone.
-    with get_db() as conn:
-        conn.execute(
-            """
-            DELETE FROM backtest_result_trash
-            WHERE result_id NOT IN (SELECT result_id FROM backtest_results)
-            """
-        )
     if deleted_total:
         log.info("Pruned %d trashed backtest_results (retention=%dd)", deleted_total, retention_days)
+        if known_files and not _defer_files:
+            prune_result_artifacts(_only_expired=True)
     return deleted_total
 
 
@@ -532,7 +678,9 @@ def prune_stale_candle_snapshots(max_age_days: int = CANDLE_SNAPSHOT_MAX_AGE_DAY
     return deleted
 
 
-def run_db_maintenance(settings: dict | None = None, *, vacuum: bool = False) -> dict:
+def run_db_maintenance(
+    settings: dict | None = None, *, vacuum: bool = False, scheduled: bool = False,
+) -> dict:
     """Prune aged rows across all retention-managed tables, then checkpoint WAL.
 
     Safe to run while the app is live: pruning is batched (short txns) and the
@@ -543,8 +691,21 @@ def run_db_maintenance(settings: dict | None = None, *, vacuum: bool = False) ->
     summary: dict[str, int] = {}
 
     summary["backtest_results"] = prune_trashed_backtest_results(
-        retention["retention_backtest_trash_days"]
+        retention["retention_backtest_trash_days"], _defer_files=True,
     )
+    # Direct callers may request a one-off sweep by passing artifact limits.
+    # Saved numbers alone never authorize automatic changes on upgrade.
+    one_off = (
+        not scheduled and isinstance(settings, dict) and RETENTION_ENABLED not in settings
+        and ("results_artifacts_max_gb" in settings or "retention_archived_result_artifacts_days" in settings)
+    )
+    storage = _result_storage_settings(settings)
+    summary["result_artifacts_removed"] = 0
+    if one_off or storage[RETENTION_ENABLED] is True:
+        max_artifacts_gb, archived_chart_days = _resolve_result_storage_settings(storage)
+        summary["result_artifacts_removed"] = prune_result_artifacts(
+            max_artifacts_gb, archived_chart_days, _scheduled=scheduled or settings is None,
+        )
     for setting_key, tables in _AGE_PRUNE_TABLES.items():
         for table, ts_column in tables:
             try:

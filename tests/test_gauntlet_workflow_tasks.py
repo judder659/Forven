@@ -125,14 +125,14 @@ def test_quick_screen_pass_advances_to_gate(forven_db, monkeypatch):
     with get_db() as conn:
         conn.execute(
             "UPDATE strategies SET metrics = ? WHERE id = ?",
-            ('{"sharpe": 1.2, "total_trades": 40, "win_rate": 0.56, "profit_factor": 1.2}', created["id"]),
+            ('{"sharpe": 1.2, "total_trades": 40, "win_rate": 0.56, "profit_factor": 1.2, "total_return_pct": 8.0, "max_drawdown_pct": 0.05}', created["id"]),
         )
         conn.execute(
             """
             INSERT INTO backtest_results (
                 result_id, strategy_id, result_type, symbol, timeframe, metrics_json, config_json, created_at
             )
-            VALUES ('B-quick-pass', ?, 'backtest', 'BTC/USDT', '1h', '{"sharpe_ratio": 1.2, "total_trades": 40, "profit_factor": 1.3, "win_rate": 0.56}', '{}', '2026-06-01T00:00:00+00:00')
+            VALUES ('B-quick-pass', ?, 'backtest', 'BTC/USDT', '1h', '{"sharpe_ratio": 1.2, "total_trades": 40, "profit_factor": 1.3, "win_rate": 0.56, "total_return_pct": 8.0, "max_drawdown_pct": 0.05}', '{}', '2026-06-01T00:00:00+00:00')
             """,
             (created["id"],),
         )
@@ -348,7 +348,7 @@ def test_quick_screen_gate_rescues_strategy_on_best_timeframe(forven_db):
             (
                 strategy_id, '{"sharpe_ratio": 0.2, "total_trades": 8, "profit_factor": 1.05, "win_rate": 0.5}',
                 current_config, workflow["created_at"],
-                strategy_id, '{"sharpe_ratio": 1.4, "total_trades": 35, "profit_factor": 1.6, "win_rate": 0.55}',
+                strategy_id, '{"sharpe_ratio": 1.4, "total_trades": 35, "profit_factor": 1.6, "win_rate": 0.55, "total_return_pct": 0.13, "max_drawdown_pct": 0.08}',
                 current_config, workflow["created_at"],
             ),
         )

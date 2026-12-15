@@ -122,6 +122,54 @@ def test_start_end_dates_span_full_window():
     assert combined["end_date"] == "2026-04-19T16:00:00+00:00"
 
 
+def test_forge_and_history_display_the_same_window_as_the_combined_metrics() -> None:
+    from forven.strategy_lifecycle import _compact_strategy_list_row
+
+    first = _is_block()
+    last = _oos_block()
+    source = {**last, "annualized_return_reliable": False, "in_sample": first, "out_of_sample": last}
+    for metrics in (_compact_strategy_list_row({"metrics": source})["metrics"], _normalize_history_metrics(source)):
+        assert metrics["start_date"] == first["start_date"]
+        assert metrics["end_date"] == last["end_date"]
+        assert metrics["backtest_months"] == 12
+        assert metrics["annualized_return_reliable"] is True
+        assert math.isclose((1 + metrics["monthly_return_pct"]) ** 12 - 1, metrics["total_return_pct"])
+        assert metrics["out_of_sample"]["start_date"] == last["start_date"]
+        assert metrics["out_of_sample"]["backtest_months"] == last["backtest_months"]
+
+
+def test_extreme_short_and_insolvent_windows_cannot_break_the_list_or_look_reliable() -> None:
+    tiny = combine_is_oos_metrics(_is_block(backtest_months=0.0001, total_return_pct=0.6), {})
+    assert tiny["annualized_return_reliable"] is False
+    assert tiny["annualized_return_pct"] is None
+    assert tiny["monthly_return_pct"] is None
+    ruined = combine_is_oos_metrics(_is_block(total_return_pct=-1.5), {})
+    assert ruined["annualized_return_pct"] is None
+    assert ruined["monthly_return_pct"] is None
+    assert ruined["annualized_return_reliable"] is False
+    wiped = combine_is_oos_metrics(_is_block(total_return_pct=-1.0), {})
+    assert wiped["annualized_return_pct"] == -1.0
+    assert wiped["monthly_return_pct"] == -1.0
+
+
+def test_split_metrics_never_inherit_missing_duration_or_returns_from_another_window() -> None:
+    from forven.strategy_lifecycle import _compact_strategy_list_row
+
+    for missing in ("backtest_months", "total_return_pct"):
+        first = _is_block()
+        del first[missing]
+        last = _oos_block()
+        source = {**last, "in_sample": first, "out_of_sample": last}
+        actual = _compact_strategy_list_row({"metrics": source})["metrics"]
+        assert actual.get("annualized_return_pct") is None
+        assert actual.get("monthly_return_pct") is None
+        assert actual["annualized_return_reliable"] is False
+        if missing == "backtest_months":
+            assert actual.get("backtest_months") is None
+        assert actual["total_trades"] == first["total_trades"] + last["total_trades"]
+        assert actual["out_of_sample"]["annualized_return_pct"] == last["annualized_return_pct"]
+
+
 def test_handles_empty_inputs_without_dividing_by_zero():
     assert combine_is_oos_metrics({}, {}) == {}
     only_is = combine_is_oos_metrics(_is_block(), {})

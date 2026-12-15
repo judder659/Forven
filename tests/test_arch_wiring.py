@@ -5,8 +5,7 @@ can silently break: one side ships a new field, guard or verdict, and the other
 side never learns about it. A unit test on either file alone stays green while
 the contract between them is dead. These tests fail when the two ends drift.
 
-Slow subprocess-backed checks are marked and skip cleanly when the environment
-cannot supply them; the rest are pure and fast.
+Subprocess checks run on a trusted, disposable fixture in a clean checkout.
 """
 
 from __future__ import annotations
@@ -230,36 +229,23 @@ def test_worker_validation_payload_carries_probe_verifiability():
         assert f'"{key}"' in source, f"worker validation payload is missing {key}"
 
 
-def test_isolated_validation_reports_verifiability_end_to_end(monkeypatch):
-    """Spawn the real worker and check the keys survive the process boundary.
-
-    Slow (one subprocess), but it is the only check that proves the contract
-    across the process boundary rather than by reading source.
-    """
-    monkeypatch.delenv("FORVEN_IN_STRATEGY_WORKER", raising=False)
-    from forven.sandbox.strategy_worker import StrategyWorkerError, validate_custom_module_isolated
-    from forven.strategies import registry
+def test_isolated_validation_reports_verifiability_end_to_end(
+    monkeypatch: pytest.MonkeyPatch, custom_parity_strategy: tuple[str, type]
+) -> None:
+    """Check the real sandbox response without depending on operator strategies."""
+    from forven.sandbox.strategy_worker import validate_custom_module_isolated
     from forven.strategies.intake import lookahead_verifiability
 
-    registry.discover()
-    for type_name, cls in sorted(registry._TYPE_MAP.items()):
-        module = str(getattr(cls, "__module__", ""))
-        if ".custom." not in module or not isinstance(type_name, str):
-            continue
-        try:
-            meta = validate_custom_module_isolated(module.split(".")[-1])
-        except StrategyWorkerError:
-            continue
-        if not meta.get("ok"):
-            continue
-        assert "lookahead_verifiable" in meta, "worker dropped the verifiability fields"
-        normalized = lookahead_verifiability(meta)
-        # A blocked strategy is a separate axis; verifiability must be a bool either way.
-        assert isinstance(normalized["lookahead_verifiable"], bool)
-        if not normalized["lookahead_verifiable"]:
-            assert normalized["lookahead_inconclusive_reason"]
-        return
-    pytest.skip("no custom strategy module available for isolated validation")
+    monkeypatch.delenv("FORVEN_IN_STRATEGY_WORKER", raising=False)
+    type_name, cls = custom_parity_strategy
+    meta = validate_custom_module_isolated(cls.__module__.split(".")[-1])
+    assert meta.get("ok"), meta
+    assert meta["type_name"] == type_name
+    assert "lookahead_verifiable" in meta, "worker dropped the verifiability fields"
+    normalized = lookahead_verifiability(meta)
+    assert isinstance(normalized["lookahead_verifiable"], bool)
+    if not normalized["lookahead_verifiable"]:
+        assert normalized["lookahead_inconclusive_reason"]
 
 
 def test_reentry_verdict_reports_inconclusive_without_blocking(monkeypatch):

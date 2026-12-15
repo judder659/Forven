@@ -99,12 +99,15 @@ def validate_robustness_payload(step_key: object, payload: dict[str, Any]) -> di
         stressed = payload.get("stressed")
         if not isinstance(stressed, dict) or not isinstance(payload.get("original"), dict):
             return {"ok": False, "reason": "cost stress missing original/stressed rerun metrics"}
-        if "total_trades" not in stressed:
-            return {"ok": False, "reason": "cost stress stressed-rerun has no trade evidence"}
+        trades = stressed.get("total_trades")
+        count = _as_float(trades)
+        if isinstance(trades, bool) or count <= 0 or not count.is_integer():
+            return {"ok": False, "reason": "cost stress stressed-rerun has no trade evidence",
+                    "reason_code": "insufficient_evidence"}
         s_sharpe = stressed.get("sharpe_ratio", stressed.get("sharpe"))
         try:
-            ok_sharpe = s_sharpe is not None and math.isfinite(float(s_sharpe))
-        except (TypeError, ValueError):
+            ok_sharpe = not isinstance(s_sharpe, bool) and math.isfinite(float(s_sharpe))
+        except (TypeError, ValueError, OverflowError):
             ok_sharpe = False
         if not ok_sharpe:
             return {"ok": False, "reason": "cost stress stressed-rerun has no finite Sharpe"}

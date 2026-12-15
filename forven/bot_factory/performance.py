@@ -17,6 +17,52 @@ SPARKLINE_POINTS = 40
 _MIN_SHARPE_DAYS = 7
 
 
+def finite_metric(value: object) -> float | None:
+    """Missing, boolean and non-finite evidence must never stand in for a score."""
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def funding_cost(position: dict, elapsed_seconds: float, rate_bps_per_day: float) -> float:
+    """Modeled funding in dollars. Positive is a cost, negative a credit."""
+    if elapsed_seconds <= 0 or not rate_bps_per_day:
+        return 0.0
+    notional = abs((position.get("entry_price") or 0) * (position.get("qty") or 0))
+    daily_rate = float(rate_bps_per_day) / 10_000.0
+    cost = notional * (daily_rate * (elapsed_seconds / 86400.0))
+    return cost if position.get("direction") == "long" else -cost
+
+
+def incomplete_replay(summary: dict, config: dict | None = None) -> str | None:
+    """Explain why a visible result cannot stand in for a complete replay."""
+    if summary.get("ended_early"):
+        return f"{summary['ended_early']} Run a shorter replay or review the bot's risk settings."
+    if summary.get("missing_pairs") or summary.get("coverage_complete") is False:
+        return summary.get("coverage_warning") or "Load the missing candles in Data and rerun the replay."
+    if config is not None and not isinstance(config, dict):
+        return "The replay settings are unreadable. Run a new replay of the saved bot."
+    if config is not None and config.get("funding_rate_bps_per_day"):
+        reported = finite_metric(summary.get("funding_rate_bps_per_day"))
+        if (reported is None or reported != finite_metric(config["funding_rate_bps_per_day"])
+                or finite_metric(summary.get("funding_usd")) is None):
+            return "The configured funding costs were not verified. Run a new replay of the saved bot."
+    missing = summary.get("inputs_not_replayed")
+    params = (config or {}).get("rule_params")
+    if (isinstance(missing, list) and "ai_approval" in missing) or (
+        config and config.get("bot_type") == "signal" and isinstance(params, dict) and params.get("ai_approval")
+    ):
+        return ("This simulation took signals without the bot's AI approval. Keep this bot on paper. "
+                "To test the rules alone, replay a separate rule-only bot.")
+    if summary.get("inputs_not_replayed"):
+        return "Some inputs could not be replayed. Review the bot's data sources before replaying."
+    return None
+
+
 def parse_time(value: object) -> datetime | None:
     """Parse an ISO timestamp (naive = UTC) to an aware UTC datetime."""
     if isinstance(value, datetime):

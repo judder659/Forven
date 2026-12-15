@@ -43,9 +43,19 @@ LOG_DIR="$TMP_DIR/logs"
 SUPERVISOR_LOG="$LOG_DIR/start_all.log"
 BACKEND_REQUEST="$TMP_DIR/restart.request"
 FRONTEND_REQUEST="$TMP_DIR/restart-frontend.request"
-BACKEND_HEALTH_URL="http://127.0.0.1:${BACKEND_PORT}/api/health"
-FRONTEND_ROOT_URL="http://127.0.0.1:${FRONTEND_PORT}/"
-DASHBOARD_URL="http://localhost:${FRONTEND_PORT}"
+PROBE_HOST="127.0.0.1"
+if [[ -n "${FORVEN_BIND_HOST:-${FORVEN_HOST:-}}" && "${FORVEN_BIND_HOST:-${FORVEN_HOST:-}}" != "127.0.0.1" ]]; then
+	# The desktop launcher can still stop its supervisor when a new bind
+	# setting is invalid. Never probe a different API in that case.
+	if addresses="$(python3 -m forven.launcher_bind "$BACKEND_PORT")"; then
+		read -r _ PROBE_HOST <<< "$addresses"
+	else
+		PROBE_HOST=""
+	fi
+fi
+BACKEND_HEALTH_URL="http://${PROBE_HOST}:${BACKEND_PORT}/api/health"
+FRONTEND_ROOT_URL="http://${PROBE_HOST}:${FRONTEND_PORT}/"
+DASHBOARD_URL="http://${PROBE_HOST}:${FRONTEND_PORT}"
 DESKTOP_FILE="${XDG_DATA_HOME:-$HOME/.local/share}/applications/forven.desktop"
 CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
 AUTOSTART_UNIT="forven.service"
@@ -71,7 +81,7 @@ listener_pids() {
 
 # --- Probes -----------------------------------------------------------------
 
-http_ok() { curl -fsS -m 3 "$1" >/dev/null 2>&1; }
+http_ok() { [[ -n "$PROBE_HOST" ]] && curl -fsS --noproxy "*" -m 3 "$1" >/dev/null 2>&1; }
 
 proc_cwd() { readlink "/proc/$1/cwd" 2>/dev/null || true; }
 
@@ -109,28 +119,6 @@ supervisor_pids() {
 	done
 }
 
-# PIDs listening on a port that belong to this checkout (working directory
-# inside it). A foreign listener is reported, never stopped.
-owned_listeners() {
-	local port="$1" pid cwd
-	for pid in $(listener_pids "$port"); do
-		cwd="$(proc_cwd "$pid")"
-		if [[ "$cwd" == "$DIR" || "$cwd" == "$DIR/"* ]]; then
-			echo "$pid"
-		fi
-	done
-}
-
-foreign_listeners() {
-	local port="$1" pid cwd
-	for pid in $(listener_pids "$port"); do
-		cwd="$(proc_cwd "$pid")"
-		if [[ "$cwd" != "$DIR" && "$cwd" != "$DIR/"* ]]; then
-			echo "$pid"
-		fi
-	done
-}
-
 wait_for() {
 	local label="$1" seconds="$2"
 	shift 2
@@ -150,6 +138,29 @@ backend_down() { ! http_ok "$BACKEND_HEALTH_URL"; }
 frontend_up() { http_ok "$FRONTEND_ROOT_URL"; }
 no_supervisor() { [[ -z "$(supervisor_pids)" ]]; }
 request_taken() { [[ ! -f "$1" ]]; }
+
+# Removing a request only acknowledges receipt. A preparation failure may
+# keep the previous listener healthy while no replacement has started.
+wait_for_replacement() {
+	local port="$1" old="$2" url="$3" request="$4" timeout="$5" i pid current prior
+	for ((i = 0; i < timeout; i++)); do
+		if [[ -f "$request.failed" ]] || no_supervisor; then
+			warn "Restart did not complete. Check $SUPERVISOR_LOG before retrying."
+			return 1
+		fi
+		current="$(listener_pids "$port")"
+		prior=""
+		for pid in $current; do
+			if [[ " $old " == *" $pid "* ]]; then prior=1; break; fi
+		done
+		if [[ -n "$current" && -z "$prior" ]] && http_ok "$url"; then
+			return 0
+		fi
+		sleep 1
+	done
+	warn "No healthy replacement on port $port after ${timeout}s. Check $SUPERVISOR_LOG."
+	return 1
+}
 
 cmd_status() {
 	local sup backend frontend
@@ -203,9 +214,9 @@ cmd_start() {
 	fi
 	local port pids
 	for port in "$BACKEND_PORT" "$FRONTEND_PORT"; do
-		pids="$(foreign_listeners "$port" | tr '\n' ' ')"
+		pids="$(listener_pids "$port" | tr '\n' ' ')"
 		if [[ -n "$pids" ]]; then
-			warn "Port $port is used by a process outside this Forven folder (PID ${pids% }). Nothing was started."
+			warn "Port $port is already in use (PID ${pids% }). Nothing was started."
 			return 1
 		fi
 	done
@@ -236,40 +247,30 @@ cmd_start() {
 }
 
 cmd_stop() {
-	local pids pid port
+	local pids pid port grace="${FORVEN_STOP_GRACE_SECONDS:-45}"
+	[[ "$grace" =~ ^[1-9][0-9]*$ ]] || { warn "Choose a positive shutdown timeout."; return 1; }
 	pids="$(supervisor_pids)"
 	if [[ -n "$pids" ]]; then
 		info "Stopping the supervisor (PID $(echo $pids))..."
-		for pid in $pids; do kill -TERM "$pid" 2>/dev/null || true; done
-		wait_for "Supervisor exit" 30 no_supervisor || true
+		for pid in $pids; do
+			is_supervisor "$pid" && kill -TERM "$pid" 2>/dev/null || true
+		done
+		wait_for "Supervisor exit" "$((grace + 5))" no_supervisor || return 1
 	fi
-	# The supervisor stops its children on exit; the backend then needs a few
-	# seconds of graceful shutdown. Anything of ours still listening after the
-	# grace period is stopped directly.
-	local grace="${FORVEN_STOP_GRACE_SECONDS:-30}"
+	# Never target uvicorn workers individually. Their supervisor owns the
+	# graceful drain. A listener in this folder might not be a Forven service.
 	for port in "$BACKEND_PORT" "$FRONTEND_PORT"; do
-		pids="$(owned_listeners "$port")"
-		[[ -z "$pids" ]] && continue
-		for pid in $pids; do kill -TERM "$pid" 2>/dev/null || true; done
-		local waited=0
-		while ((waited < grace)) && [[ -n "$(owned_listeners "$port")" ]]; do
-			sleep 1
-			waited=$((waited + 1))
-		done
-		for pid in $(owned_listeners "$port"); do
-			warn "Force-stopping PID $pid on port $port"
-			kill -9 "$pid" 2>/dev/null || true
-		done
-	done
-	for port in "$BACKEND_PORT" "$FRONTEND_PORT"; do
-		pids="$(foreign_listeners "$port" | tr '\n' ' ')"
-		[[ -n "$pids" ]] && warn "Port $port is held by a process outside this Forven folder (PID ${pids% }); left alone."
+		pids="$(listener_pids "$port" | tr '\n' ' ')"
+		if [[ -n "$pids" ]]; then
+			warn "Port $port is still in use (PID ${pids% }). Verify the owner before restarting."
+			return 1
+		fi
 	done
 	info "Forven is stopped."
 }
 
 cmd_restart() {
-	cmd_stop
+	cmd_stop || return 1
 	cmd_start
 }
 
@@ -281,13 +282,16 @@ cmd_restart_backend() {
 		return 1
 	fi
 	mkdir -p "$TMP_DIR"
+	local prior
+	prior="$(listener_pids "$BACKEND_PORT" | tr '\n' ' ')"
+	rm -f "$BACKEND_REQUEST.failed" || return 1
 	echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) launcher restart-backend" >"$BACKEND_REQUEST"
 	info "Asked the supervisor to reload the backend..."
 	if ! wait_for "Supervisor picking up the request" 20 request_taken "$BACKEND_REQUEST"; then
 		rm -f "$BACKEND_REQUEST"
 		return 1
 	fi
-	wait_for "Backend health" 180 backend_up || return 1
+	wait_for_replacement "$BACKEND_PORT" "$prior" "$BACKEND_HEALTH_URL" "$BACKEND_REQUEST" 180 || return 1
 	info "Backend reloaded and healthy."
 }
 
@@ -297,6 +301,9 @@ cmd_restart_frontend() {
 		return 1
 	fi
 	mkdir -p "$TMP_DIR"
+	local prior
+	prior="$(listener_pids "$FRONTEND_PORT" | tr '\n' ' ')"
+	rm -f "$FRONTEND_REQUEST.failed" || return 1
 	echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) launcher restart-frontend" >"$FRONTEND_REQUEST"
 	info "Asked the supervisor to restart the dashboard..."
 	if ! wait_for "Supervisor picking up the request" 20 request_taken "$FRONTEND_REQUEST"; then
@@ -304,13 +311,16 @@ cmd_restart_frontend() {
 		warn "This supervisor is older than the launcher; use restart once to load the new one."
 		return 1
 	fi
-	wait_for "Dashboard" 120 frontend_up || return 1
+	wait_for_replacement "$FRONTEND_PORT" "$prior" "$FRONTEND_ROOT_URL" "$FRONTEND_REQUEST" 120 || return 1
 	info "Dashboard restarted: $DASHBOARD_URL"
 }
 
 cmd_open() {
+	[[ -n "$PROBE_HOST" ]] || { warn "Check the launcher address before opening the dashboard."; return 1; }
 	if command -v xdg-open >/dev/null 2>&1; then
 		xdg-open "$DASHBOARD_URL" >/dev/null 2>&1 &
+	elif [[ "$(uname -s)" == "Darwin" ]]; then
+		open "$DASHBOARD_URL" >/dev/null 2>&1 &
 	else
 		info "Open $DASHBOARD_URL in your browser."
 	fi
@@ -337,9 +347,11 @@ cmd_logs() {
 # desktops such as Ubuntu). A project venv does not see it, so try the system
 # interpreter first.
 gui_python() {
+	[[ -f "$DIR/scripts/launcher_gtk.py" && -r "$DIR/scripts/launcher_gtk.py" ]] || return 1
 	[[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] || return 1
 	local py
-	for py in ${FORVEN_GUI_PYTHON:-} /usr/bin/python3 python3; do
+	for py in "${FORVEN_GUI_PYTHON:-}" /usr/bin/python3 python3; do
+		[[ -n "$py" ]] || continue
 		command -v "$py" >/dev/null 2>&1 || continue
 		if "$py" -c 'import gi; gi.require_version("Gtk", "3.0"); from gi.repository import Gtk; raise SystemExit(0 if Gtk.init_check()[0] else 1)' >/dev/null 2>&1; then
 			echo "$py"
@@ -360,17 +372,18 @@ cmd_gui() {
 }
 
 cmd_install() {
-	mkdir -p "$(dirname "$DESKTOP_FILE")"
-	local icon="$DIR/packaging/linux/forven.svg" exec_line terminal
+	local icon="$DIR/packaging/linux/forven.svg" exec_line terminal entry
+	mkdir -p "$(dirname "$DESKTOP_FILE")" || return 1
 	if gui_python >/dev/null; then
 		exec_line="\"$DIR/launcher.sh\" gui"
 		terminal=false
 	else
-		# No GTK: the entry opens the terminal menu instead.
+		# The terminal menu also works in source archives without the GUI.
 		exec_line="\"$DIR/launcher.sh\" menu"
 		terminal=true
 	fi
-	cat >"$DESKTOP_FILE" <<EOF
+	entry="$(mktemp "$DESKTOP_FILE.XXXXXX")" || return 1
+	if ! cat >"$entry" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Forven
@@ -382,15 +395,22 @@ Terminal=$terminal
 StartupWMClass=forven
 Categories=Office;Finance;
 EOF
-	chmod +x "$DESKTOP_FILE" "$DIR/launcher.sh"
+	then
+		rm -f "$entry"
+		return 1
+	fi
+	if ! chmod +x "$entry" "$DIR/launcher.sh" || ! mv -f "$entry" "$DESKTOP_FILE"; then
+		rm -f "$entry"
+		return 1
+	fi
 	command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$(dirname "$DESKTOP_FILE")" >/dev/null 2>&1
 	info "Added Forven to your applications menu ($DESKTOP_FILE)."
-	[[ "$terminal" == "true" ]] && info "GTK for Python was not found, so it opens the terminal menu."
+	[[ "$terminal" == "true" ]] && info "The desktop window is unavailable, so it opens the terminal menu."
 	info "Search for \"Forven\" in your apps; right-click it to add it to the dock or favorites."
 }
 
 cmd_uninstall() {
-	rm -f "$DESKTOP_FILE"
+	rm -f "$DESKTOP_FILE" || return 1
 	info "Removed $DESKTOP_FILE"
 }
 

@@ -42,6 +42,8 @@ def test_packaged_frontend_clean_urls_and_dynamic_pages(tmp_path, monkeypatch) -
                 ("/live-trades?select=S00001", "desk"), ("/tasks/001", "app shell"),
                 ("/data/series/BTC-USDT/1h", "app shell"), ("/bot-factory/bot-1", "app shell"),
                 ("/integrations/mcp/test", "app shell"), ("/lab/strategy/S00001", "app shell"),
+                ("/brain/decisions/125", "app shell"), ("/brain/tasks/8", "app shell"),
+                ("/brain/tasks/9007199254740991", "app shell"),
             ]:
                 response = client.get(path)
                 assert response.status_code == 200, path
@@ -56,6 +58,10 @@ def test_packaged_frontend_clean_urls_and_dynamic_pages(tmp_path, monkeypatch) -
             assert client.head("/lab/strategy/S00001").content == b""
             for path in ("/api/missing", "/_app/missing.js", "/missing", "/lab/strategy/S1/extra"):
                 assert client.get(path, headers={"Accept": "text/html"}).status_code == 404
+            for path in ("/brain/decisions/9007199254740992", "/brain/other/1", "/brain/tasks/0", "/brain/tasks/-3", "/brain/decisions/1/extra",
+                         "/brain/tasks/test.js", "/brain/tasks/123%2F456", "/brain/decisions/123456789123456789"):
+                assert client.get(path, headers={"Accept": "text/html"}).status_code == 404
+            assert client.post("/brain/tasks/8").status_code == 405
             assert client.post("/lab/strategy/S00001").status_code == 405
         finally:
             client.close()

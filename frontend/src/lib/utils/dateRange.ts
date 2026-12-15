@@ -44,21 +44,22 @@ function formatInputDate(date: Date): string {
 
 function shiftMonths(anchor: Date, months: number): Date {
 	const shifted = new Date(anchor.getTime());
-	shifted.setUTCMonth(shifted.getUTCMonth() - months);
+	// Set day one first. Otherwise 31 March minus one month rolls into March.
+	shifted.setUTCMonth(shifted.getUTCMonth() - months, 1);
+	const lastDay = new Date(Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth() + 1, 0)).getUTCDate();
+	shifted.setUTCDate(Math.min(anchor.getUTCDate(), lastDay));
 	return shifted;
 }
 
 function shiftYears(anchor: Date, years: number): Date {
-	const shifted = new Date(anchor.getTime());
-	shifted.setUTCFullYear(shifted.getUTCFullYear() - years);
-	return shifted;
+	return shiftMonths(anchor, years * 12);
 }
 
 function parseInputDate(value: string | null | undefined): Date | null {
 	const normalized = String(value ?? '').trim();
 	if (!normalized) return null;
 	const parsed = new Date(`${normalized}T00:00:00Z`);
-	return Number.isNaN(parsed.getTime()) ? null : parsed;
+	return Number.isNaN(parsed.getTime()) || formatInputDate(parsed) !== normalized ? null : parsed;
 }
 
 function rangeMatches(left: string, right: string): boolean {
@@ -153,7 +154,7 @@ export function formatDateWindowSummary(
 ): string {
 	const start = parseInputDate(startDate);
 	const end = parseInputDate(endDate);
-	if (!start || !end) return 'Custom window';
+	if (!start || !end || start > end) return 'Custom window';
 
 	const diffDays = Math.max(0, Math.round((end.getTime() - start.getTime()) / 86400000));
 	if (diffDays >= 365 * 2) {
@@ -165,5 +166,5 @@ export function formatDateWindowSummary(
 	if (diffDays >= 14) {
 		return `${Math.max(1, Math.round(diffDays / 7))} weeks`;
 	}
-	return `${Math.max(1, diffDays)} days`;
+	return diffDays <= 1 ? '1 day' : `${diffDays} days`;
 }

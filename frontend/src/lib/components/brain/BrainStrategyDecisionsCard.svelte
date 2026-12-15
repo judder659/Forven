@@ -73,14 +73,29 @@
 	const CHIP = 'rounded border px-1.5 py-px font-plex-cond text-[10.5px] font-medium uppercase tracking-[0.06em]';
 
 	function outcomeClass(outcome: BrainDecisionOutcome | null): string {
-		if (outcome === 'success') return `${CHIP} border-[#3cc48f]/40 bg-[#3cc48f]/10 text-[#3cc48f]`;
-		if (outcome === 'failure') return `${CHIP} border-[#e5574f]/40 bg-[#e5574f]/10 text-[#f2956f]`;
-		if (outcome === 'mixed') return `${CHIP} border-[#e7b24a]/40 bg-[#e7b24a]/10 text-[#e7b24a]`;
+		const norm = (outcome ?? '').toLowerCase();
+		if (norm === 'success') return `${CHIP} border-[#3cc48f]/40 bg-[#3cc48f]/10 text-[#3cc48f]`;
+		if (norm === 'failure' || norm === 'failed' || norm === 'timed_out')
+			return `${CHIP} border-[#e5574f]/40 bg-[#e5574f]/10 text-[#f2956f]`;
+		if (norm === 'mixed' || norm === 'retried')
+			return `${CHIP} border-[#e7b24a]/40 bg-[#e7b24a]/10 text-[#e7b24a]`;
+		if (norm === 'no_action') return `${CHIP} border-sc-line bg-transparent text-sc-ink3`;
 		return `${CHIP} border-sc-line2 bg-sc-raise text-sc-ink2`;
 	}
 
-	function outcomeLabel(outcome: BrainDecisionOutcome | null): string {
-		return outcome ?? 'pending';
+	function rowOutcome(row: BrainDecisionRow): string {
+		return row.outcome_display ?? row.outcome_observed ?? 'pending';
+	}
+
+	function outcomeLabel(outcome: string): string {
+		return outcome.replace('_', ' ');
+	}
+
+	function rowDeepLink(row: BrainDecisionRow): string {
+		const base = strategyId
+			? `/brain?tab=decisions&d_strategy=${encodeURIComponent(strategyId)}`
+			: '/brain?tab=decisions';
+		return `${base}&d_id=${row.id}`;
 	}
 
 	function formatTimestamp(value: string | null | undefined): string {
@@ -110,11 +125,11 @@
 			{#each items as row (row.id)}
 				<li class="flex flex-col gap-1.5 rounded-md border border-sc-line bg-sc-panel2 px-2.5 py-2">
 					<div class="flex flex-wrap items-center gap-2 text-[11.5px]">
-						{#if row.cycle_id}
-							<span class="break-all font-plex-mono text-sc-ink2" title="cycle_id">cycle {row.cycle_id}</span>
-						{/if}
-						<span class={outcomeClass(row.outcome_observed)}>
-							{outcomeLabel(row.outcome_observed)}
+						<a class="break-all font-plex-mono text-sc-ink2 transition-colors hover:text-sc-ink hover:underline" href={rowDeepLink(row)} title="Inspect decision">
+							{row.cycle_id ? `cycle ${row.cycle_id}` : `decision #${row.id}`}
+						</a>
+						<span class={outcomeClass(rowOutcome(row))}>
+							{outcomeLabel(rowOutcome(row))}
 						</span>
 						<span class="ml-auto text-sc-ink3">{formatTimestamp(row.created_at)}</span>
 					</div>

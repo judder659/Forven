@@ -89,15 +89,16 @@ def _get_env(name: str, default: str = "") -> str:
 
 def _target_remote() -> str:
     value = _get_env("FORVEN_UPDATE_REMOTE", "origin")
-    if not _GIT_REMOTE_RE.match(value):
-        raise RuntimeError(f"Invalid FORVEN_UPDATE_REMOTE: {value!r}")
+    if not _GIT_REMOTE_RE.fullmatch(value) or value.startswith(("-", ".")) or ".." in value or value.endswith((".", ".lock")):
+        raise RuntimeError("Invalid FORVEN_UPDATE_REMOTE. Set it to a configured Git remote such as origin.")
     return value
 
 
 def _target_branch() -> str:
     value = _get_env("FORVEN_UPDATE_BRANCH", "main")
-    if not _GIT_REF_RE.match(value):
-        raise RuntimeError(f"Invalid FORVEN_UPDATE_BRANCH: {value!r}")
+    if (not _GIT_REF_RE.fullmatch(value) or value.startswith("-") or ".." in value
+            or any(not part or part.startswith(".") or part.endswith((".", ".lock")) for part in value.split("/"))):
+        raise RuntimeError("Invalid FORVEN_UPDATE_BRANCH. Choose a branch name such as main.")
     return value
 
 
@@ -118,14 +119,18 @@ def _git(*args: str, timeout: int = _GIT_TIMEOUT_S, check: bool = True) -> subpr
             shell=False,
             timeout=timeout,
             creationflags=_GIT_CREATION_FLAGS,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
         )
     except FileNotFoundError as exc:  # git not installed / not on PATH
         raise RuntimeError("git executable not found on PATH") from exc
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(f"git {args[0] if args else ''} timed out after {timeout}s") from exc
+    except OSError as exc:
+        raise RuntimeError("Could not run Git. Check the installation and file permissions.") from exc
     if check and proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()
-        raise RuntimeError(f"git {' '.join(args)} failed ({proc.returncode}): {detail[:500]}")
+        # Git diagnostics can echo authenticated remote URLs and private paths.
+        action = "Check for conflicting local files before retrying." if args[0] == "merge" else "Check the repository and retry."
+        raise RuntimeError(f"git {args[0]} failed ({proc.returncode}). {action}")
     return proc
 
 
@@ -160,13 +165,9 @@ def capture_update_runtime() -> dict[str, str | None]:
         sha = _git_out("rev-parse", "--verify", "HEAD", timeout=2)
         if re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", sha):
             runtime["boot_sha"] = sha
-            versions = []
-            for tag in _git_out("tag", "--points-at", sha, timeout=2).splitlines():
-                match = _RELEASE_TAG_RE.fullmatch(tag)
-                if match:
-                    versions.append((tuple(int(n) for n in match.groups()), tag[1:]))
-            if versions:
-                runtime["version"] = max(versions)[1]
+            runtime["version"] = next(
+                (tag["version"] for tag in _release_tags(timeout=2) if tag["sha"] == sha), None,
+            )
     except (OSError, RuntimeError, ValueError):
         # Keep the API available, but never guess a missing commit or release.
         log.warning("Could not verify the running backend revision at startup")
@@ -183,6 +184,20 @@ def restart_sentinel_path() -> Path:
     return _repo_root() / ".tmp" / "restart.request"
 
 
+def _write_local_state(path: Path, payload: str) -> None:
+    """The launcher and parallel requests must never see partial state."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    draft = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with draft.open("x", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(draft, path)
+    finally:
+        draft.unlink(missing_ok=True)
+
+
 def write_restart_sentinel(reason: str) -> str:
     """Drop a restart-request file the ``start_all`` supervisors poll for.
 
@@ -193,9 +208,8 @@ def write_restart_sentinel(reason: str) -> str:
     it on the freshly pulled code.
     """
     path = restart_sentinel_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).isoformat()
-    path.write_text(f"{stamp} {reason}".strip() + "\n", encoding="utf-8")
+    _write_local_state(path, f"{stamp} {reason}".strip() + "\n")
     return str(path)
 
 
@@ -229,9 +243,7 @@ def set_channel(channel: str) -> dict[str, Any]:
     value = str(channel or "").strip().lower()
     if value not in CHANNELS:
         raise ValueError(f"Unknown update channel {channel!r}; expected one of {', '.join(CHANNELS)}.")
-    path = _channel_file()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"channel": value}) + "\n", encoding="utf-8")
+    _write_local_state(_channel_file(), json.dumps({"channel": value}) + "\n")
     return get_channel()
 
 
@@ -303,28 +315,31 @@ def parse_release_notes(message: str) -> dict[str, Any]:
     }
 
 
-def _release_tags() -> list[dict[str, Any]]:
-    """All ``vX.Y.Z`` tags, newest version first, with their commit and date."""
+def _release_tags(*, timeout: int = _GIT_TIMEOUT_S, merged: str = "") -> list[dict[str, Any]]:
+    """Only annotated vX.Y.Z tags pointing to commits can identify a release."""
     out = _git_out(
         "for-each-ref",
+        *([f"--merged={merged}"] if merged else []),
         "refs/tags",
-        "--format=%(refname:short)|%(objectname)|%(*objectname)|%(creatordate:iso-strict)",
+        "--format=%(refname:strip=2)|%(objecttype)|%(*objecttype)|%(*objectname)|%(creatordate:iso-strict)|%(objectname)",
+        timeout=timeout,
     )
     tags: list[dict[str, Any]] = []
     for row in out.splitlines():
         parts = row.split("|")
-        if len(parts) != 4:
+        if len(parts) != 6:
             continue
-        name, obj, peeled, date = parts
+        name, kind, target_kind, peeled, date, annotation = parts
         match = _RELEASE_TAG_RE.match(name)
-        if not match:
+        if not match or kind != "tag" or target_kind != "commit":
             continue
         tags.append(
             {
                 "tag": name,
+                "annotation": annotation,
                 "version": name[1:],
                 "key": tuple(int(n) for n in match.groups()),
-                "sha": peeled or obj,
+                "sha": peeled,
                 "date": date,
             }
         )
@@ -333,7 +348,8 @@ def _release_tags() -> list[dict[str, Any]]:
 
 
 def _release_details(tag: dict[str, Any]) -> dict[str, Any]:
-    message = _git_out("tag", "-l", "--format=%(contents)", tag["tag"])
+    # Read the exact annotation we compared, even if another fetch moves a ref.
+    message = _git_out("cat-file", "tag", tag["annotation"]).partition("\n\n")[2]
     notes = parse_release_notes(message)
     return {
         "version": tag["version"],
@@ -345,6 +361,37 @@ def _release_details(tag: dict[str, Any]) -> dict[str, Any]:
         "urgent": notes["urgent"],
         "sections": notes["sections"],
     }
+
+
+def _advertised_tags(remote: str) -> dict[str, str]:
+    """Remote annotation IDs from the last successful atomic fetch."""
+    prefix = f"refs/forven/updates/{remote}/"
+    refs = _git_out("for-each-ref", "--format=%(refname)|%(objectname)", prefix)
+    advertised = {}
+    for row in refs.splitlines():
+        name, _, annotation = row.partition("|")
+        if name.startswith(prefix):
+            advertised[name.removeprefix(prefix)] = annotation
+    return advertised
+
+
+def _verified_tag(remote: str, release: dict[str, Any]) -> bool:
+    """Require the local annotation and commit to match the fetched tag.
+
+    Being on the remote branch alone is insufficient. A local tag could point
+    to any unreleased commit on that branch. Compare the tag objects too so
+    the notes and urgent flag match what the remote advertised.
+    """
+    tag = release["tag"]
+    cached = f"refs/forven/updates/{remote}/{tag}"
+    try:
+        return (
+            _git_out("rev-parse", "--verify", cached + "^{tag}") ==
+            _git_out("rev-parse", "--verify", f"refs/tags/{tag}^{{tag}}")
+            and _git_out("rev-parse", "--verify", cached + "^{commit}") == release["sha"]
+        )
+    except RuntimeError:
+        return False
 
 
 def _current_version(current_sha: str, tags: list[dict[str, Any]]) -> tuple[str, int]:
@@ -389,27 +436,38 @@ def check_for_update(*, fetch: bool = True) -> dict[str, Any]:
 
     if not _is_git_checkout():
         return _unsupported(
-            "Not a git checkout — install was not cloned from the repo, so it can't self-update.",
+            "This installation uses packaged files. Follow the upgrade guide to install a newer release.",
             package_version,
             channel,
         )
 
-    remote = _target_remote()
-    branch = _target_branch()
-    remote_ref = f"{remote}/{branch}"
+    try:
+        remote = _target_remote()
+        branch = _target_branch()
+    except RuntimeError as exc:
+        return _unsupported(str(exc), package_version, channel)
+    remote_ref = f"refs/remotes/{remote}/{branch}"
 
     fetch_error = ""
     if fetch:
         try:
-            _git("fetch", "--quiet", "--tags", remote, branch, timeout=_FETCH_TIMEOUT_S)
-        except RuntimeError as exc:
-            # Offline / transient remote failure: still report local state so the
-            # UI can show "couldn't reach the update server" rather than a hard error.
-            fetch_error = str(exc)
-            log.info("self-update fetch failed: %s", fetch_error)
+            # Keep a remote-specific copy of advertised release annotations.
+            # Pruning is limited to the explicit tracking refspecs. Do not
+            # prune local tags, overwrite conflicting tags or use partial refs.
+            _git(
+                "fetch", "--quiet", "--atomic", "--tags", "--prune", "--no-prune-tags",
+                "--refmap=", remote, f"+refs/heads/{branch}:{remote_ref}",
+                f"refs/tags/v*:refs/forven/updates/{remote}/v*", timeout=_FETCH_TIMEOUT_S,
+            )
+        except RuntimeError:
+            fetch_error = "Could not verify updates. Check your connection and Git remote, then retry."
+            log.info("self-update fetch failed")
 
     base: dict[str, Any] = {
         "supported": True,
+        "package_version": package_version,
+        "fetch_failed": bool(fetch_error),
+        "cached": not fetch or bool(fetch_error),
         "install_id": _install_id(),
         "channel": channel["channel"],
         "channel_locked": channel["locked"],
@@ -429,11 +487,11 @@ def check_for_update(*, fetch: bool = True) -> dict[str, Any]:
         remote_known = _git("rev-parse", "--verify", "--quiet", remote_ref, check=False).returncode == 0
 
         # Releases must live on the tracked branch; a stray tag elsewhere is ignored.
-        tags = _release_tags()
-        if remote_known:
-            tags = [tag for tag in tags if _is_ancestor(tag["sha"], remote_ref)]
-        current_version, commits_past_release = _current_version(current_sha, tags)
-        releases = [_release_details(tag) for tag in tags[:_HISTORY_LIMIT]]
+        tags = _release_tags(merged=remote_ref) if remote_known else []
+        advertised = _advertised_tags(remote)
+        verified = [tag for tag in tags if advertised.get(tag["tag"]) == tag["annotation"]]
+        current_version, commits_past_release = _current_version(current_sha, verified)
+        releases = [_release_details(tag) for tag in verified[:_HISTORY_LIMIT]]
     except RuntimeError as exc:
         return {**base, "reason": str(exc), "current_version": package_version}
 
@@ -455,6 +513,13 @@ def check_for_update(*, fetch: bool = True) -> dict[str, Any]:
     if not remote_known:
         return {**base, "reason": fetch_error or f"Remote ref {remote_ref} is unknown locally."}
 
+    if channel["channel"] == "stable" and tags and tags[0] not in verified:
+        reason = fetch_error or (
+            "Could not verify the newest local release tag. Check for updates again. "
+            "If this persists, review the remote and local tags before installing."
+        )
+        return {**base, "blocked_reason": reason, "reason": reason}
+
     try:
         if channel["channel"] == "stable":
             target = _stable_target(current_sha, releases)
@@ -467,8 +532,8 @@ def check_for_update(*, fetch: bool = True) -> dict[str, Any]:
 
     # We only ever fast-forward. Spell out why an available update can't be
     # applied so the UI can tell the operator what to fix.
-    blocked_reason = ""
-    if update_available:
+    blocked_reason = fetch_error
+    if update_available and not blocked_reason:
         if current_branch != branch:
             blocked_reason = (
                 f"You're on branch '{current_branch}', but the updater tracks '{branch}'. "
@@ -477,7 +542,7 @@ def check_for_update(*, fetch: bool = True) -> dict[str, Any]:
         elif target["ahead"] > 0:
             blocked_reason = (
                 f"This copy has {target['ahead']} local commit(s) the update doesn't have, so it can't "
-                "fast-forward. Push or reset those commits first."
+                "fast-forward. Back up your work and reconcile the branches before retrying."
             )
         elif dirty:
             blocked_reason = "This copy has uncommitted changes. Commit or stash them, then update."
@@ -597,6 +662,8 @@ def apply_update(*, fetch: bool = True, expected: dict[str, str | None] | None =
 
         if not status.get("supported"):
             return {"status": "unsupported", "restart_pending": False, "reason": status.get("reason", "")}
+        if status.get("fetch_failed") or status.get("blocked_reason"):
+            return {"status": "blocked", "restart_pending": False, "reason": status.get("blocked_reason") or status["reason"]}
         if expected is not None:
             # Compare under the apply lock. Never pass caller-supplied refs
             # or revisions to Git, even when they match the reviewed offer.
@@ -619,16 +686,43 @@ def apply_update(*, fetch: bool = True, expected: dict[str, str | None] | None =
 
         from_sha = status.get("current_sha", "")
         target_sha = status["target_sha"]
-        if expected is not None and _git_out("rev-parse", "HEAD") != from_sha:
+        remote = status["target_remote"]
+        remote_ref = f"refs/remotes/{remote}/{status['target_branch']}"
+        if status["channel"] == "stable":
+            verified = _verified_tag(remote, status["latest_release"]) and _is_ancestor(target_sha, remote_ref)
+        else:
+            verified = _git_out("rev-parse", "--verify", remote_ref) == target_sha
+        if not verified:
+            return {"status": "blocked", "restart_pending": False, "reason": "Update verification changed. Check again."}
+        if (_git_out("rev-parse", "HEAD") != from_sha
+                or _git_out("rev-parse", "--abbrev-ref", "HEAD") != status["target_branch"]
+                or _git_out("status", "--porcelain", "--untracked-files=no")):
             return {"status": "blocked", "restart_pending": False, "reason": "The checkout changed. Check again."}
 
         log.info("self-update (%s): git merge --ff-only %s", status["channel"], target_sha[:9])
-        merge = _git("merge", "--ff-only", target_sha, timeout=_FETCH_TIMEOUT_S)
+        _git("merge", "--ff-only", target_sha, timeout=_FETCH_TIMEOUT_S)
         to_sha = _git_out("rev-parse", "HEAD")
+        if to_sha != target_sha:
+            return {
+                "status": "failed", "restart_pending": False,
+                "reason": "The checkout does not match the reviewed update. Inspect the installation before restarting.",
+            }
 
         restart_pending = from_sha != to_sha
         if restart_pending:
-            write_restart_sentinel(f"self-update {from_sha[:9]}->{to_sha[:9]}")
+            try:
+                write_restart_sentinel(f"self-update {from_sha[:9]}->{to_sha[:9]}")
+            except OSError:
+                return {
+                    "status": "failed",
+                    "restart_pending": False,
+                    "from_sha": from_sha,
+                    "to_sha": to_sha,
+                    "reason": (
+                        "The update was installed but the launcher could not be notified. "
+                        "Check write permissions for .tmp and restart Forven manually."
+                    ),
+                }
 
         log.info("self-update applied: %s -> %s", from_sha[:9], to_sha[:9])
         return {
@@ -641,7 +735,6 @@ def apply_update(*, fetch: bool = True, expected: dict[str, str | None] | None =
             "to_sha": to_sha,
             "from_sha_short": from_sha[:9],
             "to_sha_short": to_sha[:9],
-            "pull_output": (merge.stdout or merge.stderr or "").strip()[:2000],
         }
     finally:
         _APPLY_LOCK.release()

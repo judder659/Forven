@@ -1,12 +1,18 @@
 """Agent team manager — create, edit, delete, and inspect agents."""
 
+import json
 import logging
+import re
+import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
 from forven.config import LEGACY_WORKSPACE_DIR, WORKSPACE_DIR
 from forven.ai import normalize_provider_and_model
-from forven.db import get_db, init_db, get_agents, normalize_agent_visibility
+from forven.db import agent_is_retired, ensure_db_initialized, get_agents, get_db, get_db_immediate, normalize_agent_visibility
+from forven.roster import (
+    DEPRECATED_AGENT_IDS, LEGACY_AGENT_ALIASES, LIVE_AGENTS, RETIRED_OWNER_SUCCESSORS, retired_builtin_identity,
+)
 from forven.workspace import read_workspace, write_workspace
 
 log = logging.getLogger("forven.agents.manager")
@@ -116,6 +122,128 @@ def ensure_agent_identity_files(
     return written
 
 
+class RetiredAgent(ValueError):
+    """An old agent identity cannot be made active by changing its metadata."""
+
+
+def _retire_builtin_agents(conn: sqlite3.Connection, now: str) -> list[str]:
+    """Keep old tasks, credentials and documents. Cancel only unfinished work."""
+    retired: list[str] = []
+    for agent_id in sorted(DEPRECATED_AGENT_IDS):
+        builtin = agent_is_retired(conn, agent_id)
+        if not builtin and agent_id != "execution-trader":
+            continue
+        disabled = moved = 0
+        if builtin:
+            disabled = conn.execute(
+                "UPDATE agents SET enabled=0 WHERE id=? AND enabled<>0", (agent_id,),
+            ).rowcount
+            moved = conn.execute(
+                "UPDATE strategies SET owner=? WHERE owner=?",
+                (RETIRED_OWNER_SUCCESSORS.get(agent_id, "brain"), agent_id),
+            ).rowcount
+
+        tasks = conn.execute(
+            """SELECT id, status, completed_at, error IS NULL AS missing_error FROM agent_tasks
+               WHERE agent_id=? AND status IN ('pending','running','interrupted','paused_manual','queued')
+                 AND (? OR LOWER(TRIM(type))='execution')""",
+            (agent_id, int(builtin)),
+        ).fetchall()
+        if not (disabled or moved or tasks):
+            continue
+        reason = (
+            "Agent retired. Reconcile any pending orders in Live Trades before reassigning research."
+            if agent_id == "execution-trader" else "Agent retired. Review this task and choose an active agent."
+        )
+        for task in tasks:
+            # Store only transition metadata in the audit. Original task
+            # content, errors, checkpoints, retry dates and approvals stay put.
+            conn.execute(
+                """INSERT INTO task_audit_log (task_id, agent_id, tool_name, input_json, output_summary, created_at)
+                   VALUES (?, ?, 'retire_agent_task', ?, ?, ?)""",
+                (f"T{task['id']:05d}", agent_id, json.dumps({
+                    "previous_status": task["status"], "previous_completed_at": task["completed_at"],
+                    "error_added": bool(task["missing_error"]),
+                }), reason, now),
+            )
+            conn.execute(
+                """UPDATE agent_tasks SET status='cancelled', completed_at=COALESCE(completed_at,?),
+                   error=COALESCE(error,?) WHERE id=?""",
+                (now, reason, task["id"]),
+            )
+        conn.execute(
+            "INSERT INTO activity_log (level,source,message,data) VALUES ('info','agents',?,?)",
+            (reason, json.dumps({"agent_id": agent_id, "disabled": disabled,
+                                 "tasks_cancelled": len(tasks), "owners_moved": moved})),
+        )
+        retired.append(agent_id)
+    return retired
+
+
+def seed_builtin_agent_rows(defaults: list[dict]) -> tuple[set[str], list[str]]:
+    """Refresh only the reviewed mandates and return the IDs present at the start.
+
+    Prepare model defaults before taking SQLite's writer lock. The API workers
+    and gateway can then serialize the roster change in one short transaction,
+    independently of document creation or model setup.
+    """
+    now = datetime.now(timezone.utc).isoformat()
+    rows = [
+        (
+            item["agent_id"], item["name"], item["role"],
+            *normalize_provider_and_model(item["model"], item.get("model_id")),
+            normalize_agent_visibility(item.get("visibility")), item["instructions"], now, now,
+        )
+        for item in defaults
+    ]
+    with get_db_immediate() as conn:
+        existing = {row["id"] for row in conn.execute("SELECT id FROM agents")}
+        conn.executemany(
+            """INSERT INTO agents
+                   (id, name, role, model, model_id, visibility, instructions, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(id) DO UPDATE SET
+                   role = excluded.role, instructions = excluded.instructions, updated_at = excluded.updated_at
+               WHERE agents.role IS NOT excluded.role OR agents.instructions IS NOT excluded.instructions""",
+            rows,
+        )
+        retired = _retire_builtin_agents(conn, now)
+    return existing, retired
+
+
+RESERVED_AGENT_IDS = frozenset(LIVE_AGENTS) | DEPRECATED_AGENT_IDS | frozenset(LEGACY_AGENT_ALIASES)
+
+
+class AgentIdentityError(ValueError):
+    """A new identity cannot safely own this ID or its workspace."""
+
+
+def _validate_new_workspace(agent_id: str) -> None:
+    # Check both locations before inserting a row. A linked ROLE.md can
+    # supersede the database instructions, including on a secondary root.
+    if (
+        not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", agent_id)
+        or re.fullmatch(r"con|prn|aux|nul|com[1-9]|lpt[1-9]", agent_id, re.IGNORECASE)
+    ):
+        raise AgentIdentityError("Choose a portable agent ID using letters, numbers, underscores or hyphens.")
+    try:
+        for workspace in {WORKSPACE_DIR, LEGACY_WORKSPACE_DIR}:
+            if not workspace:
+                continue
+            root = workspace.resolve() / "agents" / agent_id
+            for part in (root.parent, root, root / "memory", root / "outputs"):
+                if part.resolve() != part or (part.exists() and not part.is_dir()):
+                    raise OSError
+            for name in ("ROLE.md", "SOUL.md", "AGENTS.md"):
+                doc = root / name
+                if doc.is_symlink() or (doc.exists() and not doc.is_file()):
+                    raise OSError
+    except (OSError, RuntimeError):
+        raise AgentIdentityError(
+            "The agent workspace is linked or unavailable. Check its files or choose a different agent ID."
+        ) from None
+
+
 def create_agent(
     agent_id: str,
     name: str,
@@ -128,16 +256,19 @@ def create_agent(
     instructions: str | None = None,
 ) -> dict:
     """Create a new agent."""
-    init_db()
+    _validate_new_workspace(agent_id)
+    ensure_db_initialized()
     now = datetime.now(timezone.utc).isoformat()
     normalized_model, normalized_model_id = normalize_provider_and_model(model, model_id)
     normalized_visibility = normalize_agent_visibility(visibility)
 
-    with get_db() as conn:
+    with get_db_immediate() as conn:
+        if conn.execute("SELECT 1 FROM agents WHERE id = ? COLLATE NOCASE", (agent_id,)).fetchone():
+            raise AgentIdentityError("This agent ID is already in use. Choose a different ID.")
         conn.execute(
             """INSERT INTO agents
             (id, name, role, model, model_id, schedule_type, schedule_expr, enabled, visibility, instructions, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)""",
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 agent_id,
                 name,
@@ -146,6 +277,7 @@ def create_agent(
                 normalized_model_id,
                 schedule_type,
                 schedule_expr,
+                int(not retired_builtin_identity(agent_id, name, role)),
                 normalized_visibility,
                 instructions,
                 now,
@@ -179,8 +311,19 @@ def _has_role_md(agent_id: str) -> bool:
     return False
 
 
-def update_agent(agent_id: str, **kwargs):
-    """Update agent fields."""
+class RetiredAgentToken(ValueError):
+    """Per-agent tokens were stored but never consumed by the gateway."""
+
+
+def agent_without_token(row: dict) -> dict:
+    """Return the saved-state flag even when the DB layer already stripped the token."""
+    agent = dict(row)
+    agent["has_discord_token"] = bool(agent.pop("discord_token", agent.get("has_discord_token")))
+    return agent
+
+
+def update_agent(agent_id: str, **kwargs: object) -> bool:
+    """Update agent fields and report whether the requested row was found."""
     allowed = {
         "name",
         "role",
@@ -191,12 +334,16 @@ def update_agent(agent_id: str, **kwargs):
         "enabled",
         "visibility",
         "instructions",
-        "discord_token",
     }
+    if kwargs.get("discord_token") not in (None, ""):
+        raise RetiredAgentToken("Agents use the shared Discord bot. Configure it in Settings → Notifications.")
     updates = {k: v for k, v in kwargs.items() if k in allowed and v is not None}
+    # Enabling, renaming or resaving an agent must leave legacy credentials intact.
+    if kwargs.get("clear_discord_token") is True:
+        updates["discord_token"] = None
 
     if not updates:
-        return
+        return False
 
     requested_model = updates.get("model")
     requested_model_id = updates.get("model_id")
@@ -218,13 +365,17 @@ def update_agent(agent_id: str, **kwargs):
     set_clause = ", ".join(f"{k} = ?" for k in updates)
     values = list(updates.values()) + [agent_id]
 
-    with get_db() as conn:
-        conn.execute(f"UPDATE agents SET {set_clause} WHERE id = ?", values)
+    with get_db_immediate() as conn:
+        if (updates.get("enabled") or "role" in updates or "name" in updates) and agent_is_retired(conn, agent_id):
+            raise RetiredAgent("This agent is retired. Create a new developer in Agents to take over research.")
+        if conn.execute(f"UPDATE agents SET {set_clause} WHERE id = ?", values).rowcount != 1:
+            return False
 
     log.info("Updated agent %s: %s", agent_id, list(updates.keys()))
+    return True
 
 
-def delete_agent(agent_id: str):
+def delete_agent(agent_id: str) -> None:
     """Delete an agent (keeps workspace files).
 
     Reassigns any strategies the agent owned to the Brain so no strategy is left
@@ -232,7 +383,14 @@ def delete_agent(agent_id: str):
     stage). The agent's own tasks are removed with it.
     """
     normalized = str(agent_id or "").strip()
-    with get_db() as conn:
+    with get_db_immediate() as conn:
+        if agent_is_retired(conn, normalized) or (
+            normalized.lower() == "execution-trader" and conn.execute(
+                "SELECT 1 FROM agent_tasks WHERE agent_id=? AND LOWER(TRIM(type))='execution' LIMIT 1",
+                (normalized,),
+            ).fetchone()
+        ):
+            raise RetiredAgent("Keep this agent disabled to preserve historical tasks and order records.")
         if normalized and normalized != "brain":
             conn.execute(
                 "UPDATE strategies SET owner = 'brain' WHERE owner = ?",
@@ -249,7 +407,7 @@ def inspect_agent(agent_id: str) -> dict:
         row = conn.execute("SELECT * FROM agents WHERE id = ?", (agent_id,)).fetchone()
         if not row:
             return {"error": f"Agent not found: {agent_id}"}
-        agent = dict(row)
+        agent = agent_without_token(dict(row))
 
         # Recent tasks
         tasks = conn.execute(

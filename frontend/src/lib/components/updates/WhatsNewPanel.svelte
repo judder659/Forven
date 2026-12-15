@@ -2,6 +2,9 @@
 	import { fade, fly } from 'svelte/transition';
 	import {
 		updateStatus,
+		updateError,
+		updateChecking,
+		refreshUpdateStatus,
 		updatePanelOpen,
 		updateProgress,
 		updateBusy,
@@ -37,13 +40,16 @@
 	$: heading = (() => {
 		if ($updateProgress?.failed) return $updateProgress.step === 2 ? 'Restart unverified' : 'Update stopped';
 		if (!status) return "What's new";
+		if ($updateError || status.fetch_failed || !status.supported) return 'Update check unavailable';
+		if (status.cached) return 'Cached update details';
 		if (available && status.target_version) return `Forven ${status.target_version}`;
 		if (available) return `${status.behind ?? 0} new change${status.behind === 1 ? '' : 's'}`;
-		return "You're up to date";
+		return status.reason ? 'Release information' : "You're up to date";
 	})();
 	$: subheading = (() => {
 		if (!status || $updateProgress?.failed) return '';
-		const current = `You're on ${status.current_version || 'an unknown version'}`;
+		const version = (status.commits_past_release && status.package_version) || status.current_version;
+		const current = `You're on ${version || 'an unknown version'}`;
 		if (available && pendingReleases[0]) return `Released ${formatDate(pendingReleases[0].date)} · ${current}`;
 		if (available) return `Latest channel · ${current}`;
 		return current;
@@ -156,6 +162,10 @@
 			{#if $updateProgress?.failed}
 				<button type="button" class="terminal-button" on:click={close}>Close</button>
 				<button type="button" class="terminal-button-primary" on:click={() => runUpdate()}>Retry</button>
+			{:else if ($updateError || status?.fetch_failed) && !$updateProgress}
+				<button type="button" class="terminal-button-primary" disabled={$updateChecking} on:click={() => refreshUpdateStatus(true, true)}>
+					{$updateChecking ? 'Checking…' : 'Check again'}
+				</button>
 			{:else if available && !$updateProgress}
 				{#if !status?.urgent}
 					<button type="button" class="terminal-button" on:click={snoozeUpdate}>Remind me tomorrow</button>

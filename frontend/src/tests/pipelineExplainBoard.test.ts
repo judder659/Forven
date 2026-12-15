@@ -3,6 +3,7 @@ import { mount, tick, unmount } from 'svelte';
 
 const lifecycleMocks = vi.hoisted(() => ({
 	explainPipeline: vi.fn(),
+	getPipelineInventory: vi.fn(),
 }));
 
 const realtimeMocks = vi.hoisted(() => ({
@@ -13,6 +14,7 @@ vi.mock('$lib/api/lifecycle', () => lifecycleMocks);
 vi.mock('$lib/utils/realtime', () => realtimeMocks);
 
 import PipelineExplainBoard from '../lib/components/lifecycle/PipelineExplainBoard.svelte';
+import PipelineQueue from '../lib/components/lifecycle/PipelineQueue.svelte';
 
 type MountedComponent = ReturnType<typeof mount>;
 
@@ -202,6 +204,63 @@ describe('PipelineExplainBoard', () => {
 		expect(detail?.textContent).toContain('STALE');
 		expect(detail?.textContent).toContain('Last backtest 9d ago');
 		expect(detail?.textContent).toContain('Last rejection at the gauntlet gate 1d ago');
+	});
+
+	it('distinguishes incomplete cached cards from the complete queue and shows gate comparisons', async () => {
+		const payload = fleetPayload();
+		payload.strategies[0].status = 'queued';
+		Object.assign(payload.strategies[0], {
+			comparisons: [
+				{ metric: 'trades', label: 'Matching trades', current: 3, threshold: 5, unit: 'trades', direction: 'gte', passed: false },
+				{ metric: 'dsr', label: 'Deflated Sharpe', current: null, threshold: 0.9, unit: '', direction: 'gt', passed: null, advisory: true },
+			],
+		});
+		Object.assign(payload.counts, { shown: 2, total: 30, by_pipeline_stage: { gauntlet: 29, paper: 1 } });
+		lifecycleMocks.explainPipeline.mockResolvedValue({ ...payload, truncated: true, cache: { age_seconds: 150, stale: true, refreshing: true } });
+		app = mount(PipelineExplainBoard, { target });
+		await flush();
+		expect(target.textContent).toContain('2 reports of 30 active');
+		expect(target.querySelector('[data-testid="explain-column-gauntlet"]')?.textContent).toContain('1 of 29');
+		expect(target.querySelector('[data-testid="explain-stale"]')?.textContent).toContain('refreshing');
+		expect(target.querySelector('[data-testid="explain-status-S1"]')?.textContent).toContain('QUEUED');
+		target.querySelector<HTMLButtonElement>('[data-testid="explain-toggle-S1"]')?.click();
+		await flush();
+		const measurements = target.querySelector('[data-testid="gate-measurements"]')?.textContent;
+		expect(measurements).toContain('3 trades');
+		expect(measurements).toContain('≥ 5 trades');
+		expect(measurements).toContain('Unmeasured');
+		expect(measurements).toContain('Advisory');
+	});
+
+	it('offers a manual first step and avoids a second fetch for shared data', async () => {
+		const payload = { ...fleetPayload(), strategies: [], counts: { by_status: {}, by_stage: {} } };
+		app = mount(PipelineExplainBoard, { target, props: { shared: payload } });
+		await flush();
+		expect(target.querySelector('[data-testid="explain-first-run"] a[href="/backtest/new"]')).not.toBeNull();
+		expect(lifecycleMocks.explainPipeline).not.toHaveBeenCalled();
+	});
+
+	it('never reports an idle worker count from an expired sample and supports retry', async () => {
+		const data = {
+			ok: true, generated_at: '2026-12-14T18:00:00Z',
+			workers: { state: 'stale', active: null, checked_at: '2026-12-14T17:00:00Z' },
+			workflows: { queued: 124, running: 1, collecting: 2, blocked: 3, unassigned: 0 },
+			largest_wait: { step: 'walk_forward', status: 'queued', count: 40 },
+		};
+		lifecycleMocks.getPipelineInventory.mockResolvedValueOnce(data)
+			.mockRejectedValueOnce(new Error('Offline')).mockResolvedValueOnce({ ...data, workers: { state: 'recent', active: 3 } });
+		app = mount(PipelineQueue, { target });
+		await flush();
+		expect(target.querySelector('[data-testid="pipeline-workers"]')?.textContent).toContain('Out of date');
+		expect(target.textContent).toContain('40 queued at walk forward');
+		target.querySelector('button')?.click();
+		await flush();
+		expect(target.textContent).toContain('Last known');
+		expect(target.textContent).toContain('Offline');
+		target.querySelector('button')?.click();
+		await flush();
+		expect(target.querySelector('[data-testid="pipeline-workers"]')?.textContent).toContain('3');
+		expect(target.textContent).not.toContain('Last known');
 	});
 
 	it('surfaces a load error', async () => {

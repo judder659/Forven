@@ -1,7 +1,11 @@
 import json
 import logging
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, field
 
-from forven.db import get_db_immediate
+from forven.db import get_db_immediate, kv_write_scope
 from forven.sim.clock import get_now
 
 log = logging.getLogger(__name__)
@@ -43,6 +47,63 @@ def parse_trade_signal_data(value: object) -> dict:
             return {}
         return parsed if isinstance(parsed, dict) else {}
     return {}
+
+
+def claim_live_entry(trade: dict) -> None:
+    """Claim a validated queued entry once, with its original live risk reservation."""
+    trade_id = trade["id"]
+    with get_db_immediate() as conn:
+        row = conn.execute(
+            """SELECT t.* FROM trades t JOIN portfolio_positions p ON p.trade_id = t.id
+               WHERE t.id = ? AND t.status = 'OPEN' AND t.execution_type = 'live'
+                 AND p.execution_type = 'live' AND p.asset = t.asset AND p.direction = t.direction
+                 AND COALESCE(NULLIF(p.strategy_id, ''), p.strategy) =
+                     COALESCE(NULLIF(t.strategy_id, ''), t.strategy)
+                 AND COALESCE(p.book, '') = COALESCE(t.book, '')""",
+            (trade_id,),
+        ).fetchone()
+        if not row or any(row[key] != value for key, value in trade.items()):
+            raise ValueError(f"Trade {trade_id} or its risk reservation changed. Refresh before submitting.")
+        signal = parse_trade_signal_data(row["signal_data"])
+        if row["signal_data"] and not signal and str(row["signal_data"]).strip() != "{}":
+            raise ValueError(f"Trade {trade_id} has unreadable execution details. Check Diagnostics.")
+        if (row["fill_entry_price"] is not None or trade_reached_exchange(trade)
+                or signal.get("entry_finalization_state") or signal.get("pending_open_reconcile")
+                or signal.get("pending_close_reconcile") or signal.get("fill_persistence_failed")):
+            raise ValueError(f"Trade {trade_id} is already submitted or pending reconciliation.")
+        signal["entry_finalization_state"] = "order_pending"
+        conn.execute("UPDATE trades SET signal_data = ? WHERE id = ?", (json.dumps(signal), trade_id))
+
+
+def confirm_live_entry(trade_id: str, *, error: str | None = None) -> tuple[float, float] | None:
+    """Return only a recorded fill or atomically reserve a live entry for reconciliation."""
+    from forven.execution_results import parse_open_receipt
+
+    with get_db_immediate() as conn:
+        row = conn.execute(
+            """SELECT fill_entry_price, size, signal_data FROM trades
+               WHERE id = ? AND status = 'OPEN' AND execution_type = 'live'""", (trade_id,),
+        ).fetchone()
+        if not row:
+            return None
+        signal = parse_trade_signal_data(row["signal_data"])
+        receipt = parse_open_receipt(
+            {"entry_price": row["fill_entry_price"], "filled_size": row["size"]}, row["size"],
+        )
+        if (receipt and not signal.get("pending_open_reconcile") and not signal.get("fill_persistence_failed")
+                and signal.get("entry_finalization_state") in ("finalized_direct", "finalized_reconciled", "finalized_recovered")):
+            conn.execute(
+                "UPDATE portfolio_positions SET entry_price = ? WHERE trade_id = ? AND execution_type = 'live'",
+                (receipt[0], trade_id),
+            )
+            return receipt
+        signal["pending_open_reconcile"] = True
+        signal.setdefault("pending_open_reconcile_at", get_now().isoformat())
+        signal["entry_finalization_state"] = "reconcile_required"
+        if error:
+            signal["open_execution_failure_reason"] = error
+        conn.execute("UPDATE trades SET signal_data = ? WHERE id = ?", (json.dumps(signal), trade_id))
+    return None
 
 
 def trade_reached_exchange(trade: dict) -> bool:
@@ -168,6 +229,23 @@ def mark_trade_pending_close_reconcile(
     }
 
 
+@dataclass
+class TradeCloseBatch:
+    connection: sqlite3.Connection
+    results: list[dict] = field(default_factory=list)
+
+
+@contextmanager
+def trade_close_batch() -> Iterator[TradeCloseBatch]:
+    """Settle one exchange fill spanning several trades or roll back every row."""
+    with kv_write_scope() as conn:
+        batch = TradeCloseBatch(conn)
+        yield batch
+    # Never send a close notification or credit a bot for a rolled-back row.
+    for result in batch.results:
+        _after_trade_close(result)
+
+
 def close_trade_record(
     trade_id: str,
     *,
@@ -180,6 +258,8 @@ def close_trade_record(
     closed_at: str | None = None,
     only_if_open: bool = True,
     pnl_override: dict | None = None,
+    expected_open_fields: dict[str, object] | None = None,
+    batch: TradeCloseBatch | None = None,
 ) -> dict | None:
     normalized_trade_id = str(trade_id or "").strip()
     if not normalized_trade_id:
@@ -191,13 +271,22 @@ def close_trade_record(
     # OPEN` check below: the second caller blocks here until the first commits, then
     # its own read sees status='CLOSED' and takes the no-op branch instead of
     # clobbering the first close's exit_price/pnl with a stale recomputation.
-    with get_db_immediate() as conn:
+    if batch is not None and not batch.connection.in_transaction:
+        raise RuntimeError("The trade settlement transaction is no longer active")
+    with (get_db_immediate() if batch is None else nullcontext(batch.connection)) as conn:
         row = conn.execute("SELECT * FROM trades WHERE id = ?", (normalized_trade_id,)).fetchone()
         if not row:
             return None
 
         trade = dict(row)
         status = str(trade.get("status") or "").strip().upper()
+        # A stale-cleanup snapshot can predate a fill, a resize or a new
+        # reconciliation claim on this same OPEN row. Compare under the
+        # writer lock so it cannot change between verification and close.
+        if expected_open_fields and any(
+            trade.get(key) != expected for key, expected in expected_open_fields.items()
+        ):
+            return None
         if only_if_open and status != "OPEN":
             return {
                 "updated": False,
@@ -388,25 +477,7 @@ def close_trade_record(
                 ),
             )
 
-    # Bot Factory ledger crediting at the ONE close choke-point: a bot trade can
-    # be closed by ANY path — the bot runner, the daemon's mark watcher, manual
-    # UI controls, the kill switch, or exchange reconcile — and every one of
-    # them lands here. Rebuild the owning bot's realized_pnl from the closed-
-    # trade ledger (idempotent) so the equity driving the bot's drawdown gate
-    # never drifts until its next restart. Runs AFTER the write txn commits
-    # (the reconcile opens its own connection); a failure must never undo or
-    # block the close itself — bot startup reconcile self-heals.
-    _reconcile_bot_ledger_after_close(trade)
-    _notify_live_trade_closed(
-        trade,
-        close_reason=close_reason,
-        exit_price=resolved_exit_price,
-        pnl_pct=pnl_pct,
-        pnl_usd=pnl_usd,
-        incomplete=incomplete,
-    )
-
-    return {
+    result = {
         "updated": True,
         "trade": trade,
         "trade_id": normalized_trade_id,
@@ -422,6 +493,31 @@ def close_trade_record(
         "close_reason": str(close_reason) if close_reason is not None else None,
         "signal_data": signal_data,
     }
+    if batch is None:
+        _after_trade_close(result)
+    else:
+        batch.results.append(result)
+    return result
+
+
+def _after_trade_close(result: dict) -> None:
+    # Bot Factory ledger crediting at the ONE close choke-point: a bot trade can
+    # be closed by ANY path — the bot runner, the daemon's mark watcher, manual
+    # UI controls, the kill switch, or exchange reconcile — and every one of
+    # them lands here. Rebuild the owning bot's realized_pnl from the closed-
+    # trade ledger (idempotent) so the equity driving the bot's drawdown gate
+    # never drifts until its next restart. Runs AFTER the write txn commits
+    # (the reconcile opens its own connection); a failure must never undo or
+    # block the close itself — bot startup reconcile self-heals.
+    _reconcile_bot_ledger_after_close(result["trade"])
+    _notify_live_trade_closed(
+        result["trade"],
+        close_reason=result["close_reason"],
+        exit_price=result["exit_price"],
+        pnl_pct=result["pnl_pct"],
+        pnl_usd=result["pnl_usd"],
+        incomplete=result["close_incomplete"],
+    )
 
 
 # Close reasons that mean the exchange closed the position itself (a resting stop or

@@ -149,11 +149,14 @@ describe('SettingsNotifications section', () => {
 		expect(apiMocks.sendNotificationTest).toHaveBeenCalledWith('notification_test');
 	});
 
-	it('seeds originalValues on mount from the flat settings blob', async () => {
-		render({ discord_bot_token: 'token-x' });
+	it('seeds flat settings while keeping write-only values out of inputs and baselines', async () => {
+		render({ notification_level: 'none', discord_bot_token: 'token-x', discord_bot_token_configured: true });
 		await flush();
 
 		const originals = get(originalValues);
-		expect(originals['notifications.discord_bot_token']).toBe('token-x');
+		expect(originals['notifications.notification_level']).toBe('none');
+		expect(originals['notifications.discord_bot_token']).toBe('');
+		expect(target.querySelector<HTMLInputElement>('[id="notifications.discord_bot_token"]')?.value).toBe('');
+		expect(target.querySelector('[data-testid="saved-badge-notifications.discord_bot_token"]')).not.toBeNull();
 	});
 });

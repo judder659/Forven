@@ -11,6 +11,7 @@
 import { getRobustnessResult, getHoldoutSummary, type HoldoutSummary, type PersistedRobustnessResult } from '$lib/api/backtesting';
 import { explainStrategy, getGauntletStatus, type GauntletStatus, type GauntletTestEntry, type GauntletTestKey } from '$lib/api/lifecycle';
 import { fmtDateUtc, isNum, toNumber } from './format';
+import { backtestConfidence } from './confidence';
 
 type Bag = Record<string, unknown>;
 
@@ -39,7 +40,8 @@ export async function loadContainerEvidence(strategyId: string): Promise<Contain
 	const [gauntlet, holdout, explain] = await Promise.all([
 		getGauntletStatus(strategyId).catch(() => null),
 		getHoldoutSummary(strategyId).catch(() => null),
-		explainStrategy(strategyId).then((response) => response?.strategy ?? null).catch(() => null),
+		explainStrategy(strategyId).then((response) => response?.ok === true && response.strategy?.id === strategyId
+			? response.strategy : null).catch(() => null),
 	]);
 	const payloads: Partial<Record<GauntletTestKey, PersistedRobustnessResult>> = {};
 	const tests = gauntlet?.tests ?? ({} as Record<GauntletTestKey, GauntletTestEntry | null>);
@@ -160,6 +162,8 @@ export function monteCarloFan(paths: unknown): Array<[number, number, number, nu
 export interface HeldBack {
 	verdict: 'PASS' | 'FAIL' | null;
 	state: HoldoutSummary['state'] | null;
+	label: string;
+	guidance: string;
 	start: string | null;
 	end: string | null;
 	bars: number | null;
@@ -172,12 +176,29 @@ export interface HeldBack {
 
 export function readHeldBack(summary: HoldoutSummary | null | undefined): HeldBack | null {
 	if (!summary) return null;
-	const result = asBag(summary.latest?.result);
+	// Only a current terminal verdict may surface a measured result. A review
+	// hold must never show a stale PASS or suggest drawing a fresh sample.
+	const verdict = summary.state === 'pass' ? 'PASS' : summary.state === 'fail' ? 'FAIL' : null;
+	const result = verdict ? asBag(summary.latest?.result) : {};
 	const heldBack = asBag(result.held_back);
-	const verdict = result.verdict === 'PASS' || result.verdict === 'FAIL' ? result.verdict : summary.state === 'pass' ? 'PASS' : summary.state === 'fail' ? 'FAIL' : null;
+	const display: Record<HoldoutSummary['state'], [string, string]> = {
+		pass: ['Pass', 'Passed on the sealed data.'],
+		fail: ['Fail', 'The strategy failed on the sealed data.'],
+		review: ['Review needed', 'Keep this sample sealed. An operator must verify the original result and parameters.'],
+		budget_exhausted: ['Quota reached', 'Wait for the next held-back testing allowance for this strategy family.'],
+		errored: ['Check failed', 'Review the failed test in Diagnostics.'],
+		exempt: ['Exempt', 'The held-back requirement does not apply to this strategy.'],
+		off: ['Off', 'The held-back check is disabled.'],
+		running: ['Running', 'The held-back test is in progress.'],
+		missing: ['Not run', summary.holdout_stage === 'paper' ? 'Checked before paper trading.'
+			: summary.holdout_stage === 'live' ? 'Checked before live probation.' : 'No held-back result recorded.'],
+	};
+	const [label, guidance] = display[summary.state] ?? ['Unavailable', 'Refresh the held-back status.'];
 	return {
 		verdict,
 		state: summary.state ?? null,
+		label,
+		guidance,
 		start: typeof heldBack.start === 'string' ? heldBack.start : null,
 		end: typeof heldBack.end === 'string' ? heldBack.end : null,
 		bars: toNumber(heldBack.bars),
@@ -228,8 +249,7 @@ export interface StressRow {
 export const MIN_JITTER_RERUNS = 10;
 /** Fold trade counts below this make a fold's Sharpe a coin toss. */
 export const THIN_FOLD_TRADES = 20;
-/** Conventional significance bars. */
-export const DSR_BAR = 0.95;
+/** Conventional alpha t-statistic reference. */
 export const ALPHA_T_BAR = 2;
 
 const pctText = (value: number, digits = 0) => `${value.toFixed(digits)}%`;
@@ -439,7 +459,7 @@ export function buildStressRows(evidence: ContainerEvidence, limits: StressLimit
 	// Held-back test: the one-shot run on data sealed from research.
 	{
 		const held = readHeldBack(evidence.holdout);
-		const verdict = held?.verdict ?? (held?.state === 'exempt' ? 'EXEMPT' : held?.state === 'running' ? 'RUNNING' : 'NOT RUN');
+		const verdict = held?.verdict ?? held?.label.toUpperCase() ?? 'UNAVAILABLE';
 		const ret = toNumber(held?.metrics.total_return_pct);
 		const sharpe = toNumber(held?.metrics.sharpe);
 		const trades = toNumber(held?.metrics.total_trades ?? held?.metrics.trades);
@@ -451,8 +471,8 @@ export function buildStressRows(evidence: ContainerEvidence, limits: StressLimit
 			bullet: null,
 			thresholdText: 'one shot per configuration',
 			verdict,
-			tone: verdict === 'PASS' ? 'ok' : verdict === 'FAIL' ? 'fail' : 'idle',
-			evidence: held?.start ? `${trades ?? '—'} trades · ${fmtDateUtc(held.start)} – ${fmtDateUtc(held.end)}` : 'Not run yet',
+			tone: verdict === 'PASS' ? 'ok' : verdict === 'FAIL' ? 'fail' : held?.state === 'review' ? 'caution' : 'idle',
+			evidence: held?.start ? `${trades ?? '—'} trades · ${fmtDateUtc(held.start)} – ${fmtDateUtc(held.end)}` : held?.guidance ?? 'Refresh the held-back status.',
 			weak: false,
 			stale: false,
 			resultId: evidence.holdout?.result_id ?? null,
@@ -485,22 +505,22 @@ export function buildStressRows(evidence: ContainerEvidence, limits: StressLimit
 		});
 	}
 
-	// Deflated Sharpe: advisory probability the edge beats luck across trials.
+	// The stored score concerns the backtest. Probation adds matching forward trades.
 	{
 		const dsr = toNumber(evidence.gauntlet?.deflated_sharpe?.dsr);
 		const trials = toNumber(evidence.gauntlet?.deflated_sharpe?.n_trials);
-		const verdict = dsr === null ? 'NOT RUN' : dsr >= DSR_BAR ? 'PASS' : 'LOW';
+		const { minimum, verdict, display, rule, below } = backtestConfidence(dsr, evidence.gauntlet ? evidence.gauntlet.deflated_sharpe_policy : null);
 		rows.push({
 			key: 'deflated_sharpe',
 			label: 'Deflated Sharpe',
-			question: 'Is the Sharpe more than luck across all variants tried?',
-			value: dsr === null ? '—' : numText(dsr),
-			bullet: dsr === null ? null : { min: 0, max: 1, value: dsr, threshold: DSR_BAR, direction: 'ge' },
-			thresholdText: `≥ ${DSR_BAR} conventional · advisory`,
+			question: 'How strong is the backtest after allowing for the number of trials?',
+			value: display,
+			bullet: dsr === null || minimum === null || verdict === 'NOT RUN' ? null : { min: 0, max: 1, value: dsr, threshold: minimum, direction: 'ge' },
+			thresholdText: rule,
 			verdict,
-			tone: toneFor(verdict, false, false),
+			tone: verdict === 'RECORDED' ? 'idle' : toneFor(verdict, false, false),
 			evidence: trials === null ? 'trial count not recorded' : `${trials.toLocaleString('en-US')} trials counted`,
-			weak: dsr !== null && dsr < DSR_BAR,
+			weak: below,
 			stale: false,
 			resultId: null,
 			testKey: null,

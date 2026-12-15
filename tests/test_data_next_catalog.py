@@ -11,9 +11,10 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+
+from forven.columnar import frame_to_arrow
 
 H_MS = 3_600_000
 
@@ -33,7 +34,7 @@ def _bars(start: object, periods: int, freq: str = "1h", *, drop: tuple[int, ...
 
 
 def _write(path: Path, frame: pd.DataFrame, meta: dict[str, str] | None = None) -> Path:
-    table = pa.Table.from_pandas(frame, preserve_index=False)
+    table = frame_to_arrow(frame)
     if meta:
         table = table.replace_schema_metadata(
             {**(table.schema.metadata or {}), **{k.encode(): v.encode() for k, v in meta.items()}}

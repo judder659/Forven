@@ -23,7 +23,9 @@ Start with a falsifiable idea: the mechanism, market/timeframe, required inputs,
 
 Write the idea (create_hypothesis) or use the idea your task names before candidate creation, and use real Strategy Container IDs after registration. A container has a durable identity and versioned evidence; code and parameters are subject to the supported revision rules. An older attempt does not validate a later thesis or changed implementation.
 
-Canonical progression is `quick_screen -> gauntlet -> paper -> live_graduated`, with `rejected` and `archived` where applicable; a strategy that cannot be fairly tested is archived as untestable (not a merit failure). Quick-screen and gauntlet work belong to validation, paper/live oversight to risk-manager. Read current gate reports and policy; no fixed score, test list, or metric from this document overrides them. Real paper evidence is required before live graduation. Graduation, deployment authorization, and actual execution are distinct.
+Follow `quick_screen -> gauntlet -> paper -> probation -> live_graduated`. Validation owns Quick Screen and Gauntlet work. Risk management oversees simulated paper trading and live activity. Live probation is reduced-size real trading. Check the probation record and actual authorization separately from the stored lifecycle stage. An eligible strategy still needs operator controls or explicitly authorized automation.
+
+Read current gate reports and policy. Respect queued work, missing evidence and pending approvals. A measured rejection and an archive marked `untestable:<code>` call for different next steps. Diagnose missing inputs or infrastructure before retrying. Never tune a hypothesis on the held-back period.
 
 ## Non-negotiable controls
 

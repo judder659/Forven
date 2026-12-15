@@ -31,7 +31,7 @@
 		<h2 class="text-[13px] font-semibold text-sc-ink">Roster</h2>
 		<span class="text-[11px] text-sc-ink3">Bars: runs finished over {windowWords} · <span class="text-[#3cc48f]">done</span> · <span class="text-[#e7b24a]">blocked</span> · <span class="text-[#f2956f]">failed</span></span>
 	</header>
-	<div class="overflow-x-auto">
+	<div class="roster overflow-x-auto">
 		<table class="w-full min-w-[1080px] table-fixed border-collapse text-left">
 			<colgroup>
 				<col class="w-[25%]" />
@@ -86,7 +86,8 @@
 								{/if}
 							</td>
 							<td class="px-3 py-2.5">
-								<div class="flex items-center gap-2.5">
+								<span class="compact-label text-sc-ink3">Runs · {window}</span>
+								<div class="run-count flex items-center gap-2.5">
 									<Sparkbars buckets={stats.buckets} label={`${plural(stats.runs, 'run')} over ${windowWords}`} />
 									<div class="min-w-0 whitespace-nowrap leading-tight">
 										<div class="font-plex-mono text-[12px] text-sc-ink">{stats.runs.toLocaleString('en-US')} <span class={stats.success_rate !== null && stats.success_rate < 0.85 ? 'text-[#e7b24a]' : 'text-sc-ink3'}>{fmtRate(stats.success_rate)}</span></div>
@@ -95,6 +96,7 @@
 								</div>
 							</td>
 							<td class="whitespace-nowrap px-3 py-2.5 text-[12px]">
+								<span class="compact-label text-sc-ink3">Needs a look</span>
 								{#if agent.failed_open === 0 && agent.blocked === 0}
 									<span class="text-sc-ink4">—</span>
 								{:else}
@@ -109,10 +111,12 @@
 								{/if}
 							</td>
 							<td class="whitespace-nowrap px-3 py-2.5 text-right">
+								<span class="compact-label text-sc-ink3">Spend · {window === '7d' ? '7d' : 'today'}</span>
 								<div class="font-plex-mono text-[12px] text-sc-ink">{fmtCost(window === '7d' ? agent.spend.d7 : agent.spend.today)}</div>
 								<div class="text-[11px] text-sc-ink3" title="Tokens used">{fmtTokens(window === '7d' ? agent.spend.tokens_d7 : agent.spend.tokens_today)} tok</div>
 							</td>
 							<td class="px-3 py-2.5">
+								<span class="compact-label text-sc-ink3">Model</span>
 								<div class="truncate font-plex-mono text-[11.5px] text-sc-ink2" title={`${model.model} · ${model.provider}`}>{model.model}</div>
 								<div class="truncate text-[11px] text-sc-ink3">{model.provider}</div>
 								{#if fallback}
@@ -144,3 +148,31 @@
 		</table>
 	</div>
 </section>
+
+<style>
+	.roster { container-type: inline-size; }
+	.compact-label { display: none; }
+
+	@container (max-width: 1079px) {
+		table, tbody { display: block; min-width: 0; }
+		colgroup, thead { display: none; }
+		tr {
+			display: grid;
+			grid-template-columns: repeat(2, minmax(0, 1fr));
+			gap: 0.6rem;
+			padding: 0.85rem;
+		}
+		td { min-width: 0; padding: 0; text-align: left; }
+		td:first-child, td:last-child { grid-column: 1 / -1; }
+		.run-count { flex-direction: column-reverse; align-items: flex-start; gap: 0.1rem; }
+		.run-count :global(svg) { max-width: 100%; }
+		td:last-child button { min-height: 2rem; padding-inline: 0.85rem; }
+		.compact-label { display: block; margin-bottom: 0.15rem; font-size: 11px; }
+	}
+
+	@container (min-width: 660px) and (max-width: 1079px) {
+		tr { grid-template-columns: 1.35fr 1fr 1fr 1fr; }
+		td:first-child, td:last-child { grid-column: span 2; }
+		td:last-child { text-align: right; }
+	}
+</style>

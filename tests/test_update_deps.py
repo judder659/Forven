@@ -76,6 +76,23 @@ def test_source_archive_distinguishes_an_exact_release_from_a_development_snapsh
     assert forven._package_version("1.0.0.dev1", "1.0.0") == "1.0.0"
     assert forven._package_version("1.0.0.dev1", None) == "1.0.0.dev1"
     assert forven._package_version("1.0.0", "1.0.0-2-gabc1234") == "1.0.0-2-gabc1234"
+    assert forven._package_version("1.0.0", "0.7.0-40-g15e236b") == "1.0.0"
+    assert forven._package_version("1.0.0", "1.1.0-3-gabc1234") == "1.1.0-3-gabc1234"
+    assert forven._package_version("1.0.0", "1.1.0") == "1.1.0"
+    assert forven._package_version("1.0.0", "invalid") == "1.0.0"
+
+
+def test_cli_reports_the_loaded_source_version_without_distribution_metadata(monkeypatch) -> None:
+    from importlib import metadata
+
+    from click.testing import CliRunner
+
+    from forven.cli import cli
+
+    monkeypatch.setattr(metadata, "version", lambda _: "0.0.0-stale")
+    result = CliRunner().invoke(cli, ["--version"])
+    assert result.exit_code == 0
+    assert result.output.rstrip().endswith(f"version {forven.__version__}")
 
 
 def test_version_metadata_agrees_across_packages_and_api():
@@ -95,8 +112,11 @@ def test_version_metadata_agrees_across_packages_and_api():
     semver = re.sub(r"\.(dev)(\d+)$", r"-\1.\2", backend)
     assert semver == package["version"] == lock["version"] == lock["packages"][""]["version"]
     expected = forven._archive_version() or backend
-    if ".dev" in backend and "-g" in expected:
-        expected = backend
+    if "-g" in expected:
+        from packaging.version import Version
+
+        if ".dev" in backend or Version(expected.split("-")[0]) < Version(backend):
+            expected = backend
     assert root()["version"] == app.version == forven.__version__ == expected
 
 

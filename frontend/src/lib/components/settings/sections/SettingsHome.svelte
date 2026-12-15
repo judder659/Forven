@@ -1,33 +1,38 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import SettingsSearch from '$lib/components/settings/shell/SettingsSearch.svelte';
-	import { getSettingsAuditLog, getForvenDashboard, type SettingsAuditEntry } from '$lib/api';
+	import { getSettingsAuditLog, getForvenDashboard, type ForvenDashboardResponse, type SettingsAuditEntry } from '$lib/api';
 	import { openWizard } from '$lib/stores/setupWizard';
 
 	export let settings: Record<string, unknown> = {};
-	// Optional: parent shell may already have fetched dashboard; accept it as a prop.
-	// If absent, we'll fetch on mount.
-	export let dashboard: Record<string, unknown> | null = null;
+	export let dashboard: ForvenDashboardResponse | null = null;
 
 	let auditLog: SettingsAuditEntry[] = [];
-	let auditLoaded = false;
+	let auditState: 'loading' | 'error' | 'ready' = 'loading';
+	let statusFailed = false;
 
-	onMount(async () => {
+	async function loadAudit(): Promise<void> {
+		auditState = 'loading';
 		try {
 			auditLog = await getSettingsAuditLog(5);
+			auditState = 'ready';
 		} catch {
-			auditLog = [];
-		} finally {
-			auditLoaded = true;
+			auditState = 'error';
 		}
+	}
 
-		if (!dashboard) {
-			try {
-				dashboard = (await getForvenDashboard()) as Record<string, unknown>;
-			} catch {
-				dashboard = null;
-			}
+	async function loadStatus(): Promise<void> {
+		statusFailed = false;
+		try {
+			dashboard = await getForvenDashboard();
+		} catch {
+			statusFailed = true;
 		}
+	}
+
+	onMount(() => {
+		void loadAudit();
+		if (!dashboard) void loadStatus();
 	});
 
 	function jumpTo(area: string, id?: string): void {
@@ -57,17 +62,18 @@
 	}
 
 	// ---- Daily-control tiles ----
-	$: systemStatus = (dashboard && (dashboard as any).status) as string | undefined;
-	$: killSwitchActive = Boolean(
-		dashboard && (dashboard as any).risk && (dashboard as any).risk.kill_switch_active,
-	);
-	$: onTestnet = settings.hyperliquid_testnet !== false;
-	$: mainnetArmed = Boolean(settings.mainnet_armed);
-	$: realMoney = !onTestnet && mainnetArmed;
-	$: liveStrategies = (dashboard && typeof (dashboard as any).live_strategy_count === 'number'
-		? (dashboard as any).live_strategy_count
-		: null) as number | null;
-	$: systemMode = (dashboard && (dashboard as any).system_mode) as string | undefined;
+	$: missingStatus = !dashboard && !statusFailed ? 'Loading…' : 'Unknown';
+	$: systemStatus = dashboard?.paused === true ? 'Paused'
+		: dashboard?.daemon_running === false ? 'Daemon off'
+		: dashboard?.daemon_running === true ? 'Running' : missingStatus;
+	$: killSwitchActive = dashboard?.risk?.kill_switch_active;
+	$: haltStatus = killSwitchActive === true ? 'TRIPPED' : killSwitchActive === false ? 'Not tripped' : 'Unknown';
+	$: network = settings.hyperliquid_testnet === true ? 'Testnet' : settings.hyperliquid_testnet === false ? 'Mainnet' : 'Unknown';
+	$: mainnetArmed = settings.mainnet_armed === true;
+	$: realMoney = network === 'Mainnet' && mainnetArmed;
+	$: liveStrategies = dashboard?.live_strategy_count;
+	$: liveBots = dashboard?.live_bot_count;
+	$: systemMode = dashboard?.system_mode;
 	const SYSTEM_MODE_LABELS: Record<string, string> = { manual: 'Manual', semi_auto: 'Semi-auto', auto: 'Auto' };
 
 	// ---- Needs-config rules ----
@@ -77,7 +83,7 @@
 		const issues: Issue[] = [];
 
 		const exchange = (settings.exchange as string | undefined) ?? '';
-		if (exchange === 'hyperliquid') {
+		if (exchange === 'hyperliquid' && (settings.trading_mode !== 'paper' || realMoney || (liveStrategies ?? 0) > 0 || (liveBots ?? 0) > 0)) {
 			const wallet = settings.hyperliquid_wallet as string | undefined;
 			const apiAddr = settings.hyperliquid_api_address as string | undefined;
 			const hasKey = settings.hyperliquid_has_key as boolean | undefined;
@@ -90,16 +96,6 @@
 				});
 			}
 		}
-
-		// No "Discord not configured" rule: notifications reach the app without
-		// Discord (pop-ups, badges, the Diagnostics inbox), so an unconnected
-		// Discord is a normal state, not a setup gap. The Notifications section
-		// says so where the Discord switches are.
-
-		// Note: "unconfigured OAuth provider" rule intentionally omitted. The
-		// settings manifest doesn't expose a stable "enabled but not connected"
-		// signal we can read off the flat settings blob. Task 20's shell surfaces
-		// this via the auth-providers API once that wires up.
 
 		return issues;
 	})();
@@ -116,6 +112,12 @@
 		</button>
 	</div>
 
+	{#if statusFailed}
+		<div class="flex flex-wrap items-center gap-2 text-sm text-amber-300" role="alert">
+			<p>Runtime status is unavailable. Check the connection before trading.</p>
+			<button type="button" class="terminal-button" on:click={loadStatus}>Retry status</button>
+		</div>
+	{/if}
 	<!-- Daily-control tiles -->
 	<div class="rounded-md grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-px border border-sc-line bg-sc-raise">
 		<button
@@ -126,36 +128,49 @@
 		>
 			<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">System</div>
 			<div class="mt-1 text-lg font-bold text-sc-ink">
-				{systemStatus ?? (dashboard ? 'UNKNOWN' : 'Loading…')}
+				{systemStatus}
 			</div>
 			<div class="mt-1 text-xs text-sc-ink3">Overall runtime state.</div>
 		</button>
 
 		<button
 			type="button"
-			aria-label="Open real-money status (network: {onTestnet ? 'testnet' : 'mainnet'})"
-			on:click={() => jumpTo('trading')}
+			aria-label="Open real-money status (network: {network})"
+			on:click={() => jumpTo('hyperliquid')}
 			class="bg-sc-panel px-4 py-3 text-left hover:bg-sc-panel2 transition-colors"
 		>
-			<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Real money</div>
+			<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Real money · exchange network</div>
 			<div class="mt-1 text-lg font-bold" class:text-red-400={realMoney} class:text-sc-ink={!realMoney} data-testid="home-network">
-				{onTestnet ? 'Testnet' : 'Mainnet'}{realMoney && liveStrategies != null ? ` · ${liveStrategies} live` : ''}
+				{network}{network === 'Testnet' ? ' · simulated' : realMoney ? ' · armed' : ''}
 			</div>
 			<div class="mt-1 text-xs text-sc-ink3">
-				{#if onTestnet}Orders go to Hyperliquid testnet.{:else}Mainnet orders {mainnetArmed ? 'are armed (real money)' : 'are refused until armed'}.{/if}
+				{#if network === 'Unknown'}
+					Check the network in Exchange.
+				{:else if network === 'Testnet'}
+					Hyperliquid Testnet uses simulated funds.
+				{:else if realMoney}
+					Mainnet can use real funds.
+				{:else if settings.mainnet_armed === false}
+					Mainnet orders are blocked until armed.
+				{:else}
+					Arming status unknown. Verify before trading.
+				{/if}
+				{#if (liveStrategies ?? 0) > 0 || (liveBots ?? 0) > 0}
+					Live strategies {liveStrategies ?? 'unknown'} · live bots {liveBots ?? 'unknown'}.
+				{/if}
 			</div>
 		</button>
 
 		<a
 			href="/risk"
-			aria-label="Open the Risk page — kill switch ({killSwitchActive ? 'active' : 'inactive'})"
+			aria-label="Open the Risk page — kill switch ({haltStatus})"
 			class="block bg-sc-panel px-4 py-3 text-left hover:bg-sc-panel2 transition-colors"
 		>
 			<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Kill Switch</div>
-			<div class="mt-1 text-lg font-bold" class:text-red-400={killSwitchActive} class:text-emerald-400={!killSwitchActive}>
-				{killSwitchActive ? 'TRIPPED' : 'Armed'}
+			<div class="mt-1 text-lg font-bold" class:text-red-400={killSwitchActive === true} class:text-sc-ink2={killSwitchActive !== true}>
+				{haltStatus}
 			</div>
-			<div class="mt-1 text-xs text-sc-ink3">Emergency halt state.</div>
+			<div class="mt-1 text-xs text-sc-ink3">Check auto-trigger settings in Risk.</div>
 		</a>
 
 		<button
@@ -166,7 +181,7 @@
 		>
 			<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Automation</div>
 			<div class="mt-1 text-lg font-bold text-sc-ink">
-				{systemMode ? SYSTEM_MODE_LABELS[systemMode] ?? systemMode : dashboard ? 'Unknown' : 'Loading…'}
+				{systemMode ? SYSTEM_MODE_LABELS[systemMode] ?? systemMode : missingStatus}
 			</div>
 			<div class="mt-1 text-xs text-sc-ink3">How much runs on its own.</div>
 		</button>
@@ -186,7 +201,13 @@
 		</div>
 		<div class="p-4">
 			{#if needsConfig.length === 0}
-				<p class="text-xs text-sc-ink3">Nothing to configure. You're good to go.</p>
+				<p class="text-xs text-sc-ink3">
+					{#if settings.trading_mode === 'paper'}
+						Paper trading works without a Hyperliquid wallet. Connect one in Exchange when ready.
+					{:else}
+						No setup issues detected. Check Risk before trading.
+					{/if}
+				</p>
 			{:else}
 				<ul class="space-y-2">
 					{#each needsConfig as issue (issue.key)}
@@ -209,17 +230,22 @@
 	<div class="terminal-card">
 		<div class="flex items-baseline justify-between border-b border-sc-line px-4 py-2">
 			<h3 class="text-[13px] font-semibold text-sc-ink2">Recently changed</h3>
-			<span class="text-xs text-sc-ink3">last {auditLog.length} change{auditLog.length === 1 ? '' : 's'}</span>
+			{#if auditState === 'ready'}<span class="text-xs text-sc-ink3">last {auditLog.length} change{auditLog.length === 1 ? '' : 's'}</span>{/if}
 		</div>
 		<div class="p-4">
-			{#if !auditLoaded}
+			{#if auditState === 'loading'}
 				<p class="text-xs text-sc-ink3">Loading…</p>
+			{:else if auditState === 'error'}
+				<div role="alert" class="flex flex-wrap items-center gap-2 text-sm text-amber-300">
+					<p>Could not load recent changes.</p>
+					<button type="button" class="terminal-button" on:click={loadAudit}>Retry history</button>
+				</div>
 			{:else if auditLog.length === 0}
 				<p class="text-xs text-sc-ink3">No recent setting changes.</p>
 			{:else}
 				<ul class="divide-y divide-sc-line">
-					{#each auditLog as entry (entry.at + entry.id)}
-						<li class="py-2 text-sm">
+					{#each auditLog as entry}
+						<li class="py-2 text-sm [overflow-wrap:anywhere]">
 							<div class="flex flex-wrap items-baseline gap-x-2">
 								<span class="text-sc-ink">{entry.id}</span>
 								<span class="text-sc-ink3 text-xs">{fmtWhen(entry.at)}</span>

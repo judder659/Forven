@@ -15,12 +15,12 @@
 		{
 			id: 'overview',
 			label: 'Overview',
-			description: 'Autonomy state, actions, blockers, and memory.'
+			description: 'Review the Brain’s schedule, latest cycle and work that needs your input.'
 		},
 		{
 			id: 'decisions',
 			label: 'Decisions',
-			description: 'What the Brain saw, what it decided, the tasks it spawned, and how each decision turned out.'
+			description: 'Search previous decisions and trace the tasks and results that followed.'
 		},
 		{
 			id: 'memory',
@@ -38,10 +38,10 @@
 	}
 
 	function setTab(tab: Tab) {
-		activeTab = tab;
+		if (activeTab === tab) return;
 		const url = new URL($page.url);
 		url.searchParams.set('tab', tab);
-		goto(url.pathname + url.search, { replaceState: true, keepFocus: true, noScroll: true });
+		void goto(url.pathname + url.search, { keepFocus: true, noScroll: true });
 	}
 
 	onMount(() => {

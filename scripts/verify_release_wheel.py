@@ -18,6 +18,8 @@ import forven
 from forven.control_plane.status import root
 from forven.api import app
 from forven.routers import strategies
+from forven.sample_data import BTC_SAMPLE_SHA256, btc_sample
+import hashlib
 
 expected = sys.argv[1]
 if not Path(forven.__file__).resolve().is_relative_to(Path.cwd()):
@@ -32,6 +34,9 @@ for name in ("strategies/STRATEGY_TEMPLATE.md", "param_allow_list.json",
         raise RuntimeError(f"empty package resource {name}")
 if not Path("templates/workspace/AGENTS.md").read_bytes():
     raise RuntimeError("missing default workspace")
+sample = btc_sample()
+if sample is None or not sample.is_relative_to(Path.cwd()) or hashlib.sha256(sample.read_bytes()).hexdigest() != BTC_SAMPLE_SHA256:
+    raise RuntimeError("missing or changed offline sample")
 strategies.data_domain.get_datasets_stub = lambda **kwargs: []
 if not strategies.get_ai_dropzone_context()["strategy_template"].strip():
     raise RuntimeError("strategy template unavailable through the API")

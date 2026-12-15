@@ -14,6 +14,7 @@
 	export let budgetPositions: BudgetPosition[] = [];
 	export let now = Date.now();
 
+	let detailed = false;
 	$: budgetById = new Map(budgetPositions.map((position) => [String(position.trade_id ?? ''), position]));
 	$: rows = trades.map((trade) => {
 		const budget = budgetById.get(String(trade.id ?? ''));
@@ -42,73 +43,81 @@
 			openedAt: trade.opened_at ?? null,
 		};
 	});
-	$: totalPnl = rows.reduce((sum, row) => sum + (row.pnl ?? 0), 0);
+	$: priced = rows.filter(row => row.pnl !== null);
+	$: totalPnl = priced.length ? priced.reduce((sum, row) => sum + (row.pnl ?? 0), 0) : null;
 </script>
 
-<div class="rounded-md border border-sc-line bg-sc-panel" data-testid="live-positions">
-	<div class="flex items-center justify-between border-b border-sc-line px-3 py-2">
-		<h2 class="text-[14px] font-semibold text-sc-ink2">
+<div class="rounded-xl border border-sc-line bg-sc-panel" data-testid="live-positions">
+	<div class="flex flex-wrap items-center justify-between gap-2 px-4 py-4">
+		<h2 class="text-[15px] font-semibold text-sc-ink">
 			Live positions <span class="text-sc-ink3">({rows.length})</span>
 		</h2>
-		<div class="flex items-center gap-3 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em]">
+		<div class="flex flex-wrap items-center gap-4 text-[13px] font-medium">
 			{#if rows.length > 0}
-				<span class="text-sc-ink3">Unrealized <span class="font-mono {pnlTone(totalPnl)}">{formatUsd(totalPnl, true)}</span></span>
+				<span class="text-sc-ink3">Unrealized <span class="font-mono {pnlTone(totalPnl)}">{formatUsd(totalPnl, true)}</span>
+					{#if priced.length < rows.length} · {priced.length}/{rows.length} priced{/if}
+				</span>
+				<button type="button" class="text-sc-accent hover:underline" aria-pressed={detailed} on:click={() => detailed = !detailed}>{detailed ? 'Fewer columns' : 'More columns'}</button>
 			{/if}
-			<a href="/live-trades" class="text-sc-ink3 hover:text-sc-ink">Live trades →</a>
+			<a href="/live-trades" class="text-sc-accent hover:text-sc-ink">Live trades →</a>
 		</div>
 	</div>
 	{#if rows.length === 0}
 		<div class="px-3 py-4 text-xs text-sc-ink3">No open live positions.</div>
 	{:else}
-		<div class="overflow-x-auto">
-			<table class="w-full text-left text-xs tabular-nums">
-				<thead>
-					<tr class="border-b border-sc-line font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">
+		<div class="max-h-[340px] overflow-auto">
+			<table class="w-full text-left text-[13px] tabular-nums">
+				<thead class="sticky top-0 bg-sc-panel2">
+					<tr class="border-b border-sc-line text-xs font-medium text-sc-ink3">
 						<th class="px-3 py-1.5 font-medium">Position</th>
-						<th class="px-3 py-1.5 font-medium">Strategy</th>
-						<th class="px-3 py-1.5 text-right font-medium">Entry → mark</th>
+						<th class:hidden={!detailed} class="px-3 py-1.5 font-medium sm:!table-cell">Strategy</th>
+						<th class="px-3 py-1.5 text-right font-medium">{detailed ? 'Entry → mark' : 'Mark'}</th>
 						<th class="px-3 py-1.5 text-right font-medium">Unrealized</th>
 						<th class="px-3 py-1.5 text-right font-medium">Stop</th>
+						{#if detailed}
 						<th class="px-3 py-1.5 text-right font-medium">Notional</th>
 						<th class="px-3 py-1.5 font-medium">Wallet</th>
 						<th class="px-3 py-1.5 text-right font-medium">Age</th>
+						{/if}
 					</tr>
 				</thead>
 				<tbody class="divide-y divide-sc-line">
 					{#each rows as row (row.id)}
 						<tr class="hover:bg-sc-panel2">
-							<td class="px-3 py-1.5 whitespace-nowrap">
+							<td class="px-4 py-3 whitespace-nowrap">
 								<span class="font-bold text-sc-ink">{row.asset}</span>
-								<span class="ml-1 border px-1 text-[10px] font-bold uppercase {row.direction === 'short' ? 'border-red-900 text-red-400' : 'border-emerald-900 text-emerald-400'}">
+								<span class="ml-1 px-1 text-xs font-normal capitalize {row.direction === 'short' ? 'text-red-300' : 'text-emerald-300'}">
 									{row.direction}
 								</span>
 							</td>
-							<td class="px-3 py-1.5 whitespace-nowrap">
+							<td class:hidden={!detailed} class="px-4 py-3 whitespace-nowrap sm:!table-cell">
 								{#if row.isBot}
 									<a href="/bot-factory" class="text-sc-ink2 hover:text-sc-ink">Bot</a>
 								{:else}
 									<a href={`/live-trades?select=${encodeURIComponent(row.strategyId)}`} class="text-sc-ink2 hover:text-sc-ink">{row.strategyId || '—'}</a>
 								{/if}
 							</td>
-							<td class="px-3 py-1.5 text-right font-mono whitespace-nowrap text-sc-ink2">
-								{formatPrice(row.entry)} → {formatPrice(row.mark)}
+							<td class="px-4 py-3 text-right tabular-nums whitespace-nowrap text-sc-ink2">
+								{#if detailed}{formatPrice(row.entry)} → {/if}{formatPrice(row.mark)}
 							</td>
-							<td class="px-3 py-1.5 text-right font-mono font-bold {pnlTone(row.pnl)}">{formatUsd(row.pnl, true)}</td>
-							<td class="px-3 py-1.5 text-right font-mono whitespace-nowrap">
+							<td class="px-4 py-3 text-right tabular-nums font-bold {pnlTone(row.pnl)}">{formatUsd(row.pnl, true)}</td>
+							<td class="px-4 py-3 text-right tabular-nums whitespace-nowrap">
 								{#if row.stop === null}
 									<span class="font-bold text-red-400">none</span>
 								{:else}
 									<span class="text-sc-ink2">{formatPrice(row.stop)}</span>
-									{#if row.stopDistance !== null}
+									{#if detailed && row.stopDistance !== null}
 										<span class="text-sc-ink3"> ({(row.stopDistance * 100).toFixed(1)}%)</span>
 									{/if}
 								{/if}
 							</td>
-							<td class="px-3 py-1.5 text-right font-mono whitespace-nowrap text-sc-ink2">
+						{#if detailed}
+							<td class="px-4 py-3 text-right tabular-nums whitespace-nowrap text-sc-ink2">
 								{formatUsd(row.notional)}{#if row.leverage}<span class="ml-1 text-sc-ink3">· {row.leverage}x</span>{/if}
 							</td>
-							<td class="px-3 py-1.5 text-sc-ink2">{row.book ?? '—'}</td>
-							<td class="px-3 py-1.5 text-right text-sc-ink2">{formatAge(row.openedAt, now) || '—'}</td>
+							<td class="px-4 py-3 text-sc-ink2">{row.book ?? '—'}</td>
+							<td class="px-4 py-3 text-right text-sc-ink2">{formatAge(row.openedAt, now) || '—'}</td>
+						{/if}
 						</tr>
 					{/each}
 				</tbody>

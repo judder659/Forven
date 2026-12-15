@@ -23,8 +23,12 @@ those tests updated in the same change.
 """
 
 import logging
+import sqlite3
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 
+from cryptography.fernet import InvalidToken
 from fastapi import HTTPException
 
 from forven.ai import normalize_provider_and_model
@@ -34,15 +38,36 @@ from forven.providers.discovery import (
     _SUPPORTED_AUTH_PROVIDERS,
     _agent_model_option_key,
 )
+from forven.result_artifacts import RETENTION_ENABLED, STORAGE_DEFAULTS
 from forven.throughput_policy import THROUGHPUT_DEFAULTS
 
 log = logging.getLogger("forven.api")
+
+
+@contextmanager
+def credential_access() -> Iterator[None]:
+    """Do not echo secrets, filesystem details or raw decryption errors."""
+    try:
+        yield
+    except (InvalidToken, OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Forven cannot open the saved credentials. Check file permissions and restore the "
+                "matching encryption key and database from a verified backup before retrying."
+            ),
+        ) from exc
 
 
 _SETTINGS_STORAGE_KEY = "forven:settings"
 _SETTINGS_SECRET_STORAGE_KEY = "forven:settings:secrets"
 _SETTINGS_API_KEYS_STORAGE_KEY = "forven:settings:api-keys"
 _SETTINGS_PIPELINE_STORAGE_KEY = "forven:pipeline:settings"
+_PAPER_SERVICE_TEST_BACKUP_KEY = "paper_service:test_mode_backup"
+_PAPER_TEST_FLAGS = (
+    "paper_test_mode_enabled", "paper_test_high_activity_enabled",
+    "paper_test_bypass_gates_enabled", "paper_test_local_execution_only",
+)
 
 # Serializes the FULL read->apply->diff->audit->save sequence of a settings
 # mutation. Settings are the control plane (trading mode, risk caps, gate
@@ -50,11 +75,8 @@ _SETTINGS_PIPELINE_STORAGE_KEY = "forven:pipeline:settings"
 # for the audit log, and writes several KV keys. Two concurrent PUTs without
 # serialization race that read-modify-write: one edit is lost entirely and the
 # audit diff can attribute one request's changes to the other's actor. A
-# process-level lock (single-process app, uvicorn workers=1) makes each mutation
-# atomic against every other mutation so both edits land and each audit entry
-# reflects exactly its own request. Held only around the in-memory
-# apply+diff+persist critical section — post-save side-effect hooks (scheduler
-# overrides, daemon-state cleanup) run outside it.
+# process-level lock orders requests. The API and the scanner also use
+# kv_write_scope to protect the same decision across processes.
 _SETTINGS_MUTATION_LOCK = threading.RLock()
 
 # Single source of truth for the default backtest window (calendar days). This ONE
@@ -116,7 +138,7 @@ _DEFAULT_SETTINGS_PAYLOAD = {
     "regime_min_confidence": 0.3,
     "allow_unknown_regime_strategies": False,
     "regime_gate_mode": "observe",
-    "regime_gate_block_long": "TREND_DOWN,HIGH_VOL",
+    "regime_gate_block_long": "HIGH_VOL,TREND_DOWN",
     "regime_gate_block_short": "",
     "regime_gate_min_confidence": 0.6,
     "self_healing_enabled": True,
@@ -144,7 +166,7 @@ _DEFAULT_SETTINGS_PAYLOAD = {
     "paper_test_mode_enabled": False,
     "paper_test_high_activity_enabled": False,
     "paper_test_bypass_gates_enabled": False,
-    "paper_test_local_execution_only": False,
+    "paper_test_local_execution_only": True,
     "pipeline_assignments_per_cycle": 3,
     "pipeline_drain_mode": True,
     "backtest_matrix_workers": 4,
@@ -257,6 +279,11 @@ _DEFAULT_PIPELINE_SETTINGS = {
     "retention_scanner_results_days": 30,
     "retention_gate_rejections_days": 30,
     "maintenance_vacuum_enabled": False,
+    # Result artifact storage guards (data/results). Consumed by
+    # forven.maintenance.prune_result_artifacts and
+    # forven.backtest_api._write_backtest_chart_artifacts. 0 disables a bound.
+    RETENTION_ENABLED: False,
+    **STORAGE_DEFAULTS,
     # Database backups (forven.backups). The FORVEN_DB_BACKUP_* environment
     # variables still win when set. 0 total size = automatic (6x the live DB,
     # at least 2 GB).
@@ -526,6 +553,35 @@ def _coerce_bool(value, default: bool = False) -> bool:
     return default
 
 
+def _normalize_paper_flags(settings: dict) -> None:
+    """Historical local-only toggles cannot turn a paper test into venue orders."""
+    settings["paper_test_local_execution_only"] = True
+    active = _coerce_bool(settings.get("paper_test_mode_enabled"), False)
+    settings["paper_test_mode_enabled"] = active
+    for key in ("paper_test_high_activity_enabled", "paper_test_bypass_gates_enabled"):
+        settings[key] = active and _coerce_bool(settings.get(key), False)
+
+
+def _check_paper_flags(payload: dict, previous: dict, updates: dict, *, managed: bool) -> None:
+    """Validate a legacy settings client before it can undo a timed test."""
+    for key in _PAPER_TEST_FLAGS:
+        if payload.get(key) is None:
+            continue
+        if key == "paper_test_local_execution_only" and not _coerce_bool(payload[key], False):
+            raise HTTPException(status_code=422, detail="Paper tests always run locally. Keep local execution on.")
+        if not isinstance(payload[key], bool):
+            raise HTTPException(status_code=422, detail=f"Set {key} to true or false.")
+        if managed and previous.get(key) != updates.get(key):
+            raise HTTPException(status_code=409, detail="Stop the timed paper test before changing its controls.")
+    if not updates.get("paper_test_mode_enabled") and any(
+        payload.get(key) is True for key in ("paper_test_high_activity_enabled", "paper_test_bypass_gates_enabled")
+    ):
+        raise HTTPException(status_code=422, detail="Start a local paper test before enabling test options.")
+    if payload.get("paper_test_high_activity_enabled") is True and not managed:
+        raise HTTPException(status_code=422, detail="Start a timed high-activity test from the paper service.")
+    _normalize_paper_flags(updates)
+
+
 def _coerce_optional_int(value, default: int | None = None) -> int | None:
     if value is None:
         return default
@@ -584,6 +640,7 @@ def _coerce_float(value, default: float) -> float:
 # other section keeps the previous permissive behaviour rather than risk 422-ing
 # a legitimate save.
 _SETTINGS_SECTION_KNOWN_KEYS: dict[str, frozenset[str]] = {
+    "throughput": frozenset({"preset"}),
     "initial-capital": frozenset({"initial_capital"}),
     "trading-mode": frozenset({"trading_mode"}),
     "risk": frozenset({
@@ -625,8 +682,9 @@ _SETTINGS_SECTION_KNOWN_KEYS: dict[str, frozenset[str]] = {
         "allow_unknown_regime_strategies", "regime_gate_mode",
         "regime_gate_block_long", "regime_gate_block_short",
         "regime_gate_min_confidence",
-        # promotion-safety gates + paper test mode
+        # Retained for older settings clients. It cannot waive parity checks.
         "allow_unsupported_backtest_risk_controls",
+        # Paper test mode
         "relaxed_trade_filters_enabled", "paper_test_mode_enabled",
         "paper_test_high_activity_enabled", "paper_test_bypass_gates_enabled",
         "paper_test_local_execution_only",
@@ -702,12 +760,13 @@ def _validate_settings_section_payload(section: str, payload: dict) -> None:
     if known is not None:
         unknown = sorted(str(key) for key in payload if key not in known)
         if unknown:
+            hint = f". Send only {next(iter(known))}." if len(known) == 1 else ""
             raise HTTPException(
                 status_code=422,
                 detail=(
                     f"settings section '{section}' has no handler for: "
                     f"{', '.join(unknown)} — refusing the write rather than "
-                    "silently dropping it"
+                    f"silently dropping it{hint}"
                 ),
             )
 

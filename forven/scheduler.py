@@ -18,18 +18,27 @@ import math
 import os
 import threading
 import time
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 
 from croniter import croniter
 
 from forven.model_routing import get_default_model_for_provider
-from forven.db import create_pending_task, get_db, init_db, is_user_active, kv_get, kv_set, kv_set_many_best_effort, log_activity, reap_long_running_agent_tasks, recover_stale_running_tasks
+from forven.db import create_pending_task, get_db, init_runtime_db, is_user_active, kv_get, kv_set, kv_set_many_best_effort, log_activity, reap_long_running_agent_tasks, recover_stale_running_tasks
 from forven.system_pause import is_autonomy_paused, is_generation_paused
 from forven.throughput_policy import THROUGHPUT_DEFAULTS
 from forven.task_timeouts import coerce_stale_recovery_minutes, recommended_agent_reaper_timeout_minutes, recommended_stale_recovery_minutes
 
 
 log = logging.getLogger("forven.scheduler")
+
+_after_backup: Callable[[], None] | None = None
+
+
+def on_scheduled_backup(callback: Callable[[], None] | None) -> None:
+    """Runtime owners may submit optional work after a durable local snapshot."""
+    global _after_backup
+    _after_backup = callback
 
 
 _PROBATION_WATCHDOG_JOB_ID = "forven-probation-watchdog"
@@ -450,6 +459,8 @@ def _load_runtime_scheduler_tuning() -> dict[str, int | bool]:
 
 
 def _load_runtime_task_timeout_settings() -> dict[str, int]:
+    from forven.gauntlet.settings import step_stale_minutes
+
     raw_settings = kv_get("forven:settings", {})
     settings = raw_settings if isinstance(raw_settings, dict) else {}
     raw_stale_minutes = (
@@ -459,6 +470,7 @@ def _load_runtime_task_timeout_settings() -> dict[str, int]:
     )
     return {
         "agent_task_timeout_minutes": recommended_agent_reaper_timeout_minutes(settings),
+        "gauntlet_stale_minutes": step_stale_minutes(kv_get("forven:pipeline:settings", {}), settings),
         "stale_recovery_minutes": coerce_stale_recovery_minutes(
             raw_stale_minutes,
             settings=settings,
@@ -1745,7 +1757,7 @@ async def run_job(job: dict) -> tuple[str, str | None]:
             settings = raw_settings if isinstance(raw_settings, dict) else {}
             vacuum = bool(payload.get("vacuum")) or bool(settings.get("maintenance_vacuum_enabled"))
             await _run_sync_job(
-                run_db_maintenance, settings, vacuum=vacuum, timeout_seconds=600.0
+                run_db_maintenance, settings, vacuum=vacuum, scheduled=True, timeout_seconds=600.0
             )
             return "ok", None
 
@@ -1771,6 +1783,8 @@ async def run_job(job: dict) -> tuple[str, str | None]:
                 log.error("Scheduled DB backup skipped — %s", exc)
                 return "error", str(exc)
             log.info("Scheduled DB backup written: %s", target)
+            if _after_backup is not None:
+                _after_backup()
             return "ok", None
 
         # The capital-slot dedupe sweep was removed with slot competition
@@ -2248,7 +2262,17 @@ async def run_job(job: dict) -> tuple[str, str | None]:
         # promotion sit in `pending` forever because the only other caller
         # of `resume_workflow` is the manual HTTP router.
         if kind == "gauntlet_step_loop":
+            from forven.data import DATA_DIR
+            from forven.db import get_db_best_effort
             from forven.gauntlet.engine import tick_active_gauntlet_workflows
+            from forven.paper_revalidation import start_pass
+            from forven.policy import required_paper_tests
+            from forven.source_reconciliation import divergence_key
+            from forven.strategies.registry import discover as register_strategies
+
+            # Recheck only existing paper allocations. Discovery, SQLite waits
+            # and compute stay off the scanner and scheduler event loop.
+            start_pass(get_db_best_effort, DATA_DIR, divergence_key, required_paper_tests, register_strategies)
             # max_workflows: cover the full 50-slot gauntlet WIP cap so every active
             # workflow is eligible each tick (FIFO), not just the oldest 20.
             max_workflows = (
@@ -2843,6 +2867,19 @@ def get_last_tick_at() -> datetime | None:
     return _LAST_TICK_AT
 
 
+def _gauntlet_worker_sample(checked_at: str) -> dict[str, object]:
+    """Sample in the scheduler process. API workers have independent pools."""
+    try:
+        from forven.gauntlet.worker import runtime_status
+
+        active = runtime_status()["active_steps"]
+    except Exception:
+        # A missing measurement must not prevent the heartbeat from landing.
+        log.debug("Gauntlet worker count unavailable", exc_info=True)
+        active = None
+    return {"active": active, "checked_at": checked_at}
+
+
 def _record_scheduler_tick_success() -> None:
     """Write scheduler progress heartbeat for watchdog consumption."""
     global _LAST_TICK_AT
@@ -2852,6 +2889,7 @@ def _record_scheduler_tick_success() -> None:
         now_iso = now.isoformat()
         kv_set_many_best_effort({
             "scheduler:last_successful_tick": now_iso,
+            "scheduler:gauntlet_workers": _gauntlet_worker_sample(now_iso),
             "scheduler:last_progress_at": now_iso,
             "scheduler:consecutive_errors": "0",
         })
@@ -2866,7 +2904,10 @@ def _record_scheduler_tick_progress(*, started: bool = False) -> None:
     _LAST_TICK_AT = now
     try:
         now_iso = now.isoformat()
-        sample = {"scheduler:last_progress_at": now_iso}
+        sample = {
+            "scheduler:last_progress_at": now_iso,
+            "scheduler:gauntlet_workers": _gauntlet_worker_sample(now_iso),
+        }
         if started:
             sample["scheduler:last_tick_started"] = now_iso
         kv_set_many_best_effort(sample)
@@ -2894,7 +2935,7 @@ def _record_scheduler_tick_failure(error: Exception) -> int:
 
 async def run_scheduler_loop(interval_seconds: int = 30):
     """Main scheduler loop — checks jobs every interval."""
-    init_db()
+    await asyncio.to_thread(init_runtime_db, worker=True)
     _log_resolved_config_snapshot()
     _verify_signal_execution_cadence()
     # App-open catch-up: collapse missed cycles into a single run. Forven
@@ -2965,9 +3006,10 @@ async def run_scheduler_loop(interval_seconds: int = 30):
                     # off, and keep ticking. The 900s tick watchdog still bounds any
                     # single wedged tick, so this cannot hot-spin.
                     try:
-                        init_db()
+                        init_runtime_db()
                     except Exception as reinit_err:
                         log.error("DB reinit during circuit-breaker recovery failed: %s", reinit_err)
+                        raise
                     consecutive_errors = 0
                     await asyncio.sleep(min(interval_seconds * 4, 120))
                     continue
@@ -2991,9 +3033,10 @@ async def run_scheduler_loop(interval_seconds: int = 30):
             elif consecutive_errors >= _SCHEDULER_CIRCUIT_BREAKER_REINIT:
                 log.error("Scheduler circuit breaker: %d failures — reinitializing DB", consecutive_errors)
                 try:
-                    init_db()
+                    init_runtime_db()
                 except Exception as reinit_err:
                     log.error("DB reinit failed: %s", reinit_err)
+                    raise
 
             elif consecutive_errors >= _SCHEDULER_CIRCUIT_BREAKER_ALERT:
                 log.error("Scheduler circuit breaker: %d consecutive failures — alerting", consecutive_errors)
@@ -3016,7 +3059,7 @@ async def run_scheduler_loop(interval_seconds: int = 30):
 
 def seed_forven_jobs():
     """Create the default Forven 2.0 Continuous Learning scheduler jobs."""
-    init_db()
+    init_runtime_db(worker=True)
     default_openai_model = get_default_model_for_provider("openai")
     tuning = _load_runtime_scheduler_tuning()
     auto_cadence = bool(tuning.get("throughput_auto_scheduler_control"))
@@ -3721,7 +3764,7 @@ def reconcile_forven_jobs() -> dict[str, int]:
 
 def ensure_monitoring_jobs() -> int:
     """Ensure critical monitoring jobs exist on older installs."""
-    init_db()
+    init_runtime_db(worker=True)
     existing_ids = {j["id"] for j in get_jobs()}
     added = 0
 
@@ -3850,7 +3893,7 @@ def migrate_from_openclaw():
     from rich.console import Console
     console = Console()
 
-    init_db()
+    init_runtime_db()
 
     # Delete any old OpenClaw jobs
     with get_db() as conn:

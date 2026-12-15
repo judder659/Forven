@@ -6,13 +6,13 @@
    root layout). The sc-* Tailwind colours carry the same values. */
 :root {
 	color-scheme: dark;
-	--bg-primary: #07080a;
-	--bg-secondary: #0c0e11;
-	--bg-panel: #11141a;
-	--border-color: #1c2026;
-	--text-primary: #eef1f5;
-	--text-secondary: #aab1bc;
-	--accent: #eef1f5;
+	--bg-primary: #0b1018;
+	--bg-secondary: #111824;
+	--bg-panel: #182131;
+	--border-color: #253246;
+	--text-primary: #f1f5fc;
+	--text-secondary: #bdc9db;
+	--accent: #f1f5fc;
 	--success: #22c55e;
 	--warning: #eab308;
 	--error: #ef4444;
@@ -34,8 +34,8 @@ td {
 
 /* Ensure all select options have dark background */
 select option {
-    background-color: #0c0e11;
-    color: #eef1f5;
+    background-color: #111824;
+    color: #f1f5fc;
 }
 
 /* Scrollbar styling for Webkit */
@@ -49,12 +49,12 @@ select option {
 }
 
 ::-webkit-scrollbar-thumb {
-	background: #2a2f38;
+	background: #384960;
 	border-radius: 4px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-	background: #4b525c;
+	background: #8292ab;
 }
 
 /* Shared layout and control classes */
@@ -87,7 +87,7 @@ select option {
 
     .terminal-select {
         @apply bg-sc-panel2 border border-sc-line2 text-sc-ink pl-2.5 pr-8 py-1.5 text-[13px] focus:outline-none focus:border-sc-ink3 focus:ring-0 rounded-md w-full appearance-none cursor-pointer hover:border-sc-ink4;
-        background-image: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' fill='none' viewBox='0 0 20 20'%3e%3cpath stroke='%23747c88' stroke-linecap='round' stroke-linejoin='round' stroke-width='1.5' d='M6 8l4 4 4-4'/%3e%3c/svg%3e");
+        background-image: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' fill='none' viewBox='0 0 20 20'%3e%3cpath stroke='%2395a6bd' stroke-linecap='round' stroke-linejoin='round' stroke-width='1.5' d='M6 8l4 4 4-4'/%3e%3c/svg%3e");
         background-position: right 0.5rem center;
         background-repeat: no-repeat;
         background-size: 1.5em 1.5em;
@@ -102,7 +102,7 @@ select option {
     }
 
     .terminal-button-primary {
-        @apply bg-sc-ink text-[#0b0d10] border border-sc-ink px-3 py-1.5 text-[12px] font-medium rounded-md hover:bg-white hover:border-white transition-colors duration-150 disabled:opacity-50 disabled:cursor-not-allowed;
+        @apply bg-sc-accent text-[#081628] border border-sc-accent px-3 py-1.5 text-[12px] font-medium rounded-md hover:bg-blue-200 hover:border-blue-200 transition-colors duration-150 disabled:opacity-50 disabled:cursor-not-allowed;
     }
 
     .terminal-button-danger {
@@ -137,6 +137,6 @@ html.comfortable :is(td, th) {
     padding-block: 0.65rem;
 }
 :where(button, a, input, select, textarea, summary):focus-visible {
-    outline: 2px solid var(--sc-ink, currentColor);
+    outline: 2px solid #85b6ff;
     outline-offset: 2px;
 }

@@ -6,16 +6,19 @@ export function buildStrategyHref(
 	strategyId: unknown,
 	options?: {
 		returnTo?: string | null;
+		resultId?: string | null;
 	}
 ): string {
 	const normalizedId = normalizeStrategyId(strategyId);
-	if (!normalizedId) return '';
+	if (!normalizedId || normalizedId === '.' || normalizedId === '..') return '';
 
 	const base = `/lab/strategy/${encodeURIComponent(normalizedId)}`;
 	const normalizedReturnTo = typeof options?.returnTo === 'string'
 		? options.returnTo.trim()
 		: '';
-	return normalizedReturnTo
-		? `${base}?returnTo=${encodeURIComponent(normalizedReturnTo)}`
-		: base;
+	const query: string[] = [];
+	if (normalizedReturnTo) query.push(`returnTo=${encodeURIComponent(normalizedReturnTo)}`);
+	const resultId = options?.resultId?.trim();
+	if (resultId) query.push(`resultId=${encodeURIComponent(resultId)}`);
+	return query.length ? `${base}?${query.join('&')}` : base;
 }

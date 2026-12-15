@@ -484,7 +484,10 @@ def test_missing_backtest_trades_cases():
     rebuilding = _paper_check_override({"key": "backtest_trades", "ok": False, "code": "backtest_rebuilding"}, *default)
     assert (rebuilding[0], rebuilding[2][0]) == ("evidence", "wait")
     failed = _paper_check_override({"key": "backtest_trades", "ok": False, "code": "backtest_rebuild_failed"}, *default)
-    assert failed[:2] == ("merit", "backtest_rebuild_failed") and failed[2][0] == "run_backtest"
+    # The artifact is still missing. Exhausting automatic repair requires
+    # intervention, but no measurement has been made against the strategy.
+    assert failed[:2] == ("evidence", "backtest_rebuild_failed") and failed[2][0] == "run_backtest"
+    assert "re-run" in failed[2][1]
 
 
 def test_thin_edge_waits_on_paper_while_the_retire_sweep_can_settle_it():
@@ -498,3 +501,27 @@ def test_thin_edge_waits_on_paper_while_the_retire_sweep_can_settle_it():
     assert "4 matching trades" in action[1] and "archived at 20" in action[1]
     # Retirement off: nothing settles it on its own, so it stays the operator's call.
     assert _paper_check_override({**check, "retire_trades": 0}, *default) == default
+
+
+def test_fleet_gate_reads_share_one_connection_without_hiding_changes(
+    forven_db: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import Mock
+
+    from forven import db
+
+    with get_db() as conn:
+        _insert_strategy(conn, "s-scoped", "quick_screen")
+    connect = Mock(wraps=db._connect_db)
+    monkeypatch.setattr(db, "_connect_db", connect)
+    with db.kv_read_scope():
+        for _ in range(3):
+            ok, why = evaluate_promotion("s-scoped", "quick_screen", "gauntlet", dry_run=True)
+            assert not ok and why.reason_code == "no_metrics_error"
+        assert connect.call_count == 1
+        with get_db() as writer:
+            writer.execute("UPDATE strategies SET symbol = 'GENERIC' WHERE id = 's-scoped'")
+        ok, why = evaluate_promotion("s-scoped", "quick_screen", "gauntlet", dry_run=True)
+        assert not ok and "symbol" in why.lower()
+        assert connect.call_count == 2
+    assert getattr(db._KV_READ_LOCAL, "connection", None) is None

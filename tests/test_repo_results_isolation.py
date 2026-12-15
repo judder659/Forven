@@ -13,6 +13,27 @@ import forven.config as cfg
 REPO_RESULTS = Path(cfg.__file__).resolve().parent.parent / "data" / "results"
 
 
+def test_reset_and_auth_keep_all_files_in_this_tests_home(_isolate_forven_home: Path) -> None:
+    import forven.db as db
+    from forven import secret_storage
+    from forven.auth import store
+
+    home = _isolate_forven_home
+    assert db.FORVEN_HOME == cfg.FORVEN_HOME == home
+    assert db.AUTH_FILE == cfg.AUTH_FILE == store.AUTH_FILE == home / "auth.json"
+    assert store.LOCK_PATH == home / "auth.lock"
+    assert home.parent in secret_storage._preferred_key_path().parents
+    assert not store.AUTH_FILE.exists()
+
+
+def test_encryption_keys_do_not_follow_the_previous_test(_isolate_forven_home: Path) -> None:
+    from forven import secret_storage
+
+    encrypted = secret_storage.encrypt_secret("synthetic fixture")
+    assert secret_storage.decrypt_secret(encrypted) == "synthetic fixture"
+    assert secret_storage._key_path().is_relative_to(_isolate_forven_home.parent)
+
+
 def test_the_suite_points_repo_results_at_a_temp_folder():
     assert cfg.repo_results_dir() != REPO_RESULTS
     assert cfg.FORVEN_HOME in cfg.repo_results_dir().parents

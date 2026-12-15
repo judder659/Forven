@@ -4,6 +4,7 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 [Windows.Forms.Application]::EnableVisualStyles()
 $root = $PSScriptRoot
+. (Join-Path $root 'scripts/launcher-services.ps1')
 $temp = Join-Path $root '.tmp/launcher'
 New-Item -ItemType Directory -Path $temp -Force | Out-Null
 $script:pollProcess = $null
@@ -77,8 +78,11 @@ $script:buttons+=New-Button 'Start Forven' 28 112 150 { Invoke-Control 'start' '
 $script:buttons+=New-Button 'Restart Forven' 190 112 150 { Invoke-Control 'restart' 'all' }
 $script:buttons+=New-Button 'Stop Forven' 352 112 150 { Invoke-Control 'stop' 'all' }
 $open=New-Button 'Open Forven' 688 112 180 {
-    $port=if ($env:VITE_PORT) { [int]$env:VITE_PORT } else { 5173 }
-    Start-Process "http://localhost:$port"
+    $port=if ($env:VITE_PORT) { [int]$env:VITE_PORT } elseif ($env:FRONTEND_PORT) { [int]$env:FRONTEND_PORT } else { 5173 }
+    try {
+        $probeHost = Get-LauncherProbeHost
+        Start-Process "http://${probeHost}:$port"
+    } catch { $message.Text='Check the dashboard address and port in the launcher environment.' }
 }
 $open.ForeColor=[Drawing.Color]::Gold
 $null=New-Label 'SERVICES' 28 176 300

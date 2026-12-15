@@ -39,7 +39,19 @@ import math
 import os
 import re
 import sqlite3
+from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
+from enum import StrEnum
+from pathlib import Path
+
+from forven.result_artifacts import (
+    open_result_file,
+    removed_result_key,
+    result_artifact_candidate_ids as _result_artifact_candidate_ids,
+    safe_directory,
+    safe_result_artifact_key as _safe_result_artifact_key,
+    write_artifact,
+)
 
 
 log = logging.getLogger("forven.api")
@@ -161,7 +173,7 @@ def _parse_json_blob(value, default):
 
 def _extract_result_type(result_id: str, meta: dict) -> str:
     raw = str((meta or {}).get("result_type") or "").strip().lower()
-    if raw in {"backtest", "optimization", "walk_forward", "grid_search"}:
+    if raw in {"backtest", "example", "optimization", "walk_forward", "grid_search"}:
         return raw
     rid = str(result_id or "").strip().lower()
     if rid.startswith("opt_") or rid.startswith("optimization_"):
@@ -281,10 +293,10 @@ def _normalize_trade_rows(value) -> list[dict]:
             ratio = _coerce_legacy_metadata_float(raw_return, 0.0)
             display_return_pct = ratio * 100.0
         else:
-            ratio = 0.0
-
-        if ratio == 0.0 and ep and xp and ep != 0:
-            ratio = (xp - ep) / ep
+            # Only legacy rows without a recorded return need a price
+            # estimate. A measured zero can be net of costs or a partial size.
+            sign = -1.0 if str(row.get("direction") or "").strip().lower() == "short" else 1.0
+            ratio = sign * (xp - ep) / ep if ep and xp else 0.0
             display_return_pct = ratio * 100.0
 
         # Legacy artifacts wrote `pnl` = `return_pct` = the raw ratio (the bug
@@ -316,8 +328,9 @@ def _normalize_trade_rows(value) -> list[dict]:
             trade["mfe"] = _coerce_legacy_metadata_float(row.get("mfe"))
         if row.get("direction") not in (None, ""):
             trade["direction"] = str(row["direction"])
-        if row.get("bars_held") not in (None, ""):
-            trade["bars_held"] = int(row["bars_held"])
+        bars_held = _history_number(row.get("bars_held"))
+        if bars_held is not None:
+            trade["bars_held"] = int(bars_held)
         if row.get("exit_reason") not in (None, ""):
             trade["exit_reason"] = str(row["exit_reason"])
         if row.get("size_fraction") not in (None, ""):
@@ -444,10 +457,6 @@ def _normalize_backtest_chart_context_payload(value) -> dict | None:
     }
 
 
-def _safe_result_artifact_key(value: object) -> str:
-    return re.sub(r"[^A-Za-z0-9._-]+", "-", str(value or "").strip()).strip("-") or "result"
-
-
 def _load_result_json_artifact(result_id: str, meta: dict, result_type: str, suffix: str) -> tuple[object, str | None]:
     candidates = _result_artifact_candidate_ids(result_id, meta, result_type)
     for base_dir in core._result_data_dirs():
@@ -456,42 +465,11 @@ def _load_result_json_artifact(result_id: str, meta: dict, result_type: str, suf
             if not os.path.exists(path):
                 continue
             try:
-                with open(path, "r", encoding="utf-8") as fh:
+                with open(path, "r", encoding="utf-8", opener=open_result_file) as fh:
                     return _parse_json_blob(fh.read(), None), path
             except Exception:
                 continue
     return None, None
-
-
-def _result_artifact_candidate_ids(result_id: str, meta: dict, result_type: str) -> list[str]:
-    candidates: list[str] = []
-
-    def _add(candidate: str):
-        candidate = str(candidate or "").strip()
-        if not candidate:
-            return
-        # SECURITY (audit 2026-06-22, L4): sanitize BEFORE the value is joined into
-        # an artifact filename. An unsanitized result_id like '..\\..\\secrets'
-        # would escape data/results via os.path.join on Windows (the route regex
-        # matches backslashes) → arbitrary-file read. Mirror the write side's
-        # _safe_result_artifact_key so legit ids are unchanged but separators/.. die.
-        candidate = _safe_result_artifact_key(candidate)
-        if candidate not in candidates:
-            candidates.append(candidate)
-
-    _add(result_id)
-    job_id = str((meta or {}).get("job_id") or "").strip()
-    if job_id:
-        _add(job_id)
-        if not job_id.startswith(("bt_", "wf_", "opt_", "gs_")):
-            prefix = {
-                "backtest": "bt",
-                "walk_forward": "wf",
-                "optimization": "opt",
-                "grid_search": "gs",
-            }.get(result_type, "bt")
-            _add(f"{prefix}_{job_id}")
-    return candidates
 
 
 def _load_result_artifacts(result_id: str, meta: dict, result_type: str) -> dict:
@@ -512,13 +490,13 @@ def _load_result_artifacts(result_id: str, meta: dict, result_type: str) -> dict
                 equity_curve_full = None
                 benchmark_curve_full = None
                 if os.path.exists(eq_path):
-                    with open(eq_path, "r", encoding="utf-8") as fh:
+                    with open(eq_path, "r", encoding="utf-8", opener=open_result_file) as fh:
                         raw = _parse_json_blob(fh.read(), [])
                         parsed = _normalize_equity_points(raw)
                         if parsed:
                             equity_curve = parsed
                 if os.path.exists(tr_path):
-                    with open(tr_path, "r", encoding="utf-8") as fh:
+                    with open(tr_path, "r", encoding="utf-8", opener=open_result_file) as fh:
                         raw = _parse_json_blob(fh.read(), [])
                         parsed = _normalize_trade_rows(raw)
                         if parsed:
@@ -526,7 +504,7 @@ def _load_result_artifacts(result_id: str, meta: dict, result_type: str) -> dict
                         elif isinstance(raw, list):
                             trades = []
                 if os.path.exists(bm_path):
-                    with open(bm_path, "r", encoding="utf-8") as fh:
+                    with open(bm_path, "r", encoding="utf-8", opener=open_result_file) as fh:
                         raw = _parse_json_blob(fh.read(), [])
                         parsed = _normalize_equity_points(raw)
                         if parsed:
@@ -535,13 +513,13 @@ def _load_result_artifacts(result_id: str, meta: dict, result_type: str) -> dict
                 # Absent on results created before this was added → frontend falls
                 # back to the OOS-only curve.
                 if os.path.exists(eqf_path):
-                    with open(eqf_path, "r", encoding="utf-8") as fh:
+                    with open(eqf_path, "r", encoding="utf-8", opener=open_result_file) as fh:
                         raw = _parse_json_blob(fh.read(), [])
                         parsed = _normalize_equity_points(raw)
                         if parsed:
                             equity_curve_full = parsed
                 if os.path.exists(bmf_path):
-                    with open(bmf_path, "r", encoding="utf-8") as fh:
+                    with open(bmf_path, "r", encoding="utf-8", opener=open_result_file) as fh:
                         raw = _parse_json_blob(fh.read(), [])
                         parsed = _normalize_equity_points(raw)
                         if parsed:
@@ -641,34 +619,37 @@ def _build_synthetic_equity_curve(summary: dict, config: dict) -> list[dict]:
 
 
 def _build_sqlite_backtest_detail(result_id: str) -> dict | None:
-    """Build a result detail payload from the backtest_results SQLite table.
-
-    This is faster and more reliable than ChromaDB and avoids segfaults on
-    Windows that occur with certain ChromaDB/ONNX combinations.
-    """
+    """Resolve a result or its job link before considering partial file artifacts."""
     try:
         with core.get_db() as conn:
             row = conn.execute(
                 "SELECT * FROM backtest_results WHERE result_id = ?",
                 (result_id,),
             ).fetchone()
+            if not row and result_id:
+                # The URL returned while a job is running can survive completion.
+                # A file-only lookup loses the evaluation window and funding flags.
+                row = conn.execute(
+                    """SELECT * FROM backtest_results
+                       WHERE CASE WHEN json_valid(config_json)
+                                  THEN json_extract(config_json, '$.job_id') END = ?
+                       ORDER BY created_at DESC LIMIT 1""",
+                    (result_id,),
+                ).fetchone()
             if not row:
                 return None
     except Exception:
         return None
 
-    import json as _json
-
-    metrics_raw = {}
-    try:
-        metrics_raw = _json.loads(row["metrics_json"] or "{}")
-    except Exception:
-        pass
-    config_raw = {}
-    try:
-        config_raw = _json.loads(row["config_json"] or "{}")
-    except Exception:
-        pass
+    result_id = str(row["result_id"])
+    metrics_raw = _parse_json_blob(row["metrics_json"], {})
+    config_raw = _parse_json_blob(row["config_json"], {})
+    if not isinstance(metrics_raw, dict):
+        metrics_raw = {}
+    if not isinstance(config_raw, dict):
+        config_raw = {}
+    if config_raw.get("status") == "purged":
+        return None
 
     result_type = str(row["result_type"] or "backtest")
     strategy_id = str(row["strategy_id"] or "")
@@ -692,11 +673,11 @@ def _build_sqlite_backtest_detail(result_id: str) -> dict | None:
         error_detail = "Run failed before an error message was persisted"
     job_id = str(config_raw.get("job_id") or metrics_raw.get("job_id") or "").strip() or None
 
-    def _mf(key: str, *alt_keys: str, default=0.0):
+    def _mf(key: str, *alt_keys: str, default: float | None = 0.0) -> float | None:
         for k in (key,) + alt_keys:
-            v = metrics_raw.get(k)
-            if v is not None and v != "":
-                return _coerce_legacy_metadata_float(v, default)
+            number = _history_number(metrics_raw.get(k))
+            if number is not None:
+                return number
         return default
 
     total_return = _mf("total_return_pct", "total_return")
@@ -704,7 +685,7 @@ def _build_sqlite_backtest_detail(result_id: str) -> dict | None:
     sortino = _mf("sortino", "sortino_ratio")
     max_dd = _mf("max_drawdown_pct", "max_drawdown")
     win_rate = _mf("win_rate", "win_rate_pct")
-    profit_factor = _mf("profit_factor", "pf")
+    profit_factor, unbounded = _stored_profit_factor(metrics_raw)
     total_trades = int(_mf("total_trades", "trades") or 0)
     cagr = _mf("cagr", "cagr_pct", "annualized_return_pct", default=None)
     avg_trade = _mf("avg_trade_pct", "avg_trade", default=None)
@@ -742,12 +723,14 @@ def _build_sqlite_backtest_detail(result_id: str) -> dict | None:
         if isinstance(v, dict) and v:
             metrics_out[k] = v
     for k in (
-        "annualized_return_reliable", "sharpe_is_reliable", "profit_factor_is_infinite",
+        "annualized_return_reliable", "sharpe_is_reliable",
         "funding_applied", "funding_complete",
     ):
         v = metrics_raw.get(k)
         if isinstance(v, bool):
             metrics_out[k] = v
+    if unbounded or isinstance(metrics_raw.get("profit_factor_is_infinite"), bool):
+        metrics_out["profit_factor_is_infinite"] = unbounded
     for k in ("funding_coverage_pct", "avg_bars_held", "breakeven_trades"):
         v = metrics_raw.get(k)
         if v is not None:
@@ -803,7 +786,10 @@ def _build_sqlite_backtest_detail(result_id: str) -> dict | None:
         "config": config_out,
         "status": status,
         "error": error_detail or None,
-        "warnings": [],
+        "warnings": (
+            [str(message).strip() for message in config_out["warnings"] if str(message).strip()]
+            if isinstance(config_out.get("warnings"), list) else []
+        ),
     }
     if artifacts.get("equity_curve") is not None:
         detail["equity_curve"] = artifacts["equity_curve"]
@@ -960,6 +946,13 @@ def _build_file_only_backtest_detail(result_id: str) -> dict | None:
     }
 
 
+class BacktestVerdict(StrEnum):
+    INSUFFICIENT = "Insufficient Data"
+    PROMISING = "Promising"
+    MARGINAL = "Marginal"
+    WEAK = "Weak"
+
+
 def calculate_backtest_verdict(metrics: dict) -> str:
     """Calculate an honest backtest verdict based on multiple risk/reward metrics."""
     total_trades = int(metrics.get("total_trades", 0))
@@ -968,18 +961,18 @@ def calculate_backtest_verdict(metrics: dict) -> str:
     max_dd = float(metrics.get("max_drawdown") or metrics.get("max_drawdown_pct") or 0.0)
 
     if total_trades < 3:
-        return "Insufficient Data"
+        return BacktestVerdict.INSUFFICIENT.value
 
     # Promising: Robust sample, healthy risk-adjusted returns, and positive edge
     if total_trades >= 15 and sharpe >= 1.0 and profit_factor >= 1.3 and max_dd < 35:
-        return "Promising"
+        return BacktestVerdict.PROMISING.value
 
     # Marginal: Could work, but tighter margins or smaller sample
     if total_trades >= 8 and sharpe >= 0.5 and profit_factor >= 1.1 and max_dd < 50:
-        return "Marginal"
+        return BacktestVerdict.MARGINAL.value
 
     # Weak: Low sample, poor risk-adjusted returns, or excessive drawdown
-    return "Weak"
+    return BacktestVerdict.WEAK.value
 
 
 def _sqlite_backtest_summaries(
@@ -1036,6 +1029,18 @@ def _history_number(value: object) -> float | None:
     except (ValueError, OverflowError, TypeError):
         return None
     return parsed if parsed is not None and math.isfinite(parsed) else None
+
+
+def _stored_profit_factor(metrics: dict, *, missing: float | None = None) -> tuple[float | None, bool]:
+    """Represent a loss-free run as JSON null plus a flag, including old numeric Infinity."""
+    value = metrics.get("profit_factor")
+    if value in (None, ""):
+        value = metrics.get("pf")
+    if metrics.get("profit_factor_is_infinite") is True or value == math.inf:
+        return None, True
+    if value in (None, ""):
+        return missing, False
+    return _history_number(value), False
 
 
 def _history_percent(value: float | None, scored_window: str | None) -> float | None:
@@ -1125,13 +1130,13 @@ def _summarize_rows(
 
         trade_count = _metric_float(metrics_raw, "total_trades", "trades", default=missing)
         total_trades = int(trade_count) if trade_count is not None and math.isfinite(trade_count) else 0
-        profit_factor = _metric_float(metrics_raw, "profit_factor", "pf", default=0.0)
-        verdict = str(metrics_raw.get("verdict") or metrics_raw.get("wfa_verdict") or "").strip()
+        profit_factor, unbounded = _stored_profit_factor(metrics_raw, missing=missing)
+        verdict = str(metrics_raw.get("verdict") or "").strip() or str(metrics_raw.get("wfa_verdict") or "").strip()
         if not verdict:
             verdict = calculate_backtest_verdict({
                 "total_trades": total_trades,
                 "sharpe": _metric_float(metrics_raw, "sharpe", "sharpe_ratio", default=0.0),
-                "profit_factor": profit_factor,
+                "profit_factor": math.inf if unbounded else profit_factor,
                 "max_drawdown": _metric_float(metrics_raw, "max_drawdown_pct", "max_drawdown", default=0.0),
             })
 
@@ -1160,15 +1165,15 @@ def _summarize_rows(
             "max_drawdown": _metric_float(metrics_raw, "max_drawdown_pct", "max_drawdown", default=missing),
             "win_rate": _ratio_to_percent(metrics_raw.get("win_rate")),
             "total_trades": total_trades if trade_count is not None else None,
-            "profit_factor": _metric_float(metrics_raw, "profit_factor", "pf", default=missing),
+            "profit_factor": profit_factor,
             "result_type": str(row["result_type"] or "backtest"),
             "verdict": verdict,
         }
         if history:
             stamp = config_raw.get("engine_version")
             summary["engine_version"] = artifact_engine_version(config_raw) if str(stamp).isdecimal() else None
-        if metrics_raw.get("profit_factor_is_infinite") is not None:
-            summary["profit_factor_is_infinite"] = bool(metrics_raw.get("profit_factor_is_infinite"))
+        if unbounded or isinstance(metrics_raw.get("profit_factor_is_infinite"), bool):
+            summary["profit_factor_is_infinite"] = unbounded
         summaries.append(summary)
         if len(summaries) >= int(limit or 200):
             break
@@ -1717,6 +1722,183 @@ def _normalize_backtest_detail(record: dict) -> dict:
     }
 
 
+class _ResultTrash:
+    """Manage local visibility independently of immutable one-shot accounting."""
+
+    _SELECT = """
+        SELECT t.rowid AS trash_row, t.result_id AS trash_id, t.deleted_at AS trashed_at,
+               {payload}, b.result_id IN (
+                   SELECT pinned_backtest_id FROM strategies WHERE pinned_backtest_id IS NOT NULL
+               ) AS pinned
+          FROM backtest_result_trash t
+          LEFT JOIN backtest_results b ON b.result_id=t.result_id
+    """
+    _ACTIVE = {"running", "queued", "pending", "processing", "polling", "in_progress"}
+
+    @staticmethod
+    def _removed_key(identifier: str) -> str:
+        # A file-only fallback can redisplay an explicitly removed result via
+        # the run or its job link. Store no payload, path or raw identifier.
+        return removed_result_key(identifier)
+
+    @classmethod
+    def was_removed(cls, identifier: str) -> bool:
+        return bool(core.kv_get(cls._removed_key(identifier), False))
+
+    @staticmethod
+    def _config(row: sqlite3.Row) -> dict:
+        config = _parse_json_blob(row["config_json"], {})
+        return config if isinstance(config, dict) else {}
+
+    @classmethod
+    def _active(cls, row: sqlite3.Row) -> bool:
+        config = cls._config(row)
+        metrics = _parse_json_blob(row["metrics_json"], {})
+        metric_status = metrics.get("status") if isinstance(metrics, dict) else None
+        return any(str(value or "").strip().lower() in cls._ACTIVE for value in (config.get("status"), metric_status))
+
+    @classmethod
+    def _protection(cls, row: sqlite3.Row) -> str | None:
+        if not row["result_id"]:
+            return "This result is managed at its source. You can restore its local listing."
+        if cls._active(row):
+            return "This job is still active. Wait for it to finish or cancel it before deleting the result."
+        if row["pinned"]:
+            return "A strategy uses this result as its default. Choose another default before deleting it."
+        if row["result_type"] == "holdout":
+            config = cls._config(row)
+            request = config.get("request")
+            if not (config.get("params_hash") and isinstance(request, dict) and request.get("family") and request.get("cutoff")):
+                return "The held-back test has incomplete audit data. Restore it and review its original record."
+        return None
+
+    @classmethod
+    def list_results(cls, limit: int, retention_days: int) -> list[dict]:
+        with core.get_db() as conn:
+            rows = conn.execute(
+                cls._SELECT.format(payload="b.*") + " ORDER BY julianday(t.deleted_at) DESC, t.rowid DESC LIMIT ?",
+                (max(1, min(int(limit), 1000)),),
+            ).fetchall()
+        now = datetime.now(timezone.utc)
+        out = []
+        for row in rows:
+            protected = cls._protection(row)
+            holdout = row["result_type"] == "holdout"
+            days = None
+            if retention_days and not protected and not holdout:
+                try:
+                    deleted = datetime.fromisoformat(row["trashed_at"].replace("Z", "+00:00"))
+                    if deleted.tzinfo is None:
+                        deleted = deleted.replace(tzinfo=timezone.utc)
+                    days = min(retention_days, max(0, retention_days - (now - deleted).days))
+                except (TypeError, ValueError, OverflowError):
+                    pass
+            summary = _summarize_rows([row], set(), None, None, 1, history=True) if row["result_id"] else []
+            data = summary[0] if summary else {}
+            out.append({
+                "id": row["trash_id"], "job_id": data.get("job_id", row["trash_id"]),
+                "strategy_id": data.get("strategy_id", ""), "strategy_name": data.get("strategy_name", "External result"),
+                "symbol": data.get("symbol", ""), "timeframe": data.get("timeframe", ""),
+                "result_type": data.get("result_type", "external"), "created_at": data.get("created_at", ""),
+                "deleted_at": row["trashed_at"], "days_until_purge": days, "protected_reason": protected,
+                "retains_holdout_draw": holdout,
+                "total_return": None if holdout else data.get("total_return"),
+                "annualized_return_pct": None if holdout else data.get("annualized_return_pct"),
+                "sharpe_ratio": None if holdout else data.get("sharpe_ratio"),
+            })
+        return core.json_safe_payload(out)
+
+    @classmethod
+    def set_deleted(cls, ids: list[str], *, deleted: bool) -> int:
+        from forven.db import get_db_immediate
+
+        targets = list(dict.fromkeys(rid.strip() for rid in ids if isinstance(rid, str) and rid.strip()))
+        with get_db_immediate() as conn:
+            for rid in targets:
+                if deleted:
+                    row = conn.execute(
+                        "SELECT config_json, metrics_json FROM backtest_results WHERE result_id=?", (rid,),
+                    ).fetchone()
+                    if row and cls._active(row):
+                        raise core.HTTPException(409, "Wait for the job to finish or cancel it before moving it to trash.")
+                    if (row is None or cls._config(row).get("status") == "purged") and conn.execute(
+                        "SELECT 1 FROM kv WHERE key=?", (cls._removed_key(rid),),
+                    ).fetchone():
+                        raise core.HTTPException(404, "This result was permanently removed.")
+                elif not conn.execute("SELECT 1 FROM backtest_result_trash WHERE result_id=?", (rid,)).fetchone():
+                    raise core.HTTPException(404, "Result is not in the trash. Refresh the list.")
+                try:
+                    _set_backtest_result_trash(conn, rid, deleted=deleted)
+                except sqlite3.Error as exc:
+                    raise core.HTTPException(409, "Could not update the trash. Refresh history and try again.") from exc
+        return len(targets)
+
+    @classmethod
+    def _purge_rows(cls, conn: sqlite3.Connection, result_id: str | None) -> Iterator[sqlite3.Row]:
+        # Never mutate a table while iterating a live SELECT on it. Materialize
+        # a bounded page under the same writer lock, without loading trade arrays.
+        query = cls._SELECT.format(payload="""
+            b.result_id, b.result_type, b.config_json,
+            CASE WHEN json_valid(b.metrics_json)
+                 THEN json_object('status', json_extract(b.metrics_json, '$.status')) END AS metrics_json
+        """)
+        if result_id is not None:
+            yield from conn.execute(query + " WHERE t.result_id=?", (result_id,)).fetchall()
+            return
+        cursor = None
+        while True:
+            after, params = ("", ()) if cursor is None else (" WHERE t.rowid > ?", (cursor,))
+            rows = conn.execute(query + after + " ORDER BY t.rowid LIMIT 128", params).fetchall()
+            if not rows:
+                return
+            cursor = rows[-1]["trash_row"]
+            yield from rows
+
+    @classmethod
+    def purge(cls, result_id: str | None = None) -> dict:
+        """Explicit purge only. Never remove independent artifact files or reset a held-back draw."""
+        from forven.db import get_db_immediate
+
+        with get_db_immediate() as conn:
+            deleted = protected = 0
+            for row in cls._purge_rows(conn, result_id):
+                refusal = cls._protection(row)
+                if refusal:
+                    if result_id is not None:
+                        raise core.HTTPException(409, refusal)
+                    protected += 1
+                    continue
+                rid = row["result_id"]
+                config = cls._config(row)
+                result_type = row["result_type"]
+                candidates = _result_artifact_candidate_ids(rid, config, result_type)
+                conn.executemany(
+                    "INSERT OR IGNORE INTO kv (key, value) VALUES (?, 'true')",
+                    [(cls._removed_key(candidate),) for candidate in candidates],
+                )
+                if result_type == "holdout":
+                    request = config["request"]
+                    # This redacted, hidden audit row is still part of the
+                    # strategy. A full owner reset removes it by the usual FK.
+                    audit = {
+                        "params_hash": config["params_hash"], "status": "purged",
+                        "request": {"family": request["family"], "cutoff": request["cutoff"]},
+                        "holdout_spent": bool(config.get("holdout_spent")) or str(config.get("status")).lower() == "succeeded",
+                    }
+                    conn.execute(
+                        """UPDATE backtest_results SET config_json=?, metrics_json='{}', start_date=NULL,
+                           end_date=NULL, symbol='', timeframe='', deleted_at=? WHERE result_id=?""",
+                        (json.dumps(audit), row["trashed_at"], rid),
+                    )
+                else:
+                    conn.execute("DELETE FROM backtest_results WHERE result_id=?", (rid,))
+                conn.execute("DELETE FROM backtest_result_trash WHERE result_id=?", (rid,))
+                deleted += 1
+            if result_id is not None and not deleted:
+                raise core.HTTPException(404, "Result is not in the trash. Refresh the list.")
+        return {"status": "ok", "count": deleted, "protected": protected}
+
+
 def _get_backtest_result_deleted_ids(conn) -> set[str]:
     _backtest_trash_table(conn)
     rows = conn.execute("SELECT result_id FROM backtest_result_trash").fetchall()
@@ -1738,8 +1920,10 @@ def _set_backtest_result_trash(conn, result_id: str, deleted: bool = True):
                 "UPDATE backtest_results SET deleted_at = ? WHERE result_id = ?",
                 (deleted_at, result_id),
             )
-        except Exception:
-            pass
+        except sqlite3.OperationalError as exc:
+            # A legacy file-only database can have the tombstone table alone.
+            if "no such table: backtest_results" not in str(exc) and "no such column: deleted_at" not in str(exc):
+                raise
     else:
         conn.execute("DELETE FROM backtest_result_trash WHERE result_id = ?", (result_id,))
         try:
@@ -1747,8 +1931,33 @@ def _set_backtest_result_trash(conn, result_id: str, deleted: bool = True):
                 "UPDATE backtest_results SET deleted_at = NULL WHERE result_id = ?",
                 (result_id,),
             )
-        except Exception:
-            pass
+        except sqlite3.OperationalError as exc:
+            # A legacy file-only database can have the tombstone table alone.
+            if "no such table: backtest_results" not in str(exc) and "no such column: deleted_at" not in str(exc):
+                raise
+
+
+def publish_committed_result(strategy_id: str, result_id: str, job_id: str) -> None:
+    """Foreground and interactive jobs both enter after saving the artifacts."""
+    from forven.backtest_publication import current_submission
+    from forven.gauntlet.store import latest_workflow_status
+    from forven.strategies.backtest import _sync_strategy_metrics_and_promote_if_eligible
+
+    def may_assign(conn: sqlite3.Connection) -> bool:
+        row = conn.execute("SELECT * FROM strategies WHERE id=?", (strategy_id,)).fetchone()
+        return bool(row and current_submission(
+            conn, dict(row), result_id, job_id, workflow_status=latest_workflow_status(strategy_id, conn=conn),
+            require_sync=False,
+        ))
+
+    _sync_strategy_metrics_and_promote_if_eligible(
+        strategy_id, None, promotion_reason="Auto-promoted after backtest gate pass",
+        result_id=result_id, job_id=job_id,
+    )
+    try:
+        core.auto_assign_best_symbol(strategy_id, guard=may_assign)
+    except Exception:
+        log.warning("Could not update the preferred market for %s", strategy_id, exc_info=True)
 
 
 def _persist_backtest_result_row(
@@ -1773,6 +1982,7 @@ def _persist_backtest_result_row(
 
     from forven.data_provenance import stamp_data_fingerprint
     from forven.engine_provenance import stamp_engine_version
+    from forven.gauntlet.worker import attempt_is_current, current_attempt
 
     created_value = str(created_at or core._now()).strip() or core._now()
     start_value = str(start_date or "").strip() or None
@@ -1795,7 +2005,33 @@ def _persist_backtest_result_row(
         stamped_config["execution_contract"] = metrics["execution_contract"]
     config_json = json.dumps(stamped_config, separators=(",", ":"), default=str)
 
+    if stamped_config.get("background_submit") and stamped_config.get("status") == "running":
+        # Only the admitted worker can replace its own queued metrics. A
+        # restart, cancellation or newer result must win over a late worker.
+        with core.get_db() as conn:
+            changed = conn.execute(
+                """UPDATE backtest_results SET symbol=?, timeframe=?, start_date=?, end_date=?,
+                     metrics_json=?, config_json=?
+                   WHERE result_id=? AND strategy_id=? AND result_type=?
+                     AND NULLIF(TRIM(deleted_at), '') IS NULL
+                     AND NOT EXISTS (SELECT 1 FROM backtest_result_trash t WHERE t.result_id=backtest_results.result_id)
+                     AND CASE WHEN json_valid(config_json) THEN
+                         json_extract(config_json, '$.job_id')=?
+                         AND json_extract(config_json, '$.background_submit')=1
+                         AND json_extract(config_json, '$.status')='running' END
+                     AND CASE WHEN json_valid(metrics_json) THEN json(metrics_json)='{"status":"queued"}' END""",
+                (symbol_value, timeframe_value, start_value, end_value, metrics_json, config_json,
+                 normalized_result_id, normalized_strategy_id, result_type_value, stamped_config.get("job_id")),
+            )
+            if changed.rowcount != 1:
+                raise core.HTTPException(409, "This backtest is no longer active. Refresh its status in Backtest History.")
+        return
+
     with core.get_db() as conn:
+        if result_type_value in {"backtest", "timeframe_coverage"} and (claim := current_attempt()):
+            conn.execute("BEGIN IMMEDIATE")
+            if not attempt_is_current(conn, claim, normalized_strategy_id):
+                raise core.HTTPException(409, "The Gauntlet step was cancelled or superseded. Review the latest workflow.")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS backtest_results (
@@ -1855,17 +2091,24 @@ def _persist_backtest_result_row(
         )
 
 
-def _update_optimization_result_row(*, result_id: str, metrics: dict, config: dict) -> None:
-    """Update an existing backtest_results row with final optimization data."""
+def _update_optimization_result_row(*, result_id: str, metrics: dict, config: dict) -> bool:
+    """Publish only while this job still owns a visible, running placeholder."""
     from forven.engine_provenance import stamp_engine_version
 
     metrics_json = json.dumps(metrics or {}, separators=(",", ":"), default=str)
     config_json = json.dumps(stamp_engine_version(config), separators=(",", ":"), default=str)
     with core.get_db() as conn:
-        conn.execute(
-            "UPDATE backtest_results SET metrics_json = ?, config_json = ? WHERE result_id = ?",
-            (metrics_json, config_json, str(result_id).strip()),
+        changed = conn.execute(
+            """UPDATE backtest_results SET metrics_json = ?, config_json = ?
+               WHERE result_type='optimization' AND NULLIF(TRIM(deleted_at), '') IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM backtest_result_trash t WHERE t.result_id=backtest_results.result_id)
+                 AND CASE WHEN json_valid(config_json) THEN
+                     json_extract(config_json, '$.status')='running'
+                     AND json_extract(config_json, '$.job_id')=? END
+                 AND result_id=?""",
+            (metrics_json, config_json, config.get("job_id"), str(result_id).strip()),
         )
+    return bool(changed and changed.rowcount)
 
 
 def _build_backtest_document(
@@ -1973,6 +2216,7 @@ def _build_backtest_chart_context_payload(
     strategy_params: dict | None,
     trades: object,
     warnings: list[str] | None = None,
+    allow_remote_fallback: bool = True,
 ) -> dict | None:
     try:
         from forven.strategies import backtest as backtest_mod
@@ -1987,6 +2231,7 @@ def _build_backtest_chart_context_payload(
             strategy_params=strategy_params if isinstance(strategy_params, dict) else {},
             trades=trades,
             extra_warnings=warnings or [],
+            allow_remote_fallback=allow_remote_fallback,
         )
     except Exception as exc:
         log.warning("Failed to build backtest chart context for %s: %s", result_id, exc)
@@ -2008,74 +2253,56 @@ def _write_backtest_result_artifacts(
     equity_curve_full: list | None = None,
     benchmark_curve_full: list | None = None,
     in_sample_trades: object = None,
-):
-    target_dir = core._ensure_result_data_dir()
+) -> None:
+    """Write independent derived files without risking an already-saved run."""
+    try:
+        directory = Path(core._ensure_result_data_dir())
+        names = dict.fromkeys(_safe_result_artifact_key(key) for key in (result_id, job_id) if key)
 
-    rows = _normalize_trade_artifact_rows(trades)
-    if rows:
-        payload = json.dumps(rows, separators=(",", ":"))
-        for key in (result_id, job_id):
-            safe_key = _safe_result_artifact_key(key)
-            path = os.path.join(target_dir, f"{safe_key}_trades.json")
-            with open(path, "w", encoding="utf-8") as fh:
-                fh.write(payload)
+        def publish(suffix: str, value: list) -> None:
+            payload = json.dumps(value, separators=(",", ":"))
+            for name in names:
+                write_artifact(directory, f"{name}_{suffix}.json", payload)
 
-    # In-sample trades of the same run, kept apart from the OOS ``_trades``
-    # artifact every other reader uses. Written even when empty: the file's
-    # presence is what tells the deflated-Sharpe gate the IS slice was
-    # persisted (a run with no IS trades) rather than predating this artifact.
-    if isinstance(in_sample_trades, list):
-        is_payload = json.dumps(_normalize_trade_artifact_rows(in_sample_trades), separators=(",", ":"))
-        for key in (result_id, job_id):
-            safe_key = _safe_result_artifact_key(key)
-            path = os.path.join(target_dir, f"{safe_key}_{IN_SAMPLE_TRADES_ARTIFACT_SUFFIX}.json")
-            with open(path, "w", encoding="utf-8") as fh:
-                fh.write(is_payload)
-
-    if equity_curve and isinstance(equity_curve, list) and len(equity_curve) > 0:
-        eq_payload = json.dumps(equity_curve, separators=(",", ":"))
-        for key in (result_id, job_id):
-            safe_key = _safe_result_artifact_key(key)
-            path = os.path.join(target_dir, f"{safe_key}_equity.json")
-            with open(path, "w", encoding="utf-8") as fh:
-                fh.write(eq_payload)
-
-    if benchmark_curve and isinstance(benchmark_curve, list) and len(benchmark_curve) > 0:
-        bm_payload = json.dumps(benchmark_curve, separators=(",", ":"))
-        for key in (result_id, job_id):
-            safe_key = _safe_result_artifact_key(key)
-            path = os.path.join(target_dir, f"{safe_key}_benchmark.json")
-            with open(path, "w", encoding="utf-8") as fh:
-                fh.write(bm_payload)
-
-    # Full-window (IS+OOS) curves for the entire-timeframe equity chart, persisted
-    # alongside the OOS-only curves above (which back the OOS metrics/heatmap).
-    if equity_curve_full and isinstance(equity_curve_full, list) and len(equity_curve_full) > 0:
-        eqf_payload = json.dumps(equity_curve_full, separators=(",", ":"))
-        for key in (result_id, job_id):
-            safe_key = _safe_result_artifact_key(key)
-            path = os.path.join(target_dir, f"{safe_key}_equity_full.json")
-            with open(path, "w", encoding="utf-8") as fh:
-                fh.write(eqf_payload)
-
-    if benchmark_curve_full and isinstance(benchmark_curve_full, list) and len(benchmark_curve_full) > 0:
-        bmf_payload = json.dumps(benchmark_curve_full, separators=(",", ":"))
-        for key in (result_id, job_id):
-            safe_key = _safe_result_artifact_key(key)
-            path = os.path.join(target_dir, f"{safe_key}_benchmark_full.json")
-            with open(path, "w", encoding="utf-8") as fh:
-                fh.write(bmf_payload)
+        rows = _normalize_trade_artifact_rows(trades)
+        if rows:
+            publish("trades", rows)
+        # The presence of the IS file, even empty, distinguishes zero trades
+        # from a legacy run with no IS evidence for Deflated Sharpe.
+        if isinstance(in_sample_trades, list):
+            publish(IN_SAMPLE_TRADES_ARTIFACT_SUFFIX, _normalize_trade_artifact_rows(in_sample_trades))
+        for suffix, curve in (
+            ("equity", equity_curve),
+            ("benchmark", benchmark_curve),
+            ("equity_full", equity_curve_full),
+            ("benchmark_full", benchmark_curve_full),
+        ):
+            if isinstance(curve, list) and curve:
+                publish(suffix, curve)
+    except OSError as exc:
+        log.warning("Backtest saved, but some result files could not be written. Check disk space and permissions: %s", exc)
 
 
-def _write_backtest_chart_artifacts(result_id: str, job_id: str, chart_context: object):
-    normalized = _normalize_backtest_chart_context_payload(chart_context)
-    if normalized is None:
+def _write_backtest_chart_artifacts(result_id: str, job_id: str, chart_context: object) -> None:
+    from forven.maintenance import _result_storage_settings, has_disk_headroom_for_chart_artifacts
+
+    if not isinstance(chart_context, dict):
         return
-    normalized["result_id"] = result_id
-    target_dir = core._ensure_result_data_dir()
-    payload = json.dumps(normalized, separators=(",", ":"))
-    for key in (result_id, job_id):
-        safe_key = _safe_result_artifact_key(key)
-        path = os.path.join(target_dir, f"{safe_key}_chart.json")
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write(payload)
+    try:
+        directory = Path(core._ensure_result_data_dir())
+        settings = _result_storage_settings()
+        if not safe_directory(directory) or not has_disk_headroom_for_chart_artifacts(directory, settings):
+            return
+        normalized = _normalize_backtest_chart_context_payload(chart_context)
+        if normalized is None:
+            return
+        normalized["result_id"] = result_id
+        payload = json.dumps(normalized, separators=(",", ":"))
+        names = dict.fromkeys(_safe_result_artifact_key(key) for key in (result_id, job_id) if key)
+        # json.dumps emits ASCII by default. Include each distinct copy.
+        if not has_disk_headroom_for_chart_artifacts(directory, settings, required_bytes=len(payload) * len(names)):
+            return
+        for name in names:
+            write_artifact(directory, f"{name}_chart.json", payload)
+    except OSError as exc:
+        log.warning("Backtest saved without a chart copy. Check disk space and permissions: %s", exc)

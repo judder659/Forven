@@ -78,6 +78,7 @@ def refresh_symbol_registry(catalog: Catalog | None = None) -> dict[str, int]:
 
     active_fs: set[str] = set()
     upserts = 0
+    updates: list[tuple] = []
     with _registry_lock:
         for symbol, market in markets.items():
             if not isinstance(market, dict) or not market.get("swap") or not market.get("linear"):
@@ -100,15 +101,7 @@ def refresh_symbol_registry(catalog: Catalog | None = None) -> dict[str, int]:
                     quote_volume = float(raw) if raw is not None else None
                 except (TypeError, ValueError):
                     quote_volume = None
-            catalog.upsert_symbol_registry(
-                fs_symbol,
-                market="perp",
-                status="active",
-                inception_ts=inception,
-                delist_ts=None,
-                quote_volume_24h=quote_volume,
-                asset_class=market_asset_class(info),
-            )
+            updates.append((fs_symbol, "perp", "active", inception, None, quote_volume, market_asset_class(info)))
             upserts += 1
 
         # Lake symbols the venue no longer lists → delisted, stamped with the
@@ -135,16 +128,12 @@ def refresh_symbol_registry(catalog: Catalog | None = None) -> dict[str, int]:
                     candidate = dataset_last_timestamp_ms(fs_symbol, tf_file.stem)
                     if candidate is not None and (last_ms is None or candidate > last_ms):
                         last_ms = candidate
-                catalog.upsert_symbol_registry(
-                    fs_symbol,
-                    market="perp",
-                    status="delisted",
-                    inception_ts=(already or {}).get("inception_ts"),
-                    delist_ts=_utc_iso_from_ms(last_ms),
-                    quote_volume_24h=None,
-                    asset_class=(already or {}).get("asset_class"),
-                )
+                updates.append((
+                    fs_symbol, "perp", "delisted", (already or {}).get("inception_ts"),
+                    _utc_iso_from_ms(last_ms), None, (already or {}).get("asset_class"),
+                ))
                 delisted += 1
+        catalog.update_symbol_registry(updates)
 
     log.info("Symbol registry refreshed: %d active perps, %d delisted lake symbols", upserts, delisted)
     return {"active": upserts, "delisted": delisted}

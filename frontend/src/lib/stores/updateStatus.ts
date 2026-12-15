@@ -41,6 +41,7 @@ export const updateProgress = writable<UpdateProgress | null>(null);
 export const updateBusy = derived(updateProgress, ($p) => $p != null && !$p.failed);
 
 let lastCheckAt = 0;
+let checkSequence = 0;
 const RECHECK_COOLDOWN_MS = 15_000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const LAST_REMOTE_CHECK_KEY = 'forven.update.last_remote_check';
@@ -79,22 +80,27 @@ function storageRemove(key: string): void {
  */
 export async function refreshUpdateStatus(fetchRemote = true, force = false): Promise<UpdateStatus | null> {
 	const now = Date.now();
-	if (!force && now - lastCheckAt < RECHECK_COOLDOWN_MS) {
+	if (get(updateBusy) || (!force && now - lastCheckAt < RECHECK_COOLDOWN_MS)) {
 		return null;
 	}
+	const sequence = ++checkSequence;
 	lastCheckAt = now;
 	updateChecking.set(true);
 	updateError.set(null);
 	try {
 		const status = await getUpdateStatus(fetchRemote);
-		if (fetchRemote) storageSet(LAST_REMOTE_CHECK_KEY, String(Date.now()));
+		if (sequence !== checkSequence) return null;
+		if (fetchRemote && status.supported && !status.cached && !status.fetch_failed && !status.blocked_reason) {
+			storageSet(LAST_REMOTE_CHECK_KEY, String(Date.now()));
+		}
 		updateStatus.set(status);
 		return status;
 	} catch (e) {
+		if (sequence !== checkSequence) return null;
 		updateError.set(e instanceof Error ? e.message : 'Update check failed');
 		return null;
 	} finally {
-		updateChecking.set(false);
+		if (sequence === checkSequence) updateChecking.set(false);
 	}
 }
 
@@ -103,13 +109,14 @@ export async function refreshUpdateStatus(fetchRemote = true, force = false): Pr
  * otherwise just compare against what was last downloaded (no network).
  */
 export function runScheduledUpdateCheck(): Promise<UpdateStatus | null> {
+	if (get(updateBusy) || get(updateChecking)) return Promise.resolve(null);
 	if (!get(updateProgress) && restoreRestart()) {
 		failStep(2, 'Restart verification was interrupted. Retry to check the running backend.');
 		updatePanelOpen.set(true);
 		return Promise.resolve(null);
 	}
 	const last = Number(storageGet(LAST_REMOTE_CHECK_KEY) ?? 0);
-	const due = !Number.isFinite(last) || Date.now() - last >= DAY_MS;
+	const due = !Number.isFinite(last) || last <= 0 || last > Date.now() || Date.now() - last >= DAY_MS;
 	return refreshUpdateStatus(due, true);
 }
 
@@ -262,6 +269,9 @@ function reviewOf(status: UpdateStatus): UpdateReview | null {
  */
 export async function runUpdate(reload: () => void = () => window.location.reload()): Promise<void> {
 	if (get(updateBusy)) return;
+	// A previously scheduled check must not overwrite the operator's reviewed offer.
+	checkSequence++;
+	updateChecking.set(false);
 	updateError.set(null);
 
 	const retry = restoreRestart();
@@ -278,6 +288,10 @@ export async function runUpdate(reload: () => void = () => window.location.reloa
 		updateStatus.set(status);
 	} catch (e) {
 		failStep(0, e instanceof Error ? e.message : "Couldn't reach the update server.");
+		return;
+	}
+	if (status.fetch_failed || status.cached || !status.supported || (status.blocked_reason && !status.update_available)) {
+		failStep(0, status.reason || status.blocked_reason || 'Could not verify this update. Check again.');
 		return;
 	}
 	const review = reviewOf(status);
@@ -327,6 +341,11 @@ export async function runUpdate(reload: () => void = () => window.location.reloa
 	rememberRestart(pending);
 	try {
 		const result = await applyUpdate(false, review);
+		if (result.status === 'failed' && result.from_sha === original.boot_sha && result.to_sha === pending.target) {
+			// The merge succeeded, but the supervisor could not be notified.
+			failStep(2, result.reason || 'Restart Forven manually, then retry verification.');
+			return;
+		}
 		if (result.status !== 'updated') {
 			rememberRestart(null);
 			failStep(1, result.reason || 'The update could not be installed.');

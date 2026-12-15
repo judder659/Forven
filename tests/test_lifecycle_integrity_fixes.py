@@ -102,7 +102,10 @@ def _step_rows(workflow_id: str) -> list[dict]:
     return [dict(row) for row in rows]
 
 
-GOOD_METRICS = {"fitness": 55.0, "sharpe": 1.2, "total_return_pct": 12.0, "total_trades": 40}
+GOOD_METRICS = {
+    "fitness": 55.0, "sharpe": 1.2, "total_return_pct": 12.0, "total_trades": 40,
+    "max_drawdown_pct": 0.10, "profit_factor": 1.3,
+}
 
 
 # =====================================================================================
@@ -429,8 +432,10 @@ def test_quick_screen_guardrails_fair_sample_judge_the_whole_window(forven_db):
     # An IS/OOS gap and a sign flip are recorded, not rejected.
     can_proceed, reason = _quick_screen_overfitting_guardrails(
         {
-            "in_sample": {"sharpe": -0.2, "total_trades": 30, "total_return_pct": 0.02},
-            "out_of_sample": {"sharpe": 2.5, "total_trades": 12, "total_return_pct": 0.05},
+            "in_sample": {"sharpe": -0.2, "total_trades": 30, "total_return_pct": 0.02,
+                          "max_drawdown_pct": 0.09, "profit_factor": 1.2},
+            "out_of_sample": {"sharpe": 2.5, "total_trades": 12, "total_return_pct": 0.05,
+                              "max_drawdown_pct": 0.07, "profit_factor": 1.8},
             "robustness_score": 0.5,
         }
     )
@@ -454,7 +459,7 @@ def test_quick_screen_guardrail_floors_are_wired_settings(forven_db):
     save_pipeline_config(cfg)
 
     can_proceed, reason = _quick_screen_overfitting_guardrails(
-        {"sharpe": -0.5, "total_trades": 5, "robustness_score": 0.03}
+        {"sharpe": -0.5, "total_trades": 5, "robustness_score": 0.03, "max_drawdown_pct": 0.4, "total_return_pct": -0.01}
     )
 
     assert can_proceed is True, reason

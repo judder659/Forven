@@ -269,7 +269,9 @@ def test_monitor_revokes_token_of_dead_bot(monkeypatch):
     import asyncio
 
     revoked = []
-    monkeypatch.setattr(credentials, "get_running_bots", lambda: [{"bot_id": "b1", "pid": 999999}])
+    dead = {"bot_id": "b1", "pid": 999999, "status": "running", "run_id": "dead"}
+    monkeypatch.setattr(credentials, "get_running_bots", lambda: [dead])
+    monkeypatch.setattr(credentials, "get_bot_status", lambda _: dead)
     monkeypatch.setattr(credentials, "_is_pid_alive", lambda pid: False)
     monkeypatch.setattr(credentials, "set_bot_status", lambda *a, **k: None)
     monkeypatch.setattr(credentials, "log_activity", lambda *a, **k: None)

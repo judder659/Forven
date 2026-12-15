@@ -2,17 +2,25 @@ import hashlib
 import json
 import logging
 import re
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException
 
 from forven import api_core as core
-from forven.api_domains import trading as trading_domain
 from forven import multi_coin
-from forven.db import _now, get_db, get_session_trades, kv_get, kv_read_scope, kv_set, live_equity_baseline_kv_key
+from forven.api_domains import trading as trading_domain
+from forven.db import (
+    _now, get_db, get_session_trades, kv_get, kv_read_scope, kv_set, kv_write_scope,
+    live_equity_baseline_kv_key,
+)
 from forven.execution_observations import NOT_BLOCKS
 from forven.market_data import fetch_market_candles
-from forven.scheduler import enable_job
+from forven.paper_revalidation import PaperRevalidationStatus
+from forven.position_caps import UNAVAILABLE as CAPS_UNAVAILABLE
+from forven.settings_apply import _PAPER_SERVICE_TEST_BACKUP_KEY, _SETTINGS_MUTATION_LOCK
 from forven.strategies.base import normalize_trade_mode
 from forven.trade_state import parse_trade_signal_data
 
@@ -130,10 +138,16 @@ def position_review(trade: dict) -> str:
     controls = (
         "stop_loss_price", "stop_loss", "take_profit_price", "take_profit", "manual_pause",
         "exchange_stop_order_id", "exchange_take_profit_order_id", "kernel_managed", "netting",
+        "entry_finalization_state", "pending_open_reconcile", "pending_close_reconcile",
+        "pending_close_reconcile_at", "fill_persistence_failed", "protective_stop_unarmed",
     )
     signal = parse_trade_signal_data(trade.get("signal_data"))
     state = [[trade.get(key) for key in fields], [signal.get(key) for key in controls]]
     return hashlib.sha256(json.dumps(state, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def close_reconciliation_warning(trade_id: str) -> str:
+    return f"Close for {trade_id} is incomplete. Check the venue and wait for reconciliation before retrying."
 
 
 def _build_session_position_view(
@@ -186,17 +200,42 @@ def _build_session_position_view(
                     margin = (basis_entry * size) / max(leverage, 1e-9)
                     unrealized_pnl_pct = (exch_upnl / margin) * 100.0 if margin > 0 else unrealized_pnl_pct
 
+    # Neither the requested quantity nor another strategy's exchange P&L
+    # on this coin establishes a fill for a reserved entry.
+    unprotected = bool(
+        is_live_trade and active_trade_signal_data.get("protective_stop_unarmed")
+        and not active_trade_signal_data.get("exchange_stop_order_id")
+    )
+    pending = unprotected or (is_live_trade and trading_domain._trade_pending_open_reconcile(active_trade))
+    confirmed_price = trading_domain._coerce_optional_float(active_trade.get("fill_entry_price"))
+    unconfirmed = pending and not (confirmed_price is not None and confirmed_price > 0)
+    trade_id = str(active_trade.get("id") or "")
+    pending_close = is_live_trade and trading_domain._trade_pending_close_reconcile(active_trade)
+    warning = None
+    if unprotected:
+        warning = f"Entry {trade_id} has no confirmed stop. Check the venue now and wait for reconciliation."
+    elif unconfirmed:
+        warning = f"Entry {trade_id} is unconfirmed. Wait for reconciliation before retrying."
+    elif pending:
+        warning = f"Position {trade_id} needs reconciliation. Check the venue before retrying."
+    if pending_close:
+        warning = " ".join(part for part in (warning, close_reconciliation_warning(trade_id)) if part)
+
     return (
         {
-            "id": str(active_trade.get("id") or ""),
+            "id": trade_id,
             "position_review": position_review(active_trade),
+            "pending_open_reconcile": pending,
+            "pending_close_reconcile": pending_close,
+            "entry_fill_unconfirmed": unconfirmed,
+            "warning": warning,
             "side": direction,
             "entry_price": entry_price,
             "entry_time": str(active_trade.get("opened_at") or fallback_time),
             "size": size,
             "current_price": current_price,
-            "unrealized_pnl": unrealized_pnl,
-            "unrealized_pnl_pct": unrealized_pnl_pct,
+            "unrealized_pnl": None if unconfirmed else unrealized_pnl,
+            "unrealized_pnl_pct": None if unconfirmed else unrealized_pnl_pct,
             # Prefer the absolute *_price keys (written by manual SL/TP edits and the
             # scanner's auto-trigger) over the legacy stop_loss/take_profit keys.
             "stop_loss_price": trading_domain._coerce_optional_float(
@@ -219,7 +258,7 @@ def _build_session_position_view(
             # Direction book (Approach C sub-account) a live position routes to.
             "book": str(active_trade.get("book") or "").strip() or None,
         },
-        unrealized_pnl,
+        0.0 if unconfirmed else unrealized_pnl,
     )
 
 
@@ -765,19 +804,23 @@ def _collect_compat_paper_sessions(
 
     # GO-LIVE-1 ceilings, read once — live opens above the ceiling are refused,
     # so the session card must show (and let the operator edit) the bound.
-    live_ceilings: dict = {}
+    live_ceilings: dict | None = {}
     if include_deployed:
         try:
             from forven.exchange.risk import get_live_notional_ceilings
 
             live_ceilings = get_live_notional_ceilings()
-        except Exception:
-            live_ceilings = {}
+        except Exception as exc:
+            log.warning("Could not read live position caps (%s)", type(exc).__name__)
+            live_ceilings = None
 
     sessions: list[dict] = []
     # One connection for the whole fleet: each card reads its multi-coin record
     # and its starting capital, which used to open two connections per strategy.
+    from forven.paper_revalidation import state_by_strategy
+
     with kv_read_scope() as shared_conn:
+        checks = state_by_strategy(shared_conn, only_strategy_id)
         for row in rows:
             session = _build_compat_paper_session(
                 dict(row),
@@ -795,6 +838,7 @@ def _collect_compat_paper_sessions(
                 capital_conn=shared_conn,
             )
             if session is not None:
+                session["paper_revalidation"] = checks.get(str(row["id"]))
                 sessions.append(session)
 
     sessions.sort(
@@ -819,7 +863,7 @@ def _build_compat_paper_session(
     scanner_ts: str,
     pipeline_config: dict,
     real_account: dict,
-    live_ceilings: dict,
+    live_ceilings: dict | None,
     capital_conn,
 ) -> dict | None:
     """One strategy's session card."""
@@ -932,9 +976,11 @@ def _build_compat_paper_session(
         unrealized_pnl += float(trade_unrealized or 0.0)
 
     position = positions[0] if len(positions) == 1 else None
+    warnings = [pos["warning"] for pos in positions if pos.get("warning")]
+    confirmed_positions = [pos for pos in positions if not pos.get("entry_fill_unconfirmed")]
     # Sizes of different coins don't net against each other.
     net_position = _build_net_position_view(
-        [pos for pos in positions if pos.get("symbol") == symbol], current_price=float(current_price)
+        [pos for pos in confirmed_positions if pos.get("symbol") == symbol], current_price=float(current_price)
     )
     coin_breakdown = (
         multi_coin.coin_breakdown(
@@ -946,7 +992,7 @@ def _build_compat_paper_session(
                 }
                 for trade in all_closed_trade_views
             ),
-            positions,
+            confirmed_positions,
             container["coins"] if container else None,
             home_coin,
         )
@@ -997,7 +1043,7 @@ def _build_compat_paper_session(
     account_synced_at: str | None = None
     live_notional_ceiling_usd: float | None = None
     if is_deployed:
-        ceiling_entry = live_ceilings.get(strategy_id)
+        ceiling_entry = (live_ceilings or {}).get(strategy_id)
         if isinstance(ceiling_entry, dict):
             ceiling_value = trading_domain._coerce_optional_float(ceiling_entry.get("ceiling_usd"))
             if ceiling_value and ceiling_value > 0:
@@ -1101,6 +1147,9 @@ def _build_compat_paper_session(
             "current_price": current_price,
             "position": position,
             "positions": positions,
+            "pending_open_reconcile": any(pos.get("pending_open_reconcile") for pos in positions),
+            "pending_close_reconcile": any(pos.get("pending_close_reconcile") for pos in positions),
+            "warning": " ".join(warnings) or None,
             "net_position": net_position,
             "trade_mode": session_trade_mode,
             "position_model": session_position_model,
@@ -1123,6 +1172,7 @@ def _build_compat_paper_session(
             # GO-LIVE-1: per-asset notional ceiling enforced on every live
             # open (None = no per-strategy cap; deployed sessions only).
             "live_notional_ceiling_usd": live_notional_ceiling_usd,
+            "ceiling_error": CAPS_UNAVAILABLE if is_deployed and live_ceilings is None else None,
             "total_pnl": total_pnl,
             "total_pnl_pct": total_pnl_pct,
             "total_trades": len(all_closed_trade_views),
@@ -1570,6 +1620,13 @@ def _derive_indicator_history(
         return _series_to_history(timestamps, _adx_series(highs, lows, closes, period))
 
     return None
+
+
+def get_paper_revalidation_queue(limit: int, offset: int, status: PaperRevalidationStatus | None = None) -> dict:
+    from forven.paper_revalidation import overview
+
+    with get_db() as conn:
+        return overview(conn, limit, offset, status)
 
 
 def get_paper_sessions(
@@ -2524,7 +2581,6 @@ def get_paper_session_replay_bars(
     return _load_session_bars(session, limit=limit, timeframe_override=timeframe)
 
 
-_PAPER_SERVICE_TEST_BACKUP_KEY = "paper_service:test_mode_backup"
 _PAPER_TEST_MODE_TTL = timedelta(hours=2)
 _PAPER_TEST_SETTING_KEYS = (
     "throughput_auto_scheduler_control",
@@ -2544,44 +2600,90 @@ def _paper_test_settings_snapshot(settings: dict) -> dict:
     return {key: settings.get(key) for key in _PAPER_TEST_SETTING_KEYS}
 
 
-def _apply_paper_test_settings(enabled: bool, *, high_activity: bool = False) -> dict:
+_PAPER_JOBS = {
+    "forven-scanner-signal": "scanner_signal_interval_minutes",
+    "forven-scanner-hourly": "scanner_execution_interval_minutes",
+}
+
+
+def _set_test_cadence(conn: sqlite3.Connection, settings: dict, backup: dict, *, start: bool) -> None:
+    """Temporarily run just the scanner every minute, preserving custom schedules."""
+    from forven.scheduler import _compute_next_run, _runtime_interval_expr
+
+    schedules = backup.setdefault("scanner_jobs", {})
+    for job_id, interval_key in _PAPER_JOBS.items():
+        row = conn.execute(
+            "SELECT schedule_type, schedule_expr, timezone FROM scheduler_jobs WHERE id=?", (job_id,),
+        ).fetchone()
+        if row is None:
+            continue
+        current = (row["schedule_type"], row["schedule_expr"])
+        if start:
+            schedules[job_id] = list(current)
+            kind, expression = "interval", _runtime_interval_expr(1)
+        else:
+            if current != ("interval", _runtime_interval_expr(1)):
+                continue  # Preserve edits made directly in the scheduler during the test.
+            original = schedules.get(job_id)
+            if settings.get("throughput_auto_scheduler_control") or not original:
+                # Old backups contained the intervals only.
+                kind, expression = "interval", _runtime_interval_expr(settings[interval_key])
+            else:
+                kind, expression = original
+        try:
+            next_run = _compute_next_run(kind, expression, row["timezone"] or "UTC", job_id=job_id)
+        except (ValueError, KeyError, TypeError) as exc:
+            raise HTTPException(status_code=409, detail=(
+                "Check the scanner schedule and time zone in Diagnostics before changing paper test mode."
+            )) from exc
+        conn.execute(
+            "UPDATE scheduler_jobs SET schedule_type=?, schedule_expr=?, next_run_at=? WHERE id=?",
+            (kind, expression, next_run, job_id),
+        )
+
+
+def _apply_paper_test_settings(conn: sqlite3.Connection, enabled: bool) -> dict:
+    """Update the snapshot and overrides inside the caller's service transaction."""
     settings = core._load_settings_payload()
     existing_backup = kv_get(_PAPER_SERVICE_TEST_BACKUP_KEY, {})
+    if not isinstance(existing_backup, dict):
+        raise HTTPException(status_code=409, detail=(
+            "The paper test backup is unreadable. Restore a verified settings backup before changing modes."
+        ))
 
     if enabled:
-        if not isinstance(existing_backup, dict) or not existing_backup:
-            kv_set(_PAPER_SERVICE_TEST_BACKUP_KEY, _paper_test_settings_snapshot(settings))
-        settings["throughput_auto_scheduler_control"] = True
-        settings["relaxed_trade_filters_enabled"] = True
-        settings["strict_regime_gating"] = False
-        settings["allow_unknown_regime_strategies"] = True
-        settings["scanner_signal_interval_minutes"] = 1
-        settings["scanner_execution_interval_minutes"] = 1
-        settings["paper_test_mode_enabled"] = True
-        settings["paper_test_high_activity_enabled"] = bool(high_activity)
-        settings["paper_test_bypass_gates_enabled"] = True
-        settings["paper_test_local_execution_only"] = True
+        if not existing_backup:
+            snapshot = _paper_test_settings_snapshot(settings)
+            _set_test_cadence(conn, settings, snapshot, start=True)
+            kv_set(_PAPER_SERVICE_TEST_BACKUP_KEY, snapshot)
+            settings.update({
+                "relaxed_trade_filters_enabled": True,
+                "strict_regime_gating": False,
+                "allow_unknown_regime_strategies": True,
+                "scanner_signal_interval_minutes": 1,
+                "scanner_execution_interval_minutes": 1,
+            })
+        settings.update({
+            "paper_test_mode_enabled": True,
+            "paper_test_high_activity_enabled": True,
+            "paper_test_bypass_gates_enabled": True,
+        })
     else:
-        backup = existing_backup if isinstance(existing_backup, dict) else {}
-        if backup:
+        # A partial legacy backup must never leave relaxed test filters on
+        # when the timed session ends. Keep unrelated settings untouched.
+        if existing_backup or settings["paper_test_high_activity_enabled"]:
+            defaults = core._default_settings_payload()
             for key in _PAPER_TEST_SETTING_KEYS:
-                if key in backup:
-                    settings[key] = backup.get(key)
+                value = existing_backup.get(key)
+                settings[key] = defaults.get(key) if value is None else value
+            _set_test_cadence(conn, settings, existing_backup, start=False)
         else:
             settings["paper_test_mode_enabled"] = False
-            settings["paper_test_high_activity_enabled"] = False
-            settings["paper_test_bypass_gates_enabled"] = False
-            settings["paper_test_local_execution_only"] = True
         kv_set(_PAPER_SERVICE_TEST_BACKUP_KEY, {})
 
+    core._normalize_paper_flags(settings)
     settings["updated_at"] = _now()
     core._save_settings_payload(settings)
-    try:
-        from forven.scheduler import apply_runtime_scheduler_overrides
-
-        apply_runtime_scheduler_overrides()
-    except Exception as exc:
-        log.warning("Could not apply scheduler cadence while toggling paper test mode: %s", exc)
     return settings
 
 
@@ -2612,12 +2714,72 @@ def _update_scanner_test_mode_warning(*, active: bool, expires_at: str | None = 
     kv_set("scanner_state", scanner_state)
 
 
-def _set_paper_scanner_jobs_enabled(enabled: bool) -> None:
-    for job_id in ("forven-scanner-signal", "forven-scanner-hourly"):
+@contextmanager
+def _paper_service_change() -> Iterator[tuple[sqlite3.Connection, dict]]:
+    try:
+        with _SETTINGS_MUTATION_LOCK, kv_write_scope() as conn:
+            state = kv_get("paper_service_state", {})
+            if not isinstance(state, dict):
+                raise HTTPException(status_code=409, detail=(
+                    "Paper service state is unreadable. Check Diagnostics and restore a verified backup."
+                ))
+            yield conn, state
+    except (sqlite3.Error, json.JSONDecodeError) as exc:
+        log.warning("Paper service transition rolled back", exc_info=True)
+        raise HTTPException(status_code=503, detail=(
+            "The paper service change could not be saved. Check database health in Diagnostics and retry."
+        )) from exc
+
+
+def _require_paper_engine() -> None:
+    from forven.config import get_execution_mode
+
+    if get_execution_mode() != "paper":
+        raise HTTPException(status_code=409, detail=(
+            "The scanner is shared with live execution. Review open positions and switch to paper "
+            "execution before using the paper service controls."
+        ))
+
+
+def _set_paper_scanner_jobs_enabled(conn: sqlite3.Connection, enabled: bool) -> None:
+    cursor = conn.execute(
+        "UPDATE scheduler_jobs SET enabled=? WHERE id IN ('forven-scanner-signal','forven-scanner-hourly')",
+        (int(enabled),),
+    )
+    if enabled and cursor.rowcount != len(_PAPER_JOBS):
+        raise HTTPException(status_code=503, detail=(
+            "Paper scanner jobs are missing. Reconcile the scheduler in Diagnostics and retry."
+        ))
+
+
+def _save_paper_service_state(state: dict, settings: dict) -> None:
+    state["updated_at"] = _now()
+    kv_set("paper_service_state", state)
+    _update_scanner_test_mode_warning(
+        active=bool(settings.get("paper_test_mode_enabled")),
+        expires_at=state.get("high_activity_test_expires_at") if state.get("high_activity_test") else None,
+    )
+
+
+def _expire_paper_test_settings(expected_expiry: str) -> bool:
+    """A stale scanner cannot end a session renewed by the operator."""
+    with _paper_service_change() as (conn, state):
+        expiry = str(state.get("high_activity_test_expires_at") or "").strip()
+        if not state.get("high_activity_test") or not expiry or expiry != expected_expiry:
+            return False
         try:
-            enable_job(job_id, enabled)
-        except Exception as exc:
-            log.warning("Could not toggle scanner job %s (enabled=%s): %s", job_id, enabled, exc)
+            deadline = datetime.fromisoformat(expiry.replace("Z", "+00:00"))
+        except ValueError:
+            return False
+        if deadline.tzinfo is None:
+            deadline = deadline.replace(tzinfo=timezone.utc)
+        if deadline > datetime.now(timezone.utc):
+            return False
+        settings = _apply_paper_test_settings(conn, False)
+        state.update(high_activity_test=False, high_activity_test_expired_at=_now(),
+                     high_activity_test_expires_at=None)
+        _save_paper_service_state(state, settings)
+    return True
 
 
 def _run_scanner_once(*, execute_positions: bool) -> tuple[bool, str | None]:
@@ -2631,29 +2793,24 @@ def _run_scanner_once(*, execute_positions: bool) -> tuple[bool, str | None]:
         return False, str(exc)
 
 
-def start_paper_service(high_activity_test: bool = False, run_scan_now: bool = True):
-    state = kv_get("paper_service_state", {}) or {}
-    already_running = bool(state.get("running"))
-
-    if high_activity_test:
-        _apply_paper_test_settings(True, high_activity=True)
-        state["high_activity_test"] = True
-        started_at = datetime.now(timezone.utc)
-        expires_at = started_at + _PAPER_TEST_MODE_TTL
-        state["high_activity_test_started_at"] = started_at.isoformat()
-        state["high_activity_test_expires_at"] = expires_at.isoformat()
-        state["high_activity_test_expired_at"] = None
-    else:
-        state["high_activity_test"] = bool(state.get("high_activity_test", False))
-
-    _set_paper_scanner_jobs_enabled(True)
-    state["running"] = True
-    state["updated_at"] = _now()
-    kv_set("paper_service_state", state)
-    _update_scanner_test_mode_warning(
-        active=bool(state.get("high_activity_test")),
-        expires_at=str(state.get("high_activity_test_expires_at") or "").strip() or None,
-    )
+def start_paper_service(high_activity_test: bool = False, run_scan_now: bool = True) -> dict:
+    _require_paper_engine()
+    with _paper_service_change() as (conn, state):
+        already_running = bool(state.get("running"))
+        _set_paper_scanner_jobs_enabled(conn, True)
+        if high_activity_test:
+            settings = _apply_paper_test_settings(conn, True)
+            started_at = datetime.now(timezone.utc)
+            state.update(
+                high_activity_test=True,
+                high_activity_test_started_at=started_at.isoformat(),
+                high_activity_test_expires_at=(started_at + _PAPER_TEST_MODE_TTL).isoformat(),
+                high_activity_test_expired_at=None,
+            )
+        else:
+            settings = core._load_settings_payload()
+        state["running"] = True
+        _save_paper_service_state(state, settings)
 
     kicked = False
     kick_error = None
@@ -2671,19 +2828,18 @@ def start_paper_service(high_activity_test: bool = False, run_scan_now: bool = T
     }
 
 
-def stop_paper_service(disable_test_mode: bool = True):
-    state = kv_get("paper_service_state", {}) or {}
-    state["running"] = False
-    if disable_test_mode:
-        _apply_paper_test_settings(False)
-        state["high_activity_test"] = False
-        state["high_activity_test_started_at"] = None
-        state["high_activity_test_expires_at"] = None
-        state["high_activity_test_expired_at"] = None
-    state["updated_at"] = _now()
-    _set_paper_scanner_jobs_enabled(False)
-    kv_set("paper_service_state", state)
-    _update_scanner_test_mode_warning(active=False)
+def stop_paper_service(disable_test_mode: bool = True) -> dict:
+    _require_paper_engine()
+    with _paper_service_change() as (conn, state):
+        _set_paper_scanner_jobs_enabled(conn, False)
+        if disable_test_mode:
+            settings = _apply_paper_test_settings(conn, False)
+            state.update(high_activity_test=False, high_activity_test_started_at=None,
+                         high_activity_test_expires_at=None, high_activity_test_expired_at=None)
+        else:
+            settings = core._load_settings_payload()
+        state["running"] = False
+        _save_paper_service_state(state, settings)
     return {
         "status": "stopped",
         "running": False,

@@ -104,7 +104,9 @@ def block_task(task_id: int, reason: str, partial: str = "") -> dict:
 def resume_checkpoint(task_id: int) -> dict:
     """Queue only a verified checkpoint; never erase an uncertain tool boundary."""
     from fastapi import HTTPException
-    with importlib.import_module("forven.db").get_db() as conn:
+
+    db = importlib.import_module("forven.db")
+    with db.get_db() as conn:
         row = conn.execute("SELECT * FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
     if not row:
         raise HTTPException(404, "Task not found")
@@ -126,7 +128,16 @@ def resume_checkpoint(task_id: int) -> dict:
             report = candidate_readiness(dict(row), payload)
             if not report["can_generate"]:
                 raise HTTPException(409, "Candidate inputs are still blocked: " + " ".join(report["issues"]))
-    with importlib.import_module("forven.db").get_db() as conn:
+    # Candidate readiness can be expensive. Recheck task identity, approval
+    # and the captured checkpoint together after it finishes, before queuing.
+    with db.get_db_immediate() as conn, db.kv_read_scope(connection=conn):
+        current = conn.execute("SELECT * FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+        if current != row or load_execution(task_id, row["agent_id"]).checkpoint != saved:
+            raise HTTPException(409, "Task or tool state changed. Refresh and inspect the latest checkpoint.")
+        if db.agent_task_is_retired(conn, row["agent_id"], row["type"]):
+            raise HTTPException(409, "This agent task is retired. Check Live Trades for any unresolved orders.")
+        if db.task_approval_blocks_resume(conn, task_id, row["display_id"]):
+            raise HTTPException(409, "Review this task in Approvals before resuming a checkpoint.")
         changed = conn.execute(
             "UPDATE agent_tasks SET status='pending',retry_at=NULL,started_at=NULL,completed_at=NULL,error=NULL "
             "WHERE id=? AND status='blocked'", (task_id,),

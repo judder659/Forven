@@ -127,6 +127,7 @@ def ex(monkeypatch):
                  "close_position", "place_protective_stop", "cancel_order"):
         monkeypatch.setattr(hl, name, getattr(fake, name))
     monkeypatch.setattr(hl, "resolve_configured_testnet", lambda default_testnet=True: True)
+    monkeypatch.setattr(hl, "_configured_main_wallet", lambda: "0x" + "1" * 40)
     monkeypatch.setattr(clock, "is_sim_active", lambda: False)
     fake.alerts = []
     monkeypatch.setattr(
@@ -953,3 +954,451 @@ def test_a_carry_is_forgotten_when_the_coin_is_closed_on_the_exchange(ex):
     _settle()
     out = netting.sweep()
     assert out["mismatched"] == [] and netting.carry("DOGE") == 0.0
+
+
+@pytest.mark.parametrize(("positions", "orders"), [
+    ({"positions": [{"position": {"coin": "SOL", "szi": "unknown"}}]}, []),
+    ({"positions": [{"position": {"coin": "SOL"}}]}, []),
+    ({"positions": [{"position": {"szi": "1.5"}}]}, []),
+    ({"positions": [None]}, []),
+    ({"positions": [], "degraded": True}, []),
+    ({"positions": []}, None),
+    ({"positions": []}, [{"coin": "SOL"}]),
+    ({"positions": []}, [{"oid": 1001}]),
+    ({"positions": []}, [{"coin": "SOL", "oid": False}]),
+])
+def test_unverified_sweeps_cannot_book_a_disaster_exit(
+    ex: FakeExchange, monkeypatch: pytest.MonkeyPatch, positions: dict, orders: object,
+) -> None:
+    from forven.exchange import hyperliquid as hl
+
+    _row("T1", "S1", "long", 2.0, 190.0)
+    _row("T2", "S2", "short", 0.5, 215.0)
+    ex.positions["SOL"] = 1.5
+    netting.sweep()
+    stop = netting._tracked_stops()["SOL"]
+    assert stop["oid"] in ex.stops
+    monkeypatch.setattr(hl, "get_positions", lambda **kwargs: positions)
+    monkeypatch.setattr(hl, "get_open_orders", lambda **kwargs: orders)
+    failures = []
+    for _ in range(netting.MISMATCH_CONFIRM_SWEEPS):
+        try:
+            netting.sweep()
+        except ValueError as error:
+            failures.append(str(error))
+
+    assert [_status(t) for t in ("T1", "T2")] == ["OPEN", "OPEN"]
+    assert netting._tracked_stops()["SOL"] == stop
+    assert netting.mismatches() == {}
+    assert not ex.cancelled and not ex.orders
+    assert len(failures) == netting.MISMATCH_CONFIRM_SWEEPS
+
+
+def test_verified_raw_snapshot_preserves_short_size_and_stop_id_alias(
+    ex: FakeExchange, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven.exchange import hyperliquid as hl
+
+    _row("T1", "S1", "short", 1.5, 215.0)
+    ex.positions["SOL"] = -1.5
+    netting.sweep()
+    stop = netting._tracked_stops()["SOL"]
+    snapshot = {
+        "raw_positions": ex.get_positions()["positions"],
+        "open_orders": [{"coin": "SOL", "orderId": int(stop["oid"]), "reduceOnly": True, "sz": 1.5}],
+    }
+    monkeypatch.setattr(hl, "get_positions", lambda **kwargs: pytest.fail("unexpected wallet read"))
+    monkeypatch.setattr(hl, "get_open_orders", lambda **kwargs: pytest.fail("unexpected open-order read"))
+    result = netting.reconcile(snapshot, testnet=True)
+    assert result["synced"] is True and result["exchange_open"] == 1
+    assert netting._tracked_stops()["SOL"] == stop
+    assert not ex.cancelled and not ex.orders
+
+
+@pytest.mark.parametrize("fault", [
+    "missing", "unavailable", "other_order", "other_coin", "missing_coin", "wrong_side",
+    "wrong_direction", "missing_price", "malformed_price", "negative_price", "boolean_price",
+    "negative_size", "boolean_size", "partial", "overfilled", "duplicate_partial", "invalid_fragment",
+    "changed_book", "changed_stop", "wrong_network",
+])
+def test_missing_stop_does_not_prove_a_complete_exit(ex: FakeExchange, monkeypatch: pytest.MonkeyPatch, fault: str) -> None:
+    from forven.exchange import hyperliquid, risk
+
+    _row("T1", "S1", "long", 2.0, 190.0)
+    _row("T2", "S2", "short", 0.5, 215.0)
+    ex.positions["SOL"] = 1.5
+    netting.sweep()
+    oid = next(iter(ex.stops))
+    tracked = netting._tracked_stops()["SOL"]
+    ex.fire_stop(oid)
+    [fill] = ex.fills
+    receipt = {**fill, "side": "A", "dir": "Close Long", "tid": 1}
+    half = {**receipt, "sz": "0.75"}
+    invalid = {
+        "missing": [],
+        "other_order": [{**receipt, "oid": 12345678}],
+        "other_coin": [{**receipt, "coin": "ETH"}],
+        "missing_coin": [{**receipt, "coin": None}],
+        "wrong_side": [{**receipt, "side": "B"}],
+        "wrong_direction": [{**receipt, "dir": "Open Short"}],
+        "missing_price": [{**receipt, "px": None}],
+        "malformed_price": [{**receipt, "px": "nan"}],
+        "negative_price": [{**receipt, "px": "-5.0"}],
+        "boolean_price": [{**receipt, "px": True}],
+        "negative_size": [{**receipt, "sz": "-1.5"}],
+        "boolean_size": [{**receipt, "sz": True}],
+        "partial": [half],
+        "overfilled": [{**receipt, "sz": "2.5"}],
+        "duplicate_partial": [half, dict(half)],
+        "invalid_fragment": [receipt, {**receipt, "tid": 2, "px": "NaN"}],
+    }
+    releases: list[str] = []
+    monkeypatch.setattr(risk, "release", releases.append)
+
+    def read_fills(*, testnet: bool) -> list[dict]:
+        if fault == "unavailable":
+            raise TimeoutError("fill history unavailable")
+        if fault == "changed_book":
+            with get_db() as conn:
+                conn.execute("UPDATE trades SET size=3.5 WHERE id='T1'")
+        if fault == "changed_stop":
+            with get_db() as conn:
+                conn.execute("UPDATE live_netting_stops SET oid='999999' WHERE coin='SOL'")
+        return invalid.get(fault, [receipt])
+
+    monkeypatch.setattr(hyperliquid, "get_user_fills", read_fills)
+    for _ in range(netting.MISMATCH_CONFIRM_SWEEPS):
+        out = netting.sweep(testnet=fault != "wrong_network")
+    assert [_status(t) for t in ("T1", "T2")] == ["OPEN", "OPEN"]
+    assert out["confirmed"] == ["SOL"] and out["disaster_fired"] == []
+    assert not releases and not ex.orders and not ex.cancelled
+    assert netting.coin_block_reason("SOL")
+    assert "fill" in netting.mismatches()["SOL"]["note"].lower()
+    assert [a["event"] for a in ex.alerts] == ["live_netting_mismatch"]
+    saved = netting._tracked_stops()["SOL"]
+    assert saved == ({**tracked, "oid": "999999"} if fault == "changed_stop" else tracked)
+
+
+@pytest.mark.parametrize("direction,side", [("long", "A"), ("short", "B")])
+def test_late_stop_receipts_close_once_at_actual_weighted_price(
+    ex: FakeExchange, monkeypatch: pytest.MonkeyPatch, direction: str, side: str,
+) -> None:
+    from forven.exchange import risk
+
+    _row("T1", "S1", direction, 1.0, 190.0 if direction == "long" else 215.0)
+    _row("T2", "S2", direction, 0.5, 195.0 if direction == "long" else 210.0)
+    ex.positions["SOL"] = 1.5 if direction == "long" else -1.5
+    netting.sweep()
+    oid = next(iter(ex.stops))
+    ex.fire_stop(oid)
+    fill = ex.fills.pop()
+    releases: list[str] = []
+    monkeypatch.setattr(risk, "release", releases.append)
+    for _ in range(netting.MISMATCH_CONFIRM_SWEEPS):
+        out = netting.sweep()
+    assert out["confirmed"] == ["SOL"] and out["disaster_fired"] == []
+    assert not releases
+    ex.fills = [
+        {**fill, "side": side, "tid": 7, "px": "179.25", "sz": "0.50"},
+        {**fill, "side": side, "tid": 8, "px": "182.25", "sz": "1"},
+    ]
+    assert netting.sweep()["disaster_fired"] == ["SOL"]
+    assert netting.sweep().get("disaster_fired", []) == []
+    assert [_status(t) for t in ("T1", "T2")] == ["CLOSED", "CLOSED"]
+    with get_db() as conn:
+        assert [r[0] for r in conn.execute("SELECT exit_price FROM trades ORDER BY id")] == [181.25, 181.25]
+    assert sorted(releases) == ["T1", "T2"]
+    assert not netting._tracked_stops() and netting.coin_block_reason("SOL") is None
+    assert not ex.orders and not ex.cancelled
+    assert [a["event"] for a in ex.alerts] == [
+        "live_netting_mismatch", "trade_closed", "trade_closed", "live_netting_disaster_stop_fired",
+    ]
+
+
+@pytest.mark.parametrize("change", ["wallet", "wallet_during_read", "wallet_during_placement", "network", "legacy", "stale"])
+def test_stop_scope_is_bound_at_submission_and_never_reconstructed(
+    ex: FakeExchange, monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    from forven.exchange import hyperliquid
+
+    _row("T1", "S1", "long", 1.0, 190.0)
+    ex.positions["SOL"] = 1.0
+    wallet = "0x" + "1" * 40
+    other = "0x" + "2" * 40
+
+    def switch() -> None:
+        monkeypatch.setattr(hyperliquid, "_configured_main_wallet", lambda: other)
+
+    def changed_placement(*args: object, **kwargs: object) -> dict:
+        result = ex.place_protective_stop(*args, **kwargs)
+        switch()
+        return result
+
+    def changed_read(*, testnet: bool) -> list[dict]:
+        result = ex.get_user_fills(testnet=testnet)
+        switch()
+        return result
+
+    if change == "wallet_during_placement":
+        monkeypatch.setattr(hyperliquid, "place_protective_stop", changed_placement)
+    netting.sweep()
+    oid = next(iter(ex.stops))
+    tracked = netting._tracked_stops()["SOL"]
+    if change == "wallet":
+        switch()
+    elif change == "network":
+        monkeypatch.setattr(hyperliquid, "resolve_configured_testnet", lambda default_testnet=True: False)
+    elif change == "wallet_during_read":
+        monkeypatch.setattr(hyperliquid, "get_user_fills", changed_read)
+    elif change == "legacy":
+        with get_db() as conn:
+            conn.execute("DELETE FROM kv WHERE key = 'forven:live_netting:stop:SOL'")
+    elif change == "stale":
+        with get_db() as conn:
+            conn.execute("UPDATE live_netting_stops SET placed_at='2020-01-01T00:00:00Z' WHERE coin='SOL'")
+    ex.fire_stop(oid)
+    for _ in range(netting.MISMATCH_CONFIRM_SWEEPS):
+        out = netting.sweep()
+    assert out["confirmed"] == ["SOL"] and not out["disaster_fired"]
+    assert _status("T1") == "OPEN" and netting.coin_block_reason("SOL")
+    assert netting._tracked_stops()["SOL"]["oid"] == tracked["oid"]
+    assert not ex.orders and not ex.cancelled
+    if change in {"wallet", "network", "wallet_during_read"}:
+        with pytest.raises(ValueError, match="wallet|network"):
+            netting.resolve_mismatch("SOL", "close_books")
+        assert _status("T1") == "OPEN" and netting.coin_block_reason("SOL")
+        monkeypatch.setattr(hyperliquid, "resolve_configured_testnet", lambda default_testnet=True: True)
+        monkeypatch.setattr(hyperliquid, "_configured_main_wallet", lambda: wallet)
+        monkeypatch.setattr(hyperliquid, "get_user_fills", ex.get_user_fills)
+        assert netting.sweep()["disaster_fired"] == ["SOL"]
+    elif change == "legacy":
+        # A missing scope cannot authorize automatic settlement or a new
+        # market order. The operator may explicitly reconcile a flat wallet.
+        with pytest.raises(ValueError, match="fill|stop"):
+            netting.resolve_mismatch("SOL", "trade_to_books")
+        ex.positions["SOL"] = 0.25
+        with pytest.raises(ValueError, match="still holds"):
+            netting.resolve_mismatch("SOL", "close_books")
+        ex.positions["SOL"] = 0
+        assert netting.resolve_mismatch("SOL", "close_books")["closed_trades"] == ["T1"]
+        with get_db() as conn:
+            row = conn.execute("SELECT exit_price,signal_data FROM trades WHERE id='T1'").fetchone()
+        assert row["exit_price"] == ex.mids["SOL"]
+        assert json.loads(row["signal_data"])["netting_operator_close"] is True
+        assert not ex.orders and not ex.cancelled
+
+
+def test_stop_receipt_rolls_back_the_entire_book_and_side_effects(
+    ex: FakeExchange, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven import db
+    from forven.exchange import risk
+
+    _row("T1", "S1", "long", 1.0, 190.0)
+    _row("T2", "S2", "long", 0.5, 195.0)
+    _row("T3", "S3", "long", 2.0, 185.0)
+    with get_db() as conn:
+        conn.execute("UPDATE trades SET source='bot:alpha' WHERE id='T1'")
+        conn.execute("UPDATE trades SET book='named', source='bot:beta' WHERE id='T3'")
+    ex.positions["SOL"] = 1.5
+    netting.sweep()
+    oid = next(iter(ex.stops))
+    tracked = netting._tracked_stops()["SOL"]
+    ex.fire_stop(oid)
+    releases: list[str] = []
+    ledgers: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(risk, "release", releases.append)
+    monkeypatch.setattr(db, "reconcile_bot_realized_pnl", lambda bot: ledgers.append((bot, _status("T1"), _status("T2"))))
+    with get_db() as conn:
+        conn.execute("""CREATE TRIGGER fail_partial BEFORE UPDATE OF status ON trades
+                        WHEN (SELECT COUNT(*) FROM trades WHERE status='CLOSED') > 0
+                        BEGIN SELECT RAISE(ABORT, 'second write failed'); END""")
+    for _ in range(netting.MISMATCH_CONFIRM_SWEEPS):
+        out = netting.sweep()
+    assert out["confirmed"] == ["SOL"] and not out["disaster_fired"]
+    assert [_status(t) for t in ("T1", "T2", "T3")] == ["OPEN"] * 3
+    assert not releases and not ledgers and netting.coin_block_reason("SOL")
+    assert [a["event"] for a in ex.alerts] == ["live_netting_mismatch"]
+    assert netting._tracked_stops()["SOL"] == tracked
+    with get_db() as conn:
+        conn.execute("DROP TRIGGER fail_partial")
+    assert netting.sweep()["disaster_fired"] == ["SOL"]
+    assert [_status(t) for t in ("T1", "T2", "T3")] == ["CLOSED", "CLOSED", "OPEN"]
+    assert sorted(releases) == ["T1", "T2"]
+    assert ledgers == [("alpha", "CLOSED", "CLOSED")]
+    assert not ex.orders and not ex.cancelled
+    assert [a["event"] for a in ex.alerts].count("trade_closed") == 2
+
+
+def test_a_missing_stop_blocks_reentry_before_second_sweep(ex: FakeExchange) -> None:
+    _row("T1", "S1", "long", 1.0, 190.0)
+    ex.positions["SOL"] = 1.0
+    netting.sweep()
+    ex.fire_stop(next(iter(ex.stops)))
+    ex.fills.clear()
+    assert netting.sweep()["mismatched"] == ["SOL"]
+    result = netting.market_order("SOL", "long", 1.0, testnet=True)
+    assert "entry skipped" in result["error"] and not ex.orders
+    assert netting.sweep()["confirmed"] == ["SOL"]
+
+
+def test_mark_exit_cannot_invent_a_fill_while_disaster_evidence_is_missing(ex: FakeExchange) -> None:
+    _row("T1", "S1", "long", 1.0, 190.0)
+    ex.positions["SOL"] = 1.0
+    netting.sweep()
+    ex.fire_stop(next(iter(ex.stops)))
+    receipt = ex.fills.pop()
+    for _ in range(netting.MISMATCH_CONFIRM_SWEEPS):
+        netting.sweep()
+    result = netting.close_position("SOL", 1.0, "sell", testnet=True, trade_id="T1")
+    assert netting.is_hold(result.get("error")) and not result.get("filled_size")
+    assert _status("T1") == "OPEN" and not ex.orders
+    # A refused close must not postpone reconciliation of a later real fill.
+    ex.fills.append(receipt)
+    assert netting.sweep()["disaster_fired"] == ["SOL"]
+    assert _status("T1") == "CLOSED" and not ex.orders
+
+
+def test_missing_stop_still_permits_a_real_risk_reduction(ex: FakeExchange) -> None:
+    _row("T1", "S1", "long", 1.0, 190.0)
+    ex.positions["SOL"] = 1.0
+    netting.sweep()
+    ex.stops.clear()
+    ex.positions["SOL"] = 0.5
+    for _ in range(netting.MISMATCH_CONFIRM_SWEEPS):
+        netting.sweep()
+    result = netting.close_position("SOL", 1.0, "sell", testnet=True, trade_id="T1")
+    assert result["filled_size"] == 0.5 and result["netting_close_mode"] == "reduce_available"
+    assert len(ex.orders) == 1 and ex.orders[0]["reduce_only"] and ex.positions["SOL"] == 0
+
+
+@pytest.mark.parametrize("source", ["sweep", "refresh", "operator"])
+def test_a_different_account_cannot_cancel_or_reissue_the_original_stop(
+    ex: FakeExchange, monkeypatch: pytest.MonkeyPatch, source: str,
+) -> None:
+    from forven.exchange import hyperliquid
+
+    _row("T1", "S1", "long", 1.0, 190.0)
+    ex.positions["SOL"] = 1.0
+    netting.sweep()
+    tracked = netting._tracked_stops()["SOL"]
+    resting = ex.stops.pop(tracked["oid"])
+    monkeypatch.setattr(hyperliquid, "_configured_main_wallet", lambda: "0x" + "2" * 40)
+    if source == "sweep":
+        netting.sweep()
+        assert netting.coin_block_reason("SOL")
+    elif source == "operator":
+        ex.positions["SOL"] = 0.25
+        with pytest.raises(ValueError, match="wallet|network"):
+            netting.resolve_mismatch("SOL", "trade_to_books")
+    else:
+        netting.refresh_disaster_stop("SOL", testnet=True, open_order_ids={})
+    assert not ex.cancelled and not ex.stops and not ex.orders
+    assert netting._tracked_stops()["SOL"] == tracked and _status("T1") == "OPEN"
+    ex.positions["SOL"] = 1.0
+    ex.stops[tracked["oid"]] = resting
+    monkeypatch.setattr(hyperliquid, "_configured_main_wallet", lambda: "0x" + "1" * 40)
+    assert netting.sweep()["stops"] == {"SOL": "kept"}
+    assert netting.coin_block_reason("SOL") is None
+
+
+@pytest.mark.parametrize("flag", ["pending_open_reconcile", "pending_close_reconcile", "fill_persistence_failed"])
+def test_a_stop_fill_cannot_discard_a_competing_unconfirmed_order(ex: FakeExchange, flag: str) -> None:
+    _row("T1", "S1", "long", 1.0, 190.0, extra={flag: True})
+    ex.positions["SOL"] = 1.0
+    netting.sweep()
+    oid = next(iter(ex.stops))
+    ex.fire_stop(oid)
+    for _ in range(netting.MISMATCH_CONFIRM_SWEEPS):
+        out = netting.sweep()
+    assert out["confirmed"] == ["SOL"] and not out["disaster_fired"]
+    [row] = netting.open_rows("SOL")
+    assert row["signal_data"][flag] is True and netting._tracked_stops()["SOL"]["oid"] == oid
+
+
+@pytest.mark.parametrize("state", ["missing", "malformed", "replaced", "stale"])
+def test_stale_pending_cleanup_only_releases_the_same_expired_attempt(ex: FakeExchange, state: str) -> None:
+    from forven.trade_state import mark_trade_pending_close_reconcile
+
+    extra = {"pending_close_reconcile": True}
+    if state != "missing":
+        extra["pending_close_reconcile_at"] = "bad-date" if state == "malformed" else "2020-01-01T00:00:00Z"
+    _row("T1", "S1", "long", 1.0, 190.0, extra=extra)
+    rows = netting.open_rows("SOL")
+    if state == "replaced":
+        mark_trade_pending_close_reconcile("T1", close_reason="new request", extra_signal_data={"receipt": "new"})
+    netting._clear_stale_pending_closes(rows)
+    [row] = netting.open_rows("SOL")
+    assert row["signal_data"]["pending_close_reconcile"] is (state != "stale")
+    if state == "replaced":
+        assert row["signal_data"]["receipt"] == "new"
+
+
+@pytest.mark.parametrize("action", ["entry", "exit"])
+def test_wrong_account_cannot_reuse_a_tracked_order_between_sweeps(
+    ex: FakeExchange, monkeypatch: pytest.MonkeyPatch, action: str,
+) -> None:
+    from forven.exchange import hyperliquid
+
+    _row("T1", "S1", "long", 1.0, 190.0)
+    ex.positions["SOL"] = 1.0
+    netting.sweep()
+    monkeypatch.setattr(hyperliquid, "_configured_main_wallet", lambda: "0x" + "2" * 40)
+    if action == "entry":
+        result = netting.market_order("SOL", "buy", 1.0, testnet=True)
+    else:
+        result = netting.close_position("SOL", 1.0, "sell", testnet=True, trade_id="T1")
+    assert "wallet" in result["error"] and not ex.orders and not ex.cancelled
+    assert _status("T1") == "OPEN"
+    monkeypatch.setattr(hyperliquid, "_configured_main_wallet", lambda: "0x" + "1" * 40)
+    assert netting.close_position("SOL", 1.0, "sell", testnet=True, trade_id="T1")["filled_size"] == 1.0
+    assert len(ex.orders) == 1 and ex.orders[0]["reduce_only"]
+
+
+def test_an_unrelated_named_wallet_does_not_detach_a_master_stop(
+    ex: FakeExchange, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven.exchange import books
+
+    _row("T1", "S1", "long", 1.0, 190.0)
+    ex.positions["SOL"] = 1.0
+    netting.sweep()
+    monkeypatch.setattr(books, "active_book_addresses", lambda: [("main", None), ("bot", "0x" + "2" * 40)])
+    ex.fire_stop(next(iter(ex.stops)))
+    for _ in range(netting.MISMATCH_CONFIRM_SWEEPS):
+        out = netting.sweep()
+    assert out["disaster_fired"] == ["SOL"] and _status("T1") == "CLOSED"
+
+
+@pytest.mark.parametrize("change", ["dust", "position", "stop", "unavailable", "claim"])
+def test_late_receipt_must_still_match_the_active_wallet_before_booking(
+    ex: FakeExchange, monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    from forven.exchange import hyperliquid
+
+    _row("T1", "S1", "long", 1.0, 190.0)
+    ex.positions["SOL"] = 1.0
+    netting.sweep()
+    oid = next(iter(ex.stops))
+    stop = dict(ex.stops[oid])
+    ex.fire_stop(oid)
+    if change == "dust":
+        ex.positions["SOL"] = 1e-10
+    if change == "claim":
+        assert netting._claim_close("T1") is None
+
+    def history(*, testnet: bool) -> list[dict]:
+        if change == "position":
+            ex.positions["SOL"] = 0.5
+        if change == "stop":
+            ex.stops[oid] = stop
+        if change == "unavailable":
+            monkeypatch.setattr(hyperliquid, "get_positions", lambda **kwargs: None)
+        return ex.get_user_fills(testnet=testnet)
+
+    monkeypatch.setattr(hyperliquid, "get_user_fills", history)
+    for _ in range(netting.MISMATCH_CONFIRM_SWEEPS):
+        out = netting.sweep()
+    assert out["confirmed"] == ["SOL"] and not out["disaster_fired"]
+    assert _status("T1") == "OPEN" and netting._tracked_stops()["SOL"]["oid"] == oid
+    assert not ex.orders and not ex.cancelled

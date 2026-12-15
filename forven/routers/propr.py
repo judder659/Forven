@@ -14,6 +14,8 @@ from pydantic import BaseModel, Field
 
 from forven.api_security import require_operator_access
 from forven.config import propr_enabled
+from forven.control_plane.credentials import change_propr_key, propr_connection_info
+from forven.control_plane.propr_review import ReviewedAccount, reviewed_account
 
 router = APIRouter(tags=["propr"], dependencies=[Depends(require_operator_access)])
 
@@ -44,62 +46,45 @@ class ClosePositionRequest(BaseModel):
     position_side: str = Field(pattern="^(long|short)$")
     quantity: float = Field(gt=0)
     confirm: bool = False
+    review: ReviewedAccount | None = None
 
 
 @router.get("/api/propr/status")
-def propr_status(remote: bool = True):
-    return _propr().get_status(include_remote=remote)
+def propr_status(remote: bool = True) -> dict:
+    if remote:
+        from forven.control_plane.propr_overview import load_status
+
+        return load_status(_propr())
+    status = _propr().get_status(include_remote=False)
+    if not status.get("enabled"):
+        return status
+    return {**status, **propr_connection_info(), "background_scorecard": True}
 
 
 @router.put("/api/propr/api-key")
-def propr_set_api_key(body: ApiKeyRequest):
+def propr_set_api_key(body: ApiKeyRequest) -> dict:
     _require_enabled()
     key = str(body.api_key or "").strip()
     if not key:
         raise HTTPException(status_code=400, detail="api_key is required")
-    from forven.db import kv_get, kv_set
-    from forven.secret_storage import encrypt_secret
-
-    secrets_blob = kv_get("forven:settings:secrets", {}) or {}
-    if not isinstance(secrets_blob, dict):
-        secrets_blob = {}
-    secrets_blob["propr_api_key"] = encrypt_secret(key)
-    kv_set("forven:settings:secrets", secrets_blob)
-    return {"ok": True, "status": _propr().get_status()}
+    change_propr_key(key)
+    return {"ok": True, "status": _propr().get_status(include_remote=False)}
 
 
 @router.delete("/api/propr/api-key")
-def propr_clear_api_key():
+def propr_clear_api_key() -> dict:
     _require_enabled()
-    from forven.db import kv_get, kv_set
-
-    secrets_blob = kv_get("forven:settings:secrets", {}) or {}
-    if isinstance(secrets_blob, dict) and "propr_api_key" in secrets_blob:
-        secrets_blob.pop("propr_api_key", None)
-        kv_set("forven:settings:secrets", secrets_blob)
+    change_propr_key(None)
     return {"ok": True}
 
 
 @router.get("/api/propr/overview")
-def propr_overview():
-    """Everything the Propr page renders in one call. Remote reads are
-    independent best-efforts — one failing section must not blank the page."""
+def propr_overview() -> dict:
+    """Independent account sections under a single read deadline."""
     _require_enabled()
-    propr = _propr()
-    overview: dict = {"status": propr.get_status()}
-    for key, fn in (
-        ("positions", propr.raw_positions),
-        ("orders", lambda: propr.list_orders(limit=50)),
-        ("trades", lambda: propr.list_trades(limit=50)),
-        ("attempts", propr.list_challenge_attempts),
-        ("challenges", propr.list_challenges),
-    ):
-        try:
-            overview[key] = fn()
-        except Exception as exc:
-            overview[key] = None
-            overview.setdefault("errors", {})[key] = str(exc)
-    return overview
+    from forven.control_plane.propr_overview import load_overview
+
+    return load_overview(_propr())
 
 
 @router.get("/api/propr/mirror")
@@ -156,14 +141,17 @@ def propr_get_mirror():
 
 
 @router.get("/api/propr/scorecard")
-def propr_scorecard(refresh: bool = False):
-    """Per-strategy record of the mirror: venue-realized PnL and R for every
-    mirrored trade, each strategy's own forward record since it joined, the
-    trades the mirror missed and why, and roster health (PROPR-SCORE-1)."""
+def propr_scorecard(
+    refresh: bool = False, include_track_record: bool = True, background: bool = False,
+) -> dict:
+    """The page can poll for venue performance without waiting on every live gate."""
     _require_enabled()
-    from forven.propr_scorecard import get_scorecard
+    from forven.propr_scorecard import ProprScorecardUnavailable, get_scorecard
 
-    return get_scorecard(force=refresh)
+    try:
+        return get_scorecard(force=refresh, include_track_record=include_track_record, background=background)
+    except ProprScorecardUnavailable as exc:
+        raise HTTPException(503, "Scorecard unavailable. Check your Propr connection and retry shortly.") from exc
 
 
 @router.put("/api/propr/mirror")
@@ -197,7 +185,7 @@ def propr_mirror_tick_now():
 
 
 @router.post("/api/propr/positions/close")
-def propr_close_position(body: ClosePositionRequest):
+def propr_close_position(body: ClosePositionRequest) -> dict:
     """Manual reduce-only close of a Propr position from the page.
 
     NOT gated by FORVEN_ALLOW_PROPR_LIVE. A close is risk-REDUCING, so it goes
@@ -210,7 +198,9 @@ def propr_close_position(body: ClosePositionRequest):
         raise HTTPException(status_code=400, detail="confirm=true is required")
     side = "sell" if body.position_side == "long" else "buy"
     try:
-        result = _propr().close_position(body.asset, body.quantity, side)
+        adapter = _propr()
+        with reviewed_account(adapter, body.review):
+            result = adapter.close_position(body.asset, body.quantity, side)
     except RuntimeError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
     if isinstance(result, dict) and result.get("error"):
@@ -219,10 +209,12 @@ def propr_close_position(body: ClosePositionRequest):
 
 
 @router.post("/api/propr/orders/{order_id}/cancel")
-def propr_cancel_order(order_id: str):
+def propr_cancel_order(order_id: str, review: ReviewedAccount | None = None) -> dict:
     _require_enabled()
     try:
-        result = _propr().cancel_order("", order_id)
+        adapter = _propr()
+        with reviewed_account(adapter, review):
+            result = adapter.cancel_order("", order_id)
     except RuntimeError as exc:
         raise HTTPException(status_code=403, detail=str(exc))
     if isinstance(result, dict) and result.get("error"):

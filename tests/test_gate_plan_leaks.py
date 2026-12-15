@@ -219,16 +219,48 @@ def test_seed_from_finer_series_rebuilds_older_history(monkeypatch, tmp_path):
 # --- held-back status endpoint ------------------------------------------------------
 
 
-def test_holdout_summary_is_json_safe_with_infinite_profit_factor(monkeypatch):
+def test_holdout_summary_is_json_safe_with_infinite_profit_factor(monkeypatch: pytest.MonkeyPatch) -> None:
     from forven.robustness import engine
 
     monkeypatch.setattr(engine, "holdout_settings", lambda: {"enabled": True, "roll": "quarterly"})
     monkeypatch.setattr("forven.research_holdout.current_cutoff", lambda cfg: pd.Timestamp("2026-04-01", tz="UTC"))
-    monkeypatch.setattr(engine, "holdout_state", lambda sid, cfg=None: {"state": "passed", "result_id": "r1"})
+    monkeypatch.setattr(engine, "holdout_state", lambda sid, cfg=None: {"state": "pass", "result_id": "r1"})
     monkeypatch.setattr(engine, "holdout_rows", lambda sid: [{
         "result_id": "r1", "config": {"status": "succeeded"}, "created_at": "2026-10-01",
-        "metrics": {"profit_factor": math.inf, "sharpe_ratio": math.nan, "total_trades": 4},
+        "hidden": False,
+        "metrics": {"verdict": "PASS", "profit_factor": math.inf, "sharpe_ratio": math.nan, "total_trades": 4},
     }])
     summary = engine.holdout_summary("S1")
     json.dumps(summary, allow_nan=False)  # raises on inf/NaN
     assert summary["latest"]["result"]["total_trades"] == 4
+
+
+@pytest.mark.parametrize("state,visibility,status,verdict", [
+    ("pass", {}, "succeeded", "PASS"),
+    ("pass", {"hidden": None}, "succeeded", "PASS"),
+    ("pass", {"hidden": True}, "succeeded", "PASS"),
+    ("pass", {"hidden": False}, "succeeded", "FAIL"),
+    ("fail", {"hidden": False}, "running", "FAIL"),
+    ("review", {"hidden": False}, "succeeded", "PASS"),
+    ("running", {"hidden": False}, "running", "PASS"),
+])
+def test_holdout_summary_never_discloses_an_uncertain_or_changed_draw(
+    monkeypatch: pytest.MonkeyPatch, state: str, visibility: dict, status: str, verdict: str,
+) -> None:
+    from forven.robustness import engine
+
+    monkeypatch.setattr(engine, "holdout_settings", lambda: {"enabled": True, "roll": "quarterly"})
+    monkeypatch.setattr("forven.research_holdout.current_cutoff", lambda cfg: pd.Timestamp("2026-04-01", tz="UTC"))
+    assessed = {"state": state, "result_id": "r1"}
+    if state in {"pass", "fail"}:
+        assessed["reasons"] = ["sealed details"]
+    monkeypatch.setattr(engine, "holdout_state", lambda sid, cfg=None: assessed)
+    monkeypatch.setattr(engine, "holdout_rows", lambda sid: [{
+        **visibility, "result_id": "r1", "config": {"status": status}, "created_at": "2026-10-01",
+        "metrics": {"verdict": verdict, "metric": "sealed details"},
+    }])
+
+    summary = engine.holdout_summary("S1")
+    assert summary["latest"] is None
+    assert summary["state"] == ("running" if state == "running" else "review")
+    assert "sealed details" not in json.dumps(summary, allow_nan=False)

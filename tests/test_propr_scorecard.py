@@ -15,10 +15,12 @@ from __future__ import annotations
 import json
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 import forven.propr_mirror as pm
 import forven.propr_scorecard as sc
 from forven.propr_mirror import forward_records, track_record_verdict
-from forven.db import get_db
+from forven.db import get_db, kv_get, kv_set
 from forven.exchange.propr import deterministic_ulid
 
 JOINED = "2026-08-01T00:00:00+00:00"
@@ -268,6 +270,55 @@ def _record(sid, stage, rs):
         _insert_trade(f"{sid}-{i}", sid, entry=100.0, exit_=100.0 + 5.0 * r, stop=95.0)
 
 
+def test_forward_record_excludes_synthetic_and_unsettled_rows(forven_db: object) -> None:
+    _record("WIN", "paper", [1.0] * 8)
+    with get_db() as conn:
+        for i, key in enumerate((
+            "paper_test_simulation", "forced_test_signal", "pending_open_reconcile",
+            "pending_close_reconcile", "fill_persistence_failed",
+        )):
+            conn.execute("UPDATE trades SET signal_data = json_set(signal_data, ?, 1) WHERE id = ?",
+                         (f"$.{key}", f"WIN-{i}"))
+    record = forward_records()["WIN"]
+    assert record["trades"] == record["wins"] == record["sum_r"] == 3
+    assert track_record_verdict(record) == "probation"
+    # If an older build already mirrored a test, keep its real venue attribution.
+    venue = FakeVenue([_fill("f1", "o1", "p1", "open", 1, 100.0)], [_entry_order("o1", "WIN-0", "p1", 1, 100.0)])
+    card = sc.build_scorecard(venue, roster={"WIN": JOINED}, state={}, starting_balance=None, equity=None)
+    assert card["strategies"][0]["forward"]["trades"] == card["strategies"][0]["forward"]["missed"] == 3
+    assert card["trades"][0]["trade_id"] == "WIN-0" and card["trades"][0]["source_r"] is None
+
+
+@pytest.mark.parametrize("manual_edit", [False, True])
+def test_slow_roster_sync_preserves_newer_operator_edits(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch, manual_edit: bool,
+) -> None:
+    original = {pm.ROSTER_MODE_KEY: "track_record", pm.MIRROR_ENABLED_KEY: True}
+    kv_set("forven:settings", original)
+
+    def compute(existing: dict, now: datetime) -> dict:
+        intervening = {**original, pm.MIRROR_RISK_SETTING_KEY: 0.1, "paper_test_mode_enabled": True}
+        if manual_edit:
+            intervening.update({pm.ROSTER_MODE_KEY: "manual", pm.MIRROR_STRATEGIES_KEY: {"HAND": JOINED}})
+        kv_set("forven:settings", intervening)
+        return {"WIN": JOINED}
+
+    monkeypatch.setattr(pm, "track_record_roster", compute)
+    wanted = pm._sync_track_record_roster(pm._settings(), datetime.now(timezone.utc), force=True)
+    current = kv_get("forven:settings")
+    assert current["paper_test_mode_enabled"] is True and current[pm.MIRROR_RISK_SETTING_KEY] == 0.1
+    assert wanted == pm.mirror_roster(current) == ({"HAND": JOINED} if manual_edit else {"WIN": JOINED})
+    assert pm.roster_mode(current) == ("manual" if manual_edit else "track_record")
+
+
+@pytest.mark.parametrize("record", ["invalid", None, ["invalid"]])
+def test_roster_edit_refuses_to_erase_unreadable_settings(forven_db: object, record: object) -> None:
+    kv_set("forven:settings", record)
+    with pytest.raises(ValueError, match="settings"):
+        pm.set_mirror_config(enabled=True)
+    assert kv_get("forven:settings") == record
+
+
 def test_track_record_verdicts(forven_db):
     _record("SWIN", "paper", [1.0] * 5 + [-1.0] * 3)      # 8 trades, +0.25R
     _record("SLOSE", "live_graduated", [-0.5] * 8)        # 8 trades, -0.5R
@@ -327,8 +378,6 @@ def test_track_record_mode_rosters_only_earners_and_keeps_join_times(forven_db, 
 
 
 def test_track_record_mode_refuses_a_hand_picked_roster(forven_db):
-    import pytest
-
     pm.set_mirror_config(mode="track_record")
     with pytest.raises(ValueError):
         pm.set_mirror_config(strategy_ids=["S1"])

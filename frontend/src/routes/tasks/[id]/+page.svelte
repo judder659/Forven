@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { page } from '$app/stores';
 	import { goto } from '$app/navigation';
+	import { localReturnPath, taskDisplayId } from '$lib/utils/navigationLinks';
 	import { onDestroy } from 'svelte';
 	import {
 		getTaskAudit,
@@ -30,13 +31,20 @@
 	let activeTab: string = 'overview';
 
 	$: taskId = $page.params.id ?? '';
-	$: returnTo = $page.url.searchParams.get('returnTo') || '/agents?tab=tasks';
+	$: returnTo = localReturnPath($page.url.searchParams.get('returnTo'), $page.url, '/agents?tab=tasks');
 
 	// Re-sync local state when the load function reruns (e.g. navigating between
 	// task ids, where SvelteKit reuses this component instance).
 	let lastData: PageData | null = null;
+	let refreshRevision = 0;
+	let refreshing = false;
+	let stale = false;
 	$: if (data !== lastData) {
+		if (data.taskId !== lastData?.taskId) activeTab = 'overview';
 		lastData = data;
+		refreshRevision += 1;
+		refreshing = false;
+		stale = false;
 		task = data.task;
 		auditLog = data.auditLog;
 		toolCalls = data.toolCalls;
@@ -133,22 +141,32 @@
 	async function loadTask(silent = false) {
 		// Silent refreshes (auto-poll) update data in place without flashing the
 		// full-page loading/error state, so live tasks refresh unobtrusively.
+		if (refreshing) return;
+		const request = ++refreshRevision;
+		refreshing = true;
 		if (!silent) {
 			loading = true;
 			error = null;
 		}
 		try {
 			const details = await getTaskAudit(taskId);
+			if (request !== refreshRevision) return;
+			stale = false;
 			task = details.task;
 			auditLog = Array.isArray(details.audit_log) ? details.audit_log : [];
 			toolCalls = Array.isArray(details.tool_calls) ? details.tool_calls : [];
 			transcript = Array.isArray(details.transcript) ? details.transcript : [];
 		} catch (e) {
+			if (request !== refreshRevision) return;
+			stale = silent;
 			if (!silent) {
 				error = e instanceof Error ? e.message : 'Failed to load task details';
 			}
 		} finally {
-			if (!silent) loading = false;
+			if (request === refreshRevision) {
+				refreshing = false;
+				loading = false;
+			}
 		}
 	}
 
@@ -188,7 +206,7 @@
 	$: syncLiveTimers(!!task && taskStatus(task) === 'running');
 
 	function goBack() {
-		goto(returnTo);
+		void goto(returnTo);
 	}
 
 	function fmtUsd(value: unknown): string {
@@ -265,16 +283,17 @@
 		: [];
 
 	onDestroy(() => {
+		refreshRevision += 1;
 		stopLiveTimers();
 	});
 </script>
 
-<div class="h-full flex flex-col overflow-hidden">
+<div class="flex h-full min-w-0 flex-col overflow-hidden [overflow-wrap:anywhere]">
 	<!-- Header -->
 	<header
-		class="flex-shrink-0 border-b border-sc-line px-6 py-3 flex items-center justify-between"
+		class="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-sc-line px-3 py-3 sm:px-6"
 	>
-		<div class="flex items-center gap-3">
+		<div class="flex min-w-0 flex-wrap items-center gap-2 sm:gap-3">
 			<button
 				type="button"
 				on:click={goBack}
@@ -284,7 +303,7 @@
 			</button>
 			{#if task}
 				<h1 class="text-lg font-bold text-sc-ink tracking-tight font-mono">
-					{task.display_id || `T${String(task.id ?? '').padStart(4, '0')}`}
+					{task.display_id || taskDisplayId(task.id)}
 				</h1>
 				<span
 					class={`text-[10px] px-2 py-0.5 border rounded uppercase ${statusClass(taskStatus(task))}`}
@@ -297,6 +316,7 @@
 		</div>
 		<button
 			type="button"
+			disabled={refreshing}
 			on:click={() => loadTask()}
 			class="rounded-md text-[12px] border border-sc-line2 px-2 py-1 text-sc-ink2 hover:text-sc-ink hover:border-sc-ink transition-colors"
 		>
@@ -326,12 +346,16 @@
 			</div>
 		</div>
 	{:else if task}
+		{#if stale}
+			<p role="status" class="m-0 border-b border-sc-line px-3 py-2 text-xs text-sc-ink sm:px-6">Showing the last saved run. Refresh to try again.</p>
+		{/if}
 		<!-- Tab Bar -->
-		<div class="flex-shrink-0 border-b border-sc-line flex items-center px-6">
+		<div class="grid shrink-0 grid-cols-3 items-stretch border-b border-sc-line px-2 sm:flex sm:flex-wrap sm:px-4">
 			{#each TABS as tab}
 				<button
 					type="button"
-					class="px-4 py-2.5 text-xs font-medium transition-colors border-b-2 {activeTab ===
+					aria-pressed={activeTab === tab.id}
+					class="px-1 py-2.5 text-xs font-medium transition-colors border-b-2 sm:px-3 {activeTab ===
 					tab.id
 						? 'text-sc-ink border-cyan-400'
 						: 'text-sc-ink3 border-transparent hover:text-sc-ink2'}"
@@ -343,7 +367,7 @@
 		</div>
 
 		<!-- Tab Content -->
-		<div class="flex-1 overflow-auto p-6">
+		<div class="min-w-0 flex-1 overflow-auto p-3 sm:p-6">
 			{#if activeTab === 'overview'}
 				<!-- Cost / Model / Truncation badges -->
 				<div class="flex flex-wrap items-center gap-2 mb-4">
@@ -355,14 +379,14 @@
 						<span class="font-mono">{fmtUsd(task.cost_usd)}</span>
 					</span>
 					<span
-						class="rounded-md inline-flex items-center gap-1.5 text-[11px] border border-sc-line2 bg-sc-panel2 text-sc-ink2 px-2 py-1"
+						class="min-w-0 max-w-full rounded-md inline-flex items-center gap-1.5 text-[11px] border border-sc-line2 bg-sc-panel2 text-sc-ink2 px-2 py-1"
 						title="Total tokens (input + output)"
 					>
 						<span class="text-sc-ink3 uppercase tracking-wider text-[9px]">Tokens</span>
 						<span class="font-mono">{fmtTokens(task.total_tokens)}</span>
 					</span>
 					<span
-						class="rounded-md inline-flex items-center gap-1.5 text-[11px] border border-sc-line2 bg-sc-panel2 text-sc-ink2 px-2 py-1"
+						class="min-w-0 max-w-full rounded-md inline-flex items-center gap-1.5 text-[11px] border border-sc-line2 bg-sc-panel2 text-sc-ink2 px-2 py-1"
 						title="Provider and model used"
 					>
 						<span class="text-sc-ink3 uppercase tracking-wider text-[9px]">Model</span>

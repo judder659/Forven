@@ -1,10 +1,12 @@
-"""Rehearse an upgrade from v0.6.0 with disposable data and a rollback.
+"""Rehearse an upgrade from v0.6.0 (or --base v0.7.0) with disposable data and a rollback.
 
 Run from a checkout with full history and test dependencies. The script uses
 separate processes for each version and never starts an application service.
 """
 from __future__ import annotations
 
+import argparse
+import hashlib
 import json
 import sqlite3
 from contextlib import closing
@@ -14,10 +16,15 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from time import perf_counter
 from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
-BASE = "c5c8e5fc5b1d7245d9bc6498eba3368a26945ff0"
+BASES = {
+    "v0.6.0": "c5c8e5fc5b1d7245d9bc6498eba3368a26945ff0",
+    "v0.7.0": "e15479c802b733baa81ccd32b928e61374ae7b87",
+}
+ARCHIVED_MEMORY = Path("chroma/bots/chroma.sqlite3")
 FILES = {
     "config.json": '{"execution_mode":"paper","initial_capital":1000}',
     "workspace/notes.md": "Synthetic workspace note",
@@ -74,7 +81,53 @@ def check_sidecars(home: Path, settings: dict, *, write: bool = False) -> None:
             "saved result changed")
 
 
-def verify_phase(stage: str, source: Path, home: Path) -> None:
+def seed_legacy_memory(path: Path) -> None:
+    """Seed the materialized metadata projection read by the offline legacy importer."""
+    with closing(sqlite3.connect(path)) as store, store:
+        store.executescript("""
+            CREATE TABLE collections(id TEXT, name TEXT);
+            CREATE TABLE collection_metadata(collection_id TEXT, key TEXT, str_value TEXT);
+            CREATE TABLE segments(id TEXT, collection TEXT, scope TEXT);
+            CREATE TABLE embeddings(id INTEGER, segment_id TEXT, embedding_id TEXT);
+            CREATE TABLE embedding_metadata(id INTEGER, key TEXT, string_value TEXT,
+                                            int_value INTEGER, float_value REAL, bool_value INTEGER);
+            CREATE TABLE max_seq_id(segment_id TEXT, seq_id INTEGER);
+            CREATE TABLE embeddings_queue(topic TEXT, seq_id INTEGER);
+            INSERT INTO collections VALUES('old', 'bot-recovery-bot');
+            INSERT INTO collection_metadata VALUES('old', 'bot_id', 'recovery-bot');
+            INSERT INTO segments VALUES('seg', 'old', 'METADATA');
+            INSERT INTO embeddings VALUES(1, 'seg', 'old-observation');
+            INSERT INTO embedding_metadata VALUES
+              (1, 'chroma:document', 'Legacy observation', NULL, NULL, NULL),
+              (1, 'bot_id', 'recovery-bot', NULL, NULL, NULL),
+              (1, 'timestamp', '2025-01-01T00:00:00+00:00', NULL, NULL, NULL),
+              (1, 'test', NULL, 42, NULL, NULL);
+            INSERT INTO max_seq_id VALUES('seg', 1);
+            INSERT INTO embeddings_queue VALUES('persistent://default/default/old', 1);
+        """)
+
+
+def original_digest(path: Path) -> bytes:
+    """Compare committed content, including the old schema, without relying on WAL page layout."""
+    digest = hashlib.sha256()
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
+        require(conn.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "rollback database corruption")
+        require(not conn.execute("PRAGMA foreign_key_check").fetchall(), "rollback foreign key violation")
+        require(conn.execute("SELECT max(version) FROM schema_version").fetchone()[0] == 28, "wrong rollback version")
+        require(conn.execute("SELECT count(*) FROM backtest_results").fetchone()[0] == 5001, "wrong rollback count")
+        for query in (
+            "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name",
+            "SELECT * FROM schema_migrations ORDER BY name",
+            "SELECT * FROM strategies ORDER BY id",
+            "SELECT * FROM kv WHERE key='drill_settings'",
+            "SELECT * FROM backtest_results ORDER BY result_id",
+        ):
+            for row in conn.execute(query):
+                digest.update(repr(row).encode())
+    return digest.digest()
+
+
+def verify_phase(stage: str, source: Path, home: Path, base: str) -> None:
     from release_soak import seed
 
     sys.path.insert(0, str(source))
@@ -82,8 +135,28 @@ def verify_phase(stage: str, source: Path, home: Path) -> None:
 
     require(Path(db.__file__).resolve().parent.parent == source, "wrong code revision imported")
     require(db.FORVEN_DB.resolve() == home / "forven.db", "unexpected database path")
+    backup_dir = home / "backups/database"
+    previous = set(backup_dir.glob("forven-pre-migration-*.db"))
+    started = perf_counter()
     db.init_db()
+    elapsed = perf_counter() - started
+    if stage == "upgrade":
+        added = set(backup_dir.glob("forven-pre-migration-*.db")) - previous
+        require(len(added) == 1, "missing or repeated automatic upgrade backup")
+        snapshot = added.pop()
+        require(original_digest(snapshot) == original_digest(home.parent / "before/home/forven.db"),
+                "automatic upgrade backup differs from the original database")
+        # Use the verified automatic copy for the old application's rollback.
+        shutil.copyfile(snapshot, home.parent / "automatic.db")
+        started = perf_counter()
+        db.init_db()
+        restart = perf_counter() - started
+        require(set(backup_dir.glob("forven-pre-migration-*.db")) == previous | {snapshot},
+                "ordinary startup created another upgrade backup")
+        print(f"Schema upgrade {elapsed * 1000:.1f} ms, restart {restart * 1000:.1f} ms, "
+              f"verified automatic snapshot {snapshot.stat().st_size:,} bytes", flush=True)
     if stage == "original":
+        seed_legacy_memory(home / ARCHIVED_MEMORY)
         seed(db)
         db.kv_set("drill_settings", SETTINGS)
         check_sidecars(home, SETTINGS, write=True)
@@ -118,7 +191,10 @@ def verify_phase(stage: str, source: Path, home: Path) -> None:
         require(not conn.execute("PRAGMA foreign_key_check").fetchall(), "foreign key violation")
         index = conn.execute("SELECT 1 FROM sqlite_master WHERE type='index' "
                              "AND name='idx_backtest_results_result_type'").fetchone()
-        require(bool(index) == upgraded, "unexpected schema")
+        require(bool(index) == (upgraded or base == "v0.7.0"), "unexpected result-type index")
+        version = conn.execute("SELECT max(version) FROM schema_version").fetchone()[0]
+        require(version == (db.SCHEMA_VERSION if upgraded else 28), "unexpected schema version")
+        require(not upgraded or version >= 29, "candidate skipped its upgrade boundary")
         rows = conn.execute("""SELECT result_id, metrics_json FROM backtest_results
             JOIN strategies ON strategies.id = strategy_id WHERE strategies.name='Sample'
             ORDER BY result_id""").fetchall()
@@ -133,12 +209,19 @@ def verify_phase(stage: str, source: Path, home: Path) -> None:
         if stage == "upgrade":
             memory.store("Synthetic observation", {"test": 43})
         notes = memory.list_recent()
-        require(len(notes) == 1 and notes[0]["metadata"]["test"] == 43, "bot observation lost")
-        require(memory.recall("synthetic")[0]["text"] == "Synthetic observation", "bot search index lost")
+        require(sorted(note["metadata"]["test"] for note in notes) == [42, 43], "bot observation lost or duplicated")
+        require([note["text"] for note in memory.recall("synthetic")] == ["Synthetic observation"],
+                "bot search index lost")
+        require([note["text"] for note in memory.recall("legacy")] == ["Legacy observation"],
+                "archived bot observation is not searchable")
+        require(not BotMemory("different-bot").recall("observation"), "bot memory crossed owners")
         with closing(sqlite3.connect((home / "bot-memory.sqlite3").as_uri() + "?mode=ro", uri=True)) as store:
             require(store.execute("PRAGMA integrity_check").fetchone()[0] == "ok", "bot memory corruption")
     else:
         require(not (home / "bot-memory.sqlite3").exists(), "candidate notes leaked into the old profile")
+    if stage != "original":
+        require((home / ARCHIVED_MEMORY).read_bytes() == (home.parent / "before/home" / ARCHIVED_MEMORY).read_bytes(),
+                "archived bot metadata changed")
     if stage in {"original", "upgrade"}:
         snapshot = home.parent / ("before" if stage == "original" else "after")
         db.backup_db(snapshot / "home/forven.db")
@@ -152,7 +235,7 @@ def verify_phase(stage: str, source: Path, home: Path) -> None:
                 store.backup(target)
         shutil.copytree(external_dir(home), snapshot / "external")
         shutil.copyfile(source / CUSTOM, snapshot / CUSTOM.name)
-        for name in FILES:
+        for name in (*FILES, ARCHIVED_MEMORY):
             dest = snapshot / "home" / name
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(home / name, dest)
@@ -161,12 +244,15 @@ def verify_phase(stage: str, source: Path, home: Path) -> None:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base", choices=BASES, default="v0.6.0")
+    base = parser.parse_args().base
     with tempfile.TemporaryDirectory(prefix="forven-recovery-") as folder:
         temp = Path(folder).resolve()
         previous, candidate = temp / "base", temp / "candidate"
         current = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-        print(f"Testing {BASE} -> {current}", flush=True)
-        for revision, path in ((BASE, previous), (current, candidate)):
+        print(f"Testing {base} ({BASES[base]}) -> {current}", flush=True)
+        for revision, path in ((BASES[base], previous), (current, candidate)):
             archive = temp / "source.zip"
             subprocess.run(["git", "archive", "--format=zip", "-o", str(archive), revision,
                             "forven", "templates"], check=True, cwd=ROOT)
@@ -188,8 +274,8 @@ def main() -> None:
                        FORVEN_REPO_RESULTS_DIR=str(external_dir(home) / "results"), FORVEN_ALLOW_MAINNET="0")
             code = ("import sys; sys.path.insert(0, sys.argv[1]); "
                     "from pathlib import Path; from release_recovery import verify_phase; "
-                    "verify_phase(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]))")
-            subprocess.run([sys.executable, "-c", code, str(ROOT / "scripts"), stage, str(source), str(home)],
+                    "verify_phase(sys.argv[2], Path(sys.argv[3]), Path(sys.argv[4]), sys.argv[5])")
+            subprocess.run([sys.executable, "-c", code, str(ROOT / "scripts"), stage, str(source), str(home), base],
                            cwd=source, env=env, check=True, timeout=180)
 
         run("original", previous, working)
@@ -203,6 +289,8 @@ def main() -> None:
         ):
             fresh = temp / stage
             shutil.copytree(temp / snapshot / "home", fresh)
+            if stage == "rollback":
+                shutil.copyfile(temp / "automatic.db", fresh / "forven.db")
             shutil.copytree(temp / snapshot / "external", external_dir(fresh))
             (source / CUSTOM).unlink()
             shutil.copyfile(temp / snapshot / CUSTOM.name, source / CUSTOM)

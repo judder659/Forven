@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import json
-import sys
-import types
 from datetime import datetime, timezone
 from unittest.mock import patch
 
@@ -195,12 +193,8 @@ def test_post_backtesting_run_local_infers_type_from_strategy_context(forven_db)
         captured.update(kwargs)
         return {"ok": True, "metrics": {}, "trades": []}
 
-    fake_backtest_module = types.ModuleType("forven.strategies.backtest")
-    fake_backtest_module.backtest_strategy = _fake_backtest_strategy
-
-    with patch("forven.api_core.kv_get", return_value={"remote_engine_enabled": False}), patch.dict(
-        sys.modules,
-        {"forven.strategies.backtest": fake_backtest_module},
+    with patch("forven.api_core.kv_get", return_value={"remote_engine_enabled": False}), patch(
+        "forven.strategies.backtest.backtest_strategy", _fake_backtest_strategy,
     ):
         response = post_backtesting_run(
             {
@@ -248,12 +242,8 @@ def test_post_backtesting_run_local_resolves_decorated_strategy_name(forven_db):
         captured.update(kwargs)
         return {"ok": True, "metrics": {}, "trades": []}
 
-    fake_backtest_module = types.ModuleType("forven.strategies.backtest")
-    fake_backtest_module.backtest_strategy = _fake_backtest_strategy
-
-    with patch("forven.api_core.kv_get", return_value={"remote_engine_enabled": False}), patch.dict(
-        sys.modules,
-        {"forven.strategies.backtest": fake_backtest_module},
+    with patch("forven.api_core.kv_get", return_value={"remote_engine_enabled": False}), patch(
+        "forven.strategies.backtest.backtest_strategy", _fake_backtest_strategy,
     ):
         response = post_backtesting_run(
             {
@@ -389,16 +379,12 @@ def test_post_backtesting_run_local_persists_result_rows_for_agent_flow(forven_d
         ],
     }
 
-    fake_backtest_module = types.ModuleType("forven.strategies.backtest")
-    fake_backtest_module.backtest_strategy = lambda **_kwargs: dict(fake_run)
-
     monkeypatch.setattr("forven.api_core._write_backtest_result_artifacts", lambda *args, **kwargs: None)
     monkeypatch.setattr("forven.api_core.auto_assign_best_symbol", lambda *_args, **_kwargs: None)
     monkeypatch.setattr("forven.quant_skills_extractor.record_backtest_for_learning", lambda **_kwargs: None)
 
-    with patch("forven.api_core.kv_get", return_value={"remote_engine_enabled": False}), patch.dict(
-        sys.modules,
-        {"forven.strategies.backtest": fake_backtest_module},
+    with patch("forven.api_core.kv_get", return_value={"remote_engine_enabled": False}), patch(
+        "forven.strategies.backtest.backtest_strategy", lambda **_kwargs: dict(fake_run),
     ):
         response = post_backtesting_run(
             {
@@ -500,16 +486,12 @@ def test_post_backtesting_run_local_sanitizes_nonfinite_metrics_for_json_respons
         "trades": [],
     }
 
-    fake_backtest_module = types.ModuleType("forven.strategies.backtest")
-    fake_backtest_module.backtest_strategy = lambda **_kwargs: dict(fake_run)
-
     monkeypatch.setattr("forven.api_core._write_backtest_result_artifacts", lambda *args, **kwargs: None)
     monkeypatch.setattr("forven.api_core.auto_assign_best_symbol", lambda *_args, **_kwargs: None)
     monkeypatch.setattr("forven.quant_skills_extractor.record_backtest_for_learning", lambda **_kwargs: None)
 
-    with patch("forven.api_core.kv_get", return_value={"remote_engine_enabled": False}), patch.dict(
-        sys.modules,
-        {"forven.strategies.backtest": fake_backtest_module},
+    with patch("forven.api_core.kv_get", return_value={"remote_engine_enabled": False}), patch(
+        "forven.strategies.backtest.backtest_strategy", lambda **_kwargs: dict(fake_run),
     ):
         response = post_backtesting_run(
             {

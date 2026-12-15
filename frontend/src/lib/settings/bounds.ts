@@ -93,11 +93,11 @@ const SPECS: Record<string, Spec> = {
   'pipeline.robustness_thresholds.param_jitter_pass_rate_min': [0, 100, 'any'],
   'pipeline.robustness_thresholds.min_deflated_sharpe': [0, 1, 'any'],
   'pipeline.robustness_thresholds.dsr_swarm_lookback_days': [1, null, 1],
-  'pipeline.robustness_thresholds.param_jitter_max_iterations': [1, null, 1],
-  'pipeline.robustness_thresholds.param_jitter_max_bars': [1, null, 1],
-  'pipeline.robustness_thresholds.param_jitter_deadline_seconds': [1, null, 1],
+  'pipeline.robustness_thresholds.param_jitter_max_iterations': [10, null, 1],
+  'pipeline.robustness_thresholds.param_jitter_max_bars': [720, null, 1],
+  'pipeline.robustness_thresholds.param_jitter_deadline_seconds': [0, 1080, 1],
   'pipeline.robustness_thresholds.cost_stress_max_degradation_pct': [0, 100, 'any'],
-  'pipeline.robustness_thresholds.wfa_min_fold_trades': [0, null, 1],
+  'pipeline.robustness_thresholds.wfa_min_fold_trades': [1, null, 1],
 
   // ---- lab: paper and live gates ----
   'pipeline.dethrone.paper_min_soak_days': [0, null, 'any'],
@@ -172,7 +172,6 @@ const SPECS: Record<string, Spec> = {
   'backtesting-defaults.walk_forward_duration_days': [0, null, 1],
   'backtesting-defaults.cost_stress_duration_days': [0, null, 1],
   'backtesting-defaults.evolution_duration_days': [0, null, 1],
-  'backtesting-defaults.rolling_backtest_days': [1, null, 1],
   'backtesting-defaults.backtest_fee_bps': [0, null, 'any'],
   'backtesting-defaults.backtest_slippage_bps': [0, null, 'any'],
   'backtesting-defaults.walkforward_folds': [1, null, 1],
@@ -235,6 +234,9 @@ const SPECS: Record<string, Spec> = {
   'pipeline.db_backup_max_total_gb': [0, null, 1],
   'pipeline.retention_scanner_results_days': [0, null, 1],
   'pipeline.retention_gate_rejections_days': [0, null, 1],
+  'pipeline.retention_archived_result_artifacts_days': [0, 36_500, 1],
+  'pipeline.results_artifacts_max_gb': [0, 1_000_000, 1],
+  'pipeline.results_min_free_disk_gb': [0, 1_000_000, 1],
 };
 
 /** Range and step for a number field; `undefined` when the field has no entry. */

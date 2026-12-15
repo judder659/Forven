@@ -37,6 +37,7 @@ import os
 import re
 import subprocess
 import sys
+import tomllib
 import urllib.error
 import urllib.request
 from typing import Any
@@ -146,7 +147,12 @@ def release_markdown(version: str, grouped: dict[str, list[str]], urgent: bool) 
             lines.append(f"### {name}")
             lines.extend(f"- {item}" for item in grouped[name])
             lines.append("")
-    lines.append("Update from the pill in Forven's top bar, or Settings > System > Updates.")
+    if version == "1.0.0":
+        lines.insert(0, "**Before upgrading**, follow the [maintenance and backup guide]"
+                     "(https://github.com/judder659/Forven/blob/v1.0.0/docs/UPGRADE.md). "
+                     "Use a fresh environment and verify the restore before restarting.\n")
+    else:
+        lines.append("Update from the pill in Forven's top bar, or Settings > System > Updates.")
     return "\n".join(lines)
 
 
@@ -166,7 +172,8 @@ def discord_payload(version: str, grouped: dict[str, list[str]], urgent: bool, u
                 "url": url,
                 "description": description,
                 "color": 0xF59E0B if urgent else 0x34D399,
-                "footer": {"text": "Update from the pill in Forven's top bar"},
+                "footer": {"text": ("Read the 1.0.0 upgrade guide and back up before updating."
+                                    if version == "1.0.0" else "Update from the pill in Forven's top bar")},
             }
         ],
     }
@@ -376,8 +383,23 @@ def post_discord(webhook: str, payload: dict[str, Any]) -> None:
     urllib.request.urlopen(request, timeout=30).close()
 
 
-def preview_major(sha: str) -> int:
-    """Read-only rehearsal. Never fall back to a different green revision."""
+def _declared_version(sha: str) -> str:
+    return tomllib.loads(git("show", f"{sha}:pyproject.toml"))["project"]["version"]
+
+
+def _aligned_major(sha: str, version: str) -> bool:
+    package = json.loads(git("show", f"{sha}:frontend/package.json"))
+    lock = json.loads(git("show", f"{sha}:frontend/package-lock.json"))
+    backend = git("show", f"{sha}:forven/__init__.py")
+    return (
+        _declared_version(sha) == package["version"] == lock["version"]
+        == lock["packages"][""]["version"] == version
+        and re.search(r'^__version__ = "' + re.escape(version) + r'"$', backend, re.MULTILINE) is not None
+    )
+
+
+def major_release(sha: str, approval: str | None = None) -> int:
+    """Never fall back to a different green revision or infer publication consent."""
     if git("rev-parse", "HEAD") != sha:
         print("HOLD — check out the specified candidate first.")
         return 1
@@ -399,7 +421,18 @@ def preview_major(sha: str) -> int:
     if not all(notes.values()):
         print(f"HOLD — complete all sections of {path}.")
         return 1
-    print(f"Preview only — {sha} after {previous[0]}")
+    if not _aligned_major(sha, version):
+        print("HOLD — package and release versions disagree.")
+        return 1
+    if approval is not None and not (
+        approval == f"v{version}@{sha}"
+        and os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch"
+        and os.getenv("GITHUB_REF") == "refs/heads/main"
+        and os.getenv("GITHUB_SHA") == sha
+    ):
+        print("HOLD — major publication requires explicit approval for this version and main revision.")
+        return 1
+    print(f"{'Preview only' if approval is None else 'Major candidate'} — {sha} after {previous[0]}")
     print(tag_message(version, notes, False))
     if not all(os.getenv(key) for key in ("GITHUB_REPOSITORY", "GITHUB_TOKEN")):
         print("HOLD — offline preview. CI and Windows results are unverified.")
@@ -423,8 +456,16 @@ def preview_major(sha: str) -> int:
     except (OSError, ValueError, AttributeError, TypeError, KeyError):
         print("HOLD — could not verify the release checks.")
         return 1
-    print("CI and Windows passed for this preview. No publication was attempted.")
-    return 0
+    if approval is None:
+        print("CI and Windows passed for this preview. No publication was attempted.")
+        return 0
+    # Check again at the write boundary. Both the branch and release history
+    # must still be the ones verified above.
+    git("fetch", "--quiet", "--tags", "origin", "main")
+    if last_release() != previous or github("/commits/main").get("sha") != sha:
+        print("HOLD — release history or main moved during verification.")
+        return 1
+    return _publish(sha, version, notes, False)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -433,13 +474,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--urgent", action="store_true", help="Mark the release urgent (hotfixes)")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--candidate", help="Full commit ID for a major rehearsal")
+    parser.add_argument("--approve-major", help="Manual dispatch only, vX.Y.Z@<full SHA>")
     args = parser.parse_args(argv)
     if args.kind == "major":
-        if not args.dry_run or args.urgent or not re.fullmatch(r"[0-9a-f]{40}", args.candidate or ""):
-            parser.error("major requires --dry-run --candidate <full SHA> and disallows --urgent")
-        return preview_major(args.candidate)
-    if args.candidate is not None:
-        parser.error("--candidate is only available for a major rehearsal")
+        if args.urgent or not re.fullmatch(r"[0-9a-f]{40}", args.candidate or ""):
+            parser.error("major requires --candidate <full SHA> and disallows --urgent")
+        if args.dry_run == bool(args.approve_major):
+            parser.error("major requires exactly one of --dry-run or --approve-major")
+        return major_release(args.candidate, args.approve_major or None)
+    if args.candidate is not None or args.approve_major is not None:
+        parser.error("candidate and approval are only available for major releases")
 
     git("fetch", "--quiet", "--tags", "origin", "main")
     previous = last_release()
@@ -461,6 +505,13 @@ def main(argv: list[str] | None = None) -> int:
         print("Nothing merged since the last release; nothing to release.")
         return 0
 
+    # The weekly picker can select an older successful SHA. Guard both
+    # main and that target so neither can cross a major release boundary.
+    last_major = previous[1][0] if previous else 0
+    for ref in ("origin/main", sha):
+        if int(_declared_version(ref).split(".", 1)[0]) != last_major:
+            print("HOLD — weekly and hotfix releases cannot cross the major version boundary.")
+            return 1
     prs = merged_prs(previous_tag, sha)
     if not prs:
         print("Nothing merged since the last release; skipping.")
@@ -486,6 +537,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run:
         return 0
 
+    return _publish(sha, version, grouped, urgent)
+
+
+def _publish(sha: str, version: str, grouped: dict[str, list[str]], urgent: bool) -> int:
+    message = tag_message(version, grouped, urgent)
     git("tag", "-a", f"v{version}", sha, "-m", message)
     git("push", "origin", f"v{version}")
     release = github(

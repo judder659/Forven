@@ -14,9 +14,11 @@ global ConnectionHealthBanner, and the health-monitor's AI-provider check.
 
 from __future__ import annotations
 
+import math
 import time
 
 from forven.db import kv_get, kv_set
+from forven.operational_privacy import log_text
 
 _KEY = "forven:provider-health-runtime"
 
@@ -35,6 +37,43 @@ DEGRADED_STREAK_THRESHOLD = 3
 def _load() -> dict:
     store = kv_get(_KEY, {})
     return store if isinstance(store, dict) else {}
+
+
+def _health_message(provider: str, kind: str, fallback_to: str | None = None) -> str:
+    """Build actionable advice from the classified outcome, never the provider body."""
+    if kind == "fallback" and fallback_to:
+        return f"{provider} was unavailable. Forven used {fallback_to}. Check the primary connection."
+    return {
+        "ok": "",
+        "quota": "Check the provider's spend cap and account quota before retrying.",
+        "auth": "Check the credentials and reconnect in Agents → Setup → Providers.",
+        "rate_limit": "The provider is limiting requests. Wait before retrying.",
+        "transient": "A provider request failed. Check connectivity and retry.",
+    }.get(kind, "Provider status is incomplete. Check the connection and retry.")
+
+
+def _health_entry(name: str, raw: object) -> dict:
+    """Older entries may contain raw HTTP errors, private URLs or invalid payloads."""
+    entry = raw if isinstance(raw, dict) else {}
+    provider = log_text(str(name))
+    kind = str(entry.get("kind") or "")
+    if kind not in _DOWN_KINDS | _DEGRADED_KINDS | {"ok"}:
+        kind = "unknown"
+    fallback = log_text(str(entry["fallback_to"])) if entry.get("fallback_to") else None
+    state = entry.get("state")
+    if state not in ("down", "degraded", "ok") or (kind == "unknown" and state == "ok"):
+        state = "degraded"
+    result = {
+        "provider": provider, "kind": kind, "state": state, "fallback_to": fallback,
+        "message": _health_message(provider, kind, fallback),
+    }
+    for key in ("since", "last_ok_at", "last_event_at", "fail_streak"):
+        value = entry.get(key)
+        if (type(value) is int and 0 <= value < 2**63) or (isinstance(value, float) and math.isfinite(value)):
+            result[key] = value
+        elif key != "fail_streak":
+            result[key] = None
+    return result
 
 
 def record_provider_event(
@@ -67,15 +106,17 @@ def record_provider_event(
     try:
         now = time.time()
         store = _load()
-        prev = store.get(p) or {}
+        prev = _health_entry(p, store.get(p))
         store[p] = {
             "provider": p,
             "state": state,
             "kind": kind,
-            "message": str(message or "")[:300],
+            # Keep the legacy message argument for callers. Free text may contain
+            # API keys even when it does not resemble a known credential format.
+            "message": _health_message(p, kind, fallback_to),
             "fallback_to": fallback_to,
             # 'since' marks when the current state began (sticky across same-state events).
-            "since": prev.get("since", now) if prev.get("state") == state else now,
+            "since": (prev.get("since") or now) if prev.get("state") == state else now,
             "last_event_at": now,
             "last_ok_at": now if state == "ok" else prev.get("last_ok_at"),
             # Failure events since the last successful call.
@@ -121,11 +162,7 @@ def record_call_failure(provider: str, error: BaseException) -> None:
             kind = "transient"
     except Exception:  # pragma: no cover — health recording must never break a call path
         pass
-    try:
-        msg = str(error) or error.__class__.__name__
-    except Exception:  # pragma: no cover — pathological __str__ must not escape
-        msg = error.__class__.__name__
-    record_provider_event(p, kind, msg)
+    record_provider_event(p, kind)
 
 
 # PROV-HEALTH-2: how long an entry for a DISCONNECTED provider stays visible
@@ -189,7 +226,7 @@ def get_provider_health_runtime() -> list[dict]:
         store = keep
 
     order = {"down": 0, "degraded": 1, "ok": 2}
-    entries = list(store.values())
+    entries = [_health_entry(name, raw) for name, raw in store.items()]
     entries.sort(key=lambda e: order.get(str(e.get("state")), 3))
     return entries
 

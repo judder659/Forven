@@ -82,10 +82,15 @@ import json
 import logging
 import math
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from pathlib import Path
+from typing import Any, Callable
+
+from filelock import FileLock, Timeout
 
 from forven.config import propr_enabled
-from forven.db import get_db, kv_get, kv_set
+from forven.db import get_db, kv_get, kv_set, kv_write_scope, paper_test_blocks_orders
+from forven.propr_entries import confirmed_entry
+from forven.transition_evidence import PAPER_FORWARD_SQL
 
 log = logging.getLogger("forven.propr_mirror")
 
@@ -211,7 +216,7 @@ def _settings() -> dict:
 
 def mirror_enabled(settings: dict | None = None) -> bool:
     s = settings if isinstance(settings, dict) else _settings()
-    return bool(s.get(MIRROR_ENABLED_KEY, False))
+    return s.get(MIRROR_ENABLED_KEY) is True
 
 
 def mirror_roster(settings: dict | None = None) -> dict[str, str]:
@@ -239,10 +244,11 @@ def mirror_roster(settings: dict | None = None) -> dict[str, str]:
 MIN_VERDICT_TRADES = 8
 
 
-def _record_num(value) -> float | None:
+def _record_num(value: object) -> float | None:
     try:
-        return float(value) if value not in (None, "") else None
-    except (TypeError, ValueError):
+        number = float(value)
+        return number if not isinstance(value, bool) and math.isfinite(number) else None
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -264,10 +270,10 @@ def _signal_stop(raw) -> float | None:
 
 def _r_multiple(direction: str, entry: float | None, exit_: float | None,
                 stop: float | None) -> float | None:
-    if not entry or not exit_ or not stop or abs(entry - stop) <= 1e-12:
+    if not all(_num(x) for x in (entry, exit_, stop)) or abs(entry - stop) <= 1e-12:
         return None
-    sign = 1.0 if str(direction or "").lower().startswith("l") else -1.0
-    return sign * (exit_ - entry) / abs(entry - stop)
+    sign = {"long": 1.0, "short": -1.0}.get(str(direction or "").strip().lower())
+    return _record_num(sign * (exit_ - entry) / abs(entry - stop)) if sign else None
 
 
 def forward_records() -> dict[str, dict]:
@@ -283,7 +289,7 @@ def forward_records() -> dict[str, dict]:
             "t.signal_data FROM strategies s JOIN trades t "
             "ON (t.strategy_id = s.id OR (t.strategy_id IS NULL AND t.strategy = s.id)) "
             "WHERE s.stage IN ('paper', 'live_graduated') AND UPPER(t.status) = 'CLOSED' "
-            "AND t.execution_type IN ('paper', 'live')"
+            f"AND t.execution_type IN ('paper', 'live') AND ({PAPER_FORWARD_SQL})"
         ).fetchall()
         stages = conn.execute(
             "SELECT id, stage FROM strategies WHERE stage IN ('paper', 'live_graduated')"
@@ -295,8 +301,11 @@ def forward_records() -> dict[str, dict]:
     }
     for raw in rows:
         row = dict(raw)
+        signal = _signal_data(row)
+        if not _settled_signal(signal):
+            continue
         r = _r_multiple(str(row.get("direction") or ""), _record_num(row.get("entry_price")),
-                        _record_num(row.get("exit_price")), _signal_stop(row.get("signal_data")))
+                        _record_num(row.get("exit_price")), _signal_stop(signal))
         if r is None:
             continue
         rec = out.setdefault(str(row["sid"]), {"stage": row.get("stage"), "trades": 0,
@@ -320,13 +329,14 @@ def track_record_verdict(record: dict | None, min_trades: int = MIN_VERDICT_TRAD
     return "qualified" if mean_r is not None and mean_r > 0 else "benched"
 
 
-def _live_gate_evidence(strategy_id: str, config: dict) -> tuple[str, str]:
+def _live_gate_evidence(strategy_id: str, config: dict, *, pool_size: int | None = None) -> tuple[str, str]:
     """(sequential state, held-back gate message or "") for one paper strategy."""
     from forven import live_evidence
     from forven.policy import evaluate_live_evidence
     from forven.robustness.engine import holdout_gate_reason
 
-    evidence = evaluate_live_evidence(strategy_id, config)
+    evidence = (evaluate_live_evidence(strategy_id, config) if pool_size is None
+                else evaluate_live_evidence(strategy_id, config, pool_size=pool_size))
     state = str(evidence.get("state") or "")
     if state == live_evidence.STATE_COLLECTING and evidence.get("decision_if_old_enough") == live_evidence.STATE_FAIL:
         state = live_evidence.STATE_FAIL
@@ -334,7 +344,29 @@ def _live_gate_evidence(strategy_id: str, config: dict) -> tuple[str, str]:
     return state, (holdout[0] if holdout else "")
 
 
-def track_record_verdicts(records: dict[str, dict]) -> dict[str, str]:
+def _paper_display_candidates(min_trades: int) -> set[str]:
+    """Upper bound on evidence for the read-only table, across all dates.
+
+    The live gate additionally restricts the time window and pools related
+    coins by day. Neither can increase the count. A strategy below this bound
+    must still be collecting regardless of its backtest artifact.
+    """
+    from forven.policy import _PARITY_PNL_FILTER
+
+    with get_db() as conn:
+        return {str(row["sid"]) for row in conn.execute(
+            "SELECT COALESCE(strategy_id, strategy) AS sid FROM trades "
+            "WHERE status='CLOSED' AND pnl_pct IS NOT NULL "
+            "AND LOWER(COALESCE(execution_type, '')) LIKE 'paper%'"
+            + _PARITY_PNL_FILTER
+            + " GROUP BY COALESCE(strategy_id, strategy) HAVING COUNT(*) >= ?",
+            (max(min_trades, 2),),
+        )}
+
+
+def track_record_verdicts(
+    records: dict[str, dict], *, display_only: bool = False, check_current: Callable[[], None] | None = None,
+) -> dict[str, str]:
     """Track-record verdicts from the live-gate evidence.
 
     'qualified': a live strategy (it passed the live gate), or a paper strategy
@@ -351,14 +383,31 @@ def track_record_verdicts(records: dict[str, dict]) -> dict[str, str]:
         config = load_pipeline_config()
     except Exception:  # noqa: BLE001
         config = {}
+    candidates = None
+    pool_size = None
+    if display_only and any(r.get("stage") == "paper" for r in records.values()):
+        from forven.policy import live_pool_size
+
+        knobs = live_evidence.settings(config)
+        candidates = _paper_display_candidates(knobs["live_min_forward_trades"])
+        if candidates.intersection(records):
+            pool_size = live_pool_size(knobs["live_pool_lookback_days"])
     out: dict[str, str] = {}
     for sid, rec in records.items():
+        if check_current:
+            check_current()
         stage = str((rec or {}).get("stage") or "")
         if stage == "live_graduated":
             out[sid] = "benched" if track_record_verdict(rec) == "benched" else "qualified"
             continue
+        if candidates is not None and sid not in candidates:
+            out[sid] = "probation"
+            continue
         try:
-            state, holdout_block = _live_gate_evidence(sid, config)
+            if display_only:
+                state, holdout_block = _live_gate_evidence(sid, config, pool_size=pool_size)
+            else:
+                state, holdout_block = _live_gate_evidence(sid, config)
         except Exception as exc:  # noqa: BLE001 — unreadable evidence never qualifies
             log.warning("Live-gate evidence unavailable for %s: %s", sid, exc)
             out[sid] = "probation"
@@ -391,20 +440,37 @@ def track_record_roster(existing: dict[str, str], now: datetime) -> dict[str, st
     }
 
 
+def _settings_for_edit() -> dict:
+    try:
+        settings = kv_get("forven:settings", {})
+    except (ValueError, TypeError) as exc:
+        raise ValueError("Cannot read settings. Restore a verified settings backup before editing the mirror.") from exc
+    if not isinstance(settings, dict):
+        raise ValueError("Invalid settings record. Restore a verified settings backup before editing the mirror.")
+    return settings
+
+
 def _sync_track_record_roster(settings: dict, now: datetime, *, force: bool = False) -> dict[str, str]:
     """Re-derive and persist the track-record roster (throttled)."""
     current = mirror_roster(settings)
     last = _track_sync.get("at")
     if not force and last is not None and (now - last).total_seconds() < TRACK_RECORD_SYNC_SECONDS:
         return current
-    _track_sync["at"] = now
     wanted = track_record_roster(current, now)
+    # Computing the roster reads evidence across the whole fleet. Never hold a
+    # writer while doing that, or write back the old copy of operator settings.
+    with kv_write_scope():
+        latest = _settings_for_edit()
+        actual = mirror_roster(latest)
+        if roster_mode(latest) != "track_record" or actual != current:
+            return actual
+        if wanted != current:
+            latest[MIRROR_STRATEGIES_KEY] = wanted
+            kv_set("forven:settings", latest)
+    _track_sync["at"] = now
     if wanted != current:
-        added = sorted(set(wanted) - set(current))
-        dropped = sorted(set(current) - set(wanted))
-        log.info("Propr mirror track-record roster: +%s -%s", added, dropped)
-        settings[MIRROR_STRATEGIES_KEY] = wanted
-        kv_set("forven:settings", settings)
+        log.info("Propr mirror track-record roster: +%s -%s",
+                 sorted(set(wanted) - set(current)), sorted(set(current) - set(wanted)))
     return wanted
 
 
@@ -414,27 +480,40 @@ def set_mirror_config(enabled: bool | None = None, strategy_ids: list[str] | Non
     stamped with the current time so pre-existing open trades are never
     mirrored; entries already on the roster keep their original timestamp.
     In track-record mode the roster is derived, so a manual list is refused."""
-    settings = _settings()
-    if mode is not None:
-        cleaned = str(mode).strip().lower()
-        if cleaned not in ROSTER_MODES:
-            raise ValueError(f"roster mode must be one of {ROSTER_MODES}")
-        settings[ROSTER_MODE_KEY] = cleaned
-    if strategy_ids is not None and roster_mode(settings) == "track_record":
-        raise ValueError("the roster is chosen by track record; switch to manual to edit it")
-    if enabled is not None:
-        settings[MIRROR_ENABLED_KEY] = bool(enabled)
-    if strategy_ids is not None:
-        existing = mirror_roster(settings)
-        now_iso = datetime.now(timezone.utc).isoformat()
-        settings[MIRROR_STRATEGIES_KEY] = {
-            str(sid).strip(): existing.get(str(sid).strip(), now_iso)
-            for sid in strategy_ids
-            if str(sid or "").strip()
-        }
-    kv_set("forven:settings", settings)
-    if mode is not None and roster_mode(settings) == "track_record":
-        _sync_track_record_roster(settings, datetime.now(timezone.utc), force=True)
+    cleaned = str(mode).strip().lower() if mode is not None else None
+    if cleaned is not None and cleaned not in ROSTER_MODES:
+        raise ValueError(f"roster mode must be one of {ROSTER_MODES}")
+    if cleaned == "track_record":
+        if strategy_ids is not None:
+            raise ValueError("the roster is chosen by track record; switch to manual to edit it")
+        before = _settings_for_edit()
+        now = datetime.now(timezone.utc)
+        wanted = track_record_roster(mirror_roster(before), now)
+
+    with kv_write_scope():
+        settings = _settings_for_edit()
+        if cleaned == "track_record":
+            if (roster_mode(settings), mirror_roster(settings), mirror_enabled(settings)) != (
+                roster_mode(before), mirror_roster(before), mirror_enabled(before)
+            ):
+                raise ValueError("Mirror roster changed. Refresh the roster and retry.")
+            settings[MIRROR_STRATEGIES_KEY] = wanted
+        if cleaned is not None:
+            settings[ROSTER_MODE_KEY] = cleaned
+        if enabled is not None:
+            settings[MIRROR_ENABLED_KEY] = bool(enabled)
+        if strategy_ids is not None:
+            if roster_mode(settings) == "track_record":
+                raise ValueError("the roster is chosen by track record; switch to manual to edit it")
+            existing = mirror_roster(settings)
+            now_iso = datetime.now(timezone.utc).isoformat()
+            settings[MIRROR_STRATEGIES_KEY] = {
+                str(sid).strip(): existing.get(str(sid).strip(), now_iso)
+                for sid in strategy_ids if str(sid or "").strip()
+            }
+        kv_set("forven:settings", settings)
+    if cleaned == "track_record":
+        _track_sync["at"] = now
     return {"enabled": mirror_enabled(settings), "strategies": mirror_roster(settings),
             "mode": roster_mode(settings)}
 
@@ -462,8 +541,8 @@ def get_unmanaged_state() -> dict:
 def _num(value) -> float | None:
     try:
         parsed = float(value)
-        return parsed if parsed > 0 else None
-    except (TypeError, ValueError):
+        return parsed if math.isfinite(parsed) and parsed > 0 and not isinstance(value, bool) else None
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -717,47 +796,64 @@ def _signal_data(row: dict) -> dict:
         return raw
     if isinstance(raw, str) and raw:
         try:
-            return json.loads(raw)
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else {}
         except json.JSONDecodeError:
             return {}
     return {}
 
 
+def _settled_signal(signal: dict) -> bool:
+    return not (
+        signal.get("pending_open_reconcile") or signal.get("pending_close_reconcile")
+        or signal.get("fill_persistence_failed")
+        or signal.get("entry_finalization_state") in ("order_pending", "reconcile_required")
+    )
+
+
 def _stop_and_tp(row: dict) -> tuple[float | None, float | None]:
     data = _signal_data(row)
 
-    def _num(*keys):
+    def price(*keys: str) -> float | None:
         for key in keys:
             value = data.get(key)
             if value not in (None, ""):
-                try:
-                    return float(value)
-                except (TypeError, ValueError):
-                    continue
+                return _num(value)
         return None
 
-    return _num("stop_loss_price", "stop_loss"), _num("take_profit_price", "take_profit")
+    return price("stop_loss_price", "stop_loss"), price("take_profit_price", "take_profit")
 
 
-def _roster_trades(roster_ids: set[str]) -> list[dict]:
+def _roster_trades(roster_ids: set[str], *, trade_id: str | None = None) -> list[dict]:
     """OPEN paper/live trades belonging to roster strategies."""
     if not roster_ids:
         return []
     placeholders = ",".join("?" for _ in roster_ids)
-    params = list(roster_ids)
+    params = list(roster_ids) * 2
+    trade_filter = ""
+    if trade_id is not None:
+        trade_filter = " AND id = ?"
+        params.append(trade_id)
     with get_db() as conn:
         rows = conn.execute(
             f"SELECT id, strategy, strategy_id, asset, direction, entry_price, risk_pct, "
             f"leverage, status, execution_type, opened_at, signal_data FROM trades "
             f"WHERE status = 'OPEN' AND execution_type IN ('paper', 'live') "
-            f"AND (strategy_id IN ({placeholders}) OR strategy IN ({placeholders}))",
-            params + params,
+            f"AND (strategy_id IN ({placeholders}) OR "
+            f"(NULLIF(TRIM(strategy_id), '') IS NULL AND strategy IN ({placeholders}))) "
+            f"AND ({PAPER_FORWARD_SQL}){trade_filter}",
+            params,
         ).fetchall()
     # Multi-coin paper containers (forven.multi_coin) are not mirrored: each leg
     # is sized on a share of the strategy's paper equity, and how a container
     # should map onto the challenge account is not defined yet.
-    out = [dict(r) for r in rows]
-    return [row for row in out if not (isinstance(_signal_data(row), dict) and _signal_data(row).get("container_coins"))]
+    out: list[dict] = []
+    for raw in rows:
+        row = dict(raw)
+        signal = _signal_data(row)
+        if _settled_signal(signal) and not signal.get("container_coins"):
+            out.append(row)
+    return out
 
 
 def _trade_status(trade_id: str) -> str | None:
@@ -767,11 +863,8 @@ def _trade_status(trade_id: str) -> str | None:
 
 
 def _trade_roster_key(row: dict, roster_ids: set[str]) -> str | None:
-    for key in ("strategy_id", "strategy"):
-        value = str(row.get(key) or "").strip()
-        if value and value in roster_ids:
-            return value
-    return None
+    sid = str(row.get("strategy_id") or "").strip() or str(row.get("strategy") or "").strip()
+    return sid if sid in roster_ids else None
 
 
 def _entry_signal_snapshot(now: datetime) -> dict | None:
@@ -815,7 +908,7 @@ def _entry_signal_active(row: dict, signals: dict | None) -> bool:
     )
 
 
-def mirror_equity_slice(equity: float) -> tuple[float, dict]:
+def mirror_equity_slice(equity: float, settings: dict | None = None) -> tuple[float, dict]:
     """SLICE-1 (Propr): one roster member's equal share of the CHALLENGE account.
 
     The mirror had the same defect the Hyperliquid live path did — every roster
@@ -833,15 +926,16 @@ def mirror_equity_slice(equity: float) -> tuple[float, dict]:
     and keeps worst-case exposure at MIRROR_RISK_PCT of the challenge no matter
     how large the roster grows.
 
-    Returns (slice_usd, meta). Falls back to the FULL equity only when the roster
-    cannot be read, which is the conservative direction here in the sense that it
-    preserves today's behaviour rather than silently halving positions on a
-    transient KV error — the daily-budget check downstream still bounds it.
+    Returns (slice_usd, meta). A display estimate without settings retains its
+    historical fallback. Submission requires a valid, current roster snapshot.
     """
     meta: dict = {"roster_size": None, "challenge_equity_usd": round(float(equity or 0.0), 2)}
     try:
-        n = max(len(mirror_roster() or {}), 1)
-    except Exception:  # noqa: BLE001 — never block a mirror open on the roster read
+        roster = mirror_roster() if settings is None else mirror_roster(settings)
+        n = max(len(roster), 1)
+    except Exception:
+        if settings is not None:
+            raise
         return float(equity), {**meta, "reason": "roster unreadable — sized off full equity"}
     return float(equity) / n, {**meta, "roster_size": n,
                                "slice_usd": round(float(equity) / n, 2)}
@@ -850,6 +944,7 @@ def mirror_equity_slice(equity: float) -> tuple[float, dict]:
 def _size_mirror_order(
     asset: str, mid: float, stop_price: float,
     leverage: float | None, equity: float, risk_scale: float = 1.0,
+    *, settings: dict | None = None,
 ) -> tuple[float, str | None]:
     """Independent Propr sizing: the operator's mirror risk (see
     mirror_risk_fraction) of this member's SLICE of challenge equity at the
@@ -859,7 +954,7 @@ def _size_mirror_order(
     ``equity`` is the member's slice (see mirror_equity_slice), not the account —
     the notional headroom below is therefore also per-slice, so N members cannot
     collectively exceed the challenge balance."""
-    risk = mirror_risk_fraction() * max(0.0, min(1.0, float(risk_scale)))
+    risk = mirror_risk_fraction(settings) * max(0.0, min(1.0, float(risk_scale)))
     stop_dist = abs(mid - stop_price)
     if stop_dist <= 0:
         return 0.0, "zero stop distance"
@@ -975,6 +1070,30 @@ def _record_open_error(trade_id: str, entry: dict, reason: str) -> None:
         _notify_mirror_failure(trade_id, entry, "open")
 
 
+def _entry_refusal(row: dict, sized_for: dict, now: datetime) -> str | None:
+    """Recheck local consent and the exact source after each slow venue read."""
+    from forven.exchange.risk import is_trading_allowed
+    from forven.sim.clock import is_sim_active
+
+    current = _settings()
+    if not propr_enabled() or not mirror_enabled(current):
+        return "cannot confirm mirror is enabled"
+    if paper_test_blocks_orders(current) or is_sim_active():
+        return "paper test or simulation is active"
+    roster = mirror_roster(current)
+    if (roster != mirror_roster(sized_for) or roster_mode(current) != roster_mode(sized_for)
+            or mirror_risk_fraction(current) != mirror_risk_fraction(sized_for)):
+        return "roster or risk settings changed during sizing"
+    sid = _trade_roster_key(row, set(roster))
+    joined, opened = _parse_when(roster.get(sid or "")), _parse_when(row.get("opened_at"))
+    if not sid or not joined or not opened or not joined <= opened <= now:
+        return "cannot verify the source trade opened after roster admission"
+    if _roster_trades({sid}, trade_id=str(row["id"])) != [row]:
+        return "source trade changed or is awaiting reconciliation"
+    allowed, why = is_trading_allowed()
+    return None if allowed else f"trading halted: {why}"
+
+
 def _mirror_open(
     propr, row: dict, state: dict, equity: float, now: datetime,
     risk_budget: dict | None = None,
@@ -991,12 +1110,15 @@ def _mirror_open(
     asset = propr.normalize_asset(str(row.get("asset") or ""))
     direction = str(row.get("direction") or "").strip().lower()
     stop_price, tp_price = _stop_and_tp(row)
+    if direction not in ("long", "short"):
+        entry.update({"status": "skipped", "reason": "unknown source direction"})
+        return
     if stop_price is None:
         entry.update({"status": "skipped", "reason": "source trade has no stop — never mirror unprotected"})
         return
 
-    mid = float(propr.get_all_mids().get(asset, 0) or 0)
-    if mid <= 0:
+    mid = _num(propr.get_all_mids().get(asset))
+    if mid is None:
         _record_open_error(trade_id, entry, f"no mid price for {asset}")
         return
 
@@ -1017,15 +1139,19 @@ def _mirror_open(
     # SLICE-1: size against this member's share of the challenge, not the whole
     # balance. Six members each sizing off full equity put 2x the account at risk
     # and could exhaust the drawdown allowance in one session.
-    slice_usd, slice_meta = mirror_equity_slice(equity)
+    settings = _settings()
+    if not mirror_enabled(settings) or paper_test_blocks_orders(settings):
+        entry.update({"status": "pending", "reason": "deferred: mirror disabled or paper test active"})
+        return
+    slice_usd, slice_meta = mirror_equity_slice(equity, settings)
     entry["capital_slice"] = slice_meta
     risk_scale = float((risk_budget or {}).get("risk_scale") or 1.0)
     if risk_scale < 1.0:
         entry["recovery_risk_scale"] = risk_scale
     size, skip_reason = _size_mirror_order(
-        asset, mid, stop_price, row.get("leverage"), slice_usd, risk_scale
+        asset, mid, stop_price, row.get("leverage"), slice_usd, risk_scale, settings=settings
     )
-    if skip_reason or size <= 0:
+    if skip_reason or _num(size) is None:
         entry.update({"status": "skipped", "reason": skip_reason or "size resolved to zero"})
         return
 
@@ -1046,51 +1172,134 @@ def _mirror_open(
             })
             return
 
+    if refusal := _entry_refusal(row, settings, now):
+        entry.update({"status": "pending", "reason": f"deferred: {refusal}"})
+        return
+    account_id, _ = propr.resolve_account()
+    if not account_id:
+        entry.update(status="pending", reason="deferred: cannot verify the challenge account")
+        return
     lev = propr.set_leverage(asset, float(row.get("leverage") or 1.0))
-    if isinstance(lev, dict) and lev.get("error"):
-        _record_open_error(trade_id, entry, f"set_leverage: {lev['error']}")
+    if not isinstance(lev, dict) or lev.get("error") or lev.get("sim") or not _num(lev.get("leverage")):
+        _record_open_error(trade_id, entry, "Could not confirm leverage. Check account access and retry.")
         return
 
-    result = propr.market_order(
-        asset,
-        "buy" if direction == "long" else "sell",
-        size,
-        stop_loss_price=stop_price,
-        take_profit_price=tp_price,
-        idempotency_key=f"propr-mirror:{trade_id}",
+    if refusal := _entry_refusal(row, settings, now):
+        entry.update({"status": "pending", "reason": f"deferred: {refusal}"})
+        return
+    if propr.resolve_account()[0] != account_id:
+        entry.update(status="pending", reason="deferred: challenge account changed during sizing")
+        return
+
+    from forven.exchange.propr import deterministic_ulid
+
+    # Persist the intent BEFORE the irreversible operation. On timeout, process
+    # death or a failed receipt write, recovery looks up this exact intent.
+    # Only an authoritative fill can turn a reservation into a closeable leg.
+    root = f"propr-mirror:{trade_id}"
+    entry.update(
+        status="entry_unconfirmed", account_id=str(account_id), requested_size=size,
+        intent_id=deterministic_ulid(f"{root}:entry"), submitted_at=now.isoformat(),
+        reason=_ENTRY_REVIEW, stop_price=float(stop_price), risk_usd=risk_usd,
     )
-    if isinstance(result, dict) and not result.get("error"):
-        entry.update({
-            "status": "open",
-            "reason": None,
-            "quantity": result.get("filled_size") or size,
-            "entry_price": result.get("entry_price"),
-            "entry_order_id": result.get("entry_order_id"),
-            "stop_order_id": result.get("stop_order_id"),
-            "take_profit_order_id": result.get("take_profit_order_id"),
-            # RACE-1: the close path cancels brackets before reducing and must
-            # be able to RE-ARM the stop if the close then defers — keep the
-            # level it would re-arm at.
-            "stop_price": float(stop_price),
-            "risk_usd": risk_usd,
-            "opened_at": now.isoformat(),
-        })
-        if risk_budget is not None:
-            risk_budget["remaining"] = max(0.0, risk_budget.get("remaining", 0.0) - risk_usd)
-        log.info("Propr mirror OPEN %s %s %s (size %.6g) for trade %s",
-                 asset, direction, entry["strategy"], size, trade_id)
-        # PROPR-LEG-1: the entry filled but the venue rejected a bracket leg. A
-        # rejected STOP left a leveraged challenge position running naked while
-        # the PROPR-3 daily budget kept counting its risk_usd as bounded — the
-        # one thing this mirror refuses to do at open time (see the "never mirror
-        # unprotected" skip above) happening after the fact. Re-arm standalone
-        # (mirrors scanner.py's HL-1 handling); if it still can't be armed, the
-        # position is closed rather than left running.
-        _failed_legs = result.get("protective_leg_failed") or []
-        if "stop" in _failed_legs:
-            _rearm_or_close_unprotected(propr, trade_id, entry, asset, direction, stop_price, now)
-    else:
-        _record_open_error(trade_id, entry, str((result or {}).get("error") or "order rejected"))
+    try:
+        _save_state(state)
+    except Exception:
+        entry.update(status="pending", reason="deferred: cannot store the order intent, check local storage")
+        return
+
+    try:
+        result = propr.market_order(
+            asset, "buy" if direction == "long" else "sell", size,
+            stop_loss_price=stop_price, take_profit_price=tp_price, idempotency_key=root,
+        )
+    except Exception:
+        # A transport error may follow an accepted order. Do not retry or
+        # persist the exception (which may include a credential).
+        log.warning("No submission receipt for Propr trade %s. Awaiting exact order verification.", trade_id)
+        return
+    if not isinstance(result, dict):
+        return
+    if result.get("error"):
+        # Only documented pre-submit refusals can be retried on a later pass.
+        if result.get("liquidity_blocked") or str(result["error"]).startswith((
+            "Could not get mid price for ", "order size for ", "refusing inverted stop-loss for ",
+        )):
+            _record_open_error(trade_id, entry, "Venue preflight refused the order. Check liquidity, price and size.")
+        return
+    if "account_id" in result and str(result["account_id"]) != str(account_id):
+        return
+    for field in ("entry_order_id", "stop_order_id", "take_profit_order_id"):
+        value = result.get(field)
+        if isinstance(value, (str, int)) and not isinstance(value, bool) and str(value).strip():
+            entry[field] = str(value)
+    if "stop" in (result.get("protective_leg_failed") or []):
+        entry["stop_rejected"] = True
+    _save_state(state)
+    _confirm_mirror_entry(propr, trade_id, entry, now)
+    if entry["status"] == "open" and risk_budget is not None:
+        risk_budget["remaining"] = max(0.0, risk_budget["remaining"] - entry["risk_usd"])
+
+
+_ENTRY_REVIEW = (
+    "Entry unconfirmed. Verify the order and protective stop on the original Propr account. "
+    "New entries are paused while Forven checks the order history."
+)
+
+
+def _discover_order_ids(propr: Any, trade_id: str, entry: dict) -> None:
+    """After a lost response, recover only uniquely attributable order IDs."""
+    from forven.exchange.propr import deterministic_ulid
+
+    rows = _read_order_rows(propr) or {}
+    for field, suffix in (("entry_order_id", "entry"), ("stop_order_id", "stop"),
+                          ("take_profit_order_id", "tp")):
+        if entry.get(field):
+            continue
+        expected = deterministic_ulid(f"propr-mirror:{trade_id}:{suffix}")
+        matches = [(oid, row) for oid, row in rows.items()
+                   if row.get("intentId") == expected and str(row.get("accountId")) == entry.get("account_id")]
+        if len(matches) != 1:
+            continue
+        oid, order = matches[0]
+        if field != "entry_order_id" and (
+            order.get("reduceOnly") is not True or _bracket_identity_conflicts({**entry, field: oid}, field, order)
+        ):
+            continue
+        entry[field] = oid
+
+
+def _confirm_mirror_entry(propr: Any, trade_id: str, entry: dict, now: datetime) -> None:
+    """Never use a mid, the requested size, or a shared position as a fill."""
+    if not entry.get("entry_order_id") or (not entry.get("stop_order_id") and not entry.get("stop_rejected")):
+        _discover_order_ids(propr, trade_id, entry)
+    oid = entry.get("entry_order_id")
+    if not oid:
+        return
+    readable, order = _read_order_row(propr, str(oid))
+    fill = confirmed_entry(entry, order) if readable and order else None
+    if fill is None:
+        return
+    if fill.quantity == 0:
+        entry.update(status="skipped", reason="Venue confirmed no entry fill.", risk_usd=0.0)
+        _cancel_bracket_legs(propr, entry["asset"], entry, trade_id=trade_id)
+        return
+    if not entry.get("stop_order_id") and not entry.get("stop_rejected"):
+        # An absent receipt is not proof a protective order failed. Do not
+        # place a second bracket over a possibly active one.
+        return
+    stop_price = _num(entry.get("stop_price"))
+    if not stop_price or not fill.price:
+        return
+    entry.update(
+        status="open", reason=None, quantity=fill.quantity, entry_price=fill.price,
+        risk_usd=fill.quantity * abs(fill.price - stop_price),
+        opened_at=entry["submitted_at"], confirmed_at=now.isoformat(),
+    )
+    if entry.pop("stop_rejected", False):
+        _rearm_or_close_unprotected(
+            propr, trade_id, entry, entry["asset"], entry["direction"], stop_price, now,
+        )
 
 
 def _rearm_or_close_unprotected(
@@ -2198,24 +2407,50 @@ def _mark_deferred(state: dict, rows: list[dict], why: str) -> None:
 
 
 def mirror_tick() -> dict:
-    """One observer pass. Cheap no-op unless the flag, the toggle, and a
-    non-empty roster all hold. Never raises — the job wrapper logs the summary."""
+    """A scheduler pass must never overlap a manual pass or another worker."""
     if not propr_enabled():
         return {"skipped": "propr disabled"}
+    from forven.db import FORVEN_DB
+
+    path = Path(FORVEN_DB).resolve()
+    lock = FileLock(path.with_name(f".{path.name}.propr-mirror.lock"), timeout=0, mode=0o600)
+    try:
+        lock.acquire()
+    except Timeout:
+        return {"skipped": "mirror tick already running"}
+    except OSError:
+        return {"errors": 1, "error": "Cannot lock the mirror ledger. Check storage permissions and retry."}
+    try:
+        return _mirror_tick_locked()
+    except Exception as exc:
+        log.error("Propr mirror stopped during reconciliation (%s). Check the ledger.", type(exc).__name__)
+        return {"errors": 1, "error": "Could not verify mirror state. Review orders and local storage before retrying."}
+    finally:
+        lock.release()
+
+
+def _mirror_tick_locked() -> dict:
     settings = _settings()
     if not mirror_enabled(settings):
         return {"skipped": "mirror disabled"}
+    state = kv_get(STATE_KEY, {})
+    if not isinstance(state, dict) or any(not isinstance(e, dict) for e in state.values()):
+        return {"errors": 1, "error": "Invalid mirror ledger. Reconcile venue orders and restore a verified snapshot."}
     roster = mirror_roster(settings)
     if roster_mode(settings) == "track_record":
         try:
             roster = _sync_track_record_roster(settings, datetime.now(timezone.utc))
-        except Exception as exc:  # noqa: BLE001 — keep the last roster on a read error
-            log.warning("Propr mirror track-record sync failed: %s", exc)
+        except Exception:
+            # Failure to verify roster eligibility must not strand existing
+            # legs or grant new entries based on the previous verdict.
+            log.warning("Cannot refresh Propr evidence. Holding new entries until the next roster check.")
+            roster = {}
     if not roster and not any(
         isinstance(e, dict) and (
             e.get("status") in _UNRESOLVED_CLAIM_STATUSES or e.get("bracket_cancel_pending")
+            or e.get("status") == "entry_unconfirmed"
         )
-        for e in get_state().values()
+        for e in state.values()
     ):
         # Nothing to open and nothing to unwind. With mirrored legs still
         # open the tick must run on: an emptied roster (operator edit or a
@@ -2228,9 +2463,28 @@ def mirror_tick() -> dict:
     from forven.exchange import propr
 
     now = datetime.now(timezone.utc)
-    state = get_state()
     summary = {"opened": 0, "closed": 0, "errors": 0, "skipped": 0}
     roster_ids = set(roster)
+    accounts = {
+        str(e["account_id"]) for e in state.values() if e.get("account_id") and (
+            e.get("status") in _UNRESOLVED_CLAIM_STATUSES or e.get("status") == "entry_unconfirmed"
+            or e.get("bracket_cancel_pending")
+        )
+    }
+    if accounts and accounts != {str(propr.resolve_account()[0])}:
+        return {**summary, "errors": 1, "halted": [
+            "The Propr account changed. Reconnect the original account and verify its positions and orders."
+        ]}
+    for trade_id, entry in state.items():
+        if entry.get("status") != "entry_unconfirmed":
+            continue
+        _confirm_mirror_entry(propr, trade_id, entry, now)
+        if entry["status"] == "entry_unconfirmed":
+            summary["errors"] += 1
+            summary["halted"] = [_ENTRY_REVIEW]
+        elif entry["status"] == "open":
+            summary["opened"] += 1
+        _save_state(state)
 
     # --- venue reconcile: state is bookkeeping, the venue is the truth -------
     # Retry only failures carried over from the previous tick. Reconciliation
@@ -2361,7 +2615,12 @@ def mirror_tick() -> dict:
         from forven.exchange.risk import is_trading_allowed
         _global_ok, _global_why = is_trading_allowed()
 
-    if to_open and not _global_ok:
+    if to_open and summary.get("halted"):
+        _mark_deferred(state, to_open, _ENTRY_REVIEW)
+    elif to_open and paper_test_blocks_orders(settings):
+        summary["halted"] = ["paper test mode is active or invalid"]
+        _mark_deferred(state, to_open, summary["halted"][0])
+    elif to_open and not _global_ok:
         summary["halted"] = [f"trading halted: {_global_why}"]
         _mark_deferred(state, to_open, f"trading halted: {_global_why}")
     elif to_open and halt and halt.get("halted"):
@@ -2422,8 +2681,11 @@ def mirror_tick() -> dict:
                         summary["errors"] += 1
                 except Exception as exc:
                     summary["errors"] += 1
-                    state.setdefault(str(row["id"]), {})["reason"] = str(exc)
-                    log.warning("Propr mirror open for %s raised: %s", row["id"], exc)
+                    log.warning("Propr mirror could not verify entry for %s (%s)", row["id"], type(exc).__name__)
+                if state.get(str(row["id"]), {}).get("status") == "entry_unconfirmed":
+                    summary["halted"] = [_ENTRY_REVIEW]
+                    _mark_deferred(state, to_open, _ENTRY_REVIEW)
+                    break
 
     # --- settle deferrals whose source trade is already gone ---------------
     # A pending entry is only ever re-examined while its source row is OPEN;

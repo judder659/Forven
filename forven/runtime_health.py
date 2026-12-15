@@ -12,7 +12,8 @@ except ImportError:  # pragma: no cover
     ctypes = None
 
 from forven.config import FORVEN_HOME
-from forven.db import kv_get, kv_set
+from forven.db import kv_get, kv_set, kv_write_scope
+from forven.service_lock import ServiceLock
 
 _RUNTIME_FINGERPRINT_FILES = (
     "forven/daemon.py",
@@ -56,10 +57,11 @@ def _parse_epoch_seconds(value: object) -> datetime | None:
 
 def read_daemon_lock_pid(lock_path: Path | None = None) -> int | None:
     path = Path(lock_path or (FORVEN_HOME / "daemon.lock"))
-    if not path.exists():
+    if path.is_symlink() or not path.is_file():
         return None
     try:
-        raw = path.read_text(encoding="utf-8").strip()
+        with path.open("rb") as handle:
+            raw = handle.read(64).strip()
         return int(raw) if raw else None
     except Exception:
         return None
@@ -106,7 +108,8 @@ def pid_exists(pid: int) -> bool:
     So the probe also requires the exit code to still be STILL_ACTIVE.
     """
     normalized_pid = int(pid)
-    if normalized_pid <= 0:
+    # Never wrap damaged metadata onto a real process or overflow os.kill.
+    if not 0 < normalized_pid <= (0xFFFFFFFF if os.name == "nt" else 0x7FFFFFFF):
         return False
     if os.name == "nt" and ctypes is not None:
         exit_code, error = _win32_process_exit_code(normalized_pid)
@@ -129,18 +132,13 @@ def pid_exists(pid: int) -> bool:
 
 def remove_stale_daemon_lock(expected_pid: int | None = None) -> bool:
     lock_path = Path(FORVEN_HOME) / "daemon.lock"
-    if not lock_path.exists():
-        return False
     pid = read_daemon_lock_pid(lock_path)
-    if expected_pid is not None and pid not in {None, int(expected_pid)}:
-        return False
-    if pid is not None and pid_exists(pid):
+    if pid is None or (expected_pid is not None and pid != expected_pid) or pid_exists(pid):
         return False
     try:
-        lock_path.unlink()
+        return ServiceLock(lock_path).clear_stale_pid(pid)
     except OSError:
         return False
-    return True
 
 
 def normalize_daemon_state(
@@ -178,7 +176,14 @@ def normalize_daemon_state(
         state["stale_pid"] = normalized_pid
         remove_stale_daemon_lock(normalized_pid)
         if write_back:
-            kv_set("daemon_state", state)
+            # A slow process probe may race a fresh daemon heartbeat. Only
+            # persist the correction if it still describes the same snapshot.
+            with kv_write_scope():
+                changed = kv_get("daemon_state", {}) != raw_state
+                if not changed:
+                    kv_set("daemon_state", state)
+            if changed:
+                return normalize_daemon_state(stale_after_seconds=stale_after_seconds, write_back=False)
 
     derived = dict(state)
     derived["pid"] = normalized_pid

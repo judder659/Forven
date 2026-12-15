@@ -6,15 +6,15 @@
 This is the transport-neutral way for ANY AI harness (Claude Code, Codex, a
 Tauri sidecar, CI, a plain script) to use Forven without the MCP server. The
 MCP server (`forven.mcp_server`) is itself just a thin stdio wrapper over the
-same `:8003` REST API this client targets; everything the MCP can do, this can
-do, with zero third-party dependencies (stdlib `urllib` only).
+same `:8003` REST API this client targets. This client uses only the Python
+standard library and exposes the research workflow directly.
 
 Quick start:
     from forven.agent import ForvenAgentClient
     fc = ForvenAgentClient()              # defaults to http://127.0.0.1:8003
     print(fc.health())
     res = fc.run_backtest("S02545", "BTC/USDT-1h")
-    print(ForvenAgentClient.metrics(res))
+    print(ForvenAgentClient.compact_result(res))
 
 Or from a shell (great for Claude Code / Codex):
     python -m forven.agent health

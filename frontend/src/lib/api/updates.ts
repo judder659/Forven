@@ -34,6 +34,10 @@ export interface UpdateStatus {
 	/** True when FORVEN_UPDATE_CHANNEL decides the channel. */
 	channel_locked: boolean;
 	current_version: string;
+	/** The version reported by the running Python package, including untagged builds. */
+	package_version?: string;
+	cached?: boolean;
+	fetch_failed?: boolean;
 	/** Commits this install sits past its release (latest channel). */
 	commits_past_release?: number;
 	current_branch?: string;
@@ -82,7 +86,6 @@ export interface ApplyUpdateResult {
 	to_sha?: string;
 	from_sha_short?: string;
 	to_sha_short?: string;
-	pull_output?: string;
 }
 
 /**
@@ -92,6 +95,7 @@ export interface ApplyUpdateResult {
  */
 export function getUpdateStatus(fetchRemote = true): Promise<UpdateStatus> {
 	return fetchApi<UpdateStatus>(`/api/system/update/check?fetch=${fetchRemote ? 'true' : 'false'}`, {
+		cache: 'no-store',
 		timeoutMs: 90_000,
 	});
 }

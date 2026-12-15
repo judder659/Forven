@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { tick } from 'svelte';
 	import {
 		reconcileAgentProviders,
 		testForvenAuthProvider,
@@ -19,7 +20,7 @@
 
 	const PROVIDER_HINTS: Record<string, { tagline: string; badge: string; signupUrl?: string; signupLabel?: string }> = {
 		'claude-code': {
-			tagline: 'Use your existing Claude Pro/Max subscription through Claude Code — no separate API billing.',
+			tagline: 'Use the Claude Code login on this computer.',
 			badge: 'Subscription / CLI',
 			signupUrl: 'https://docs.anthropic.com/en/docs/claude-code',
 			signupLabel: 'About Claude Code',
@@ -37,20 +38,20 @@
 			signupLabel: 'Anthropic Console',
 		},
 		gemini: {
-			tagline: 'Google Gemini models — great starting point with a free tier on Google AI Studio.',
-			badge: 'Free tier available',
+			tagline: 'Connect a Gemini model with a Google AI Studio key.',
+			badge: 'API key',
 			signupUrl: 'https://aistudio.google.com/apikey',
 			signupLabel: 'Google AI Studio',
 		},
 		openrouter: {
-			tagline: 'One API key unlocks 100+ models from every lab, including free community models.',
+			tagline: 'Choose a model through your OpenRouter account.',
 			badge: 'Multi-model',
 			signupUrl: 'https://openrouter.ai/keys',
 			signupLabel: 'OpenRouter keys',
 		},
 		lmstudio: {
-			tagline: 'Run open-weight models locally on your own machine — 100% private and free.',
-			badge: 'Local & free',
+			tagline: 'Use an LM Studio model running on this computer.',
+			badge: 'Local server',
 			signupUrl: 'https://lmstudio.ai',
 			signupLabel: 'Get LM Studio',
 		},
@@ -61,8 +62,8 @@
 			signupLabel: 'DeepSeek Console',
 		},
 		groq: {
-			tagline: 'Ultra-fast inference on open models with a generous free tier.',
-			badge: 'Fast · Free tier',
+			tagline: 'Connect a model through Groq.',
+			badge: 'API key',
 			signupUrl: 'https://console.groq.com/keys',
 			signupLabel: 'Groq Console',
 		},
@@ -80,41 +81,13 @@
 		},
 	};
 
-	const PACE_OPTIONS: Array<{
-		id: 'conserve' | 'balanced' | 'max';
-		label: string;
-		tag: string;
-		description: string;
-	}> = [
-		{
-			id: 'conserve',
-			label: 'Gentle / Free-tier',
-			tag: '~12 ideas/day',
-			description: 'Slower cadence and smaller batches — great for free tiers or keeping API spend minimal.',
-		},
-		{
-			id: 'balanced',
-			label: 'Balanced',
-			tag: '~40 ideas/day',
-			description: 'The default mix of research speed and cost for a standard paid provider or plan.',
-		},
-		{
-			id: 'max',
-			label: 'High throughput',
-			tag: '~120 ideas/day',
-			description: 'Fastest strategy discovery for high-limit keys or fast local models.',
-		},
-	];
-
-	const BOT_OPS_KEYS = [
-		'ideation_interval_minutes',
-		'coding_interval_minutes',
-		'testing_interval_minutes',
-		'graduation_interval_minutes',
-		'agent_task_claim_limit',
-		'backtest_subprocess_budget',
-		'gauntlet_drain_workers',
-	];
+	const PACE_OPTIONS = [
+		{ id: 'trickle', label: 'Trickle', description: 'One worker at a time, with longer pauses between research tasks.' },
+		{ id: 'conserve', label: 'Conserve', description: 'Small batches for rate-limited providers.' },
+		{ id: 'balanced', label: 'Balanced', description: 'The default schedule and worker limits.' },
+		{ id: 'max', label: 'High throughput', description: 'More frequent checks and more workers. May increase provider costs.' },
+	] as const;
+	type PaceId = (typeof PACE_OPTIONS)[number]['id'];
 
 	let selectedProviderKey: string | null = null;
 	let showAllProviders = false;
@@ -122,7 +95,6 @@
 	let testFeedback: Record<string, { ok: boolean; text: string }> = {};
 	let paceSaving: string | null = null;
 	let paceMessage: { ok: boolean; text: string } | null = null;
-	let selectedPaceOverride: string | null = null;
 
 	$: connectedProviders = providers.filter((p) => p?.status === 'active');
 	$: availableProviders = providers.filter((p) => p?.status !== 'active');
@@ -137,27 +109,9 @@
 
 	$: throughputPresets = (settings?.throughput_presets as Record<string, Record<string, number>> | undefined) ?? null;
 
-	$: currentPace = selectedPaceOverride ?? deriveCurrentPace(settings, throughputPresets);
-
-	function deriveCurrentPace(
-		s: Record<string, unknown>,
-		presets: Record<string, Record<string, number>> | null,
-	): string {
-		const effective = String(s?.throughput_preset_effective ?? '').trim().toLowerCase();
-		if (effective && ['trickle', 'conserve', 'balanced', 'max'].includes(effective)) {
-			return effective === 'trickle' ? 'conserve' : effective;
-		}
-		if (!presets) return 'balanced';
-		const researchSettings = (s?.research_settings as Record<string, unknown> | undefined) ?? {};
-		const currentBudget = Number(researchSettings?.strategy_creation_daily_budget ?? s?.strategy_creation_daily_budget);
-		for (const opt of PACE_OPTIONS) {
-			const bundle = presets[opt.id];
-			if (bundle && Number(bundle.strategy_creation_daily_budget) === currentBudget) {
-				return opt.id;
-			}
-		}
-		return 'balanced';
-	}
+	// The server derives this from all eight saved values. A matching
+	// daily budget alone says nothing about worker or scheduling limits.
+	$: currentPace = String(settings.throughput_preset_effective || 'custom');
 
 	function hintFor(provider: ForvenAuthProviderStatus): { tagline: string; badge: string; signupUrl?: string; signupLabel?: string } {
 		const key = String(provider.provider);
@@ -212,34 +166,21 @@
 		}
 	}
 
-	async function applyPace(paceId: 'conserve' | 'balanced' | 'max'): Promise<void> {
-		if (!throughputPresets || !throughputPresets[paceId]) {
-			selectedPaceOverride = paceId;
-			return;
-		}
-		const bundle = throughputPresets[paceId];
+	async function applyPace(paceId: PaceId): Promise<void> {
+		if (paceSaving || !throughputPresets?.[paceId]) return;
 		paceSaving = paceId;
 		paceMessage = null;
 		try {
-			const botOpsPayload: Record<string, number> = {};
-			for (const k of BOT_OPS_KEYS) {
-				if (bundle[k] !== undefined) botOpsPayload[k] = bundle[k];
-			}
-			if (Object.keys(botOpsPayload).length > 0) {
-				await updateSettingsSection('bot-operations', botOpsPayload);
-			}
-			if (bundle.strategy_creation_daily_budget !== undefined) {
-				await updateSettingsSection('research', {
-					strategy_creation_daily_budget: bundle.strategy_creation_daily_budget,
-				});
-			}
-			selectedPaceOverride = paceId;
-			paceMessage = { ok: true, text: `AI pace saved (${PACE_OPTIONS.find((o) => o.id === paceId)?.label}).` };
+			await updateSettingsSection('throughput', { preset: paceId });
 			await onSettingsUpdated?.();
+			await tick();
+			paceMessage = currentPace === paceId
+				? { ok: true, text: 'AI pace saved.' }
+				: { ok: false, text: 'Could not verify the saved pace. Check AI & agents in Settings.' };
 		} catch (err) {
 			paceMessage = {
 				ok: false,
-				text: err instanceof Error ? err.message : 'Could not update AI pace.',
+				text: err instanceof Error ? err.message : 'Could not update AI pace. Try again in Settings.',
 			};
 		} finally {
 			paceSaving = null;
@@ -292,8 +233,8 @@
 		</section>
 	{:else if !loading}
 		<div class="rounded-lg border border-sc-line bg-sc-panel2/60 px-4 py-3 text-xs text-sc-ink2 leading-relaxed">
-			Pick <span class="text-sc-ink font-medium">one AI provider</span> below to power strategy creation, research, and the in-app chat assistant.
-			Already have a <span class="text-sc-ink">Claude</span> or <span class="text-sc-ink">ChatGPT</span> subscription, or want to start free with <span class="text-sc-ink">Google Gemini</span> / <span class="text-sc-ink">LM Studio</span>? You’re covered.
+			Connect <span class="text-sc-ink font-medium">one AI provider</span> for assisted strategy creation, research and chat.
+			You can skip this step and run a manual backtest. Check your provider’s access requirements and usage limits before enabling automation.
 		</div>
 	{/if}
 
@@ -302,7 +243,7 @@
 			<h3 id="wizard-ai-picker-heading" class="font-plex-cond text-[11px] font-semibold uppercase tracking-[0.1em] text-sc-ink3">
 				{connectedProviders.length > 0 ? 'Add another provider (optional)' : 'Popular AI providers'}
 			</h3>
-			<span class="text-[11px] text-sc-ink3">Credentials stay encrypted locally on your machine</span>
+			<span class="text-[11px] text-sc-ink3">Connected providers can receive research prompts and chat messages.</span>
 		</div>
 
 		{#if loading && providers.length === 0}
@@ -313,7 +254,8 @@
 			</div>
 		{:else if availableProviders.length === 0 && connectedProviders.length === 0}
 			<p class="text-xs text-sc-ink3 rounded-md border border-sc-line bg-sc-bg p-4">
-				Could not load the provider list yet. You can also connect providers anytime on the <span class="text-sc-ink2">Agents → Setup</span> page.
+				Could not load providers. Continue without AI or connect later in Agents → Setup.
+				<button type="button" class="terminal-button ml-1" on:click={() => onProvidersChanged?.()}>Retry</button>
 			</p>
 		{:else}
 			<div class="grid gap-2.5 sm:grid-cols-2">
@@ -450,7 +392,7 @@
 		<section aria-labelledby="wizard-pace-heading" class="pt-3 border-t border-sc-line space-y-2.5">
 			<div class="flex flex-wrap items-baseline justify-between gap-2">
 				<h3 id="wizard-pace-heading" class="font-plex-cond text-[11px] font-semibold uppercase tracking-[0.1em] text-sc-ink3">
-					AI usage pace (optional — easy to change later)
+					AI research pace
 				</h3>
 				{#if paceMessage}
 					<span class="text-[11.5px] {paceMessage.ok ? 'text-emerald-400' : 'text-red-400'}" role="status">
@@ -459,15 +401,20 @@
 				{/if}
 			</div>
 
-			<div class="grid grid-cols-1 sm:grid-cols-3 gap-2" role="radiogroup" aria-label="AI usage pace">
+			<p class="text-xs text-sc-ink2">
+				{#if currentPace === 'custom'}<strong>Custom pace.</strong>{/if}
+				Choosing a preset saves the daily task limit, schedule and worker limits immediately.
+			</p>
+			<div class="grid grid-cols-1 sm:grid-cols-2 gap-2" role="radiogroup" aria-label="AI usage pace">
 				{#each PACE_OPTIONS as opt (opt.id)}
 					{@const active = currentPace === opt.id}
 					{@const busy = paceSaving === opt.id}
+					{@const budget = throughputPresets[opt.id]?.strategy_creation_daily_budget}
 					<button
 						type="button"
 						role="radio"
 						aria-checked={active}
-						disabled={paceSaving !== null}
+						disabled={paceSaving !== null || budget == null}
 						class="rounded-md border p-3 text-left transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-sc-ink3
 							{active
 								? 'border-emerald-500/60 bg-emerald-500/[0.07]'
@@ -476,7 +423,7 @@
 					>
 						<div class="flex items-center justify-between gap-1.5">
 							<span class="text-xs font-semibold text-sc-ink">{opt.label}</span>
-							<span class="font-plex-mono text-[10.5px] text-sc-ink3">{busy ? 'Saving…' : opt.tag}</span>
+							<span class="font-plex-mono text-[10.5px] text-sc-ink3">{busy ? 'Saving…' : budget == null ? 'Unavailable' : `${budget} tasks/day`}</span>
 						</div>
 						<p class="text-[11px] text-sc-ink3 leading-relaxed mt-1">{opt.description}</p>
 					</button>

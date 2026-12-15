@@ -6,10 +6,8 @@ import type {
 } from './types';
 import type { OHLCVBar } from './data';
 import {
-	API_BASE,
 	LONG_TIMEOUT_MS,
 	fetchApi,
-	fetchWithLimit,
 	isRouteMissingError,
 } from './core';
 
@@ -42,6 +40,7 @@ export interface SignalPreview {
 
 export async function previewSignals(request: {
 	strategy_name: string;
+	offline_example?: boolean;
 	strategy_version?: string;
 	symbol: string;
 	timeframe: string;
@@ -76,10 +75,19 @@ export interface ManualBacktestDefaults {
 	include_funding: boolean;
 	/** Research reads stop here; a window reaching past it is shifted back to end at it. */
 	holdout_cutoff: string | null;
+	example?: {
+		source: 'local' | 'bundled' | 'missing' | 'unreadable' | 'insufficient';
+		start_date?: string;
+		end_date?: string;
+	};
 }
 
-export async function getManualBacktestDefaults(): Promise<ManualBacktestDefaults> {
-	return fetchApi('/backtests/defaults');
+export async function getManualBacktestDefaults(example = false): Promise<ManualBacktestDefaults> {
+	return fetchApi(example ? '/backtests/defaults?example=true' : '/backtests/defaults');
+}
+
+export function installBacktestExample(): Promise<ManualBacktestDefaults> {
+	return fetchApi('/backtests/example-data', { method: 'POST' });
 }
 
 export async function submitBacktest(request: {
@@ -111,6 +119,7 @@ export async function submitBacktest(request: {
 	leverage?: number;
 	lifecycle_id?: string;
 	preserve_result?: boolean;
+	offline_example?: boolean;
 }, options: { background?: boolean } = {}): Promise<{ job_id: string; status: string; result_id?: string; warning?: string }> {
 	try {
 		return await fetchApi(options.background ? '/backtests?background=true' : '/backtests', {
@@ -229,8 +238,14 @@ export async function submitOptimization(request: {
 	});
 }
 
-export async function getJob(jobId: string): Promise<Job> {
-	return fetchApi(`/jobs/${jobId}`);
+function jobPath(jobId: string): string {
+	const id = jobId.trim();
+	if (!id || id === '.' || id === '..') throw new Error('Invalid job identifier. Choose a backtest from history.');
+	return `/jobs/${encodeURIComponent(id)}`;
+}
+
+export async function getJob(jobId: string, signal?: AbortSignal): Promise<Job> {
+	return fetchApi(jobPath(jobId), { signal });
 }
 
 export async function getJobs(status?: string, limit: number = 50): Promise<Job[]> {
@@ -241,7 +256,7 @@ export async function getJobs(status?: string, limit: number = 50): Promise<Job[
 }
 
 export async function cancelJob(jobId: string): Promise<{ status: string; message: string }> {
-	return fetchApi(`/jobs/${jobId}`, { method: 'DELETE' });
+	return fetchApi(jobPath(jobId), { method: 'DELETE' });
 }
 
 // Results endpoints
@@ -275,14 +290,20 @@ export interface TrashResultSummary {
 	id: string;
 	job_id: string;
 	strategy_name: string;
+	strategy_id: string;
+	result_type: string;
 	symbol: string;
 	timeframe: string;
 	created_at: string;
 	deleted_at: string;
-	days_until_purge: number;
-	total_return: number;
+	/** Null if automatic pruning is disabled or this record is retained. */
+	days_until_purge: number | null;
+	total_return: number | null;
 	annualized_return_pct?: number | null;
-	sharpe_ratio: number;
+	sharpe_ratio: number | null;
+	/** Protected records can be restored, but cannot be permanently deleted. */
+	protected_reason: string | null;
+	retains_holdout_draw: boolean;
 }
 
 export interface ResultCountResponse {
@@ -381,16 +402,22 @@ export async function getResultsCount(
 	return response.count ?? 0;
 }
 
+function resultPath(resultId: string): string {
+	const id = resultId.trim();
+	if (!id || id === '.' || id === '..') throw new Error('Invalid result identifier. Choose a saved backtest.');
+	return `/results/${encodeURIComponent(id)}`;
+}
+
 export async function getResult(resultId: string): Promise<BacktestResult> {
-	return fetchApi(`/results/${resultId}`);
+	return fetchApi(resultPath(resultId));
 }
 
 export async function getResultChartContext(resultId: string): Promise<BacktestChartContext> {
-	return fetchApi(`/results/${encodeURIComponent(resultId)}/chart-context`);
+	return fetchApi(`${resultPath(resultId)}/chart-context`);
 }
 
 export async function deleteResult(resultId: string): Promise<{ status: string; id: string }> {
-	return fetchApi(`/results/${resultId}`, { method: 'DELETE' });
+	return fetchApi(resultPath(resultId), { method: 'DELETE' });
 }
 
 export async function getResultsByLifecycle(lifecycleId: string): Promise<ResultSummary[]> {
@@ -404,7 +431,7 @@ export async function updateResultParams(
 	resultId: string,
 	newParams: Record<string, unknown>
 ): Promise<{ ok: boolean; result_id: string; updated_params: Record<string, unknown> }> {
-	return fetchApi(`/results/${resultId}/params`, {
+	return fetchApi(`${resultPath(resultId)}/params`, {
 		method: 'PATCH',
 		headers: { 'Content-Type': 'application/json' },
 		body: JSON.stringify({ params: newParams })
@@ -489,11 +516,11 @@ export async function getTrashResults(limit: number = 50): Promise<TrashResultSu
 }
 
 export async function recoverResult(resultId: string): Promise<{ status: string; id: string }> {
-	return fetchApi(`/results/${resultId}/recover`, { method: 'POST' });
+	return fetchApi(`${resultPath(resultId)}/recover`, { method: 'POST' });
 }
 
 export async function permanentDeleteResult(resultId: string): Promise<{ status: string; id: string }> {
-	return fetchApi(`/results/${resultId}/permanent`, { method: 'DELETE' });
+	return fetchApi(`${resultPath(resultId)}/permanent`, { method: 'DELETE' });
 }
 
 export async function batchDeleteResults(ids: string[]): Promise<{ status: string; count: number }> {
@@ -510,7 +537,7 @@ export async function batchRecoverResults(ids: string[]): Promise<{ status: stri
 	});
 }
 
-export async function emptyTrash(): Promise<{ status: string; count: number }> {
+export async function emptyTrash(): Promise<{ status: string; count: number; protected?: number }> {
 	return fetchApi('/results/empty-trash', { method: 'DELETE' });
 }
 
@@ -555,18 +582,7 @@ export async function uploadStrategy(file: File): Promise<{ status: string; file
 	const formData = new FormData();
 	formData.append('file', file);
 
-	const response = await fetchWithLimit(`${API_BASE}/dropzone/upload`, {
-		method: 'POST',
-		body: formData,
-		timeoutMs: LONG_TIMEOUT_MS,
-	});
-
-	if (!response.ok) {
-		const error = await response.json().catch(() => ({ detail: 'Unknown error' }));
-		throw new Error(error.detail || `HTTP ${response.status}`);
-	}
-
-	return response.json();
+	return fetchApi('/dropzone/upload', { method: 'POST', body: formData, timeoutMs: LONG_TIMEOUT_MS });
 }
 
 export async function reloadDropZone(): Promise<{ loaded: string[]; errors: Record<string, string> }> {
@@ -1182,7 +1198,7 @@ export async function getRobustnessResult<TPayload = Record<string, unknown>>(
 
 /** The one-shot test on the research holdout's held-back period (forven/research_holdout.py). */
 export interface HoldoutResult {
-	verdict?: 'PASS' | 'FAIL';
+	verdict?: 'PASS' | 'FAIL' | 'REVIEW';
 	verdict_reasons?: string[];
 	cutoff?: string;
 	held_back?: { start?: string; end?: string; bars?: number };
@@ -1197,9 +1213,10 @@ export interface HoldoutSummary {
 	cutoff: string | null;
 	roll?: string;
 	paper_mode?: string;
+	holdout_stage?: 'paper' | 'live';
 	established_at?: string | null;
 	max_family_shots?: number;
-	state: 'off' | 'exempt' | 'pass' | 'fail' | 'running' | 'missing' | 'budget_exhausted' | 'errored';
+	state: 'off' | 'exempt' | 'pass' | 'fail' | 'running' | 'missing' | 'budget_exhausted' | 'errored' | 'review';
 	reason?: string;
 	reasons?: string[];
 	family?: string;

@@ -1,0 +1,112 @@
+"""Exercise the paths shared by concurrent API and runtime workers."""
+
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import sqlite3
+import threading
+import time
+from unittest.mock import Mock
+
+import pytest
+
+from forven import db, market_data, migrations
+
+
+def test_warm_start_does_not_compete_with_an_active_writer(
+    forven_db: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db.init_runtime_db(worker=True)
+    monkeypatch.setattr(db, "_INITIALIZED_DATABASES", set())
+    migrate = Mock(side_effect=AssertionError("replayed bulk migration"))
+    monkeypatch.setattr(db, "_run_migrations", migrate)
+    with db.get_db_immediate() as writer:
+        writer.execute("INSERT INTO kv(key,value) VALUES ('heartbeat','1')")
+        db.init_runtime_db(worker=True)
+    assert db._database_identity() in db._INITIALIZED_DATABASES
+    migrate.assert_not_called()
+
+
+@pytest.mark.parametrize("invalidate", ["ddl", "migration", "legacy", "failed", "newer", "repair"])
+def test_worker_rechecks_schema_before_reusing_a_success(
+    forven_db: Path, monkeypatch: pytest.MonkeyPatch, invalidate: str,
+) -> None:
+    db.init_runtime_db(worker=True)
+    migrate = Mock(wraps=db._run_migrations)
+    monkeypatch.setattr(db, "_run_migrations", migrate)
+    if invalidate == "migration":
+        monkeypatch.setattr(migrations, "MIGRATIONS", [
+            *migrations.MIGRATIONS, migrations.Migration("missing", lambda conn: None),
+        ])
+    elif invalidate == "legacy":
+        with db.get_db() as conn:
+            conn.execute("DELETE FROM schema_migrations WHERE name=?", (f"legacy_bulk_v{db.SCHEMA_VERSION}",))
+    elif invalidate == "failed":
+        db.kv_set(db.SCHEMA_MIGRATION_FAILED_KV_KEY, {"failures": ["previous failure"]})
+    elif invalidate == "repair":
+        migrate.side_effect = sqlite3.OperationalError("interrupted")
+        with pytest.raises(sqlite3.OperationalError, match="interrupted"):
+            db.init_runtime_db()
+        migrate.side_effect = None
+        migrate.reset_mock()
+    elif invalidate == "newer":
+        with db.get_db() as conn:
+            conn.execute("INSERT INTO schema_version VALUES (?)", (db.SCHEMA_VERSION + 1,))
+        with pytest.raises(RuntimeError, match="newer"):
+            db.init_runtime_db(worker=True)
+        assert db._database_identity() not in db._INITIALIZED_DATABASES
+        return
+    else:
+        with db.get_db() as conn:
+            conn.execute("DROP INDEX idx_backtest_results_result_type")
+    db.init_runtime_db(worker=True)
+    migrate.assert_called_once()
+    assert db._database_identity() in db._INITIALIZED_DATABASES
+    assert db.kv_get(db.SCHEMA_MIGRATION_FAILED_KV_KEY) is None
+
+
+def test_concurrent_prices_and_candles_share_one_market_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
+    start = threading.Barrier(6)
+    def markets() -> dict:
+        time.sleep(0.05)
+        return {"BTC/USDT:USDT": {"swap": True, "linear": True}}
+    client = Mock()
+    client.load_markets.side_effect = markets
+    monkeypatch.setattr(market_data, "_PERP_MARKETS_CACHE", {"symbols": frozenset(), "loaded_at": 0.0})
+    monkeypatch.setattr(market_data, "_BINANCE_COOLDOWN_UNTIL", 0.0)
+    monkeypatch.setattr(market_data, "_binance_futures_exchange", lambda: client)
+
+    def discover(_: int) -> str:
+        start.wait(timeout=5)
+        return market_data.resolve_binance_market("BTC")[2]
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        assert list(pool.map(discover, range(6))) == ["perp"] * 6
+    client.load_markets.assert_called_once()
+
+
+def test_failed_discovery_does_not_stampede_or_change_a_known_market(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = Mock()
+    client.load_markets.side_effect = TimeoutError()
+    monkeypatch.setattr(market_data, "_BINANCE_COOLDOWN_UNTIL", 0.0)
+    monkeypatch.setattr(market_data, "_PERP_MARKETS_CACHE", {
+        "symbols": frozenset({"BTC/USDT:USDT"}), "loaded_at": 0.0,
+    })
+    monkeypatch.setattr(market_data, "_binance_futures_exchange", lambda: client)
+    for _ in range(12):
+        assert market_data.resolve_binance_market("BTC")[2] == "perp"
+    client.load_markets.assert_called_once()
+    assert market_data._PERP_MARKETS_CACHE["loaded_at"] == 0.0
+
+
+def test_missing_listings_do_not_make_a_perpetual_a_spot_pair(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = Mock()
+    client.load_markets.side_effect = TimeoutError()
+    monkeypatch.setattr(market_data, "_BINANCE_COOLDOWN_UNTIL", 0.0)
+    monkeypatch.setattr(market_data, "_PERP_MARKETS_CACHE", {"symbols": frozenset(), "loaded_at": 0.0})
+    monkeypatch.setattr(market_data, "_binance_futures_exchange", lambda: client)
+    spot = Mock()
+    monkeypatch.setattr(market_data, "_binance_exchange", spot)
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="market discovery"):
+            market_data.resolve_binance_market("BTC")
+    client.load_markets.assert_called_once()
+    spot.assert_not_called()

@@ -7,7 +7,7 @@ recorded as a failed Simulation Agent task. :func:`resolve_backtest_dataset`
 settles the id before any task row exists:
 
 * a bare or numbered id (``"1"``, ``"dataset-299"``) is looked up in the
-  dataset catalog (the ``forven_list_datasets`` listing, whose ids are
+  dataset catalog (the ``list_local_datasets`` listing, whose ids are
   ``dataset-<n>-<SYMBOL>-<tf>``) and resolves to that dataset's symbol and
   timeframe, or is refused when no such dataset exists;
 * anything else must be a market symbol (:func:`forven.symbols.normalize_symbol`)
@@ -32,7 +32,7 @@ from forven.symbols import normalize_symbol, parse_dataset_id
 
 log = logging.getLogger("forven.backtest_dataset_ids")
 
-LIST_HINT = " Use forven_list_datasets for valid ids."
+LIST_HINT = " Choose an available dataset from Data, 'forven-agent context' or forven_get_context(section='datasets')."
 
 _NUMBERED_ID_RE = re.compile(r"^(?:dataset-)?(\d+)$", re.IGNORECASE)
 

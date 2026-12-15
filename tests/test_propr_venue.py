@@ -626,6 +626,7 @@ def mirror_env(forven_db, monkeypatch):
 
     monkeypatch.setenv("FORVEN_PROPR_ENABLED", "1")
     monkeypatch.setattr(pm, "propr_enabled", lambda: True)
+    monkeypatch.setattr(propr, "resolve_account", lambda: ("mirror-account", "attempt"))
     pm.set_mirror_config(enabled=True, strategy_ids=["S-M1"])
     # Roster stamp must PRE-date the test trades.
     from forven.db import kv_get, kv_set
@@ -658,15 +659,29 @@ def mirror_env(forven_db, monkeypatch):
 
     def fake_market_order(asset, side, size, **kwargs):
         calls["orders"].append({"asset": asset, "side": side, "size": size, **kwargs})
-        return {"entry_order_id": "oid-e", "stop_order_id": "oid-s",
+        oid = f"oid-e{len(calls['orders'])}"
+        return {"entry_order_id": oid, "stop_order_id": "oid-s",
                 "entry_price": 50_005.0, "filled_size": size,
-                "order_ids": {"entry": "oid-e", "stop": "oid-s"}}
+                "order_ids": {"entry": oid, "stop": "oid-s"}}
+
+    def read_order(oid: str) -> dict | None:
+        for n, order in enumerate(calls["orders"], 1):
+            if oid == f"oid-e{n}":
+                return {
+                    "orderId": oid, "accountId": "mirror-account", "base": order["asset"],
+                    "side": order["side"], "status": "filled", "reduceOnly": False,
+                    "intentId": propr.deterministic_ulid(order["idempotency_key"] + ":entry"),
+                    "cumulativeQuantity": order["size"], "averageFillPrice": 50_005.0,
+                }
+        return None
 
     def fake_close(asset, size, side, **kwargs):
         calls["closes"].append({"asset": asset, "size": size, "side": side})
         return {"exit_price": 51_000.0, "order_id": "oid-c"}
 
     monkeypatch.setattr(propr, "market_order", fake_market_order)
+    monkeypatch.setattr(propr, "get_order", read_order)
+    monkeypatch.setattr(propr, "list_orders", lambda *a, **kw: [])
     monkeypatch.setattr(propr, "close_position", fake_close)
     monkeypatch.setattr(propr, "cancel_order", lambda *a, **k: {"cancelled": True})
 
@@ -715,6 +730,285 @@ def test_mirror_opens_fresh_roster_trade(mirror_env):
     # Sizing: MIRROR_RISK_PCT (2%) of $5,000 equity over a $2,000 stop = 0.05 BTC.
     assert order["size"] == pytest.approx(0.05)
     assert pm.get_state()["T-m1"]["status"] == "open"
+
+
+@pytest.mark.parametrize("conflict", [
+    {"orderId": "other"}, {"accountId": "other"}, {"intentId": "other"}, {"base": "ETH"},
+    {"asset": "ETH"}, {"side": "sell"}, {"reduceOnly": True}, {"status": "open"},
+    {"cumulativeQuantity": 0}, {"cumulativeQuantity": 5}, {"filledQuantity": 0.02},
+    {"averageFillPrice": "inf"}, {"status": "rejected"}, {"status": "partially_filled"},
+])
+def test_mirror_rechecks_exact_entry_without_resubmitting_or_spending_again(
+    mirror_env: tuple, monkeypatch: pytest.MonkeyPatch, conflict: dict,
+) -> None:
+    from forven.exchange import propr
+
+    pm, calls = mirror_env
+    _insert_trade("original", "S-M1")
+    _insert_trade("second", "S-M1", asset="SOL")
+    monkeypatch.setattr(propr, "get_all_mids", lambda: {"BTC": 50_000.0, "SOL": 50_000.0})
+    saved = propr.get_order
+    monkeypatch.setattr(propr, "get_order", lambda oid: {**(saved(oid) or {}), **conflict})
+    for _ in range(2):
+        summary = pm.mirror_tick()
+        assert summary["opened"] == 0 and summary["errors"] >= 1
+        assert len(calls["orders"]) == 1
+        original = calls["orders"][0]["idempotency_key"].split(":")[-1]
+        current = pm.get_state()[original]
+        assert current["status"] == "entry_unconfirmed"
+        assert "quantity" not in current and "entry_price" not in current
+        assert "verify" in current["reason"].lower()
+    assert not calls["closes"]
+
+
+def test_mirror_recovers_known_partial_after_restart_then_reduces_only_that_fill(
+    mirror_env: tuple, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven.db import get_db
+    from forven.exchange import propr
+
+    pm, calls = mirror_env
+    _insert_trade("delayed", "S-M1")
+    send, read = propr.market_order, propr.get_order
+    recorded: list[dict] = []
+
+    def ambiguous(*args: object, **kwargs: object) -> dict:
+        recorded.append(pm.get_state().get("delayed", {}))
+        result = send(*args, **kwargs)
+        return {**result, "fill_price_unknown": True, "entry_price": 50_000.0}
+
+    monkeypatch.setattr(propr, "market_order", ambiguous)
+    monkeypatch.setattr(propr, "get_order", lambda oid: None)
+    assert pm.mirror_tick()["opened"] == 0
+    assert recorded[0]["status"] == "entry_unconfirmed"
+    assert recorded[0]["intent_id"] == propr.deterministic_ulid("propr-mirror:delayed:entry")
+    pm.set_mirror_config(strategy_ids=[])
+    with get_db() as conn:
+        conn.execute("UPDATE trades SET status='CLOSED' WHERE id='delayed'")
+    assert pm.mirror_tick()["errors"] >= 1
+    assert calls["closes"] == []
+    monkeypatch.setattr(propr, "get_order", lambda oid: {
+        **(read(oid) or {}), "status": "cancelled", "cumulativeQuantity": "0.02",
+    })
+    assert pm.mirror_tick()["closed"] == 1
+    current = pm.get_state()["delayed"]
+    assert current["entry_price"] == 50_005 and current["status"] == "closed"
+    assert len(calls["orders"]) == len(calls["closes"]) == 1
+    assert calls["closes"][0]["size"] == pytest.approx(0.02)
+
+
+def test_mirror_unknown_submission_never_uses_balances_or_retries_blindly(
+    mirror_env: tuple, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven.exchange import propr
+
+    pm, calls = mirror_env
+    _insert_trade("timeout", "S-M1")
+    send = propr.market_order
+
+    def lost_reply(*args: object, **kwargs: object) -> None:
+        send(*args, **kwargs)
+        raise TimeoutError("synthetic transport details")
+
+    monkeypatch.setattr(propr, "market_order", lost_reply)
+    for _ in range(3):
+        assert pm.mirror_tick()["opened"] == 0
+    assert len(calls["orders"]) == 1
+    entry = pm.get_state()["timeout"]
+    assert entry["status"] == "entry_unconfirmed" and "quantity" not in entry
+    assert "synthetic transport" not in json.dumps(entry)
+    # The listing contains the venue's deterministic intent, followed by
+    # exact-ID confirmation. The accepted bracket survives the lost reply.
+    order = propr.get_order("oid-e1")
+    stop = {**order, "orderId": "oid-s1", "side": "sell", "type": "stop_market",
+            "status": "open", "reduceOnly": True, "cumulativeQuantity": 0,
+            "intentId": propr.deterministic_ulid("propr-mirror:timeout:stop")}
+    monkeypatch.setattr(propr, "list_orders", lambda *args, **kw: [order, stop])
+    pm.mirror_tick()
+    entry = pm.get_state()["timeout"]
+    assert entry["status"] == "open" and entry["quantity"] == pytest.approx(0.05)
+    assert entry["stop_order_id"] == "oid-s1" and len(calls["orders"]) == 1
+
+
+def test_switched_propr_account_never_closes_or_retires_another_accounts_leg(
+    mirror_env: tuple, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven.db import get_db
+    from forven.exchange import propr
+
+    pm, calls = mirror_env
+    _insert_trade("original", "S-M1")
+    assert pm.mirror_tick()["opened"] == 1
+    with get_db() as conn:
+        conn.execute("UPDATE trades SET status = 'CLOSED' WHERE id = 'original'")
+    monkeypatch.setattr(propr, "resolve_account", lambda: ("different-account", "other"))
+    monkeypatch.setattr(propr, "raw_positions", lambda: [])
+    for _ in range(4):
+        assert pm.mirror_tick()["errors"] >= 1
+        assert pm.get_state()["original"]["status"] == "open" and not calls["closes"]
+    monkeypatch.setattr(propr, "resolve_account", lambda: ("mirror-account", "attempt"))
+    assert pm.mirror_tick()["closed"] == 1
+
+
+def test_mirror_tick_serializes_manual_and_scheduled_passes(
+    mirror_env: tuple, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven.exchange import propr
+
+    pm, calls = mirror_env
+    _insert_trade("race", "S-M1")
+    send = propr.market_order
+    inner: list[dict] = []
+
+    def overlap(*args: object, **kwargs: object) -> dict:
+        monkeypatch.setattr(propr, "market_order", send)
+        inner.append(pm.mirror_tick())
+        return send(*args, **kwargs)
+
+    monkeypatch.setattr(propr, "market_order", overlap)
+    assert pm.mirror_tick()["opened"] == 1
+    assert inner == [{"skipped": "mirror tick already running"}]
+    assert len(calls["orders"]) == 1
+
+
+def test_mirror_never_submits_without_a_durable_intent(
+    mirror_env: tuple, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pm, calls = mirror_env
+    _insert_trade("io", "S-M1")
+    store = pm._save_state
+
+    def fail_once(state: dict) -> None:
+        monkeypatch.setattr(pm, "_save_state", store)
+        raise OSError("disk unavailable")
+
+    monkeypatch.setattr(pm, "_save_state", fail_once)
+    assert pm.mirror_tick()["opened"] == 0
+    assert not calls["orders"] and pm.get_state()["io"]["status"] == "pending"
+    assert pm.mirror_tick()["opened"] == 1 and len(calls["orders"]) == 1
+
+
+@pytest.mark.parametrize("damaged", [None, [], {"prior": "not a leg"}])
+def test_damaged_mirror_ledger_never_becomes_an_empty_account(
+    mirror_env: tuple, damaged: object,
+) -> None:
+    from forven.db import kv_get, kv_set
+
+    pm, calls = mirror_env
+    _insert_trade("blocked", "S-M1")
+    kv_set(pm.STATE_KEY, damaged)
+    assert pm.mirror_tick()["errors"] == 1
+    assert kv_get(pm.STATE_KEY) == damaged and not calls["orders"] and not calls["levs"]
+
+
+def test_cancelled_zero_fill_is_not_attributed_or_submitted_again(
+    mirror_env: tuple, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven.exchange import propr
+
+    pm, calls = mirror_env
+    _insert_trade("unfilled", "S-M1")
+    read = propr.get_order
+    monkeypatch.setattr(propr, "get_order", lambda oid: {
+        **(read(oid) or {}), "status": "cancelled", "cumulativeQuantity": 0, "averageFillPrice": 0,
+    } if oid.startswith("oid-e") else None)
+    monkeypatch.setattr(propr, "raw_positions", lambda: [])
+    for _ in range(2):
+        assert pm.mirror_tick()["opened"] == 0
+    entry = pm.get_state()["unfilled"]
+    assert entry["status"] == "skipped" and "quantity" not in entry
+    assert len(calls["orders"]) == 1 and not calls["closes"]
+
+
+@pytest.mark.parametrize("signal", [
+    {"paper_test_simulation": True}, {"forced_test_signal": True},
+    {"pending_open_reconcile": True}, {"pending_close_reconcile": True},
+    {"fill_persistence_failed": True}, {"entry_finalization_state": "order_pending"},
+    {"entry_finalization_state": "reconcile_required"},
+    {"stop_loss_price": "NaN"}, {"stop_loss_price": -1},
+])
+def test_mirror_ignores_unconfirmed_or_simulated_sources(mirror_env: tuple, signal: dict) -> None:
+    from forven.db import get_db
+
+    pm, calls = mirror_env
+    _insert_trade("source", "S-M1", execution_type="live" if "reconcile" in str(signal) else "paper")
+    with get_db() as conn:
+        conn.execute("UPDATE trades SET signal_data = json_patch(signal_data, ?) WHERE id = 'source'",
+                     (json.dumps(signal),))
+    assert pm.mirror_tick()["opened"] == 0
+    assert not calls["orders"] and not calls["levs"]
+
+
+@pytest.mark.parametrize(("column", "value"), [
+    ("strategy_id", "S-OTHER"), ("direction", "unknown"), ("opened_at", "not-a-timestamp"),
+    ("opened_at", "2099-01-01"), ("signal_data", "[1]"),
+])
+def test_mirror_requires_valid_roster_identity_and_source(
+    mirror_env: tuple, column: str, value: str,
+) -> None:
+    from forven.db import get_db
+
+    pm, calls = mirror_env
+    _insert_trade("source", "S-M1")
+    with get_db() as conn:
+        conn.execute(f"UPDATE trades SET {column} = ? WHERE id = 'source'", (value,))
+    assert pm.mirror_tick()["opened"] == 0
+    assert not calls["orders"] and not calls["levs"]
+
+
+def test_paper_test_blocks_mirror_increases_and_preserves_risk_reduction(mirror_env: tuple) -> None:
+    from forven.db import get_db, kv_get, kv_set
+
+    pm, calls = mirror_env
+    _insert_trade("initial", "S-M1")
+    assert pm.mirror_tick()["opened"] == 1
+    with get_db() as conn:
+        conn.execute("UPDATE trades SET status = 'CLOSED' WHERE id = 'initial'")
+    _insert_trade("next", "S-M1")
+    current = kv_get("forven:settings")
+    kv_set("forven:settings", {**current, "paper_test_mode_enabled": True})
+    summary = pm.mirror_tick()
+    assert summary["closed"] == 1 and len(calls["closes"]) == 1
+    assert summary["opened"] == 0 and len(calls["orders"]) == len(calls["levs"]) == 1
+    assert "paper test" in str(summary["halted"]).lower()
+    kv_set("forven:settings", current)
+    assert pm.mirror_tick()["opened"] == 1
+
+
+@pytest.mark.parametrize("change", ["test", "disabled", "risk", "roster", "source", "source metadata", "halt"])
+def test_mirror_rechecks_permission_at_submission(
+    mirror_env: tuple, monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    from forven.db import get_db, kv_get, kv_set
+    from forven.exchange import propr, risk
+
+    pm, calls = mirror_env
+    _insert_trade("source", "S-M1")
+
+    def before_order(*args: object, **kwargs: object) -> dict:
+        calls["levs"].append(args)
+        if change == "halt":
+            monkeypatch.setattr(risk, "is_trading_allowed", lambda: (False, "operator halt"))
+        elif change == "source":
+            with get_db() as conn:
+                conn.execute("UPDATE trades SET status = 'CLOSED' WHERE id = 'source'")
+        elif change == "source metadata":
+            with get_db() as conn:
+                conn.execute("UPDATE trades SET signal_data = json_set(signal_data, '$.forced_test_signal', 1)")
+        else:
+            key, value = {
+                "test": ("paper_test_mode_enabled", True),
+                "disabled": (pm.MIRROR_ENABLED_KEY, False),
+                "risk": (pm.MIRROR_RISK_SETTING_KEY, 0.1),
+                "roster": (pm.MIRROR_STRATEGIES_KEY, {}),
+            }[change]
+            kv_set("forven:settings", {**kv_get("forven:settings"), key: value})
+        return {"leverage": 1.0}
+
+    monkeypatch.setattr(propr, "set_leverage", before_order)
+    assert pm.mirror_tick()["opened"] == 0
+    assert len(calls["levs"]) == 1 and not calls["orders"]
+    assert pm.get_state()["source"]["status"] in ("pending", "skipped")
 
 
 def test_mirror_skips_preexisting_and_unprotected_trades(mirror_env):

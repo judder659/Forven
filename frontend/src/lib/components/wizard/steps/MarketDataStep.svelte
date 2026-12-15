@@ -39,6 +39,8 @@
 	let startError: string | null = null;
 	let starterStarted = false;
 	let pollTimer: ReturnType<typeof setInterval> | null = null;
+	let disposed = false;
+	let refreshing = false;
 
 	$: activeJobs = jobs.filter((j) => j.status === 'running' || j.status === 'queued');
 	$: trackedJobs = jobs.slice(0, 6);
@@ -73,13 +75,15 @@
 	}
 
 	function ensurePolling(): void {
-		if (pollTimer !== null) return;
+		if (disposed || pollTimer !== null) return;
 		pollTimer = setInterval(() => {
 			void refreshData(true);
 		}, 3000);
 	}
 
 	async function refreshData(silent = false): Promise<void> {
+		if (disposed || refreshing) return;
+		refreshing = true;
 		if (!silent) {
 			loading = true;
 			loadError = null;
@@ -89,6 +93,8 @@
 				getCatalog({ stream: ['ohlcv'], state: ['fresh', 'late', 'breach', 'frozen'], limit: 100 }),
 				listJobs({ kind: ['download'], limit: 12 }),
 			]);
+			if (disposed) return;
+			loadError = null;
 			rows = catalog?.rows ?? [];
 			totalSeries = typeof catalog?.total === 'number' ? catalog.total : rows.length;
 			jobs = jobList?.jobs ?? [];
@@ -99,10 +105,10 @@
 				stopPoll();
 			}
 		} catch (err) {
-			if (!silent) {
-				loadError = err instanceof Error ? err.message : 'Could not check local market data right now.';
-			}
+			if (disposed) return;
+			loadError = err instanceof Error ? err.message : 'Could not check local market data right now.';
 		} finally {
+			refreshing = false;
 			loading = false;
 		}
 	}
@@ -120,6 +126,7 @@
 
 	async function downloadStarterPack(): Promise<void> {
 		if (selectedSymbols.size === 0 || starting) return;
+		const symbols = [...selectedSymbols];
 		starting = true;
 		startError = null;
 		try {
@@ -127,7 +134,7 @@
 			const defaults = await getManualBacktestDefaults().catch(() => null);
 			const cutoff = Date.parse(defaults?.holdout_cutoff ?? '');
 			const heldDays = Number.isFinite(cutoff) ? Math.max(0, Math.ceil((Date.now() - cutoff) / 86400000)) : 0;
-			for (const symbol of selectedSymbols) {
+			for (const symbol of symbols) {
 				for (const timeframe of STARTER_TIMEFRAMES) {
 					items.push({
 						symbol,
@@ -138,6 +145,7 @@
 				}
 			}
 			const res = await startDownloads(items);
+			if (disposed) return;
 			const created = res?.jobs ?? [];
 			if (created.length > 0) {
 				const existingIds = new Set(created.map((j) => j.id));
@@ -145,7 +153,8 @@
 			}
 			starterStarted = created.length > 0;
 			emitStatus();
-			ensurePolling();
+			if (created.length) ensurePolling();
+			else startError = 'No downloads were queued. Check existing jobs in Data before trying again.';
 		} catch (err) {
 			startError =
 				err instanceof Error
@@ -174,25 +183,29 @@
 		void refreshData(false);
 	});
 
-	onDestroy(stopPoll);
+	onDestroy(() => {
+		disposed = true;
+		stopPoll();
+	});
 </script>
 
 <div class="space-y-5" data-testid="wizard-step-data">
 	<p class="text-xs text-sc-ink2 leading-relaxed">
 		Backtests and strategy validation run on historical price candles stored locally on your machine.
-		Market data is <span class="text-sc-ink font-medium">free and public</span> — no exchange account or API keys required.
+		You can continue without a download and use the bundled BTC example. For other markets, choose public data below.
 	</p>
 
 	{#if loading}
 		<div class="rounded-lg border border-sc-line bg-sc-bg/60 p-5 space-y-2 animate-pulse">
 			<div class="h-4 w-48 rounded bg-sc-raise"></div>
-			<div class="h-3 w-72 rounded bg-sc-raise"></div>
+			<div class="h-3 w-72 max-w-full rounded bg-sc-raise"></div>
 		</div>
 	{:else if loadError}
 		<div class="rounded-lg border border-amber-500/30 bg-amber-500/[0.05] p-4 space-y-2">
 			<p class="text-xs font-medium text-amber-300">Couldn’t check your local data catalog</p>
 			<p class="text-xs text-sc-ink2">{loadError}</p>
-			<p class="text-[11px] text-sc-ink3">No worries — you can continue setup and download data anytime on the Data page.</p>
+			<p class="text-[11px] text-sc-ink3">You can continue setup and check the data later on the Data page.</p>
+			<button type="button" class="terminal-button text-xs" data-testid="catalog-retry" on:click={() => refreshData()}>Retry</button>
 		</div>
 	{:else}
 		{#if totalSeries > 0}
@@ -201,10 +214,10 @@
 					<div class="flex items-center gap-2">
 						<span class="w-5 h-5 rounded-full bg-emerald-500/20 border border-emerald-500/40 text-emerald-400 flex items-center justify-center text-xs" aria-hidden="true">✓</span>
 						<h3 class="text-[13.5px] font-semibold text-sc-ink">
-							{totalSeries} price series ready locally
+							{totalSeries} local price series
 						</h3>
 					</div>
-					<span class="text-xs text-emerald-300/90">Ready for backtesting</span>
+					<span class="text-xs text-sc-ink2">Check coverage for your dates before testing.</span>
 				</div>
 				<div class="flex flex-wrap gap-1.5">
 					{#each existingBySymbol as [sym, tfs] (sym)}

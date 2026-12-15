@@ -14,7 +14,7 @@ from uuid import uuid4
 from filelock import FileLock
 
 from forven.config import FORVEN_DB, FORVEN_HOME
-from forven.db import backup_db
+from forven.db import _assert_db_access_allowed, backup_db
 
 log = logging.getLogger("forven.backups")
 
@@ -86,6 +86,10 @@ def _backup_setting(key: str) -> float | None:
     try:
         from forven.db import kv_get
 
+        # kv_get opens a writable connection. Never create an empty database
+        # while looking up retention for a missing source.
+        if not FORVEN_DB.stat().st_size:
+            return None
         settings = kv_get("forven:pipeline:settings", {}) or {}
         raw = settings.get(key) if isinstance(settings, dict) else None
         return None if raw is None or raw == "" else float(raw)
@@ -232,6 +236,13 @@ def _enforce_total_size_ceiling(
     return removed
 
 
+def required_snapshot_bytes(db_bytes: int) -> int:
+    """One snapshot plus the same WAL headroom shown in Settings."""
+    if db_bytes < _FREE_SPACE_CHECK_MIN_DB_BYTES:
+        return 0
+    return db_bytes + max(MIN_FREE_SPACE_RESERVE_BYTES, db_bytes)
+
+
 def _require_free_space(backup_dir: Path, reason: str) -> None:
     """Refuse the snapshot when writing it would leave the volume nearly full.
 
@@ -239,16 +250,16 @@ def _require_free_space(backup_dir: Path, reason: str) -> None:
     of space on the volume that holds forven.db means SQLite writes fail and the
     live trade/position/equity record stops being written — strictly worse than
     a missing backup. Callers treat this as "skipped, loudly" (the scheduled job
-    reports an error; the pre-migration path logs and proceeds).
+    reports an error, and an upgrade pauses before changing the schema).
     """
     db_bytes = _live_db_bytes()
-    if db_bytes < _FREE_SPACE_CHECK_MIN_DB_BYTES:
+    needed = required_snapshot_bytes(db_bytes)
+    if not needed:
         return
     try:
         free = int(shutil.disk_usage(backup_dir).free)
     except OSError:
         return  # cannot measure — never block a snapshot on a failed stat
-    needed = db_bytes + max(MIN_FREE_SPACE_RESERVE_BYTES, db_bytes)
     if free >= needed:
         return
     raise InsufficientBackupSpace(
@@ -306,6 +317,7 @@ def create_managed_db_backup(
 
     Raises ``InsufficientBackupSpace`` in that last case.
     """
+    _assert_db_access_allowed()
     backup_dir = Path(backup_root) if backup_root is not None else FORVEN_HOME / "backups" / "database"
     backup_dir = backup_dir.expanduser().resolve()
     backup_dir.mkdir(parents=True, exist_ok=True)

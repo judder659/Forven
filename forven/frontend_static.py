@@ -9,10 +9,14 @@ from starlette.exceptions import HTTPException
 from starlette.responses import RedirectResponse, Response
 from starlette.types import Scope
 
+from forven.navigation import is_recall_path
+
 # The build emits <route>.html for fixed pages and an absolute-path shell
 # for parameterized pages. Never turn missing API endpoints or assets into
 # successful HTML responses with a catch-all SPA fallback.
-_DYNAMIC = re.compile(r"(?:tasks|bot-factory|integrations/mcp|lab/strategy)/[^/]+|data/series/[^/]+/[^/]+")
+_DYNAMIC = re.compile(
+    r"(?:tasks|bot-factory|integrations/mcp|lab/strategy)/[^/]+|data/series/[^/]+/[^/]+"
+)
 _PAGE = re.compile(r"[a-z0-9-]+(?:/[a-z0-9-]+)*")
 
 
@@ -34,6 +38,6 @@ class PackagedFrontend(StaticFiles):
                         url = URL(scope=scope)
                         return RedirectResponse(url.replace(path=url.path.rstrip("/")))
                     return response
-            if _DYNAMIC.fullmatch(route):
+            if _DYNAMIC.fullmatch(route) or is_recall_path(f"/{route}"):
                 return await super().get_response("index.html", scope)
         return await super().get_response(path, scope)

@@ -19,6 +19,8 @@ import json
 import logging
 import math
 
+from forven.gauntlet.settings import minimum_fold_trades
+
 log = logging.getLogger(__name__)
 
 _TF_MINUTES = {
@@ -174,7 +176,7 @@ def recommended_wfa_window(
     rob = cfg.get("robustness_thresholds") if isinstance(cfg.get("robustness_thresholds"), dict) else {}
     wf_cfg = cfg.get("walk_forward") if isinstance(cfg.get("walk_forward"), dict) else {}
 
-    min_fold_trades = int(rob.get("wfa_min_fold_trades", 5) or 5)
+    min_fold_trades = minimum_fold_trades(rob)
     resolved_splits = int(n_splits or wf_cfg.get("n_folds", 5) or 5)
     resolved_splits = max(resolved_splits, 1)
     resolved_train = float(train_ratio or wf_cfg.get("in_sample_pct", 0.7) or 0.7)

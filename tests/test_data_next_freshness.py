@@ -14,9 +14,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pandas as pd
-import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+
+from forven.columnar import frame_to_arrow
 
 from forven.dataeng import collector, consumers, jobs, lake, sla
 
@@ -47,7 +48,7 @@ def write_series(
     if drop:
         frame = frame.drop(index=list(drop)).reset_index(drop=True)
     path.parent.mkdir(parents=True, exist_ok=True)
-    pq.write_table(pa.Table.from_pandas(frame, preserve_index=False), path)
+    pq.write_table(frame_to_arrow(frame), path)
     return path
 
 

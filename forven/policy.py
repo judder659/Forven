@@ -5,20 +5,52 @@ import importlib
 import json
 import logging
 import math
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from statistics import mean, pstdev
 from typing import Any
 
 from forven import live_evidence, multi_coin, paper_door, paper_pool
-from forven.baseline_hurdle import baseline_hurdle_gate_reason
-from forven.db import create_approval, get_db, kv_get, kv_set, log_activity, log_gate_rejection
-from forven import probation_rules, quick_screen_rule
+from forven.baseline_hurdle import HURDLE_MODES, evaluate_baseline_hurdle, evaluated_hurdle_reason
+from forven.db import create_approval, get_db, kv_get, kv_read_scope, kv_replace_if_unchanged, kv_set, log_activity, log_gate_rejection
+from forven import pipeline_comparisons, probation_rules, quick_screen_rule
+from forven.pipeline_comparisons import record as record_comparison
 from forven.dethrone_cooldown import dethrone_cooldown_active_until
 
-from forven.gauntlet.legitimacy import validate_robustness_payload
+from forven.gauntlet.engine import RETRYABLE_BLOCK_REASON_CODES
+from forven.gauntlet.limits import positive_int
+from forven.gauntlet.legitimacy import PARAM_JITTER_MIN_RERUNS, validate_robustness_payload
+from forven.gauntlet.models import REPAIRABLE_VALIDATION_STEPS, ROBUSTNESS_STEP_KEYS, normalize_step_key
+from forven.gauntlet.settings import (
+    PARAM_JITTER_DEFAULT_ITERATIONS,
+    PARAM_JITTER_MIN_BARS,
+    jitter_max_iterations,
+    minimum_fold_trades,
+)
+from forven.transition_evidence import (
+    JOB_SUMMARY_SQL, PAPER_FORWARD_SQL, VALIDATION_PENDING_STATUSES, VISIBLE_BASELINE_SQL, VISIBLE_EVIDENCE_SQL,
+    evidence_timestamp, is_nonresult_validation_row, result_object, validation_artifacts, validation_job_status, validation_placeholder_current,
+)
+from forven.transition_evidence import is_errored_validation_row as is_errored_validation_row
 from forven.util import normalize_stage
 
 log = logging.getLogger("forven.policy")
+
+
+class QuickScreenDeferral(str):
+    """Testing permits further computation without recording measured success."""
+
+    __slots__ = ("reason_code",)
+    reason_code: str
+
+    def __new__(cls, mode: str) -> "QuickScreenDeferral":
+        label = "Pipeline testing mode" if mode == "research_testing_mode" else "Paper test mode"
+        value = super().__new__(
+            cls, f"{label} is active. The Quick Screen score is deferred for research only. "
+            "This bypass does not supply evidence for paper or live trading.",
+        )
+        value.reason_code = mode
+        return value
 
 
 class GateRejection(str):
@@ -43,12 +75,20 @@ class GateRejection(str):
     fails if an exempt rejection is reworded without carrying its code.
     """
 
-    __slots__ = ("reason_code",)
+    __slots__ = ("reason_code", "validation_steps")
     reason_code: str | None
+    validation_steps: tuple[str, ...]
 
-    def __new__(cls, text: str, reason_code: str | None = None) -> "GateRejection":
+    def __new__(
+        cls, text: str, reason_code: str | None = None, *, validation_steps: tuple[str, ...] = (),
+    ) -> "GateRejection":
         obj = super().__new__(cls, text)
         obj.reason_code = reason_code
+        # Only measurements may be repeated in response to a gate.
+        # Never use an arbitrary identifier from the message to schedule work.
+        obj.validation_steps = tuple(dict.fromkeys(
+            key for key in map(normalize_step_key, validation_steps) if key in REPAIRABLE_VALIDATION_STEPS
+        ))
         return obj
 
 
@@ -202,9 +242,9 @@ DEFAULT_PIPELINE_CONFIG = {
         # ACTUAL window (capped) instead of a fixed 720-bar slice, so without
         # these the sweep can overrun the step timeout and wedge the gauntlet at
         # param_jitter. All three are wired (Settings > Lab).
-        "param_jitter_max_iterations": 30,  # cap reruns regardless of caller (was an unbounded 50)
+        "param_jitter_max_iterations": PARAM_JITTER_DEFAULT_ITERATIONS,
         "param_jitter_max_bars": 4380,  # per-rerun window cap (~6mo @1h); < cost_stress's 8760
-        "param_jitter_deadline_seconds": 240,  # wall-clock safety net; 0 disables
+        "param_jitter_deadline_seconds": 240,  # minimum time budget; 0 uses the adaptive estimate
         "cost_stress_min_sharpe": 0.3,
         "regime_split_profitable_min": 0.50,
         # Minimum trades a regime must hold to COUNT toward the regime-split diversity
@@ -443,9 +483,9 @@ def _apply_pipeline_preset(merged: dict, preset_name: object) -> None:
         return
     for section, knobs in deltas.items():
         if isinstance(knobs, dict) and isinstance(merged.get(section), dict):
-            merged[section].update(knobs)
+            merged[section].update(copy.deepcopy(knobs))
         else:
-            merged[section] = knobs
+            merged[section] = copy.deepcopy(knobs)
 
 
 _GAUNTLET_VERDICT_ALIASES = {
@@ -510,6 +550,8 @@ def _coerce_ratio_threshold(value: object, default: float) -> float:
     except Exception:
         parsed = float(default)
 
+    if not math.isfinite(parsed):
+        return float(default)
     if parsed < 0:
         parsed = 0.0
     if parsed > 1.0:
@@ -523,6 +565,9 @@ def _coerce_ratio_threshold(value: object, default: float) -> float:
 # config canonically stores these as fractions (0.30); the UI contract is whole
 # percent (30). Conversion happens exactly once, at the settings read boundary.
 _UI_PERCENT_THRESHOLD_PATHS = (
+    ("gauntlet", "mc_max_dd_p95"),
+    ("robustness_thresholds", "wfa_fold_pass_rate_min"),
+    ("robustness_thresholds", "param_jitter_pass_rate_min"),
     ("quick_screen", "max_drawdown_pct"),
     ("gauntlet", "max_drawdown_pct"),
     ("paper_trading", "max_drawdown_pct"),
@@ -536,10 +581,16 @@ def pipeline_thresholds_for_display(config: dict) -> dict:
 
     ``load_pipeline_config`` always returns these fields as normalized
     fractions in [0, 1], so the conversion here is exact (no heuristics):
-    0.30 -> 30. Writes from the UI in whole percent round-trip through
-    ``_coerce_ratio_threshold`` on the next load.
+    0.30 -> 30. The UI sends fractions on save to disambiguate 1% from
+    a stored ratio of 1. Legacy whole-percent values above 1 remain supported.
     """
     out = copy.deepcopy(config) if isinstance(config, dict) else {}
+    robustness = out.get("robustness_thresholds")
+    if isinstance(robustness, dict):
+        if "wfa_min_fold_trades" in robustness:
+            robustness["wfa_min_fold_trades"] = minimum_fold_trades(robustness)
+        if "param_jitter_max_iterations" in robustness:
+            robustness["param_jitter_max_iterations"] = jitter_max_iterations(robustness)
     for section, field in _UI_PERCENT_THRESHOLD_PATHS:
         payload = out.get(section)
         if not isinstance(payload, dict) or field not in payload:
@@ -566,7 +617,9 @@ def _normalize_pipeline_config(config: dict | None) -> dict:
         if isinstance(val, dict) and key in merged and isinstance(merged[key], dict):
             merged[key].update(val)
         else:
-            merged[key] = val
+            # Legacy ratio aliases may be normalized in place below. Keep the
+            # original KV snapshot intact for the conditional repair.
+            merged[key] = val.copy() if isinstance(val, dict) else val
 
     # Ensure testing_mode is boolean
     if "testing_mode" in merged:
@@ -726,14 +779,133 @@ def _normalize_pipeline_config(config: dict | None) -> dict:
     return merged
 
 
+def pipeline_preset_bundle(name: str) -> dict[str, dict[str, Any]]:
+    """Return only stance-controlled settings so applying one preserves independent safeguards."""
+    if name not in PIPELINE_PRESETS:
+        raise ValueError("pipeline_preset must be relaxed, default, strict or custom")
+    bundle: dict[str, dict[str, Any]] = {}
+    for deltas in PIPELINE_PRESETS.values():
+        for section, fields in deltas.items():
+            for key in fields:
+                bundle.setdefault(section, {})[key] = copy.deepcopy(DEFAULT_PIPELINE_CONFIG[section][key])
+    _apply_pipeline_preset(bundle, name)
+    return bundle
+
+
+def _validate_pipeline_patch(updates: dict) -> None:
+    """Reject unsafe or unreadable values before applying a Settings edit."""
+    if "pipeline_preset" in updates:
+        name = updates["pipeline_preset"]
+        if not isinstance(name, str) or name not in (*PIPELINE_PRESETS, "custom"):
+            raise ValueError("pipeline_preset must be relaxed, default, strict or custom")
+    if "testing_mode" in updates and not isinstance(updates["testing_mode"], bool):
+        raise ValueError("testing_mode must be true or false")
+    for section, fields in updates.items():
+        defaults = DEFAULT_PIPELINE_CONFIG.get(section)
+        if not isinstance(defaults, dict):
+            continue
+        if not isinstance(fields, dict):
+            raise ValueError(f"{section} must be an object of settings")
+        for key, value in fields.items():
+            default = defaults.get(key)
+            path = f"{section}.{key}"
+            if isinstance(default, bool):
+                if not isinstance(value, bool):
+                    raise ValueError(f"{path} must be true or false")
+            elif isinstance(default, (float, int)):
+                number = _coerce_optional_float(value)
+                if isinstance(value, bool) or number is None:
+                    raise ValueError(f"{path} must be a finite number")
+                fractional = key == "min_robustness_score" or path in {
+                    "paper_trading.min_paper_days", "dethrone.paper_min_soak_days", "dethrone.paper_max_soak_days",
+                }
+                if isinstance(default, int) and not number.is_integer() and not fractional:
+                    raise ValueError(f"{path} must be a whole number")
+                if (section, key) in _RATIO_THRESHOLD_PATHS and not 0 <= number <= 100:
+                    raise ValueError(f"{path} must be a fraction or percentage between 0 and 100")
+                if key in ("min_deflated_sharpe", "live_backtest_weight", "live_sequential_alpha") and not 0 <= number <= 1:
+                    raise ValueError(f"{path} must be between 0 and 1")
+                if key == "min_robustness_score" and not 0 <= number <= 100:
+                    raise ValueError(f"{path} must be between 0 and 100")
+                if key == "param_jitter_max_iterations" and number < PARAM_JITTER_MIN_RERUNS:
+                    raise ValueError(f"{path} requires at least {PARAM_JITTER_MIN_RERUNS} reruns for a verdict")
+                if key == "param_jitter_max_bars" and number < PARAM_JITTER_MIN_BARS:
+                    raise ValueError(f"{path} requires at least {PARAM_JITTER_MIN_BARS} bars per rerun")
+                if key == "param_jitter_deadline_seconds":
+                    from forven.robustness.engine import _PARAM_JITTER_DEADLINE_CEILING
+
+                    if not 0 <= number <= _PARAM_JITTER_DEADLINE_CEILING:
+                        raise ValueError(f"{path} must be between 0 and {_PARAM_JITTER_DEADLINE_CEILING} seconds")
+                if key == "wfa_min_fold_trades" and number < 1:
+                    raise ValueError(f"{path} requires at least one out-of-sample trade per fold")
+                if key.endswith(("_trades", "_days", "_minutes", "_strategies", "_folds")) and number < 0:
+                    raise ValueError(f"{path} cannot be negative")
+                fields[key] = int(number) if isinstance(default, int) and number.is_integer() else number
+            elif key == "required_tests":
+                if not isinstance(value, list) or any(normalize_step_key(item) not in ROBUSTNESS_STEP_KEYS for item in value):
+                    raise ValueError(f"{path} must list known Gauntlet tests")
+                if value and "walk_forward" not in {normalize_step_key(item) for item in value}:
+                    raise ValueError(f"{path} must include walk_forward or be empty to require all tests")
+            elif path in ("gauntlet.wfa_baseline_hurdle_paper", "gauntlet.wfa_baseline_hurdle_live"):
+                if value not in HURDLE_MODES:
+                    raise ValueError(f"{path} must be off, observe or enforce")
+            elif path == "quick_screen.rule" and value not in quick_screen_rule.RULES:
+                raise ValueError(f"{path} must be fair_sample or strict")
+            if section == "paper_door" and paper_door.normalize(fields).get(key) != fields[key]:
+                raise ValueError(f"{path} has an unsupported value")
+
+
+def merge_pipeline_patch(current: dict, updates: dict) -> dict:
+    """Resolve one sparse operator edit without resetting unrelated or legacy settings."""
+    patch = copy.deepcopy(updates)
+    _validate_pipeline_patch(patch)
+    candidate = copy.deepcopy(current)
+    for key, value in patch.items():
+        if isinstance(value, dict) and isinstance(candidate.get(key), dict):
+            candidate[key].update(value)
+        else:
+            candidate[key] = value
+
+    # Default has no deltas on a fresh install. Selecting it after Strict must
+    # actually restore the Default values of all the keys a stance can change.
+    requested = patch.get("pipeline_preset")
+    if requested in PIPELINE_PRESETS:
+        for section, values in pipeline_preset_bundle(requested).items():
+            candidate[section].update(values)
+    elif requested is None and candidate.get("pipeline_preset") in PIPELINE_PRESETS:
+        # A direct per-field edit has the same effect as editing the form, even
+        # when the stance picker isn't mounted (e.g. a settings search result).
+        owned = pipeline_preset_bundle("default")
+        if any(
+            key in patch.get(section, {}) and candidate[section][key] != current[section].get(key)
+            for section, fields in owned.items() for key in fields
+        ):
+            candidate["pipeline_preset"] = "custom"
+
+    if "probation" in patch:
+        effective = probation_rules.settings(candidate)
+        checked = set(patch["probation"]) & probation_rules.DEFAULTS.keys()
+        if "start_size_pct" in checked:
+            checked.add("step_size_pct")
+        if "step_trades" in checked:
+            checked.add("graduate_trades")
+        for key in checked:
+            if effective[key] != candidate["probation"][key]:
+                raise ValueError(f"probation.{key} is outside its valid range or conflicts with another size or trade step")
+    return _normalize_pipeline_config(candidate)
+
+
 def load_pipeline_config() -> dict:
     """Load pipeline thresholds from KV store, fallback to defaults."""
     config = kv_get("forven:pipeline_thresholds")
     normalized = _normalize_pipeline_config(config if isinstance(config, dict) else None)
 
-    # Heal legacy percent-point payloads in KV so all downstream consumers are consistent.
+    # A diagnostic read or scheduler tick may race an operator save. Repair
+    # only the version we read, and use the winning settings if it changed.
     if isinstance(config, dict) and config != normalized:
-        kv_set("forven:pipeline_thresholds", normalized)
+        if not kv_replace_if_unchanged("forven:pipeline_thresholds", config, normalized):
+            latest = kv_get("forven:pipeline_thresholds")
+            return _normalize_pipeline_config(latest if isinstance(latest, dict) else None)
     return normalized
 
 def save_pipeline_config(config: dict):
@@ -1027,19 +1199,13 @@ def resolve_best_symbol_timeframe(strategy_id: str) -> tuple[str | None, str | N
     """
     with get_db() as conn:
         rows = conn.execute(
-            """
-            SELECT br.symbol, br.timeframe, br.metrics_json, br.created_at
+            f"""
+            SELECT br.symbol, br.timeframe, br.metrics_json, br.config_json, br.created_at
             FROM backtest_results br
-            LEFT JOIN backtest_result_trash bt ON bt.result_id = br.result_id
-            WHERE br.strategy_id = ?
-              AND bt.result_id IS NULL
-              AND br.deleted_at IS NULL
+            WHERE br.strategy_id = ? AND {VISIBLE_BASELINE_SQL}
               AND TRIM(UPPER(br.symbol)) NOT IN ('', 'GENERIC')
               AND TRIM(COALESCE(br.timeframe, '')) <> ''
-              AND COALESCE(
-                  CASE WHEN json_valid(br.config_json) THEN json_extract(br.config_json, '$.what_if') END, 0
-              ) = 0
-            ORDER BY br.created_at DESC
+            ORDER BY julianday(br.created_at) DESC, br.created_at DESC, br.rowid DESC
             """,
             (strategy_id,),
         ).fetchall()
@@ -1057,12 +1223,10 @@ def resolve_best_symbol_timeframe(strategy_id: str) -> tuple[str | None, str | N
         key = f"{symbol}:{timeframe}"
         if key in latest_by_context:
             continue
-        try:
-            metrics = json.loads(r["metrics_json"] or "{}")
-        except (TypeError, json.JSONDecodeError):
-            metrics = {}
-        if not isinstance(metrics, dict):
-            metrics = {}
+        metrics = result_object(r["metrics_json"])
+        config = result_object(r["config_json"])
+        if not metrics or config is None or is_nonresult_validation_row(metrics, config):
+            continue
         latest_by_context[key] = (symbol, timeframe, metrics)
 
     best_symbol: str | None = None
@@ -1134,25 +1298,48 @@ def _coerce_float(value: object, default: float = 0.0) -> float:
     return float(parsed)
 
 
-def _resolve_robustness_points(metrics: dict) -> float:
-    """Resolve a strategy's robustness score on a 0-100 scale, honoring a real 0.0.
-
-    Uses explicit None-coalescing (not a truthy ``or``-chain) so a legitimately
-    recomputed composite of 0.0 is NOT skipped in favour of a stale 0-1 ``robustness``
-    value left over from a prior (better) run. ``composite_robustness_score`` /
-    ``robustness_score`` are stored on a 0-100 scale; the legacy ``robustness`` key is
-    0-1, so a value with magnitude <= 1.0 is rescaled to 0-100.
-    """
-    raw: object = None
+def measured_robustness_points(metrics: dict) -> float | None:
+    """Only the legacy ratio keys need scaling. Composite scores are points, even 0 or 1."""
     for key in ("composite_robustness_score", "robustness_score", "robustness", "gauntlet_score"):
-        val = metrics.get(key)
-        if val is not None:
-            raw = val
-            break
-    robustness = _coerce_float(raw, 0.0)
-    if abs(robustness) <= 1.0:
-        robustness = robustness * 100.0
-    return robustness
+        value = metrics.get(key)
+        if value is None:
+            continue
+        points = _first_observation(value)
+        if key == "robustness" and points is not None and points < 0:
+            # A negative OOS Sharpe divided by a positive IS Sharpe is a
+            # measured loss. It earns zero retention points on the 0-100 scale.
+            return 0.0
+        if points is None or not 0 <= points <= 100:
+            return None
+        return points * 100 if key in {"robustness", "gauntlet_score"} and points <= 1.0 else points
+    return None
+
+
+def _resolve_robustness_points(metrics: dict) -> float:
+    return measured_robustness_points(metrics) or 0.0
+
+
+def quick_screen_robustness(metrics: dict, gate: dict) -> tuple[GateRejection | None, str]:
+    """Check known scores immediately. Require a new candidate's first score before paper."""
+    floor = float(gate.get("min_robustness_score", 0) or 0)
+    if floor <= 0:
+        return None, ""
+    observed = measured_robustness_points(metrics)
+    if observed is None:
+        if any(metrics.get(key) is not None for key in (
+            "composite_robustness_score", "robustness_score", "robustness", "gauntlet_score",
+        )):
+            return GateRejection(
+                "Invalid robustness score. Re-run validation before promotion.", reason_code="no_metrics_error",
+            ), ""
+        return None, f" — robustness ≥ {floor:g}/100 required before paper"
+    record_comparison("robustness", "Robustness", observed, "gte", floor)
+    if observed < floor:
+        return GateRejection(
+            f"Robustness {observed:g}/100 below {floor:g} minimum before Gauntlet",
+            reason_code="robustness_reject",
+        ), ""
+    return None, ""
 
 
 def _parse_json_blob(value: object, default: object):
@@ -1187,60 +1374,131 @@ def _load_pipeline_settings() -> dict:
 # Promotion Readiness Gate Checks
 # ---------------------------------------------------------------------------
 
-def _check_multi_tf_backtests(strategy_id: str, min_tfs: int = 3) -> tuple[bool, str, list[str]]:
-    """Verify backtests exist across at least ``min_tfs`` distinct timeframes."""
-    with get_db() as conn:
+def timeframe_evidence(
+    strategy_id: str, *, include_pending: bool = False,
+) -> tuple[dict, list[str], set[str]]:
+    """Read measured and in-flight intervals separately for one strategy snapshot."""
+    from forven.backtest_publication import strategy_snapshot
+    from forven.data_provenance import is_stale_data_artifact
+    from forven.engine_provenance import is_stale_engine_artifact
+    from forven.market_data import INTERVAL_TO_MS
+    from forven.strategies.execution_contract import _asset
+    from forven.strategies.identity import stale_source_identity
+
+    with kv_read_scope() as conn:
+        strategy = conn.execute("SELECT * FROM strategies WHERE id=?", (strategy_id,)).fetchone()
         rows = conn.execute(
-            """SELECT DISTINCT LOWER(TRIM(timeframe)) AS tf
-               FROM backtest_results
-               WHERE strategy_id = ?
-                 AND LOWER(TRIM(COALESCE(result_type, 'backtest'))) = 'backtest'
-                 AND (deleted_at IS NULL OR TRIM(COALESCE(deleted_at, '')) = '')""",
+            f"""SELECT br.symbol, br.timeframe, br.result_type, br.metrics_json, br.config_json, br.created_at
+                FROM backtest_results br WHERE br.strategy_id=?
+                  AND LOWER(TRIM(br.result_type)) IN ('backtest','timeframe_coverage')
+                  AND {VISIBLE_EVIDENCE_SQL}
+                ORDER BY br.created_at DESC, br.rowid DESC""",
             (strategy_id,),
         ).fetchall()
-    timeframes = [r["tf"] for r in rows if r["tf"]]
+    current = dict(strategy) if strategy else {}
+    snapshot = strategy_snapshot(current)
+    params = _parse_json_blob(current.get("params"), {})
+    verified: set[str] = set()
+    pending: set[str] = set()
+    pipeline = None
+    for row in rows:
+        tf = str(row["timeframe"] or "").strip().lower()
+        if tf not in INTERVAL_TO_MS or tf in verified or _asset(row["symbol"]) != _asset(current.get("symbol")):
+            continue
+        config = _parse_json_blob(row["config_json"], None)
+        metrics = _parse_json_blob(row["metrics_json"], None)
+        if not isinstance(config, dict) or not isinstance(metrics, dict):
+            continue
+        stamp = config.get("coverage_snapshot") or config.get("strategy_snapshot")
+        if stamp:
+            if stamp != snapshot:
+                continue
+        elif row["result_type"] != "backtest" or config.get("params") != params:
+            continue
+        if is_nonresult_validation_row(metrics, config):
+            if include_pending and validation_job_status(metrics, config) in VALIDATION_PENDING_STATUSES:
+                if pipeline is None:
+                    pipeline = load_pipeline_config()
+                if validation_placeholder_current(row["created_at"], pipeline):
+                    pending.add(tf)
+            continue
+        if not (_resolve_full_sample_trade_count(metrics) or 0) or _first_observation(
+            metrics.get("total_return_pct"), metrics.get("total_return")
+        ) is None:
+            continue
+        if (is_stale_engine_artifact(config) or stale_source_identity(config)
+                or is_stale_data_artifact(config, row["symbol"], tf)):
+            continue
+        verified.add(tf)
+
+    return current, sorted(verified, key=INTERVAL_TO_MS.__getitem__), pending.difference(verified)
+
+
+def _check_multi_tf_backtests(strategy_id: str, min_tfs: int = 3) -> tuple[bool, str, list[str]]:
+    """Count distinct measured intervals for this market and strategy, never placeholders."""
+    _, timeframes, _ = timeframe_evidence(strategy_id)
+    record_comparison("timeframe_count", "Measured timeframes", len(timeframes), "gte", min_tfs)
     if len(timeframes) < min_tfs:
-        return (
-            False,
-            f"Multi-TF sweep incomplete: {len(timeframes)}/{min_tfs} timeframes tested ({', '.join(timeframes) or 'none'})",
-            timeframes,
-        )
+        return False, GateRejection(
+            f"Multi-TF sweep incomplete: {len(timeframes)}/{min_tfs} timeframes tested "
+            f"({', '.join(timeframes) or 'none'}). Check candle coverage and retry the timeframe sweep.",
+            reason_code="missing_evidence", validation_steps=("timeframe_sweep",),
+        ), timeframes
     return True, f"Multi-TF sweep passed: {len(timeframes)} timeframes tested", timeframes
 
 
+def _latest_completed_run(
+    conn: sqlite3.Connection, strategy_id: str, kind: str, *, after: str | None = None, summary_only: bool = False,
+) -> sqlite3.Row | None:
+    """Find a visible, completed optimization or confirmation, including legacy runs."""
+    metrics_sql = JOB_SUMMARY_SQL if summary_only and kind == "optimization" else "br.metrics_json"
+    since = evidence_timestamp(after) if after is not None else None
+    if after is not None and since is None:
+        return None
+    rows = conn.execute(
+        f"""SELECT result_id, {metrics_sql} AS metrics_json, config_json, created_at FROM backtest_results br
+            WHERE br.strategy_id=? AND LOWER(TRIM(br.result_type))=? AND {VISIBLE_EVIDENCE_SQL}
+              AND (? IS NULL OR julianday(br.created_at) >= julianday(?))
+            ORDER BY julianday(br.created_at) DESC, br.created_at DESC, br.rowid DESC""",
+        (strategy_id, kind, after, after),
+    )
+    for row in rows:
+        if since is not None:
+            created = evidence_timestamp(row["created_at"])
+            if created is None or created <= since:
+                continue
+        metrics = result_object(row["metrics_json"])
+        config = result_object(row["config_json"])
+        if metrics is None or config is None or is_nonresult_validation_row(metrics, config):
+            continue
+        if kind == "backtest" and (_resolve_full_sample_trade_count(metrics) or 0) < 1:
+            continue
+        return row
+    return None
+
+
 def _check_optimization_exists(strategy_id: str) -> tuple[bool, str]:
-    """Verify at least one optimization run exists in backtest_results."""
+    """Verify a completed optimization is available."""
     with get_db() as conn:
-        row = conn.execute(
-            """SELECT COUNT(*) AS cnt FROM backtest_results
-               WHERE strategy_id = ?
-                 AND LOWER(TRIM(COALESCE(result_type, 'backtest'))) = 'optimization'
-                 AND (deleted_at IS NULL OR TRIM(COALESCE(deleted_at, '')) = '')""",
-            (strategy_id,),
-        ).fetchone()
-    count = int(row["cnt"] or 0) if row else 0
-    if count <= 0:
-        return False, "No optimization runs found — run parameter optimization first"
-    return True, f"Optimization evidence found ({count} run{'s' if count > 1 else ''})"
+        row = _latest_completed_run(conn, strategy_id, "optimization")
+    if row is None:
+        return False, GateRejection(
+            "No completed optimization found. Run parameter optimization first.", reason_code="missing_evidence",
+        )
+    return True, f"Optimization evidence found ({row['result_id']})"
 
 
 def _check_params_applied(strategy_id: str) -> tuple[bool, str]:
-    """Verify strategy params match the best optimization result's best_params."""
+    """Compare defaults to the latest completed optimization, never a pending retry."""
     with get_db() as conn:
-        strat_row = conn.execute(
-            "SELECT params FROM strategies WHERE id = ?", (strategy_id,),
-        ).fetchone()
-        opt_row = conn.execute(
-            """SELECT metrics_json, config_json FROM backtest_results
-               WHERE strategy_id = ?
-                 AND LOWER(TRIM(COALESCE(result_type, 'backtest'))) = 'optimization'
-                 AND (deleted_at IS NULL OR TRIM(COALESCE(deleted_at, '')) = '')
-               ORDER BY datetime(created_at) DESC LIMIT 1""",
-            (strategy_id,),
-        ).fetchone()
+        strat_row = conn.execute("SELECT params FROM strategies WHERE id = ?", (strategy_id,)).fetchone()
+        opt_row = _latest_completed_run(conn, strategy_id, "optimization")
 
     if not opt_row:
-        return False, "No optimization result to compare params against"
+        return False, GateRejection(
+            "No optimization result to compare params against. Run parameter optimization first.",
+            reason_code="missing_evidence",
+        )
 
     # Parse strategy params
     raw_params = strat_row["params"] if strat_row else "{}"
@@ -1294,51 +1552,10 @@ def _check_params_applied(strategy_id: str) -> tuple[bool, str]:
     return True, "Strategy params match optimization best params"
 
 
-def _latest_genuine_result_time(conn, strategy_id: str, result_type: str) -> str:
-    """Raw created_at of the newest row of ``result_type`` that actually
-    COMPLETED (not pending/errored/timed-out/restart-killed).
-
-    A non-result row measured nothing: letting it set an ordering/freshness
-    timestamp either spuriously invalidates every genuine run before it (a
-    restart-killed optimization vs a real walk_forward — the S06885 promotion
-    deadlock, 2026-07-11) or makes a stale surviving verdict look fresh (an
-    errored newer walk_forward masking that the verdict the gate actually reads
-    predates the optimization). Status/error are extracted in SQL — no
-    metric-blob fetch, no row cap; rows with unparseable JSON count as genuine,
-    matching the pre-fix readers. Returns "" when no genuine row exists.
-    """
-    rows = conn.execute(
-        """SELECT created_at,
-                  CASE WHEN json_valid(COALESCE(metrics_json, ''))
-                       THEN LOWER(TRIM(COALESCE(json_extract(metrics_json, '$.status'), '')))
-                       ELSE '' END AS m_status,
-                  CASE WHEN json_valid(COALESCE(metrics_json, ''))
-                       THEN TRIM(COALESCE(json_extract(metrics_json, '$.error'), ''))
-                       ELSE '' END AS m_error,
-                  CASE WHEN json_valid(COALESCE(config_json, ''))
-                       THEN LOWER(TRIM(COALESCE(json_extract(config_json, '$.status'), '')))
-                       ELSE '' END AS c_status,
-                  CASE WHEN json_valid(COALESCE(config_json, ''))
-                       THEN TRIM(COALESCE(json_extract(config_json, '$.error'), ''))
-                       ELSE '' END AS c_error
-           FROM backtest_results
-           WHERE strategy_id = ?
-             AND LOWER(TRIM(COALESCE(result_type, 'backtest'))) = ?
-             AND (deleted_at IS NULL OR TRIM(COALESCE(deleted_at, '')) = '')
-           ORDER BY datetime(created_at) DESC""",
-        (strategy_id, str(result_type or "").strip().lower()),
-    ).fetchall()
-    for row in rows:
-        metrics_blob = {"status": row["m_status"], "error": row["m_error"]}
-        config_blob = {"status": row["c_status"], "error": row["c_error"]}
-        if is_nonresult_validation_row(metrics_blob, config_blob):
-            continue
-        return str(row["created_at"] or "")
-    return ""
-
-
-def _latest_genuine_optimization_time(conn, strategy_id: str) -> str:
-    return _latest_genuine_result_time(conn, strategy_id, "optimization")
+def _latest_genuine_optimization_time(conn: sqlite3.Connection, strategy_id: str) -> str:
+    """A failed or pending optimization cannot invalidate earlier measurements."""
+    row = _latest_completed_run(conn, strategy_id, "optimization", summary_only=True)
+    return str(row["created_at"] or "") if row else ""
 
 
 def _current_params_hash_for_ordering(conn, strategy_id: str) -> str | None:
@@ -1352,143 +1569,97 @@ def _current_params_hash_for_ordering(conn, strategy_id: str) -> str | None:
         return None
 
 
-def _has_genuine_current_params_result(
-    conn, strategy_id: str, result_type: str, current_params_hash: str | None
-) -> bool:
-    """True when a GENUINE ``result_type`` row was validated on exactly the
-    strategy's current params (its stamped ``params_hash`` matches).
-
-    Such a verdict describes the strategy as it stands, so a LATER optimization
-    that did not change the params (an agent's exploratory re-optimization, or one
-    whose best params were not adopted) cannot make it stale. This is the same
-    evidence the gate's verdict reader prefers (see _extract_gauntlet_verdict_payloads),
-    so the ordering check now agrees with what the gate actually scores. Rows
-    without a stamped hash (legacy) keep the timestamp rule.
-    """
-    if not current_params_hash:
-        return False
-    rows = conn.execute(
-        """SELECT metrics_json, config_json FROM backtest_results
-           WHERE strategy_id = ?
-             AND LOWER(TRIM(COALESCE(result_type, 'backtest'))) = ?
-             AND (deleted_at IS NULL OR TRIM(COALESCE(deleted_at, '')) = '')
-             AND json_valid(COALESCE(config_json, ''))
-             AND json_extract(config_json, '$.params_hash') = ?""",
-        (strategy_id, str(result_type or "").strip().lower(), current_params_hash),
-    ).fetchall()
-    for row in rows:
-        metrics_blob = _parse_json_blob(row["metrics_json"], {})
-        config_blob = _parse_json_blob(row["config_json"], {})
-        if not is_nonresult_validation_row(metrics_blob, config_blob):
-            return True
-    return False
-
-
 def _check_confirmation_backtest(strategy_id: str) -> tuple[bool, str]:
-    """Verify a full backtest exists that was run AFTER the latest optimization.
-
-    Includes auto-trashed backtests so that a manually-run confirmation
-    backtest that was soft-deleted by quality gates still counts.
-    """
+    """Require a completed, visible baseline after the latest completed optimization."""
     with get_db() as conn:
         opt_time = _latest_genuine_optimization_time(conn, strategy_id)
         if not opt_time:
-            return False, "No optimization found — cannot verify confirmation backtest"
-        # Include trashed backtests — auto-trash quality gates should not
-        # invalidate the fact that a confirmation backtest was run.
-        bt_row = conn.execute(
-            """SELECT result_id, created_at, deleted_at FROM backtest_results
-               WHERE strategy_id = ?
-                 AND LOWER(TRIM(COALESCE(result_type, 'backtest'))) = 'backtest'
-                 AND created_at > ?
-               ORDER BY datetime(created_at) DESC LIMIT 1""",
-            (strategy_id, opt_time),
-        ).fetchone()
-
+            return False, GateRejection(
+                "No optimization found. Run optimization before verifying the confirmation backtest.",
+                reason_code="missing_evidence",
+            )
+        bt_row = _latest_completed_run(conn, strategy_id, "backtest", after=opt_time)
     if not bt_row:
-        return (
-            False,
-            "No confirmation backtest after optimization — run a full backtest with optimized params",
+        return False, GateRejection(
+            "No confirmation backtest after optimization. Run a full backtest with the optimized parameters.",
+            reason_code="missing_evidence",
         )
     return True, f"Confirmation backtest found ({bt_row['result_id']})"
 
 
-def _check_artifact_ordering(strategy_id: str, required_types: list[str] | None = None) -> tuple[bool, str]:
-    """Verify artifacts were created in the correct order:
-    multi-TF backtests → optimization → confirmation backtest → validation tests.
-    """
-    # Check ordering: optimization before validation tests. BOTH sides of the
-    # comparison must be GENUINE completed runs: a failed/restart-killed
-    # optimization would spuriously flag every earlier walk_forward as stale,
-    # and an errored newer validation row would make a stale surviving verdict
-    # look correctly ordered. Raw created_at strings compare consistently
-    # (same column, same writer).
-    required = {
-        _canonicalize_gauntlet_verdict_test(rt)
-        for rt in (required_types or [])
-        if str(rt or "").strip()
-    }
-    validation_types = sorted(required) if required else list(_GAUNTLET_VALIDATION_TYPES)
-    with get_db() as conn:
-        opt_time = _latest_genuine_optimization_time(conn, strategy_id)
-        params_hash = _current_params_hash_for_ordering(conn, strategy_id) if opt_time else None
-        for vt in validation_types:
-            vt_time = _latest_genuine_result_time(conn, strategy_id, vt)
-            if vt_time and opt_time and vt_time < opt_time:
-                # Validated on the exact current params: a later optimization that
-                # left the params unchanged does not invalidate it (S19944).
-                if _has_genuine_current_params_result(conn, strategy_id, vt, params_hash):
-                    continue
-                return False, GateRejection(
-                    f"Ordering violation: {vt} was run before optimization — re-run after optimization",
-                    reason_code="stale_validation",
-                )
+def _selected_validation_jobs(
+    conn: sqlite3.Connection, strategy_id: str, required: set[str], *, show_stale: bool = False,
+) -> tuple[str | None, dict[str, tuple[sqlite3.Row, dict]]]:
+    """The same latest genuine result per test as the verdict reader."""
+    current_hash = _current_params_hash_for_ordering(conn, strategy_id)
+    selected: dict[str, tuple[sqlite3.Row, dict]] = {}
+    for row, config in validation_artifacts(conn, strategy_id, current_hash, show_stale=show_stale, summary_only=True):
+        kind = _canonicalize_gauntlet_verdict_test(row["result_type"])
+        if kind in selected or (required and kind not in required):
+            continue
+        metrics = result_object(row["metrics_json"])
+        if metrics is None or is_nonresult_validation_row(metrics, config):
+            continue
+        if kind == "walk_forward" and is_nonresult_wfa_row(metrics):
+            continue
+        selected[kind] = row, config
+    return current_hash, selected
 
+
+def _stale_validation_steps(strategy_id: str, required_types: list[str] | None) -> list[str]:
+    """Check the selected evidence against the actual optimization, never updated_at."""
+    required = {_canonicalize_gauntlet_verdict_test(rt) for rt in (required_types or []) if str(rt or "").strip()}
+    with kv_read_scope() as conn:
+        baseline = _latest_genuine_optimization_time(conn, strategy_id)
+        if not baseline:
+            return []
+        optimized = evidence_timestamp(baseline)
+        current_hash, jobs = _selected_validation_jobs(conn, strategy_id, required, show_stale=True)
+        stale = []
+        for kind, (row, config) in jobs.items():
+            # A no-change re-optimization cannot invalidate a decision made on
+            # exactly the current parameters. A different stamp cannot exempt it.
+            stamp = str(config.get("params_hash") or "").strip()
+            if current_hash and stamp == current_hash:
+                continue
+            measured = evidence_timestamp(row["created_at"])
+            if optimized is None or measured is None or measured < optimized or (stamp and current_hash):
+                stale.append(kind)
+    return sorted(stale)
+
+
+def _check_artifact_ordering(strategy_id: str, required_types: list[str] | None = None) -> tuple[bool, str]:
+    """Validate all requested tests in one pass, reporting every stale step for repair."""
+    stale = _stale_validation_steps(strategy_id, required_types)
+    if stale:
+        return False, GateRejection(
+            f"Ordering violation: {', '.join(stale)} predate optimization or use different parameters. "
+            "Re-run those validations after applying the current parameters.",
+            reason_code="stale_validation", validation_steps=tuple(stale),
+        )
     return True, "Artifact ordering is correct"
 
 
 def _check_validation_freshness(strategy_id: str, required_types: list[str] | None = None) -> tuple[bool, str]:
-    """Verify that validation tests were run after the latest optimization.
-
-    The baseline is the latest optimization timestamp only.  Previously this
-    also used ``strategy.updated_at``, but that column is bumped by many
-    non-param operations (stage transitions, name changes, saves without
-    actual param edits), which caused fresh validation tests to appear stale.
-    """
-    with get_db() as conn:
-        baseline = _latest_genuine_optimization_time(conn, strategy_id)
-
-    if not baseline:
-        return True, "No optimization found — freshness check skipped"
-
-    required = {
-        _canonicalize_gauntlet_verdict_test(rt)
-        for rt in (required_types or [])
-        if str(rt or "").strip()
-    }
-    validation_types = sorted(required) if required else list(_GAUNTLET_VALIDATION_TYPES)
-    stale = []
-    with get_db() as conn:
-        params_hash = _current_params_hash_for_ordering(conn, strategy_id)
-        for vt in validation_types:
-            # Genuine rows only: an errored/timed-out newer re-run must not make
-            # the verdict the gate actually reads (an older genuine run) look
-            # fresh against the optimization baseline.
-            vt_time = _latest_genuine_result_time(conn, strategy_id, vt)
-            if vt_time and vt_time < baseline:
-                if _has_genuine_current_params_result(conn, strategy_id, vt, params_hash):
-                    continue
-                stale.append(vt)
-
+    """Compatibility reader for callers asking only for freshness."""
+    stale = _stale_validation_steps(strategy_id, required_types)
     if stale:
-        return (
-            False,
-            GateRejection(
-                f"Stale validation tests (run before latest optimization): {', '.join(stale)}",
-                reason_code="stale_validation",
-            ),
+        return False, GateRejection(
+            f"Stale validation tests for the current optimization: {', '.join(stale)}. Re-run those tests.",
+            reason_code="stale_validation", validation_steps=tuple(stale),
         )
     return True, "All validation tests are fresh"
+
+
+def _stale_validation_versions(
+    conn: sqlite3.Connection, strategy_id: str, required: set[str] | None = None,
+) -> dict[str, int]:
+    """Share one evidence selection rule between the gate and engine upgrade sweep."""
+    from forven.engine_provenance import BACKTEST_ENGINE_VERSION, artifact_engine_version
+
+    _, jobs = _selected_validation_jobs(conn, strategy_id, required or set(_GAUNTLET_VALIDATION_TYPES))
+    versions = {kind: artifact_engine_version(config) for kind, (_, config) in jobs.items()}
+    return {kind: version for kind, version in versions.items() if version is not None and version != BACKTEST_ENGINE_VERSION}
 
 
 def _check_engine_artifact_freshness(strategy_id: str, required_types: list[str] | None = None) -> tuple[bool, str]:
@@ -1502,32 +1673,14 @@ def _check_engine_artifact_freshness(strategy_id: str, required_types: list[str]
     counter-exempt and never drains to failed_gate. Unstamped (pre-provenance)
     artifacts are grandfathered as current (see forven/engine_provenance.py).
     """
-    from forven.engine_provenance import (
-        BACKTEST_ENGINE_VERSION,
-        artifact_engine_version,
-        is_stale_engine_artifact,
-    )
+    from forven.engine_provenance import BACKTEST_ENGINE_VERSION
 
     required = {
-        _canonicalize_gauntlet_verdict_test(rt)
-        for rt in (required_types or [])
-        if str(rt or "").strip()
+        _canonicalize_gauntlet_verdict_test(rt) for rt in (required_types or []) if str(rt or "").strip()
     }
-    validation_types = sorted(required) if required else list(_GAUNTLET_VALIDATION_TYPES)
-    stale: list[str] = []
-    with get_db() as conn:
-        for vt in validation_types:
-            row = conn.execute(
-                """SELECT config_json FROM backtest_results
-                   WHERE strategy_id = ?
-                     AND LOWER(TRIM(COALESCE(result_type, 'backtest'))) = ?
-                     AND (deleted_at IS NULL OR TRIM(COALESCE(deleted_at, '')) = '')
-                   ORDER BY datetime(created_at) DESC LIMIT 1""",
-                (strategy_id, vt),
-            ).fetchone()
-            if row and is_stale_engine_artifact(row["config_json"]):
-                stamped = artifact_engine_version(row["config_json"])
-                stale.append(f"{vt} (engine v{stamped})")
+    with kv_read_scope() as conn:
+        versions = _stale_validation_versions(conn, strategy_id, required)
+    stale = [f"{kind} (engine v{version})" for kind, version in sorted(versions.items())]
 
     if stale:
         return (
@@ -1535,17 +1688,14 @@ def _check_engine_artifact_freshness(strategy_id: str, required_types: list[str]
             GateRejection(
                 f"Validation artifacts predate the current engine version "
                 f"(v{BACKTEST_ENGINE_VERSION}) and are queued for re-validation: {', '.join(stale)}",
-                reason_code="stale_engine_artifacts",
+                reason_code="stale_engine_artifacts", validation_steps=tuple(sorted(versions)),
             ),
         )
     return True, "All validation artifacts match the current engine version"
 
 
-_INFLIGHT_RESULT_STATUSES = {"pending", "queued", "running", "started", "submitted"}
-
-
 def _check_validation_in_flight(strategy_id: str, config: dict | None = None) -> tuple[bool, str]:
-    """Block promotion while any robustness test's NEWEST row is still running.
+    """Block while a real validation remains active, even after a second submission.
 
     The verdict extractor rightly skips pending/running rows (they carry no
     verdict), but that made an in-flight test indistinguishable from a test
@@ -1559,45 +1709,20 @@ def _check_validation_in_flight(strategy_id: str, config: dict | None = None) ->
     Age-capped so an orphaned 'running' row (worker crash between the startup
     cleanups in routers.robustness) cannot deadlock the gate forever.
     """
-    gate = (config or {}).get("gauntlet", {}) if isinstance(config, dict) else {}
-    try:
-        max_age_minutes = float(gate.get("validation_inflight_max_age_minutes", 60) or 60)
-    except (TypeError, ValueError):
-        max_age_minutes = 60.0
-
-    in_flight: list[str] = []
+    active: set[str] = set()
     now = datetime.now(timezone.utc)
-    with get_db() as conn:
-        for vt in _GAUNTLET_VALIDATION_TYPES:
-            row = conn.execute(
-                """SELECT metrics_json, config_json, created_at FROM backtest_results
-                   WHERE strategy_id = ?
-                     AND LOWER(TRIM(COALESCE(result_type, 'backtest'))) = ?
-                     AND (deleted_at IS NULL OR TRIM(COALESCE(deleted_at, '')) = '')
-                   ORDER BY datetime(created_at) DESC LIMIT 1""",
-                (strategy_id, vt),
-            ).fetchone()
-            if not row:
-                continue
-            metrics_blob = _parse_json_blob(row["metrics_json"], {})
-            config_blob = _parse_json_blob(row["config_json"], {})
-            if not isinstance(metrics_blob, dict):
-                metrics_blob = {}
-            if not isinstance(config_blob, dict):
-                config_blob = {}
-            status = str(metrics_blob.get("status") or config_blob.get("status") or "").strip().lower()
-            if status not in _INFLIGHT_RESULT_STATUSES:
-                continue
-            created: datetime | None = None
-            try:
-                created = datetime.fromisoformat(str(row["created_at"] or "").strip().replace("Z", "+00:00"))
-                if created.tzinfo is None:
-                    created = created.replace(tzinfo=timezone.utc)
-            except (TypeError, ValueError):
-                created = None
-            if created is not None and (now - created) > timedelta(minutes=max_age_minutes):
-                continue  # orphaned placeholder — treat as absent, like before
-            in_flight.append(vt)
+    with kv_read_scope() as conn:
+        rows = validation_artifacts(conn, strategy_id, None, summary_only=True)
+    for row, job in rows:
+        kind = _canonicalize_gauntlet_verdict_test(row["result_type"])
+        if kind in active:
+            continue
+        metrics = result_object(row["metrics_json"])
+        if validation_job_status(metrics, job) not in VALIDATION_PENDING_STATUSES:
+            continue
+        if validation_placeholder_current(row["created_at"], config, now=now):
+            active.add(kind)
+    in_flight = sorted(active)
 
     if in_flight:
         return (
@@ -1605,14 +1730,15 @@ def _check_validation_in_flight(strategy_id: str, config: dict | None = None) ->
             GateRejection(
                 f"Validation in flight: {', '.join(in_flight)} still running — "
                 f"promotion deferred until the verdict lands",
-                reason_code="validation_in_flight",
+                reason_code="validation_in_flight", validation_steps=tuple(in_flight),
             ),
         )
     return True, "No validation tests in flight"
 
 
 def _check_artifact_rows_exist(
-    strategy_id: str, required_types: list[str], recorded: set[str] | frozenset[str] = frozenset()
+    strategy_id: str, required_types: list[str], recorded: set[str] | frozenset[str] = frozenset(),
+    payloads: dict[str, object] | None = None,
 ) -> tuple[bool, str]:
     """Verify each required validation has a persisted, passing verdict payload.
 
@@ -1622,7 +1748,8 @@ def _check_artifact_rows_exist(
     """
     required = {_canonicalize_gauntlet_verdict_test(rt) for rt in required_types if str(rt or "").strip()}
     recorded = {_canonicalize_gauntlet_verdict_test(rt) for rt in recorded}
-    payloads, _overall = _extract_gauntlet_verdict_payloads(strategy_id, None, {})
+    if payloads is None:
+        payloads, _overall = _extract_gauntlet_verdict_payloads(strategy_id, None, {})
     passing = {
         test_name
         for test_name, payload in payloads.items()
@@ -1632,6 +1759,7 @@ def _check_artifact_rows_exist(
         test_name
         for test_name, payload in payloads.items()
         if test_name in required and test_name in recorded and isinstance(payload, dict)
+        and not payload.get("error") and not payload.get("non_required_failure")
         and _verdict_payload_failed(payload)
     }
 
@@ -1642,7 +1770,7 @@ def _check_artifact_rows_exist(
             GateRejection(
                 f"Missing passing persisted artifact rows for: {', '.join(missing)}. "
                 f"Run or rerun these tests until the saved verdicts pass.",
-                reason_code="missing_evidence",
+                reason_code="missing_evidence", validation_steps=tuple(missing),
             ),
         )
     # Two-tier transparency: a walk_forward row can pass the PAPER tier (fold
@@ -1735,13 +1863,15 @@ def check_promotion_readiness(strategy_id: str, *, include_gate: bool = True) ->
                           "actionable": None, "extra": extra[0] if extra else None})
         elif required:
             steps.append({"name": name, "status": "failed", "detail": detail,
-                          "actionable": _action_for_check(name), "extra": extra[0] if extra else None})
+                          "actionable": _action_for_check(name), "extra": extra[0] if extra else None,
+                          **({"reason_code": detail.reason_code, "validation_steps": list(detail.validation_steps)}
+                             if isinstance(detail, GateRejection) else {})})
         else:
             steps.append({"name": name, "status": "warning", "detail": detail,
                           "actionable": _action_for_check(name), "extra": extra[0] if extra else None})
 
     # 1. Multi-TF backtest sweep
-    min_tfs = int(ps.get("gate_multi_tf_min_timeframes", 3))
+    min_tfs = positive_int(ps.get("gate_multi_tf_min_timeframes"), 3)
     _run_check("multi_tf_sweep", "gate_multi_tf_sweep_enabled", "gate_multi_tf_sweep_required",
                _check_multi_tf_backtests, strategy_id, min_tfs)
 
@@ -1815,9 +1945,10 @@ def check_paper_live_readiness(strategy_id: str, *, include_gate: bool = False) 
     The steps are an evidence checklist, not the gate: the real paper->live gate
     also runs the strict robustness battery, the paper Sharpe t-stat and profit
     factor, funding completeness and engine freshness. With ``include_gate`` the
-    report adds that gate as a dry run (``live_gate`` step), so ``ready`` means a
-    live promotion would pass the gate (the operator's GO LIVE approval is still
-    required). Read surfaces (the API endpoint, gate reports) pass it; the
+    report adds that gate as a dry run (``live_gate`` step). A passing checklist
+    still requires a separate probation entry decision, operator confirmation
+    and verified graduation. Read surfaces (the API endpoint, gate reports)
+    pass it. The
     optimization driver and pipeline_explain, which run the gate themselves or
     act only on actionable steps, keep the default.
     """
@@ -1837,7 +1968,9 @@ def check_paper_live_readiness(strategy_id: str, *, include_gate: bool = False) 
                           "actionable": None, "extra": extra[0] if extra else None})
         elif required:
             steps.append({"name": name, "status": "failed", "detail": detail,
-                          "actionable": _action_for_check(name), "extra": extra[0] if extra else None})
+                          "actionable": _action_for_check(name), "extra": extra[0] if extra else None,
+                          **({"reason_code": detail.reason_code, "validation_steps": list(detail.validation_steps)}
+                             if isinstance(detail, GateRejection) else {})})
         else:
             steps.append({"name": name, "status": "warning", "detail": detail,
                           "actionable": _action_for_check(name), "extra": extra[0] if extra else None})
@@ -1948,7 +2081,10 @@ def _check_paper_duration(strategy_id: str) -> tuple:
 # gate from compounding mixed units or promoting on non-parity legacy fills. Requires
 # a paper re-baseline (reset + re-open) so books are kernel-managed; on a non-rebased
 # book this fails CLOSED (too few parity rows -> no promotion), the safe direction.
-_PARITY_PNL_FILTER = " AND json_extract(signal_data, '$.pnl_is_equity_fraction') = 1"
+_PARITY_PNL_FILTER = f"""
+    AND {PAPER_FORWARD_SQL}
+    AND CASE WHEN json_valid(signal_data) THEN json_extract(signal_data, '$.pnl_is_equity_fraction') = 1 ELSE 0 END
+"""
 
 
 def _check_paper_trades(strategy_id: str) -> tuple:
@@ -2053,7 +2189,9 @@ def _check_paper_drawdown(strategy_id: str) -> tuple:
 
 
 def _load_strategy_row_for_gate(strategy_id: str):
-    with get_db() as conn:
+    # A diagnostic batch can reuse its reader. Each statement still sees
+    # committed changes, and writes use independent connections.
+    with kv_read_scope() as conn:
         return conn.execute(
             "SELECT metrics, verdict, stage_changed_at, created_at FROM strategies WHERE id = ?",
             (strategy_id,),
@@ -2077,25 +2215,26 @@ def _paper_trade_window_since(row) -> str:
 
 
 def _load_gauntlet_artifact_counts(strategy_id: str) -> dict[str, int]:
-    with get_db() as conn:
-        rows = conn.execute(
-            """
-            SELECT LOWER(TRIM(COALESCE(result_type, 'backtest'))) AS result_type,
-                   COUNT(*) AS total
-            FROM backtest_results
-            WHERE strategy_id = ?
-              AND (deleted_at IS NULL OR TRIM(COALESCE(deleted_at, '')) = '')
-              AND LOWER(TRIM(COALESCE(result_type, 'backtest'))) IN ('optimization', 'walk_forward')
-            GROUP BY LOWER(TRIM(COALESCE(result_type, 'backtest')))
-            """,
-            (strategy_id,),
-        ).fetchall()
-
+    """Count real work, including stale history, excluding failed and placeholder jobs."""
     counts = {"optimization": 0, "walk_forward": 0}
-    for row in rows:
-        result_type = str(row["result_type"] or "").strip().lower()
-        if result_type in counts:
-            counts[result_type] = int(row["total"] or 0)
+    with kv_read_scope() as conn:
+        rows = conn.execute(
+            f"""SELECT LOWER(TRIM(br.result_type)) AS result_type,
+                       {JOB_SUMMARY_SQL} AS metrics_json, br.config_json
+                FROM backtest_results br
+                WHERE br.strategy_id=? AND {VISIBLE_EVIDENCE_SQL}
+                  AND LOWER(TRIM(br.result_type)) IN ('optimization', 'walk_forward')""",
+            (strategy_id,),
+        )
+        for row in rows:
+            kind = row["result_type"]
+            metrics = result_object(row["metrics_json"])
+            config = result_object(row["config_json"])
+            if metrics is None or config is None or is_nonresult_validation_row(metrics, config):
+                continue
+            if kind == "walk_forward" and is_nonresult_wfa_row(metrics):
+                continue
+            counts[kind] += 1
     return counts
 
 
@@ -2211,24 +2350,29 @@ def _metrics_section(metrics: dict, *keys: str) -> dict:
 
 
 def _resolve_full_sample_trade_count(metrics: dict) -> float | None:
-    """Best-available full-sample closed-trade count for the paper (capital) gate.
+    """Prefer both disjoint slices over the headline, which often repeats OOS."""
+    in_sample, out_of_sample = quick_screen_rule.explicit_slices(metrics)
 
-    Backtest blobs store the IS and OOS legs separately (disjoint train/test
-    windows) with the top-level ``total_trades`` mirroring the OOS leg, so the
-    full statistical sample is ``IS + OOS``. Fall back to whichever single signal
-    exists for blobs without an IS/OOS split (or a flat ``trade_count``). Taking
-    the max keeps the floor from false-rejecting a strategy that records its
-    sample under only one of these shapes. Returns ``None`` only when no
-    trade-count signal is present at all (a malformed/empty metrics blob).
-    """
-    is_n = _coerce_optional_float(_metrics_section(metrics, "in_sample").get("total_trades"))
-    oos_n = _coerce_optional_float(_metrics_section(metrics, "out_of_sample").get("total_trades"))
-    top_n = _coerce_optional_float(metrics.get("total_trades", metrics.get("trade_count")))
-    candidates: list[float] = []
-    if is_n is not None and oos_n is not None:
-        candidates.append(is_n + oos_n)
-    candidates.extend(v for v in (top_n, is_n, oos_n) if v is not None)
-    return max(candidates) if candidates else None
+    def count(section: dict) -> float | None:
+        for key in ("total_trades", "trade_count", "num_trades", "trades"):
+            if section.get(key) is None:
+                continue
+            n = _first_observation(section[key])
+            if n is None or n < 0 or not n.is_integer():
+                raise ValueError("Invalid trade count")
+            return n
+        return None
+
+    try:
+        left, right = count(in_sample), count(out_of_sample)
+        if left is not None and right is not None:
+            total = left + right
+            return total if math.isfinite(total) else None
+        return max((n for n in (count(metrics), left, right) if n is not None), default=None)
+    except ValueError:
+        # Missing splits are legitimate for a legacy aggregate. A corrupt
+        # split cannot be repaired by borrowing the headline or sibling.
+        return None
 
 
 def _extract_is_oos_sharpe(metrics: dict) -> tuple[float, float]:
@@ -2271,24 +2415,40 @@ def _wfa_fold_stats(splits: object, min_fold_trades: int) -> dict:
     raw_passed = 0
     reporting = 0
     total = 0
+    invalid = 0
     for split in splits if isinstance(splits, list) else []:
-        if not isinstance(split, dict):
-            continue
         total += 1
-        oos = split.get("out_of_sample") if isinstance(split.get("out_of_sample"), dict) else {}
-        sharpe = _coerce_float(oos.get("sharpe", oos.get("sharpe_ratio")), 0.0)
-        if sharpe > 0:
-            raw_passed += 1
-        if "total_trades" in oos or "trades" in oos:
-            reporting += 1
-        oos_trades = int(_coerce_float(oos.get("total_trades", oos.get("trades")), 0.0) or 0)
-        if oos_trades < min_fold_trades:
+        if not isinstance(split, dict):
+            invalid += 1
             continue
-        evaluated += 1
-        if sharpe > 0:
-            passed += 1
+        if "out_of_sample" in split or "oos" in split:
+            oos = split.get("out_of_sample", split.get("oos"))
+            if not isinstance(oos, dict):
+                invalid += 1
+                continue
+        else:
+            # Imported fold summaries can use flat oos_* fields.
+            oos = {key[4:]: value for key, value in split.items() if key.startswith("oos_")}
+        reports_count = "total_trades" in oos or "trades" in oos
+        if reports_count:
+            reporting += 1
+            trades = _first_observation(oos.get("total_trades"), oos.get("trades"))
+            if trades is None or not trades.is_integer() or trades < 0:
+                invalid += 1
+                continue
+            if trades < min_fold_trades:
+                continue
+        sharpe = _first_observation(oos.get("sharpe"), oos.get("sharpe_ratio"))
+        if sharpe is None:
+            invalid += 1
+            continue
+        raw_passed += int(sharpe > 0)
+        if reports_count:
+            evaluated += 1
+            passed += int(sharpe > 0)
     return {
         "total": total,
+        "invalid": invalid,
         "reporting": reporting,
         "evaluated": evaluated,
         "passed": passed,
@@ -2313,15 +2473,24 @@ def wfa_insufficient_fold_evidence(metrics: dict) -> bool:
     if not isinstance(splits, list) or not splits:
         return False
     try:
-        min_fold_trades = int(
-            (load_pipeline_config().get("robustness_thresholds") or {}).get("wfa_min_fold_trades", 5) or 5
-        )
+        threshold = minimum_fold_trades(load_pipeline_config().get("robustness_thresholds"))
     except Exception:
-        min_fold_trades = 5
-    return bool(_wfa_fold_stats(splits, min_fold_trades)["insufficient"])
+        threshold = minimum_fold_trades(None)
+    stats = _wfa_fold_stats(splits, threshold)
+    return bool(stats["insufficient"] or stats["invalid"])
 
 
-def _validation_row_to_verdict_payload(result_type: str, metrics: dict, config: dict) -> dict:
+def _first_observation(*values: object) -> float | None:
+    """Use aliases only when the primary field is absent, never in place of zero."""
+    for value in values:
+        if value is not None:
+            return None if isinstance(value, bool) else _coerce_optional_float(value)
+    return None
+
+
+def _validation_row_to_verdict_payload(
+    result_type: str, metrics: dict, config: dict, *, pipeline: dict | None = None,
+) -> dict:
     verdict = str(metrics.get("verdict") or "").strip().upper()
     raw_status = str(metrics.get("status") or config.get("status") or "").strip().lower()
     if verdict == "PASS":
@@ -2338,19 +2507,21 @@ def _validation_row_to_verdict_payload(result_type: str, metrics: dict, config: 
         status = "fail"
 
     if result_type == "walk_forward":
+        if pipeline is None:
+            pipeline = load_pipeline_config()
         splits = metrics.get("splits") if isinstance(metrics.get("splits"), list) else []
         # De-noise the fold pass rate: only judge folds that actually traded enough
         # to produce a meaningful OOS Sharpe. Counting near-empty folds in the
         # DENOMINATOR penalized a strategy for windows it legitimately didn't trade
         # (e.g. a trend system that sits out a flat fold), dragging pass_rate down
         # toward a false reject. wfa_min_fold_trades is wired (Settings > Lab).
-        try:
-            _min_fold_trades = int(
-                (load_pipeline_config().get("robustness_thresholds") or {}).get("wfa_min_fold_trades", 5) or 5
-            )
-        except Exception:
-            _min_fold_trades = 5
-        stats = _wfa_fold_stats(splits, _min_fold_trades)
+        thresholds = pipeline.get("robustness_thresholds") or {}
+        stats = _wfa_fold_stats(splits, minimum_fold_trades(thresholds))
+        if stats["invalid"]:
+            return {
+                "status": "invalid", "passed": False, "verdict": "INVALID",
+                "error": "Walk-forward fold measurements are invalid. Check trade counts and finite Sharpe values.",
+            }
         insufficient = bool(stats["insufficient"])
         if stats["evaluated"] > 0:
             fold_count = int(stats["evaluated"])
@@ -2386,15 +2557,7 @@ def _validation_row_to_verdict_payload(result_type: str, metrics: dict, config: 
         # Prior code had `False if status == "fail"` which short-circuited on ANY
         # WFA verdict failure (including non-fold reasons), contradicting the stated
         # intent. The ONLY paper-gate hard check on WFA is the fold consistency score.
-        try:
-            # _coerce_ratio_threshold at point-of-use as well as at the config boundary
-            # (_RATIO_THRESHOLD_PATHS): accepts 60 and 0.60 identically, clamps to [0, 1].
-            _fold_min = _coerce_ratio_threshold(
-                (load_pipeline_config().get("robustness_thresholds") or {}).get("wfa_fold_pass_rate_min", 0.6),
-                0.6,
-            )
-        except Exception:
-            _fold_min = 0.6
+        _fold_min = wfa_pass_rate_floor(thresholds, pipeline.get("safety_floors") or {})
         # Use fold pass rate as the sole paper-gate criterion, regardless of the
         # overall WFA verdict (which may fail for non-fold reasons like negative IS).
         if insufficient:
@@ -2407,21 +2570,17 @@ def _validation_row_to_verdict_payload(result_type: str, metrics: dict, config: 
             wfa_passed = (pass_rate >= _fold_min if fold_count > 0 else status == "pass")
             wfa_status = "pass" if wfa_passed else "fail"
         aggregate_oos = metrics.get("aggregate_oos") if isinstance(metrics.get("aggregate_oos"), dict) else {}
-        oos_trades = (
-            metrics.get("total_oos_trades")
-            or metrics.get("oos_trades")
-            or aggregate_oos.get("total_trades")
+        oos_trades = _first_observation(
+            metrics.get("total_oos_trades"), metrics.get("oos_trades"), aggregate_oos.get("total_trades"),
         )
         payload = {
             "status": wfa_status,
             "passed": wfa_passed,
             "folds": fold_count,
             "pass_rate": pass_rate,
-            "degradation": _coerce_optional_float(metrics.get("degradation") or metrics.get("sharpe_degradation")),
-            "avg_oos_sharpe": _coerce_optional_float(
-                metrics.get("avg_oos_sharpe")
-                or aggregate_oos.get("sharpe")
-                or aggregate_oos.get("sharpe_ratio")
+            "degradation": _first_observation(metrics.get("degradation"), metrics.get("sharpe_degradation")),
+            "avg_oos_sharpe": _first_observation(
+                metrics.get("avg_oos_sharpe"), aggregate_oos.get("sharpe"), aggregate_oos.get("sharpe_ratio"),
             ),
             # verdict is overridden by fold pass-rate decision — if the fold
             # consistency check passes, report PASS here so _verdict_payload_failed
@@ -2433,7 +2592,11 @@ def _validation_row_to_verdict_payload(result_type: str, metrics: dict, config: 
         if insufficient:
             payload["insufficient_fold_evidence"] = True
         if oos_trades is not None:
-            payload["total_oos_trades"] = int(_coerce_float(oos_trades, 0.0) or 0)
+            payload["total_oos_trades"] = int(oos_trades)
+        if isinstance(metrics.get("baseline_hurdle"), dict):
+            # The policy re-evaluates this measurement at today's threshold.
+            # Never source alpha from an older cached strategy verdict.
+            payload["baseline_hurdle"] = metrics["baseline_hurdle"]
         return payload
 
     if result_type == "monte_carlo":
@@ -2442,15 +2605,15 @@ def _validation_row_to_verdict_payload(result_type: str, metrics: dict, config: 
             dd = metrics.get("drawdown_distribution") if isinstance(metrics.get("drawdown_distribution"), dict) else {}
             p95_ratio = _coerce_float(dd.get("p95"), 0.0) / 100.0
         prob_profitable = _coerce_optional_float(metrics.get("prob_profitable"))
-        percentile_score = _coerce_optional_float(metrics.get("percentile_score") or metrics.get("robustness_pct"))
+        percentile_score = _first_observation(metrics.get("percentile_score"), metrics.get("robustness_pct"))
         if percentile_score is None and prob_profitable is not None:
             percentile_score = prob_profitable / 100.0
         return {
             "status": status,
             "passed": status == "pass",
             "max_dd_p95": float(p95_ratio or 0.0),
-            "n_trades": int(_coerce_float(metrics.get("n_trades") or metrics.get("trade_count"), 0.0) or 0),
-            "n_simulations": int(_coerce_float(metrics.get("n_simulations") or metrics.get("simulations"), 0.0) or 0),
+            "n_trades": int(_first_observation(metrics.get("n_trades"), metrics.get("trade_count")) or 0),
+            "n_simulations": int(_first_observation(metrics.get("n_simulations"), metrics.get("simulations")) or 0),
             "percentile_rank": _coerce_optional_float(metrics.get("percentile_rank")),
             "percentile_score": percentile_score,
             "prob_profitable": prob_profitable,
@@ -2469,20 +2632,22 @@ def _validation_row_to_verdict_payload(result_type: str, metrics: dict, config: 
         }
 
     if result_type == "cost_stress":
-        # BUGFIX: the cost-stress test stores the stressed Sharpe NESTED under
-        # `stressed.sharpe` (robustness.py), not as a top-level `stressed_sharpe`.
-        # The old extraction read the missing top-level key, so the gate's
-        # cost-stress floor silently never fired (dead gate). Read the nested
-        # value (keeping the legacy top-level path as a fallback).
-        _stressed_block = metrics.get("stressed") if isinstance(metrics.get("stressed"), dict) else {}
-        _stressed_sharpe = metrics.get("stressed_sharpe")
-        if _stressed_sharpe is None:
-            _stressed_sharpe = _stressed_block.get("sharpe")
+        # Match the legitimacy check's precedence. A nested rerun is the
+        # measurement, while a flattened field can be a stale summary.
+        stressed = metrics.get("stressed")
+        if isinstance(stressed, dict):
+            observed = _first_observation(stressed.get("sharpe_ratio", stressed.get("sharpe")))
+            if "total_trades" in stressed or "original" in metrics:
+                trades = _first_observation(stressed.get("total_trades"))
+                if trades is None or trades < 1 or not trades.is_integer():
+                    observed = None
+        else:
+            observed = _first_observation(metrics.get("stressed_sharpe")) if "stressed" not in metrics else None
         return {
             "status": status,
             "passed": status == "pass",
-            "degradation_pct": _coerce_float(metrics.get("degradation_pct"), 0.0),
-            "stressed_sharpe": _coerce_optional_float(_stressed_sharpe),
+            "degradation_pct": _first_observation(metrics.get("degradation_pct")),
+            "stressed_sharpe": observed,
             "verdict": verdict,
         }
 
@@ -2491,7 +2656,7 @@ def _validation_row_to_verdict_payload(result_type: str, metrics: dict, config: 
             "status": status,
             "passed": status == "pass",
             "n_regimes": int(_coerce_float(metrics.get("n_regimes"), 0.0) or 0),
-            "n_trades": int(_coerce_float(metrics.get("n_trades") or metrics.get("trade_count"), 0.0) or 0),
+            "n_trades": int(_first_observation(metrics.get("n_trades"), metrics.get("trade_count")) or 0),
             # Project profitable-regime share (0-1) so the regime profitability floor
             # gate can read it; without this the calibration gate was dead.
             "profitable_regime_pct": _coerce_optional_float(metrics.get("profitable_regime_share")),
@@ -2499,39 +2664,6 @@ def _validation_row_to_verdict_payload(result_type: str, metrics: dict, config: 
         }
 
     return {"status": status, "passed": status == "pass", "verdict": verdict}
-
-
-_VALIDATION_PENDING_STATUSES = {"pending", "queued", "running", "started", "submitted"}
-_VALIDATION_NONRESULT_STATUSES = {
-    "failed", "error", "errored", "cancelled", "canceled", "timeout", "timed_out", "crashed",
-}
-
-
-def is_errored_validation_row(metrics_blob: object, config_blob: object) -> bool:
-    """True when a persisted validation row ERRORED (failed/timed-out/crashed or
-    carries an error string) — it measured nothing and must never be read as a
-    merit verdict. Excludes pending/running rows: use is_nonresult_validation_row
-    where in-flight rows must also be skipped."""
-    metrics = metrics_blob if isinstance(metrics_blob, dict) else {}
-    config = config_blob if isinstance(config_blob, dict) else {}
-    status = str(metrics.get("status") or config.get("status") or "").strip().lower()
-    error_text = str(metrics.get("error") or config.get("error") or "").strip()
-    return bool(error_text) or status in _VALIDATION_NONRESULT_STATUSES
-
-
-def is_nonresult_validation_row(metrics_blob: object, config_blob: object) -> bool:
-    """True when a persisted validation row is a NON-RESULT — pending, errored,
-    timed out, or crashed — i.e. it measured nothing and must never be read as a
-    merit verdict. Single source of truth shared by the paper-gate verdict
-    extractor and the robustness score recalculator so the two readers cannot
-    drift (the 2026-07-11 leak: the gate skipped errored rows but the score
-    recalc counted them as failed tests)."""
-    metrics = metrics_blob if isinstance(metrics_blob, dict) else {}
-    config = config_blob if isinstance(config_blob, dict) else {}
-    status = str(metrics.get("status") or config.get("status") or "").strip().lower()
-    if status in _VALIDATION_PENDING_STATUSES:
-        return True
-    return is_errored_validation_row(metrics, config)
 
 
 def is_nonresult_wfa_row(metrics_blob: object) -> bool:
@@ -2592,68 +2724,18 @@ def _extract_gauntlet_verdict_payloads(strategy_id: str, row, metrics: dict) -> 
                 fallback_payloads.setdefault(normalized_name, payload)
 
     with get_db() as conn:
-        rows = conn.execute(
-            """
-            SELECT result_type, metrics_json, config_json, symbol, timeframe
-            FROM backtest_results
-            WHERE strategy_id = ?
-              AND (deleted_at IS NULL OR TRIM(COALESCE(deleted_at, '')) = '')
-              AND LOWER(TRIM(COALESCE(result_type, 'backtest'))) IN (
-                  'walk_forward', 'monte_carlo', 'param_jitter', 'cost_stress', 'regime_split'
-              )
-            ORDER BY datetime(created_at) DESC, result_id DESC
-            """,
-            (strategy_id,),
-        ).fetchall()
-        current_params_row = conn.execute(
-            "SELECT params FROM strategies WHERE id = ?", (strategy_id,)
-        ).fetchone()
-
-    # Parse configs ONCE (reused by both the preference partition and the main
-    # loop — this extractor runs per strategy per gate evaluation).
-    parsed_rows: list[tuple[object, dict]] = []
-    for result_row in rows:
-        config_blob = _parse_json_blob(result_row["config_json"], {})
-        if not isinstance(config_blob, dict):
-            config_blob = {}
-        parsed_rows.append((result_row, config_blob))
-
-    # Prefer rows validated against the strategy's CURRENT params (the fingerprint
-    # is stamped into each row's config at submission; see gauntlet/status.py's
-    # staleness display). First-per-type-wins below then means "newest genuine
-    # current-params verdict, else newest genuine verdict" — a re-run scored on
-    # since-changed params cannot displace a current-params verdict. Unstamped
-    # legacy rows stay eligible as the fallback (never cry wolf on old history).
-    try:
-        from forven.util import params_fingerprint
-
-        current_params_hash = params_fingerprint(
-            current_params_row["params"] if current_params_row else None
-        )
-    except Exception:
-        current_params_hash = None
-    if current_params_hash:
-        matching = []
-        others = []
-        for pair in parsed_rows:
-            stamped = str(pair[1].get("params_hash") or "").strip()
-            (matching if stamped == current_params_hash else others).append(pair)
-        if matching:
-            parsed_rows = matching + others
+        parsed_rows = validation_artifacts(conn, strategy_id, _current_params_hash_for_ordering(conn, strategy_id))
 
     stale_engine_types: set[str] = set()
     for result_row, config_blob in parsed_rows:
         normalized_type = _canonicalize_gauntlet_verdict_test(result_row["result_type"])
-        stamped_params = str(config_blob.get("params_hash") or "").strip()
-        if current_params_hash and stamped_params and stamped_params != current_params_hash:
-            # A result for different parameters cannot validate the current strategy.
-            # Continue looking for matching evidence; cached verdicts cannot create it.
-            continue
         if normalized_type in payloads or normalized_type in stale_engine_types:
             continue
-        metrics_blob = _parse_json_blob(result_row["metrics_json"], {})
-        if not isinstance(metrics_blob, dict):
-            metrics_blob = {}
+        metrics_blob = result_object(result_row["metrics_json"])
+        if metrics_blob is None or is_nonresult_validation_row(metrics_blob, config_blob):
+            continue
+        if normalized_type == "walk_forward" and is_nonresult_wfa_row(metrics_blob):
+            continue
         # A verdict produced by a DIFFERENT engine version must never be compared
         # against fresh numbers. It CLAIMS its test type (so an even-older row or
         # the cached fallback blob cannot sneak in as the verdict) but contributes
@@ -2695,28 +2777,9 @@ def _extract_gauntlet_verdict_payloads(strategy_id: str, row, metrics: dict) -> 
             )
             stale_engine_types.add(normalized_type)
             continue
-        # A PENDING or ERRORED validation job is a NON-RESULT, not a quality verdict —
-        # skip it. Example: a walk_forward that could not run because "lookback (210)
-        # exceeds available bars per split (84)" on an incompatible (e.g.
-        # stale-container 1d) timeframe, a worker crash, a timeout, or a data gap. Such
-        # a row carries status='failed'/'error' + an `error` string and NO
-        # splits/verdict. Reading it as a verdict turns a missing run into a PHANTOM
-        # merit FAIL — folds default to 0 ("Walk-forward has 0 folds" S00552 reject),
-        # trades to 0 (degenerate reject) — which then ARCHIVES a strategy whose
-        # genuine (succeeded) validation on the correct timeframe actually passed (the
-        # S03523 case: a valid 5-fold BTC-1h walk_forward existed, but the errored
-        # BTC-1d row drove the gate). Genuine PASS/FAIL verdicts use status='succeeded'
-        # with splits + a verdict and carry NO error field, so they are unaffected.
-        if is_nonresult_validation_row(metrics_blob, config_blob):
-            continue
-        # A COMPLETED walk_forward with an explicitly EMPTY splits list and 0 OOS
-        # trades measured nothing (e.g. an orphaned-runtime re-run emitting zero
-        # signals). Skip it like an errored row so the newest GENUINE verdict
-        # surfaces; a re-run with real folds that fails still displaces an older
-        # pass, and legacy verdict-only rows (no splits key) stay honored.
-        if normalized_type == "walk_forward" and is_nonresult_wfa_row(metrics_blob):
-            continue
         payload = _validation_row_to_verdict_payload(normalized_type, metrics_blob, config_blob)
+        if metrics_blob.get("non_required_failure") or config_blob.get("non_required_failure"):
+            payload["non_required_failure"] = True
         legitimacy_payload = dict(config_blob)
         legitimacy_payload.update(metrics_blob)
         legitimacy_payload.update(payload)
@@ -2729,32 +2792,17 @@ def _extract_gauntlet_verdict_payloads(strategy_id: str, row, metrics: dict) -> 
             payload["error"] = str(legitimacy.get("reason") or "validation payload is not legitimate")
         payloads[normalized_type] = payload
 
-    # The cached blobs (metrics["verdict_tests"], strategies.verdict["tests"]) may only
-    # ENRICH a payload that a real, current backtest_results row already produced —
-    # never CREATE one for a missing robustness type.
-    #
-    # verdict-stub-backfills-robustness-artifacts (2026-07-25): the create branch let a
-    # stub/pending cached payload stand in for a test that never ran (or whose artifact
-    # was deleted/compacted), so it read as passing EVIDENCE and silenced the
-    # missing-evidence rejection — a false green on the gate that starts real spending.
-    # Absence of the row is now absence of evidence: the gate blocks with the
-    # counter-exempt missing_evidence code and the sweep re-queues the run.
-    # Enrichment is still field-level and skips status/passed, so a real persisted FAIL
-    # can never be overwritten by a cached pass (unchanged, deliberate).
-    for test_name, payload in fallback_payloads.items():
-        if test_name in stale_engine_types:
-            continue  # type is claimed by a stale-engine artifact — no backfill
-        existing = payloads.get(test_name)
-        if not isinstance(existing, dict) or not isinstance(payload, dict):
+    # A cached verdict may describe an existing artifact, but never supply
+    # measurements, eligibility, or status. An allowlist also keeps arbitrary
+    # nested cache objects out of comparisons and gate reports.
+    for name, cached in fallback_payloads.items():
+        current = payloads.get(name)
+        if not isinstance(current, dict):
             continue
-        merged = dict(existing)
-        for field_name, field_value in payload.items():
-            if field_name in {"status", "passed"}:
-                continue
-            current_value = merged.get(field_name)
-            if current_value in {None, "", 0, 0.0} and field_value not in {None, ""}:
-                merged[field_name] = field_value
-        payloads[test_name] = merged
+        for field in ("label", "description", "notes"):
+            value = cached.get(field)
+            if isinstance(value, str) and value and field not in current:
+                current[field] = value
 
     overall_status: str | None = None
     if payloads:
@@ -2972,20 +3020,7 @@ def evaluate_promotion(
     normalized_from = _normalize_pipeline_stage(from_stage)
     normalized_to = _normalize_pipeline_stage(to_stage)
 
-    # Gate-bypass switches accelerate quick_screen/gauntlet iteration, but they must
-    # NEVER skip the capital-bearing gates (paper, live_graduated) — otherwise an
-    # unvetted strategy could enter a trading slot with zero robustness/evidence
-    # checks. normalize_stage canonicalises all paper/live aliases, so the set is
-    # alias-robust.
-    _BYPASS_EXCLUDED_STAGES = {"archived", "rejected", "paper", "live_graduated"}
-    if config.get("testing_mode") and normalized_to not in _BYPASS_EXCLUDED_STAGES:
-        return True, "Passed via relaxed testing mode (gates bypassed)"
-
-    # Also check paper_test_bypass_gates from general settings
     general_settings = kv_get("forven:settings")
-    if isinstance(general_settings, dict) and general_settings.get("paper_test_bypass_gates_enabled"):
-        if normalized_to not in _BYPASS_EXCLUDED_STAGES:
-            return True, "Passed via paper test bypass gates setting"
 
     # --- Funding-data completeness gate (stage-aware) ---
     # A backtest that couldn't fully account for perp funding (missing funding
@@ -3005,14 +3040,14 @@ def evaluate_promotion(
     ):
         funding_metrics = _load_metrics_blob(_load_strategy_row_for_gate(strategy_id))
         if funding_metrics.get("funding_applied") and not funding_metrics.get("funding_complete", True):
-            return False, (
+            return False, GateRejection(
                 "Funding data incomplete — backfill funding history and re-run "
-                "the backtest before live promotion"
+                "the backtest before live promotion", reason_code="funding_incomplete",
             )
 
     # --- Symbol gate: require a valid trading symbol for forward stages ---
     if normalized_to not in {"archived", "rejected"}:
-        with get_db() as conn:
+        with kv_read_scope() as conn:
             sym_row = conn.execute(
                 "SELECT * FROM strategies WHERE id = ?", (strategy_id,)
             ).fetchone()
@@ -3024,21 +3059,25 @@ def evaluate_promotion(
                 identity_row, str(identity_row.get("runtime_type") or identity_row.get("type") or ""),
             )
             if identity_error:
-                return False, identity_error
+                return False, GateRejection(identity_error, reason_code="execution_market_conflict")
             from forven.strategies.source_lookahead import imported_runtime_negative_shift_reason
 
             lookahead_error = imported_runtime_negative_shift_reason(identity_row.get("runtime_type"))
             if lookahead_error:
-                return False, f"Strategy code {lookahead_error}"
+                return False, GateRejection(f"Strategy code {lookahead_error}", reason_code="invalid_strategy_code")
         current_sym = str((sym_row["symbol"] if sym_row else "") or "").strip().upper()
         if not current_sym or current_sym == "GENERIC":
             if dry_run:
-                return False, "No valid symbol — run backtests on at least one trading pair"
+                return False, GateRejection(
+                    "No valid symbol — run backtests on at least one trading pair", reason_code="no_symbol_evidence",
+                )
             # Attempt auto-resolution from backtest results
             from forven.db import auto_assign_best_symbol
             assigned = auto_assign_best_symbol(strategy_id)
             if not assigned:
-                return False, "No valid symbol — run backtests on at least one trading pair"
+                return False, GateRejection(
+                    "No valid symbol — run backtests on at least one trading pair", reason_code="no_symbol_evidence",
+                )
 
     # --- Source-reconciliation gate (cache-only) ---
     # Before a strategy bears capital, ensure the price series it was validated on
@@ -3069,6 +3108,16 @@ def evaluate_promotion(
     # tournament (paper_slot_competition_enabled) was removed 2026-10.
     if normalized_to == "gauntlet":
         result = _evaluate_quick_screen_gate(strategy_id, config)
+        # A test mode can spend more computation on raw parameters. It can
+        # never turn missing/corrupt measurements into admissible evidence.
+        # Keep the same canonical backtest requirement in the stage writer.
+        if (normalized_from == "quick_screen"
+                and getattr(result[1], "reason_code", None) not in {"data_quality_hold", "no_metrics_error"}):
+            if config.get("testing_mode") is True:
+                return True, QuickScreenDeferral("research_testing_mode")
+            if (isinstance(general_settings, dict) and general_settings.get("paper_test_mode_enabled") is True
+                    and general_settings.get("paper_test_bypass_gates_enabled") is True):
+                return True, QuickScreenDeferral("paper_test_mode")
         if record_rejection and not result[0]:
             _log_gate_rejection_record(strategy_id, "quick_screen", result[1], config)
         return result
@@ -3077,7 +3126,7 @@ def evaluate_promotion(
         if result[0]:
             # Capacity, not merit: the door passed, so the strategy either takes a
             # free paper slot or waits in the evidence-ranked queue (paper_pool).
-            queued = paper_admission_reason(strategy_id, config, record=not dry_run)
+            queued = paper_admission_reason(strategy_id, config, record=not dry_run, keep_place=True)
             if queued:
                 result = (False, GateRejection(queued, reason_code="paper_queue_full"))
         if record_rejection and not result[0]:
@@ -3096,6 +3145,8 @@ def evaluate_promotion(
 def _extract_reason_code(reason_text: str) -> str:
     """Extract a machine-readable reason code from gate rejection text."""
     text = reason_text.lower()
+    if text.removeprefix("gate failure: ").startswith("multi-tf sweep incomplete:"):
+        return "missing_evidence"
     # Research holdout (research_holdout.gate_message). Matched first because its
     # messages embed free text (family name, verdict and hurdle reasons) that the
     # broad rules below could misread. A test that is running, errored or out of
@@ -3103,6 +3154,8 @@ def _extract_reason_code(reason_text: str) -> str:
     # workflow step, and a failed step gets the strategy archived (S10869 and
     # S11388 reached paper only because their tests finished first). Only a
     # completed FAIL is merit.
+    if "held-back test needs operator review" in text:
+        return "holdout_review"
     if "held-back test pending" in text:
         return "holdout_pending"
     if "held-back test budget" in text:
@@ -3357,56 +3410,15 @@ _REPEATED_FAILURE_THRESHOLD = 5
 # Reason codes that signal ABSENCE of evidence (tests not yet run/persisted, work in
 # flight) rather than evidence of a bad edge. Exempt from the repeated-failure
 # auto-archive counter — see _check_repeated_failure_auto_archive.
-_EVIDENCE_ABSENCE_REASON_CODES = {
-    "no_metrics_error",
-    "artifacts_pending",
-    # A validation test still mid-run at gate time — verdict pending (S05427 race).
-    "validation_in_flight",
-    "stale_validation",
-    # Artifacts from a previous BACKTEST_ENGINE_VERSION awaiting automatic
-    # re-validation (engine_provenance) — says nothing about edge quality.
-    "stale_engine_artifacts",
-    # Artifacts scored on different DATA semantics (data_provenance) awaiting
-    # re-validation — same class as an engine bump, from the data side.
-    "stale_data_artifacts",
-    "missing_evidence",
-    # Paper warm-up: not enough forward days/trades accumulated yet (L-21).
-    "insufficient_paper_evidence",
-    # WFA produced too few judgeable (>= wfa_min_fold_trades) folds — the window
-    # was undersized for the strategy's trade cadence. Re-runnable, says nothing
-    # about edge quality (S06127 2026-07-06).
-    "wfa_window_insufficient",
-    # The source-reconciliation job hasn't produced a fresh divergence reading for
-    # the strategy's symbol/timeframe (block_when_missing default). Resolves when
-    # the job runs — never a merit failure. Measured divergence rejections keep
-    # the counting source_divergence_reject code.
-    "source_reconciliation_pending",
-    # The deflated-Sharpe gate is ENABLED but the DSR could not be computed (the
-    # trades artifact was compacted, or no backtest row exists). Absence of the
-    # measurement, not a bad measurement — re-running the backtest resolves it.
-    "dsr_unavailable",
-    # Blank/GENERIC symbol with nothing to auto-assign from: the gate could not
-    # find a market to judge, so it never judged. Backtesting one real pair
-    # resolves it.
-    "no_symbol_evidence",
-    # Research holdout: the one-shot held-back test has not produced a verdict
-    # yet (queued/running/errored), or the family's per-quarter test budget is
-    # spent and the candidate waits for the next roll. Neither judged the edge.
-    "holdout_pending",
-    "holdout_budget_exhausted",
-    # Paper pool full: the strategy passed the paper door and waits in the
-    # evidence-ranked queue for a slot (forven.paper_pool). Capacity, not merit.
-    "paper_queue_full",
-    # Live gate: forward evidence is not yet decisive either way (sequential test
-    # "continue") or could not be loaded. Keep paper trading.
-    "live_evidence_pending",
-    # Live gate: the breadth test has not finished, or reads home_only. Neither
-    # judges the forward record; the strategy keeps paper trading.
-    "breadth_pending",
-    "breadth_home_only",
-    # Live gate: a multi-coin paper container waits for the live order path to
-    # be reviewed for several coins. Not a judgement of its record.
-    "multi_coin_live_review",
+# The workflow drain and strike counter share the same classification. Some
+# conditions (e.g. no signals on a complete data set) end the workflow as
+# untestable, without becoming merit failures or being retried indefinitely.
+_EVIDENCE_ABSENCE_REASON_CODES = RETRYABLE_BLOCK_REASON_CODES | {
+    "insufficient_paper_evidence", "live_evidence_pending", "breadth_pending",
+    "breadth_home_only", "multi_coin_live_review", "zero_trade", "insufficient_trades",
+    "insufficient_evidence", "invalid_evidence", "invalid_strategy_code", "data_quality_hold",
+    "dead_market", "execution_market_conflict", "no_signal", "not_found", "funding_incomplete",
+    "operator_approval_required", "operator_promotion_approval_required", "holdout_review",
 }
 _DETHRONE_APPROVAL_TYPE = "strategy_dethrone_recommendation"
 _DETHRONE_MANUAL_STAGES = {"paper", "paper_trading", "live_graduated", "deployed"}
@@ -3604,6 +3616,13 @@ def _check_repeated_failure_auto_archive(
                 "WHERE strategy_id = ? AND gate = ? AND reason_code = ?"
             )
             count_params: list[object] = [strategy_id, gate, reason_code]
+            if reason_code == "gate_reject":
+                # Pre-1.0 rows used this catch-all for missing intervals.
+                # Preserve their original audit records without charging a strike.
+                count_sql += (
+                    " AND COALESCE(reason_text, '') NOT LIKE 'Multi-TF sweep incomplete:%'"
+                    " AND COALESCE(reason_text, '') NOT LIKE 'Gate failure: Multi-TF sweep incomplete:%'"
+                )
             if stage_changed_at:
                 count_sql += " AND datetime(created_at) >= datetime(?)"
                 count_params.append(stage_changed_at)
@@ -3820,7 +3839,7 @@ def _evaluate_quick_screen_gate(strategy_id: str, config: dict) -> tuple[bool, s
 
     S00552 GUARDRAILS (Hard Gates at Gauntlet Entry):
     1. IS/OOS Sharpe Gap Limit: Reject if gap > 1.5 points
-    2. Pre-Gauntlet Robustness Gate: Require robustness ≥ 10/100 BEFORE gauntlet progression
+    2. Apply the configured robustness floor once a score is measured, before paper
     3. Profit Factor Floor: Require PF >= quick_screen.min_profit_factor (default 1.0)
        at BOTH IS and OOS stages
     4. Win Rate Trap Detection: Reject if WR > 60% but PF < 1.0
@@ -3829,7 +3848,7 @@ def _evaluate_quick_screen_gate(strategy_id: str, config: dict) -> tuple[bool, s
     _qs_defaults = DEFAULT_PIPELINE_CONFIG["quick_screen"]
     row = _load_strategy_row_for_gate(strategy_id)
     if not row:
-        return False, "Strategy not found"
+        return False, GateRejection("Strategy not found", reason_code="no_metrics_error")
 
     metrics = _load_metrics_blob(row)
     if not metrics:
@@ -3837,100 +3856,96 @@ def _evaluate_quick_screen_gate(strategy_id: str, config: dict) -> tuple[bool, s
             "No quick-screen metrics available", reason_code="no_metrics_error"
         )
 
-    # Fast sanity check: reject strategies with zero trades (can't produce signals)
-    total_trades = int(metrics.get("total_trades", 0) or 0)
-    oos_data = metrics.get("out_of_sample") or metrics.get("oos") or {}
-    oos_trades = int(oos_data.get("total_trades", oos_data.get("trades", 0)) or 0)
-    if total_trades == 0 and oos_trades == 0:
-        return False, "Quick screen reject: zero trades — strategy produces no signals in this market window"
+    from forven.metrics_integrity import check_metrics_integrity, data_quality_hold_reason
 
-    if not quick_screen_rule.is_strict(gate):
+    anomalies = check_metrics_integrity(metrics)
+    if anomalies:
+        return False, GateRejection(
+            _implausible_metrics_reason(metrics, config) or data_quality_hold_reason(anomalies),
+            reason_code="data_quality_hold",
+        )
+
+    strict = quick_screen_rule.is_strict(gate)
+    count = (quick_screen_rule.largest_sample_trades(metrics) if strict
+             else quick_screen_rule.whole_window_trades(metrics))
+    if count is None:
+        return False, GateRejection(
+            "No usable quick-screen trade count. Run the screen backtest again.",
+            reason_code="no_metrics_error",
+        )
+    if count == 0:
+        return False, GateRejection(
+            "Quick screen recorded zero trades. Check the strategy signals and market window.",
+            reason_code="zero_trade",
+        )
+    if not strict:
         return _evaluate_fair_sample_quick_screen(strategy_id, metrics, gate, config)
 
-    # Launch hardening: enforce the wired quick_screen.min_trades floor. The
-    # gate previously rejected ONLY the zero/zero case, so the min_trades knob
-    # (default 30) was dead code and a 5-trade luck strategy advanced to the
-    # gauntlet — Sharpe/PF/win-rate are statistically meaningless below ~30
-    # trades. Use the LARGER of the IS/OOS counts so a strategy with a healthy
-    # primary backtest still passes when only the OOS slice is thin.
     min_trades_floor = int(
         _coerce_float(gate.get("min_trades", _qs_defaults["min_trades"]), _qs_defaults["min_trades"])
     )
-    # The persisted top-level total_trades is the OOS-flattened count (the
-    # canonical backtest blob writes top-level fields from the OOS slice), so
-    # read the in-sample count explicitly too — otherwise the floor silently
-    # demands ~min_trades OOS trades (~3.4x more total) and false-rejects a
-    # well-sampled strategy with a thin OOS slice.
-    _is_data = metrics.get("in_sample") or metrics.get("is") or {}
-    is_trades = int(_is_data.get("total_trades", _is_data.get("trades", 0)) or 0)
-    effective_trades = max(total_trades, oos_trades, is_trades)
-    if min_trades_floor > 0 and effective_trades < min_trades_floor:
-        return False, (
-            f"Quick screen reject: {effective_trades} trades < {min_trades_floor} minimum "
-            f"(metrics statistically meaningless below the floor)"
+    effective_trades = int(count)
+    if min_trades_floor > 0:
+        record_comparison("trades", "Largest sample", effective_trades, "gte", min_trades_floor, "trades")
+    if effective_trades < min_trades_floor:
+        return False, GateRejection(
+            f"Strict screen measured {effective_trades} trades < {min_trades_floor} minimum. "
+            "A pass would be statistically meaningless at this sample size. Use a longer backtest window.",
+            reason_code="insufficient_trades",
         )
 
-    # === S00552 GUARDRAILS (Hard Gates for Gauntlet Admission) ===
-
-    # Determine metrics evidence level (P1-1)
-    in_sample = metrics.get("in_sample") or metrics.get("is") or {}
-    out_of_sample = metrics.get("out_of_sample") or metrics.get("oos") or {}
-    has_walk_forward = bool(metrics.get("walk_forward")) or bool(metrics.get("wfa"))
-
-    if in_sample and out_of_sample:
-        evidence_level = "walk_forward" if has_walk_forward else "validation_matrix"
-    elif in_sample or out_of_sample:
-        evidence_level = "single_run"
-    else:
-        evidence_level = "single_run"
-
-    # P1-2: Require distinct IS/OOS evidence — NO fallback aliasing.
-    # If no IS, use top-level metrics as IS (this is the raw backtest).
-    if not in_sample:
-        in_sample = metrics
-    if not out_of_sample:
-        # CRITICAL FIX: Do NOT alias IS as OOS. Run legacy triage only.
-        log.warning(
-            "S00552 [%s]: No distinct OOS evidence found. evidence_level=%s. "
-            "Running legacy triage only — gauntlet admission blocked until walk-forward evidence exists.",
-            strategy_id, evidence_level,
-        )
-        # Fall through to legacy triage checks below, but block gauntlet admission
-        out_of_sample = {}  # Empty — will fail OOS-specific checks gracefully
-    
-    in_sample = _unwrap_metrics_dict(in_sample)
-    out_of_sample = _unwrap_metrics_dict(out_of_sample)
-
+    # Never infer that the flattened headline is a second independent sample.
+    in_sample, out_of_sample = quick_screen_rule.explicit_slices(metrics)
+    in_sample = in_sample or metrics
     has_distinct_oos = bool(out_of_sample)
+    for label, section in (("in-sample", in_sample), ("out-of-sample", out_of_sample)):
+        if section and metrics_trade_count(section) == 0:
+            return False, GateRejection(
+                f"Strict screen has no {label} trades. Use a longer backtest window.",
+                reason_code="insufficient_trades",
+            )
 
-    # 1. IS Sharpe > 0.1 (hard gate)
-    is_sharpe = float(in_sample.get("sharpe", in_sample.get("sharpe_ratio", 0.0)) or 0.0)
-    if is_sharpe <= 0.1:
-        return False, f"OVERFIT REJECT: IS Sharpe {is_sharpe:.2f} <= 0.1 (hard gate failed)"
+    # Strict retains its split-sample safety bar. An operator can additionally
+    # require a higher inclusive in-sample floor, as in the strict preset.
+    is_sharpe = quick_screen_rule.measured_number(in_sample, "sharpe", "sharpe_ratio")
+    configured_min = _coerce_float(gate.get("min_is_sharpe"), _qs_defaults["min_is_sharpe"])
+    hard_floor = 0.1
+    higher_floor = configured_min > hard_floor
+    record_comparison("is_sharpe", "In-sample Sharpe", is_sharpe, "gte" if higher_floor else "gt",
+                      max(hard_floor, configured_min))
+    if is_sharpe is None:
+        return False, GateRejection(
+            "In-sample Sharpe is unavailable. Rerun the screen backtest.", reason_code="no_metrics_error",
+        )
+    if is_sharpe <= hard_floor or is_sharpe < configured_min:
+        rule = f"< {configured_min:g}" if higher_floor else f"<= {hard_floor:g}"
+        return False, GateRejection(
+            f"OVERFIT REJECT: IS Sharpe {is_sharpe:.2f} {rule} (hard gate failed)", reason_code="overfit_reject",
+        )
 
-    # 2. OOS Sharpe > -0.1
-    oos_sharpe = float(out_of_sample.get("sharpe", out_of_sample.get("sharpe_ratio", 0.0)) or 0.0)
+    oos_sharpe = quick_screen_rule.measured_number(out_of_sample, "sharpe", "sharpe_ratio") if has_distinct_oos else 0.0
+    if has_distinct_oos:
+        record_comparison("oos_sharpe", "Out-of-sample Sharpe", oos_sharpe, "gt", -0.1)
+    if oos_sharpe is None:
+        return False, GateRejection(
+            "Out-of-sample Sharpe is unavailable. Rerun the screen backtest.", reason_code="no_metrics_error",
+        )
     if has_distinct_oos and oos_sharpe <= -0.1:
-        return False, f"OVERFIT REJECT: OOS Sharpe {oos_sharpe:.2f} <= -0.1 (no OOS performance)"
-    
+        return False, GateRejection(
+            f"OVERFIT REJECT: OOS Sharpe {oos_sharpe:.2f} <= -0.1 (no OOS performance)", reason_code="overfit_reject",
+        )
+
     # === S00552 GUARDRAIL 1: IS/OOS Sharpe Gap Limit (absolute points, not ratio) ===
     sharpe_gap = is_sharpe - oos_sharpe
+    if has_distinct_oos:
+        record_comparison("sharpe_gap", "Sharpe gap", sharpe_gap, "lte", 1.5)
     if has_distinct_oos and sharpe_gap > 1.5:
         return False, f"S00552 REJECT: IS/OOS Sharpe gap {sharpe_gap:.2f} exceeds 1.5 limit (gauntlet entry blocked)"
     
-    # === S00552 GUARDRAIL 2: Pre-Gauntlet Robustness Gate (editable) ===
-    # Read the wired quick_screen.min_robustness_score knob (default 0 — the composite
-    # robustness is EARNED inside the gauntlet, so a non-zero quick-screen floor is a
-    # catch-22; strict raises it to 40). The old hardcoded 10 ignored the knob and
-    # contradicted the documented default, so relaxed/strict couldn't tune this axis.
-    robustness = _resolve_robustness_points(metrics)
-    min_qs_robustness = float(gate.get("min_robustness_score", _qs_defaults.get("min_robustness_score", 0.0)) or 0.0)
-    if robustness < min_qs_robustness:
-        return False, (
-            f"S00552 REJECT: Robustness {robustness:.1f}/100 below {min_qs_robustness:.0f} "
-            "minimum (pre-gauntlet gate failed)"
-        )
-    
+    robustness_reason, robustness_note = quick_screen_robustness(metrics, gate)
+    if robustness_reason:
+        return False, robustness_reason
+
     # === S00552 GUARDRAIL 3: Profit Factor Floor at BOTH IS and OOS ===
     # M-15 (2026-06-09 audit): honor the wired quick_screen.min_profit_factor
     # knob instead of a hardcoded 1.05 (the default preserves the old floor).
@@ -3938,10 +3953,17 @@ def _evaluate_quick_screen_gate(strategy_id: str, config: dict) -> tuple[bool, s
         gate.get("min_profit_factor", _qs_defaults["min_profit_factor"]),
         _qs_defaults["min_profit_factor"],
     )
-    is_pf = float(in_sample.get("profit_factor", in_sample.get("pf", 0.0)) or 0.0)
-    oos_pf = float(out_of_sample.get("profit_factor", out_of_sample.get("pf", 0.0)) or 0.0)
+    is_pf = resolve_profit_factor(in_sample)
+    oos_pf = resolve_profit_factor(out_of_sample) if has_distinct_oos else 0.0
+    record_comparison("is_profit_factor", "In-sample profit factor", is_pf, "gte", min_pf_floor)
+    if is_pf is None or oos_pf is None:
+        return False, GateRejection(
+            "A split profit factor is unavailable. Rerun the screen backtest.", reason_code="no_metrics_error",
+        )
     if is_pf < min_pf_floor:
         return False, f"S00552 REJECT: IS Profit Factor {is_pf:.2f} below {min_pf_floor:.2f} minimum"
+    if has_distinct_oos:
+        record_comparison("oos_profit_factor", "Out-of-sample profit factor", oos_pf, "gte", min_pf_floor)
     if has_distinct_oos and oos_pf < min_pf_floor:
         return False, f"S00552 REJECT: OOS Profit Factor {oos_pf:.2f} below {min_pf_floor:.2f} minimum"
 
@@ -3971,16 +3993,10 @@ def _evaluate_quick_screen_gate(strategy_id: str, config: dict) -> tuple[bool, s
             return False, f"OVERFIT REJECT: High win rate {win_rate:.1f}% requires positive OOS Sharpe, got {oos_sharpe:.2f}"
     
     # === ORIGINAL TRIAGE CHECKS (for backward compatibility) ===
-    # Use OOS metrics when available, but fall back to top-level for missing fields.
-    oos_metrics = _metrics_section(metrics, "out_of_sample", "oos")
-    # Merge: OOS overrides top-level, but top-level provides missing values.
-    target_metrics = dict(metrics)
-    if isinstance(oos_metrics, dict) and oos_metrics:
-        target_metrics.update({k: v for k, v in oos_metrics.items() if v is not None})
-
-    total_return_pct = _to_percent_points(target_metrics.get("total_return_pct", 0.0), always_scale=True)
-    max_dd = _to_ratio(target_metrics.get("max_drawdown_pct", 1.0), 1.0)
-    sharpe = float(target_metrics.get("sharpe", 0.0) or 0.0)
+    observed = quick_screen_rule.screen_measurements(quick_screen_rule.strict_target(metrics))
+    total_return_pct = _to_percent_points(observed.total_return, always_scale=True) if observed.total_return is not None else None
+    max_dd = _to_ratio(observed.drawdown) if observed.drawdown is not None else None
+    sharpe = observed.sharpe
 
     # P1-6: Single-source defaults from DEFAULT_PIPELINE_CONFIG — no contradictory fallbacks.
     min_return = float(gate.get("min_total_return_pct", _qs_defaults["min_total_return_pct"]))
@@ -3993,14 +4009,23 @@ def _evaluate_quick_screen_gate(strategy_id: str, config: dict) -> tuple[bool, s
         strategy_id, min_return, max_dd_limit, min_sharpe,
     )
 
+    if total_return_pct is None or max_dd is None or sharpe is None:
+        record_comparison("return_pct", "Return", total_return_pct, "gte", min_return, "%")
+        record_comparison("drawdown_pct", "Maximum drawdown", max_dd, "lte", max_dd_limit, "ratio")
+        record_comparison("sharpe", "Sharpe", sharpe, "gte", min_sharpe)
+        return False, GateRejection(observed.missing_reason() or "Rerun the screen backtest.", reason_code="no_metrics_error")
+
+    record_comparison("return_pct", "Return", total_return_pct, "gte", min_return, "%")
     if total_return_pct < min_return:
         return False, f"Quick screen return too low: {total_return_pct:.2f}% (minimum {min_return:.2f}%)"
+    record_comparison("drawdown_pct", "Maximum drawdown", max_dd, "lte", max_dd_limit, "ratio")
     if max_dd > max_dd_limit:
         return False, f"Quick screen drawdown too high: {max_dd*100:.2f}% (maximum {max_dd_limit*100:.2f}%)"
+    record_comparison("sharpe", "Sharpe", sharpe, "gte", min_sharpe)
     if sharpe < min_sharpe:
         return False, f"Quick screen Sharpe too low: {sharpe:.2f} (minimum {min_sharpe:.2f})"
     
-    return True, "Passed quick screen triage with S00552 guardrails"
+    return True, "Passed quick screen triage with S00552 guardrails" + robustness_note
 
 def _evaluate_fair_sample_quick_screen(
     strategy_id: str, metrics: dict, gate: dict, config: dict
@@ -4019,21 +4044,25 @@ def _evaluate_fair_sample_quick_screen(
     min_trades_floor = int(
         _coerce_float(gate.get("min_trades", _qs_defaults["min_trades"]), _qs_defaults["min_trades"])
     )
+    if min_trades_floor > 0:
+        record_comparison("trades", "Whole-window sample", trades, "gte", min_trades_floor, "trades")
     if min_trades_floor > 0 and trades < min_trades_floor:
-        return False, (
-            f"Quick screen reject: {trades:.0f} trades over the whole screen window < "
-            f"{min_trades_floor} minimum (metrics statistically meaningless below the floor)"
+        return False, GateRejection(
+            f"Quick screen measured {trades:.0f} trades over the whole screen window < "
+            f"{min_trades_floor} minimum. A pass would be statistically meaningless at this sample size. "
+            "Check data coverage and the widest window.",
+            reason_code="insufficient_trades",
         )
 
-    robustness = _resolve_robustness_points(metrics)
-    min_qs_robustness = float(gate.get("min_robustness_score", _qs_defaults.get("min_robustness_score", 0.0)) or 0.0)
-    if robustness < min_qs_robustness:
-        return False, (
-            f"S00552 REJECT: Robustness {robustness:.1f}/100 below {min_qs_robustness:.0f} "
-            "minimum (pre-gauntlet gate failed)"
-        )
+    robustness_reason, robustness_note = quick_screen_robustness(metrics, gate)
+    if robustness_reason:
+        return False, robustness_reason
 
-    failures = quick_screen_rule.fair_sample_failures(metrics, gate)
+    failures, missing = quick_screen_rule.fair_sample_assessment(
+        metrics, gate, observe=record_comparison if pipeline_comparisons.is_capturing() else None,
+    )
+    if missing:
+        return False, GateRejection(missing, reason_code="no_metrics_error")
     if failures:
         return False, "Quick screen reject: " + "; ".join(failures)
 
@@ -4052,7 +4081,7 @@ def _evaluate_fair_sample_quick_screen(
 
     divergence = quick_screen_rule.recorded_divergence(metrics)
     log.debug("Quick screen (fair sample) passed for %s: %s", strategy_id, divergence)
-    return True, "Passed quick screen on the whole window" + (f"; {divergence}" if divergence else "")
+    return True, "Passed quick screen on the whole window" + (f"; {divergence}" if divergence else "") + robustness_note
 
 
 def _mc_dd_floor_reject(mc_payload: dict, mc_dd_limit: float) -> str | None:
@@ -4076,6 +4105,8 @@ def _mc_dd_floor_reject(mc_payload: dict, mc_dd_limit: float) -> str | None:
     if raw is None:
         raw = mc_payload.get("drawdown_95th")
     mc_max_dd = _coerce_optional_float(raw)
+    if mc_max_dd is not None:
+        record_comparison("mc_dd_p95", "Monte Carlo drawdown (95th percentile)", mc_max_dd, "lte", mc_dd_limit, "ratio")
     if mc_max_dd is not None and mc_max_dd > mc_dd_limit:
         return (
             f"S00552 REJECT: Monte Carlo 95th percentile DD {mc_max_dd * 100:.1f}% "
@@ -4214,6 +4245,104 @@ def _gauntlet_participation_known(strategy_id: str, row, metrics: dict) -> bool:
     return False
 
 
+def _baseline_hurdle_rejection(payload: dict, gate: dict, *, stage: str) -> GateRejection | None:
+    """Compare a stored walk-forward baseline with the operator's current requirements."""
+    block = payload.get("baseline_hurdle")
+    if not isinstance(block, dict):
+        return None
+    result = evaluate_baseline_hurdle(block, gate)
+    if result[f"{stage}_mode"] != "enforce":
+        return None
+    thresholds = result["thresholds"]
+    graded = result["status"] in {"pass", "fail"}
+    invalid = result.get("invalid_fields") or ()
+    if graded or "n_days" in invalid:
+        record_comparison("oos_alpha_days", "Walk-forward days", result["n_days"] if graded else None,
+                          "gte", thresholds["min_oos_days"], "days")
+    if graded or "alpha_pct" in invalid:
+        record_comparison("oos_alpha_pct", "Annualized excess return", result["alpha_pct"],
+                          "gt", thresholds["min_alpha_pct"], "%/yr")
+    if thresholds["min_alpha_t"] > 0 and (graded or "alpha_t" in invalid):
+        record_comparison("oos_alpha_t", "Alpha t-statistic", result.get("alpha_t"),
+                          "gte", thresholds["min_alpha_t"])
+    detail = evaluated_hurdle_reason(result, stage=stage)
+    if not detail:
+        return None
+    if result["status"] == "invalid_evidence":
+        return GateRejection(detail, reason_code="missing_evidence", validation_steps=("walk_forward",))
+    return GateRejection(detail, reason_code="baseline_hurdle_reject")
+
+
+def measured_live_robustness_rejection(verdict_payloads: dict, config: dict) -> str | None:
+    """Apply current live thresholds to observed results. Each caller checks its required evidence."""
+    gate = config.get("gauntlet", {})
+    rob = config.get("robustness_thresholds", {})
+    wfa = verdict_payloads.get("walk_forward")
+    if isinstance(wfa, dict):
+        deg = wfa.get("degradation", wfa.get("sharpe_degradation"))
+        if deg is not None and float(deg) > float(gate.get("wfa_max_degradation", 0.35)):
+            return (
+                f"Live gate: walk-forward IS->OOS degradation {float(deg):.0%} exceeds "
+                f"{float(gate.get('wfa_max_degradation', 0.35)):.0%} limit"
+            )
+        oos_tr = wfa.get("total_oos_trades", wfa.get("oos_trades"))
+        if oos_tr is not None and int(float(oos_tr)) < int(gate.get("wfa_min_oos_trades", 20)):
+            return (
+                f"Live gate: walk-forward OOS trades {int(float(oos_tr))} below "
+                f"{int(gate.get('wfa_min_oos_trades', 20))} minimum"
+            )
+        oos_sh = wfa.get("avg_oos_sharpe", wfa.get("oos_sharpe"))
+        if oos_sh is not None and float(oos_sh) < float(gate.get("wfa_min_oos_sharpe", 0.3)):
+            return (
+                f"Live gate: walk-forward OOS Sharpe {float(oos_sh):.2f} below "
+                f"{float(gate.get('wfa_min_oos_sharpe', 0.3)):.2f} floor"
+            )
+        # Baseline hurdle (enforced at ->live by default): OOS returns must beat what
+        # buy-and-hold and a zero-search trend rule made over the same days. A walk-
+        # forward that predates the hurdle carries no block and is not judged here.
+        hurdle_reason = _baseline_hurdle_rejection(wfa, gate, stage="live")
+        if hurdle_reason:
+            return hurdle_reason
+
+    mc = verdict_payloads.get("monte_carlo") or verdict_payloads.get("mc")
+    if isinstance(mc, dict):
+        pct = mc.get("percentile_score", mc.get("robustness_pct"))
+        mc_min = float(rob.get("monte_carlo_percentile_min", 0.65))
+        if pct is not None and float(pct) < mc_min:
+            return f"Live gate: Monte-Carlo percentile {float(pct):.0%} below {mc_min:.0%} target"
+
+    cost = verdict_payloads.get("cost_stress")
+    # A measured failure takes precedence over a missing sibling. Passing
+    # requires both survival and a real degradation measurement.
+    if isinstance(cost, dict) and not _live_evidence_unusable(cost):
+        ss = _first_observation(cost.get("stressed_sharpe"))
+        deg_pct = _first_observation(cost.get("degradation_pct"))
+        cmin = float(rob.get("cost_stress_min_sharpe", 0.3))
+        max_cost_deg = float(rob.get("cost_stress_max_degradation_pct", 60.0))
+        record_comparison("stressed_sharpe", "Cost-stressed Sharpe", ss,
+                          "gte" if cmin > 0 else "gt", max(0.0, cmin))
+        record_comparison("cost_degradation_pct", "Cost-stress degradation", deg_pct, "lte", max_cost_deg, "%")
+        if ss is not None and (ss < cmin or ss <= 0.0):
+            return GateRejection(
+                f"Live gate: cost-stressed Sharpe {ss:.2f} must be positive and at least {cmin:.2f}",
+                reason_code="sharpe_reject",
+            )
+        if deg_pct is not None and deg_pct > max_cost_deg:
+            return GateRejection(
+                f"Live gate: cost-stress degradation {deg_pct:.0f}% exceeds {max_cost_deg:.0f}%",
+                reason_code="robustness_reject",
+            )
+
+    regime = verdict_payloads.get("regime_split")
+    if isinstance(regime, dict):
+        prof = regime.get("profitable_regime_pct", regime.get("profitable_pct"))
+        rmin = float(rob.get("regime_split_profitable_min", 0.50))
+        if prof is not None and float(prof) < rmin:
+            return f"Live gate: only {float(prof):.0%} of regimes profitable (minimum {rmin:.0%})"
+
+    return None
+
+
 def _strict_robustness_reject(strategy_id: str, row, metrics: dict, config: dict) -> str | None:
     """Strict robustness battery for the LIVE (capital) gate.
 
@@ -4234,11 +4363,10 @@ def _strict_robustness_reject(strategy_id: str, row, metrics: dict, config: dict
     and that case is already rejected by the empty-payloads guard above.
     """
     gate = config.get("gauntlet", {})
-    rob = config.get("robustness_thresholds", {})
     try:
         verdict_payloads, _ = _extract_gauntlet_verdict_payloads(strategy_id, row, metrics)
     except Exception as exc:
-        return f"Live gate: robustness evidence unavailable: {exc}"
+        return GateRejection(f"Live gate: robustness evidence unavailable: {exc}", reason_code="missing_evidence")
     if not isinstance(verdict_payloads, dict) or not verdict_payloads:
         # Distinguish "never ran the gauntlet" from "ran it under a previous engine".
         # Both fail closed — the decision is identical — but the operator's next
@@ -4285,64 +4413,15 @@ def _strict_robustness_reject(strategy_id: str, row, metrics: dict, config: dict
             reason_code="missing_evidence",
         )
 
-    wfa = verdict_payloads.get("walk_forward")
-    if isinstance(wfa, dict):
-        deg = wfa.get("degradation", wfa.get("sharpe_degradation"))
-        if deg is not None and float(deg) > float(gate.get("wfa_max_degradation", 0.35)):
-            return (
-                f"Live gate: walk-forward IS->OOS degradation {float(deg):.0%} exceeds "
-                f"{float(gate.get('wfa_max_degradation', 0.35)):.0%} limit"
-            )
-        oos_tr = wfa.get("total_oos_trades", wfa.get("oos_trades"))
-        if oos_tr is not None and int(float(oos_tr)) < int(gate.get("wfa_min_oos_trades", 20)):
-            return (
-                f"Live gate: walk-forward OOS trades {int(float(oos_tr))} below "
-                f"{int(gate.get('wfa_min_oos_trades', 20))} minimum"
-            )
-        oos_sh = wfa.get("avg_oos_sharpe", wfa.get("oos_sharpe"))
-        if oos_sh is not None and float(oos_sh) < float(gate.get("wfa_min_oos_sharpe", 0.3)):
-            return (
-                f"Live gate: walk-forward OOS Sharpe {float(oos_sh):.2f} below "
-                f"{float(gate.get('wfa_min_oos_sharpe', 0.3)):.2f} floor"
-            )
-        # Baseline hurdle (enforced at ->live by default): OOS returns must beat what
-        # buy-and-hold and a zero-search trend rule made over the same days. A walk-
-        # forward that predates the hurdle carries no block and is not judged here.
-        hurdle_reason = baseline_hurdle_gate_reason(wfa, gate, stage="live")
-        if hurdle_reason:
-            return GateRejection(hurdle_reason, reason_code="baseline_hurdle_reject")
-
-    mc = verdict_payloads.get("monte_carlo") or verdict_payloads.get("mc")
-    if isinstance(mc, dict):
-        pct = mc.get("percentile_score", mc.get("robustness_pct"))
-        mc_min = float(rob.get("monte_carlo_percentile_min", 0.65))
-        if pct is not None and float(pct) < mc_min:
-            return f"Live gate: Monte-Carlo percentile {float(pct):.0%} below {mc_min:.0%} target"
-
+    measured = measured_live_robustness_rejection(verdict_payloads, config)
+    if measured:
+        return measured
     cost = verdict_payloads.get("cost_stress")
     cost_unusable = (
-        not isinstance(cost, dict)
-        or bool(cost.get("non_required_failure"))
-        or (cost.get("stressed_sharpe") is None and cost.get("degradation_pct") is None)
+        _live_evidence_unusable(cost)
+        or _first_observation(cost.get("stressed_sharpe")) is None
+        or _first_observation(cost.get("degradation_pct")) is None
     )
-    # Gate on SURVIVAL (positive stressed Sharpe) AND bounded degradation, not just an
-    # absolute floor.
-    if isinstance(cost, dict) and not cost_unusable:
-        ss = cost.get("stressed_sharpe")
-        cmin = float(rob.get("cost_stress_min_sharpe", 0.3))
-        if ss is not None and float(ss) < cmin:
-            return f"Live gate: cost-stressed Sharpe {float(ss):.2f} below {cmin:.2f}"
-        deg_pct = cost.get("degradation_pct")
-        max_cost_deg = float(rob.get("cost_stress_max_degradation_pct", 60.0))
-        if deg_pct is not None and float(deg_pct) > max_cost_deg:
-            return f"Live gate: cost-stress degradation {float(deg_pct):.0f}% exceeds {max_cost_deg:.0f}%"
-
-    regime = verdict_payloads.get("regime_split")
-    if isinstance(regime, dict):
-        prof = regime.get("profitable_regime_pct", regime.get("profitable_pct"))
-        rmin = float(rob.get("regime_split_profitable_min", 0.50))
-        if prof is not None and float(prof) < rmin:
-            return f"Live gate: only {float(prof):.0%} of regimes profitable (minimum {rmin:.0%})"
 
     # --- EVIDENCE COMPLETENESS (fail closed) ----------------------------------------
     # Nothing above rejected. That is only meaningful if the evidence was actually
@@ -4379,7 +4458,7 @@ def _strict_robustness_reject(strategy_id: str, row, metrics: dict, config: dict
             "Live gate: robustness evidence could not be verified for "
             f"{', '.join(absent)} (artifact missing, empty or superseded) — failing "
             "closed before real capital; re-run the gauntlet suite",
-            reason_code="missing_evidence",
+            reason_code="missing_evidence", validation_steps=tuple(absent),
         )
 
     return None
@@ -4409,9 +4488,15 @@ _PAPER_GATE_FLOORS = {
 }
 
 
+def robustness_score_floor(gate: dict, floors: dict) -> float:
+    """Current unweighted required-test pass threshold, in percentage points."""
+    return max(float(gate.get("min_robustness_score", 50)), float(floors["min_robustness_score"]))
+
+
 def _robustness_score_reason(robustness: float, gate: dict, floors: dict) -> str | None:
-    """The composite robustness-score floor (gauntlet.min_robustness_score)."""
-    min_robustness = max(float(gate.get("min_robustness_score", 50)), floors["min_robustness_score"])  # F2 floor
+    """The pass-rate gate is separate from the margin-weighted ranking."""
+    min_robustness = robustness_score_floor(gate, floors)
+    record_comparison("robustness", "Robustness score", robustness, "gte", min_robustness, criterion="robustness_score")
     if robustness < min_robustness:
         return f"Gauntlet robustness too low: {robustness:.1f}/100 (minimum {min_robustness:.1f})"
     return None
@@ -4429,6 +4514,15 @@ def _wfa_thresholds(gate: dict, floors: dict) -> dict:
     }
 
 
+def wfa_pass_rate_floor(thresholds: dict, floors: dict) -> float:
+    """Use the same effective fold threshold during execution, scoring and promotion."""
+    field = "wfa_fold_pass_rate_min"
+    return max(
+        _coerce_ratio_threshold(thresholds.get(field), DEFAULT_PIPELINE_CONFIG["robustness_thresholds"][field]),
+        _coerce_ratio_threshold(floors.get(field), _PAPER_GATE_FLOORS[field]),
+    )
+
+
 def _wfa_consistency_reason(
     wfa_payload: dict, wfa_thresholds: dict, rob_thresholds: dict, floors: dict
 ) -> str | None:
@@ -4437,6 +4531,11 @@ def _wfa_consistency_reason(
     Shared by the paper door (where the research door records it) and the
     paper->live gate (where it is always enforced, 2026-10 gate plan).
     """
+    if wfa_payload.get("status") == "invalid":
+        return GateRejection(
+            str(wfa_payload.get("error") or "Invalid walk-forward evidence. Re-run validation."),
+            reason_code="missing_evidence", validation_steps=("walk_forward",),
+        )
     if wfa_payload.get("insufficient_fold_evidence"):
         # Every OOS fold fell below wfa_min_fold_trades: the run judged
         # nothing (window too short for the strategy's trade rate). This is
@@ -4444,11 +4543,11 @@ def _wfa_consistency_reason(
         # grading coin-flip folds (S05925) or emitting a merit reject. The
         # trade-frequency-aware default window (forven.wfa_window) makes the
         # re-run produce judgeable folds.
-        _min_fold_trades_msg = int((rob_thresholds or {}).get("wfa_min_fold_trades", 5) or 5)
+        _min_fold_trades_msg = minimum_fold_trades(rob_thresholds)
         return GateRejection(
             "S00552 BLOCK: walk-forward window insufficient — no OOS fold reached "
             f"{_min_fold_trades_msg} trades; re-run WFA on the trade-frequency-aware window",
-            reason_code="wfa_window_insufficient",
+            reason_code="wfa_window_insufficient", validation_steps=("walk_forward",),
         )
     # F4(b): the WFA fold-consistency floor fires whenever walk_forward actually
     # ran — narrowing required_tests must NOT disable a ran-but-failed safety
@@ -4461,6 +4560,8 @@ def _wfa_consistency_reason(
     if isinstance(wfa_pass_rate, bool):
         wfa_pass_rate = 1.0 if wfa_pass_rate else 0.0
     wfa_pass_rate = float(wfa_pass_rate)
+    record_comparison("wfa_folds", "Walk-forward folds", wfa_folds, "gte", wfa_thresholds["min_folds"],
+                      criterion="walk_forward")
     if wfa_folds < wfa_thresholds["min_folds"]:
         # Same evidence-density class as the insufficient_fold_evidence block
         # above (only N-of-min judgeable folds instead of zero): actionable
@@ -4469,23 +4570,12 @@ def _wfa_consistency_reason(
         return GateRejection(
             f"S00552 REJECT: Walk-forward has {wfa_folds} folds, requires minimum "
             f"{wfa_thresholds['min_folds']}; re-run WFA on the trade-frequency-aware window",
-            reason_code="wfa_window_insufficient",
+            reason_code="wfa_window_insufficient", validation_steps=("walk_forward",),
         )
-    # Single source of truth for the WFA fold-pass-rate floor: the same
-    # robustness_thresholds.wfa_fold_pass_rate_min the composite scorer uses
-    # (_validation_row_passed), so the money gate and the rank score can't
-    # silently drift. (Previously this gate read wfa_pass_rate_band[0]=0.30
-    # while the scorer used wfa_fold_pass_rate_min=0.40 — two thresholds for
-    # the same property.)
-    min_pass_rate = max(
-        float(
-            rob_thresholds.get(
-                "wfa_fold_pass_rate_min",
-                DEFAULT_PIPELINE_CONFIG["robustness_thresholds"]["wfa_fold_pass_rate_min"],
-            )
-        ),
-        floors["wfa_fold_pass_rate_min"],  # F2 floor
-    )
+    min_pass_rate = wfa_pass_rate_floor(rob_thresholds, floors)
+    record_comparison("wfa_pass_rate", "Walk-forward pass rate",
+                      wfa_pass_rate if "pass_rate" in wfa_payload else None, "gte", min_pass_rate, "ratio",
+                      criterion="walk_forward")
     if wfa_pass_rate < min_pass_rate:
         return f"S00552 REJECT: Walk-forward pass rate {wfa_pass_rate:.0%} below {min_pass_rate:.0%} minimum"
     return None
@@ -4495,6 +4585,8 @@ def _jitter_reason(jitter_payload: dict, rob_thresholds: dict, floors: dict) -> 
     """Parameter-jitter pass-rate floor: does the edge survive parameter perturbation."""
     jitter_rate = jitter_payload.get("pass_rate", jitter_payload.get("stable_pct"))
     jitter_min = max(float(rob_thresholds.get("param_jitter_pass_rate_min", 0.60)), floors["param_jitter_pass_rate_min"])  # F2 floor
+    record_comparison("jitter_pass_rate", "Parameter jitter pass rate", jitter_rate, "gte", jitter_min, "ratio",
+                      criterion="param_jitter")
     if jitter_rate is not None and float(jitter_rate) < jitter_min:
         return (
             f"P25-4 REJECT: Parameter jitter pass rate {float(jitter_rate):.1%} "
@@ -4581,7 +4673,9 @@ def _backtest_pace(metrics: dict) -> tuple[float | None, float | None]:
     return pace, _coerce_optional_float(whole.get("avg_trade_pct"))
 
 
-def paper_admission_reason(strategy_id: str, config: dict | None = None, *, record: bool = True) -> str | None:
+def paper_admission_reason(
+    strategy_id: str, config: dict | None = None, *, record: bool = True, keep_place: bool = False,
+) -> str | None:
     """None when a door-passing strategy may take a paper slot now, else why it waits (paper_pool)."""
     knobs = paper_pool.settings(config if config is not None else load_pipeline_config())
     with get_db() as conn:
@@ -4592,7 +4686,40 @@ def paper_admission_reason(strategy_id: str, config: dict | None = None, *, reco
             family_of=_paper_pool_family,
             score_of=_paper_evidence_score,
             record=record,
+            keep_place=keep_place,
         )
+
+
+def prepare_paper_rank(conn: sqlite3.Connection, strategy_id: str) -> float | None:
+    """Read the score, including the just-measured DSR, before taking the writer."""
+    with kv_read_scope(connection=conn):
+        knobs = paper_pool.settings(kv_get("forven:pipeline_thresholds"))
+        if not paper_pool.capped(knobs):
+            return None
+        row = paper_pool.strategy_row(conn, strategy_id)
+        return _paper_evidence_score(row) if row is not None else None
+
+
+def recheck_paper_admission(
+    conn: sqlite3.Connection, strategy_id: str, score: float | None,
+) -> GateRejection | None:
+    """Recheck caps in the stage writer, retaining rank until approval checks pass.
+
+    Read only the paper-pool block. No KV repair, evidence queries or breadth
+    computation may open a second connection while holding the writer.
+    """
+    with kv_read_scope(connection=conn):
+        knobs = paper_pool.settings(kv_get("forven:pipeline_thresholds"))
+    if score is None and paper_pool.capped(knobs):
+        return GateRejection(
+            "Paper pool limits changed during admission. Retry to rank the current evidence.",
+            reason_code="stale_validation",
+        )
+    reason = paper_pool.admission_reason(
+        conn, strategy_id, knobs, family_of=_paper_pool_family,
+        score_of=lambda _: score if score is not None else 0.0, keep_place=True,
+    )
+    return GateRejection(reason, reason_code="paper_queue_full") if reason else None
 
 
 def paper_queue_snapshot(limit: int = 100) -> list[dict]:
@@ -4605,10 +4732,9 @@ def paper_pool_status(config: dict | None = None) -> dict:
     """Paper occupancy, limits, retirement rules and the queue head."""
     knobs = paper_pool.settings(config if config is not None else load_pipeline_config())
     with get_db() as conn:
-        paper_pool.ensure_schema(conn)
-        in_paper = len(paper_pool.paper_rows(conn))
-        queue = paper_pool.queue_snapshot(conn, 20)
-    return paper_pool.pool_summary(knobs, in_paper, queue)
+        in_paper = paper_pool.occupied_slots(conn)
+        queue, waiting = paper_pool.queue_head(conn, 20)
+    return paper_pool.pool_summary(knobs, in_paper, queue, waiting=waiting)
 
 
 def strategy_container_coins(strategy_id: str, symbol: str | None = None) -> list[str] | None:
@@ -4657,7 +4783,7 @@ def live_forward_pnls(strategy_id: str, since: str | None) -> list[float]:
 
     Day-pooled for a multi-coin container (``_forward_pnls``).
     """
-    params: list[object] = [strategy_id]
+    params: list[object] = [strategy_id, strategy_id]
     where_since = ""
     if since:
         where_since = " AND datetime(closed_at) >= datetime(?)"
@@ -4665,13 +4791,16 @@ def live_forward_pnls(strategy_id: str, since: str | None) -> list[float]:
     with get_db() as conn:
         rows = conn.execute(
             "SELECT COALESCE(net_pnl_pct, pnl_pct) AS pnl_pct, closed_at, signal_data FROM trades "
-            "WHERE COALESCE(strategy_id, strategy) = ? "
-            "AND status = 'CLOSED' "
+            # Match the legacy NULL fallback through both strategy indexes.
+            # Keep the planner off the broad status index and preserve the
+            # original insertion order for trades closing in the same second.
+            "WHERE (strategy_id = ? OR (strategy_id IS NULL AND strategy = ?)) "
+            "AND +status = 'CLOSED' "
             "AND pnl_pct IS NOT NULL "
             "AND LOWER(COALESCE(execution_type, '')) LIKE 'paper%'"
             + _PARITY_PNL_FILTER
             + where_since
-            + " ORDER BY datetime(closed_at)",
+            + " ORDER BY datetime(closed_at), rowid",
             tuple(params),
         ).fetchall()
     return _forward_pnls(strategy_id, rows)
@@ -4776,17 +4905,70 @@ def _live_forward_minimums(config: dict) -> tuple[int, int]:
         min_days = int(live_cfg["live_min_paper_days"])
         min_trades = int(live_cfg["live_min_forward_trades"])
     else:
-        min_days = int(gate.get("min_paper_days", defaults["min_paper_days"]))
+        min_days = math.ceil(float(gate.get("min_paper_days", defaults["min_paper_days"])))
         min_trades = int(gate.get("min_closed_trades", defaults["min_closed_trades"]))
     return min_days, max(min_trades, int(floors.get("live_min_closed_trades", 3)))
+
+
+def _required_battery(gate: dict) -> set[str]:
+    configured_required = gate.get("required_tests", []) or []
+    configured_required_tests = {
+        _canonicalize_gauntlet_verdict_test(test_name)
+        for test_name in configured_required
+        if str(test_name).strip()
+    }
+    # Empty is the documented "enforce all" setting used by the workflow engine.
+    # Keep the direct promotion gate on the same contract; treating it as an empty
+    # requirement set lets a caller bypass the entire robustness battery.
+    return configured_required_tests or set(_GAUNTLET_VALIDATION_TYPES)
+
+
+def required_paper_tests(raw_thresholds: dict | None) -> set[str]:
+    """Resolve required battery from one frozen settings snapshot, with no KV side effects."""
+    return _required_battery(_normalize_pipeline_config(raw_thresholds)["gauntlet"])
+
+
+def _battery_evidence_reason(verdict_payloads: dict, required_tests: set[str]) -> GateRejection | None:
+    available_tests = set(verdict_payloads)
+    if not available_tests:
+        missing = ", ".join(sorted(required_tests))
+        return GateRejection(
+            f"Gauntlet missing verdict evidence for required tests: {missing}",
+            reason_code="missing_evidence", validation_steps=tuple(sorted(required_tests)),
+        )
+    missing = sorted(required_tests.difference(available_tests))
+    if missing:
+        return GateRejection(
+            f"Gauntlet missing required verdict tests: {', '.join(missing)}",
+            reason_code="missing_evidence", validation_steps=tuple(missing),
+        )
+    incomplete = sorted(
+        name for name in required_tests
+        if not isinstance(verdict_payloads[name], dict) or not verdict_payloads[name]
+        or verdict_payloads[name].get("error") or verdict_payloads[name].get("non_required_failure")
+    )
+    if incomplete:
+        return GateRejection(
+            f"Required Gauntlet evidence failed validation for {', '.join(incomplete)}. Re-run the affected tests.",
+            reason_code="missing_evidence", validation_steps=tuple(incomplete),
+        )
+
+    return None
+
+
+def _current_battery_score(verdict_payloads: dict, required_tests: set[str]) -> tuple[int, float]:
+    # Score only a complete battery. A cached high score cannot override a
+    # failed rerun, nor can a stale low score block a new successful battery.
+    passed_count = sum(not _verdict_payload_failed(verdict_payloads[name]) for name in required_tests)
+    return passed_count, 100.0 * passed_count / len(required_tests)
 
 
 def _paper_door_checks_at_live(strategy_id: str, row, metrics: dict, config: dict) -> str | None:
     """Enforce at paper->live the checks the paper door may only have recorded.
 
     Walk-forward fold consistency, parameter-jitter pass rate and the composite
-    robustness score, at the same bars the strict paper door uses. Absent
-    payloads are left to the strict battery's evidence-completeness check.
+    robustness score at the same thresholds the strict paper door uses.
+    Never score a subset of required tests or prefer an older cached score.
     """
     gate = config.get("gauntlet", {}) or {}
     rob = config.get("robustness_thresholds", {}) or {}
@@ -4806,54 +4988,71 @@ def _paper_door_checks_at_live(strategy_id: str, row, metrics: dict, config: dic
         reason = _jitter_reason(jitter, rob, floors)
         if reason:
             return f"Live gate: {reason}"
-    configured = {
-        _canonicalize_gauntlet_verdict_test(name) for name in (gate.get("required_tests") or []) if str(name).strip()
-    } or set(_GAUNTLET_VALIDATION_TYPES)
-    scoring = {name: payload for name, payload in verdict_payloads.items() if name in configured}
-    if scoring:
-        robustness = max(
-            _resolve_robustness_points(metrics),
-            round(100.0 * sum(1 for v in scoring.values() if not _verdict_payload_failed(v)) / len(scoring), 1),
-        )
-        reason = _robustness_score_reason(robustness, gate, floors)
-        if reason:
-            return f"Live gate: {reason}"
+    required = _required_battery(gate)
+    incomplete = _battery_evidence_reason(verdict_payloads, required)
+    if incomplete:
+        return incomplete
+    _, robustness = _current_battery_score(verdict_payloads, required)
+    reason = _robustness_score_reason(robustness, gate, floors)
+    if reason:
+        return GateRejection(f"Live gate: {reason}", reason_code="robustness_reject")
     return None
 
 
-def _live_dsr_reason(strategy_id: str, forward_pnls: list[float], config: dict) -> str | None:
+def _dsr_measurement(info: object) -> float | None:
+    """A DSR is a measured probability. A missing or invalid one cannot pass or fail."""
+    if not isinstance(info, dict) or info.get("unavailable") or isinstance(info.get("dsr"), bool):
+        return None
+    value = _coerce_optional_float(info.get("dsr"))
+    return value if value is not None and 0.0 <= value <= 1.0 else None
+
+
+def _live_dsr_reason(
+    strategy_id: str, forward_pnls: list[float], config: dict, *, confirmation_result_id: str | None = None,
+    comparison: dict | None = None,
+) -> str | None:
     """Deflated Sharpe on backtest PLUS forward trades (enforced while the DSR gate is on)."""
     rob = config.get("robustness_thresholds", {}) or {}
     if not bool(rob.get("deflated_sharpe_gate_enabled", True)):
         return None
     from forven.gauntlet.deflated_sharpe import compute_live_dsr
 
-    info = compute_live_dsr(strategy_id, forward_pnls, pipeline_config=config)
-    value = info.get("dsr") if isinstance(info, dict) else None
+    try:
+        source = {} if confirmation_result_id is None else {"confirmation_result_id": confirmation_result_id}
+        info = compute_live_dsr(strategy_id, forward_pnls, pipeline_config=config, **source)
+    except Exception:  # Evidence provider failure, never a merit rejection.
+        info = {"reason": "computation_unavailable"}
+    value = _dsr_measurement(info)
+    min_dsr = float(rob.get("min_deflated_sharpe", 0.90))
+    record_comparison("deflated_sharpe", "Backtest and forward Deflated Sharpe", value, "gte", min_dsr)
+    if comparison is not None:
+        comparison.update(current=value, required=min_dsr)
+        if value is None:
+            comparison["unavailable_reason"] = str(info.get("reason") or "invalid_measurement") if isinstance(info, dict) else "unavailable"
     if value is None:
-        why = str((info or {}).get("reason") or "unknown") if isinstance(info, dict) else "unavailable"
+        why = str(info.get("reason") or "invalid_measurement") if isinstance(info, dict) else "unavailable"
+        action = ("wait for more closed paper trades with varying returns"
+                  if why == "insufficient_forward_returns"
+                  else "verify the backtest trade history and re-run the backtest if needed")
         return GateRejection(
-            f"DSR BLOCK: deflated-Sharpe on backtest plus forward trades could not be computed ({why}) "
-            "— re-run the backtest so per-trade returns are persisted",
+            f"DSR BLOCK: deflated-Sharpe on backtest plus forward trades could not be computed ({why}) — {action}",
             reason_code="dsr_unavailable",
         )
-    min_dsr = float(rob.get("min_deflated_sharpe", 0.90))
-    if float(value) < min_dsr:
-        return (
-            f"DSR REJECT: Deflated Sharpe {float(value):.2f} on backtest plus forward trades below "
-            f"{min_dsr:.2f} target ({info.get('n_trials')} trials, "
-            f"{info.get('n_obs_backtest')} backtest + {info.get('n_obs_forward')} forward trades)"
+    if value < min_dsr:
+        shown, threshold = f"{value:.2f}", f"{min_dsr:.2f}"
+        if shown == threshold:
+            shown, threshold = str(value), str(min_dsr)
+        return GateRejection(
+            f"DSR REJECT: Deflated Sharpe {shown} on backtest plus forward trades below "
+            f"{threshold} target ({info.get('n_trials')} trials, "
+            f"{info.get('n_obs_backtest')} backtest + {info.get('n_obs_forward')} forward trades)",
+            reason_code="sharpe_reject",
         )
     return None
 
 
 def _evaluate_gauntlet_gate(strategy_id: str, config: dict, *, dry_run: bool = False) -> tuple[bool, str]:
-    """Step 2 -> Step 3 gate: require robustness gauntlet score and S00552 test evidence.
-    
-    S00552 GAUNTLET GUARDRAILS:
-    - Walk-Forward Mandate: Minimum 3-fold WFA with ALL folds passing
-    - Monte Carlo MaxDD: Ensure 95th percentile DD < 25% before progression
-    """
+    """Require a current Gauntlet battery and enforce the configured paper door."""
     gate = config.get("gauntlet", {})
     # Editable absolute floors (defaults from _PAPER_GATE_FLOORS) clamp how far a
     # relaxed preset / custom config can soften this ->paper gate.
@@ -4866,24 +5065,19 @@ def _evaluate_gauntlet_gate(strategy_id: str, config: dict, *, dry_run: bool = F
     # them here, exactly as before the plan. ``recorded`` collects what a strict
     # door would have rejected, for the pass message and the strategy's history.
     door = paper_door.resolve(config)
+    pipeline_comparisons.recorded_at_paper(door)
     strict_door = door["mode"] == paper_door.MODE_STRICT
     recorded_tests = paper_door.recorded_tests(config)
     recorded: list[str] = []
-    configured_required = gate.get("required_tests", []) or []
-    configured_required_tests = {
-        _canonicalize_gauntlet_verdict_test(test_name)
-        for test_name in configured_required
-        if str(test_name).strip()
-    }
-    # Empty is the documented "enforce all" setting used by the workflow engine.
-    # Keep the direct promotion gate on the same contract; treating it as an empty
-    # requirement set lets a caller bypass the entire robustness battery.
-    required_tests = configured_required_tests or set(_GAUNTLET_VALIDATION_TYPES)
+    required_tests = _required_battery(gate)
 
     row = _load_strategy_row_for_gate(strategy_id)
     if not row:
         return False, "Strategy not found"
 
+    inflight_ok, inflight_msg = _check_validation_in_flight(strategy_id, config)
+    if not inflight_ok:
+        return False, inflight_msg
     artifact_counts = _load_gauntlet_artifact_counts(strategy_id)
     if artifact_counts["optimization"] <= 0 and artifact_counts["walk_forward"] <= 0:
         return (
@@ -4893,15 +5087,9 @@ def _evaluate_gauntlet_gate(strategy_id: str, config: dict, *, dry_run: bool = F
                 reason_code="artifacts_pending",
             ),
         )
-    inflight_ok, inflight_msg = _check_validation_in_flight(strategy_id, config)
-    if not inflight_ok:
-        return False, inflight_msg
     ordering_ok, ordering_msg = _check_artifact_ordering(strategy_id, list(required_tests) if required_tests else None)
     if not ordering_ok:
         return False, ordering_msg
-    freshness_ok, freshness_msg = _check_validation_freshness(strategy_id, list(required_tests) if required_tests else None)
-    if not freshness_ok:
-        return False, freshness_msg
     engine_ok, engine_msg = _check_engine_artifact_freshness(strategy_id, list(required_tests) if required_tests else None)
     if not engine_ok:
         return False, engine_msg
@@ -4912,7 +5100,8 @@ def _evaluate_gauntlet_gate(strategy_id: str, config: dict, *, dry_run: bool = F
             "No gauntlet metrics available", reason_code="no_metrics_error"
         )
 
-    target_metrics = _unwrap_metrics_dict(metrics.get("out_of_sample", metrics))
+    _, out_of_sample = quick_screen_rule.explicit_slices(metrics)
+    target_metrics = out_of_sample or _unwrap_metrics_dict(metrics)
 
     # === IMPLAUSIBLE-METRICS REJECT (defense-in-depth; primary catch is quick_screen) ===
     # A future-bar leak makes both IS and OOS uniformly amazing, slipping past the
@@ -4921,102 +5110,99 @@ def _evaluate_gauntlet_gate(strategy_id: str, config: dict, *, dry_run: bool = F
     if reason:
         return False, reason
 
-    # === TRADE-COUNT FLOOR (capital gate — UNCONDITIONAL) ============================
-    # The paper stage commits real capital, so a statistically meaningful trade
-    # sample is a HARD prerequisite — independent of which validation artifacts
-    # happen to exist. The trade-count floor previously lived ONLY inside the Monte
-    # Carlo block below, so a strategy that reached this gate without an MC artifact
-    # (e.g. a non-workflow api/system ->paper promotion) was never checked, and a
-    # handful of <10-trade strategies slipped through to paper. Enforce it here for
-    # every ->paper promotion, clamped to the editable safety_floors.min_trades floor
-    # (default 3) so a relaxed gauntlet.min_trades config cannot soften it below that
-    # operator-set rail. (The old immutable 30 is now a low, tunable "achievable paper"
-    # floor — entry to paper risks no real capital.)
-    door_min_trades = (
-        int(_coerce_float(gate.get("min_trades", floors["min_trades"]), floors["min_trades"]))
-        if strict_door
-        else int(door["min_trades"])
-    )
-    sample_min_trades = max(door_min_trades, floors["min_trades"])
-    sample_trades = _resolve_full_sample_trade_count(metrics)
-    if sample_trades is None:
-        return False, (
-            "Paper gate: strategy has no trade-count metric — cannot verify a "
-            "sufficient sample for capital allocation"
+    # These are the confirmation run's sanity checks. Read missing values as
+    # evidence gaps before scoring the battery or computing a new DSR stamp.
+    def unmeasured(label: str) -> GateRejection:
+        return GateRejection(
+            f"The confirmation backtest has no usable {label}. Verify coverage and re-run confirmation.",
+            reason_code="no_metrics_error",
         )
-    if int(sample_trades) < sample_min_trades:
-        return False, (
-            f"Paper gate reject: {int(sample_trades)} trades < {sample_min_trades} minimum "
-            f"(insufficient sample for capital allocation)"
+
+    door_min_trades = int(gate.get("min_trades", floors["min_trades"])) if strict_door else int(door["min_trades"])
+    sample_min_trades = max(1, door_min_trades, floors["min_trades"])
+    sample_trades = _resolve_full_sample_trade_count(metrics)
+    record_comparison("trades", "Full sample", sample_trades, "gte", sample_min_trades, "trades")
+    if sample_trades is None:
+        return False, unmeasured("trade count")
+    if sample_trades < sample_min_trades:
+        return False, GateRejection(
+            f"Paper gate: {int(sample_trades)} confirmation trades < {sample_min_trades} minimum. "
+            "Check coverage and test a longer window.",
+            reason_code="zero_trade" if sample_trades == 0 else "insufficient_trades",
         )
 
     min_return = float(gate.get("min_total_return_pct", 0.0))
-    max_dd_limit = float(gate.get("max_drawdown_pct", 0.30))
-    min_win_rate = float(gate.get("min_win_rate", 40.0))
-
-    has_total_return = target_metrics.get("total_return_pct") is not None or target_metrics.get("total_return") is not None
-    has_max_dd = target_metrics.get("max_drawdown_pct") is not None
-    has_win_rate = target_metrics.get("win_rate") is not None
-
-    if has_total_return:
-        total_return_pct = _to_percent_points(
-            target_metrics.get("total_return_pct", target_metrics.get("total_return", 0.0)), always_scale=True
+    total_return = _first_observation(target_metrics.get("total_return_pct"), target_metrics.get("total_return"))
+    total_return_pct = _to_percent_points(total_return, always_scale=True) if total_return is not None else None
+    record_comparison("return_pct", "Out-of-sample return", total_return_pct, "gte", min_return, "%")
+    if total_return_pct is None or not math.isfinite(total_return_pct):
+        return False, unmeasured("out-of-sample return")
+    if total_return_pct < min_return:
+        return False, GateRejection(
+            f"Gauntlet return too low: {total_return_pct:.2f}% (minimum {min_return:.2f}%)",
+            reason_code="return_reject",
         )
-        if total_return_pct < min_return:
-            return False, f"Gauntlet return too low: {total_return_pct:.2f}% (minimum {min_return:.2f}%)"
-    if has_max_dd:
-        max_dd = _to_ratio(target_metrics.get("max_drawdown_pct", 1.0), 1.0)
-        if max_dd > max_dd_limit:
-            return False, f"Gauntlet drawdown too high: {max_dd*100:.2f}% (maximum {max_dd_limit*100:.2f}%)"
-    # Win-rate is NOT a quality gate by default: momentum/breakout strategies win
-    # ~30-40% of the time and profit on payoff ratio, so a hard win-rate floor
-    # auto-rejects an entire (legitimate) strategy family. Profit factor / OOS edge
-    # is the right screen. Off by default; re-enableable via gauntlet_enforce_win_rate.
-    if has_win_rate and bool(gate.get("gauntlet_enforce_win_rate", False)):
-        win_rate_pct = _to_percent_points(target_metrics.get("win_rate", 0.0))
+
+    max_dd_limit = float(gate.get("max_drawdown_pct", 0.30))
+    drawdown = _first_observation(target_metrics.get("max_drawdown_pct"), target_metrics.get("max_drawdown"))
+    max_dd = _to_ratio(drawdown) if drawdown is not None and 0 <= drawdown <= 100 else None
+    record_comparison("drawdown_pct", "Out-of-sample drawdown", max_dd, "lte", max_dd_limit, "ratio")
+    if max_dd is None:
+        return False, unmeasured("out-of-sample drawdown")
+    if max_dd > max_dd_limit:
+        return False, GateRejection(
+            f"Gauntlet drawdown too high: {max_dd*100:.2f}% (maximum {max_dd_limit*100:.2f}%)",
+            reason_code="drawdown_reject",
+        )
+
+    if bool(gate.get("gauntlet_enforce_win_rate", False)):
+        min_win_rate = float(gate.get("min_win_rate", 40.0))
+        wr = _first_observation(target_metrics.get("win_rate"))
+        win_rate_pct = _to_percent_points(wr) if wr is not None and 0 <= wr <= 100 else None
+        record_comparison("win_rate", "Out-of-sample win rate", win_rate_pct, "gte", min_win_rate, "%")
+        if win_rate_pct is None:
+            return False, unmeasured("out-of-sample win rate")
         if win_rate_pct < min_win_rate:
-            return False, f"Gauntlet win rate too low: {win_rate_pct:.1f}% (minimum {min_win_rate:.1f}%)"
-
-    robustness = _resolve_robustness_points(metrics)
-
-    # If the config narrows hard requirements, score robustness from those
-    # required verdicts instead of letting optional/stale validation failures
-    # permanently depress old strategy rows.
-    if required_tests or robustness <= 0:
-        verdict_payloads_early, _overall_status_early = _extract_gauntlet_verdict_payloads(strategy_id, row, metrics)
-        scoring_payloads = verdict_payloads_early
-        if required_tests:
-            scoring_payloads = {
-                test_name: payload
-                for test_name, payload in verdict_payloads_early.items()
-                if test_name in required_tests
-            }
-        if scoring_payloads:
-            test_count = len(scoring_payloads)
-            passed_count = sum(
-                1 for v in scoring_payloads.values()
-                if isinstance(v, dict) and not _verdict_payload_failed(v)
+            return False, GateRejection(
+                f"Gauntlet win rate too low: {win_rate_pct:.1f}% (minimum {min_win_rate:.1f}%)",
+                reason_code="win_rate_reject",
             )
-            if test_count > 0:
-                required_robustness = round((passed_count / test_count) * 100.0, 1)
-                robustness = max(robustness, required_robustness)
-                log.info(
-                    "Computed robustness for %s from %s test results: %d/%d passed = %.1f/100",
-                    strategy_id,
-                    "required" if required_tests else "all",
-                    passed_count,
-                    test_count,
-                    required_robustness,
-                )
 
-    robustness_reason = _robustness_score_reason(robustness, gate, floors)
-    if robustness_reason:
-        if paper_door.enforced_at_paper(config, "robustness_score"):
-            return False, robustness_reason
-        recorded.append(robustness_reason)
+    min_oos_pf = (
+        float(gate.get("min_oos_profit_factor", DEFAULT_PIPELINE_CONFIG["gauntlet"]["min_oos_profit_factor"]))
+        if strict_door else float(door["min_oos_profit_factor"])
+    )
+    raw_pf = target_metrics.get("profit_factor", target_metrics.get("pf"))
+    oos_pf = None if isinstance(raw_pf, bool) else resolve_profit_factor(target_metrics)
+    record_comparison("oos_profit_factor", "Out-of-sample profit factor", oos_pf, "gte", min_oos_pf)
+    if oos_pf is None:
+        return False, unmeasured("out-of-sample profit factor")
+    if oos_pf < min_oos_pf:
+        return False, GateRejection(
+            f"S00552 REJECT: Gauntlet OOS Profit Factor {oos_pf:.2f} below {min_oos_pf:.2f} minimum",
+            reason_code="profit_factor_reject",
+        )
+    if not strict_door:
+        oos_sharpe = _first_observation(target_metrics.get("sharpe"), target_metrics.get("sharpe_ratio"))
+        min_oos_sharpe = float(door["min_oos_sharpe"])
+        record_comparison("oos_sharpe", "Out-of-sample Sharpe", oos_sharpe, "gt", min_oos_sharpe)
+        if oos_sharpe is None:
+            return False, unmeasured("out-of-sample Sharpe")
+        if oos_sharpe <= min_oos_sharpe:
+            return False, GateRejection(
+                f"S00552 REJECT: Gauntlet OOS Sharpe {oos_sharpe:.2f} not above {min_oos_sharpe:.2f}",
+                reason_code="sharpe_reject",
+            )
 
-    # === S00552 GAUNTLET: WFA and Monte Carlo enforcement ===
-    verdict_payloads, overall_status = _extract_gauntlet_verdict_payloads(strategy_id, row, metrics)
+    # One authoritative snapshot for scoring, thresholds and artifact readiness.
+    # A second fetch could see a rerun complete between checks and mix verdicts.
+    try:
+        verdict_payloads, _ = _extract_gauntlet_verdict_payloads(strategy_id, row, metrics)
+    except Exception:
+        log.warning("Could not read current Gauntlet results for %s", strategy_id, exc_info=True)
+        return False, GateRejection(
+            "Gauntlet evidence is unavailable. Retry once the result store is ready.", reason_code="missing_evidence",
+        )
 
     # P25-4: Load robustness thresholds early (needed for WFA pass-rate band below)
     rob_thresholds = config.get("robustness_thresholds", {})
@@ -5026,15 +5212,15 @@ def _evaluate_gauntlet_gate(strategy_id: str, config: dict, *, dry_run: bool = F
     if wfa_payload:
         wfa_reason = _wfa_consistency_reason(wfa_payload, wfa_thresholds, rob_thresholds, floors)
         if wfa_reason:
-            if paper_door.enforced_at_paper(config, "walk_forward"):
+            if isinstance(wfa_reason, GateRejection) or paper_door.enforced_at_paper(config, "walk_forward"):
                 return False, wfa_reason
             recorded.append(str(wfa_reason))
 
         # Baseline hurdle — blocks ->paper only when the operator set the paper mode
         # to enforce (default observe). Absent/insufficient measurements never block.
-        hurdle_reason = baseline_hurdle_gate_reason(wfa_payload, gate, stage="paper")
+        hurdle_reason = _baseline_hurdle_rejection(wfa_payload, gate, stage="paper")
         if hurdle_reason:
-            return False, GateRejection(hurdle_reason, reason_code="baseline_hurdle_reject")
+            return False, hurdle_reason
 
         # PAPER GATE IS LEAN: the OOS *consistency* check above (folds + fold pass
         # rate) is the paper-stage hard gate. The absolute-Sharpe / degradation /
@@ -5059,6 +5245,9 @@ def _evaluate_gauntlet_gate(strategy_id: str, config: dict, *, dry_run: bool = F
             else int(door["min_trades"]),
             floors["min_trades"],
         )  # F2 floor
+        if mc_trades is not None:
+            record_comparison("mc_trades", "Monte Carlo baseline", int(float(mc_trades or 0)),
+                              "gte", mc_min_trades, "trades")
         if mc_trades is not None and int(float(mc_trades or 0)) < mc_min_trades:
             return False, (
                 f"S00552 REJECT: Monte Carlo baseline has {int(float(mc_trades or 0))} trades, "
@@ -5067,6 +5256,25 @@ def _evaluate_gauntlet_gate(strategy_id: str, config: dict, *, dry_run: bool = F
         mc_dd_reject = _mc_dd_floor_reject(mc_payload, mc_dd_limit)
         if mc_dd_reject:
             return False, mc_dd_reject
+
+    incomplete = _battery_evidence_reason(verdict_payloads, required_tests)
+    if incomplete:
+        return False, incomplete
+    passed_count, robustness = _current_battery_score(verdict_payloads, required_tests)
+    screen_floor = float((config.get("quick_screen") or {}).get("min_robustness_score", 0) or 0)
+    if screen_floor > 0:
+        record_comparison("quick_screen_robustness", "Quick-screen robustness", robustness, "gte", screen_floor)
+        if robustness < screen_floor:
+            return False, GateRejection(
+                f"Robustness {robustness:.2f}/100 ({passed_count}/{len(required_tests)} tests passed) "
+                f"below quick-screen minimum {screen_floor:g} before paper.",
+                reason_code="robustness_reject",
+            )
+    robustness_reason = _robustness_score_reason(robustness, gate, floors)
+    if robustness_reason:
+        if paper_door.enforced_at_paper(config, "robustness_score"):
+            return False, GateRejection(robustness_reason, reason_code="robustness_reject")
+        recorded.append(robustness_reason)
 
     # Param jitter pass rate — the genuine overfitting probe (does the edge survive
     # parameter perturbation). A hard gate in the Strict paper door; recorded by the
@@ -5088,6 +5296,8 @@ def _evaluate_gauntlet_gate(strategy_id: str, config: dict, *, dry_run: bool = F
         cost_payload = verdict_payloads.get("cost_stress")
         if isinstance(cost_payload, dict) and not cost_payload.get("non_required_failure"):
             stressed = _coerce_optional_float(cost_payload.get("stressed_sharpe"))
+            if stressed is not None:
+                record_comparison("stressed_sharpe", "Cost-stressed Sharpe", stressed, "gt", 0)
             if stressed is not None and stressed <= 0:
                 return False, (
                     f"Cost stress REJECT: loses money under 2x fees and slippage "
@@ -5116,8 +5326,10 @@ def _evaluate_gauntlet_gate(strategy_id: str, config: dict, *, dry_run: bool = F
             _dsr_seen = compute_strategy_dsr(strategy_id, with_reason=True, dry_run=dry_run)
         except Exception:  # noqa: BLE001 — recorded only; absence never blocks here
             _dsr_seen = None
-        _dsr_value = _dsr_seen.get("dsr") if isinstance(_dsr_seen, dict) else None
+        _dsr_value = _dsr_measurement(_dsr_seen)
         _dsr_min = float(rob_thresholds.get("min_deflated_sharpe", 0.90))
+        record_comparison("deflated_sharpe", "Deflated Sharpe", _dsr_value, "gte", _dsr_min,
+                          criterion="deflated_sharpe")
         if _dsr_value is None:
             recorded.append("deflated Sharpe not computable")
         elif float(_dsr_value) < _dsr_min:
@@ -5134,9 +5346,11 @@ def _evaluate_gauntlet_gate(strategy_id: str, config: dict, *, dry_run: bool = F
             # strategies.deflated_sharpe on a read of any unlocked gauntlet
             # strategy even after the caller asked for a dry run.
             dsr_info = compute_strategy_dsr(strategy_id, with_reason=True, dry_run=dry_run)
-        except Exception as exc:
-            return False, f"DSR gate unavailable: {exc}"
-        dsr_val = dsr_info.get("dsr") if isinstance(dsr_info, dict) else None
+        except Exception:
+            dsr_info = {"reason": "DSR gate unavailable"}
+        dsr_val = _dsr_measurement(dsr_info)
+        min_dsr = float(rob_thresholds.get("min_deflated_sharpe", 0.90))
+        record_comparison("deflated_sharpe", "Deflated Sharpe", dsr_val, "gte", min_dsr)
         if dsr_val is None:
             # dsr-gate-fails-open (2026-07-25): this branch used to fall THROUGH — an
             # ENABLED gate silently passed whenever the DSR could not be computed,
@@ -5153,8 +5367,7 @@ def _evaluate_gauntlet_gate(strategy_id: str, config: dict, *, dry_run: bool = F
                 "per-trade returns are persisted, then re-evaluate",
                 reason_code="dsr_unavailable",
             )
-        min_dsr = float(rob_thresholds.get("min_deflated_sharpe", 0.90))
-        if float(dsr_val) < min_dsr:
+        if dsr_val < min_dsr:
             swarm_n = int(dsr_info.get("swarm_cluster_attempts") or 0)
             # "3 runs x N combos" — the deflation counts EVERY optimization run,
             # not just the newest (dsr-trials-only-latest-optimization).
@@ -5182,50 +5395,13 @@ def _evaluate_gauntlet_gate(strategy_id: str, config: dict, *, dry_run: bool = F
             from forven.gauntlet.deflated_sharpe import describe_dsr_scope
 
             scope_note = describe_dsr_scope(dsr_info)
-            return False, (
-                f"DSR REJECT: Deflated Sharpe {float(dsr_val):.2f} below {min_dsr:.2f} "
+            return False, GateRejection(
+                f"DSR REJECT: Deflated Sharpe {dsr_val:.2f} below {min_dsr:.2f} "
                 f"target (likely a selection artifact across {trials_note})"
-                + (f" [{scope_note}]" if scope_note else "")
+                + (f" [{scope_note}]" if scope_note else ""),
+                reason_code="sharpe_reject",
             )
 
-    # S00552: Profit Factor enforcement at gauntlet (in addition to quick_screen).
-    # M-15 (2026-06-09 audit): configurable via gauntlet.min_oos_profit_factor
-    # (default 1.05 preserves the previously-hardcoded floor).
-    min_oos_pf = (
-        _coerce_float(
-            gate.get("min_oos_profit_factor", DEFAULT_PIPELINE_CONFIG["gauntlet"]["min_oos_profit_factor"]),
-            DEFAULT_PIPELINE_CONFIG["gauntlet"]["min_oos_profit_factor"],
-        )
-        if strict_door
-        else float(door["min_oos_profit_factor"])
-    )
-    oos_pf = float(target_metrics.get("profit_factor", 0.0) or 0.0)
-    if oos_pf < min_oos_pf:
-        return False, f"S00552 REJECT: Gauntlet OOS Profit Factor {oos_pf:.2f} below {min_oos_pf:.2f} minimum"
-    if not strict_door:
-        # Research door: the confirmation's OOS slice must show a positive edge.
-        oos_sharpe = _coerce_optional_float(target_metrics.get("sharpe", target_metrics.get("sharpe_ratio")))
-        min_oos_sharpe = float(door["min_oos_sharpe"])
-        if oos_sharpe is not None and oos_sharpe <= min_oos_sharpe:
-            return False, (
-                f"S00552 REJECT: Gauntlet OOS Sharpe {oos_sharpe:.2f} not above {min_oos_sharpe:.2f}"
-            )
-
-    if not verdict_payloads:
-        verdict_payloads, overall_status = _extract_gauntlet_verdict_payloads(strategy_id, row, metrics)
-    available_tests = set(verdict_payloads)
-    if not available_tests:
-        missing = ", ".join(sorted(required_tests))
-        return False, GateRejection(
-            f"Gauntlet missing verdict evidence for required tests: {missing}",
-            reason_code="missing_evidence",
-        )
-    missing = sorted(required_tests.difference(available_tests))
-    if missing:
-        return False, GateRejection(
-            f"Gauntlet missing required verdict tests: {', '.join(missing)}",
-            reason_code="missing_evidence",
-        )
     failing = sorted(
         test_name
         for test_name in required_tests
@@ -5267,13 +5443,13 @@ def _evaluate_gauntlet_gate(strategy_id: str, config: dict, *, dry_run: bool = F
     # Multi-TF sweep
     result = _gate_check("gate_multi_tf_sweep_enabled", "gate_multi_tf_sweep_required",
                          _check_multi_tf_backtests, strategy_id,
-                         int(ps.get("gate_multi_tf_min_timeframes", 3)))
+                         positive_int(ps.get("gate_multi_tf_min_timeframes"), 3))
     if result:
         return result
 
     # Real artifact rows for all required tests
     result = _gate_check("gate_require_artifact_rows_enabled", "gate_require_artifact_rows_required",
-                         _check_artifact_rows_exist, strategy_id, sorted(required_tests), recorded_tests)
+                         _check_artifact_rows_exist, strategy_id, sorted(required_tests), recorded_tests, verdict_payloads)
     if result:
         return result
 

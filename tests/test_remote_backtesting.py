@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 
 
@@ -122,10 +123,14 @@ def test_remote_detail_unreachable_raises_503(forven_db):
     with patch("forven.api_core._is_remote_configured", return_value=True), \
          patch("forven.api_core._resolve_backtest_results_remote_api", return_value="http://dead-host:9050/api"), \
          patch("forven.api_core._fetch_remote_backtest_detail", return_value=None), \
-         patch("forven.api_core._is_remote_backtest_results_available", return_value=False):
+         patch("forven.api_core.httpx.get", side_effect=httpx.ConnectError("peer unreachable")) as probe:
         with pytest.raises(HTTPException) as exc_info:
             get_backtest_result("some-id")
         assert exc_info.value.status_code == 503
+
+    assert [call.args[0] for call in probe.call_args_list] == [
+        "http://dead-host:9050/health", "http://dead-host:9050/api/health",
+    ]
 
 
 # ---------------------------------------------------------------------------

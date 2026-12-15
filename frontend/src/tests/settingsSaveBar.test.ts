@@ -6,6 +6,11 @@ import { get } from 'svelte/store';
 vi.mock('../lib/settings/manifest', () => ({
 	SETTINGS_MANIFEST: [
 		{
+			id: 'hyperliquid.api_secret_key', label: 'API wallet private key',
+			default: '', type: 'secret', area: 'hyperliquid', subsection: 'hl-credentials',
+			backendSection: 'hyperliquid', backendPath: 'api_secret_key', description: '', usedBy: [],
+		},
+		{
 			id: 'risk.max_daily_loss',
 			label: 'Max daily loss',
 			default: 0,
@@ -71,7 +76,7 @@ vi.mock('$lib/api', () => ({
 }));
 
 import SettingsSaveBar from '../lib/components/settings/shell/SettingsSaveBar.svelte';
-import { dirtyFields, originalValues, clearDirty } from '../lib/settings/dirty';
+import { dirtyFields, originalValues, pendingValues, clearDirty, markField } from '../lib/settings/dirty';
 
 let target: HTMLElement;
 let instance: any;
@@ -96,6 +101,92 @@ async function flush(): Promise<void> {
 }
 
 describe('SettingsSaveBar', () => {
+	function startSave(values: Record<string, unknown>): void {
+		target = document.createElement('div');
+		document.body.appendChild(target);
+		instance = mount(SettingsSaveBar, { target, props: { currentValues: values } });
+	}
+
+	async function clickSave(): Promise<void> {
+		await flush();
+		[...target.querySelectorAll('button')].find((b) => b.textContent?.includes('Save all'))!.click();
+		await flush();
+	}
+
+	async function approve(): Promise<void> {
+		const phrase = target.querySelector('[data-testid="confirm-dialog-phrase"]') as HTMLInputElement;
+		phrase.value = 'LIVE';
+		phrase.dispatchEvent(new Event('input', { bubbles: true }));
+		await flush();
+		(target.querySelector('[data-testid="confirm-dialog-go"]') as HTMLButtonElement).click();
+		await flush();
+	}
+
+	it('preserves a newer edit of the same field even if the user typed the old original again', async () => {
+		let resolveSave!: () => void;
+		updateSettingsSectionMock.mockReturnValueOnce(new Promise<void>((resolve) => { resolveSave = resolve; }));
+		const id = 'risk.max_daily_loss';
+		originalValues.set({ [id]: 200 });
+		markField(id, 100);
+		startSave({ [id]: 100 });
+		await clickSave();
+		markField(id, 200);
+		resolveSave();
+		await flush();
+		expect(get(originalValues)[id]).toBe(100);
+		expect(get(pendingValues)[id]).toBe(200);
+		expect(get(dirtyFields).has(id)).toBe(true);
+	});
+
+	it('releases saved secrets from both browser stores', async () => {
+		const id = 'hyperliquid.api_secret_key';
+		markField(id, 'example-only');
+		startSave({ [id]: 'example-only' });
+		await clickSave();
+		expect(updateSettingsSectionMock).toHaveBeenCalledWith('hyperliquid', { api_secret_key: 'example-only' });
+		expect(get(originalValues)[id]).toBe('');
+		expect(get(pendingValues)).not.toHaveProperty([id]);
+	});
+
+	it('never applies a changed batch under a previous LIVE confirmation', async () => {
+		const mode = 'trading-mode.trading_mode';
+		markField(mode, 'live');
+		startSave({ [mode]: 'live' });
+		await clickSave();
+		markField('risk.max_daily_loss', 20);
+		await approve();
+		expect(updateSettingsSectionMock).not.toHaveBeenCalled();
+		expect(target.textContent).toContain('Review');
+	});
+
+	it('saves limits before sensitive switches and stops on a refused limit', async () => {
+		const mode = 'trading-mode.trading_mode';
+		const limit = 'risk.max_daily_loss';
+		markField(mode, 'live');
+		markField(limit, 80);
+		updateSettingsSectionMock.mockRejectedValueOnce(new Error('limit refused'));
+		startSave({ [mode]: 'live', [limit]: 80 });
+		await clickSave();
+		await approve();
+		expect(updateSettingsSectionMock.mock.calls).toEqual([['risk', { max_daily_loss: 80 }]]);
+		expect(get(dirtyFields)).toEqual(new Set([mode, limit]));
+		expect(target.textContent).toContain('limit refused');
+	});
+
+	it('clears only the successfully written fields after a partial save', async () => {
+		const budget = 'research.strategy_creation_daily_budget';
+		const limit = 'risk.max_daily_loss';
+		markField(limit, 80);
+		markField(budget, 30);
+		updateSettingsSectionMock.mockResolvedValueOnce({ status: 'ok' }).mockRejectedValueOnce(new Error('slow down'));
+		startSave({ [budget]: 30, [limit]: 80 });
+		await clickSave();
+		expect(get(originalValues)[limit]).toBe(80);
+		expect(get(dirtyFields)).toEqual(new Set([budget]));
+		expect(get(pendingValues)).toEqual({ [budget]: 30 });
+		expect(target.textContent).toContain('saved');
+	});
+
 	it('is hidden when no dirty fields', async () => {
 		target = document.createElement('div');
 		document.body.appendChild(target);

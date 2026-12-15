@@ -7,8 +7,10 @@ from typing import Any
 from fastapi import HTTPException
 
 from forven.api_domains import tasks as tasks_domain
+from forven.util import requested_stage
 from forven.db import (
     ApprovalTransitionConflict,
+    agent_task_is_retired,
     create_pending_task,
     create_task_container,
     get_approval,
@@ -216,6 +218,19 @@ def _augment_approval_rows(rows: list[dict[str, object]]) -> list[dict[str, obje
     for approval in rows:
         approval_id = int(approval["id"])
         item = dict(approval)
+        # Older recommendations offered a retired direct-to-live action.
+        # Update only that guidance on read. Preserve the original audit row.
+        if item.get("approval_type") == "strategy_live_graduation_recommendation":
+            from forven.live_graduation import RECOMMENDATION_NEXT_STEP
+
+            legacy = "Approving records intent ONLY — start it with Start probation (or the typed GO-LIVE flow)."
+            if isinstance(reason := item.get("reason"), str) and legacy in reason:
+                item["reason"] = reason.replace(legacy, RECOMMENDATION_NEXT_STEP)
+            payload = item.get("payload")
+            if isinstance(payload, dict) and payload.get("next_step") == (
+                "operator starts probation (or the typed GO-LIVE flow) with the proposed cap"
+            ):
+                item["payload"] = {**payload, "next_step": RECOMMENDATION_NEXT_STEP}
         linked_task = linked_tasks.get(approval_id)
         troubleshoot_task = troubleshoot_tasks.get(approval_id)
         item["linked_task"] = linked_task
@@ -331,23 +346,34 @@ def _recommended_mode(
     return "diagnosis"
 
 
+def _reviewed_strategy_target(approval: Mapping[str, object], *, action: str) -> tuple[str, str]:
+    """All recorded target fields must identify the same strategy and action."""
+    payload = _approval_payload(approval)
+    identifiers = {str(v).strip() for v in (approval.get("target_id"), payload.get("strategy_id")) if v}
+    targets = {requested_stage(str(t)) for t in (
+        approval.get("requested_status"), payload.get("recommended_target_stage"), payload.get("requested_status"),
+    ) if t}
+    if len(identifiers) != 1 or "" in identifiers or len(targets) != 1 or None in targets:
+        raise HTTPException(
+            status_code=400, detail=f"{action} request has missing or conflicting targets. Review a new request.",
+        )
+    return identifiers.pop(), str(targets.pop())
+
+
+def _require_applied_stage(transition: dict, target: str, *, action: str) -> None:
+    blocked = str(transition.get("blocked_reason") or "").strip()
+    if blocked or transition.get("approval_id") is not None or requested_stage(transition.get("to")) != target:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{action} blocked after approval: {blocked or 'No confirmed stage change. Refresh Approvals.'}",
+        )
+
+
 def _apply_dethrone_recommendation(
     approval: Mapping[str, object],
     body: ApprovalDecisionBody,
 ) -> dict[str, object]:
-    payload = _approval_payload(approval)
-    strategy_id = str(payload.get("strategy_id") or approval.get("target_id") or "").strip()
-    if not strategy_id:
-        raise HTTPException(status_code=400, detail="Dethrone recommendation missing strategy_id")
-
-    recommended_target = str(
-        payload.get("recommended_target_stage")
-        or payload.get("requested_status")
-        or approval.get("requested_status")
-        or ""
-    ).strip().lower()
-    if not recommended_target:
-        recommended_target = "gauntlet"
+    strategy_id, recommended_target = _reviewed_strategy_target(approval, action="Dethrone")
     # GO-LIVE-1: a dethrone only ever moves a strategy DOWN. This apply path runs
     # transition_stage with force=True off a stored payload, so a payload naming a
     # stage at-or-above the strategy's current one would bypass the promotion
@@ -362,7 +388,7 @@ def _apply_dethrone_recommendation(
                     "SELECT COALESCE(stage, status, '') AS stage FROM strategies WHERE id = ?",
                     (strategy_id,),
                 ).fetchone()
-            current_stage = str(row["stage"] if row else "").strip().lower()
+            current_stage = requested_stage(row["stage"]) if row else ""
         except Exception:
             current_stage = ""
         if _stage_rank[recommended_target] >= _stage_rank.get(current_stage, -1):
@@ -388,10 +414,7 @@ def _apply_dethrone_recommendation(
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Failed to apply dethrone recommendation: {exc}") from exc
 
-    blocked_reason = str(transition.get("blocked_reason") or "").strip()
-    if blocked_reason:
-        raise HTTPException(status_code=400, detail=f"Dethrone transition blocked: {blocked_reason}")
-
+    _require_applied_stage(transition, recommended_target, action="Dethrone")
     clear_dethrone_cooldown(strategy_id)
     return {
         "strategy_id": strategy_id,
@@ -404,42 +427,19 @@ def _apply_promotion_approval(
     approval: Mapping[str, object],
     body: ApprovalDecisionBody,
 ) -> dict[str, object]:
-    """Apply an approved gauntlet→paper or paper→live_graduated promotion.
-
-    The operator's explicit approval bypasses only the promotion-approval gate
-    that fired originally. Fitness, WIP caps, phantom-container checks, and
-    overfitting guardrails still run.
-    """
+    """Review only the requested promotion. Direct live requests remain blocked."""
     payload = _approval_payload(approval)
-    strategy_id = str(payload.get("strategy_id") or approval.get("target_id") or "").strip()
-    if not strategy_id:
-        raise HTTPException(status_code=400, detail="Promotion approval missing strategy_id")
-
-    recommended_target = str(
-        payload.get("recommended_target_stage")
-        or payload.get("requested_status")
-        or approval.get("requested_status")
-        or ""
-    ).strip().lower()
-    if not recommended_target:
-        raise HTTPException(status_code=400, detail="Promotion approval missing target stage")
-
-    # GO-LIVE-1: approving a promotion INTO live is never a bare click. The
-    # operator must type the confirmation phrase and set the strategy's initial
-    # per-asset notional ceiling; the ceiling is persisted BEFORE the transition
-    # so the strategy is never live-without-a-ceiling (a ceiling on a strategy
-    # that fails to promote is inert — it only binds live opens).
+    strategy_id, recommended_target = _reviewed_strategy_target(approval, action="Promotion")
+    if recommended_target not in {"paper", "live_graduated"}:
+        raise HTTPException(status_code=400, detail="This promotion target is no longer supported. Request a new review.")
     if recommended_target == "live_graduated":
-        from forven.exchange.risk import set_live_notional_ceiling, validate_go_live_confirmation
+        # Validate legacy confirmation fields for compatibility. Never change
+        # a live cap before a decision, including a refusal or stale request.
+        from forven.exchange.risk import validate_go_live_confirmation
 
         go_live_error = validate_go_live_confirmation(body.confirm, body.live_notional_ceiling_usd)
         if go_live_error:
             raise HTTPException(status_code=400, detail=go_live_error)
-        set_live_notional_ceiling(
-            strategy_id,
-            float(body.live_notional_ceiling_usd),
-            actor=body.actor or "ui",
-        )
 
     reason = body.reason or f"Operator approved promotion (approval #{approval['id']})"
     try:
@@ -452,18 +452,14 @@ def _apply_promotion_approval(
             actor="ui",
             force=False,
             skip_approval_gate=True,
+            evidence={"promotion_approval": {"id": approval["id"], "payload": payload}},
         )
     except Exception as exc:
         raise HTTPException(
             status_code=400, detail=f"Failed to apply promotion: {exc}"
         ) from exc
 
-    blocked_reason = str(transition.get("blocked_reason") or "").strip()
-    if blocked_reason:
-        raise HTTPException(
-            status_code=400, detail=f"Promotion blocked after approval: {blocked_reason}"
-        )
-
+    _require_applied_stage(transition, recommended_target, action="Promotion")
     return {
         "strategy_id": strategy_id,
         "target_stage": recommended_target,
@@ -854,6 +850,45 @@ def post_troubleshoot_approval(
     }
 
 
+def _refuse_retired_action(approval: Mapping[str, object]) -> None:
+    """An old review cannot resume an execution task or grant live authority."""
+    from forven.roster import LEGACY_REVIEW_STAGES
+
+    kind = str(approval.get("approval_type") or "").strip().lower()
+    payload = _approval_payload(approval)
+    targets = (approval.get("requested_status"), payload.get("requested_status"), payload.get("recommended_target_stage"))
+    if kind == "deploy_strategy" or (
+        kind in {_PROMOTION_APPROVAL_TYPE, _DETHRONE_APPROVAL_TYPE}
+        and any(str(target or "").strip().lower() in LEGACY_REVIEW_STAGES for target in targets)
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="This deployment request is retired. Deny it and review current validation on the strategy page.",
+        )
+
+    # Use exactly the value SQLite receives on apply. A numeric string such
+    # as "1.0" resolves to task 1 even though int("1.0") would fail.
+    task_id = payload.get("task_id")
+    display_id = str(payload.get("task_display_id") or "").strip()
+    if task_id is not None or display_id:
+        if task_id is not None and (
+            not isinstance(task_id, (str, int, float))
+            or isinstance(task_id, bool)
+            or isinstance(task_id, int) and not (0 < task_id < 2**63)
+        ):
+            raise HTTPException(409, "Invalid task reference. Refresh Approvals and review the original task.")
+        with get_db() as conn:
+            if task_id is not None:
+                task = conn.execute("SELECT agent_id,type FROM agent_tasks WHERE id=?", (task_id,)).fetchone()
+            else:
+                task = conn.execute("SELECT agent_id,type FROM agent_tasks WHERE display_id=?", (display_id,)).fetchone()
+            if task and agent_task_is_retired(conn, task["agent_id"], task["type"]):
+                raise HTTPException(
+                    status_code=409,
+                    detail="This agent task is retired. Deny the request and check Live Trades for unresolved orders.",
+                )
+
+
 def _promotion_targets_live(approval: Mapping[str, object]) -> bool:
     payload = _approval_payload(approval)
     target = str(
@@ -862,7 +897,24 @@ def _promotion_targets_live(approval: Mapping[str, object]) -> bool:
         or approval.get("requested_status")
         or ""
     ).strip().lower()
-    return target == "live_graduated"
+    return requested_stage(target) == "live_graduated"
+
+
+def _update_open_request(approval_id: int, **changes: Any) -> dict | None:
+    """A stale browser or an overdue scheduler must never authorize a decision."""
+    try:
+        return update_approval(
+            approval_id,
+            expected_current_status=("pending", "pending_approval", "in_progress"),
+            require_unexpired=True,
+            **changes,
+        )
+    except ApprovalTransitionConflict as exc:
+        expire_overdue_approvals(approval_id)
+        raise HTTPException(
+            status_code=409,
+            detail=f"Request #{approval_id} changed or expired. Refresh decisions and review the current request.",
+        ) from exc
 
 
 def post_approve_approval(approval_id: int, body: ApprovalDecisionBody) -> dict[str, object]:
@@ -877,6 +929,7 @@ def post_approve_approval(approval_id: int, body: ApprovalDecisionBody) -> dict[
     approval = get_approval(approval_id)
     if not approval:
         raise HTTPException(status_code=404, detail=f"Approval {approval_id} not found")
+    _refuse_retired_action(approval)
     approval_type = str(approval.get("approval_type") or "").strip().lower()
     previous_status = str(approval.get("status") or "pending_approval")
 
@@ -888,18 +941,14 @@ def post_approve_approval(approval_id: int, body: ApprovalDecisionBody) -> dict[
         if go_live_error:
             raise HTTPException(status_code=400, detail=go_live_error)
 
-    try:
-        updated = update_approval(
-            approval_id,
-            status="approved",
-            actor=body.actor or "operator",
-            decision="approved",
-            feedback=body.feedback,
-            reason=body.reason,
-            expected_current_status=("pending", "pending_approval", "in_progress"),
-        )
-    except ApprovalTransitionConflict as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    updated = _update_open_request(
+        approval_id,
+        status="approved",
+        actor=body.actor or "operator",
+        decision="approved",
+        feedback=body.feedback,
+        reason=body.reason,
+    )
 
     try:
         return _apply_approved_decision(approval_id, approval, approval_type, body, updated)
@@ -1042,18 +1091,14 @@ def post_deny_approval(approval_id: int, body: ApprovalDecisionBody) -> dict[str
         raise HTTPException(status_code=404, detail=f"Approval {approval_id} not found")
     approval_type = str(approval.get("approval_type") or "").strip().lower()
 
-    try:
-        updated = update_approval(
-            approval_id,
-            status="denied",
-            actor=body.actor or "operator",
-            decision="denied",
-            feedback=body.feedback,
-            reason=body.reason,
-            expected_current_status=("pending", "pending_approval", "in_progress"),
-        )
-    except ApprovalTransitionConflict as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    updated = _update_open_request(
+        approval_id,
+        status="denied",
+        actor=body.actor or "operator",
+        decision="denied",
+        feedback=body.feedback,
+        reason=body.reason,
+    )
 
     if approval_type == _DETHRONE_APPROVAL_TYPE:
         payload = _approval_payload(approval)
@@ -1126,7 +1171,7 @@ def post_revise_approval(approval_id: int, body: ApprovalDecisionBody) -> dict[s
     if not approval:
         raise HTTPException(status_code=404, detail=f"Approval {approval_id} not found")
 
-    updated = update_approval(
+    updated = _update_open_request(
         approval_id,
         status="revised",
         actor=body.actor or "operator",
@@ -1148,7 +1193,7 @@ def post_handoff_approval(approval_id: int, body: ApprovalHandoffBody) -> dict[s
     if not approval:
         raise HTTPException(status_code=404, detail=f"Approval {approval_id} not found")
 
-    updated = update_approval(
+    updated = _update_open_request(
         approval_id,
         owner=body.to_owner,
         reason=body.reason,
@@ -1171,8 +1216,17 @@ def post_user_complete_approval(approval_id: int, body: ApprovalDecisionBody) ->
     approval = get_approval(approval_id)
     if not approval:
         raise HTTPException(status_code=404, detail=f"Approval {approval_id} not found")
+    _refuse_retired_action(approval)
 
-    updated = update_approval(
+    if str(approval.get("approval_type") or "").strip().lower() in {
+        _PROMOTION_APPROVAL_TYPE, _DETHRONE_APPROVAL_TYPE, _SKILL_UPDATE_APPROVAL_TYPE
+    }:
+        raise HTTPException(
+            status_code=409,
+            detail="This request requires a decision. Open Agents and approve or deny it there.",
+        )
+
+    updated = _update_open_request(
         approval_id,
         status="approved",
         actor=body.actor or "user",
@@ -1241,7 +1295,7 @@ def post_user_complete_approval(approval_id: int, body: ApprovalDecisionBody) ->
     }
 
 
-def expire_overdue_approvals() -> int:
+def expire_overdue_approvals(approval_id: int | None = None) -> int:
     """Mark approvals past ``expires_at`` as ``status='expired'``.
 
     Phase 5 / P5-T07: called from the scheduler sweep so a stale pending
@@ -1257,7 +1311,9 @@ def expire_overdue_approvals() -> int:
                 "WHERE status = 'pending_approval' "
                 "AND expires_at IS NOT NULL "
                 "AND expires_at <> '' "
-                "AND expires_at < strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now')"
+                "AND julianday(expires_at) <= julianday('now') "
+                "AND (? IS NULL OR id = ?)",
+                (approval_id, approval_id),
             )
             return cur.rowcount or 0
     except Exception:

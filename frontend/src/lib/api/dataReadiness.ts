@@ -6,24 +6,14 @@ import type {
 	DataStream,
 	DownloadRequestItem,
 	ReadinessReport,
+	ReadinessRequest,
 	ReadinessRequirement,
 	SeriesFingerprint,
 	VenueDivergence,
 } from './dataManagerTypes';
 
 /** POST /api/data/readiness body: the data contract of a strategy being written. */
-export interface ReadinessQuery {
-	symbol: string;
-	timeframe: string;
-	/** Feeds the strategy reads beyond candles. */
-	streams?: DataStream[];
-	/** Research window in days (the pipeline's quick-screen window when omitted). */
-	history_days?: number;
-	/** A registered strategy type: its class decides the feeds and warmup. */
-	strategy_type?: string;
-	/** Strategy source, scanned server-side for the feed columns it reads (never run). */
-	code?: string;
-}
+export type ReadinessQuery = ReadinessRequest;
 
 const seg = (value: string) => encodeURIComponent(value);
 

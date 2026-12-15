@@ -20,6 +20,8 @@ class ReadinessRequest(BaseModel):
     timeframe: str
     streams: list[str] | None = None
     history_days: int | None = Field(default=None, ge=1, le=36500)
+    start_date: str | None = Field(default=None, max_length=10)
+    end_date: str | None = Field(default=None, max_length=10)
     strategy_type: str | None = None
     # Strategy source, scanned as text for the feed columns it reads (never run).
     code: str | None = Field(default=None, max_length=500_000)
@@ -41,6 +43,8 @@ def post_readiness(body: ReadinessRequest) -> dict[str, Any]:
             body.timeframe,
             streams=body.streams,
             history_days=body.history_days,
+            start_date=body.start_date,
+            end_date=body.end_date,
             strategy_type=body.strategy_type,
             code=body.code,
         )

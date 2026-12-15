@@ -135,3 +135,78 @@ def test_engine_ratios_match_history_display_sort_and_verdict(forven_db, monkeyp
     assert [row["id"] for row in backtest_history(search="weak")["items"]] == ["whole"]
     original = next(item for item in core.get_backtest_results(remote_skip=True) if item["id"] == "whole")
     assert original["total_return"] == 1.25
+
+
+def test_searched_verdict_and_sort_match_displayed_measurements(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(core, "_fetch_remote_backtest_summaries", lambda **kwargs: [])
+    monkeypatch.setattr(core, "_is_remote_configured", lambda: False)
+    with core.get_db() as conn:
+        conn.execute("""INSERT INTO strategies
+            (id, name, type, symbol, timeframe, params, status, created_at, updated_at)
+            VALUES ('S00147','Sample','rsi_momentum','SOL/USDT','1h','{}','gauntlet','2026-01-01','2026-01-01')""")
+        good = {"total_trades": 40, "sharpe": 2, "profit_factor": 2}
+        rows = {
+            "a": {**good, "total_trades": 0, "trades": 40},
+            "b": {**good, "sharpe": 0, "sharpe_ratio": 2},
+            "c": {**good, "profit_factor": 0, "pf": 2},
+            "d": {**good, "verdict": "", "wfa_verdict": "Custom 123"},
+            "e": {**good, "verdict": "   ", "sharpe": "1.20"},
+            "f": {**good, "sharpe": True, "sharpe_ratio": 2},
+        }
+        conn.executemany("""INSERT INTO backtest_results
+            (result_id,strategy_id,result_type,symbol,timeframe,start_date,end_date,metrics_json,config_json,created_at)
+            VALUES (?,'S00147','backtest','SOL/USDT','1h','2024-01-01','2025-01-01',?,?,'2026-01-01')""",
+            [(key, json.dumps(value), json.dumps({"strategy_name": "Mixed"})) for key, value in rows.items()])
+
+    items = backtest_history(sort="sharpe", direction="desc")["items"]
+    for label, expected in (("Insufficient Data", ["a"]), ("Weak", ["b", "c", "f"]),
+                            ("Custom 123", ["d"]), ("Promising", ["e"])):
+        assert sorted(item["id"] for item in items if item["verdict"] == label) == expected
+        assert sorted(item["id"] for item in backtest_history(search=label)["items"]) == expected
+    assert items[-1]["id"] == "f" and items[-1]["sharpe_ratio"] is None
+    assert [item["id"] for item in backtest_history(search="backtest promising")["items"]] == ["e"]
+
+
+def test_loss_free_profit_factors_match_across_detail_history_search_and_sort(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(core, "_fetch_remote_backtest_summaries", lambda **kwargs: [])
+    monkeypatch.setattr(core, "_is_remote_configured", lambda: False)
+    rows = {
+        "legacy": {"profit_factor": float("inf")},
+        "alias": {"pf": float("inf")},
+        "marked": {"profit_factor": None, "profit_factor_is_infinite": True},
+        "finite": {"profit_factor": 0.8, "profit_factor_is_infinite": "false"},
+        "invalid": {"profit_factor": float("-inf")},
+        "missing": {"profit_factor": None},
+    }
+    with core.get_db() as conn:
+        conn.execute("""INSERT INTO strategies
+            (id, name, type, symbol, timeframe, params, status, created_at, updated_at)
+            VALUES ('S00147','Sample','rsi_momentum','SOL/USDT','1h','{}','gauntlet','2026-01-01','2026-01-01')""")
+        conn.executemany("""INSERT INTO backtest_results
+            (result_id,strategy_id,result_type,symbol,timeframe,start_date,end_date,metrics_json,config_json,created_at)
+            VALUES (?,'S00147','backtest','SOL/USDT','1h','2024-01-01','2025-01-01',?,'{}','2026-01-01')""",
+            [(key, json.dumps({"total_trades": 40, "sharpe": 2, **values})) for key, values in rows.items()])
+
+    loss_free = {"legacy", "alias", "marked"}
+    items = backtest_history(sort="profit_factor", direction="desc")["items"]
+    assert {row["id"] for row in items[:3]} == loss_free
+    assert items[3]["id"] == "finite"
+    assert {row["id"] for row in backtest_history(search="promising")["items"]} == loss_free
+    assert {row["id"] for row in backtest_history(search="weak")["items"]} == set(rows) - loss_free
+    for row in items:
+        key = row["id"]
+        metrics = core.get_backtest_result(key, remote_skip=True)["metrics"]
+        for payload in [metrics, row]:
+            assert payload.get("profit_factor_is_infinite", False) is (key in loss_free)
+            assert payload["profit_factor"] == (0.8 if key == "finite" else None)
+            assert payload["total_trades"] == 40
+            json.dumps(payload, allow_nan=False)
+    # Reformatting a legacy measurement is read-only.
+    with core.get_db() as conn:
+        assert "Infinity" in conn.execute(
+            "SELECT metrics_json FROM backtest_results WHERE result_id = 'legacy'"
+        ).fetchone()[0]

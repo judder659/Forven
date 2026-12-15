@@ -31,6 +31,9 @@ import logging
 import math
 import sqlite3
 
+from forven.bot_factory.performance import finite_metric
+from forven.position_caps import PositionCapsUnavailable
+
 logger = logging.getLogger(__name__)
 
 # Hyperliquid rejects perp orders below ~$10 notional. Block a doomed order
@@ -55,6 +58,18 @@ def _sl_tp_prices(
     return stop, target
 
 
+def live_ceiling(bot_id: str) -> float | None:
+    """Bots require a recorded positive limit, including after a restart."""
+    from forven.exchange.risk import get_live_notional_ceilings
+
+    try:
+        record = get_live_notional_ceilings().get(f"bot:{bot_id}")
+    except PositionCapsUnavailable:
+        return None
+    value = finite_metric(record.get("ceiling_usd")) if isinstance(record, dict) else None
+    return value if value and value > 0 else None
+
+
 def open_live(
     bot_config: dict,
     *,
@@ -63,6 +78,7 @@ def open_live(
     qty: float,
     ref_price: float,
     reasoning: str | None = None,
+    size_pct: float = 100.0,
 ) -> tuple[dict | None, str]:
     """Open a REAL position for a bot through the full live gate stack.
 
@@ -71,17 +87,20 @@ def open_live(
     the runner's in-memory shape (trade_id / ticker / direction / qty /
     entry_price / stop_loss_price / take_profit_price).
     """
-    from forven.db import execute_bot_trade, get_db
+    from forven.bot_factory.live_gate import supports_live_execution
+    from forven.db import execute_bot_trade, get_open_bot_positions
+    from forven.trade_state import confirm_live_entry
     from forven.exchange import books
     from forven.exchange.risk import (
         can_open,
         check_live_portfolio_budget,
         check_live_strategy_ceiling,
-        get_live_notional_ceilings,
         register,
     )
     from forven.scanner import (
+        LiveOpenRefused,
         _book_account_equity,
+        _check_order_simulation_scope,
         _execute_direct,
         _get_real_account_equity,
         _opposite_book_would_cross,
@@ -91,31 +110,54 @@ def open_live(
     bot_id = str(bot_config.get("id") or "")
     sid = f"bot:{bot_id}"
     coin = pair_to_coin(ticker)
-    direction = "short" if str(direction or "").strip().lower() == "short" else "long"
-    try:
-        qty = float(qty)
-        ref_price = float(ref_price)
-    except (TypeError, ValueError):
+    direction = str(direction or "").strip().lower()
+    qty, ref_price = finite_metric(qty), finite_metric(ref_price)
+    if not coin or not qty or qty <= 0 or not ref_price or ref_price <= 0:
         return None, "blocked: unpriceable order (bad qty/price)"
-    if not coin or qty <= 0 or ref_price <= 0:
-        return None, "blocked: unpriceable order (bad qty/price)"
+    requested_pct = finite_metric(size_pct)
+    if requested_pct is None or not 1 <= requested_pct <= 100:
+        return None, "blocked: choose between 1% and 100% of the allowed position"
+    if direction not in {"long", "short"}:
+        return None, "blocked: choose a long or short direction"
 
-    # A live order must carry a protective stop — _execute_direct and
-    # market_order both refuse without one, so fail early with a clear reason.
-    sl_pct = bot_config.get("stop_loss_pct")
-    if sl_pct is None:
-        return None, "blocked: live open requires stop_loss_pct (protective stop)"
-    stop, target = _sl_tp_prices(ref_price, direction, sl_pct, bot_config.get("take_profit_pct"))
+    sl_pct = finite_metric(bot_config.get("stop_loss_pct"))
+    if not sl_pct or not 0 < sl_pct < 100:
+        return None, "blocked: live open requires stop_loss_pct above 0 and below 100"
+    tp_pct = finite_metric(bot_config.get("take_profit_pct"))
+    if bot_config.get("take_profit_pct") is not None and (tp_pct is None or tp_pct <= 0):
+        return None, "blocked: invalid take-profit percentage. Review the bot settings."
+    stop, target = _sl_tp_prices(ref_price, direction, sl_pct, tp_pct)
+    if (not stop or not math.isfinite(stop) or stop <= 0
+            or not (stop < ref_price if direction == "long" else stop > ref_price)):
+        return None, "blocked: the protective stop rounds to an invalid price. Review stop_loss_pct."
+    if target is not None and (not math.isfinite(target) or target <= 0
+                               or not (target > ref_price if direction == "long" else target < ref_price)):
+        return None, "blocked: the target rounds to an invalid price. Review take_profit_pct."
 
     # GO-LIVE-1, bot flavor: unlike strategies (where a missing ceiling falls
     # back to the account-wide budget), a bot with no recorded ceiling is
     # BLOCKED — the ceiling is set at arming and is the operator's explicit
     # per-order bound on what this LLM-driven bot may put on.
     try:
-        if not get_live_notional_ceilings().get(sid):
+        if not live_ceiling(bot_id):
             return None, "blocked: no go-live notional ceiling recorded for this bot"
     except Exception as exc:
         return None, f"blocked: cannot verify go-live ceiling ({exc})"
+
+    if not supports_live_execution(bot_config):
+        return None, "blocked: this bot type runs on paper only"
+    if str(bot_config.get("execution_mode") or "paper").strip().lower() != "live":
+        return None, "blocked: this bot is not armed for live orders"
+    try:
+        _check_order_simulation_scope(sid)
+    except LiveOpenRefused as exc:
+        return None, f"blocked: {exc}"
+    positions = get_open_bot_positions(bot_id)
+    if any(p.get("pending_open_reconcile") for p in positions):
+        return None, "blocked: wait for the previous live entry to reconcile before opening another position"
+    slots = finite_metric(bot_config.get("max_concurrent_positions", 5))
+    if not slots or not slots.is_integer() or not 1 <= slots <= 100 or len(positions) >= slots:
+        return None, "blocked: no open position slots. Check the bot's position limit."
 
     # WALLET ROUTING. A bot armed with a dedicated named wallet sends EVERY
     # live order there (capital isolation from the strategy pipeline): both
@@ -139,7 +181,7 @@ def open_live(
         open_book = wallet_label
         # A dedicated wallet must budget against ITS OWN funded balance —
         # never the master's. Unreadable balance = no order.
-        wallet_equity = _book_account_equity(wallet_addr)
+        wallet_equity = finite_metric(_book_account_equity(wallet_addr))
         if not wallet_equity or wallet_equity <= 0:
             return None, (
                 f"blocked: wallet {wallet_label!r} balance unavailable or zero — "
@@ -151,7 +193,7 @@ def open_live(
         try:
             books_on = books.books_enabled()
         except Exception:
-            books_on = False
+            return None, "blocked: cannot verify account routing. Check the live wallet settings."
         if books_on:
             open_book, skip_reason = books.resolve_open_book(direction)
             if open_book is None:
@@ -172,7 +214,7 @@ def open_live(
 
     # REGIME-GATE-1 (bot live lane): same direction×regime gate as the strategy
     # pipeline's kernel live path — bots must not sidestep it. Observe mode
-    # shadow-logs and falls through; a gate error must not wedge the bot loop.
+    # shadow-logs and falls through. A failed check blocks this open only.
     try:
         from forven.regime import check_direction_regime_gate
 
@@ -180,47 +222,51 @@ def open_live(
             sid, coin, direction, ref_price=ref_price, execution_type="live",
         )
     except Exception:
-        rg_ok, rg_why = True, ""
+        return None, "blocked: regime gate unavailable. Check Diagnostics before retrying."
     if not rg_ok:
         return None, f"blocked: {rg_why}"
 
-    equity = _get_real_account_equity()
+    equity = finite_metric(_get_real_account_equity())
     if not equity or equity <= 0:
         return None, "blocked: real account equity unavailable (fail closed)"
 
-    # LIVE SIZING (LIVE-SIZE-1). The incoming qty was auto-sized off the bot's
-    # PAPER capital_allocation — meaningless for a real order. A live position
-    # must size off the REAL balance of the wallet it routes to, capped by the
-    # operator's configured capital_allocation (so a large wallet isn't fully
-    # deployed by a bot set up for a small allocation). Without this, a bot with
-    # $100k paper capital tries to place $10k orders on a $13 wallet and every
-    # open is auto-refused by the per-trade risk cap.
+    # Apply the decision's requested fraction to the real wallet budget.
+    # The paper-sized quantity remains an upper bound even if that wallet
+    # could fund a larger order.
     sizing_equity = wallet_equity if wallet_label else equity
-    try:
-        cap = float(bot_config.get("capital_allocation") or 0)
-    except (TypeError, ValueError):
-        cap = 0.0
-    if cap > 0:
-        sizing_equity = min(sizing_equity, cap)
-    try:
-        max_pct = float(bot_config.get("max_position_pct") or 10) / 100.0
-    except (TypeError, ValueError):
-        max_pct = 0.10
+    cap = finite_metric(bot_config.get("capital_allocation"))
+    percent = finite_metric(bot_config.get("max_position_pct"))
+    if not cap or cap <= 0 or not percent or not 0 < percent <= 100:
+        return None, "blocked: review the bot's capital allocation and position limit before retrying"
+    sizing_equity = min(sizing_equity, cap)
+    max_pct = (percent / 100.0) * (requested_pct / 100.0)
     # FLOOR (not round) the size so notional never EXCEEDS the target fraction.
     # At max_position=100% the target equals the book-budget cap (100% of the
     # wallet's own equity); a rounded-up qty lands a hair over and the budget
     # gate refuses the open ("adding $20 would exceed 100% of $20"). Flooring
     # keeps it just under the cap.
-    qty = math.floor((sizing_equity * max_pct) / ref_price * 1e6) / 1e6
+    max_qty = sizing_equity * max_pct / ref_price
+    units = min(qty, max_qty) * 1e6
+    if not math.isfinite(units) or not math.isfinite(max_qty):
+        return None, "blocked: the calculated size is not finite. Check price and allocation."
+    requested_qty = qty
+    qty = math.floor(units) / 1e6
+    if qty > min(requested_qty, max_qty):
+        qty = (math.floor(units) - 1) / 1e6
     add_notional = qty * ref_price
     # Hyperliquid rejects sub-minimum orders; block early with a fundable reason
     # rather than sending a doomed order that just marks a FAILED trade row.
     if qty <= 0 or add_notional < _MIN_LIVE_ORDER_NOTIONAL_USD:
+        if requested_qty < max_qty:
+            return None, (
+                f"blocked: requested size is below the ${_MIN_LIVE_ORDER_NOTIONAL_USD:.0f} "
+                "exchange minimum. Review the order size."
+            )
         return None, (
             f"blocked: wallet equity ${sizing_equity:,.2f} is too small — a "
             f"{max_pct * 100:.0f}% position is only ${add_notional:,.2f} notional, "
             f"below the ${_MIN_LIVE_ORDER_NOTIONAL_USD:.0f} exchange minimum. "
-            "Fund the wallet or raise max position size."
+            "Review the wallet balance and requested position size."
         )
     add_risk = abs(ref_price - float(stop)) * qty
     book_equity = wallet_equity
@@ -230,6 +276,9 @@ def open_live(
             book_equity = _book_account_equity(addr) if addr else None
         except Exception:
             book_equity = None
+        book_equity = finite_metric(book_equity)
+        if not book_equity or book_equity <= 0:
+            return None, "blocked: cannot verify the balance of the selected direction book"
     pb_ok, pb_why = check_live_portfolio_budget(
         coin,
         direction,
@@ -245,6 +294,12 @@ def open_live(
     if not cl_ok:
         return None, f"blocked: {cl_why}"
 
+    # The shared strategy helper supports legacy strategies without a
+    # ceiling. A bot must still have its own limit at the point of admission.
+    limit = live_ceiling(bot_id)
+    if not limit or add_notional > limit:
+        return None, "blocked: the bot's live ceiling is missing or exceeded. Review GO LIVE settings."
+
     risk_pct = min(add_risk / equity, 1.0)
     try:
         trade_id = execute_bot_trade(
@@ -258,6 +313,7 @@ def open_live(
             take_profit_price=target,
             reasoning=reasoning,
             execution_type="live",
+            pending_live_entry=True,
             book=open_book,
             risk_pct=risk_pct,
             leverage=1.0,
@@ -265,34 +321,36 @@ def open_live(
         )
     except sqlite3.IntegrityError:
         return None, f"blocked: an OPEN {coin} {direction} already exists for this bot"
+    except ValueError as exc:
+        return None, f"blocked: {exc}"
     try:
         register(
             trade_id, coin, direction, sid, risk_pct, ref_price,
             execution_type="live", book=open_book,
         )
     except Exception:
-        pass
+        # No submission has happened. It is safe to retire this empty intent.
+        reason = "risk registration failed. Check Diagnostics before retrying."
+        _report_execution_failure(sid, "open", trade_id, reason)
+        return None, f"blocked: {reason}"
 
-    # LIVE-1: a failed real open must not leave a phantom OPEN holding a risk
-    # slot — _report_execution_failure marks it FAILED and frees the slot.
     try:
         _execute_direct(
             "open", trade_id, sid, coin, direction, qty, ref_price,
             stop_loss=stop, take_profit=target, leverage=1.0,
         )
-    except Exception as exc:
-        logger.error("Bot %s live open failed for %s trade=%s: %s", bot_id, coin, trade_id, exc)
+    except LiveOpenRefused as exc:
         _report_execution_failure(sid, "open", trade_id, str(exc))
-        return None, f"live open FAILED — {exc}"
+        return None, f"blocked: {exc}"
+    except Exception as exc:
+        # A transport error can occur after execution. Keep the intent and
+        # its risk reservation until an exchange-authoritative check.
+        logger.error("Bot %s live entry %s needs reconciliation (%s)", bot_id, trade_id, type(exc).__name__)
 
-    # _execute_direct persisted the real fill (avgPx / filled size) onto the row.
-    with get_db() as conn:
-        row = conn.execute(
-            "SELECT fill_entry_price, entry_price, size FROM trades WHERE id = ?",
-            (trade_id,),
-        ).fetchone()
-    fill_price = float((row["fill_entry_price"] if row else None) or (row["entry_price"] if row else None) or ref_price)
-    filled_qty = float((row["size"] if row else None) or qty)
+    confirmed = confirm_live_entry(trade_id)
+    if confirmed is None:
+        return None, f"Live entry {trade_id} is unconfirmed. Wait for reconciliation before retrying."
+    fill_price, filled_qty = confirmed
     position = {
         "trade_id": trade_id,
         "ticker": ticker,
@@ -363,7 +421,8 @@ def close_live(bot_config: dict, *, position: dict, reason: str) -> dict:
     entry_price = float(
         trade.get("fill_entry_price") or trade.get("entry_price") or trade.get("signal_entry_price") or 0.0
     )
-    ref_price = float(position.get("current_price") or 0.0) or entry_price
+    mark = finite_metric(position.get("current_price"))
+    ref_price = mark if mark is not None and mark > 0 else entry_price
     if not math.isfinite(size) or size <= 0:
         return {"state": "noop", "message": "trade has no size"}
 

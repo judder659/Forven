@@ -49,7 +49,7 @@
 		chart = createChart(container, {
 			width: container.clientWidth,
 			height: 180,
-			layout: { background: { type: ColorType.Solid, color: CHART_THEME.background }, textColor: CHART_THEME.text, fontFamily: CHART_THEME.fontFamily, fontSize: 10 },
+			layout: { background: { type: ColorType.Solid, color: CHART_THEME.background }, textColor: CHART_THEME.text, fontFamily: CHART_THEME.fontFamily, fontSize: 11 },
 			grid: { vertLines: { visible: false }, horzLines: { color: CHART_THEME.grid } },
 			rightPriceScale: { borderColor: CHART_THEME.border },
 			timeScale: { borderColor: CHART_THEME.border },
@@ -70,7 +70,10 @@
 		});
 		render(points);
 		observer = new ResizeObserver(() => {
-			if (chart && container) chart.applyOptions({ width: container.clientWidth });
+			if (chart && container) {
+				chart.applyOptions({ width: container.clientWidth });
+				chart.timeScale().fitContent();
+			}
 		});
 		observer.observe(container);
 	});
@@ -84,21 +87,21 @@
 	});
 </script>
 
-<div class="rounded-md border border-sc-line bg-sc-panel" data-testid="live-pnl">
-	<div class="flex items-center justify-between gap-2 border-b border-sc-line px-3 py-2">
-		<h2 class="text-[14px] font-semibold text-sc-ink2" title="Closed live trades, net of recorded fees and funding">
+<div class="min-w-0" data-testid="live-pnl">
+	<div class="flex flex-wrap items-center justify-between gap-2 pb-2">
+		<h2 class="text-[15px] font-semibold text-sc-ink" title="Closed live trades, net of recorded fees and funding">
 			Realized P&amp;L
 			{#if hasTrades && total !== null}
 				<span class="ml-1 font-mono normal-case {pnlTone(total)}">{formatUsd(total, true)}</span>
 			{/if}
 		</h2>
-		<div class="flex items-center" role="group" aria-label="P&L window">
+		<div class="flex items-center gap-1" role="group" aria-label="P&L window">
 			{#each RANGES as option (option.key)}
 				<button
 					type="button"
-					class="rounded-md border px-2 py-0.5 text-[12px] {range === option.key
-						? 'border-sc-ink bg-sc-ink text-black'
-						: 'border-sc-line2 text-sc-ink3 hover:text-sc-ink'}"
+					class="rounded-md px-2.5 py-1 text-[13px] {range === option.key
+						? 'bg-sc-accent/15 text-sc-accent'
+						: 'text-sc-ink3 hover:text-sc-ink'}"
 					aria-pressed={range === option.key}
 					on:click={() => (range = option.key)}
 				>

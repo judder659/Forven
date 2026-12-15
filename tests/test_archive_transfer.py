@@ -1,0 +1,302 @@
+"""Real SQLite, encrypted byte round trips and opt-in archive failure paths."""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import sqlite3
+import threading
+import time
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from forven import config, scheduler
+from forven.db import get_db
+from forven.storage_archive import codec, jobs, sources, state, transfer, usage
+
+PHRASE = "local recovery passphrase for fixtures"
+URL = "/api/system/storage"
+
+
+@pytest.fixture
+def drive(tmp_path: Path, forven_db: Path) -> Path:
+    drive = tmp_path / "mounted"
+    drive.mkdir()
+    config.repo_results_dir().mkdir()
+    (config.FORVEN_HOME / "backups/database").mkdir(parents=True)
+    with get_db() as db:
+        for stage in ("archived", "rejected", "paper", "probation"):
+            db.execute("INSERT INTO strategies(id,name,type,status,stage) VALUES(?,?,'custom',?,?)", (stage,) * 4)
+    yield drive
+    worker = usage._scan
+    if worker:
+        worker.join(5)
+
+
+def _result(rid: str, stage: str = "archived", date: str = "2020-01-01", status: str = "completed") -> Path:
+    with get_db() as db:
+        db.execute("""INSERT INTO backtest_results
+                      (result_id,strategy_id,result_type,config_json,metrics_json,created_at)
+                      VALUES(?,?,'backtest',?,'{}',?)""", (rid, stage, json.dumps({"status": status}), date))
+    path = config.repo_results_dir() / f"{rid}_trades.json"
+    path.write_bytes(b'[{"trade":1}]')
+    stamp = time.time() - 150 * 86400
+    os.utime(path, (stamp, stamp))
+    return path
+
+
+def _backup(day: int = 1, kind: str = "scheduled") -> Path:
+    path = config.FORVEN_HOME / f"backups/database/forven-{kind}-202601{day:02d}T020106000001Z.db"
+    with get_db() as db, closing(sqlite3.connect(path)) as target:
+        db.backup(target)
+    return path
+
+
+def _connect(folder: Path, monkeypatch: pytest.MonkeyPatch, *, remove: bool = True, auto: bool = False) -> dict:
+    if remove:
+        monkeypatch.setattr(state, "_same_volume", lambda _: False)
+    probe = state.probe(str(folder))
+    settings = dict(directory=str(folder), results=True, backups=True, remove_local=remove,
+                    minimum_days=90, automatic=auto)
+    state.configure("new", settings, ticket=probe["ticket"], passphrase=PHRASE)
+    return state.current()
+
+
+def _wait(revision: str) -> dict:
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        report = jobs.status(revision)
+        if report and report["state"] != "running":
+            with jobs._lock().acquire(timeout=4):
+                return report
+        time.sleep(.01)
+    pytest.fail("Archive job did not finish")
+
+
+def _run(saved: dict) -> dict:
+    revision = saved["revision"]
+    initial = jobs.start(revision)
+    assert _wait(revision)["state"] == "complete"
+    jobs.start(revision, preview_id=initial["id"])
+    return _wait(revision)
+
+
+def test_only_cold_completed_owned_results_and_closed_scheduled_snapshots(
+    drive: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    saved = _connect(drive, monkeypatch)
+    first = _result("bt_1")
+    second = _result("bt_2", "rejected")
+    warm = _result("bt_warm")
+    warm.touch()
+    _result("bt_soon", date="2050-01-01")
+    _result("bt_unknown", date="bad")
+    _result("bt_failed", status="failed")
+    _result("bt_active", stage="paper")
+    _result("bt_live", stage="probation")
+    _result("bt_pin")
+    _result("bt_task")
+    with get_db() as db:
+        db.execute("UPDATE strategies SET pinned_backtest_id='bt_pin' WHERE id='paper'")
+        db.execute("""INSERT INTO tasks(type,payload,status) VALUES ('task','{"result_id":"bt_task"}','pending')""")
+    _backup(1, "pre-migration")
+    _backup(1, "scheduled-full")
+    busy = _backup(1)
+    Path(str(busy) + "-wal").touch()
+    alias = _backup(2)
+    os.link(alias, alias.with_suffix(".link"))
+    full = _backup(3)
+    assert {s.path for s in sources.select(saved)} == {first, second, full}
+
+
+def test_removal_requires_full_verification_and_retains_newest_offline_snapshot(
+    drive: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    saved = _connect(drive, monkeypatch)
+    older, latest = _backup(1), _backup(2)
+    manual = _backup(3, "pre-migration")
+    cold, pinned = _result("bt_cold"), _result("bt_here", "paper")
+    expected = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in (cold, older, latest)}
+    original_bytes = sum(p.stat().st_size for p in (cold, older, latest))
+    job = _run(saved)
+    assert job["state"] == "complete" and job["verified_files"] == 3 and job["skipped_files"] == 0
+    assert not any(p.exists() for p in (cold, older, latest))
+    assert manual.exists() and pinned.exists() and config.FORVEN_DB.exists()
+    assert len(list(state.target(saved).glob("*.fva"))) == 3
+    downloaded = {}
+    for i, path in enumerate(state.target(saved).glob("*.fva")):
+        receipt = codec.restore(path, tmp_path / f"recover-{i}", PHRASE)
+        downloaded[receipt.name] = receipt.sha256
+    assert downloaded == expected
+    drive.rename(drive.with_name("offline"))
+    cached, = (config.FORVEN_HOME / "backups/archive-cache").glob("*.fva")
+    assert job["freed_bytes"] == original_bytes - cached.stat().st_size
+    assert codec.verify(cached, phrase=PHRASE).sha256 == expected[latest.name]
+    assert PHRASE not in (state.local() / "catalog.jsonl").read_text()
+
+
+def test_preview_never_includes_new_or_replaced_files_and_cannot_be_replayed(
+    drive: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    saved = _connect(drive, monkeypatch)
+    revision = saved["revision"]
+    item = _result("bt_seen")
+    jobs.start(revision)
+    plan = _wait(revision)
+    assert plan["total_files"] == 1
+    assert item.name not in (state.local() / "preview.json").read_text()
+    item.write_text("replaced")
+    newcomer = _result("bt_new")
+    jobs.start(revision, preview_id=plan["id"])
+    end = _wait(revision)
+    assert end["skipped_files"] == 1 and not end["verified_files"]
+    assert newcomer.exists() and item.read_text() == "replaced"
+    with pytest.raises(codec.ArchiveError, match="preview"):
+        jobs.start(revision, preview_id=plan["id"])
+
+
+@pytest.mark.parametrize("fault", ["pin", "corrupt", "same_device", "disconnect", "missing", "changed"])
+def test_loss_of_permission_or_identity_keeps_the_local_copy(
+    drive: Path, monkeypatch: pytest.MonkeyPatch, fault: str,
+) -> None:
+    saved = _connect(drive, monkeypatch)
+    path = _result("bt_safe")
+    source, = sources.select(saved)
+    copy = transfer.send(source, saved, state.archive_key(saved))
+    if fault == "pin":
+        with get_db() as db:
+            db.execute("UPDATE strategies SET pinned_backtest_id='bt_safe' WHERE id='paper'")
+    elif fault == "corrupt":
+        copy.path.write_bytes(b"partial")
+    elif fault == "same_device":
+        monkeypatch.setattr(state, "_same_volume", lambda _: True)
+    elif fault == "disconnect":
+        state.disconnect(saved["revision"])
+    elif fault == "missing":
+        drive.rename(drive.with_name("dismounted"))
+    elif fault == "changed":
+        path.write_bytes(b"new local file")
+    if fault in {"pin", "changed"}:
+        assert transfer.retire_results([copy], saved) == (0, 1)
+    else:
+        with pytest.raises(codec.ArchiveError):
+            transfer.retire_results([copy], saved)
+    assert path.exists()
+    if fault == "missing":
+        assert not drive.exists()
+
+
+def test_a_corrupt_existing_copy_never_authorizes_removal(
+    drive: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    saved = _connect(drive, monkeypatch)
+    source = _result("bt_local")
+    item, = sources.select(saved)
+    existing = state.target(saved) / item.archive_name
+    existing.write_bytes(b"broken")
+    result = _run(saved)
+    assert result["state"] == "error" and result["verified_files"] == 0
+    assert existing.read_bytes() == b"broken" and source.exists()
+
+
+def test_damaged_snapshot_stays_local(drive: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    saved = _connect(drive, monkeypatch)
+    path = _backup()
+    path.write_text("invalid snapshot")
+    assert "SQLite" in _run(saved)["message"]
+    assert path.read_text() == "invalid snapshot"
+
+
+def test_copy_only_is_idempotent_and_a_job_lock_prevents_overlap(drive: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    saved = _connect(drive, monkeypatch, remove=False)
+    original = _result("bt_local")
+    with jobs._lock(), pytest.raises(codec.ArchiveError, match="running"):
+        jobs.start(saved["revision"])
+    assert _run(saved)["verified_files"] == 1
+    assert _run(saved)["verified_files"] == 1
+    assert original.exists() and len(list(state.target(saved).glob("*.fva"))) == 1
+    state.save_json("job.json", {"state": "running", "revision": saved["revision"]})
+    assert jobs.status(saved["revision"])["state"] == "error"
+
+
+def test_api_does_not_echo_passphrases_or_touch_remote_on_get(
+    drive: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven.api import app
+
+    client = TestClient(app, base_url="http://localhost", client=("127.0.0.1", 10335))
+    check = client.post(URL + "/archive/test", json={"directory": str(drive)})
+    assert check.status_code == 200
+    body = dict(directory=str(drive), backups=True, results=True, minimum_days=90, automatic=False,
+                remove_local=False, revision="new", ticket=check.json()["ticket"], passphrase=PHRASE)
+    invalid = client.put(URL + "/archive", json={**body, "automatic": "true"})
+    assert invalid.status_code == 422 and PHRASE not in invalid.text
+    rejected = TestClient(app, base_url="http://localhost", client=("192.0.2.1", 8833))
+    assert rejected.put(URL + "/archive", json=body).status_code == 403
+    saved = client.put(URL + "/archive", json=body)
+    assert saved.status_code == 200 and saved.json()["archive"]["directory"] == str(drive)
+    assert "wrapped_key" not in saved.text and PHRASE not in saved.text and body["ticket"] not in saved.text
+    assert client.put(URL + "/archive", json=body).status_code == 409
+    monkeypatch.setattr(state, "target", lambda _: pytest.fail("GET must stay local"))
+    assert client.get(URL).json()["archive"] == saved.json()["archive"]
+    client.headers["x-operator-key"] = "incorrect"
+    monkeypatch.setenv("FORVEN_OPERATOR_KEY", "temporary-local-operator")
+    assert client.get(URL).status_code in (401, 403)
+    assert client.post(URL + "/archive/disconnect", json={"revision": saved.json()["revision"]}).status_code in (401, 403)
+
+
+def test_stalled_drive_does_not_commit_a_late_configuration(
+    drive: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import HTTPException
+
+    from forven.control_plane import storage
+
+    saved = _connect(drive, monkeypatch, remove=False)
+    release = threading.Event()
+    complete = threading.Event()
+    monkeypatch.setattr(storage, "_DRIVE_SECONDS", .05)
+
+    def delayed(deadline: float) -> None:
+        try:
+            release.wait(3)
+            state.configure(saved["revision"], {**state.public(saved), "automatic": True},
+                            ticket=None, passphrase=None, deadline=deadline)
+        finally:
+            complete.set()
+
+    try:
+        with pytest.raises(HTTPException) as first:
+            storage._drive_call(delayed)
+        with pytest.raises(HTTPException) as second:
+            storage._drive_call(delayed)
+        assert first.value.status_code == second.value.status_code == 503
+    finally:
+        release.set()
+    assert complete.wait(5)
+    assert state.current() == saved
+
+
+def test_scheduled_archive_starts_only_after_a_successful_snapshot(
+    drive: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven import backups
+
+    saved = _connect(drive, monkeypatch, remove=False, auto=True)
+    monkeypatch.setattr(scheduler, "_after_backup", jobs.after_backup)
+    monkeypatch.setattr(backups, "create_managed_db_backup", lambda reason: _backup())
+    job = dict(id="backup", command="db_backup", name="Scheduled backup", payload=json.dumps({"kind": "db_backup"}))
+    outcome = asyncio.run(scheduler.run_job(job))
+    assert outcome == ("ok", None)
+    assert _wait(saved["revision"])["verified_files"] == 1
+
+    def fail(reason: str) -> None:
+        raise backups.InsufficientBackupSpace("test reserve")
+
+    monkeypatch.setattr(backups, "create_managed_db_backup", fail)
+    monkeypatch.setattr(scheduler, "_after_backup", lambda: pytest.fail("failed backup dispatched archive"))
+    assert asyncio.run(scheduler.run_job(job)) == ("error", "test reserve")

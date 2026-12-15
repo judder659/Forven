@@ -16,12 +16,13 @@
 	export let risk: ForvenRiskStatus | null = null;
 	export let fleet: LiveFleet | null = null;
 	export let sessions: PaperTradingSession[] = [];
-	export let openPnl = 0;
+	export let openPnl: number | null = 0;
+	export let pendingEntries = 0;
 	export let openLegs = 0;
 	export let openLong = 0;
 	export let openShort = 0;
 	/** Paper: dollars lost if every open stop filled, and the largest share of one book. */
-	export let riskAtStops = 0;
+	export let riskAtStops: number | null = 0;
 	export let maxBookRiskPct: number | null = null;
 	export let now = Date.now();
 
@@ -89,7 +90,7 @@
 		<div class={tile}>
 			<span class={label}>Open P&amp;L</span>
 			<span class={`${big} ${toneClass(openPnl)}`}>{fmtUsd(openPnl, { signed: true })}</span>
-			<span class="text-[12px] text-sc-ink3">{openLegs ? `${openLegs} open position${openLegs === 1 ? '' : 's'} · ${openLong} long, ${openShort} short` : 'No open live positions'}</span>
+			<span class="text-[12px] text-sc-ink3">{pendingEntries ? `${pendingEntries} awaiting entry confirmation · ${openLegs} confirmed` : openLegs ? `${openLegs} open position${openLegs === 1 ? '' : 's'} · ${openLong} long, ${openShort} short` : 'No open live positions'}</span>
 		</div>
 		<div class={tile}>
 			<span class={label}>Realized, net of costs</span>

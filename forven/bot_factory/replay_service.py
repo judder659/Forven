@@ -11,13 +11,19 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
+import os
+import socket
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 
 import pandas as pd
+import psutil
 
 from forven.bot_factory import replay as rp
 from forven.bot_factory import rules
 from forven.bot_factory.inputs import InputSources, enrich_snapshot, normalize_inputs
+from forven.bot_factory.performance import finite_metric, incomplete_replay
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +42,8 @@ _BAR = {"15m": timedelta(minutes=15), "1h": timedelta(hours=1), "4h": timedelta(
 # tables that would leak later data, so they show as not replayed.
 _REPLAYABLE_INPUTS = {"indicators", "regime", "higher_timeframe"}
 
-_TASKS: set[asyncio.Task] = set()
+_TASKS: dict[asyncio.Task[None], str] = {}
+_INTERRUPTED = "The replay was interrupted before it finished. Run it again to get a complete result."
 
 
 def _utc(value: object) -> pd.Timestamp | None:
@@ -55,7 +62,10 @@ def replay_window(
     """(start, end, shifted): ``days`` ending at ``end`` (default now), moved
     back to end at the research holdout cutoff when it reaches past it."""
     days = max(1, min(int(days or 1), MAX_DAYS))
-    stop = _utc(end) or pd.Timestamp(now or datetime.now(timezone.utc))
+    stop = _utc(end)
+    if end not in (None, "") and (stop is None or pd.isna(stop)):
+        raise ValueError("Enter a valid replay end date or leave it empty to use the latest available date.")
+    stop = stop or pd.Timestamp(now or datetime.now(timezone.utc))
     stop = stop.tz_localize("UTC") if stop.tzinfo is None else stop
     start = stop - pd.Timedelta(days=days)
     shifted = False
@@ -91,16 +101,9 @@ def _load_frame(pair: str, timeframe: str, start: pd.Timestamp, end: pd.Timestam
 
 def _followed_history(strategy_id: str, start: str, end: str) -> list[dict]:
     """The followed strategy's own trades (not bots') overlapping the window."""
-    from forven.db import get_db
+    from forven.db import get_followed_trade_history
 
-    with get_db() as conn:
-        rows = conn.execute(
-            """SELECT asset, direction, opened_at, closed_at FROM trades
-                WHERE strategy_id = ? AND COALESCE(source, '') NOT LIKE 'bot:%'
-                  AND opened_at < ? AND (closed_at IS NULL OR closed_at > ?)""",
-            (strategy_id, end, start),
-        ).fetchall()
-    return [dict(r) for r in rows]
+    return get_followed_trade_history(strategy_id, window=(start, end))
 
 
 def replay_pairs(config: dict, followed: list[dict] | None = None) -> list[str]:
@@ -128,13 +131,13 @@ def rule_decider(config: dict, followed: list[dict] | None = None) -> rp.Decide:
         elif kind == rules.DCA:
             out = rules.decide_dca(config, params, snapshot, positions, state, at, realized)
         else:
-            state.setdefault("following_since", "")
+            state.setdefault("following_since", at.isoformat())
             open_now = [
                 {"asset": t["asset"], "direction": t.get("direction"), "opened_at": t.get("opened_at")}
                 for t in history
                 if t["_open"] and t["_open"] <= at and (t["_close"] is None or t["_close"] > at)
             ]
-            out = rules.decide_signal(config, {**params, "join_open_trades": True}, snapshot, positions,
+            out = rules.decide_signal(config, params, snapshot, positions,
                                       open_now, state, realized)
         return rp.ReplayStep(trades=out.trades, reasoning=out.reasoning)
 
@@ -227,7 +230,11 @@ async def execute_replay(
 ) -> dict:
     """Load the candles and run the replay; returns the result dict."""
     timeframe = str(config.get("timeframe") or "1h")
-    bar = _BAR.get(timeframe, timedelta(hours=1))
+    if timeframe not in _BAR:
+        raise ValueError("Choose a supported candle timeframe and run the replay again.")
+    bar = _BAR[timeframe]
+    # A candle is stamped at its open. Never read a close beyond the requested end.
+    end = end.floor(bar)
     history_start = start - bar * WARMUP_BARS
     followed: list[dict] = []
     params = config.get("rule_params") or {}
@@ -237,10 +244,16 @@ async def execute_replay(
         )
     pairs = replay_pairs(config, followed)
     if not pairs:
+        if config.get("bot_type") == rules.SIGNAL:
+            raise ValueError("No confirmed trades for this strategy in that window. Choose a different replay period.")
         raise ValueError("This bot has no pairs to replay.")
 
     def load_all() -> tuple[dict[str, pd.DataFrame], dict[str, pd.DataFrame], list]:
-        frames = {p: f for p in pairs if (f := _load_frame(p, timeframe, history_start, end)) is not None}
+        frames = {}
+        for pair in pairs:
+            frame = _load_frame(pair, timeframe, history_start, end)
+            if frame is not None and not frame.empty and frame.index[-1] >= start:
+                frames[pair] = frame
         higher: dict[str, pd.DataFrame] = {}
         from forven.bot_factory.inputs import HIGHER_TIMEFRAME_OF
 
@@ -250,13 +263,28 @@ async def execute_replay(
                 f = _load_frame(p, htf, history_start - _BAR.get(htf, bar) * 60, end)
                 if f is not None:
                     higher[p] = f
-        bench = _load_frame(BENCHMARK_PAIR, timeframe, start, end)
+        if BENCHMARK_PAIR in frames:
+            bench = frames[BENCHMARK_PAIR].loc[start:]
+        else:
+            bench = _load_frame(BENCHMARK_PAIR, timeframe, start, end)
         prices = [(ts.to_pydatetime(), float(c)) for ts, c in bench["close"].items()] if bench is not None else []
         return frames, higher, prices
 
     frames, higher, prices = await asyncio.to_thread(load_all)
     if not frames:
-        raise ValueError(f"No stored {timeframe} candles for {', '.join(pairs)} in this window.")
+        raise ValueError(
+            f"No stored {timeframe} candles for {', '.join(pairs)} in this window. "
+            "Load the candles in Data or choose a different window."
+        )
+
+    missing = sorted(set(pairs) - set(frames))
+    gaps = []
+    for pair, frame in frames.items():
+        index = frame.index[frame.index >= start]
+        if (index[0] != start.ceil(bar) or index[-1] + bar != end
+                or not ((index[1:] - index[:-1]) == bar).all()):
+            gaps.append(pair)
+    incomplete = sorted(missing + gaps)
 
     if rules.is_rule_bot(config):
         decide = rule_decider(config, followed)
@@ -267,28 +295,108 @@ async def execute_replay(
         config, frames, decide, start=start, check=_risk_check(config),
         benchmark=prices, benchmark_symbol=BENCHMARK_PAIR,
     )
-    missing = sorted(set(pairs) - set(frames))
+    result["summary"]["coverage_complete"] = not incomplete
+    result["summary"]["coverage_warning"] = (
+        f"Incomplete {timeframe} candles for {', '.join(incomplete)}. "
+        "Load the missing candles in Data or replay a shorter window."
+        if incomplete else None
+    )
     result["summary"]["pairs"] = sorted(frames)
     result["summary"]["missing_pairs"] = missing
     result["summary"]["timeframe"] = timeframe
     if not rules.is_rule_bot(config):
         skipped = [i for i in normalize_inputs(config.get("data_sources")) if i not in _REPLAYABLE_INPUTS]
+        if ("higher_timeframe" in normalize_inputs(config.get("data_sources"))
+                and any(pair not in higher for pair in frames)):
+            skipped.append("higher_timeframe")
         result["summary"]["inputs_not_replayed"] = skipped
     elif rules.needs_ai(config):
-        result["summary"]["note"] = "AI approval isn't replayed: every entry the strategy made is taken."
+        result["summary"]["inputs_not_replayed"] = ["ai_approval"]
+        result["summary"]["note"] = incomplete_replay({"inputs_not_replayed": ["ai_approval"]})
     return result
 
 
-async def _run_and_store(replay_id: str, config: dict, start, end) -> None:
+def _owner_is_gone(owner: object) -> bool:
+    """Only a verifiably dead local process can surrender a replay on restart."""
+    if not isinstance(owner, dict) or owner.get("host") != socket.gethostname():
+        return False
+    pid, born = owner.get("pid"), owner.get("created_at")
+    if type(pid) is not int or pid <= 0 or type(born) not in (float, int):
+        return False
+    try:
+        if not math.isfinite(born) or born <= 0:
+            return False
+        process = psutil.Process(pid)
+        # A newer process can reuse an old PID. Allow clock rounding on Windows.
+        return process.status() == psutil.STATUS_ZOMBIE or process.create_time() > born + 1.0
+    except psutil.NoSuchProcess:
+        return True
+    except (psutil.Error, OSError, ValueError, OverflowError):
+        # Inaccessible process information cannot establish that the owner died.
+        return False
+
+
+def recover_interrupted_replays() -> int:
+    """Close abandoned work, preserving unowned legacy rows and active siblings."""
+    from forven.db import get_db
+
+    with get_db() as conn:
+        rows = conn.execute("SELECT id, config FROM bot_replays WHERE status='running'").fetchall()
+    abandoned = []
+    for row in rows:
+        try:
+            snapshot = json.loads(row["config"])
+        except (TypeError, ValueError):
+            continue
+        if isinstance(snapshot, dict) and _owner_is_gone(snapshot.get("_replay_owner")):
+            abandoned.append((row["id"], row["config"]))
+    if not abandoned:
+        return 0
+    now = datetime.now(timezone.utc).isoformat()
+    with get_db() as conn:
+        return conn.executemany(
+            """UPDATE bot_replays SET status='failed', error=?, finished_at=?
+               WHERE id=? AND config=? AND status='running'""",
+            [(_INTERRUPTED, now, replay_id, config) for replay_id, config in abandoned],
+        ).rowcount
+
+
+async def shutdown_replays() -> None:
+    """Drain only this event loop's tasks, including a task cancelled before its first step."""
+    from forven.db import finish_bot_replay
+
+    loop = asyncio.get_running_loop()
+    owned = [(task, rid) for task, rid in list(_TASKS.items()) if task.get_loop() is loop]
+    for task, _ in owned:
+        task.cancel()
+    if owned:
+        await asyncio.gather(*(task for task, _ in owned), return_exceptions=True)
+    for task, replay_id in owned:
+        _TASKS.pop(task, None)
+        if task.cancelled():
+            await asyncio.to_thread(finish_bot_replay, replay_id, error=_INTERRUPTED)
+
+
+async def _run_and_store(
+    replay_id: str, config: dict, start: pd.Timestamp, end: pd.Timestamp,
+) -> None:
     from forven.db import finish_bot_replay
 
     try:
         result = await execute_replay(config, start, end)
-    except Exception as e:  # noqa: BLE001 - a failed replay is shown, not raised
-        logger.warning("Replay %s failed: %s", replay_id, e)
-        await asyncio.to_thread(finish_bot_replay, replay_id, error=str(e) or type(e).__name__)
-        return
-    await asyncio.to_thread(finish_bot_replay, replay_id, result=result)
+        await asyncio.to_thread(finish_bot_replay, replay_id, result=result)
+    except asyncio.CancelledError:
+        await asyncio.to_thread(finish_bot_replay, replay_id, error=_INTERRUPTED)
+        raise
+    except Exception as exc:
+        logger.warning("Replay %s failed: %s", replay_id, exc)
+        await asyncio.to_thread(finish_bot_replay, replay_id, error=str(exc) or type(exc).__name__)
+
+
+def _replay_finished(task: asyncio.Task[None]) -> None:
+    replay_id = _TASKS.pop(task, None)
+    if not task.cancelled() and (error := task.exception()) is not None:
+        logger.error("Could not record replay %s. Check database availability.", replay_id, exc_info=error)
 
 
 def start_replay(
@@ -303,7 +411,7 @@ def start_replay(
 ) -> dict:
     """Record a replay and run it in the background. ``window`` fixes the
     dates (an arena gives every bot the same ones)."""
-    from forven.db import create_bot_replay
+    from forven.db import create_bot_replay, finish_bot_replay
 
     error = rules.validate_rule_params(config.get("bot_type"), config.get("rule_params"))
     if error:
@@ -311,13 +419,24 @@ def start_replay(
     uses_ai = not rules.is_rule_bot(config)
     days = int(days or (DEFAULT_DAYS_AI if uses_ai else DEFAULT_DAYS_RULES))
     start, stop, shifted = window or replay_window(days, end, cutoff=_research_cutoff())
+    loop = asyncio.get_running_loop()
+    snapshot = deepcopy(config)
+    snapshot.pop("_replay_owner", None)
+    owner = {"pid": os.getpid(), "created_at": psutil.Process().create_time(), "host": socket.gethostname()}
     replay_id = create_bot_replay(
-        bot_id=bot_id, config=config, window_start=start.isoformat(), window_end=stop.isoformat(),
+        bot_id=bot_id, config={**snapshot, "_replay_owner": owner},
+        window_start=start.isoformat(), window_end=stop.isoformat(),
         template_id=template_id, arena_id=arena_id,
     )
-    task = asyncio.get_running_loop().create_task(_run_and_store(replay_id, config, start, stop))
-    _TASKS.add(task)
-    task.add_done_callback(_TASKS.discard)
+    work = _run_and_store(replay_id, snapshot, start, stop)
+    try:
+        task = loop.create_task(work)
+    except Exception as exc:
+        work.close()
+        finish_bot_replay(replay_id, error=_INTERRUPTED)
+        raise ValueError("The replay worker could not start. Try again after restarting Forven.") from exc
+    _TASKS[task] = replay_id
+    task.add_done_callback(_replay_finished)
     return {
         "id": replay_id, "status": "running", "window_start": start.isoformat(), "window_end": stop.isoformat(),
         "shifted_for_holdout": shifted,
@@ -364,6 +483,8 @@ def api_get_replay(replay_id: str) -> dict:
     replay = get_bot_replay(replay_id)
     if not replay:
         raise LookupError(f"Replay {replay_id} not found")
+    if isinstance(replay.get("config"), dict):
+        replay["config"].pop("_replay_owner", None)
     return replay
 
 
@@ -373,29 +494,36 @@ MAX_ARENA_BOTS = 12
 
 
 def rank_arena(replays: list[dict], names: dict[str, str] | None = None) -> list[dict]:
-    """Finished replays first, best return on top."""
+    """Rank comparable results by return, leaving unfinished and partial runs visible."""
     rows = []
     for r in replays:
-        summary = r.get("summary") or {}
+        summary = r.get("summary") if isinstance(r.get("summary"), dict) else {}
+        score = finite_metric(summary.get("return_pct"))
+        reason = None
+        if r.get("status") == "done":
+            reason = incomplete_replay(summary, r.get("config"))
+            if not reason and score is None:
+                reason = "No return could be measured. Check the data and rerun the replay."
         rows.append({
             "replay_id": r["id"], "bot_id": r.get("bot_id"),
             "name": (names or {}).get(r.get("bot_id") or "", r.get("bot_id")),
             "status": r.get("status"), "error": r.get("error"),
-            "return_pct": summary.get("return_pct"),
-            "excess_return_pct": summary.get("excess_return_pct"),
-            "benchmark_return_pct": summary.get("benchmark_return_pct"),
-            "max_drawdown_pct": summary.get("max_drawdown_pct"),
+            "unranked_reason": reason,
+            "return_pct": score,
+            "excess_return_pct": finite_metric(summary.get("excess_return_pct")),
+            "benchmark_return_pct": finite_metric(summary.get("benchmark_return_pct")),
+            "max_drawdown_pct": finite_metric(summary.get("max_drawdown_pct")),
             "closed_trades": summary.get("closed_trades"),
-            "win_rate": summary.get("win_rate"),
+            "win_rate": finite_metric(summary.get("win_rate")),
             "ai_calls": summary.get("ai_calls"),
             "ended_early": summary.get("ended_early"),
             "pairs": summary.get("pairs"),
         })
     rows.sort(key=lambda row: (
-        row["status"] != "done", row["return_pct"] is None, -(row["return_pct"] or 0),
+        row["status"] != "done", bool(row["unranked_reason"]), -(row["return_pct"] or 0),
     ))
     for i, row in enumerate(rows, 1):
-        row["rank"] = i if row["status"] == "done" and row["return_pct"] is not None else None
+        row["rank"] = i if row["status"] == "done" and not row["unranked_reason"] else None
     return rows
 
 

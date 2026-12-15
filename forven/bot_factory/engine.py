@@ -19,6 +19,7 @@ from forven.bot_factory.circuit_breaker import (
 import forven.db as _db
 from forven.bot_factory import bot_writes
 from forven.bot_factory.bot_writes import routed
+from forven.bot_factory.performance import finite_metric
 
 logger = logging.getLogger(__name__)
 
@@ -211,12 +212,19 @@ def assemble_prompt(
 
 def _parse_llm_response(text: str | None) -> dict:
     """Parse the LLM response, extracting JSON from possibly mixed text."""
-    if not text:
+    if not isinstance(text, str) or not text:
         return {"action": "HOLD", "reasoning": "LLM returned empty/null response"}
+
+    def parse_object(raw: str) -> dict:
+        result = json.loads(raw)
+        if isinstance(result, dict):
+            return result
+        return {"action": "HOLD", "reasoning": "Expected a JSON object from the model."}
+
     # Try direct JSON parse
     text = text.strip()
     try:
-        return json.loads(text)
+        return parse_object(text)
     except json.JSONDecodeError:
         pass
 
@@ -226,7 +234,7 @@ def _parse_llm_response(text: str | None) -> dict:
             start = text.index(marker) + len(marker)
             end = text.index("```", start) if "```" in text[start:] else len(text)
             try:
-                return json.loads(text[start:end].strip())
+                return parse_object(text[start:end].strip())
             except (json.JSONDecodeError, ValueError):
                 pass
 
@@ -235,7 +243,7 @@ def _parse_llm_response(text: str | None) -> dict:
     brace_end = text.rfind("}")
     if brace_start >= 0 and brace_end > brace_start:
         try:
-            return json.loads(text[brace_start : brace_end + 1])
+            return parse_object(text[brace_start : brace_end + 1])
         except json.JSONDecodeError:
             pass
 
@@ -245,12 +253,12 @@ def _parse_llm_response(text: str | None) -> dict:
 
 def _get_current_price(ticker: str, market_event: dict | None) -> float | None:
     """Extract the current price for a ticker from market event data."""
-    if not market_event:
+    if not market_event or not isinstance(ticker, str):
         return None
     pairs = market_event.get("pairs", {})
-    pair_data = pairs.get(ticker)
-    if pair_data:
-        return pair_data.get("current_price")
+    pair_data = pairs.get(ticker) if isinstance(pairs, dict) else None
+    if isinstance(pair_data, dict) and not pair_data.get("exit_only"):
+        return _positive(pair_data.get("current_price"))
     return None
 
 
@@ -291,12 +299,14 @@ def check_risk_limits(
     if not trade or trade.get("action") in ("HOLD", "OBSERVE", None):
         return trade, "No trade proposed."
 
-    action = (trade.get("action") or "").upper()
+    action = str(trade.get("action") or "").upper()
     positions = current_positions or []
 
-    if action not in _OPEN_ACTIONS:
+    if action in _CLOSE_ACTIONS:
         # Closes (SELL/COVER) are not size-gated.
         return trade, "Closing a position is always allowed."
+    if action not in _OPEN_ACTIONS:
+        return None, "Blocked: unknown order action."
 
     ticker = trade.get("ticker")
     # Only open positions we can actually price from the live snapshot. This
@@ -312,24 +322,34 @@ def check_risk_limits(
         return None, f"Blocked: {ticker or 'no ticker'} is not in the market data the bot was shown."
 
     # Max concurrent positions (applies to every open, long or short).
-    max_concurrent = bot_config.get("max_concurrent_positions", 5)
+    limit = _positive(bot_config.get("max_concurrent_positions", 5))
+    if limit is None or not limit.is_integer() or limit > 100:
+        return None, "Blocked: set the maximum number of positions to an integer from 1 to 100."
+    max_concurrent = int(limit)
     if len(positions) >= max_concurrent:
         logger.warning(
             "Trade blocked: max concurrent positions (%d) reached", max_concurrent
         )
-        return None, f"Blocked: already holding the maximum of {max_concurrent} positions."
+        noun = "position" if max_concurrent == 1 else "positions"
+        return None, f"Blocked: already holding the maximum of {max_concurrent} {noun}."
 
-    qty = trade.get("qty", 0) or 0
-    if qty <= 0:
-        logger.info("Trade blocked: non-positive size for %s %s", action, ticker)
-        return None, "Blocked: the position size came out at zero."
-
-    equity = float(bot_config.get("capital_allocation", 100000) or 0) + float(realized_pnl or 0)
-    max_pct = float(bot_config.get("max_position_pct", 10)) / 100.0
+    qty = _positive(trade.get("qty"))
+    if qty is None:
+        return None, "Blocked: the position size must be a positive finite number."
+    budget = _position_limits(bot_config, realized_pnl)
+    if budget is None:
+        return None, "Blocked: check the bot's equity, capital allocation and position limit before opening."
+    equity, max_pct = budget
+    requested = _positive(trade.get("size_pct", 100))
+    if requested is None or not 1 <= requested <= 100:
+        return None, "Blocked: size_pct must be between 1 and 100."
+    max_pct *= requested / 100
     position_value = qty * price
-    max_value = equity * max_pct if equity > 0 else 0.0
+    max_value = equity * max_pct
+    if not math.isfinite(position_value) or position_value <= 0 or max_value <= 0:
+        return None, "Blocked: the position value or budget is invalid. Check price and size."
     # 0.1% tolerance so an exactly-auto-sized position isn't blocked by rounding.
-    if max_value > 0 and position_value > max_value * 1.001:
+    if position_value > max_value * 1.001:
         logger.warning(
             "Trade blocked: position value $%.2f exceeds max $%.2f (%.1f%% of equity $%.2f)",
             position_value, max_value, max_pct * 100, equity,
@@ -342,7 +362,7 @@ def check_risk_limits(
     # Soft cash gate: warn (but allow) when total deployed notional would exceed
     # equity. Leverage is a deliberate paper feature, not an error.
     deployed = sum(
-        (p.get("qty") or 0) * (p.get("entry_price") or 0) for p in positions
+        (finite_metric(p.get("qty")) or 0) * (finite_metric(p.get("entry_price")) or 0) for p in positions
     )
     # Logged once per bot per process: with max position x max concurrent
     # above 100% this is every open, and it is configuration, not an error.
@@ -371,11 +391,19 @@ _MIN_AI_LEVEL_PCT = 0.1
 
 
 def _positive(value: object) -> float | None:
-    try:
-        number = float(value)
-    except (TypeError, ValueError):
+    number = finite_metric(value)
+    return number if number is not None and number > 0 else None
+
+
+def _position_limits(config: dict, realized: float) -> tuple[float, float] | None:
+    """Return equity and its permitted fraction only for a usable budget."""
+    capital = _positive(config.get("capital_allocation", 100000))
+    pnl = finite_metric(realized)
+    percent = _positive(config.get("max_position_pct", 10))
+    if capital is None or pnl is None or percent is None or percent > 100:
         return None
-    return number if math.isfinite(number) and number > 0 else None
+    equity = _positive(capital + pnl)
+    return (equity, percent / 100) if equity else None
 
 
 def size_fraction(parsed: dict) -> float:
@@ -397,11 +425,11 @@ def clamp_exit_levels(parsed: dict, bot_config: dict) -> tuple[float | None, flo
     ai_target = _positive(parsed.get("take_profit_pct"))
     stop = cfg_stop
     if ai_stop is not None:
-        stop = max(_MIN_AI_LEVEL_PCT, min(ai_stop, cfg_stop if cfg_stop is not None else _MAX_AI_STOP_PCT))
+        stop = min(cfg_stop or _MAX_AI_STOP_PCT, max(_MIN_AI_LEVEL_PCT, ai_stop))
     target = cfg_target
     if ai_target is not None:
         target = max(_MIN_AI_LEVEL_PCT, min(ai_target, _MAX_AI_TARGET_PCT))
-    return (round(stop, 4) if stop is not None else None, round(target, 4) if target is not None else None)
+    return stop, target
 
 
 def _size_and_check(
@@ -420,25 +448,29 @@ def _size_and_check(
     if action in _OPEN_ACTIONS:
         # Auto-size qty from current equity (capital + realized P&L) and
         # price — fractional, matching the "% of equity" the prompt shows.
-        qty = parsed.get("qty") or 0
-        if (not qty or qty <= 0) and ticker and market_event:
+        qty = _positive(parsed.get("qty"))
+        if "qty" not in parsed:
             price = _get_current_price(ticker, market_event)
-            if price and price > 0:
-                equity = float(bot_config.get("capital_allocation", 100000) or 0) + float(realized_pnl or 0)
-                max_pct = float(bot_config.get("max_position_pct", 10)) / 100.0
+            budget = _position_limits(bot_config, realized_pnl)
+            if price and budget:
+                equity, max_pct = budget
                 qty = _quantize_qty((equity * max_pct * size_fraction(parsed)) / price)
         parsed["qty"] = qty
         parsed["stop_loss_pct"], parsed["take_profit_pct"] = clamp_exit_levels(parsed, bot_config)
-    elif ticker and positions:
+    elif action in _CLOSE_ACTIONS:
         # Pin the exact open lot to close — the position whose direction
         # matches the action (SELL→long, COVER→short) on this ticker.
-        for p in positions:
-            if p.get("ticker") == ticker and (p.get("direction") or "long") == target_direction:
+        for p in positions or []:
+            if "trade_id" in parsed and p.get("trade_id") != parsed["trade_id"]:
+                continue
+            if ticker and p.get("ticker") == ticker and (p.get("direction") or "long") == target_direction:
                 parsed["qty"] = p.get("qty", 0)
                 parsed["trade_id"] = p.get("trade_id")
                 parsed["entry_price"] = p.get("entry_price")
                 parsed["direction"] = target_direction
                 break
+        else:
+            return None, "Blocked: no matching open lot. Refresh the position list."
     return check_risk_limits(
         parsed, bot_config, positions, market_event, realized_pnl=realized_pnl
     )
@@ -588,7 +620,7 @@ async def run_decision_cycle(
         # Parse response
         parsed = _parse_llm_response(response_text)
         risk_check = {"allowed": True, "reason": "No trade proposed."}
-        action = (parsed.get("action") or "HOLD").upper()
+        action = str(parsed.get("action") or "HOLD").upper()
         reasoning = parsed.get("reasoning", "")
 
         # Map to result
@@ -614,7 +646,7 @@ async def run_decision_cycle(
                     "confidence": parsed.get("confidence"),
                 }
                 if action in _OPEN_ACTIONS:
-                    trade_data["size_pct"] = round(size_fraction(parsed) * 100, 2)
+                    trade_data["size_pct"] = size_fraction(parsed) * 100
                     trade_data["stop_loss_pct"] = parsed.get("stop_loss_pct")
                     trade_data["take_profit_pct"] = parsed.get("take_profit_pct")
                 if action in _CLOSE_ACTIONS:
@@ -749,13 +781,14 @@ async def _ai_approves(
     approve = parsed.get("approve")
     if isinstance(approve, str):
         approve = approve.strip().lower() in ("true", "yes", "approve")
+    approve = approve is True
     reason = str(parsed.get("reasoning") or "").strip()
     details = {
         "model": f"{provider}:{resolved_model}", "prompt": messages, "response": response,
         "parsed": parsed, "cost_usd": usage.get("cost_usd"),
         "tokens_in": usage.get("tokens_in"), "tokens_out": usage.get("tokens_out"),
     }
-    return bool(approve), (("Approved: " if approve else "Vetoed: ") + (reason or "no reason given")), details
+    return approve, (("Approved: " if approve else "Vetoed: ") + (reason or "no reason given")), details
 
 
 async def run_rule_cycle(
@@ -776,7 +809,9 @@ async def run_rule_cycle(
     kind = normalize_bot_type(bot_config.get("bot_type"))
     hybrid = needs_ai(bot_config)
     noted: dict = state.setdefault("noted", {})
+    refused: dict = state.setdefault("risk_refusals", {})
     accepted: list[dict] = []
+    reserved = list(positions or [])
     outcomes: list[str] = []
     checks: list[dict] = []
     ai_details: dict = {}
@@ -789,6 +824,16 @@ async def run_rule_cycle(
         key = f"{action}:{trade.get('ticker')}"
         if key in noted:
             continue
+        allowed, reason = check_risk_limits(
+            dict(trade), bot_config, reserved, market_event, realized_pnl=realized_pnl,
+        )
+        checks.append({"trade": key, "allowed": allowed is not None, "reason": reason})
+        if allowed is None:
+            if refused.get(key) != reason:
+                outcomes.append(f"{action} {trade.get('ticker')}: {reason}")
+                refused[key] = reason
+            continue
+        refused.pop(key, None)
         if hybrid and trade.get("follow"):
             approved, why, details = await _ai_approves(bot_config, trade, market_event, positions, realized_pnl)
             ai_details = details or ai_details
@@ -798,21 +843,16 @@ async def run_rule_cycle(
                 noted[key] = why
                 outcomes.append(f"{action} {trade.get('ticker')}: {why}")
                 continue
-        allowed, reason = check_risk_limits(
-            dict(trade), bot_config, positions, market_event, realized_pnl=realized_pnl,
-        )
-        checks.append({"trade": key, "allowed": allowed is not None, "reason": reason})
-        if allowed is None:
-            noted[key] = reason
-            outcomes.append(f"{action} {trade.get('ticker')}: {reason}")
-            continue
+        # A later open must fit even if an earlier close never executes.
+        reserved.append({**trade, "entry_price": _get_current_price(trade.get("ticker"), market_event)})
         accepted.append(trade)
-    # A key is re-tried once the rule stops proposing it (the strategy closed,
-    # the grid level filled), so the note never outlives its cause.
+    # Suppress duplicate refusals while a proposal persists. Recheck risk
+    # on each tick, but never pay the model twice for a vetoed signal.
     proposed = {f"{str(t.get('action') or '').upper()}:{t.get('ticker')}" for t in decision.trades}
-    for key in list(noted):
-        if key not in proposed:
-            noted.pop(key, None)
+    for cache in (noted, refused):
+        for key in list(cache):
+            if key not in proposed:
+                cache.pop(key, None)
 
     if not accepted and not outcomes:
         return DecisionResult(action_type="pass", reasoning=decision.reasoning)

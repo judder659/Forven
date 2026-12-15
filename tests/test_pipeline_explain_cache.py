@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -152,3 +153,75 @@ def test_parquet_schema_is_read_once_per_file_version(tmp_path, monkeypatch):
     pd.DataFrame({"timestamp": [1, 2, 3], "lsr": [1.0, 2.0, 3.0]}).to_parquet(path)
     assert hub._parquet_has_columns(path, ["timestamp", "lsr"]) is True
     assert opened["n"] == 2
+
+
+def test_filter_aliases_and_limit_share_one_bounded_cache(isolated: Path) -> None:
+    calls, compute = _counter()
+    for stage, limit in [("backtesting", 1001), ("gauntlet", 1000), (" VALIDATION ", 48888)]:
+        cache.cached_explain_pipeline(stage, limit, compute=compute)
+    assert calls["n"] == 1
+
+    # Arbitrary pagination sizes shouldn't pin hundreds of fleet reports in RAM or on disk.
+    for limit in range(1, 51):
+        cache.cached_explain_pipeline(limit=limit, compute=compute)
+    assert len(cache._entries) <= 12
+    assert len(list((isolated / "cache").glob("pipeline_explain_*.json"))) == 1
+
+
+def test_disk_snapshot_cannot_bleed_between_filters_or_replaced_databases(isolated: Path) -> None:
+    path = isolated / "forven.db"
+    path.touch()
+    calls, compute = _counter()
+    cache.cached_explain_pipeline(stage=None, compute=compute)
+    # A previously unrecognized stage used to sanitize to "all" in the file name.
+    cache.clear()
+    assert cache.cached_explain_pipeline(stage="!!", compute=compute)["build"] == 2
+    replacement = isolated / "restored.db"
+    replacement.touch()
+    replacement.replace(path)
+    assert cache.cached_explain_pipeline(stage=None, compute=compute)["build"] == 3
+    assert cache.cached_explain_pipeline(stage="!!", compute=compute)["build"] == 4
+
+
+def test_fresh_joiners_see_the_actual_failed_refresh(isolated: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    calls, compute = _counter()
+    cache.cached_explain_pipeline(compute=compute)
+    busy = threading.Event()
+    release = threading.Event()
+
+    def fail() -> dict:
+        busy.set()
+        assert release.wait(timeout=5)
+        return {"ok": False, "error": "temporarily unavailable"}
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(cache.cached_explain_pipeline, fresh=True, compute=fail)
+        assert busy.wait(timeout=5)
+        second = pool.submit(cache.cached_explain_pipeline, fresh=True, compute=fail)
+        time.sleep(0.05)
+        release.set()
+        answers = [f.result(timeout=5) for f in (first, second)]
+    assert [answer["ok"] for answer in answers] == [False, False]
+    # The older snapshot is still available for ordinary reads.
+    assert cache.cached_explain_pipeline(compute=compute)["build"] == 1
+
+
+def test_stale_refresh_is_reserved_before_starting_a_thread(
+    isolated: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls, compute = _counter()
+    cache.cached_explain_pipeline(compute=compute)
+    now = time.time() + cache.FRESH_SECONDS + 1
+    monkeypatch.setattr(cache.time, "time", lambda: now)
+    pending: list[threading.Thread] = []
+    with monkeypatch.context() as delay:
+        delay.setattr(threading.Thread, "start", lambda thread: pending.append(thread))
+        for _ in range(8):
+            answer = cache.cached_explain_pipeline(compute=compute)
+            assert answer["cache"]["refreshing"] and answer["build"] == 1
+    for thread in pending:
+        thread.run()
+    assert len(pending) == 1
+    assert calls["n"] == 2

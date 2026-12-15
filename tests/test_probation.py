@@ -164,7 +164,7 @@ def _trade(sid, *, execution_type="paper", kernel=True, status="CLOSED", pnl_usd
 
 
 @pytest.fixture
-def admission_env(forven_db, monkeypatch):
+def admission_env(forven_db, monkeypatch, liquid_market):
     """Probation with the outside world stubbed: every entry check passes unless a test says otherwise."""
     import forven.policy as policy
 
@@ -274,7 +274,7 @@ def test_operator_start_types_probation_and_trades_at_the_start_size(env):
     assert probation.order_scale("S1") == (0.25, {"size_pct": 25.0, "state": "active"})
 
 
-def test_bypass_skips_soft_checks_but_never_the_accounts_own(env):
+def test_bypass_skips_neither_evidence_nor_account_checks(env):
     _strategy("S1")
     with pytest.raises(probation.ProbationError):
         probation.start("S1", actor="api", confirm="PROBATION")  # no paper trades yet
@@ -1147,7 +1147,7 @@ def _robustness_row(sid, result_type, *, verdict="PASS", params_hash=None, engin
         )
 
 
-def test_probation_requires_core_robustness_tests_and_saves_holdout_shots(forven_db, monkeypatch):
+def test_probation_requires_core_robustness_tests_and_saves_holdout_shots(forven_db, monkeypatch, liquid_market):
     import forven.policy as policy
 
     holdout_submits = []
@@ -1188,15 +1188,19 @@ def test_probation_requires_core_robustness_tests_and_saves_holdout_shots(forven
     report = probation.entry_check("S1", submit_holdout_when_clear=True)
     assert not report["eligible"]
     check = next(c for c in report["failing"] if c["key"] == "robustness")
-    assert check["code"] == "robustness_failed" and check["bypassable"] is True
+    assert check["code"] == "robustness_failed" and check["bypassable"] is False
     assert "failed Cost stress" in check["detail"]
     assert holdout_submits == [False, False]
+    with pytest.raises(probation.ProbationError, match="failed Cost stress"):
+        probation.start("S1", actor="api", confirm="PROBATION", bypass=True)
+    assert probation.get_record("S1") is None
+    assert holdout_submits == [False, False, False]
 
     # Newer cost_stress PASS -> all 3 required tests pass (NOT_APPLICABLE jitter counts as pass), holdout shot fires!
     _robustness_row("S1", "cost_stress", verdict="PASS", hours_ago=1)
     report = probation.entry_check("S1", submit_holdout_when_clear=True)
     assert report["eligible"] is True
-    assert holdout_submits == [False, False, True]
+    assert holdout_submits == [False, False, False, True]
 
     # Toggling walk_forward on enforces it too.
     cfg = probation.config()
@@ -1331,11 +1335,26 @@ def test_custom_confirmation_and_period_reset(env, monkeypatch):
     custom = {"probation": {"confirm_trades": 2}}
     monkeypatch.setattr("forven.strategies.execution_contract.execution_binding",
                         lambda row: ({"result_id": "validated", "timeframe": "4h", "trade_mode": "long_only"}, None))
+    # With only probation overrides the production DSR default is enabled.
+    # Use a measured, variable confirmation series and two distinct paper returns.
+    with get_db() as conn:
+        conn.execute(
+            """INSERT INTO backtest_results
+               (result_id, strategy_id, result_type, symbol, timeframe, metrics_json, config_json)
+               VALUES ('validated', 'S1', 'backtest', 'BTC/USDT', '4h', ?, '{}')""",
+            (json.dumps({"total_trades": 100}),),
+        )
+    monkeypatch.setattr("forven.gauntlet.deflated_sharpe.trade_returns_for_row",
+                        lambda row, cfg: ([.01, .012, -.001, .02, .007] * 20, {"result_id": row["result_id"]}))
     _priced_trade("S1", direction="short")
     _trade("S1")
     assert not probation.entry_check("S1", custom)["eligible"]
-    _trade("S1")
-    assert probation.entry_check("S1", custom)["eligible"]
+    _trade("S1", tid="second-match")
+    with get_db() as conn:
+        conn.execute("UPDATE trades SET net_pnl_pct=.02 WHERE id='second-match'")
+    checked = probation.entry_check("S1", custom)
+    assert checked["eligible"]
+    assert next(c for c in checked["checks"] if c["key"] == "deflated_sharpe")["ok"]
     with get_db() as conn:
         conn.execute("UPDATE trades SET timeframe='1h'")
     assert probation.entry_check("S1", custom)["confirmation"]["matched"] == 0
@@ -1617,3 +1636,221 @@ def test_paper_rows_use_both_strategy_indexes_with_legacy_fallback() -> None:
         plan = [row[-1] for row in conn.execute("EXPLAIN QUERY PLAN " + query)]
         assert any("strategy_id=?" in line for line in plan)
         assert any("strategy=?" in line for line in plan)
+
+
+def test_pipeline_recency_uses_only_home_market_matches_and_current_rules(env) -> None:
+    from forven.pipeline_explain import explain_pipeline, explain_strategy
+
+    env["pace"] = (1.0, 0.01)
+    _strategy()
+    _trade("S1", tid="valid", opened_days_ago=7)
+    _trade("S1", tid="different", opened_days_ago=1)
+    with get_db() as conn:
+        conn.execute("UPDATE trades SET asset='ETH' WHERE id='different'")
+        last = conn.execute("SELECT closed_at FROM trades WHERE id='valid'").fetchone()["closed_at"]
+
+    for card in (explain_strategy("S1")["strategy"], explain_pipeline()["strategies"][0]):
+        evidence = card["evidence"]
+        assert evidence["paper"]["last_trade_at"] == last
+        assert evidence["probation"]["home_coin"] == "BTC"
+        comparisons = {check["metric"]: check for check in card["comparisons"]}
+        assert (comparisons["matched_trades"]["current"], comparisons["matched_trades"]["threshold"]) == (1, 2)
+        assert (comparisons["paper_days"]["current"], comparisons["paper_days"]["threshold"]) == (10, 21)
+        assert comparisons["matched_trades"]["passed"] is False
+        assert comparisons["paper_days"]["passed"] is False
+
+
+def test_pipeline_graduation_counts_qualified_trades_and_reports_unresolved(env, monkeypatch) -> None:
+    from forven.pipeline_explain import explain_pipeline, explain_strategy
+
+    monkeypatch.setattr("forven.policy.strategy_breadth", lambda sid: {"status": "done", "summary": {"verdict": "general"}})
+    _in_probation(env, trades=10)
+    _trade("S1", execution_type="live", opened_days_ago=0, kernel=False, tid="foreign")
+    for card in (explain_strategy("S1")["strategy"], explain_pipeline()["strategies"][0]):
+        assert card["pipeline_stage"] == "probation"
+        evidence = card["evidence"]["probation"]
+        assert (evidence["live_trades"], evidence["unresolved_trades"]) == (10, 1)
+        assert card["promotable"] is False
+        assert card["next_action"]["key"] == "reconcile_trades"
+        assert card["blockers"][0]["code"] == "unresolved_live_trades"
+        comparisons = {check["metric"]: check for check in card["comparisons"]}
+        assert comparisons["live_trades"]["passed"] is True
+        assert comparisons["live_return_pct"]["current"] is None
+        assert comparisons["live_return_pct"]["passed"] is None
+
+
+def test_pipeline_unavailable_and_paused_probation_cannot_appear_ready_for_full_size(env, monkeypatch) -> None:
+    from forven.pipeline_explain import explain_strategy
+
+    monkeypatch.setattr("forven.policy.strategy_breadth", lambda sid: {"status": "done", "summary": {"verdict": "general"}})
+    _in_probation(env, trades=10)
+    eligible = explain_strategy("S1")["strategy"]
+    assert eligible["promotable"] is True
+    assert eligible["next_action"]["key"] == "review_graduation"
+    probation.pause("S1", True, actor="api")
+    paused = explain_strategy("S1")["strategy"]
+    assert paused["promotable"] is False
+    assert paused["next_action"]["key"] == "review_probation"
+    assert "paused" in paused["gate_reason"]
+
+    def unavailable(*args, **kwargs) -> None:
+        raise RuntimeError("Unavailable")
+
+    monkeypatch.setattr(probation, "live_record", unavailable)
+    unknown = explain_strategy("S1")["strategy"]
+    assert unknown["pipeline_stage"] == "probation"
+    assert unknown["promotable"] is False
+    assert unknown["evidence"]["probation"]["live_trades"] is None
+    assert any(b["code"] == "probation_unavailable" for b in unknown["blockers"])
+
+
+def test_pipeline_records_a_missing_rebuild_as_repairable_evidence(env, monkeypatch) -> None:
+    from forven.pipeline_explain import explain_strategy
+
+    _strategy()
+    for _ in range(5):
+        _trade("S1")
+    monkeypatch.setattr(probation, "backtest_returns", lambda sid, cfg: ([], {}))
+    monkeypatch.setattr(probation, "backtest_rebuild_state", lambda sid: {"state": "failed", "attempts": 2})
+    report = explain_strategy("S1")["strategy"]
+    assert report["status"] == "waiting_evidence"
+    assert report["promotable"] is False
+    assert report["next_action"]["key"] == "run_backtest"
+    assert report["blockers"][0]["kind"] == "evidence"
+    assert report["blockers"][0]["code"] == "backtest_rebuild_failed"
+    with get_db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM gate_rejections").fetchone()[0] == 0
+
+
+def test_pipeline_ignores_future_watchdog_evidence_without_writing_a_replacement(env) -> None:
+    from forven.db import kv_set
+    from forven.pipeline_explain import explain_pipeline
+
+    _strategy()
+    future = (probation._now() + timedelta(hours=3)).isoformat()
+    stored = {
+        "checked_at": future,
+        "rules": probation._ready_rules(probation.knobs()),
+        "format": probation.READY_FORMAT,
+        "strategies": [{"strategy_id": "S1", "eligible": True, "failing": [], "checked_at": future}],
+    }
+    kv_set(probation.READY_KV_KEY, stored)
+    card = explain_pipeline()["strategies"][0]
+    assert card["status"] == "waiting_evidence"
+    assert card["promotable"] is False
+    assert card["evidence"]["probation"]["matched"] == 0
+    assert kv_get(probation.READY_KV_KEY) == stored
+
+
+@pytest.mark.parametrize("path", ["graduate", "full_size", "almost_full", "next_step"])
+def test_operator_cannot_jump_size_or_graduation_thresholds(env, monkeypatch, path):
+    monkeypatch.setattr("forven.policy.strategy_breadth", lambda sid: {"status": "done", "summary": {"verdict": "general"}})
+    _in_probation(env, trades=4)
+    before = probation.status("S1")
+    assert before["max_size_pct"] == 25 and not before["size_increase_block"]
+    assert [(c["key"], c["bypassable"]) for c in before["graduation"]["failing"]] == [("live_trades", False)]
+    with pytest.raises(probation.ProbationError, match="4 of 10 live trades|25%"):
+        if path == "graduate":
+            probation.graduate("S1", actor="api", confirm="GO LIVE", bypass=True)
+        else:
+            size = {"full_size": 100, "almost_full": 99.99, "next_step": 50}[path]
+            probation.set_size("S1", size, actor="api", confirm="GO LIVE")
+    assert probation.get_record("S1") == before["record"]
+
+
+def test_protective_trigger_blocks_increases_but_allows_reductions(ready_to_graduate, monkeypatch):
+    live_record = probation.live_record
+
+    def triggered(*args, **kwargs):
+        return {**live_record(*args, **kwargs), "triggers": [{"label": "Active drawdown trigger"}]}
+
+    monkeypatch.setattr(probation, "live_record", triggered)
+    report = probation.status("S1")
+    assert report["max_size_pct"] == 25
+    assert "Active drawdown trigger" in report["size_increase_block"]
+    assert [(c["key"], c["bypassable"]) for c in report["graduation"]["failing"]] == [("no_triggers", False)]
+    with pytest.raises(probation.ProbationError, match="Active drawdown trigger"):
+        probation.graduate("S1", actor="api", confirm="GO LIVE", bypass=True)
+    for size in (None, 40):
+        with pytest.raises(probation.ProbationError, match="Active drawdown trigger"):
+            probation.set_size("S1", size, actor="api")
+    probation.set_size("S1", 10, actor="api")
+    assert probation.get_record("S1")["size_pct"] == 10
+
+
+def test_paused_probation_allows_reduction_but_no_manual_increase(env):
+    _in_probation(env, trades=5)
+    probation.pause("S1", True, actor="api")
+    assert "paused" in probation.status("S1")["size_increase_block"]
+    with pytest.raises(probation.ProbationError, match="paused"):
+        probation.set_size("S1", 40, actor="api")
+    probation.set_size("S1", 10, actor="api")
+    assert probation.get_record("S1")["size_pct"] == 10
+    probation.pause("S1", False, actor="api")
+    assert probation.status("S1")["max_size_pct"] == 50
+
+
+def test_graduation_rechecks_threshold_after_concurrent_change(ready_to_graduate, monkeypatch):
+    from forven.db import kv_set
+
+    check = probation.graduation_check
+
+    def raced(*args, **kwargs):
+        decision = check(*args, **kwargs)
+        assert decision["eligible"]
+        cfg = probation.config()
+        cfg["probation"]["graduate_trades"] = 20
+        kv_set("forven:pipeline_thresholds", cfg)
+        return decision
+
+    monkeypatch.setattr(probation, "graduation_check", raced)
+    with pytest.raises(probation.ProbationError, match="Live evidence changed"):
+        probation.graduate("S1", actor="api", confirm="GO LIVE")
+    assert probation.get_record("S1")["state"] == "active"
+
+
+@pytest.mark.parametrize("key", ["start_size_pct", "step_size_pct"])
+def test_legacy_full_probation_size_never_authorizes_a_raise(env, monkeypatch, key):
+    _in_probation(env, trades=5)
+    cfg = probation.config()
+    cfg["probation"][key] = 100
+    monkeypatch.setattr(probation, "config", lambda: cfg)
+    assert probation.status("S1")["max_size_pct"] == 25
+    with pytest.raises(probation.ProbationError, match="below 100%"):
+        probation.set_size("S1", 99, actor="api")
+    probation.set_size("S1", 15, actor="api")
+    assert probation.get_record("S1")["size_pct"] == 15
+
+
+@pytest.mark.dsr_gate_default
+@pytest.mark.parametrize("marker", ["paper_test_simulation", "forced_test_signal"])
+def test_simulated_trades_cannot_supply_the_last_confirmation_or_cost_coverage(
+    env, marker: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _strategy()
+    with get_db() as conn:
+        conn.execute(
+            """INSERT INTO backtest_results
+               (result_id, strategy_id, result_type, symbol, timeframe, metrics_json, config_json)
+               VALUES ('validated', 'S1', 'backtest', 'BTC/USDT', '4h', ?, '{}')""",
+            (json.dumps({"total_trades": 100}),),
+        )
+    monkeypatch.setattr("forven.gauntlet.deflated_sharpe.trade_returns_for_row",
+                        lambda row, cfg: ([.01, .012, -.001, .02, .007] * 20, {"result_id": row["result_id"]}))
+    for i in range(4):
+        _trade("S1", tid=f"real-{i}")
+    with get_db() as conn:
+        conn.execute("UPDATE trades SET net_pnl_pct=.02 WHERE id='real-1'")
+    _trade("S1", execution_type="paper_challenger", tid="T-SIM")
+    first = probation.entry_check("S1")
+    assert first["eligible"] and first["confirmation"]["matched"] == 5, first["failing"]
+    assert next(c for c in first["checks"] if c["key"] == "deflated_sharpe")["ok"]
+    with get_db() as conn:
+        conn.execute("UPDATE trades SET signal_data=json_set(signal_data, ?, 1) WHERE id='T-SIM'", (f"$.{marker}",))
+    check = probation.entry_check("S1")
+    assert not check["eligible"] and check["confirmation"]["matched"] == 4
+    assert check["version"] != first["version"]
+    assert probation._paper_cost_coverage("S1", None, "BTC", 0.001)["trades"] == 4
+    _trade("S1", execution_type="paper_challenger", tid="T-REAL")
+    recovered = probation.entry_check("S1")
+    assert recovered["eligible"] and recovered["confirmation"]["matched"] == 5

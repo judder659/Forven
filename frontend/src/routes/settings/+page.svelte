@@ -1,11 +1,14 @@
 <script lang="ts">
-	import { onDestroy, onMount } from 'svelte';
+	import { onDestroy, onMount, setContext, tick } from 'svelte';
 	import { beforeNavigate, goto } from '$app/navigation';
 	import { get } from 'svelte/store';
 
-	import { getSettings, getForvenDashboard } from '$lib/api';
+	import { readSettings, settingsRevision } from '$lib/settings/read';
+	import { replaceOriginals } from '$lib/settings/values';
+	import { focusSettingsSection } from '$lib/settings/navigation';
 	import { SETTINGS_AREAS, SETTINGS_MANIFEST, type SettingsAreaId } from '$lib/settings/manifest';
-	import { clearDirty, dirtyFields } from '$lib/settings/dirty';
+	import { clearDirty, dirtyFields, savingSettings } from '$lib/settings/dirty';
+	import { STORAGE_GUARD, type StorageGuard } from '$lib/settings/storage';
 	import { openWizard } from '$lib/stores/setupWizard';
 
 	import SettingsSidebar from '$lib/components/settings/shell/SettingsSidebar.svelte';
@@ -25,14 +28,21 @@
 	let showChanged = false;
 	$: areaMeta = SETTINGS_AREAS.find((a) => a.id === activeArea);
 	let settings: Record<string, unknown> | null = null;
-	let dashboard: Record<string, unknown> | null = null;
 	let loadError: string | null = null;
 	let loading = true;
+	let disposed = false;
+	let loadId = 0;
+	let overviewVersion = 0;
+	let scrollTimer: ReturnType<typeof setTimeout> | undefined;
 
 	// In-app unsaved-changes guard (replaces native window.confirm).
 	let leavePromptOpen = false;
 	let pendingLeaveUrl: URL | null = null;
 	let confirmedLeave = false;
+	let pendingAreaHash: string | null = null;
+	let acceptedHash = '#data';
+	let archive: StorageGuard = { dirty: false, saving: false };
+	setContext(STORAGE_GUARD, (state: StorageGuard) => { archive = state; });
 
 	$: wizardIncomplete = settings != null && settings.setup_wizard_completed_at == null;
 
@@ -63,18 +73,26 @@
 	// the settings blob loads, so retry briefly until the element exists, then
 	// scroll it into view and focus it (the focus ring marks the field).
 	function scrollToHashField(): void {
-		if (typeof window === 'undefined') return;
+		clearTimeout(scrollTimer);
+		if (disposed || !settings || typeof window === 'undefined') return;
 		const fieldId = parseHashField(window.location.hash);
 		if (!fieldId) return;
 		let attempts = 0;
 		const tryScroll = () => {
 			const el = document.getElementById(fieldId) ?? document.getElementById(`group-${fieldId}`);
 			if (el) {
+				if (el.matches('section[id^="group-"]')) {
+					focusSettingsSection(el);
+					return;
+				}
 				revealField(el);
-				el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+				el.scrollIntoView({
+					block: 'center',
+					behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth'
+				});
 				(el as HTMLElement).focus?.({ preventScroll: true });
 			} else if (attempts++ < 30) {
-				setTimeout(tryScroll, 100);
+				scrollTimer = setTimeout(tryScroll, 100);
 			}
 		};
 		tryScroll();
@@ -93,13 +111,31 @@
 		}
 	}
 
+	function allowArea(hash: string): boolean {
+		if (parseHash(hash) === 'data' || (!archive.dirty && !archive.saving)) return true;
+		if (!archive.saving) {
+			pendingAreaHash = hash;
+			pendingLeaveUrl = null;
+			leavePromptOpen = true;
+		}
+		return false;
+	}
+
 	function handleHashChange(): void {
-		showChanged = window.location.hash === '#changed';
-		activeArea = parseHash(window.location.hash);
+		const hash = window.location.hash;
+		if (!allowArea(hash)) {
+			// Search, history and direct fragment changes bypass the sidebar.
+			if (hash !== acceptedHash) window.location.replace(acceptedHash);
+			return;
+		}
+		acceptedHash = hash;
+		showChanged = hash === '#changed';
+		activeArea = parseHash(hash);
 		scrollToHashField();
 	}
 
 	function setArea(id: string): void {
+		if (!allowArea(`#${id}`)) return;
 		if (id === 'changed') {
 			showChanged = true;
 			if (typeof window !== 'undefined') window.location.hash = '#changed';
@@ -113,34 +149,36 @@
 		}
 	}
 
-	onMount(() => {
-		showChanged = window.location.hash === '#changed';
-		activeArea = parseHash(window.location.hash);
+	async function loadSettings(): Promise<void> {
+		const id = ++loadId;
+		const initial = !settings;
+		loadError = null;
+		loading = initial;
+		try {
+			const result = await readSettings();
+			if (disposed || id !== loadId) return;
+			replaceOriginals(result);
+			settings = result as unknown as Record<string, unknown>;
+			overviewVersion++;
+		} catch (error) {
+			if (id === loadId) loadError = error instanceof Error ? error.message : 'Check the API connection.';
+		} finally {
+			if (id === loadId) loading = false;
+		}
+		if (!initial || id !== loadId) return;
+		await tick();
 		scrollToHashField();
-		window.addEventListener('hashchange', handleHashChange);
+	}
 
-		(async () => {
-			const [settingsResult, dashboardResult] = await Promise.allSettled([
-				getSettings(),
-				getForvenDashboard(),
-			]);
-			if (settingsResult.status === 'fulfilled') {
-				settings = settingsResult.value as unknown as Record<string, unknown>;
-			} else {
-				loadError =
-					settingsResult.reason instanceof Error
-						? settingsResult.reason.message
-						: 'Failed to load settings.';
-			}
-			dashboard =
-				dashboardResult.status === 'fulfilled'
-					? (dashboardResult.value as Record<string, unknown>)
-					: null;
-			loading = false;
-		})();
+	onMount(() => {
+		handleHashChange();
+		window.addEventListener('hashchange', handleHashChange);
+		return settingsRevision.subscribe(() => void loadSettings());
 	});
 
 	onDestroy(() => {
+		disposed = true;
+		clearTimeout(scrollTimer);
 		if (typeof window !== 'undefined') {
 			window.removeEventListener('hashchange', handleHashChange);
 		}
@@ -148,7 +186,7 @@
 
 	// A reload or closed tab can't use the in-app prompt; ask the browser to warn.
 	function handleBeforeUnload(event: BeforeUnloadEvent): void {
-		if (get(dirtyFields).size === 0) return;
+		if (!archive.dirty && !archive.saving && get(dirtyFields).size === 0 && !get(savingSettings)) return;
 		event.preventDefault();
 		event.returnValue = '';
 	}
@@ -159,20 +197,36 @@
 			confirmedLeave = false;
 			return;
 		}
-		if (get(dirtyFields).size === 0) return;
+		if (archive.saving || get(savingSettings)) {
+			navigation.cancel();
+			return;
+		}
+		if (!archive.dirty && get(dirtyFields).size === 0) return;
 		// Cancel and surface a styled in-app prompt instead of a native dialog.
 		navigation.cancel();
+		pendingAreaHash = null;
 		pendingLeaveUrl = navigation.to?.url ?? null;
 		leavePromptOpen = true;
 	});
 
 	function cancelLeave(): void {
+		pendingAreaHash = null;
 		leavePromptOpen = false;
 		pendingLeaveUrl = null;
 	}
 
 	function confirmLeave(): void {
 		leavePromptOpen = false;
+		if (pendingAreaHash !== null) {
+			// Only the archive panel unmounts. Keep unrelated global edits.
+			const hash = pendingAreaHash;
+			pendingAreaHash = null;
+			archive = { dirty: false, saving: false };
+			activeArea = parseHash(hash);
+			showChanged = hash === '#changed';
+			window.location.hash = hash;
+			return;
+		}
 		const url = pendingLeaveUrl;
 		pendingLeaveUrl = null;
 		// "Discard & leave" must actually discard: the save bar lives in the
@@ -189,18 +243,18 @@
 
 <svelte:window on:beforeunload={handleBeforeUnload} />
 
-<div class="min-h-full bg-sc-bg text-sc-ink p-3 md:p-6 space-y-6">
-	<header class="flex items-baseline justify-between gap-4 border-b border-sc-line pb-4">
+<div class="min-h-full bg-sc-bg text-sc-ink p-3 md:p-6 space-y-6" class:pb-40={$dirtyFields.size > 0}>
+	<header class="flex flex-wrap items-baseline justify-between gap-4 border-b border-sc-line pb-4">
 		<h1 class="text-[22px] font-semibold tracking-[-0.01em] text-sc-ink">Settings</h1>
-		<div class="w-full max-w-md"><SettingsSearch /></div>
+		{#if activeArea !== 'home' || showChanged}<div class="w-full max-w-md"><SettingsSearch /></div>{/if}
 	</header>
 
 	{#if wizardIncomplete}
 		<div
-			class="flex items-center justify-between gap-4 border border-yellow-900 bg-yellow-500/5 text-yellow-400 px-4 py-3"
+			class="flex flex-wrap items-center justify-between gap-4 border border-yellow-900 bg-yellow-500/5 text-yellow-400 px-4 py-3"
 			role="alert"
 		>
-			<span class="text-xs">Wizard incomplete — complete the onboarding wizard to finish setting up Forven.</span>
+			<span class="text-xs">Resume setup to choose your research pace or try a manual backtest.</span>
 			<button
 				type="button"
 				on:click={openWizard}
@@ -214,10 +268,17 @@
 	{#if loading}
 		<p class="py-20 text-center font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Loading settings…</p>
 	{:else if loadError && !settings}
-		<div class="border border-red-900 bg-red-500/5 px-4 py-3">
-			<p class="text-xs text-red-400">Failed to load settings: {loadError}</p>
+		<div role="alert" class="space-y-3 border border-red-900 bg-red-500/5 px-4 py-3">
+			<p class="text-sm text-red-400 [overflow-wrap:anywhere]">Could not load settings. {loadError}</p>
+			<button class="terminal-button" type="button" on:click={loadSettings}>Retry settings</button>
 		</div>
 	{:else if settings}
+		{#if loadError}
+			<div class="flex flex-wrap items-center gap-2 text-sm text-amber-300" role="alert">
+				<span>Saved values may be out of date. Check the connection and refresh before making more edits.</span>
+				<button type="button" class="terminal-button" on:click={loadSettings}>Retry settings</button>
+			</div>
+		{/if}
 		<div class="flex flex-col lg:flex-row gap-6">
 			<SettingsSidebar active={showChanged ? 'changed' : activeArea} onChange={setArea} />
 			<div class="flex-1 min-w-0">
@@ -240,7 +301,9 @@
 					</div>
 				{/if}
 				{#if activeArea === 'home'}
-					<SettingsHome {settings} {dashboard} />
+					{#key overviewVersion}
+						<SettingsHome {settings} />
+					{/key}
 				{:else}
 					{#key activeArea}
 						<SettingsAreaView area={activeArea} {settings} />
@@ -263,7 +326,11 @@
 					Discard unsaved changes?
 				</h2>
 				<p class="text-xs text-sc-ink2">
-					You have unsaved settings changes. Leaving this page will discard them.
+					{#if pendingAreaHash !== null}
+						Leaving Data will discard your unsaved archive edits. Other settings edits will be kept.
+					{:else}
+						You have unsaved settings changes. Leaving this page will discard them.
+					{/if}
 				</p>
 				<div class="flex justify-end gap-2">
 					<button

@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import logging
 import math
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from statistics import mean, stdev
 from typing import Any, Callable, Mapping
@@ -80,6 +81,7 @@ LIVE_RECHECK_KEY = "forven:paper_pool:live_recheck"
 _PAPER_STAGES = ("paper", "paper_trading")
 _KIND_CAPACITY = "capacity"
 _KIND_DIVERSITY = "diversity"
+_KIND_RECHECK = "recheck"
 # Queue entries not re-confirmed for this long are dropped (the strategy left the
 # gauntlet, or its evidence went stale and the next gate run re-queues it).
 _QUEUE_TTL_DAYS = 14
@@ -291,15 +293,59 @@ def paper_rows(conn) -> list:
     ).fetchall()
 
 
-def _queue_position(conn, strategy_id: str, score: float) -> tuple[int, int]:
-    rows = conn.execute(
-        "SELECT q.strategy_id, q.score FROM paper_queue q JOIN strategies s ON s.id = q.strategy_id "
-        "WHERE LOWER(TRIM(COALESCE(s.stage, ''))) = 'gauntlet' AND q.kind = ?",
-        (_KIND_CAPACITY,),
-    ).fetchall()
-    others = [float(row["score"] or 0.0) for row in rows if str(row["strategy_id"]) != strategy_id]
-    ahead = sum(1 for value in others if value > score)
-    return ahead + 1, len(others) + 1
+def release_waiter(conn: sqlite3.Connection, strategy_id: str) -> None:
+    """Release capacity rank only on an accepted transition or pending approval."""
+    ensure_schema(conn)
+    conn.execute("DELETE FROM paper_queue WHERE strategy_id = ?", (strategy_id,))
+
+
+def occupied_slots(conn: sqlite3.Connection) -> int:
+    return int(conn.execute(
+        "SELECT COUNT(*) FROM strategies WHERE LOWER(TRIM(COALESCE(stage, ''))) IN ('paper', 'paper_trading')"
+    ).fetchone()[0])
+
+
+def capped(knobs: Mapping[str, Any]) -> bool:
+    return any(knobs[key] for key in ("max_strategies", "max_per_market", "max_per_family"))
+
+
+def _stale_cutoff() -> str:
+    return (_now() - timedelta(days=_QUEUE_TTL_DAYS)).isoformat()
+
+
+def defer_waiter(conn: sqlite3.Connection, entry: Mapping[str, Any], reason: str) -> None:
+    """Keep the original age for revalidation without reserving a slot.
+
+    A newer gate decision owns the rank. Do not edit a row restored or
+    refreshed while this sweep evaluated the older evidence.
+    """
+    conn.execute(
+        """UPDATE paper_queue SET kind = ?, reason = ?
+           WHERE strategy_id = ? AND kind = ? AND updated_at = ? AND queued_at = ? AND score = ?""",
+        (_KIND_RECHECK, reason, entry["strategy_id"], _KIND_CAPACITY,
+         entry["updated_at"], entry["queued_at"], entry["score"]),
+    )
+
+
+def _queue_position(conn: sqlite3.Connection, strategy_id: str, score: float) -> tuple[int, int]:
+    # Match the displayed queue exactly, including ties. A new dry-run applicant
+    # comes after every existing waiter with the same score, just as on insert.
+    row = conn.execute(
+        """
+        SELECT COUNT(*) AS waiting,
+               COUNT(CASE WHEN q.score > :score OR
+                 (q.score = :score AND (candidate.queued_at IS NULL OR
+                   (q.queued_at, q.strategy_id) < (candidate.queued_at, :sid)))
+                 THEN 1 END) AS ahead
+        FROM paper_queue q JOIN strategies s ON s.id = q.strategy_id
+        LEFT JOIN paper_queue candidate ON candidate.strategy_id = :sid
+        WHERE LOWER(TRIM(COALESCE(s.stage, ''))) = 'gauntlet'
+          AND q.kind = :kind AND q.strategy_id <> :sid
+          AND julianday(q.updated_at) >= julianday(:cutoff)
+        """,
+        {"score": score, "sid": strategy_id, "kind": _KIND_CAPACITY, "cutoff": _stale_cutoff()},
+    ).fetchone()
+    return row["ahead"] + 1, row["waiting"] + 1
 
 
 def _record(conn, strategy_id: str, kind: str, score: float, market: str, family: str, reason: str) -> None:
@@ -322,24 +368,39 @@ def admission_reason(
     family_of: Callable[[Any], str],
     score_of: Callable[[Any], float],
     record: bool = True,
+    keep_place: bool = False,
 ) -> str | None:
     """None when a door-passing strategy may take a paper slot now, else why it waits.
 
     ``knobs`` is ``settings(config)``; ``family_of`` / ``score_of`` map a strategy
     row to its family and evidence rank. With ``record`` the decision is
     persisted: a waiting strategy is (re)queued with its rank, an admitted one
-    leaves the queue. The returned text starts "Paper pool" and contains
+    leaves the queue. Preflight uses keep_place so only the stage writer can
+    consume an earned slot. The returned text starts "Paper pool" and contains
     "waiting for a paper slot", which the gate maps to the non-merit
     ``paper_queue_full`` reason code.
     """
     cap = knobs["max_strategies"]
+    if not capped(knobs):
+        if record and not keep_place:
+            release_waiter(conn, strategy_id)
+        return None
     ensure_schema(conn)
     row = strategy_row(conn, strategy_id)
     if row is None:
         return None
     if str(row["stage"] or "").strip().lower() in _PAPER_STAGES:
         return None
-    paper = [r for r in paper_rows(conn) if str(r["id"]) != strategy_id]
+    # Never fetch an incumbent's backtest metrics or call out to its evidence
+    # store in the allocation transaction. Only family caps need design fields.
+    in_paper = "FROM strategies WHERE LOWER(TRIM(COALESCE(stage, ''))) IN ('paper', 'paper_trading')"
+    if knobs["max_per_family"] or knobs["max_per_market"]:
+        fields = "symbol, type, runtime_type, name, params" if knobs["max_per_family"] else "symbol"
+        paper = conn.execute(f"SELECT {fields} {in_paper}").fetchall()
+        occupied = len(paper)
+    else:
+        paper = []
+        occupied = occupied_slots(conn)
     market = market_of(row["symbol"])
     family = family_of(row)
     score = score_of(row)
@@ -363,14 +424,11 @@ def admission_reason(
                 f"(max {knobs['max_per_family']} per family) — waiting for a paper slot"
             )
     if reason is None and cap:
-        if record:
-            # Rank among the waiting strategies, including this one's current score.
-            _record(conn, strategy_id, _KIND_CAPACITY, score, market, family, "")
         position, waiting = _queue_position(conn, strategy_id, score)
-        free = cap - len(paper)
+        free = cap - occupied
         if free <= 0:
             reason = (
-                f"Paper pool full: {len(paper)}/{cap} strategies in paper — waiting for a paper slot "
+                f"Paper pool full: {occupied}/{cap} strategies in paper — waiting for a paper slot "
                 f"(queue position {position} of {waiting}, ranked by trade pace, timeframe and recorded evidence)"
             )
         elif position > free:
@@ -380,45 +438,58 @@ def admission_reason(
             )
     if record:
         if reason is None:
-            conn.execute("DELETE FROM paper_queue WHERE strategy_id = ?", (strategy_id,))
+            if not keep_place:
+                conn.execute("DELETE FROM paper_queue WHERE strategy_id = ?", (strategy_id,))
         else:
             _record(conn, strategy_id, kind, score, market, family, reason)
     return reason
 
 
-def queue_snapshot(conn, limit: int = 100) -> list[dict[str, Any]]:
-    """Waiting strategies, best evidence first."""
+def queue_head(conn: sqlite3.Connection, limit: int) -> tuple[list[dict[str, Any]], int]:
+    """Read the queue head and full depth in the same snapshot."""
     ensure_schema(conn)
     rows = conn.execute(
-        "SELECT q.* FROM paper_queue q JOIN strategies s ON s.id = q.strategy_id "
+        "SELECT q.*, COUNT(*) OVER () AS waiting FROM paper_queue q "
+        "JOIN strategies s ON s.id = q.strategy_id "
         "WHERE LOWER(TRIM(COALESCE(s.stage, ''))) = 'gauntlet' "
-        "ORDER BY q.score DESC, q.queued_at ASC LIMIT ?",
-        (int(limit),),
+        "AND julianday(q.updated_at) >= julianday(?) "
+        "ORDER BY q.score DESC, q.queued_at ASC, q.strategy_id ASC LIMIT ?",
+        (_stale_cutoff(), int(limit)),
     ).fetchall()
-    return [dict(row) for row in rows]
+    waiting = int(rows[0]["waiting"]) if rows else 0
+    queue = [dict(row) for row in rows]
+    for entry in queue:
+        del entry["waiting"]
+    return queue, waiting
+
+
+def queue_snapshot(conn: sqlite3.Connection, limit: int = 100) -> list[dict[str, Any]]:
+    """Waiting strategies, best evidence first."""
+    return queue_head(conn, limit)[0]
 
 
 def prune_queue(conn) -> int:
     """Drop queue entries whose strategy left the gauntlet or that went stale."""
     ensure_schema(conn)
-    stale = (_now() - timedelta(days=_QUEUE_TTL_DAYS)).isoformat()
     cur = conn.execute(
         "DELETE FROM paper_queue WHERE strategy_id NOT IN "
         "(SELECT id FROM strategies WHERE LOWER(TRIM(COALESCE(stage, ''))) = 'gauntlet') "
-        "OR datetime(updated_at) < datetime(?)",
-        (stale,),
+        "OR julianday(updated_at) < julianday(?)",
+        (_stale_cutoff(),),
     )
     return int(cur.rowcount or 0)
 
 
-def pool_summary(knobs: Mapping[str, Any], in_paper: int, queue: list[dict[str, Any]]) -> dict[str, Any]:
+def pool_summary(
+    knobs: Mapping[str, Any], in_paper: int, queue: list[dict[str, Any]], *, waiting: int | None = None,
+) -> dict[str, Any]:
     """Occupancy, limits and the queue head, for the gate report and pipeline explain."""
     return {
         "in_paper": int(in_paper),
         "max_strategies": knobs["max_strategies"],
         "max_per_market": knobs["max_per_market"],
         "max_per_family": knobs["max_per_family"],
-        "waiting": len(queue),
+        "waiting": len(queue) if waiting is None else waiting,
         "queue": queue,
         "retirement": {key: value for key, value in knobs.items() if key.startswith("retire_")},
     }
@@ -501,9 +572,13 @@ def expected_trade_gap_days(trades: float | None, span_days: float | None) -> fl
     return float(span_days) / float(trades)
 
 
-def trade_activity(conn, strategy_id: str, since: str | None) -> tuple[bool, str | None]:
-    """(has an open paper trade, latest paper trade timestamp since paper entry)."""
-    params: list[object] = [strategy_id]
+def trade_activity(conn: sqlite3.Connection, strategy_id: str, since: str | None) -> tuple[bool, str | None]:
+    """Retain every open position, but measure activity on real paper evidence."""
+    from forven.transition_evidence import PAPER_FORWARD_SQL
+
+    # Paper retirement checks every strategy. Match COALESCE's NULL-only
+    # fallback via both existing indexes instead of scanning all trades each time.
+    params: list[object] = [strategy_id, strategy_id]
     where_since = ""
     if since:
         where_since = " AND datetime(COALESCE(closed_at, opened_at, created_at)) >= datetime(?)"
@@ -511,8 +586,9 @@ def trade_activity(conn, strategy_id: str, since: str | None) -> tuple[bool, str
     row = conn.execute(
         "SELECT SUM(CASE WHEN UPPER(COALESCE(status, '')) = 'OPEN' THEN 1 ELSE 0 END) AS open_count, "
         "MAX(COALESCE(closed_at, opened_at, created_at)) AS last_at FROM trades "
-        "WHERE COALESCE(strategy_id, strategy) = ? "
-        "AND LOWER(COALESCE(execution_type, '')) LIKE 'paper%'" + where_since,
+        "WHERE (strategy_id = ? OR (strategy_id IS NULL AND strategy = ?)) "
+        "AND LOWER(COALESCE(execution_type, '')) LIKE 'paper%' "
+        f"AND (UPPER(status)='OPEN' OR {PAPER_FORWARD_SQL})" + where_since,
         tuple(params),
     ).fetchone()
     if row is None:

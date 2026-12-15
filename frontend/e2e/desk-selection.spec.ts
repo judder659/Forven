@@ -1,7 +1,8 @@
 import { expect, test } from 'playwright/test';
 
-// Vite also serves /src/lib/api/*.ts. Only intercept backend endpoints.
-const isApiRequest = (url: URL) => url.pathname.startsWith('/api/');
+// Exercise the real backend access handshake before simulating offline Desk data.
+// Vite also serves /src/lib/api/*.ts, which must never be intercepted here.
+const isApiRequest = (url: URL) => url.pathname.startsWith('/api/') && url.pathname !== '/api/health/access';
 test.beforeEach(async ({ page }) => {
 	await page.addInitScript(() => localStorage.setItem('forven.risk_disclaimer.ack', '1'));
 });

@@ -8,11 +8,9 @@ service logic of its own. Closing it leaves Forven running.
 
 from __future__ import annotations
 
-import os
 import subprocess
 import sys
 import threading
-import webbrowser
 from pathlib import Path
 
 import gi
@@ -175,10 +173,6 @@ class LauncherWindow(Gtk.Window):
         self.run_action(["-y", *args])
 
     def run_action(self, args: list[str]) -> None:
-        if args == ["open"]:
-            port = os.environ.get("FRONTEND_PORT", "5173")
-            webbrowser.open(f"http://localhost:{port}")
-            return
         if self.busy:
             return
         self.set_busy(True, "Working... the activity box shows progress.")

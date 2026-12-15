@@ -176,11 +176,15 @@ class TestGoLiveArming:
 
     def test_manager_start_refuses_live_bot_without_stop(self, forven_db):
         from forven.bot_factory.manager import BotManager
-        from forven.db import update_bot
+        from forven.db import get_db, update_bot
 
         bot_id = _make_bot(stop_loss_pct=2.0)
         _arm_live(bot_id)
-        update_bot(bot_id, {"stop_loss_pct": None})
+        with pytest.raises(ValueError, match="paper"):
+            update_bot(bot_id, {"stop_loss_pct": None})
+        # Simulate an out-of-band legacy row. Public edits cannot create one.
+        with get_db() as conn:
+            conn.execute("UPDATE bot_configs SET stop_loss_pct = NULL WHERE id = ?", (bot_id,))
         with pytest.raises(ValueError, match="stop_loss_pct"):
             BotManager.get_instance().start_bot(bot_id)
 

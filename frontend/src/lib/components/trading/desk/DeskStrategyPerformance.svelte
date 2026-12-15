@@ -20,7 +20,7 @@
 			? { label: 'Book balance', value: fmtUsd(perf.balance), note: `started at ${fmtUsd(perf.capital, { digits: 0 })}`, tone: '' }
 			: { label: 'Capital slice', value: perf.capital !== null ? fmtUsd(perf.capital) : '—', note: 'today, sizes each trade', tone: '' },
 		{ label: 'Closed trades', value: fmtUsd(perf.realized, { signed: true }), note: 'net of fees and funding', tone: toneClass(perf.realized) },
-		{ label: 'Open P&L', value: row.legs.length ? fmtUsd(perf.open, { signed: true }) : 'Flat', note: row.legs.length ? 'at the live mark' : '', tone: row.legs.length ? toneClass(perf.open) : '' },
+		{ label: 'Open P&L', value: row.legs.length ? fmtUsd(row.openPnl, { signed: true }) : 'Flat', note: row.openPnl === null ? 'Awaiting a fill or current mark' : row.legs.length ? 'at the live mark' : '', tone: row.legs.length ? toneClass(row.openPnl) : '' },
 		...(Math.abs(perf.openCosts) >= 0.005
 			? [{ label: 'Open-leg costs', value: fmtUsd(perf.openCosts, { signed: true }), note: 'fees and funding already charged', tone: toneClass(perf.openCosts) }]
 			: []),

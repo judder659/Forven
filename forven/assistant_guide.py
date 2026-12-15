@@ -21,6 +21,9 @@ pages are added or renamed.
 from __future__ import annotations
 
 import re
+from urllib.parse import unquote
+
+from forven.navigation import is_recall_path
 
 # ---------------------------------------------------------------------------
 # Pages — every user-facing route, what it's for, and its main actions.
@@ -31,7 +34,7 @@ PAGES: list[dict] = [
         "route": "/",
         "name": "Dashboard",
         "kind": "dashboard",
-        "summary": "Live operations overview: KPIs, system pulse, data integrity, alerts feed, scheduler watch, agent activity, pipeline health.",
+        "summary": "Start an offline example or review positions, performance, alerts and data health.",
         "actions": [
             "Scan headline KPIs and the equity/exposure strip",
             "Read the alerts feed and data-integrity panel",
@@ -50,11 +53,25 @@ PAGES: list[dict] = [
             "Jobs, Storage, Log: follow or cancel background work, reclaim space (restorable from the trash)",
         ],
     },
+    *[
+        {"route": f"/data/{slug}", "name": name, "kind": "data_engine", "summary": summary, "actions": [summary]}
+        for slug, name, summary in (
+            ("setup", "Data setup", "Start from a download preset and review its estimate."),
+            ("catalog", "Data catalog", "Search stored series by market, timeframe, stream and venue."),
+            ("coverage", "Data coverage", "Review missing series and history before running a test."),
+            ("get", "Get data", "Estimate and queue a market data download."),
+            ("import", "Import file", "Preview and validate a CSV before importing it."),
+            ("jobs", "Data jobs", "Follow downloads and imports or inspect a failed job."),
+            ("storage", "Data storage", "Review storage usage and restorable trash."),
+            ("log", "Data log", "Review changes and automatic data collection."),
+            ("series/{symbol}/{timeframe}", "Series detail", "Inspect one stored series, coverage and gaps."),
+        )
+    ],
     {
         "route": "/strategy-creator",
         "name": "Strategy Creator",
         "kind": "strategy_creator",
-        "summary": "Visual rule builder: author or edit a strategy without writing code, then send it into the pipeline.",
+        "summary": "Build a strategy with visual rules or Python and review it before submission.",
         "actions": [
             "Build entry/exit rules visually",
             "Open and edit an existing strategy",
@@ -66,14 +83,14 @@ PAGES: list[dict] = [
         "route": "/backtest/new",
         "name": "Manual Backtest",
         "kind": "backtest",
-        "summary": "Configure and run a one-off backtest and view its result summary.",
+        "summary": "Run a one-off test with stored data or try the local example without an AI provider.",
         "actions": ["Pick strategy/symbol/timeframe/window and run", "Review the result summary"],
     },
     {
         "route": "/lab",
         "name": "The Forge",
         "kind": "lab",
-        "summary": "The strategy pipeline board across lifecycle stages (quick_screen → gauntlet → paper → live) with gate status per strategy.",
+        "summary": "Browse strategies, stages and gate status from Quick Screen through paper, live probation and graduation.",
         "actions": [
             "Browse/sort strategies by stage, trades, robustness, gate status",
             "Move a strategy to another stage (gated)",
@@ -94,19 +111,19 @@ PAGES: list[dict] = [
     },
     {
         "route": "/lab/backtests",
-        "name": "All Backtests",
+        "name": "Backtest history",
         "kind": "lab",
-        "summary": "Table of every backtest run, sortable by return/CAGR.",
+        "summary": "Search and sort saved runs, then open the exact report. Offline examples do not count as evidence.",
         "actions": ["Sort and inspect past backtest runs"],
     },
     {
         "route": "/risk",
         "name": "Risk Command",
         "kind": "risk",
-        "summary": "Emergency controls: emergency halt (close all + halt), kill-switch toggle/reset, equity/HWM re-baseline, live portfolio budget and held-pair correlations.",
+        "summary": "Review limits, exposure, halt status, emergency controls and equity baselines.",
         "actions": [
-            "EMERGENCY HALT: close all positions and halt trading",
-            "Toggle or reset the kill-switch",
+            "Request an emergency halt and verify the resulting positions and orders",
+            "Review the halt reason and any outstanding restrictions",
             "Re-baseline equity/HWM to a fresh wallet reading",
             "Review live budget usage and pair correlations",
         ],
@@ -150,6 +167,13 @@ PAGES: list[dict] = [
         "actions": ["Create a bot (from template or strategy)", "List/start/stop bots", "Kill-all bots"],
     },
     {
+        "route": "/bot-factory/arena",
+        "name": "Bot Arena",
+        "kind": "bot_factory",
+        "summary": "Compare bots by replaying a shared market window.",
+        "actions": ["Start a replay or inspect earlier comparisons"],
+    },
+    {
         "route": "/bot-factory/{id}",
         "name": "Bot detail",
         "kind": "bot_factory",
@@ -170,7 +194,7 @@ PAGES: list[dict] = [
     },
     {
         "route": "/agents",
-        "name": "Agent Hub",
+        "name": "Agents",
         "kind": "agents",
         "summary": "The agent roster and its plumbing: tasks, providers & API keys, models, routing & fallbacks, schedules, health, agent terminal.",
         "actions": [
@@ -194,6 +218,16 @@ PAGES: list[dict] = [
         "actions": ["Review what the Brain saw/decided/spawned", "Edit working notes"],
     },
     {
+        "route": "/brain/{kind}/{id}",
+        "name": "Brain recall",
+        "kind": "brain_recall",
+        "summary": "Open the exact decision or task returned by recall. Use its deep link and positive row ID.",
+        "actions": [
+            "Review a decision at /brain/decisions/{id}",
+            "Read a run at /brain/tasks/{id}",
+        ],
+    },
+    {
         "route": "/diagnostics",
         "name": "Diagnostics",
         "kind": "diagnostics",
@@ -202,10 +236,10 @@ PAGES: list[dict] = [
     },
     {
         "route": "/pipeline",
-        "name": "Pipeline",
+        "name": "Operations",
         "kind": "pipeline",
-        "summary": "Background processes, scheduler jobs, and autopilot status.",
-        "actions": ["Watch background jobs and scheduler state"],
+        "summary": "Strategies shows gate decisions, queue depth and worker activity. Processes and Code Review show background work.",
+        "actions": ["Review the next action for a blocked strategy", "Watch background jobs and scheduler state"],
     },
     {
         "route": "/integrations",
@@ -222,13 +256,20 @@ PAGES: list[dict] = [
         "actions": ["Register or test an MCP server", "Grant servers to agents"],
     },
     {
+        "route": "/integrations/mcp/{name}",
+        "name": "Tool server detail",
+        "kind": "integrations",
+        "summary": "Inspect a configured MCP server, its tools, and access.",
+        "actions": ["Review tool server details"],
+    },
+    {
         "route": "/settings",
         "name": "Settings",
         "kind": "settings",
-        "summary": "Sectioned settings: home, data, lab (backtest window + gate thresholds/presets), trading, hyperliquid, notifications, system, danger zone.",
+        "summary": "Review automation, risk, exchange, strategy pipeline, backtesting, data, AI, notifications and system settings.",
         "actions": [
-            "Tune pipeline gate thresholds (presets: relaxed/default/strict — every threshold editable)",
-            "Set the Lab backtest window",
+            "Review Strategy pipeline presets (Relaxed, Default, Strict and Custom) and their effective thresholds",
+            "Review backtest defaults and evaluation windows in Backtesting",
             "Configure Hyperliquid credentials",
             "Choose which events pop up, which go to Discord, and which sidebar badges show (Notifications)",
             "Danger zone: factory reset",
@@ -238,7 +279,7 @@ PAGES: list[dict] = [
         "route": "/tasks",
         "name": "Task queue",
         "kind": "tasks",
-        "summary": "Agent task queue and task containers.",
+        "summary": "Redirects to the Tasks tab in Agents.",
         "actions": ["Review, assign, or dismiss agent tasks"],
     },
     {
@@ -269,40 +310,40 @@ HOWTOS: dict[str, dict] = {
     "run-backtest": {
         "title": "Backtest a strategy",
         "steps": [
-            "Ask me here — I run local backtests directly and report headline metrics.",
-            "Manual: /backtest/new to configure a one-off run.",
+            "First run without data? Open /backtest/new?example=1 for an offline example. It cannot qualify a strategy for trading.",
+            "Open Manual Backtest (/backtest/new) to test stored candles. No AI provider is required.",
             "From a strategy's detail page (/lab/strategy/{id}) you can run and review results in place.",
-            "Every past run is listed under All Backtests (/lab/backtests).",
+            "Search Backtest history (/lab/backtests) to reopen a saved report.",
         ],
         "routes": ["/backtest/new", "/lab/backtests"],
     },
     "advance-to-gauntlet": {
         "title": "Get a strategy into the gauntlet (automated evaluation)",
         "steps": [
-            "The quick-screen gate must pass on BOTH the in-sample and out-of-sample windows of a canonical backtest over the configured Backtest window (Settings › Lab).",
-            "Ask me to enqueue it — I pre-screen and advance it (assistant_enqueue_candidate); this is evaluation only, never paper/live.",
-            "Or use the stage control on The Forge / strategy detail.",
-            "The gauntlet then runs automatically: backtest → optimization → robustness suite (walk-forward, Monte Carlo, param jitter, cost stress, regime split) → verdict.",
+            "Open the strategy in The Forge. Check its market, timeframe, data coverage and current Quick Screen requirements.",
+            "With actions enabled, ask me to queue the registered candidate. The scheduler reuses existing work and checks the active gates.",
+            "Track its next action in Operations → Strategies (/pipeline). Wait for queued work, backfills and required approvals.",
+            "After Quick Screen, Gauntlet runs the configured optimization and validation steps. Check the measured results before requesting any transition.",
         ],
-        "routes": ["/lab"],
+        "routes": ["/lab", "/pipeline"],
     },
     "promote-to-paper": {
         "title": "Promote a strategy to paper trading",
         "steps": [
-            "The paper gate reads the PERSISTED robustness verdict from the gauntlet — the strategy must have passed it.",
+            "Check the current paper gate, including required Gauntlet results and available pool capacity. A full pool can mean a wait after validation.",
             "Check what's blocking: ask me for the gate report, or open the strategy detail page's gate/robustness sections.",
-            "Gate thresholds are editable in Settings › Lab (presets: relaxed/default/strict).",
-            "Promotion from chat is confirm-gated — I propose it and you approve the card. Or use the stage control in The Forge.",
+            "Review the effective preset and thresholds under Settings → Strategy pipeline (/settings#lab).",
+            "For an eligible strategy, review the stage change in The Forge or confirm the proposal in chat. Check the new stage after submission.",
         ],
         "routes": ["/lab", "/settings"],
     },
     "go-live": {
         "title": "Take a strategy live",
         "steps": [
-            "Hard requirements: positive backtested expectancy AND successful paper trading — no exceptions.",
-            "Check readiness: ask me for the gate report toward live.",
-            "Going live requires operator approval plus typed 'GO LIVE' arming with a per-strategy notional ceiling.",
-            "Assign a named wallet/sub-account so live capital is isolated (Settings › Hyperliquid / wallet picker at arming).",
+            "Review the paper record and each live probation entry check on the strategy page.",
+            "Probation trades real capital at reduced size. Review the target size, network and wallet before any operator decision.",
+            "Manual entry uses the PROBATION confirmation on the strategy page. Graduation to full size is a separate decision with GO LIVE confirmation or explicitly authorized automation.",
+            "Check the assigned wallet, live authorization and notional ceiling. Settings → Exchange shows the network and account configuration.",
             "Live opens are further gated by the portfolio budget: risk caps, asset/group exposure limits, and correlation-weighted exposure (see /risk).",
         ],
         "routes": ["/lab", "/risk", "/settings"],
@@ -311,9 +352,9 @@ HOWTOS: dict[str, dict] = {
         "title": "Manage live risk / stop everything",
         "steps": [
             "Risk Command (/risk) is the emergency page.",
-            "EMERGENCY HALT immediately closes all positions and halts trading.",
-            "The kill-switch fires automatically at 10% drawdown; 5% daily loss limit and 2% max risk per trade always apply. You can toggle/reset it here.",
-            "Re-baseline equity/HWM to a fresh wallet reading if the baseline is stale.",
+            "Emergency halt requests a trading stop and position closures. Verify remaining positions and orders before assuming the account is flat.",
+            "Review the active drawdown, daily-loss and per-trade limits in Settings → Live trading & risk. Resolve the incident before considering a reset.",
+            "Check wallet freshness and the high-water mark. Never change a baseline to clear a risk limit.",
             "Ask me for portfolio status any time — I read live equity, drawdown, and open positions.",
         ],
         "routes": ["/risk"],
@@ -389,8 +430,8 @@ HOWTOS: dict[str, dict] = {
     "configure-settings": {
         "title": "Find your way around Settings",
         "steps": [
-            "Settings (/settings) has areas: Overview, Automation, Live trading & risk, Portfolio, Exchange, Strategy pipeline, Backtesting, Data, AI & agents, Notifications, System, Danger zone.",
-            "Automation: what runs on its own and what waits for you (system mode, promotions, probation). Strategy pipeline: every gate threshold, in pipeline order.",
+            "Settings (/settings) has areas: Overview, Automation, Live trading & risk, Exchange, Strategy pipeline, Backtesting, Data, AI & agents, Notifications, System, Danger zone.",
+            "Automation: what runs on its own and what waits for you (system mode, promotions, probation). Strategy pipeline shows the active preset and configurable gate thresholds.",
             "Live trading & risk: risk limits, each showing the value the engine enforces. Exchange: Hyperliquid credentials and wallets.",
             "AI & agents > What the assistant knows about you: name, timezone, how you trade, and rules the assistant must follow.",
             "Notifications: for every kind of event, whether it pops up in the app and whether it goes to Discord; which sidebar badges show; Discord credentials; and a test button.",
@@ -404,7 +445,7 @@ HOWTOS: dict[str, dict] = {
             "The Forge (/lab) → 'Submit idea': describe the idea, fill in any fields you know, or paste a URL.",
             "The strategy-developer writes it up (what it exploits, why, and what would prove it wrong) and builds strategies from it.",
             "Those strategies enter quick_screen; each strategy's page shows the idea it tests.",
-            "Separately, the strategy-creation job writes and builds new ideas on its own within the daily budget (Settings › Research).",
+            "Separately, the strategy-creation job writes and builds new ideas on its own within the daily budget (Settings → AI & agents).",
         ],
         "routes": ["/lab"],
     },
@@ -423,7 +464,7 @@ HOWTOS: dict[str, dict] = {
         "title": "Diagnose a problem",
         "steps": [
             "Diagnostics (/diagnostics): run the self-check snapshot; resume interrupted tasks.",
-            "Pipeline (/pipeline): background processes and scheduler jobs — is work actually flowing?",
+            "Open Operations → Strategies (/pipeline) for queue depth, blocked steps and worker freshness. Processes shows scheduler jobs.",
             "Dashboard alerts feed and Data Integrity panel surface active issues.",
             "Ask me for an ops overview — I read system mode, kill-switch, scheduler, approvals, and recent alerts in one shot.",
         ],
@@ -444,9 +485,9 @@ HOWTOS: dict[str, dict] = {
             "Ask me for its gate report — it lists exactly which gates pass/fail toward the next stage.",
             "Common causes: too few trades, failed walk-forward/robustness, missing data coverage for its symbol/timeframe, or an errored validation that needs a re-run.",
             "The strategy detail page shows gauntlet status and robustness results per test.",
-            "Thresholds too strict for research? Settings › Lab — use the relaxed preset or edit individual gates.",
+            "Follow the next action. Repair missing data before retrying, wait for queued work and never tune on a held-back failure. Keep untestable archives separate from merit rejections.",
         ],
-        "routes": ["/lab", "/settings"],
+        "routes": ["/lab", "/pipeline", "/data/coverage"],
     },
 }
 
@@ -459,11 +500,10 @@ CONCEPTS: dict[str, dict] = {
     "lifecycle": {
         "title": "Strategy lifecycle stages",
         "body": (
-            "quick_screen (fresh draft; must pass a quick backtest screen) → gauntlet "
-            "(automated evaluation suite) → paper (simulated trading with real market data) → "
-            "live_graduated (real money on an isolated wallet). Terminal states: archived, rejected, "
-            "backtest_failed. Transitions are enforced by promotion gates; going live also needs "
-            "operator approval."
+            "Quick Screen → Gauntlet → paper → live probation → graduated live. Paper is simulated. "
+            "Live probation uses real capital at reduced size and requires separate authorization. "
+            "The stored live_graduated stage includes probation. Read the current gate report to "
+            "distinguish them. A strategy archived as untestable lacks a fair test."
         ),
     },
     "gauntlet": {
@@ -480,17 +520,17 @@ CONCEPTS: dict[str, dict] = {
     "gates": {
         "title": "Promotion gates & presets",
         "body": (
-            "Every stage transition is gated on metrics (trades, profit factor, Sharpe, drawdown, "
-            "robustness). Presets — relaxed / default / strict — are premade threshold sets; every "
-            "individual threshold is editable in Settings › Lab. Philosophy: achievable paper, strict live."
+            "Read the gate report for actual measurements and the threshold applied to each. "
+            "Settings → Strategy pipeline shows Relaxed, Default, Strict or Custom. Missing "
+            "evidence, capacity waits, approvals and measured rejections have different next actions."
         ),
     },
     "kill-switch": {
         "title": "Kill-switch & hard risk rules",
         "body": (
-            "Non-negotiable: 10% drawdown kill-switch, 5% daily loss limit, 2% max risk per trade. "
-            "The kill-switch halts trading automatically; Risk Command (/risk) has the manual "
-            "emergency halt (close all + halt) and kill-switch reset."
+            "Read the active drawdown, daily-loss and per-trade limits from the current risk "
+            "profile. Risk Command (/risk) shows active halts and position exposure. Verify "
+            "wallet freshness and reconcile orders after any emergency action."
         ),
     },
     "regime": {
@@ -528,9 +568,9 @@ CONCEPTS: dict[str, dict] = {
     "paper-parity": {
         "title": "Paper ↔ backtest parity",
         "body": (
-            "Paper trading runs the same execution kernel as backtests (same sizing — default 1% "
-            "portfolio risk — same exits), so paper results are evidence, not vibes. Live fills at the "
-            "current mark; paper mirrors it with live-tick stop/TP fills."
+            "Compare simulated paper trades against the validated backtest configuration. "
+            "Check fees, slippage, funding and execution settings. Real fills can differ from "
+            "both simulations. Verify orders and fills before reporting live exposure."
         ),
     },
     "bots-vs-strategies": {
@@ -550,6 +590,7 @@ CONCEPTS: dict[str, dict] = {
 
 _PARAM_ROUTE_PATTERNS: tuple[re.Pattern, ...] = (
     re.compile(r"^/lab/strategy/[^/?#]+$"),
+    re.compile(r"^/data/series/[^/?#]+/[^/?#]+$"),
     re.compile(r"^/bot-factory/[^/?#]+$"),
     re.compile(r"^/tasks/[^/?#]+$"),
     re.compile(r"^/integrations/mcp/[^/?#]+$"),
@@ -557,7 +598,7 @@ _PARAM_ROUTE_PATTERNS: tuple[re.Pattern, ...] = (
 
 _STATIC_ROUTES: frozenset[str] = frozenset(
     p["route"] for p in PAGES if "{" not in p["route"]
-)
+) | {"/approval", "/settings/profile", "/trading"}  # legacy redirects
 
 _QUERY_RE = re.compile(r"^[\w.=&%-]*$")
 
@@ -567,13 +608,24 @@ def is_valid_app_route(route: str) -> bool:
     raw = str(route or "").strip()
     if not raw.startswith("/") or "://" in raw or raw.startswith("//"):
         return False
-    path, _, query = raw.partition("?")
-    if query and not _QUERY_RE.match(query):
+    route_path, _, section = raw.partition("#")
+    path, _, query = route_path.partition("?")
+    if query and not _QUERY_RE.fullmatch(query):
         return False
     path = path.rstrip("/") or "/"
-    if path in _STATIC_ROUTES:
+    if section and (path != "/settings" or not re.fullmatch(r"[a-z]+(?:/[\w.-]+)?", section)):
+        return False
+    if path in _STATIC_ROUTES or is_recall_path(path):
         return True
-    return any(rx.match(path) for rx in _PARAM_ROUTE_PATTERNS)
+    if not any(rx.fullmatch(path) for rx in _PARAM_ROUTE_PATTERNS):
+        return False
+    for raw_segment in path[1:].split("/"):
+        segment = unquote(raw_segment)
+        if not segment.strip() or segment.strip() in {".", ".."}:
+            return False
+        if any(char in segment for char in "/\\?#%{}") or not segment.isprintable():
+            return False
+    return True
 
 
 def render_app_map() -> str:
@@ -622,6 +674,8 @@ def lookup_guide(topic: str) -> str:
     if not q:
         return render_guide_index()
 
+    if is_recall_path(q):
+        q = "/brain/{kind}/{id}"
     if q in HOWTOS:
         return _render_howto(q, HOWTOS[q])
     if q in CONCEPTS:

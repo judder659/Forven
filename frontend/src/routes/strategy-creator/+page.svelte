@@ -1355,9 +1355,9 @@ TYPE_NAME = "my_strategy"
 	<LeaveDraft bind:this={guard} {changed} save={() => { launcherOpen = false; requestSave(); }} />
 	<!-- Title bar: identity, history and the main actions -->
 	<header class="flex flex-wrap items-center gap-2 border-b border-sc-line px-4 py-2">
-		<span class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Creator</span>
+		<h1 class="text-lg font-semibold">Strategy Creator</h1>
 		<input bind:value={strategyName} placeholder="Strategy name" aria-label="strategy name"
-			class="min-w-[10rem] max-w-[18rem] flex-1 border border-transparent bg-transparent px-1.5 py-1 text-[15px] font-bold text-sc-ink outline-none hover:border-sc-line2 focus:border-sc-ink" />
+			class="min-w-[10rem] max-w-[18rem] flex-1 rounded-md border border-sc-line2 bg-sc-panel2 px-1.5 py-1 text-[15px] font-bold text-sc-ink outline-none hover:border-sc-line2 focus:border-sc-ink" />
 		{#if (currentLibraryId && dirty) || (!currentLibraryId && baseline && baseline !== draftSnapshot)}
 			<span class="border border-amber-800 px-1.5 py-0.5 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-amber-400" title="Save before sending to Forge">Unsaved changes</span>
 		{:else if currentLibraryId && savedEntry}
@@ -1382,7 +1382,7 @@ TYPE_NAME = "my_strategy"
 		</div>
 
 		<div class="ml-auto flex flex-wrap items-center gap-2">
-			<button type="button" on:click={() => openLauncher('templates')} class="{chip} text-sc-ink2 hover:border-sc-ink hover:text-sc-ink">New</button>
+			<button type="button" on:click={() => openLauncher('templates')} class="{chip} text-sc-ink2 hover:border-sc-ink hover:text-sc-ink">New from template</button>
 			<button type="button" on:click={() => openLauncher('library')} title="Open a saved or system strategy (Ctrl+O)"
 				class="{chip} text-sc-ink2 hover:border-sc-ink hover:text-sc-ink">Open…</button>
 			<button type="button" on:click={requestSave} disabled={saving} title="Save (Ctrl+S)"

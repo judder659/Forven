@@ -113,6 +113,26 @@ class StrategyWorkerError(RuntimeError):
     """Raised when the isolated worker fails to produce valid signals."""
 
 
+class StrategySignalIndexError(StrategyWorkerError):
+    """A vectorized strategy tried to read or write outside an array."""
+
+    reason_code = "signal_index_out_of_range"
+    message = "Strategy index out of range. Check array bounds on the first and last bars, then revalidate."
+
+    def __init__(self) -> None:
+        super().__init__(self.message)
+
+
+def _signal_failure(exc: BaseException) -> dict:
+    if isinstance(exc, StrategySignalIndexError):
+        return {
+            "ok": False,
+            "reason_code": StrategySignalIndexError.reason_code,
+            "error": StrategySignalIndexError.message,
+        }
+    return {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:2000]}
+
+
 # ---------------------------------------------------------------------------
 # Worker side (runs in the locked-down subprocess)
 # ---------------------------------------------------------------------------
@@ -201,7 +221,12 @@ def _compute_signals(workdir: Path) -> bool:
         if signals is None:
             return False
     else:
-        payload = strat.generate_signals(df)
+        try:
+            payload = strat.generate_signals(df)
+        except IndexError:
+            # Classify only the strategy call, never constructors, transport,
+            # or our own output normalization. Exception text is untrusted.
+            raise StrategySignalIndexError() from None
         if payload is None:
             return False
         signals = _normalize_directional_signal_payload(
@@ -381,7 +406,7 @@ def _run_worker(workdir: Path) -> int:
     except BaseException as exc:  # noqa: BLE001 — report ANY failure as structured status
         try:
             status_path.write_text(
-                json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"[:2000]}),
+                json.dumps(_signal_failure(exc)),
                 encoding="utf-8",
             )
         except Exception:
@@ -424,7 +449,7 @@ def _serve() -> int:
             (workdir / "status.json").write_text(json.dumps({"ok": True, "produced": produced}), encoding="utf-8")
             ack = {"ok": True, "produced": produced}
         except BaseException as exc:  # noqa: BLE001 — a bad request must not kill the worker
-            ack = {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:2000]}
+            ack = _signal_failure(exc)
         sys.stdout.write(json.dumps(ack) + "\n")
         sys.stdout.flush()
     return 0
@@ -663,6 +688,11 @@ def _request_signals(
             _worker_lock.release()
 
         if not ack.get("ok"):
+            if (
+                request.get("mode") == "vectorized"
+                and ack.get("reason_code") == StrategySignalIndexError.reason_code
+            ):
+                raise StrategySignalIndexError()
             detail = ack.get("error") or _read_status_error(workdir) or "unknown error"
             raise StrategyWorkerError(f"isolated signal generation for {strategy_type!r} failed: {detail}")
         if not ack.get("produced", True):

@@ -4,6 +4,33 @@ Installs on the Stable update channel (the default) only see **releases**: annot
 `vX.Y.Z` tags on main. The `Release` workflow (`.github/workflows/release.yml`, script
 `scripts/release.py`) cuts them; nobody tags by hand.
 
+## Manual major release
+
+Keep the candidate in draft until the release owner approves rollout. Weekly and
+hotfix runs stop if either main or the selected commit crosses a major version.
+A green check or a successful preview grants no permission to publish.
+
+In a clean checkout with the previous release tags, preview the committed notes
+and check the backend, dashboard and lockfile versions. Without GitHub credentials
+this prints the notes and exits with a hold because hosted checks are unverified.
+
+```bash
+python scripts/release.py --kind major --candidate "$(git rev-parse HEAD)" --dry-run
+```
+
+Record the exact commit with the test results, recovery and stability evidence.
+If the commit changes, repeat the checks on the new revision. Verify that the
+same commit is at the tip of main and passed both main CI and the full Windows
+suite. In Actions, preview **Release** on main with kind **major**, the full
+commit SHA, **dry_run** selected and **approve_major** blank. The hosted
+preview verifies both workflows without publishing anything.
+
+Only after explicit release-owner approval for that exact version and revision,
+use a separate manual dispatch on main with **dry_run** cleared and
+**approve_major** set to `vX.Y.Z@<full SHA>`. Leave **urgent** off. This
+publishes the tag and GitHub Release and can send the Discord announcement.
+Direct existing installations to the [maintenance procedure](UPGRADE.md).
+
 ## Weekly release (automatic)
 
 Every Monday at 09:00 UTC, after the nightly Windows full suite, the workflow:
@@ -81,7 +108,7 @@ The dependency check fails if the frozen manifest, active dependencies, installe
 
 ## 1.0.0 recovery rehearsal
 
-The 1.0.0 branch is a development build. The weekly job still selects a minor release. Keep it off main until the release owner has reviewed the schedule, candidate version and recovery evidence.
+Keep the 1.0.0 candidate off main until the release owner has reviewed the version, recovery evidence and rollout plan. Follow the manual major release procedure above.
 
 Run the rehearsal in a clean clone with the test dependencies and local history for v0.6.0. The script extracts both versions into temporary directories, sets private test homes and uses only synthetic records. It never starts a daemon or connects to a venue.
 

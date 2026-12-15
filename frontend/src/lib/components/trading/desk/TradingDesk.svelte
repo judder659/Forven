@@ -8,7 +8,7 @@
 	 * stream continuously. A trade event from the websocket refreshes everything at once.
 	 * Every order goes through a confirmation; the backend re-checks every limit.
 	 */
-	import { onDestroy, onMount } from 'svelte';
+	import { onDestroy, onMount, tick } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/stores';
 	import {
@@ -34,6 +34,8 @@
 		PaperTradingSession,
 	} from '$lib/api';
 	import { setLiveNotionalCeiling } from '$lib/api/forven';
+	import { ApiOutcomeUnknownError } from '$lib/api/core';
+	import { actionWarning, reconciliationWarning, type DeskAction } from '$lib/utils/tradingDesk/reconciliation';
 	import { getSchedulerJobs, type LiveFleet, type SchedulerJobSummary } from '$lib/api/dashboard';
 	import { getDeskFills, getFleet, getJournal, getMarketContext, type DeskFill, type DeskMode, type JournalEvent, type MarketContext } from '$lib/api/desk';
 	import { forvenDashboard, forvenRisk } from '$lib/stores/forven';
@@ -149,17 +151,24 @@
 	$: sessionBlocks = Object.fromEntries(
 		rows.filter((row) => row.session.status === 'blocked' && row.session.blocked_reason).map((row) => [row.sid, String(row.session.blocked_reason)])
 	);
-	$: attention = buildAttention({ mode, dashboard: dash, risk, fleet, journal, expectations, sessionBlocks, now: rowsNow });
+	$: rechecks = Object.fromEntries(rows.flatMap(({ sid, session }) =>
+		mode === 'paper' && session.paper_revalidation ? [[sid, session.paper_revalidation] as const] : []
+	));
+	$: attention = buildAttention({ mode, dashboard: dash, risk, fleet, journal, expectations, sessionBlocks, rechecks, now: rowsNow });
 	$: selectedRefusals = selectedSid ? journal.filter((event) => event.strategy_id === selectedSid && (event.kind === 'entry_refused' || event.kind === 'exit_refused')) : [];
 	$: allLegs = rows.flatMap((row) => row.legs.map((leg, index) => ({ leg, math: row.legMath[index] })));
-	$: openPnl = allLegs.reduce((sum, entry) => sum + (entry.math?.pnl ?? 0), 0);
-	$: openLong = allLegs.filter((entry) => entry.leg.side === 'long').length;
-	$: openShort = allLegs.filter((entry) => entry.leg.side === 'short').length;
-	$: riskAtStops = allLegs.reduce((sum, entry) => sum + (entry.math?.risk ?? 0), 0);
+	$: openPnl = rows.some(row => row.openPnl === null) ? null : rows.reduce((sum, row) => sum + (row.openPnl ?? 0), 0);
+	$: confirmedLegs = allLegs.filter(entry => !entry.leg.entryUnconfirmed);
+	$: openLong = confirmedLegs.filter(entry => entry.leg.side === 'long').length;
+	$: openShort = confirmedLegs.filter(entry => entry.leg.side === 'short').length;
+	$: riskAtStops = allLegs.some(entry => entry.math?.risk == null) ? null
+		: allLegs.reduce((sum, entry) => sum + (entry.math?.risk ?? 0), 0);
+	$: selectedWarning = selected ? reconciliationWarning(selected.session) : null;
 	$: maxBookRiskPct = rows.reduce<number | null>((max, row) => {
 		const capital = num(row.session.capital);
 		if (!capital || !row.legs.length) return max;
-		const pct = (row.legMath.reduce((sum, math) => sum + (math.risk ?? 0), 0) / capital) * 100;
+		if (row.legMath.some(math => math?.risk == null)) return max;
+		const pct = (row.legMath.reduce((sum, math) => sum + (math?.risk ?? 0), 0) / capital) * 100;
 		return max === null || pct > max ? pct : max;
 	}, null);
 	$: selectedMarket = selected ? market?.assets?.[selected.asset] ?? null : null;
@@ -180,6 +189,8 @@
 	$: budgetKey = JSON.stringify([ticketEquity, ticketLimits, mainWallet, walletFree, selected?.session.live_notional_ceiling_usd]);
 	$: gatesBlocking = mode === 'live' ? [
 		...blockingGates(dash).map((gate) => gate.name),
+		...(selectedWarning ? ['Position verification pending'] : []),
+		...(budget?.ceiling_error || selected?.session.ceiling_error ? ['Position caps unavailable'] : []),
 		...(!reviewScope ? ['Wallet identity unavailable'] : []),
 		...(unavailable || policy !== true ? ['Account status unavailable or blocked'] : []),
 		...(!ticketLimits ? ['Risk limits unavailable'] : []),
@@ -384,9 +395,27 @@
 		writeStored(id);
 	}
 
-	function selectStrategy(strategyId: string, tab?: SideTab): void {
-		const candidates = rows.filter((candidate) => candidate.sid === strategyId);
-		if (candidates.length === 1) selectSession(candidates[0].session.id, tab);
+	let attentionTarget: string | null = null;
+	let strategyPanel: HTMLElement;
+	$: if (attentionTarget && selectedId === attentionTarget && strategyPanel) {
+		attentionTarget = null;
+		void focusPanel(strategyPanel);
+	}
+
+	async function focusPanel(panel: HTMLElement): Promise<void> {
+		await tick();
+		panel.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus({ preventScroll: true });
+		panel.scrollIntoView?.({ block: 'start' });
+	}
+
+	function showAttention(strategyId: string, tab?: SideTab): void {
+		const candidates = rows.filter(row => row.sid === strategyId);
+		if (candidates.length !== 1) {
+			actionError = 'This strategy has no unique active session. Refresh and select the session from the list.';
+			return;
+		}
+		attentionTarget = candidates[0].session.id;
+		selectSession(attentionTarget, tab);
 	}
 
 	async function handleSelectEvent(event: Event): Promise<void> {
@@ -412,19 +441,25 @@
 		rowsNow = Date.now();
 	}
 
-	async function runAction(label: string, fn: () => Promise<unknown>, notice: string): Promise<void> {
+	async function runAction(label: DeskAction, fn: () => Promise<PaperTradingSession>, notice: string): Promise<void> {
+		if (busy || !selected) return;
+		const before = selected.session;
 		++sessionRequest;
 		busy = true;
 		actionError = null;
 		actionNotice = null;
 		try {
 			const result = await fn();
-			if (result && typeof result === 'object' && 'id' in (result as Record<string, unknown>) && 'symbol' in (result as Record<string, unknown>)) {
-				updateSession(result as PaperTradingSession);
+			const warning = actionWarning(label, before, result);
+			if (result?.id === before.id && result.symbol === before.symbol && result.account_scope === before.account_scope) {
+				updateSession(result);
 			}
-			actionNotice = notice;
+			if (warning) actionError = warning;
+			else actionNotice = notice;
 		} catch (error) {
-			actionError = `${label} failed: ${error instanceof Error ? error.message : 'unknown error'}`;
+			actionError = error instanceof ApiOutcomeUnknownError
+				? `${label} outcome unknown. Refresh positions and verify the result before retrying.`
+				: `${label} failed. ${error instanceof Error ? error.message : 'Refresh the desk and check the position.'}`;
 		} finally {
 			busy = false;
 		}
@@ -438,7 +473,8 @@
 		if (!row) return '';
 		const leg = row.legs[0];
 		return JSON.stringify([row.session.id, row.sid, row.session.symbol, leg?.id, leg?.symbol,
-			leg?.side, leg?.openedMs, leg?.entry, leg?.size, leg?.book, leg?.positionReview]);
+			leg?.side, leg?.openedMs, leg?.entry, leg?.size, leg?.book, leg?.positionReview,
+			leg?.pendingOpen, leg?.pendingClose, leg?.entryUnconfirmed, row.session.pending_close_reconcile]);
 	}
 
 	// A successful background refresh must not extend an operator's review.
@@ -494,7 +530,12 @@
 		const row = rows.find((candidate) => candidate.session.id === sessionId);
 		const leg = row?.legs[0];
 		const math = row?.legMath[0];
-		if (!row || !leg || !math) return;
+		if (!row || !leg?.primary) return;
+		if (leg.pendingClose || row.session.pending_close_reconcile || (action.kind !== 'close' &&
+			(leg.pendingOpen || leg.entryUnconfirmed || !math))) {
+			actionError = reconciliationWarning(row.session) || 'Refresh the position and verify its current mark first.';
+			return;
+		}
 		const review = leg.positionReview;
 		if (!review || !/^[0-9a-f]{64}$/.test(review)) {
 			actionError = 'Position details are incomplete. Refresh the desk before trying again.';
@@ -502,13 +543,16 @@
 		}
 		const asset = legAsset(leg, row.asset);
 		const label = `${cap1(leg.side)} ${fmtQty(leg.size)} ${asset}`;
-		const est = (fraction: number) => `${fmtUsd(math.pnl * fraction, { signed: true })} at ${fmtPx(math.mark)}`;
+		const est = (fraction: number) => math ? `${fmtUsd(math.pnl * fraction, { signed: true })} at ${fmtPx(math.mark)}`
+			: 'Unavailable. Check the venue before confirming.';
 		const fill = mode === 'live' ? 'Market, reduce-only' : 'Paper fill at the mid';
 		switch (action.kind) {
 			case 'close':
 				openConfirm(row, {
 					title: `Close ${leg.side} ${asset}`,
-					warn: liveWarn(mode === 'live' ? 'This sends a reduce-only market order.' : 'the simulated position closes at the current mid.'),
+					warn: liveWarn(mode === 'live'
+						? (leg.entryUnconfirmed ? 'Entry unconfirmed. Check the actual fill at the venue first. This requests a reduce-only exit for up to the requested quantity.' : 'This sends a reduce-only market order.')
+						: 'The simulated position closes at the current mid.'),
 					rows: [['Strategy', row.sid], ['Order', `${fill}, ${fmtQty(leg.size)} ${asset}`], ['Estimated P&L', est(1)]],
 					cta: 'Close position',
 					danger: true,
@@ -531,7 +575,7 @@
 				openConfirm(row, {
 					title: 'Move the stop to entry',
 					warn: liveWarn(mode === 'live' ? 'This replaces the resting stop order on Hyperliquid.' : 'the simulated stop moves.'),
-					rows: [['Stop', `${fmtPx(leg.stop)} → ${fmtPx(leg.entry)}`], ['Loss if it fills', `${math.risk !== null ? fmtUsd(-math.risk) : 'no stop'} → about $0 before fees`]],
+					rows: [['Stop', `${fmtPx(leg.stop)} → ${fmtPx(leg.entry)}`], ['Loss if it fills', `${math?.risk != null ? fmtUsd(-math.risk) : 'no stop'} → about $0 before fees`]],
 					cta: 'Move stop',
 					run: () => runAction('Stop move', () => adjustPaperStopLoss(sessionId, leg.entry, confirmScope, review), `Stop moved to entry on ${row.sid}.`),
 				});
@@ -625,12 +669,15 @@
 		openConfirm(row, {
 			increasesExposure: true,
 			title: `Set ${row.sid}'s go-live ceiling`,
-			warn: `Live opens above ${fmtUsd(value)} will be refused, not downsized.`,
+			warn: `The position cap is ${fmtUsd(value)} per asset. System sizing and the account risk limits still apply.`,
 			rows: [['Current', num(row.session.live_notional_ceiling_usd) !== null ? fmtUsd(row.session.live_notional_ceiling_usd) : 'not set'], ['New', fmtUsd(value)]],
 			cta: 'Save ceiling',
 			run: () => runAction('Ceiling', async () => {
-				await setLiveNotionalCeiling(row.sid, value, confirmScope);
-				updateSession({ ...row.session, live_notional_ceiling_usd: value });
+				const saved = await setLiveNotionalCeiling(row.sid, value, confirmScope);
+				if (!saved.ok || saved.strategy_id !== row.sid || saved.ceiling?.ceiling_usd !== value) {
+					throw new Error('Cap change unconfirmed. Refresh Risk before retrying.');
+				}
+				return { ...row.session, live_notional_ceiling_usd: value };
 			}, `Ceiling for ${row.sid} set to ${fmtUsd(value)}.`),
 		});
 	}
@@ -728,12 +775,15 @@
 			<header class="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
 				<div class="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
 					<h1 class="text-[22px] font-semibold text-sc-ink">{mode === 'live' ? 'Live trades' : 'Paper trades'}</h1>
-					<span class="text-[12.5px] text-sc-ink3">{mode === 'live' ? networkLabel : 'Strategies trading simulated books at the live mid. Nothing here sends a real order.'}</span>
+					<span class="text-[12.5px] text-sc-ink3">{mode === 'live' ? networkLabel : 'Simulated trades at live market prices. No real orders are sent.'}</span>
 				</div>
-				<a href="/all-trades" data-sveltekit-preload-data="hover" class="text-[12.5px] text-sc-ink2 hover:text-sc-ink">All trades →</a>
+				<div class="flex items-center gap-4 text-sc-accent">
+					<a href={`/risk?scope=${mode}`} class="hover:underline">Review {mode} risk</a>
+					<a href="/all-trades" data-sveltekit-preload-data="hover" class="hover:underline">All trades →</a>
+				</div>
 			</header>
 
-			{#if actionError}
+			{#if actionError && actionError !== selectedWarning}
 				<div class="flex items-start justify-between gap-3 rounded-md border border-[#e5574f]/45 bg-[#e5574f]/10 px-3 py-2 text-[12.5px] text-[#f3b1ab]" role="alert">
 					<span>{actionError}</span>
 					<button type="button" class="text-[12px] underline underline-offset-2" on:click={() => (actionError = null)}>Dismiss</button>
@@ -745,6 +795,11 @@
 				</div>
 			{/if}
 
+			{#if budget?.ceiling_error || selected?.session.ceiling_error}
+				<p role="alert" class="rounded border border-red-800 bg-red-950/20 p-3 text-red-300">
+					{budget?.ceiling_error || selected?.session.ceiling_error} <a class="underline" href="/risk?scope=live">Review Risk</a>
+				</p>
+			{/if}
 			<DeskStatusLine {mode} dashboard={dash} {policy} accountBlocked={gatesBlocking.length > 0} {jobs} wsConnected={$forvenWsConnected} now={clock} />
 			{#if mode === 'live'}
 				<DeskSlots />
@@ -762,9 +817,9 @@
 					{#if (sessionStale || loadError) && sessionsAt}Sessions last checked at {new Date(sessionsAt).toLocaleTimeString()}. {/if}
 					{#if fleetFailed && lastFleetAt}Strategy scores last updated {new Date(lastFleetAt).toLocaleTimeString()}.{/if} <button class="underline" on:click={() => { void loadFast(); void loadFleet(); }}>Retry</button></div>
 			{:else if sessionsLoaded}
-			<DeskAccountStrip {mode} dashboard={dash} {risk} {fleet} {sessions} {openPnl} openLegs={allLegs.length} {openLong} {openShort} {riskAtStops} {maxBookRiskPct} now={clock} />
+			<DeskAccountStrip {mode} dashboard={dash} {risk} {fleet} {sessions} {openPnl} openLegs={confirmedLegs.length} pendingEntries={allLegs.length - confirmedLegs.length} {openLong} {openShort} {riskAtStops} {maxBookRiskPct} now={clock} />
 			{#if rows.length || attention.length}
-			<DeskAttention {mode} items={attention} on:show={(event) => selectStrategy(event.detail.strategyId, event.detail.tab)} />
+			<DeskAttention {mode} items={attention} on:show={(event) => showAttention(event.detail.strategyId, event.detail.tab)} />
 			{/if}
 			{/if}
 			{#if mode === 'live'}<DeskProbation overview={probation} />{/if}
@@ -793,7 +848,7 @@
 					<DeskChart
 						session={selected.session}
 						name={selected.name}
-						legs={selected.legs}
+						legs={selected.legs.filter(leg => !leg.entryUnconfirmed)}
 						refusals={selectedRefusals}
 						market={selectedMarket}
 						asset={selected.asset}
@@ -823,7 +878,7 @@
 					</section>
 				{/if}
 
-				<aside class="flex min-w-0 flex-col overflow-hidden rounded-md border border-sc-line bg-sc-panel lg:col-span-2 2xl:col-span-1" aria-label="Strategy panel">
+				<aside bind:this={strategyPanel} class="flex min-w-0 scroll-mt-16 flex-col overflow-hidden rounded-md border border-sc-line bg-sc-panel lg:col-span-2 2xl:col-span-1" aria-label="Strategy panel">
 					{#if archivedDetail}
 						<div class="border-b border-sc-line px-3 py-2 text-[13px] font-semibold text-sc-ink">Archived</div>
 						<div class="grid content-start gap-3 overflow-y-auto p-3 2xl:max-h-[820px]">
@@ -845,6 +900,8 @@
 											{mode}
 											{leg}
 											math={selected.legMath[index]}
+											sessionWarning={leg.primary ? selectedWarning : null}
+											exitPending={leg.primary && selected.session.pending_close_reconcile === true}
 											asset={legAsset(leg, selected.asset)}
 											timeframe={selected.timeframe}
 											leverage={num(selected.session.leverage) ?? 1}
@@ -855,6 +912,10 @@
 											on:action={(event) => selected && positionAction(selected.session.id, event.detail)}
 										/>
 									{/each}
+								{:else if selectedWarning || selected.session.position || selected.session.positions?.length}
+									<p role="alert" class="rounded-md border border-amber-700 p-3 text-amber-300">
+										{selectedWarning || 'Incomplete position. Refresh the desk and verify exposure before trading.'}
+									</p>
 								{:else}
 									<div class="grid gap-1 rounded-md border border-sc-line bg-sc-panel2 px-3 py-2.5">
 										<span class="font-semibold text-sc-ink">Flat · no {mode} position</span>

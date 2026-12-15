@@ -59,7 +59,6 @@
 
 	$: visible = !dismissed && warnings.length > 0;
 	$: providerList = Array.from(new Set(warnings.map((w) => w.provider))).join(', ');
-	$: fallback = warnings.find((w) => w.fallback)?.fallback ?? null;
 </script>
 
 {#if visible}
@@ -73,9 +72,8 @@
 			</svg>
 			<div class="text-[11px] leading-snug min-w-0">
 				<span class="font-bold">{warnings.length} agent{warnings.length === 1 ? '' : 's'}</span>
-				use provider <span class="font-semibold">{providerList}</span> with no credentials{#if fallback}, so
-				tasks fall back to <span class="font-semibold">{fallback}</span>{/if}. Set each agent's model
-				in Agents → Setup, or connect a provider. You can run manual backtests without AI.
+				{warnings.length === 1 ? 'needs' : 'need'} a connection to <span class="font-semibold">{providerList}</span>.
+				Connect a provider or change models in Agents → Setup. Manual backtests work without AI.
 				<details><summary class="cursor-pointer">Affected agents</summary>{warnings.map(w => w.agent_id).join(', ')}</details>
 			</div>
 		</div>

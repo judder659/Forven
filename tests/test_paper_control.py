@@ -674,9 +674,11 @@ def test_live_open_db_failure_enters_recovery_and_pauses_path(forven_db, monkeyp
             "stop_order_id": "OID-PROTECTED",
         },
     )
+    # The reservation now exists before submission. Fail the first post-fill
+    # write so the test still exercises recovery of this exact venue response.
     monkeypatch.setattr(
         pc,
-        "_open_trade_db_safe",
+        "_update_open_trade_signal_data",
         lambda **kw: (_ for _ in ()).throw(HTTPException(status_code=502, detail="db locked")),
     )
     recovery: dict = {}

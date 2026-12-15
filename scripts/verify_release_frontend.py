@@ -3,6 +3,8 @@
 import argparse
 import base64
 import hashlib
+import json
+import os
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import unquote, urljoin, urlsplit
@@ -44,10 +46,30 @@ class Page(HTMLParser):
             self._script = None
 
 
+def _check_browser_credentials(root: Path) -> None:
+    """Check lazy chunks and source maps too. Do not print a credential or its surrounding text."""
+    markers = {b"VITE_FORVEN_API_KEY", b"VITE_FORVEN_OPERATOR_KEY"}
+    for key in ("FORVEN_API_KEY", "FORVEN_OPERATOR_KEY", "VITE_FORVEN_API_KEY", "VITE_FORVEN_OPERATOR_KEY"):
+        value = os.environ.get(key, "").strip()
+        if value:
+            markers.update(json.dumps(value, ensure_ascii=ascii_only).encode() for ascii_only in (True, False))
+            if len(value) >= 12:
+                markers.add(value.encode())
+    for path in root.rglob("*"):
+        if path.is_symlink():
+            raise ValueError(f"Unexpected link in static build: {path.relative_to(root)}")
+        if path.suffix.lower() not in {".html", ".js", ".mjs", ".json", ".map", ".css", ".svg", ".txt"}:
+            continue
+        data = path.read_bytes()
+        if any(marker in data for marker in markers):
+            raise ValueError(f"Possible embedded browser credentials in {path.relative_to(root)}. Rebuild without keys.")
+
+
 def verify(root: Path) -> tuple[int, int, int]:
     root = root.resolve()
     if not (root / "index.html").is_file():
         raise ValueError("Missing packaged index.html")
+    _check_browser_credentials(root)
     pages = sorted(root.rglob("*.html"))
     resources: set[Path] = set()
     scripts = 0
@@ -72,6 +94,8 @@ def verify(root: Path) -> tuple[int, int, int]:
             asset = (root / unquote(parsed.path).lstrip("/")).resolve()
             if not asset.is_relative_to(root) or not asset.is_file():
                 raise ValueError(f"{name} references a missing local asset {url}")
+            if asset.stat().st_size == 0:
+                raise ValueError(f"{name} references an empty local asset {url}")
             resources.add(asset)
     return len(pages), scripts, len(resources)
 

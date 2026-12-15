@@ -642,14 +642,17 @@ def test_download_collects_perp_streams_after_the_candles(acquire, monkeypatch):
         {"symbol": "BTC/USDT", "timeframe": "1h", "venue": "okx:spot", "history": {"mode": "days", "days": 1},
          "streams": ["funding"]},
     ])
-    result = _wait(perp["id"])["result"]
+    perp_job, venue_job = _wait(perp["id"]), _wait(venue["id"])
+    assert perp_job["status"] == "succeeded", perp_job
+    assert venue_job["status"] == "succeeded", venue_job
+    result = perp_job["result"]
     assert result["streams"] == {
         "funding": {"rows_added": 3},
         "oi": {"rows_added": 5},
         "basis": {"error": "venue down"},
         "iv": {"rows_added": 3},  # market-wide DVOL: rows summed over BTC and ETH
     }
-    assert "streams" not in _wait(venue["id"])["result"]  # venue series collect no perp streams
+    assert "streams" not in venue_job["result"]  # venue series collect no perp streams
     assert calls == [("funding", "BTC-USDT"), ("oi", "BTC-USDT", "1h"), ("basis", "BTC-USDT"), ("iv",)]
 
 

@@ -79,6 +79,7 @@
 		| 'status'
 		| 'in_stage'
 		| 'forward'
+		| 'months'
 		| 'cagr'
 		| 'in_sample_cagr'
 		| 'out_of_sample_cagr'
@@ -149,6 +150,24 @@
 	let paperSummary: PaperSummary | null = null;
 	let forwardLoaded = false;
 	let forwardRealtime: RealtimeRefreshController | null = null;
+	let stageDetails = false;
+	let metrics = false;
+	// The compact view still shows comparable backtest results. The realized
+	// column always belongs to the current paper or live book.
+	const performanceColumns = [
+		{ key: 'months', label: 'Backtest period', width: 158, size: 'period', title: 'Time covered by the backtest, including training and held-out data. Dates are in UTC.' },
+		{ key: 'cagr', label: 'CAGR', width: 92, size: '', title: 'Compound annual growth from the total backtest return. Hidden below three months of history.' },
+		{ key: 'trades_per_month', label: 'Trades/mo', width: 92, size: '', title: 'Closed backtest trades per 30.4375 days. Hidden for tests under one month.' },
+		{ key: 'sharpe', label: 'Sharpe', width: 70, size: '', title: 'Annualized Sharpe. ~ marks a month-weighted estimate across test segments. Muted below 20 trades.' },
+		{ key: 'drawdown', label: 'Max DD', width: 75, size: '', title: 'Maximum drawdown. ~ marks the larger of two segment drawdowns, which can understate the full decline.' },
+		{ key: 'win_rate', label: 'Win rate', width: 77, size: 'secondary', title: 'Percentage of profitable closed backtest trades' },
+		{ key: 'profit_factor', label: 'PF', width: 58, size: 'secondary', title: 'Backtest profit factor. ∞ indicates profits with no losses.' },
+	] as const;
+	const performanceTotals = {
+		cagr: { key: 'return', label: 'Total return', title: 'Cumulative return over the displayed backtest period' },
+		trades_per_month: { key: 'trades', label: 'Total trades', title: 'Closed trades over the displayed backtest period' },
+	} as const;
+	let showFilters = false;
 	let flowWindow: FlowWindow = '24h';
 	let now = Date.now();
 	let clockTimer: ReturnType<typeof setInterval> | null = null;
@@ -157,6 +176,7 @@
 	let bucket: Bucket = 'active';
 	let search = '';
 	let symbolFilter = 'all';
+	let backtestDates = '';
 	let stageFilter = 'all';
 	let statusFilter: StatusFilter = 'all';
 	let causeFilter: CauseKey | 'all' = 'all';
@@ -361,6 +381,58 @@
 		}
 	}
 
+	function periodLabel(row: ManagerRow): string {
+		const months = row.backtest_months;
+		if (months === null) return 'Period unknown';
+		if (months < 1) return `Short · ${Math.max(1, Math.round(months * 30.4375))}d`;
+		return `${months < 3 ? 'Short · ' : ''}${formatNumber(months, 1)} mo`;
+	}
+
+	function datesLabel(row: ManagerRow): string {
+		return row.backtest_start && row.backtest_end ? `${row.backtest_start} – ${row.backtest_end}` : 'Dates unavailable';
+	}
+
+	function compareDates(dates: string) {
+		backtestDates = backtestDates === dates ? '' : dates;
+		clearSelection();
+	}
+
+	// Group by UTC calendar dates. An equal duration alone can span entirely different markets.
+	$: periods = (() => {
+		if (!showFilters || bucket !== 'active') return [];
+		const totals = new Map<string, number>();
+		for (const row of activeResults) {
+			if (!row.backtest_start || !row.backtest_end) continue;
+			const label = datesLabel(row);
+			totals.set(label, (totals.get(label) ?? 0) + 1);
+		}
+		return [...totals].sort(([a, x], [b, y]) => y - x || b.localeCompare(a));
+	})();
+
+	function performanceCell(row: ManagerRow, field: (typeof performanceColumns)[number]['key']) {
+		switch (field) {
+			case 'months': return { text: periodLabel(row), tone: (row.backtest_months ?? 0) < 3 ? 'text-[#e7b24a]' : 'text-sc-ink2' };
+			case 'cagr': return { text: formatPercent(row.annualized_return), tone: metricTone('return', row.annualized_return) };
+			case 'trades_per_month': {
+				const pace = tradesPerMonth(row);
+				return { text: pace !== null && pace > 0 && pace < 0.05 ? '<0.1' : formatNumber(pace, 1), tone: 'text-sc-ink2' };
+			}
+			case 'sharpe': return {
+				text: formatNumber(row.sharpe_ratio) + (row.sharpe_ratio !== null && row.sharpe_is_approximation ? '~' : ''),
+				tone: row.sharpe_is_reliable ? metricTone('sharpe', row.sharpe_ratio) : 'text-sc-ink3',
+			};
+			case 'drawdown': return {
+				text: formatPercent(row.max_drawdown) + (row.max_drawdown !== null && row.max_drawdown_is_approximation ? '~' : ''),
+				tone: metricTone('drawdown', row.max_drawdown),
+			};
+			case 'win_rate': return { text: formatPercent(row.win_rate, 0), tone: 'text-sc-ink2' };
+			case 'profit_factor': return {
+				text: row.profit_factor_is_infinite ? '∞' : formatNumber(row.profit_factor),
+				tone: row.profit_factor_is_infinite ? 'text-[#3cc48f]' : metricTone('profit_factor', row.profit_factor),
+			};
+		}
+	}
+
 	function toggleSort(field: SortField) {
 		if (sortBy === field) {
 			sortDirection = sortDirection === 'desc' ? 'asc' : 'desc';
@@ -373,41 +445,36 @@
 		sortDirection = field === 'drawdown' || field === 'status' ? 'asc' : 'desc';
 	}
 
-	function compareNumeric(a: number, b: number, direction: SortDirection): number {
+	function compareNumeric(a: number | null, b: number | null, direction: SortDirection): number {
+		// Missing evidence belongs below every measured value in either direction.
+		if (a === null) return b === null ? 0 : 1;
+		if (b === null) return -1;
 		if (a < b) return direction === 'asc' ? -1 : 1;
 		if (a > b) return direction === 'asc' ? 1 : -1;
 		return 0;
 	}
 
-	function activeSortValue(row: ManagerRow, field: SortField): number {
+	function activeSortValue(row: ManagerRow, field: SortField): number | null {
 		switch (field) {
 			case 'created': return Date.parse(row.created_at) || 0;
-			case 'status': return explainById.get(row.id) ? statusMeta(explainById.get(row.id)?.status).rank : Number.POSITIVE_INFINITY;
-			case 'in_stage': return daysInStage(row) ?? Number.NEGATIVE_INFINITY;
-			case 'forward': return forwardById.get(row.id)?.pnlUsd ?? Number.NEGATIVE_INFINITY;
-			case 'cagr': return row.annualized_return ?? Number.NEGATIVE_INFINITY;
-			case 'in_sample_cagr': return row.in_sample_cagr ?? Number.NEGATIVE_INFINITY;
-			case 'out_of_sample_cagr': return row.out_of_sample_cagr ?? Number.NEGATIVE_INFINITY;
-			case 'return': return row.total_return ?? Number.NEGATIVE_INFINITY;
-			// Use NEGATIVE_INFINITY (not 0) so unmeasured rows sink below genuinely
-			// negative values (e.g. a real Sharpe of -0.8) on a descending sort,
-			// matching how the CAGR/return columns above already handle missing data.
-			case 'sharpe': return row.sharpe_ratio ?? Number.NEGATIVE_INFINITY;
-			case 'in_sample_sharpe': return row.in_sample_sharpe ?? Number.NEGATIVE_INFINITY;
-			case 'out_of_sample_sharpe': return row.out_of_sample_sharpe ?? Number.NEGATIVE_INFINITY;
-			case 'robustness': return row.robustness_score ?? Number.NEGATIVE_INFINITY;
-			// Never-computed DSR sinks below genuinely low probabilities on a
-			// descending sort (same treatment as missing Sharpe above).
-			case 'dsr': return row.deflated_sharpe ?? Number.NEGATIVE_INFINITY;
-			// Drawdown is a positive magnitude where lower is better, so unmeasured rows
-			// must sort to the worst (highest) end rather than masquerade as a perfect 0%.
-			case 'drawdown': return row.max_drawdown ?? Number.POSITIVE_INFINITY;
-			case 'win_rate': return row.win_rate ?? Number.NEGATIVE_INFINITY;
-			case 'trades': return row.total_trades ?? Number.NEGATIVE_INFINITY;
-			case 'trades_per_month': return tradesPerMonth(row) ?? Number.NEGATIVE_INFINITY;
-			// Infinite profit factor (no losing trades) is the strongest possible PF and
-			// must sort to the top; a missing PF sinks to the bottom on a descending sort.
-			case 'profit_factor': return row.profit_factor_is_infinite ? Number.POSITIVE_INFINITY : (row.profit_factor ?? Number.NEGATIVE_INFINITY);
+			case 'status': return explainById.get(row.id) ? statusMeta(explainById.get(row.id)?.status).rank : null;
+			case 'in_stage': return daysInStage(row);
+			case 'forward': return forwardById.get(row.id)?.pnlUsd ?? null;
+			case 'months': return row.backtest_months;
+			case 'cagr': return row.annualized_return;
+			case 'in_sample_cagr': return row.in_sample_cagr;
+			case 'out_of_sample_cagr': return row.out_of_sample_cagr;
+			case 'return': return row.total_return;
+			case 'sharpe': return row.sharpe_ratio;
+			case 'in_sample_sharpe': return row.in_sample_sharpe;
+			case 'out_of_sample_sharpe': return row.out_of_sample_sharpe;
+			case 'robustness': return row.robustness_score;
+			case 'dsr': return row.deflated_sharpe;
+			case 'drawdown': return row.max_drawdown;
+			case 'win_rate': return row.win_rate;
+			case 'trades': return row.total_trades;
+			case 'trades_per_month': return tradesPerMonth(row);
+			case 'profit_factor': return row.profit_factor_is_infinite ? Number.POSITIVE_INFINITY : row.profit_factor;
 			default: return 0;
 		}
 	}
@@ -424,7 +491,7 @@
 		return since === null ? null : Math.max(0, (Date.now() - since) / 86_400_000);
 	}
 
-	function graveyardSortValue(row: ManagerRow, field: SortField): number {
+	function graveyardSortValue(row: ManagerRow, field: SortField): number | null {
 		switch (field) {
 			case 'created':
 			case 'status':
@@ -899,6 +966,7 @@
 	async function showNeedsYou() {
 		bucket = 'active';
 		stageFilter = 'all';
+		backtestDates = '';
 		statusFilter = 'needs_you';
 		clearSelection();
 		await tick();
@@ -1070,6 +1138,7 @@
 		void forwardById;
 		void attentionIds;
 		const filtered = activeResults.filter((row) => {
+			if (backtestDates && datesLabel(row) !== backtestDates) return false;
 			if (symbolFilter !== 'all' && !rowSymbols(row).includes(symbolFilter)) return false;
 			if (stageFilter !== 'all' && railStage(row, explainById, probationBadges) !== stageFilter) return false;
 			if (!matchesStatus(row, statusFilter)) return false;
@@ -1119,6 +1188,7 @@
 			bucket,
 			search.trim().toLowerCase(),
 			symbolFilter,
+			backtestDates,
 			stageFilter,
 			statusFilter,
 			causeFilter,
@@ -1282,50 +1352,50 @@
 	});
 </script>
 
+{#snippet periodDates(row: ManagerRow)}
+	{#if row.backtest_start && row.backtest_end}
+		{@const dates = datesLabel(row)}
+		<button type="button" class="text-sc-ink3 underline decoration-sc-line2 decoration-dotted underline-offset-2 hover:text-sc-accent focus-visible:text-sc-accent" data-compare-dates
+			aria-label={`Compare backtests covering ${dates} UTC`} aria-pressed={backtestDates === dates}
+			title="Compare strategies with the same backtest start and end dates in UTC" on:click={() => compareDates(dates)}>
+			<span class="whitespace-nowrap">{row.backtest_start}</span> – <span class="whitespace-nowrap">{row.backtest_end}</span>
+		</button>
+	{:else}
+		<span>Dates unavailable</span>
+	{/if}
+{/snippet}
+
 <svelte:head>
 	<title>The Forge | Forven</title>
 	<meta name="description" content="Where every strategy is, why it is there, and what moved — the strategy factory at a glance." />
 </svelte:head>
 
 <div class="min-h-full bg-sc-bg">
-	<header class="border-b border-sc-line bg-sc-panel">
-		<div class="flex flex-wrap items-start justify-between gap-x-6 gap-y-3 px-5 pb-4 pt-4">
-			<div class="min-w-0 max-w-[920px] flex-1">
+	<header class="bg-sc-bg">
+		<div class="flex flex-wrap items-start justify-between gap-x-6 gap-y-3 px-5 pb-3 pt-6">
+			<div class="min-w-0 max-w-[1010px] flex-1">
 				<div class="flex flex-wrap items-center gap-x-3 gap-y-1">
 					<h1 class="text-[22px] font-semibold tracking-[-0.01em] text-sc-ink">The Forge</h1>
 					<span
-						class="inline-flex items-center gap-1.5 rounded-full border border-sc-line2 px-2 py-0.5 text-[11px] text-sc-ink2"
+						class="inline-flex items-center gap-1.5 text-xs text-sc-ink3"
 						title={$forvenWsConnected ? 'Streaming pipeline events; panels refresh as strategies move.' : 'Live stream offline; panels poll instead.'}
 					>
 						<span class={`h-1.5 w-1.5 rounded-full ${$forvenWsConnected ? 'animate-pulse bg-[#3cc48f]' : 'bg-[#e7b24a]'}`} aria-hidden="true"></span>
 						{$forvenWsConnected ? 'Live' : 'Polling'}{#if lastRefreshAt} · updated {ago(lastRefreshAt, now)}{/if}
 					</span>
 				</div>
-				<p class="m-0 mt-1.5 text-[13px] leading-relaxed text-sc-ink2" data-testid="forge-headline">
-					{#if loading && activeResults.length === 0}
-						Reading the pipeline…
-					{:else}
-						{#each headline as sentence, i (i)}
-							{#if i === headline.length - 1 && explainLoaded && attention.length > 0}
-								<button
-									type="button"
-									class="rounded bg-[#e7b24a]/10 px-1.5 py-px font-medium text-[#e7b24a] transition-colors hover:bg-[#e7b24a]/20"
-									title="Show them in the table"
-									on:click={showNeedsYou}
-								>{sentence}</button>
-							{:else}
-								<span class={i === 0 ? 'text-sc-ink' : ''}>{sentence}</span>{' '}
-							{/if}
-						{/each}
-					{/if}
-				</p>
+				{#if explainLoaded && attention.length}
+					<button type="button" class="mt-1 text-sm text-amber-200 hover:underline" on:click={showNeedsYou}>
+						{attention.length} need attention →
+					</button>
+				{/if}
 			</div>
 			<div class="flex flex-wrap items-center gap-2">
 				<a
 					href="/lab/backtests"
 					class="rounded-md border border-sc-line2 px-3 py-1.5 text-[12px] text-sc-ink2 transition-colors hover:border-sc-ink hover:text-sc-ink"
 				>
-					All backtests
+					Backtest history
 				</a>
 				<button
 					type="button"
@@ -1346,7 +1416,7 @@
 					type="button"
 					data-testid="forge-submit-idea"
 					on:click={() => (showIdeaDialog = true)}
-					class="rounded-md bg-sc-ink px-3 py-1.5 text-[12px] font-medium text-black transition-colors hover:bg-white"
+					class="terminal-button-primary"
 				>
 					+ Submit idea
 				</button>
@@ -1354,12 +1424,12 @@
 		</div>
 	</header>
 
-	<div class="grid gap-3 px-5 pb-5 pt-4">
-		<div class="flex flex-wrap items-end justify-between gap-2">
-			<div>
-				<h2 class="m-0 text-[14px] font-semibold text-sc-ink">Pipeline</h2>
-				<p class="m-0 text-[11px] text-sc-ink3">Counts are right now; flow is the last {flowWindow === '24h' ? '24 hours' : '7 days'}. Click a stage to filter the table below.</p>
-			</div>
+	<div class="grid gap-3 px-5 pb-3 pt-2">
+		<div class="flex flex-wrap items-center gap-4">
+			<h2 class="text-sm font-medium text-sc-ink2">Filter by stage</h2>
+			<button type="button" class="ml-auto text-[13px] text-sc-accent hover:underline" aria-expanded={stageDetails}
+				on:click={() => stageDetails = !stageDetails}>{stageDetails ? 'Hide stage details −' : 'Stage details +'}</button>
+			{#if stageDetails}
 			<div role="group" aria-label="Flow window" class="flex rounded-md border border-sc-line bg-sc-panel p-0.5">
 				{#each ['24h', '7d'] as windowKey (windowKey)}
 					<button
@@ -1370,15 +1440,11 @@
 					>{windowKey}</button>
 				{/each}
 			</div>
+			{/if}
 		</div>
 
-		<details class="rounded-md border border-sc-line p-3 text-sm">
-			<summary class="cursor-pointer">How each strategy moves through the pipeline</summary>
-			<p class="my-3 max-w-prose text-sc-ink2">Quick Screen checks an idea against historical data. The Gauntlet tests resilience. Paper tracks simulated trades. Probation measures a limited deployment before full size.</p>
-			<p class="mb-3 text-sc-ink2">OOS = out of sample · DD = drawdown · PF = profit factor · CAGR = compound annual growth rate.</p>
-			<PipelineExplainBoard shared={explain} sharedError={explainError} />
-		</details>
 		<PipelineRail
+			detailed={stageDetails}
 			counts={stageCounts}
 			{statusByStage}
 			{flow}
@@ -1392,35 +1458,63 @@
 			statusReady={explainLoaded}
 			on:stage={(e) => selectStage(e.detail)}
 		/>
+		<details class="text-[13px] text-sc-ink2">
+			<summary class="cursor-pointer">How each strategy moves through the pipeline</summary>
+			<p class="my-3 max-w-prose text-sc-ink2">Quick Screen checks an idea against historical data. The Gauntlet tests resilience. Paper tracks simulated trades. Probation measures a limited deployment before full size.</p>
+			<p class="mb-3 text-sc-ink2">OOS = out of sample · DD = drawdown · PF = profit factor · CAGR = compound annual growth rate.</p>
+			<PipelineExplainBoard shared={explain} sharedError={explainError} />
+		</details>
 
-		<div class="grid gap-3 lg:h-[292px] lg:grid-cols-3">
-			<NeedsYouCard items={attention} loading={explainLoading} error={explainError} on:peek={(e) => openPeek(e.detail)} />
-			<ActivityCard items={activity} loading={!eventsLoaded} error={eventsError} {now} on:peek={(e) => openPeek(e.detail)} />
-			<EngineCard
-				rows={nowWorkingRows}
-				loaded={nowWorkingLoaded}
-				error={nowWorkingError}
-				health={healthData}
-				{healthLoaded}
-				{healthError}
-				{lastEventAt}
-				moves={pulse.buckets}
-				coveredFrom={pulse.coveredFrom}
-				{now}
-				on:peek={(e) => openPeek(e.detail)}
-				on:retry={(e) => (e.detail === 'health' ? loadHealth() : loadNowWorking())}
-			/>
-		</div>
+
+		<details class="text-[13px] text-sc-ink2" open={!!explainError || !!healthError || !!eventsError || !!nowWorkingError}>
+			<summary class="cursor-pointer">Activity and system health</summary>
+				<p class="m-0 mt-1.5 text-[13px] leading-relaxed text-sc-ink2" data-testid="forge-headline">
+					{#if loading && activeResults.length === 0}
+						Reading the pipeline…
+					{:else}
+						{#each headline as sentence, i (i)}
+							{#if i === headline.length - 1 && explainLoaded && attention.length > 0}
+								<button
+									type="button"
+									class="rounded bg-[#e7b24a]/10 px-1.5 py-px font-medium text-[#e7b24a] transition-colors hover:bg-[#e7b24a]/20"
+									title="Show them in the table"
+									on:click={showNeedsYou}
+								>{sentence}</button>
+							{:else}
+								<span class={i === 0 ? 'text-sc-ink' : ''}>{sentence}</span>{' '}
+							{/if}
+						{/each}
+					{/if}
+				</p>
+			<div class="mt-3 grid gap-3 lg:h-[292px] lg:grid-cols-3">
+				<NeedsYouCard items={attention} loading={explainLoading} error={explainError} on:peek={(e) => openPeek(e.detail)} />
+				<ActivityCard items={activity} loading={!eventsLoaded} error={eventsError} {now} on:peek={(e) => openPeek(e.detail)} />
+				<EngineCard
+					rows={nowWorkingRows}
+					loaded={nowWorkingLoaded}
+					error={nowWorkingError}
+					health={healthData}
+					{healthLoaded}
+					{healthError}
+					{lastEventAt}
+					moves={pulse.buckets}
+					coveredFrom={pulse.coveredFrom}
+					{now}
+					on:peek={(e) => openPeek(e.detail)}
+					on:retry={(e) => (e.detail === 'health' ? loadHealth() : loadNowWorking())}
+				/>
+			</div>
+		</details>
 	</div>
 
 	<section class="scroll-mt-2 px-5 pb-10" aria-label="Strategies" bind:this={tableSection}>
 		<div
-			class="sticky top-0 z-20 -mx-5 grid gap-2 border-b border-sc-line bg-sc-bg/95 px-5 pb-2 pt-2.5 backdrop-blur"
+			class="md:sticky top-0 z-20 -mx-5 grid gap-2 border-b border-sc-line bg-sc-bg/95 px-5 pb-2 pt-2.5 backdrop-blur"
 			data-testid="forge-manager-toolbar"
 			bind:offsetHeight={toolbarHeight}
 		>
 			<div class="flex flex-wrap items-center gap-2">
-				<div role="group" aria-label="Strategy buckets" class="flex items-center gap-1">
+				<div role="group" aria-label="Strategy buckets" class="flex flex-wrap items-center gap-1">
 					<button
 						type="button"
 						aria-pressed={bucket === 'active'}
@@ -1442,11 +1536,24 @@
 				<div class="ml-auto flex flex-wrap items-center gap-2">
 					<input
 						type="text"
-						bind:value={search}
+						bind:value={search} aria-label="Search strategies"
 						placeholder={bucket === 'active' ? 'Search name, symbol, timeframe, id…' : 'Search graveyard…'}
 						class="w-full rounded-md border border-sc-line2 bg-sc-panel px-3 py-1.5 text-[12px] text-sc-ink placeholder:text-sc-ink4 focus:border-sc-ink focus:outline-none sm:w-64"
 					/>
 					{#if bucket === 'active'}
+						<button type="button" class="terminal-button" aria-expanded={showFilters} on:click={() => showFilters = !showFilters}>
+							Filters{backtestDates || symbolFilter !== 'all' || statusFilter !== 'all' ? ' •' : ''}
+						</button>
+						<button type="button" class="terminal-button" aria-pressed={metrics} on:click={() => metrics = !metrics}>
+							{metrics ? 'Fewer metrics' : 'More metrics'}
+						</button>
+					{/if}
+				</div>
+			</div>
+
+			<div class="flex flex-wrap items-center gap-1.5">
+				{#if bucket === 'active'}
+					<div class:hidden={!showFilters}>
 						<select aria-label="Filter by symbol" bind:value={symbolFilter} class="terminal-input !w-auto !py-1 !px-2 text-[12px]">
 							{#each symbolOptions as symbol}
 								<option value={symbol}>{symbol === 'all' ? 'All symbols' : symbol}</option>
@@ -1457,12 +1564,21 @@
 								<option value={stage}>{stage === 'all' ? 'All stages' : stageLabel(stage)}</option>
 							{/each}
 						</select>
+						{#if showFilters}
+							<select aria-label="Filter by backtest dates" value={backtestDates} on:change={event => { backtestDates = event.currentTarget.value; clearSelection(); }} class="terminal-input !w-auto max-w-full !py-1 !px-2 text-[12px]">
+								<option value="">All backtest dates (UTC)</option>
+								{#each periods as [dates, count]}
+									<option value={dates}>{dates} ({count.toLocaleString()})</option>
+								{/each}
+							</select>
+						{/if}
+					</div>
+					{#if backtestDates}
+						<button type="button" class="rounded border border-sc-accent bg-sc-panel2 px-2 py-1 text-[12px] text-sc-accent" aria-label="Clear backtest date filter" on:click={() => compareDates('')}>
+							Backtest · {backtestDates} UTC <span class="ml-1" aria-hidden="true">×</span>
+						</button>
 					{/if}
-				</div>
-			</div>
-
-			<div class="flex flex-wrap items-center gap-1.5">
-				{#if bucket === 'active'}
+					{#if showFilters || statusFilter !== 'all' || symbolFilter !== 'all'}
 					{#each STATUS_CHIPS as chip (chip.key)}
 						{@const count = statusCounts[chip.key]}
 						{@const pending = chip.key !== 'all' && chip.key !== 'needs_you' && !explainLoaded}
@@ -1479,6 +1595,7 @@
 							{/if}
 						</button>
 					{/each}
+					{/if}
 				{:else}
 					<button
 						type="button"
@@ -1500,7 +1617,7 @@
 						</button>
 					{/each}
 				{/if}
-				<div class="ml-auto flex items-center gap-2 text-[11px] text-sc-ink3">
+				<div class="ml-auto flex flex-wrap items-center gap-2 text-xs text-sc-ink3">
 					<span>
 						{rowsInView.length.toLocaleString('en-US')} shown
 						{#if bucket === 'trash' && trashResults.length > 0}
@@ -1578,24 +1695,25 @@
 			</div>
 		{/if}
 
-		<div class="mt-2 overflow-x-clip">
-			<table class="w-full table-fixed border-separate border-spacing-0 text-[12px]">
+		<div class="forge-table mt-2 overflow-x-auto {metrics && bucket === 'active' ? 'min-[1830px]:overflow-x-clip' : 'xl:overflow-x-clip'}">
+			<table class="w-full table-fixed border-separate border-spacing-0 text-[12px] {bucket === 'trash' ? 'min-w-[800px]' : metrics ? 'min-w-[1560px]' : 'min-w-[700px]'}">
 				{#if bucket === 'active'}
 					<colgroup>
 						<col class="w-9" />
 						<col />
-						<col class="w-[92px]" />
-						<col class="w-[26%] 2xl:w-[24%]" />
-						<col class="w-[116px]" />
-						<col class="w-[74px]" />
-						<col class="w-[80px]" />
-						<col class="w-[72px]" />
-						<col class="w-[64px]" />
-						<col class="hidden w-[56px] xl:table-column" />
-						<col class="hidden w-[64px] 2xl:table-column" />
+						<col class="w-[110px]" />
+						<col class="w-[23%] lg:w-[19%] 2xl:w-[23%]" />
+						<col class="w-[122px]" />
+						{#each performanceColumns as column}
+							<col class={metrics ? '' : `summary-metric ${column.size}`} style:width={`${column.width}px`} />
+						{/each}
+						{#if metrics}
+							<col class="w-[94px]" />
+							<col class="w-[64px]" />
+						{/if}
 						<col class="w-[44px]" />
 					</colgroup>
-					<thead class="sticky z-10" style={`top:${toolbarHeight}px`}>
+					<thead class="xl:sticky z-10" style={`top:${toolbarHeight}px`}>
 						<tr class="bg-sc-panel2 text-left text-sc-ink3">
 							<th class="rounded-tl-md border-y border-l border-sc-line px-2 py-1.5">
 								<input
@@ -1615,26 +1733,35 @@
 								<button type="button" class="text-[12px] hover:text-sc-ink {sortBy === 'status' ? 'text-sc-ink' : ''}" title="Sort by what needs attention first" on:click={() => toggleSort('status')}>Status &amp; why{#if sortBy === 'status'}<span class="ml-0.5 text-[9px]">{sortDirection === 'desc' ? '▼' : '▲'}</span>{/if}</button>
 							</th>
 							<th class="border-y border-sc-line px-2 py-1.5 font-normal" aria-sort={sortBy === 'forward' ? (sortDirection === 'desc' ? 'descending' : 'ascending') : 'none'}>
-								<button type="button" class="text-[12px] hover:text-sc-ink {sortBy === 'forward' ? 'text-sc-ink' : ''}" title="Realized forward P&L — paper book or live wallet (never mixed)" on:click={() => toggleSort('forward')}>Forward{#if sortBy === 'forward'}<span class="ml-0.5 text-[9px]">{sortDirection === 'desc' ? '▼' : '▲'}</span>{/if}</button>
+								<button type="button" class="text-[12px] hover:text-sc-ink {sortBy === 'forward' ? 'text-sc-ink' : ''}" title="Realized forward P&L — paper book or live wallet (never mixed)" on:click={() => toggleSort('forward')}>Realized P&amp;L{#if sortBy === 'forward'}<span class="ml-0.5 text-[9px]">{sortDirection === 'desc' ? '▼' : '▲'}</span>{/if}</button>
 							</th>
-							<SortPairTh thClass="border-y border-sc-line" sortBy={sortBy} direction={sortDirection} on:sort={(e) => toggleSort(e.detail as SortField)}
-								primary={{ field: 'sharpe', label: 'Sharpe', title: 'Full-window Sharpe (approximate: month-weighted average of IS and OOS). ≥1.0 strong, ≥0.5 good, >0 weak. "~" marks the approximation; muted = fewer than 20 trades.' }}
-								secondary={{ field: 'out_of_sample_sharpe', label: 'OOS', title: 'Out-of-sample annualized Sharpe.' }} />
-							<SortPairTh thClass="border-y border-sc-line" sortBy={sortBy} direction={sortDirection} on:sort={(e) => toggleSort(e.detail as SortField)}
-								primary={{ field: 'cagr', label: 'CAGR', title: 'Full-window CAGR (annualized over IS + OOS). Italic = window under a month.' }}
-								secondary={{ field: 'out_of_sample_cagr', label: 'OOS', title: 'Out-of-sample CAGR (annualized).' }} />
-							<SortPairTh thClass="border-y border-sc-line" sortBy={sortBy} direction={sortDirection} on:sort={(e) => toggleSort(e.detail as SortField)}
-								primary={{ field: 'drawdown', label: 'Max DD', title: 'Full-window max drawdown (approximate: max of IS and OOS). ≤20% fine, ≤35% marginal.' }}
-								secondary={{ field: 'win_rate', label: 'Win', title: 'Combined win rate across IS + OOS.' }} />
-							<SortPairTh thClass="border-y border-sc-line" sortBy={sortBy} direction={sortDirection} on:sort={(e) => toggleSort(e.detail as SortField)}
-								primary={{ field: 'trades', label: 'Trades', title: 'Completed backtest trades across IS + OOS. Muted = fewer than 20.' }}
-								secondary={{ field: 'trades_per_month', label: '/mo', title: 'Backtest trades per month: how active the strategy is, comparable across test windows.' }} />
-							<th class="hidden border-y border-sc-line px-2 py-1.5 text-right align-bottom font-normal xl:table-cell" aria-sort={sortBy === 'profit_factor' ? (sortDirection === 'desc' ? 'descending' : 'ascending') : 'none'}>
-								<button type="button" class="text-[12px] hover:text-sc-ink {sortBy === 'profit_factor' ? 'text-sc-ink' : ''}" title="Full-window profit factor. ≥1.5 good, ≥1.0 marginal. ∞ = no losing trades." on:click={() => toggleSort('profit_factor')}>PF{#if sortBy === 'profit_factor'}<span class="ml-0.5 text-[9px]">{sortDirection === 'desc' ? '▼' : '▲'}</span>{/if}</button>
-							</th>
-							<SortPairTh thClass="hidden border-y border-sc-line 2xl:table-cell" sortBy={sortBy} direction={sortDirection} on:sort={(e) => toggleSort(e.detail as SortField)}
-								primary={{ field: 'dsr', label: 'DSR', title: 'Deflated Sharpe (0–1): chance the edge survives selection bias. ≥0.95 significant. Last computed value.' }}
-								secondary={{ field: 'robustness', label: 'Rob', title: 'Gauntlet robustness score (0–100).' }} />
+							{#each performanceColumns as column (column.key)}
+								{@const total = column.key === 'cagr' || column.key === 'trades_per_month' ? performanceTotals[column.key] : null}
+								<th scope="col"
+									class="border-y border-sc-line px-2 py-1.5 text-right font-normal {metrics ? '' : `summary-metric ${column.size}`} {column.key === 'months' ? 'border-l' : ''}"
+									aria-sort={sortBy === column.key || sortBy === total?.key ? (sortDirection === 'desc' ? 'descending' : 'ascending') : 'none'}>
+									<button type="button" data-sort={column.key} title={column.title}
+										class="block w-full whitespace-nowrap text-right text-xs hover:text-sc-ink {sortBy === column.key ? 'text-sc-ink' : ''}"
+										on:click={() => toggleSort(column.key)}>
+										{column.label}{#if sortBy === column.key}<span aria-hidden="true" class="ml-0.5 text-[9px]">{sortDirection === 'desc' ? '▼' : '▲'}</span>{/if}
+									</button>
+									{#if total}
+										<button type="button" data-sort={total.key} title={total.title}
+											class="block w-full whitespace-nowrap text-right text-[10.5px] hover:text-sc-ink {sortBy === total.key ? 'text-sc-ink' : 'text-sc-ink3'}"
+											on:click={() => toggleSort(total.key)}>
+											{total.label}{#if sortBy === total.key}<span aria-hidden="true" class="ml-0.5 text-[9px]">{sortDirection === 'desc' ? '▼' : '▲'}</span>{/if}
+										</button>
+									{/if}
+								</th>
+							{/each}
+							{#if metrics}
+								<SortPairTh thClass="border-y border-sc-line" sortBy={sortBy} direction={sortDirection} on:sort={(e) => toggleSort(e.detail as SortField)}
+									primary={{ field: 'out_of_sample_cagr', label: 'OOS CAGR', title: 'Annualized change on the held-out data only' }}
+									secondary={{ field: 'out_of_sample_sharpe', label: 'OOS Sharpe', title: 'Annualized Sharpe on the held-out data only' }} />
+								<SortPairTh thClass="border-y border-sc-line" sortBy={sortBy} direction={sortDirection} on:sort={(e) => toggleSort(e.detail as SortField)}
+									primary={{ field: 'dsr', label: 'DSR', title: 'Deflated Sharpe (0–1): chance the edge survives selection bias. ≥0.95 significant. Last computed value.' }}
+									secondary={{ field: 'robustness', label: 'Rob', title: 'Gauntlet robustness score (0–100).' }} />
+							{/if}
 							<th class="rounded-tr-md border-y border-r border-sc-line px-2 py-1.5"><span class="sr-only">Actions</span></th>
 						</tr>
 					</thead>
@@ -1642,7 +1769,6 @@
 						{#if !loading}
 							{#each activePageRows as row (row.id)}
 								{@const entry = explainById.get(row.id) ?? null}
-								{@const perMonth = tradesPerMonth(row)}
 								{@const fwd = forwardById.get(row.id) ?? null}
 								{@const multiCoin = fwd?.multiCoin ?? null}
 								{@const stage = normalizeStage(row.stage)}
@@ -1665,7 +1791,19 @@
 												title={`${row.name} — open the strategy page`}
 											>{titleOf(row)}</a>
 											<div class="mt-0.5 truncate font-plex-mono text-[10.5px] text-sc-ink3">{row.id} · {row.symbol}{#if multiCoin}<span class="text-sc-ink2" title={`Also paper-trades ${multiCoin.coins.slice(1).join(', ')}`}>{` +${multiCoin.coins.length - 1}`}</span>{/if} · {row.timeframe}</div>
-											{#if probationBadges[row.id] || multiCoin || row.hypothesis_id || row.source === 'ai_dropzone' || !row.has_backtest_results || row.recovery_status}
+											{#if !metrics && row.has_backtest_results}
+												<div class="inline-window mt-1 flex flex-wrap items-baseline gap-x-2 text-[10.5px] leading-snug tabular-nums text-sc-ink3">
+													<span class={performanceCell(row, 'months').tone}>{periodLabel(row)}</span>
+													{@render periodDates(row)}
+												</div>
+												<div class="inline-performance mt-1 flex flex-wrap gap-x-2 text-[11px] tabular-nums text-sc-ink2">
+													<span>CAGR <b class={metricTone('return', row.annualized_return)}>{formatPercent(row.annualized_return)}</b></span>
+													<span>{performanceCell(row, 'trades_per_month').text} trades/mo</span>
+													<span>Sharpe {performanceCell(row, 'sharpe').text}</span>
+													<span>Max DD {performanceCell(row, 'drawdown').text}</span>
+												</div>
+											{/if}
+											{#if probationBadges[row.id] || multiCoin || (metrics && row.hypothesis_id) || row.source === 'ai_dropzone' || !row.has_backtest_results || row.recovery_status}
 												<div class="mt-1 flex flex-wrap gap-1">
 													{#if probationBadges[row.id]}
 														<ProbationBadge state={probationBadges[row.id].state} sizePct={probationBadges[row.id].size_pct} compact />
@@ -1677,7 +1815,7 @@
 															data-testid="multi-coin-badge"
 														>{multiCoin.coins.length} coins<span class="font-plex-mono normal-case tracking-normal text-sc-ink3">{multiCoin.coins.join(' · ')}</span></span>
 													{/if}
-													{#if row.hypothesis_id}
+													{#if metrics && row.hypothesis_id}
 														<span class="rounded border border-sc-line2 px-1.5 font-plex-cond text-[10.5px] uppercase tracking-[0.06em] text-sc-ink2" title="The idea this strategy tests">Idea {row.hypothesis_display_id || row.hypothesis_id}</span>
 													{/if}
 													{#if row.source === 'ai_dropzone'}
@@ -1700,37 +1838,42 @@
 									<td class="border-b border-sc-line px-2 py-2 align-top">
 										<span class={`inline-block rounded border px-1.5 py-px font-plex-cond text-[11px] font-medium uppercase tracking-[0.06em] ${stageClass(row.stage)}`}>{stageLabel(entry?.pipeline_stage ?? stage)}</span>
 										<div class="mt-1 font-plex-mono text-[10.5px] text-sc-ink3" title="Days in this stage">{daysLabel(entry?.days_in_stage ?? daysInStage(row))} in stage</div>
-										<div class="font-plex-mono text-[10.5px] text-sc-ink4" title={`Created ${shortDateTime(row.created_at)}`}>{shortDate(row.created_at)}</div>
+										<div class:hidden={!metrics} class="font-plex-mono text-[10.5px] text-sc-ink4" title={`Created ${shortDateTime(row.created_at)}`}>{shortDate(row.created_at)}</div>
 									</td>
 									<td class="border-b border-sc-line px-2 py-2 align-top">
-										<StatusCell {entry} loading={!explainLoaded && !explainError} error={!explain ? explainError : null} forward={fwd} {stage} />
+										<StatusCell compact={!metrics} {entry} loading={!explainLoaded && !explainError} error={!explain ? explainError : null} forward={fwd} {stage} />
 									</td>
 									<td class="border-b border-sc-line px-2 py-2 align-top">
-										<ForwardCell record={fwd} {stage} loading={!forwardLoaded} />
+										<ForwardCell compact={!metrics} record={fwd} {stage} loading={!forwardLoaded} />
 									</td>
-									<td class="border-b border-sc-line px-2 py-2 text-right align-top">
-										<div class={`font-plex-mono text-[12px] ${row.sharpe_is_reliable ? metricTone('sharpe', row.sharpe_ratio) : 'text-sc-ink3'}`} title={row.sharpe_is_reliable ? 'Full-window Sharpe' : 'Low trade count (<20) — Sharpe may be noisy'}>{formatNumber(row.sharpe_ratio, 2)}{row.sharpe_is_approximation ? '~' : ''}</div>
-										<div class="font-plex-mono text-[10.5px] text-sc-ink3" title="Out-of-sample Sharpe">{formatNumber(row.out_of_sample_sharpe, 2)}</div>
-									</td>
-									<td class="border-b border-sc-line px-2 py-2 text-right align-top">
-										<div class={`font-plex-mono text-[12px] ${row.cagr_is_reliable ? metricTone('return', row.annualized_return) : 'italic text-sc-ink3'}`} title={row.cagr_is_reliable ? 'Full-window CAGR' : 'Window too short (<1 month) — annualized value may be unreliable'}>{formatPercent(row.annualized_return, 1)}</div>
-										<div class="font-plex-mono text-[10.5px] text-sc-ink3" title="Out-of-sample CAGR">{formatPercent(row.out_of_sample_cagr, 1)}</div>
-									</td>
-									<td class="border-b border-sc-line px-2 py-2 text-right align-top">
-										<div class={`font-plex-mono text-[12px] ${metricTone('drawdown', row.max_drawdown)}`} title={row.max_drawdown_is_approximation ? 'Full-window max DD (approximate: max of IS and OOS halves)' : 'Maximum peak-to-trough drawdown'}>{formatPercent(row.max_drawdown, 1)}{row.max_drawdown_is_approximation ? '~' : ''}</div>
-										<div class="font-plex-mono text-[10.5px] text-sc-ink3" title="Win rate">{formatPercent(row.win_rate, 0)}</div>
-									</td>
-									<td class="border-b border-sc-line px-2 py-2 text-right align-top">
-										<div class={`font-plex-mono text-[12px] ${row.total_trades !== null && row.total_trades < 20 ? 'text-sc-ink3' : 'text-sc-ink2'}`} title="Completed backtest trades (IS + OOS)">{formatNumber(row.total_trades, 0)}</div>
-										<div class="font-plex-mono text-[10.5px] text-sc-ink3" title="Backtest trades per month">{perMonth === null ? '—' : formatNumber(perMonth, perMonth < 10 ? 1 : 0)}</div>
-									</td>
-									<td class="hidden border-b border-sc-line px-2 py-2 text-right align-top xl:table-cell">
-										<div class={`font-plex-mono text-[12px] ${row.profit_factor_is_infinite ? 'text-[#3cc48f]' : metricTone('profit_factor', row.profit_factor)}`}>{row.profit_factor_is_infinite ? '∞' : formatNumber(row.profit_factor, 2)}</div>
-									</td>
-									<td class="hidden border-b border-sc-line px-2 py-2 text-right align-top 2xl:table-cell">
-										<div class={`font-plex-mono text-[12px] ${metricTone('dsr', row.deflated_sharpe)}`} title="Deflated Sharpe (last computed value)">{formatNumber(row.deflated_sharpe, 2)}</div>
-										<div class="font-plex-mono text-[10.5px] text-sc-ink3" title="Robustness score">{row.robustness_score === null ? '—' : Math.round(row.robustness_score)}</div>
-									</td>
+									{#each performanceColumns as column (column.key)}
+										{@const value = performanceCell(row, column.key)}
+										<td title={column.title} class="border-b border-sc-line px-2 py-2 text-right align-top text-xs tabular-nums {metrics ? '' : `summary-metric ${column.size}`} {column.key === 'months' ? 'border-l' : ''}">
+											{#if column.key === 'months'}
+												<div data-performance="months" class={value.tone}>
+													{value.text}
+													<div class="mt-0.5 whitespace-nowrap text-[10.5px] text-sc-ink3">{@render periodDates(row)}</div>
+												</div>
+											{:else}
+												<div data-performance={column.key} class="font-plex-mono {value.tone}">{value.text}</div>
+												{#if column.key === 'cagr'}
+													<div data-performance="return" title={performanceTotals.cagr.title} class="mt-0.5 font-plex-mono text-[10.5px] text-sc-ink3">{formatPercent(row.total_return)}</div>
+												{:else if column.key === 'trades_per_month'}
+													<div data-performance="trades" title={performanceTotals.trades_per_month.title} class="mt-0.5 font-plex-mono text-[10.5px] text-sc-ink3">{formatNumber(row.total_trades, 0)}</div>
+												{/if}
+											{/if}
+										</td>
+									{/each}
+									{#if metrics}
+										<td class="border-b border-sc-line px-2 py-2 text-right align-top">
+											<div class={`font-plex-mono text-[12px] ${metricTone('return', row.out_of_sample_cagr)}`} title="Out-of-sample CAGR">{formatPercent(row.out_of_sample_cagr, 1)}</div>
+											<div class="font-plex-mono text-[10.5px] text-sc-ink3" title="Out-of-sample Sharpe">{formatNumber(row.out_of_sample_sharpe, 2)}</div>
+										</td>
+										<td class="border-b border-sc-line px-2 py-2 text-right align-top">
+											<div class={`font-plex-mono text-[12px] ${metricTone('dsr', row.deflated_sharpe)}`} title="Deflated Sharpe (last computed value)">{formatNumber(row.deflated_sharpe, 2)}</div>
+											<div class="font-plex-mono text-[10.5px] text-sc-ink3" title="Robustness score">{row.robustness_score === null ? '—' : Math.round(row.robustness_score)}</div>
+										</td>
+									{/if}
 									<td class="border-b border-r border-sc-line px-1 py-1.5 text-right align-top">
 										<div class="flex flex-col items-end gap-1">
 											<RowMenu
@@ -1755,13 +1898,13 @@
 						<col />
 						<col class="w-[96px]" />
 						<col class="w-[34%]" />
-						<col class="w-[104px]" />
+						<col class="w-[110px]" />
 						<col class="w-[74px]" />
 						<col class="w-[80px]" />
 						<col class="hidden w-[72px] xl:table-column" />
 						<col class="w-[44px]" />
 					</colgroup>
-					<thead class="sticky z-10" style={`top:${toolbarHeight}px`}>
+					<thead class="xl:sticky z-10" style={`top:${toolbarHeight}px`}>
 						<tr class="bg-sc-panel2 text-left text-sc-ink3">
 							<th class="rounded-tl-md border-y border-l border-sc-line px-2 py-1.5">
 								<input
@@ -1865,8 +2008,8 @@
 						Loading strategies…
 					{:else}
 						{activeResults.length === 0 ? 'No strategies in the pipeline right now.' : 'No strategies match this view.'}
-						{#if statusFilter !== 'all' || stageFilter !== 'all' || symbolFilter !== 'all' || search}
-							<button type="button" class="ml-1 underline underline-offset-2 hover:text-sc-ink" on:click={() => { statusFilter = 'all'; stageFilter = 'all'; symbolFilter = 'all'; search = ''; }}>Clear filters</button>
+						{#if statusFilter !== 'all' || stageFilter !== 'all' || symbolFilter !== 'all' || backtestDates || search}
+							<button type="button" class="ml-1 underline underline-offset-2 hover:text-sc-ink" on:click={() => { statusFilter = 'all'; stageFilter = 'all'; symbolFilter = 'all'; backtestDates = ''; search = ''; }}>Clear filters</button>
 						{/if}
 					{/if}
 				</div>
@@ -1917,6 +2060,24 @@
 <SubmitIdeaDialog open={showIdeaDialog} on:close={() => (showIdeaDialog = false)} />
 
 <style>
+	.forge-table { container-type: inline-size; }
+	/* Respond to the space left by the sidebar, including when it is collapsed. */
+	@container (width < 1460px) {
+		.summary-metric.period { display: none; }
+	}
+	@container (width >= 1460px) {
+		.inline-window { display: none; }
+	}
+	@container (width < 1180px) {
+		.summary-metric.secondary { display: none; }
+	}
+	@container (width < 1010px) {
+		.summary-metric { display: none; }
+	}
+	@container (width >= 1010px) {
+		.inline-performance { display: none; }
+	}
+
 	tr.strategy-row-highlight > td {
 		animation: strategy-highlight-pulse 0.9s ease-in-out 3;
 		background-color: rgba(60, 196, 143, 0.1);

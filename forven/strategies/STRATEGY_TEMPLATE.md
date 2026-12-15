@@ -1,7 +1,9 @@
 # Forven Strategy Template Reference
 
-This document is the authoritative reference for AI agents generating strategy files.
-Place generated files in `forven/strategies/custom/`.
+Use the `file_location` from `forven-agent context` or `forven_get_context()`.
+It points to the running backend's `forven/strategies/custom/` directory.
+Check data readiness for the exact symbol, timeframe and required streams
+before writing a strategy. See the complete, runnable example below.
 
 ---
 
@@ -35,14 +37,14 @@ Examples: `btc_rsi_momentum_s00700.py`, `eth_mean_reversion_s00701.py`, `sol_vol
 - All lowercase, underscore-separated
 - Asset prefix: btc, eth, sol, xrp, dot, avax, link, etc.
 - Family: any descriptive snake_case name for your strategy approach
-- Suffix `_s{XXXXX}` with 5-digit zero-padded number (use a number > 00600 to avoid collisions)
+- Choose an unused filename and family. Registration returns the database ID.
 
 ---
 
 ## Strategy Families
 
-You have **full creative freedom** to define your own strategy family via `TYPE_NAME`.
-Use any descriptive snake_case name that captures your approach — there are no restrictions.
+Choose a unique, descriptive snake_case `TYPE_NAME`. Check the registered strategies
+and the `prebuilt_families` section of the agent context to avoid collisions.
 
 Examples of TYPE_NAMEs you could create:
 ```
@@ -52,7 +54,7 @@ microstructure       volume_profile         hurst_channel
 adaptive_momentum    wavelet_decomposition  sentiment_crossover
 ```
 
-The system also has 17 pre-built families with optimized parameter handling:
+Examples of built-in families with canonical parameters include
 ```
 bb_fade          bb_squeeze       bollinger        donchian
 ema_cross        funding          inside_bar       keltner
@@ -61,8 +63,7 @@ stochastic       supertrend       vwap_pullback    regime_filtered
 williams_r
 ```
 
-Using a pre-built family gives you automatic parameter canonicalization. Novel families
-work identically for backtesting — the system accepts any valid BaseStrategy subclass.
+Use the built-in parameter names as a reference when naming indicators in a custom family.
 
 ---
 
@@ -205,7 +206,7 @@ these crypto-native derivative columns (joined backward, no lookahead). They are
 
 | Column | Meaning |
 |--------|---------|
-| `funding_rate` | Binance Futures 8h funding. +ve = longs pay shorts (sentiment/positioning). |
+| `funding_rate` | Per-hour funding rate. Positive rates mean longs pay shorts. Settlement intervals can vary by market. |
 | `open_interest` | Aggregated open interest (base ccy). Rising OI + rising price = trend confirmation. |
 | `taker_buy_sell_ratio` | **Order flow.** Aggressive taker buy ÷ sell volume. >1 = net buying pressure. |
 | `ls_ratio` | **Crowding.** Global long/short *account* ratio. >1 = crowded long (contrarian-bearish). |
@@ -213,9 +214,7 @@ these crypto-native derivative columns (joined backward, no lookahead). They are
 
 Missing data fills with `0.0`. For the **ratios** (`taker_buy_sell_ratio`, `ls_ratio`)
 treat `0.0` as "no data" (a real ratio is never exactly 0) — e.g.
-`df["taker_buy_sell_ratio"].replace(0, np.nan)`. The order-flow features are
-**under-explored** and strong candidates for novel edges. See `DATA_SCHEMA.md` for
-full descriptions and idea seeds.
+`df["taker_buy_sell_ratio"].replace(0, np.nan)`. Use `forven-agent readiness` to check stored coverage before attributing a missing signal to the strategy.
 
 ---
 
@@ -281,28 +280,29 @@ You are encouraged to be creative and inventive. The best strategies often come 
 - Applying concepts from other domains (information theory, physics, signal processing)
 - Building regime-aware logic that behaves differently in trends vs ranges
 
-The system will backtest whatever you create — there are no artificial constraints on your approach.
+Intake checks imports, signal execution and lookahead. Test both signal paths on the same closed bars.
 
 ---
 
 ## Complete Working Example
 
+This example demonstrates the interface. A successful registration or backtest
+does not establish profitability. Choose an available market and check the
+current gate criteria before interpreting any result.
+
 ```python
-"""RSI Momentum strategy example — S00700."""
+"""Long-only EMA crossover for closed candles."""
 
 import pandas as pd
-import numpy as np
 from forven.strategies.base import BaseStrategy, Signal
 
-TYPE_NAME = "rsi_momentum"
+TYPE_NAME = "closed_bar_ema_example"
 
 
-class RSIMomentum_S00700(BaseStrategy):
-    """RSI momentum with EMA trend filter."""
-
+class ClosedBarEMACross(BaseStrategy):
     @property
     def name(self) -> str:
-        return f"RSI-Momentum-S00700 ({self.asset})"
+        return "Closed bar EMA example"
 
     @property
     def asset(self) -> str:
@@ -315,94 +315,70 @@ class RSIMomentum_S00700(BaseStrategy):
     @property
     def default_params(self) -> dict:
         return {
-            "rsi_period": 14,
-            "rsi_entry": 30,        # canonical name (NOT rsi_oversold)
-            "rsi_exit": 70,         # canonical name (NOT rsi_overbought)
-            "ema_fast": 20,         # canonical name (NOT ema_period)
-            "ema_slow": 50,         # canonical name
-            "risk_pct": 0.02,
-            "leverage": 3.0,
+            "_timeframe": "1h",
+            "trade_mode": "long_only",
+            "ema_fast": 14,
+            "ema_slow": 55,
+            "leverage": 1.0,
         }
 
     @property
     def compatible_regimes(self) -> set[str]:
-        return {"TREND_UP", "TREND_DOWN", "RANGE"}
+        return {"trending", "volatile", "range_bound"}
+
+    def parameter_space(self) -> dict:
+        return {
+            "ema_fast": {"values": [12, 14, 16]},
+            "ema_slow": {"values": [48, 55, 62]},
+        }
 
     def describe(self) -> str:
-        p = self.params
-        return (
-            f"RSI momentum with EMA trend filter. "
-            f"Long when RSI crosses above {p['rsi_entry']} in uptrend, "
-            f"short when RSI crosses below {p['rsi_exit']} in downtrend."
-        )
+        return "Enter when the fast EMA crosses above the slow EMA. Exit on the reverse cross."
+
+    def generate_signals(self, df: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
+        close = df["close"]
+        fast = close.ewm(span=self.params["ema_fast"], adjust=False).mean()
+        slow = close.ewm(span=self.params["ema_slow"], adjust=False).mean()
+        gap = fast - slow
+        previous = gap.shift(1)
+        return gap.gt(0) & previous.le(0), gap.lt(0) & previous.ge(0)
 
     def generate_signal(self, df: pd.DataFrame) -> Signal:
-        p = self.params
-        min_bars = max(p["rsi_period"], p["ema_slow"]) + 5
-        if len(df) < min_bars:
+        if len(df) < 2:
             return Signal()
-
-        # RSI calculation
-        delta = df["close"].diff()
-        gain = delta.where(delta > 0, 0.0).rolling(p["rsi_period"]).mean()
-        loss = (-delta.where(delta < 0, 0.0)).rolling(p["rsi_period"]).mean()
-        rs = gain / loss.replace(0, np.nan)
-        rsi = 100 - (100 / (1 + rs))
-
-        # EMA trend
-        ema = df["close"].ewm(span=p["ema_slow"], adjust=False).mean()
-
-        curr_close = float(df["close"].iloc[-1])
-        curr_rsi = float(rsi.iloc[-1])
-        prev_rsi = float(rsi.iloc[-2])
-        curr_ema = float(ema.iloc[-1])
-
-        if pd.isna(curr_rsi) or pd.isna(prev_rsi) or pd.isna(curr_ema):
-            return Signal()
-
-        trend_up = curr_close > curr_ema
-
-        # Entry: RSI crosses entry/exit thresholds with trend confirmation
-        long_entry = prev_rsi <= p["rsi_entry"] and curr_rsi > p["rsi_entry"] and trend_up
-        short_entry = prev_rsi >= p["rsi_exit"] and curr_rsi < p["rsi_exit"] and not trend_up
-
-        # Exit: RSI crosses midpoint
-        exit_signal = curr_rsi > 50 and prev_rsi <= 50 or curr_rsi < 50 and prev_rsi >= 50
-
-        direction = "long" if long_entry else ("short" if short_entry else "long")
-        confidence = min(1.0, abs(curr_rsi - 50) / 30) if (long_entry or short_entry) else 0.0
-
+        entries, exits = self.generate_signals(df)
         return Signal(
-            entry_signal=bool(long_entry or short_entry),
-            exit_signal=exit_signal,
-            price=round(curr_close, 4),
-            direction=direction,
-            confidence=round(confidence, 2),
-            indicators={
-                "rsi": round(curr_rsi, 1),
-                "ema": round(curr_ema, 4),
-                "trend_up": trend_up,
-            },
+            entry_signal=bool(entries.iloc[-1]),
+            exit_signal=bool(exits.iloc[-1]),
+            price=float(df["close"].iloc[-1]),
+            direction="long",
+            confidence=1.0,
         )
 
 
-STRATEGY_CLASS = RSIMomentum_S00700
+STRATEGY_CLASS = ClosedBarEMACross
 ```
-
----
 
 ## After Generating a Strategy File
 
-1. Save the file to `forven/strategies/custom/`
-2. Call `POST /api/strategies/intake/scan` to register it
-3. The system will validate, register, and create a DB container at `gauntlet` stage
-4. Run a backtest via `POST /api/backtesting/run` to test it
+1. Save the module under the backend's `file_location`. Use a unique filename and `TYPE_NAME`.
+2. Run `forven-agent enqueue --file /absolute/path/to/strategy.py --dataset BTC/USDT-1h`.
+   For REST, register one file with `POST /api/strategies/intake/register-file`,
+   then send `dataset_id` to `POST /api/lifecycle/strategies/{id}/enqueue` for a
+   certified Quick Screen candidate. The bulk scan defaults to a dry run.
+3. Save the returned strategy ID. Read `forven-agent gate-report ID` for current
+   measurements, thresholds, queued work and the next action. Leave scheduled
+   validation to the workflow. A missing feed or pending test is a hold.
+   An `untestable:<code>` archive explains why the candidate could not be fairly tested.
+4. The configured gates control progress through Quick Screen, Gauntlet and
+   paper trading. Live probation and graduation require the authorized controls.
+   Keep held-back data out of parameter selection.
 
 ---
 
 ## Parameter Guidelines
 
-- Do NOT include `risk_pct` or `risk_per_trade` in `default_params` — these are live-trading risk controls and break backtesting
+- Leave `risk_pct`, `risk_per_trade`, `stop_loss_pct` and `take_profit_pct` out of `default_params`. The engine owns risk controls.
 - Include `leverage` (default: 1.0–3.0) if the strategy uses leveraged sizing
 - Use `_asset` param for the trading asset (accessed via `self.params.get("_asset", "BTC")`)
 - Use `_timeframe` param to declare the strategy's intended timeframe (e.g. `"4h"`). Intake stores it as the strategy's timeframe, so the gauntlet — including the initial `quick_screen`, which runs BEFORE the timeframe sweep — evaluates on the right TF. Supported: `1m/5m/15m/1h/4h/1d`; defaults to `"1h"` if omitted or unsupported. (Underscore-prefixed convention key, like `_asset`; distinct from any backtest-window `timeframe` param.)
@@ -424,7 +400,7 @@ Declare a SMALL grid of the values you actually believe in, as explicit choices:
         }
 ```
 
-Keep it to 2-3 params with 2-4 values each (9-27 combinations). A bigger grid costs
+Keep the grid small. Three values each for two parameters create nine combinations. A bigger grid costs
 you twice: it takes longer and the deflation bar rises with every combination.
 If you declare nothing, the optimizer tries x0.8, x1.0 and x1.2 of your first three
 numeric `default_params` (underscore keys, `leverage` and risk fields are skipped)

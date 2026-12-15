@@ -8,11 +8,16 @@
 	let summary: HoldoutSummary | null = null;
 	let error = '';
 	let submitting = false;
+	let active = false;
+	let currentId = '';
+	let request = 0;
+	let poll: ReturnType<typeof setTimeout> | undefined;
 
 	const LABELS: Record<HoldoutSummary['state'], string> = {
 		pass: 'PASSED',
 		fail: 'FAILED',
 		running: 'RUNNING',
+		review: 'OPERATOR REVIEW',
 		missing: 'NOT RUN YET',
 		exempt: 'EXEMPT',
 		budget_exhausted: 'WAITING FOR NEXT QUARTER',
@@ -20,21 +25,37 @@
 		off: 'OFF',
 	};
 
-	async function load(): Promise<void> {
-		try {
-			summary = await getHoldoutSummary(strategyId);
+	async function load(id: string): Promise<void> {
+		const ticket = ++request;
+		clearTimeout(poll);
+		if (id !== currentId) {
+			currentId = id;
+			summary = null;
 			error = '';
+		}
+		try {
+			const next = await getHoldoutSummary(id);
+			if (!active || id !== strategyId || ticket !== request) return;
+			summary = next;
+			error = '';
+			if (next?.state === 'running') poll = setTimeout(() => void load(id), 5000);
 		} catch (err) {
+			if (!active || id !== strategyId || ticket !== request) return;
+			summary = null;
 			error = err instanceof Error ? err.message : String(err);
 		}
 	}
 
 	async function runTest(): Promise<void> {
+		if (submitting || currentId !== strategyId || summary?.state !== 'missing') return;
+		const id = strategyId;
 		submitting = true;
 		try {
-			await submitHoldout(strategyId);
-			await load();
+			await submitHoldout(id);
+			if (active && id === strategyId) await load(id);
 		} catch (err) {
+			if (!active || id !== strategyId) return;
+			summary = null;
 			error = err instanceof Error ? err.message : String(err);
 		} finally {
 			submitting = false;
@@ -43,6 +64,7 @@
 
 	function badge(state: string): string {
 		if (state === 'pass') return 'border-emerald-900 bg-emerald-500/10 text-emerald-400';
+		if (state === 'review') return 'border-amber-700/60 bg-amber-500/10 text-amber-400';
 		if (state === 'fail') return 'border-red-900 bg-red-500/10 text-red-400';
 		return 'border-sc-line2 text-sc-ink2';
 	}
@@ -56,9 +78,17 @@
 		return `${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%`;
 	}
 
-	onMount(load);
+	onMount(() => {
+		active = true;
+		return () => {
+			active = false;
+			clearTimeout(poll);
+		};
+	});
 
-	$: result = summary?.latest?.result;
+	$: if (active && strategyId) void load(strategyId);
+	$: stage = summary?.holdout_stage === 'live' ? 'live trading' : summary?.holdout_stage === 'paper' ? 'paper trading' : 'promotion';
+	$: result = summary?.state === 'review' ? undefined : summary?.latest?.result;
 	$: oos = result?.out_of_sample;
 	$: hurdle = result?.baseline_hurdle;
 </script>
@@ -70,7 +100,7 @@
 			<span class={`border px-1.5 py-0.5 text-[10px] font-bold ${badge(summary.state)}`}>{LABELS[summary.state] ?? summary.state}</span>
 			<span class="text-[10px] text-sc-ink3">
 				research data ends {day(summary.cutoff)} · one shot per config ·
-				{summary.paper_mode === 'enforce' ? 'a pass is required for paper' : `paper gate: ${summary.paper_mode}`}
+				{summary.paper_mode === 'enforce' ? `a pass is required before ${stage}` : `holdout mode ${summary.paper_mode}`}
 			</span>
 		</div>
 
@@ -107,6 +137,12 @@
 					{#each result.verdict_reasons as reason}<li>{reason}</li>{/each}
 				</ul>
 			{/if}
+		{:else if summary.state === 'review'}
+			<p class="mt-2 break-words text-xs text-sc-ink2">
+				{summary.reason ?? 'The original held-back result could not be verified.'}
+				Check the original record{summary.result_id ? ` (${summary.result_id})` : ''} or restore its backup.
+				These parameters cannot use the held-back period again.
+			</p>
 		{:else if summary.state === 'exempt'}
 			<p class="mt-1 text-[11px] text-sc-ink2">{summary.reason ?? 'Created before the holdout'}; judged on forward results instead.</p>
 		{:else if summary.state === 'budget_exhausted'}
@@ -117,8 +153,9 @@
 			<p class="mt-1 text-[11px] text-red-400">The evaluation errored {summary.attempts} times.</p>
 		{:else if summary.state === 'missing'}
 			<p class="mt-1 text-[11px] text-sc-ink2">
-				Runs automatically once every other paper check passes.
+				Runs automatically when the other checks for {stage} pass.
 				<button
+					type="button"
 					class="rounded-md ml-1 border border-sc-line2 px-2 py-0.5 text-[12px] text-sc-ink2 hover:bg-sc-panel2 disabled:opacity-50"
 					title="Spends this candidate's one shot and one of its family's held-back tests this quarter"
 					disabled={submitting}
@@ -129,9 +166,10 @@
 				</button>
 			</p>
 		{/if}
-
-		{#if error}
-			<p class="mt-1 text-[11px] text-red-400">{error}</p>
-		{/if}
+	</div>
+{:else if error}
+	<div role="alert" class="mb-3 break-words rounded-md border border-sc-line2 px-4 py-3 text-xs text-sc-ink2">
+		Could not verify the held-back test. {error}
+		<button type="button" class="ml-2 underline" on:click={() => load(strategyId)}>Refresh status</button>
 	</div>
 {/if}

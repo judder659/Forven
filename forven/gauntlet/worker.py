@@ -2,27 +2,110 @@
 
 from __future__ import annotations
 
-import json
 import importlib
+import json
 import logging
+import os
+import sqlite3
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 from uuid import uuid4
+
+import psutil
 
 log = logging.getLogger(__name__)
 STEP_BUDGET_SECONDS = 1200.0  # below the 30-minute stale lease; worker sublimits remain
 _lock = threading.Lock()
 _active: set[str] = set()
+_REPLAY_PREFIX = "paper-recheck-"
+_yield_to_gauntlet = False
 _pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="gauntlet-step")
 
 
-def has_capacity() -> bool:
+_attempt: ContextVar[dict[str, Any] | None] = ContextVar("gauntlet_attempt", default=None)
+
+
+@contextmanager
+def validation_attempt(step: dict[str, Any], job_id: str | None = None) -> Iterator[None]:
+    """Carry the exact dispatch through threaded and synchronous validation adapters."""
+    token = _attempt.set({
+        "step_id": step["id"], "attempt": step["attempt_count"], "background_job_id": job_id,
+        # Poll heartbeats move started_at for background jobs. Those have a
+        # unique job ID; inline runs must also bind their dispatch timestamp.
+        "started_at": None if job_id else step.get("started_at"),
+    } if step.get("id") and step.get("attempt_count") else None)
+    try:
+        yield
+    finally:
+        _attempt.reset(token)
+
+
+def current_attempt() -> dict[str, Any] | None:
+    return _attempt.get()
+
+
+def attempt_is_current(conn: sqlite3.Connection, claim: dict[str, Any], strategy_id: str) -> bool:
+    """Check inside the result's write transaction so cancellation cannot slip in."""
+    return conn.execute(
+        """SELECT 1 FROM gauntlet_steps s JOIN gauntlet_workflows w ON w.id=s.workflow_id
+           WHERE s.id=? AND s.status='running' AND s.attempt_count=?
+             AND json_valid(s.output_json) AND json_extract(s.output_json, '$.background_job_id') IS ?
+             AND w.strategy_id=? AND w.status='running'
+             AND (? IS NULL OR s.started_at IS ?)
+             AND NOT EXISTS (SELECT 1 FROM gauntlet_workflows newer
+                             WHERE newer.strategy_id=w.strategy_id AND newer.definition_version>w.definition_version)""",
+        (claim.get("step_id"), claim.get("attempt"), claim.get("background_job_id"), strategy_id,
+         claim.get("started_at"), claim.get("started_at")),
+    ).fetchone() is not None
+
+
+def _claim_capacity(limit: int) -> bool:
+    """Remember one denied regular turn under _lock, without queueing an attempt."""
+    global _yield_to_gauntlet
+    available = len(_active) < limit
+    _yield_to_gauntlet = (
+        not available and limit == 1 and any(job.startswith(_REPLAY_PREFIX) for job in _active)
+    )
+    return available
+
+
+def has_capacity(*, for_claim: bool = False) -> bool:
     _resolve_gauntlet_drain_workers = importlib.import_module("forven.gauntlet.engine")._resolve_gauntlet_drain_workers
+    limit = _resolve_gauntlet_drain_workers()  # never hold the worker lock across a KV read
     with _lock:
-        return len(_active) < _resolve_gauntlet_drain_workers()
+        return _claim_capacity(limit) if for_claim else len(_active) < limit
+
+
+@contextmanager
+def spare_slot(*, first_in_pass: bool = True) -> Iterator[bool]:
+    """Use idle capacity without starving regular claims on a single worker.
+
+    The scheduler can start private replay before every Gauntlet tick. If
+    another claim waited behind this replay, stop the batch and yield the next
+    dispatch to the regular queue. Idle and multi-worker profiles still drain
+    a full batch. Never interrupt an in-flight job.
+    """
+    global _yield_to_gauntlet
+    limit = importlib.import_module("forven.gauntlet.engine")._resolve_gauntlet_drain_workers()
+    token = f"{_REPLAY_PREFIX}{uuid4().hex}"
+    with _lock:
+        waiting = _yield_to_gauntlet and limit == 1
+        if first_in_pass or limit > 1:
+            _yield_to_gauntlet = False
+        available = not waiting and len(_active) < limit
+        if available:
+            _active.add(token)
+    try:
+        yield available
+    finally:
+        if available:
+            with _lock:
+                _active.discard(token)
 
 
 def runtime_status() -> dict[str, Any]:
@@ -38,22 +121,59 @@ def _output(step: dict[str, Any]) -> dict[str, Any]:
         return {}
 
 
+def process_owner() -> dict[str, int | float]:
+    """Persist process birth time alongside the PID to guard against PID reuse."""
+    return {"owner_pid": os.getpid(), "owner_created_at": psutil.Process().create_time(), "dispatched_at": time.time()}
+
+
 def _running(job_id: str, attempt: int) -> dict[str, Any]:
-    return {"status": "running", "background_job_id": job_id, "background_attempt": attempt,
-            "message": "Validation is running in a bounded worker"}
+    return {
+        "status": "running", "background_job_id": job_id, "background_attempt": attempt,
+        **process_owner(), "message": "Validation is running in a bounded worker",
+    }
+
+
+def job_is_active(output: dict[str, Any]) -> bool:
+    """Recognize a runtime-owned job even when this poll runs in the API process."""
+    job_id = str(output.get("background_job_id") or "")
+    with _lock:
+        if job_id in _active:
+            return True
+    # This process has an authoritative active set. For another process, guard
+    # PID reuse and bound reliance on liveness in case its executor has failed.
+    # Neither polling nor heartbeating extends this worker budget.
+    return output.get("owner_pid") != os.getpid() and owner_is_alive(output, max_age=STEP_BUDGET_SECONDS + 60)
+
+
+def owner_is_alive(output: dict[str, Any], *, max_age: float | None = None) -> bool:
+    """Check an executor's durable process identity without relying on thread state."""
+    try:
+        pid = int(output.get("owner_pid") or 0)
+        age = time.time() - float(output.get("dispatched_at") or 0)
+        if pid <= 0 or (max_age is not None and not 0 <= age <= max_age):
+            return False
+        owner = psutil.Process(pid)
+        return (
+            owner.create_time() == float(output.get("owner_created_at") or 0)
+            and owner.status() != psutil.STATUS_ZOMBIE
+        )
+    except (TypeError, ValueError, OverflowError, psutil.NoSuchProcess, psutil.ZombieProcess):
+        return False
+    except psutil.AccessDenied:
+        # Do not duplicate a possibly live job on a protected OS process.
+        return True
 
 
 def _execute(
     job_id: str, workflow: dict[str, Any], step: dict[str, Any],
     adapter: Callable[[dict[str, Any], dict[str, Any]], dict[str, Any]],
 ) -> None:
-    work_budget = importlib.import_module("forven.work_budget").work_budget
-    # Gauntlet steps yield the CPU to the live scanner and paper trading.
-    importlib.import_module("forven.cpu_priority").lower_thread_priority("gauntlet")
-
     try:
         try:
-            with work_budget(time.monotonic() + STEP_BUDGET_SECONDS):
+            work_budget = importlib.import_module("forven.work_budget").work_budget
+            # Setup can fail too. It must release capacity and publish a retryable outcome.
+            importlib.import_module("forven.cpu_priority").lower_thread_priority("gauntlet")
+            with work_budget(time.monotonic() + STEP_BUDGET_SECONDS), validation_attempt(step, job_id):
                 outcome = adapter(workflow, step)
         except Exception as exc:
             outcome = {
@@ -101,9 +221,8 @@ def run_or_poll(
             ).fetchone()
         if row:
             return json.loads(row["payload_json"])
-        with _lock:
-            if job_id in _active:
-                return _running(job_id, attempt)
+        if job_is_active(output):
+            return output
         # Completion can land between the first database read and the active-set
         # check. Re-read after observing inactivity before declaring a lost job.
         with get_db() as conn:
@@ -119,16 +238,17 @@ def run_or_poll(
             "message": "Background validation was interrupted before its outcome was persisted; retry the step",
         }
 
+    limit = _resolve_gauntlet_drain_workers()
     with _lock:
-        if len(_active) >= _resolve_gauntlet_drain_workers():
+        if not _claim_capacity(limit):
             return {
                 "status": "blocked_runtime", "retryable": True, "merit": False,
                 "reason_code": "validation_in_flight", "message": "Validation worker capacity is occupied",
             }
         job_id = uuid4().hex
         _active.add(job_id)
-    outcome = _running(job_id, attempt)
     try:
+        outcome = _running(job_id, attempt)
         # Save the handle BEFORE dispatch. A second caller cannot dispatch the
         # same claim, and a fast worker always has a durable owner to check.
         with get_db() as conn:

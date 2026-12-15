@@ -46,6 +46,7 @@ export function humanRegime(regime: string | null | undefined): string {
 }
 
 export interface RefusalText {
+	code?: 'engine_changed';
 	short: string;
 	raw: string;
 }
@@ -61,7 +62,7 @@ export function describeRefusal(reason: string | null | undefined): RefusalText 
 		return { short: 'Settings changed since validation; accept or restore them', raw };
 	}
 	if (/differs from its promotion backtest: engine changed/i.test(text)) {
-		return { short: 'Backtest engine changed since validation', raw };
+		return { short: 'Backtest engine changed since validation', raw, code: 'engine_changed' };
 	}
 	if (/differs from its promotion backtest: source identity/i.test(text)) {
 		return { short: 'Strategy code changed since validation', raw };

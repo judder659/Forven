@@ -11,7 +11,9 @@
 	import { createRealtimeRefresh } from '$lib/utils/realtime';
 	import { page } from '$app/stores';
 	import { goto } from '$app/navigation';
-	import { fetchApi } from '$lib/api/core';
+	import { getCodeReviewLog, type CodeReviewLogEntry } from '$lib/api/lifecycle';
+	import PaperRevalidationQueue from '$lib/components/lifecycle/PaperRevalidationQueue.svelte';
+	import PipelineQueue from '$lib/components/lifecycle/PipelineQueue.svelte';
 	import PipelineExplainBoard from '$lib/components/lifecycle/PipelineExplainBoard.svelte';
 
 	type PipelineTab = 'strategies' | 'pipeline' | 'code-review';
@@ -31,8 +33,8 @@
 		const requested = $page.url.searchParams.get('tab');
 		activeTab = requested === 'pipeline' || requested === 'code-review' ? requested : 'strategies';
 	}
-	$: if (activeTab === 'code-review') void loadCodeReviewLog();
-	let codeReviewLog: Array<{ message: string; created_at: string; detail: Record<string, unknown> }> = [];
+	let mounted = false;
+	let codeReviewLog: CodeReviewLogEntry[] = [];
 	let codeReviewLoading = false;
 	let codeReviewError: string | null = null;
 
@@ -43,9 +45,10 @@
 	}
 
 	async function loadCodeReviewLog() {
+		if (codeReviewLoading) return;
 		codeReviewLoading = true;
 		try {
-			codeReviewLog = await fetchApi('/pipeline/code-review-log?days=30&limit=100');
+			codeReviewLog = await getCodeReviewLog();
 			codeReviewError = null;
 		} catch (e) {
 			codeReviewLog = [];
@@ -56,7 +59,7 @@
 	}
 
 	async function refresh() {
-		if (refreshing) return;
+		if (refreshing || activeTab !== 'pipeline') return;
 		refreshing = true;
 		try {
 			const [succeeded, failed, running, queued, dash] = await Promise.allSettled([
@@ -102,10 +105,18 @@
 		pollWhenWsOfflineOnly: true,
 	});
 
-	onMount(() => {
-		refresh();
-		realtimeController.start();
-	});
+	// Subscribe and fetch only the visible section. Opening Strategies should
+	// not also run four job queries and a dashboard refresh.
+	$: if (mounted) {
+		if (activeTab === 'pipeline') {
+			void refresh();
+			realtimeController.start();
+		} else {
+			realtimeController.stop();
+			if (activeTab === 'code-review') void loadCodeReviewLog();
+		}
+	}
+	onMount(() => { mounted = true; });
 
 	onDestroy(() => {
 		realtimeController.stop();
@@ -185,21 +196,21 @@
 	$: totalActive = $activeProcesses.length + runningJobs.length;
 </script>
 
-<div class="p-6 space-y-6 font-mono text-sm">
+<div class="p-4 sm:p-6 space-y-6 text-sm">
 	<!-- Header -->
-	<div class="flex justify-between items-center">
+	<div class="flex flex-wrap items-center justify-between gap-2">
 		<div class="flex flex-wrap items-center gap-4">
 			<div>
 				<h1 class="text-[22px] font-semibold tracking-[-0.01em] text-sc-ink">Operations</h1>
-				<p class="text-xs text-sc-ink3 mt-1">Background processes and autopilot status. <a href="/lab" class="underline">Open The Forge →</a></p>
+				<p class="text-xs text-sc-ink3 mt-1">Review strategy progress, background jobs and agent suggestions. <a href="/lab" class="underline">Open The Forge →</a></p>
 			</div>
-			<div class="rounded-md flex bg-sc-panel2 border border-sc-line p-0.5 ml-4">
-				<button class="px-3 py-1 text-[12px] {activeTab === 'strategies' ? 'bg-sc-line2 text-sc-ink' : 'text-sc-ink2 hover:text-sc-ink'}" on:click={() => selectTab('strategies')} data-testid="pipeline-tab-strategies">Strategies</button>
-				<button class="px-3 py-1 text-[12px] {activeTab === 'pipeline' ? 'bg-sc-line2 text-sc-ink' : 'text-sc-ink2 hover:text-sc-ink'}" on:click={() => selectTab('pipeline')}>Processes</button>
-				<button class="px-3 py-1 text-[12px] {activeTab === 'code-review' ? 'bg-sc-line2 text-sc-ink' : 'text-sc-ink2 hover:text-sc-ink'}" on:click={() => selectTab('code-review')}>Code Review</button>
+			<div class="rounded-md flex flex-wrap bg-sc-panel2 border border-sc-line p-0.5" role="group" aria-label="Operations sections">
+				<button class="px-3 py-1 text-[12px] {activeTab === 'strategies' ? 'bg-sc-line2 text-sc-ink' : 'text-sc-ink2 hover:text-sc-ink'}" aria-pressed={activeTab === 'strategies'} on:click={() => selectTab('strategies')} data-testid="pipeline-tab-strategies">Strategies</button>
+				<button class="px-3 py-1 text-[12px] {activeTab === 'pipeline' ? 'bg-sc-line2 text-sc-ink' : 'text-sc-ink2 hover:text-sc-ink'}" aria-pressed={activeTab === 'pipeline'} on:click={() => selectTab('pipeline')}>Processes</button>
+				<button class="px-3 py-1 text-[12px] {activeTab === 'code-review' ? 'bg-sc-line2 text-sc-ink' : 'text-sc-ink2 hover:text-sc-ink'}" aria-pressed={activeTab === 'code-review'} on:click={() => selectTab('code-review')}>Code Review</button>
 			</div>
 		</div>
-		{#if loading}
+		{#if loading && activeTab === 'pipeline'}
 			<span class="text-xs text-sc-ink3 animate-pulse">Loading...</span>
 		{/if}
 	</div>
@@ -207,9 +218,9 @@
 	{#if activeTab === 'code-review'}
 		<!-- Code Review Log -->
 		<div class="space-y-4">
-			<div class="flex justify-between items-center">
+			<div class="flex flex-wrap items-center justify-between gap-2">
 				<p class="text-xs text-sc-ink2">Agent code suggestions logged for manual review. Implement from your IDE.</p>
-				<button type="button" class="rounded-md text-[12px] border border-sc-line2 px-3 py-1.5 text-sc-ink2 hover:text-sc-ink hover:border-sc-line2 transition-colors" on:click={loadCodeReviewLog}>Refresh</button>
+				<button type="button" class="rounded-md text-[12px] border border-sc-line2 px-3 py-1.5 text-sc-ink2 hover:text-sc-ink hover:border-sc-line2 transition-colors" on:click={loadCodeReviewLog} disabled={codeReviewLoading}>{codeReviewError ? 'Retry' : 'Refresh'}</button>
 			</div>
 
 			{#if codeReviewError}
@@ -225,7 +236,7 @@
 				<div class="space-y-3">
 					{#each codeReviewLog as entry}
 						<article class="rounded-md border border-sc-line bg-sc-panel p-4 space-y-2">
-							<div class="flex justify-between items-start gap-3">
+							<div class="flex flex-wrap items-start justify-between gap-3 [overflow-wrap:anywhere]">
 								<div class="flex-1 min-w-0">
 									<div class="text-sm font-semibold text-sc-ink">{entry.message}</div>
 									{#if entry.detail?.agent_id}
@@ -244,6 +255,8 @@
 		</div>
 	{:else if activeTab === 'strategies'}
 		<!-- Strategy funnel: why each strategy is where it is, what unblocks it -->
+		<PipelineQueue />
+		<PaperRevalidationQueue />
 		<PipelineExplainBoard />
 	{:else}
 
@@ -255,7 +268,7 @@
 	<section class="rounded-md border border-sc-line bg-sc-panel overflow-hidden">
 		<div class="px-4 py-3 border-b border-sc-line flex justify-between items-center">
 			<h2 class="text-[14px] font-semibold text-sc-ink3">Active Processes</h2>
-			<span class="text-[11px] text-sc-ink3">{runningUnavailable ? 'Status unknown' : totalActive + ' running'}</span>
+			<span class="text-[11px] text-sc-ink3">{runningUnavailable ? 'Status unknown' : totalActive + ' active or queued'}</span>
 		</div>
 		{#if runningUnavailable && totalActive === 0}
 			<p class="p-4 text-sm">Waiting for job status.</p>

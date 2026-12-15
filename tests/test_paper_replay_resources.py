@@ -1,0 +1,153 @@
+"""Resource limits and offline history for a private engine replay."""
+from pathlib import Path
+
+import pytest
+
+
+def test_cold_replay_uses_history_without_touching_live_funding_or_oi(monkeypatch: pytest.MonkeyPatch) -> None:
+    from forven import market_data as md
+
+    calls = []
+    monkeypatch.setattr(md, "_FUNDING_SERIES_CACHE", {})
+    monkeypatch.setattr(md, "_FUNDING_LIVE_EMPTY_AT", {})
+    monkeypatch.setattr(md, "_fetch_binance_funding_series_raw", lambda *args: calls.append(args) or [])
+    monkeypatch.setattr(md, "_read_binance_funding_parquet_series", lambda *args: [(2_000, 0.001)])
+    monkeypatch.setattr(md, "_binance_futures_exchange", lambda: pytest.fail("No venue client during replay"))
+    with md.local_market_replay():
+        assert md.fetch_binance_funding_series("ETH", 1000, 3000) == [(2000, 0.001)]
+        assert md.fetch_binance_oi_series("ETH", 1000, 3000) == []
+        assert not calls and not md._FUNDING_SERIES_CACHE
+    assert md.fetch_binance_funding_series("ETH", 1000, 3000) == [(2000, 0.001)]
+    assert len(calls) == 1 and md._FUNDING_SERIES_CACHE
+
+
+def test_worker_reservation_stays_inside_the_gauntlet_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    from forven.gauntlet import engine, worker
+
+    monkeypatch.setattr(worker, "_active", set())
+    monkeypatch.setattr(engine, "_resolve_gauntlet_drain_workers", lambda: 1)
+    with worker.spare_slot() as first:
+        assert first and not worker.has_capacity()
+        with worker.spare_slot() as second:
+            assert not second and not worker.has_capacity()
+    assert worker.has_capacity()
+
+
+def test_admission_battery_resolves_the_operator_snapshot() -> None:
+    from forven.policy import required_paper_tests
+
+    assert required_paper_tests(None) == {"walk_forward", "param_jitter"}
+    assert required_paper_tests({"pipeline_preset": "strict"}) == {"walk_forward", "param_jitter", "cost_stress"}
+    assert required_paper_tests({"gauntlet": {"required_tests": []}}) == {
+        "walk_forward", "param_jitter", "cost_stress", "monte_carlo", "regime_split",
+    }
+
+
+def test_fresh_replay_process_cannot_multiply_the_host_subprocess_budget(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import os
+    import subprocess
+
+    from forven.paper_revalidation import _run_isolated
+    from forven.strategies.concurrency import backtest_subprocess_budget
+
+    child_environments = []
+
+    class Probe:
+        def __init__(self, command: list[str], *, env: dict, **kwargs: object) -> None:
+            assert command[1:] == ["-m", "forven.paper_replay"]
+            child_environments.append(env)
+
+        def wait(self, timeout: float) -> int:
+            assert timeout > 0
+            return 1
+
+    monkeypatch.setattr(subprocess, "Popen", Probe)
+    monkeypatch.setenv("FORVEN_BACKTEST_SUBPROCESS_BUDGET", "8")
+    monkeypatch.setenv("FORVEN_OPERATOR_KEY", "fixture")
+    assert _run_isolated({}, str(tmp_path / "input"), tmp_path) == {"reason_code": "runtime"}
+    child, = child_environments
+    assert "FORVEN_OPERATOR_KEY" not in child
+    assert child["FORVEN_ROBUSTNESS_MAX_WORKERS"] == child["FORVEN_OPTIMIZATION_MAX_WORKERS"] == "1"
+    assert os.environ["FORVEN_BACKTEST_SUBPROCESS_BUDGET"] == "8"
+    monkeypatch.setenv("FORVEN_BACKTEST_SUBPROCESS_BUDGET", child["FORVEN_BACKTEST_SUBPROCESS_BUDGET"])
+    assert backtest_subprocess_budget() == 1
+
+
+def test_busy_single_worker_yields_to_gauntlet_before_another_paper_replay(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import threading
+
+    from forven import paper_revalidation as queue
+    from forven.db import get_db
+    from forven.gauntlet import engine, tasks, worker
+    from forven.gauntlet.store import create_or_get_workflow
+    from tests.test_quick_screen_fair_sample import _insert_strategy, _slice
+
+    _insert_strategy("S-INCOMING", _slice(trades=30, sharpe=1.2))
+    workflow = create_or_get_workflow(strategy_id="S-INCOMING", created_by="pytest")
+    monkeypatch.setattr(worker, "_active", set())
+    monkeypatch.setattr(engine, "_resolve_gauntlet_drain_workers", lambda: 1)
+    monkeypatch.setattr(tasks, "run_step", lambda *args, **kwargs: {"status": "passed"})
+    monkeypatch.setattr(queue, "_PASS_LOCK", threading.Lock())
+    in_replay, release = threading.Event(), threading.Event()
+    replays: list[int] = []
+
+    def replay(*args: object) -> bool:
+        replays.append(worker.runtime_status()["active_steps"])
+        if len(replays) == 1:
+            in_replay.set()
+            release.wait(10)
+            return True
+        return False
+
+    def dispatch() -> None:
+        queue.start_pass(get_db, tmp_path, lambda *_: "", lambda *_: set(), lambda: None)
+
+    def wait_for_pass() -> None:
+        assert queue._PASS_LOCK.acquire(timeout=10)
+        queue._PASS_LOCK.release()
+
+    monkeypatch.setattr(queue, "_process_one", replay)
+    dispatch()
+    try:
+        assert in_replay.wait(10)
+        assert engine.resume_workflow(workflow["id"], background_steps=True)["steps_run"] == 0
+        with get_db() as conn:
+            assert conn.execute(
+                "SELECT SUM(attempt_count) FROM gauntlet_steps WHERE workflow_id=?", (workflow["id"],)
+            ).fetchone()[0] == 0
+    finally:
+        release.set()
+        wait_for_pass()
+    assert replays == [1]  # queued work ends this batch
+    # Scheduler starts paper discovery FIRST. It must yield the next turn
+    # even when discovery is faster than the normal Gauntlet maintenance.
+    dispatch()
+    wait_for_pass()
+    assert replays == [1]
+    assert engine.resume_workflow(workflow["id"], background_steps=True)["steps_run"] == 1
+    dispatch()
+    wait_for_pass()
+    assert replays == [1, 1]
+    assert worker.runtime_status()["active_steps"] == 0
+
+
+@pytest.mark.parametrize("workers", [1, 3])
+def test_idle_or_parallel_capacity_keeps_draining_without_artificial_skips(
+    workers: int, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven.gauntlet import engine, worker
+
+    monkeypatch.setattr(worker, "_active", set())
+    monkeypatch.setattr(worker, "_yield_to_gauntlet", False)
+    monkeypatch.setattr(engine, "_resolve_gauntlet_drain_workers", lambda: workers)
+    for index in range(3):
+        with worker.spare_slot(first_in_pass=index == 0) as granted:
+            assert granted
+            assert worker.has_capacity() is (workers > 1)
+            if workers > 1:
+                assert worker.has_capacity(for_claim=True)
+    assert worker.has_capacity(for_claim=True)

@@ -7,9 +7,12 @@ from pathlib import Path
 import sqlite3
 from typing import Iterator
 
+from forven.util import assert_db_access_allowed
+
 
 def documents(path: Path, bot_id: str) -> Iterator[tuple[str, str, dict]]:
     """Yield only materialized documents whose collection and full owner agree."""
+    assert_db_access_allowed()
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("BEGIN")

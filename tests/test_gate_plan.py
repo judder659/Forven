@@ -289,6 +289,43 @@ def test_a_free_slot_admits_and_a_full_pool_queues(forven_db):
     assert [entry["strategy_id"] for entry in policy.paper_queue_snapshot()] == ["G2"]
 
 
+def test_pool_status_counts_all_waiters_and_only_returns_the_head(forven_db: object) -> None:
+    cfg = _config(paper_pool={"max_strategies": 1})
+    with get_db() as conn:
+        _insert_paper_strategy(conn, "P1")
+        paper_pool.ensure_schema(conn)
+        for index in range(26):
+            sid = f"G{index:02}"
+            _insert_gauntlet_strategy(conn, sid)
+            kind = "capacity" if index % 2 else "diversity"
+            paper_pool._record(conn, sid, kind, float(index), "", "", "waiting")
+        conn.execute("UPDATE strategies SET stage = 'archived' WHERE id = 'G25'")
+    status = policy.paper_pool_status(cfg)
+    assert status["waiting"] == 25
+    assert status["in_paper"] == 1
+    assert len(status["queue"]) == 20
+    assert status["queue"] == policy.paper_queue_snapshot(20)
+    assert status["queue"][0]["strategy_id"] == "G24"
+
+
+def test_tied_scores_respect_the_same_queue_order_in_preview_and_admission(forven_db: object) -> None:
+    cfg = _config(paper_pool={"max_strategies": 1})
+    with get_db() as conn:
+        _insert_paper_strategy(conn, "P1")
+        for sid in ("G2", "G1", "G3"):
+            _insert_gauntlet_strategy(conn, sid)
+    assert policy.paper_admission_reason("G2", cfg)
+    assert policy.paper_admission_reason("G1", cfg)
+    with get_db() as conn:
+        conn.execute("UPDATE paper_queue SET queued_at = '2000-01-01' WHERE strategy_id = 'G2'")
+        conn.execute("UPDATE strategies SET stage = 'archived' WHERE id = 'P1'")
+    assert [q["strategy_id"] for q in policy.paper_queue_snapshot()] == ["G2", "G1"]
+    assert "position 3 of 3" in (policy.paper_admission_reason("G3", cfg, record=False) or "")
+    assert "position 2 of 2" in (policy.paper_admission_reason("G1", cfg, record=False) or "")
+    assert "position 2 of 2" in (policy.paper_admission_reason("G1", cfg) or "")
+    assert policy.paper_admission_reason("G2", cfg) is None
+
+
 def test_free_slots_go_to_the_best_evidence_first(forven_db):
     cfg = _config(paper_pool={"max_strategies": 2, "max_per_market": 0, "max_per_family": 0})
     with get_db() as conn:

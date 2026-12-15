@@ -17,10 +17,13 @@ export interface MCPServer {
 	name: string;
 	transport: MCPTransport;
 	command: string | null;
-	args: string[];
-	env: Record<string, string>;
+	/** Private values are omitted on reads. Null on update retains the corresponding saved value. */
+	args: (string | null)[];
+	env: Record<string, string | null>;
 	url: string | null;
-	headers: Record<string, string>;
+	url_configured?: boolean;
+	url_origin?: string | null;
+	headers: Record<string, string | null>;
 	enabled: boolean;
 	tools_include: string[] | null;
 	tools_exclude: string[];
@@ -77,8 +80,11 @@ export interface MCPServerCreatePayload {
 	tools_exclude?: string[];
 }
 
-export type MCPServerUpdatePayload = Partial<MCPServerCreatePayload> & {
-	transport?: MCPTransport;
+export type MCPServerUpdatePayload = Partial<Omit<MCPServerCreatePayload, 'env' | 'headers' | 'args'>> & {
+	expected_updated_at?: string | null;
+	headers?: Record<string, string | null>;
+	env?: Record<string, string | null>;
+	args?: (string | null)[];
 };
 
 // ---------------------------------------------------------------------------
@@ -112,8 +118,9 @@ export async function updateMCPServer(
 	});
 }
 
-export async function deleteMCPServer(name: string): Promise<void> {
-	await fetchApi<void>(`/mcp/servers/${encodeURIComponent(name)}`, {
+export async function deleteMCPServer(name: string, expected?: string | null): Promise<void> {
+	const query = expected ? `?expected_updated_at=${encodeURIComponent(expected)}` : '';
+	await fetchApi<void>(`/mcp/servers/${encodeURIComponent(name)}${query}`, {
 		method: 'DELETE',
 	});
 }

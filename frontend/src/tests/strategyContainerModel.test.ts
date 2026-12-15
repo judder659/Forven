@@ -8,6 +8,7 @@ import {
 	monthlyReturns,
 	profitConcentration,
 	readSlice,
+	runExecution,
 	runSlices,
 	tradeRows,
 	tradeStats,
@@ -161,6 +162,66 @@ describe('strategy container evidence', () => {
 		expect(stale.parameter_jitter.evidence).toMatch(/^Stale/);
 	});
 
+	it.each([
+		['observe', 0.7, 0.8, 'LOW', 'advisory for paper'],
+		['enforce', 0.92, 0.9, 'PASS', 'before paper and probation'],
+		['enforce', 0.89999, 0.9, 'FAIL', 'before paper and probation'],
+		['enforce', 0.89998, 0.89999, 'FAIL', 'before paper and probation'],
+		['enforce', 0, 0, 'PASS', 'before paper and probation'],
+		['off', 0.4, 0.95, 'RECORDED', 'Gate off'],
+	] as const)('uses the active Deflated Sharpe setting %s with score %s and minimum %s', (paper, dsr, minimum, verdict, text) => {
+		const evidence = evidenceFixture();
+		evidence.gauntlet!.deflated_sharpe = { dsr };
+		evidence.gauntlet!.deflated_sharpe_policy = { minimum, paper, probation: paper !== 'off' };
+		const row = buildStressRows(evidence).find(row => row.key === 'deflated_sharpe')!;
+		expect(row.verdict).toBe(verdict);
+		expect(row.thresholdText).toContain(text);
+		expect(row.bullet?.threshold ?? null).toBe(paper === 'off' ? null : minimum);
+		expect(row.value).toBe(String(dsr));
+	});
+
+	it('counts one failed Deflated Sharpe criterion only once in the summary', () => {
+		const evidence = evidenceFixture();
+		evidence.gauntlet!.deflated_sharpe = { dsr: 0.82199 };
+		evidence.gauntlet!.deflated_sharpe_policy = { minimum: 0.822, paper: 'enforce', probation: true };
+		const findings = buildFindings({
+			inSample: null, outOfSample: null, heldBack: null, walkForward: null, stressRows: buildStressRows(evidence),
+			dsr: 0.82199, concentration: null, exits: [], tradeCount: 0, stage: 'paper', gate: null,
+			paperNeed: { days: null, trades: null },
+		});
+		expect(findings.filter(row => row.body.includes('0.82199')).map(row => row.key)).toEqual(['confidence']);
+		expect(findings.find(row => row.key === 'confidence')?.body).toContain('0.82199. Threshold ≥ 0.822');
+	});
+
+	it('keeps a failed policy read distinct from a disabled gate', () => {
+		const evidence = evidenceFixture();
+		evidence.gauntlet!.deflated_sharpe_policy = null;
+		const row = buildStressRows(evidence).find(row => row.key === 'deflated_sharpe');
+		expect(row).toMatchObject({ verdict: 'RECORDED', thresholdText: 'Threshold unavailable', weak: false, bullet: null });
+	});
+
+	it('keeps unverified held-back results sealed and out of the verdict', () => {
+		const evidence = evidenceFixture();
+		evidence.holdout!.state = 'review';
+		const held = readHeldBack(evidence.holdout);
+		expect(held).toMatchObject({ verdict: null, label: 'Review needed', metrics: {}, start: null });
+		expect(held?.guidance).toContain('Keep this sample sealed');
+		const rows = buildStressRows(evidence);
+		expect(rows.find(row => row.key === 'held_back')).toMatchObject({ verdict: 'REVIEW NEEDED', tone: 'caution' });
+		const findings = buildFindings({
+			inSample: null, outOfSample: null, heldBack: held, walkForward: null, stressRows: rows,
+			dsr: null, concentration: null, exits: [], tradeCount: 0, stage: 'paper', gate: null, paperNeed: { days: null, trades: null },
+		});
+		expect(findings.find(f => f.key === 'held-review')?.body).toContain('verify the original result');
+	});
+
+	it.each([['paper', 'before paper trading'], ['live', 'before live probation']] as const)(
+		'places pending held-back evidence at the configured stage %s', (stage, text) => {
+			const held = readHeldBack({ enabled: true, state: 'missing', cutoff: null, holdout_stage: stage });
+			expect(held?.guidance).toContain(text);
+		},
+	);
+
 	it('reads folds, the held-back test and a Monte Carlo fan', () => {
 		const wf = readWalkForward(evidenceFixture().payloads.walk_forward?.payload);
 		expect(wf?.folds.map((fold) => fold.oosTrades)).toEqual([8, 14]);
@@ -189,6 +250,15 @@ describe('strategy container lifecycle and verdict', () => {
 		expect(rail[1].meta).toBe('5/5 tests · held-back pass · Sep 27, 2026');
 		expect(rail[2].meta).toBe('1 of 3 matched trades · day 2 of 21');
 		expect(rail[2].progress).toBeCloseTo(1 / 3);
+	});
+
+	it('keeps unknown progress and restrictions visible without inventing a live size', () => {
+		const shared = { stage: 'live_graduated', events, gauntletPassed: null, gauntletTotal: null, heldBackPassed: null, paper: null, liveDays: null };
+		const blocked = buildRail({ ...shared, liveNotice: 'New entries blocked' });
+		expect(blocked[4].meta).toBe('New entries blocked');
+		const unknown = buildRail({ ...shared, probation: { sizePct: 20, liveTrades: null, graduateTrades: null } });
+		expect(unknown[3].meta).toContain('— of —');
+		expect(unknown[3].progress).toBeNull();
 	});
 
 	it('puts a live strategy on probation on its own step', () => {
@@ -338,5 +408,26 @@ describe('strategy container lifecycle and verdict', () => {
 		});
 		expect(rail.map((stage) => stage.state)).toEqual(['done', 'stopped', 'next', 'next', 'next']);
 		expect(rail[1].meta).toBe('Archived here · Mar 5, 2026');
+	});
+});
+
+
+describe('Resolved execution for saved runs', () => {
+	it('uses actual costs, including zero, before older requested values', () => {
+		const facts = runExecution({ config: {
+			fee_bps: 9, slippage_bps: 10, initial_capital: 1200, trade_mode: 'long_only',
+			execution_contract: {
+				fee_bps: 0, slippage_bps: '0', initial_capital: 8_000, trade_mode: 'short_only',
+				execution_controls: null, leverage: 2,
+			},
+		} });
+		expect(facts).toMatchObject({ fee: 0, slippage: 0, capital: 8000, leverage: 2, tradeMode: 'short_only', sizingMode: null });
+	});
+
+	it('reads legacy settings field by field and leaves unrecorded capital missing', () => {
+		expect(runExecution({ config: {
+			fee_bps: 4, slippage_bps: 0, execution_contract: { fee_bps: [], slippage_bps: '' },
+		} })).toMatchObject({ fee: 4, slippage: 0, capital: null });
+		expect(runExecution(null)).toMatchObject({ fee: null, slippage: null, capital: null });
 	});
 });

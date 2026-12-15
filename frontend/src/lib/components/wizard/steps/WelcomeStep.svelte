@@ -3,25 +3,25 @@
 		{
 			num: '01',
 			title: 'Research',
-			summary: 'AI agents brainstorm ideas and write Python strategy code for you.',
-			badge: 'Safe',
+			summary: 'Start with a built-in strategy, write rules, or connect an AI provider for research.',
+			badge: 'Your choice',
 		},
 		{
 			num: '02',
 			title: 'Backtest & Gauntlet',
-			summary: 'Historical stress tests check whether an idea has a real edge or just luck.',
+			summary: 'Quick Screen checks the basics. The Gauntlet tests costs, changing markets and overfitting.',
 			badge: 'Historical',
 		},
 		{
 			num: '03',
 			title: 'Paper Trading',
-			summary: 'Passing strategies trade live markets in a $10,000 simulated sandbox.',
+			summary: 'Passing strategies trade simulated funds at market prices. No exchange orders are sent.',
 			badge: 'Play money',
 		},
 		{
 			num: '04',
 			title: 'Exchange (optional)',
-			summary: 'Testnet uses play money. Check your network in Settings before connecting a wallet.',
+			summary: 'Testnet simulates orders. Mainnet uses real funds, including during reduced-size probation.',
 			badge: 'Locked by default',
 		},
 	];
@@ -29,15 +29,15 @@
 	const CHECKLIST = [
 		{
 			title: 'Pick your trading mode',
-			detail: 'Start risk-free with Paper Trading (no exchange keys needed), or connect a Hyperliquid API wallet.',
+			detail: 'Paper Trading needs no exchange account. You can review wallet and network settings later.',
 		},
 		{
-			title: 'Connect one AI provider',
-			detail: 'Link OpenAI, Anthropic, Claude Code, Gemini, OpenRouter, or a local model so agents & chat can run.',
+			title: 'Connect an AI provider (optional)',
+			detail: 'Skip this step for manual backtests. Agents and chat need a connected model.',
 		},
 		{
 			title: 'Check starter market data',
-			detail: 'Download free historical candles (BTC, ETH, SOL) in the background so backtests work right away.',
+			detail: 'Try the bundled BTC example offline or download history for other markets.',
 		},
 	];
 </script>
@@ -52,10 +52,10 @@
 		</span>
 		<div class="space-y-1">
 			<p class="text-[13px] font-medium text-sc-ink">
-				You’re in a safe sandbox by default.
+				New workspaces start in a safe sandbox by default.
 			</p>
 			<p class="text-xs text-sc-ink2 leading-relaxed">
-				Paper trading uses simulated funds. Exchange access depends on your installation and network. Take your time — this guide takes about 2 minutes.
+				Manual backtests use historical prices and cannot place orders. Reopening setup keeps your existing wallet and network settings.
 			</p>
 		</div>
 	</div>
@@ -104,7 +104,7 @@
 	</section>
 
 	<p class="text-xs text-sc-ink3">
-		Everything here is reversible. You can tweak any setting later or reopen this guide anytime from
+		Review your settings or reopen this guide anytime from
 		<span class="text-sc-ink2">Settings → Overview</span>.
 	</p>
 </div>

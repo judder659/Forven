@@ -8,6 +8,7 @@
  * - Paper without verified evidence: only a gauntlet run re-verifies.
  */
 import { fetchApi } from './core';
+import type { PaperRevalidation } from './paper';
 
 export type ExecutionCheckKind =
 	| 'ok'
@@ -31,6 +32,18 @@ export interface ExecutionChange {
 }
 
 export interface ExecutionCandidate {
+	review_id?: string;
+	engine_version?: number;
+	evaluation_start?: string | null;
+	evaluation_end?: string | null;
+	scored_window?: 'split' | 'whole' | null;
+	include_funding?: boolean;
+	funding_complete?: boolean | null;
+	funding_coverage_pct?: number | null;
+	fee_bps?: number | null;
+	slippage_bps?: number | null;
+	initial_capital?: number | null;
+	trade_mode?: string | null;
 	result_id: string;
 	created_at: string | null;
 	start_date: string | null;
@@ -46,6 +59,7 @@ export interface ExecutionCandidate {
 }
 
 export interface ExecutionAccepted {
+	engine_version?: number | null;
 	verified: boolean;
 	result_id: string | null;
 	/** "existing_live_execution" for an accepted live baseline, "promotion" otherwise. */
@@ -56,6 +70,11 @@ export interface ExecutionAccepted {
 }
 
 export interface ExecutionCheck {
+	engine_version?: number;
+	restore_review_id?: string | null;
+	restore_block?: string | null;
+	candidate_block?: string | null;
+	paper_revalidation?: PaperRevalidation | null;
 	strategy_id: string;
 	stage: string;
 	executing: boolean;
@@ -76,10 +95,10 @@ export function getExecutionCheck(strategyId: string): Promise<ExecutionCheck> {
 	return fetchApi(path(strategyId));
 }
 
-export function acceptExecutionBacktest(strategyId: string, resultId: string, reason: string): Promise<ExecutionCheck> {
-	return fetchApi(`${path(strategyId)}/accept`, { method: 'POST', body: JSON.stringify({ result_id: resultId, reason }) });
+export function acceptExecutionBacktest(strategyId: string, resultId: string, reason: string, reviewId?: string): Promise<ExecutionCheck> {
+	return fetchApi(`${path(strategyId)}/accept`, { method: 'POST', body: JSON.stringify({ result_id: resultId, reason, review_id: reviewId }) });
 }
 
-export function restoreValidatedParams(strategyId: string, reason: string): Promise<ExecutionCheck> {
-	return fetchApi(`${path(strategyId)}/restore`, { method: 'POST', body: JSON.stringify({ reason }) });
+export function restoreValidatedParams(strategyId: string, reason: string, reviewId?: string): Promise<ExecutionCheck> {
+	return fetchApi(`${path(strategyId)}/restore`, { method: 'POST', body: JSON.stringify({ reason, review_id: reviewId }) });
 }

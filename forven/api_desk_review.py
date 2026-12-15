@@ -7,6 +7,7 @@ from threading import Lock
 from fastapi import Depends, HTTPException, Request
 
 from forven.api_domains import paper_control, trading
+from forven.api_domains.paper import _compat_strategy_id_from_session_id
 
 
 def check_desk_review(request: Request) -> str | None:
@@ -49,14 +50,14 @@ async def bind_review(request: Request, expected: str | None = Depends(check_des
             raise HTTPException(status_code=409, detail="Invalid position review. Refresh and review the action again.")
         review = fields[0]
     session = getattr(request.state, "desk_session", None)
-    key = review
-    if expected and request.url.path.endswith("/open-position"):
-        key = "open:" + (session[0] if session and session[0] else str(request.path_params["session_id"]))
-    if key:
-        with _guard:
-            if key in _in_flight:
-                raise HTTPException(status_code=409, detail="An action on this position is already in progress.")
-            _in_flight.add(key)
+    # A stamped URL and a legacy strategy ID address the same book. Its open,
+    # close, flip and protection edits must share a lock, even for clients that
+    # don't send review headers or that observed a later position fingerprint.
+    key = _compat_strategy_id_from_session_id(str(request.path_params["session_id"])).strip()
+    with _guard:
+        if key in _in_flight:
+            raise HTTPException(status_code=409, detail="An action on this position is already in progress.")
+        _in_flight.add(key)
     session_token = paper_control.reviewed_session.set(session)
     token = paper_control.reviewed_account.set(expected)
     position_token = paper_control.reviewed_position.set(review)
@@ -66,6 +67,5 @@ async def bind_review(request: Request, expected: str | None = Depends(check_des
         paper_control.reviewed_position.reset(position_token)
         paper_control.reviewed_account.reset(token)
         paper_control.reviewed_session.reset(session_token)
-        if key:
-            with _guard:
-                _in_flight.discard(key)
+        with _guard:
+            _in_flight.discard(key)

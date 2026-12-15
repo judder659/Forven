@@ -1,44 +1,32 @@
 # SPDX-FileCopyrightText: 2026 Judder <judder@forven.app>
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""MCP server that exposes the Forven AI Drop Zone as tools.
+"""Research tools for clients that connect to Forven over MCP stdio.
 
-FastMCP builds the JSON-Schema for each tool from the Python type hints +
-docstring, so tool definitions are just annotated functions. The server
-runs over stdio by default — ideal for Claude Desktop which spawns the
-process and talks to it through pipes.
-
-Tool naming: every tool is prefixed with `forven_` so they do not collide
-with other MCP servers the user has installed (common convention).
-
-Design goal: a harness that has NEVER seen Forven should be able to walk a
-strategy from idea to a genuine PAPER promotion using only the tool
-descriptions and the payloads the tools return. The tool surface encodes the
-loop order, sessions manage themselves (auto-open on first write, auto-tag,
-auto-close on disconnect + server-side idle sweep), and the persisted
-robustness suite — the evidence the paper gate actually reads — is a
-first-class tool instead of background-loop folklore.
+FastMCP derives the schemas from the annotated functions in build_server.
+The REST backend owns the workflow, evidence and lifecycle decisions.
 """
 
 from __future__ import annotations
 
-import atexit
 import logging
 import ntpath
-import re
-from typing import Any
+import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Annotated, Any, Literal
 
 from mcp.server.fastmcp import FastMCP
+from pydantic import BeforeValidator
 
-from forven.mcp_server.client import ForvenClient
+from forven import __version__
+from forven.agent.errors import backtest_failure
+from forven.agent.paths import route_id
+from forven.agent.promotions import promotion_request
+from forven.mcp_server.client import ForvenAccessError, ForvenClient
 
 log = logging.getLogger("forven.mcp_server")
 
-
-_GATE_PATTERN = re.compile(
-    r"(?P<id>Gate\d+|S\d+\s+REJECT|P\d+-\d+\s+REJECT|Hard sanity check failed|Trade count|IS Sharpe|Robustness|Max drawdown|Gauntlet missing|Insufficient [^:]+)",
-    re.IGNORECASE,
-)
 
 # The persisted robustness tests the paper gate reads, and how each one is
 # submitted. walk_forward/cost_stress take (strategy_id, symbol, timeframe);
@@ -70,10 +58,10 @@ _CONTEXT_SECTIONS: dict[str, tuple[str, ...]] = {
     "overview": (
         "role", "description", "workspace", "file_location",
         "existing_custom_strategies", "prebuilt_families", "creative_freedom",
-        "workflow", "gotchas", "sessions",
+        "workflow", "gotchas", "sessions", "workspace_error", "template_error", "datasets_error",
     ),
-    "template": ("strategy_template", "file_location"),
-    "datasets": ("available_datasets",),
+    "template": ("strategy_template", "file_location", "template_error", "workspace_error"),
+    "datasets": ("available_datasets", "datasets_error"),
     "params": ("canonical_params", "param_naming_rules", "prebuilt_families", "family_restriction"),
     "gotchas": ("gotchas", "workflow"),
     "endpoints": ("api_endpoints", "sessions"),
@@ -87,7 +75,7 @@ class _SessionTracker:
     - Every later write call tags to the active session automatically.
     - Passing an explicit session_id to any tool switches the active session
       (resume semantics) without claiming ownership of it.
-    - Sessions this process opened are closed on disconnect (atexit),
+    - Sessions this process opened are closed on disconnect,
       so an interrupted client never strands an 'active' session. The
       backend idle sweep is the backstop for hard kills.
     """
@@ -134,30 +122,27 @@ class _SessionTracker:
                 self.own(new_id)
                 log.info("Auto-opened Drop Zone session %s", new_id)
                 return new_id
-        except Exception as exc:  # tagging is best-effort; the write must not fail
+        except ForvenAccessError:
+            raise
+        except Exception as exc:  # legacy servers may lack session tracking
             log.warning("Could not auto-open a Drop Zone session: %s", exc)
         return None
 
     def close_owned_on_exit(self) -> None:
-        """Best-effort close of every session this process opened (atexit)."""
-        if not self.owned:
-            return
-        try:
-            closer = ForvenClient(
-                base_url=self._client.base_url,
-                api_key=self._client.api_key,
-                operator_key=self._client.operator_key,
-                timeout=5.0,
-            )
-            for sid in list(self.owned):
-                try:
-                    closer.post(f"/api/ai-dropzone/sessions/{sid}/close")
-                    log.info("Closed Drop Zone session %s on disconnect", sid)
-                except Exception:
-                    pass
-            closer.close()
-        except Exception:
-            pass
+        """Bound disconnect work and honor the configured client and transport."""
+        deadline = time.monotonic() + 5.0
+        for sid in list(self.owned):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break  # the backend idle sweep handles interrupted shutdowns
+            try:
+                self._client.post(f"/api/ai-dropzone/sessions/{route_id(sid)}/close", timeout=remaining)
+            except ForvenAccessError:
+                break
+            except Exception:
+                continue
+            self.release(sid)
+            log.info("Closed Drop Zone session %s on disconnect", sid)
 
 
 def _metric_view(metrics: dict[str, Any] | None) -> dict[str, Any]:
@@ -185,8 +170,8 @@ def _metric_view(metrics: dict[str, Any] | None) -> dict[str, Any]:
 
 def _compact_backtest_payload(payload: Any) -> Any:
     """Strip bulky trades/equity curves while preserving gate evidence."""
-    if not isinstance(payload, dict):
-        return payload
+    if error := backtest_failure(payload):
+        return error
     metrics = payload.get("metrics") if isinstance(payload.get("metrics"), dict) else {}
     in_sample = metrics.get("in_sample") if isinstance(metrics.get("in_sample"), dict) else {}
     out_of_sample = metrics.get("out_of_sample") if isinstance(metrics.get("out_of_sample"), dict) else metrics
@@ -215,43 +200,6 @@ def _compact_backtest_payload(payload: Any) -> Any:
     return {key: val for key, val in compact.items() if val not in (None, {}, [])}
 
 
-def _parse_gate_failures(message: str | None) -> list[dict[str, Any]]:
-    """Best-effort parser for legacy human gate messages."""
-    text = str(message or "").strip()
-    if not text:
-        return []
-    if ":" in text:
-        text = text.split(":", 1)[1].strip()
-    failures = []
-    for idx, part in enumerate(p.strip() for p in text.split(";") if p.strip()):
-        match = _GATE_PATTERN.search(part)
-        gate_id = (match.group("id") if match else f"gate_{idx + 1}").lower().replace(" ", "_")
-        failures.append(
-            {
-                "id": gate_id,
-                "message": part,
-                "severity": "block" if "warn" not in part.lower() and "flag" not in part.lower() else "warning",
-            }
-        )
-    return failures
-
-
-def _with_gate_failures(payload: Any) -> Any:
-    if not isinstance(payload, dict):
-        return payload
-    error = payload.get("error") or payload.get("blocked_reason")
-    failures = _parse_gate_failures(error)
-    if failures:
-        payload = dict(payload)
-        payload["failed_gates"] = failures
-        payload["passed"] = False
-    elif payload.get("ok") is True:
-        payload = dict(payload)
-        payload["failed_gates"] = []
-        payload["passed"] = True
-    return payload
-
-
 def _split_dataset_id(dataset_id: str | None) -> tuple[str | None, str | None]:
     """'BTC/USDT-1h' → ('BTC/USDT', '1h')."""
     raw = str(dataset_id or "").strip()
@@ -273,6 +221,53 @@ def _normalize_robustness_tests(tests: list[str] | None) -> list[str]:
     return out
 
 
+def _managed_reruns(report: dict[str, Any], wanted: list[str]) -> dict[str, str]:
+    """Only defer the specific validations already scheduled or awaiting review."""
+    if (report.get("workflow") or {}).get("status") != "blocked_runtime":
+        return {}
+    managed: dict[str, str] = {}
+    for blocker in report.get("blockers") or []:
+        reruns = blocker.get("validation_reruns") if isinstance(blocker, dict) else None
+        if not isinstance(reruns, dict):
+            continue
+        for key, state in reruns.items():
+            if state in ("scheduled", "changed"):
+                for test in _normalize_robustness_tests([key]):
+                    if test in wanted:
+                        managed[test] = state
+    return managed
+
+
+def _matching_baseline(row: Any, strategy_id: str, *, require_owner: bool) -> str | None:
+    """Check explicit results and summaries from pre-gate-report servers."""
+    if not isinstance(row, dict) or row.get("deleted_at"):
+        return None
+    owner = row.get("strategy_id") or row.get("lifecycle_strategy_id")
+    if (owner or require_owner) and owner != strategy_id:
+        return None
+    if str(row.get("result_type") or "backtest").strip().lower() != "backtest":
+        return None
+    for part in (row, row.get("config"), row.get("metrics")):
+        if part is None:
+            continue
+        if not isinstance(part, dict) or part.get("error") or part.get("what_if") or part.get("offline_example"):
+            return None
+        status = str(part.get("status") or "").strip().lower()
+        if status and status not in {"success", "succeeded", "done", "pass", "passed", "completed", "complete"}:
+            return None
+    return str(row.get("result_id") or row.get("id") or "").strip() or None
+
+
+def _risk_reduction(value: Any) -> str:
+    action = str(value or "").strip().lower()
+    if action not in {"pause", "demote"}:
+        raise ValueError("Use pause or demote. Only the operator can resume live probation in Forven.")
+    return action
+
+
+_ProbationAction = Annotated[Literal["pause", "demote"], BeforeValidator(_risk_reduction)]
+
+
 def build_server(client: ForvenClient | None = None) -> FastMCP:
     """Construct the FastMCP server instance with every tool registered.
 
@@ -280,13 +275,21 @@ def build_server(client: ForvenClient | None = None) -> FastMCP:
     """
     forven = client or ForvenClient()
     sessions = _SessionTracker(forven)
-    # Close any session this process opened when the MCP client disconnects
-    # (stdio EOF ends the process). No-op when nothing was opened, so test
-    # instantiation never fires HTTP at interpreter exit.
-    atexit.register(sessions.close_owned_on_exit)
+
+    @asynccontextmanager
+    async def lifespan(_: FastMCP) -> AsyncIterator[None]:
+        # Bind cleanup to the actual server lifetime. A process can host
+        # several servers and an injected transport must never be replaced.
+        try:
+            yield
+        finally:
+            sessions.close_owned_on_exit()
+            if client is None:
+                forven.close()
 
     server = FastMCP(
         name="forven",
+        lifespan=lifespan,
         instructions=(
             "Forven AI Drop Zone — design, register, backtest, validate, and "
             "promote trading strategies through the REAL lifecycle gates. "
@@ -296,19 +299,21 @@ def build_server(client: ForvenClient | None = None) -> FastMCP:
             "beyond candles, forven_get_data_readiness for the market; "
             "(3) write a strategy .py "
             "into the workspace; (4) forven_register_strategy_file; "
-            "(5) forven_run_backtest and iterate on the design; "
-            "(6) forven_run_optimization, then bake winning params into the "
-            "file's default_params; (7) forven_run_robustness — the PERSISTED "
-            "validation suite the paper gate reads — and poll "
-            "forven_get_robustness_result; (8) forven_get_gate_report, then "
-            "forven_promote_strategy when every gate is green, or when the "
-            "only failed gate is holdout_pending (that attempt submits the "
-            "one-shot held-back test). Sessions are "
-            "automatic: one opens on your first write, tags all later work, "
-            "and closes when you disconnect. Never pass force=true to skip a "
-            "gate — a genuine rejection is the system working."
+            "(5) use forven_run_gauntlet_candidate for the canonical workflow. "
+            "It covers the backtest, screen, optimization and robustness tests. "
+            "Do not submit these separately while a workflow is running. "
+            "(6) follow forven_get_gate_report and its next_action. Only consider "
+            "a non-forced research transition when agent_may_promote is true. "
+            "Leave probation and graduation to the operator. Sessions are "
+            "automatic for registration, backtests and candidate submission. "
+            "Sessions opened by this process close on disconnect. "
+            "Never bypass a gate or repeat a held-back test."
         ),
     )
+
+    # FastMCP 1.x otherwise advertises the SDK package version during initialize.
+    # It exposes no version argument on the high-level constructor.
+    server._mcp_server.version = __version__
 
     # ── Read-only tools ────────────────────────────────────────────────
 
@@ -353,8 +358,8 @@ def build_server(client: ForvenClient | None = None) -> FastMCP:
         name="forven_list_sessions",
         description=(
             "List recent Drop Zone sessions with strategy counts. Sessions "
-            "idle beyond the server TTL auto-close, so 'active' means "
-            "genuinely in use. Pass include_closed=false for open ones only."
+            "idle beyond the server TTL auto-close. Pass include_closed=false "
+            "for open ones only."
         ),
     )
     def forven_list_sessions(limit: int = 20, include_closed: bool = True) -> dict[str, Any]:
@@ -375,7 +380,7 @@ def build_server(client: ForvenClient | None = None) -> FastMCP:
         sid = str(session_id or "").strip() or sessions.active
         if not sid:
             return {"error": "No active session. Pass session_id or make a write call first."}
-        return forven.get(f"/api/ai-dropzone/sessions/{sid}")
+        return forven.get(f"/api/ai-dropzone/sessions/{route_id(sid)}")
 
     @server.tool(
         name="forven_list_strategies",
@@ -402,132 +407,35 @@ def build_server(client: ForvenClient | None = None) -> FastMCP:
             "metrics by default) when you need trade-level detail."
         ),
     )
-    def forven_get_result(result_id: str) -> Any:
-        return forven.get(f"/api/results/{result_id}")
+    def forven_get_result(result_id: str) -> dict[str, Any]:
+        return forven.get(f"/api/results/{route_id(result_id)}")
 
     @server.tool(
         name="forven_get_robustness_result",
         description=(
-            "STEP 7b — poll a persisted robustness run submitted by "
+            "Poll an independent persisted validation submitted by "
             "forven_run_robustness. Returns status (running/succeeded/failed) "
             "plus the verdict scorecard once done. Poll every ~15-30s; "
             "walk-forward and param-jitter can take a few minutes."
         ),
     )
-    def forven_get_robustness_result(result_id: str) -> Any:
-        return forven.get(f"/api/robustness/results/{result_id}")
+    def forven_get_robustness_result(result_id: str) -> dict[str, Any]:
+        return forven.get(f"/api/robustness/results/{route_id(result_id)}")
 
     @server.tool(
         name="forven_get_gate_report",
         description=(
-            "STEP 8 — the single status readout: lifecycle stage, latest "
-            "compact backtest, target_stage, promotion_ready flag (the real "
-            "gate to target_stage, evaluated as a dry run: gauntlet->paper, "
-            "or paper->live for a paper strategy), structured failed_gates "
-            "(each with a reason_code and actionable hint), and next_actions. "
-            "Read-only; call it whenever you need to know what stands "
-            "between a strategy and promotion."
+            "STEP 6 — read the current gate, measured values and thresholds, separate evidence "
+            "waits from failed_gates, and follow next_action. Never bypass a gate or start live "
+            "probation. Omit strategy_id for stage totals, queue depth and scheduler activity."
         ),
     )
-    def forven_get_gate_report(strategy_id: str) -> dict[str, Any]:
-        container = forven.get(f"/api/strategies/{strategy_id}/container")
-        result_payload: Any = None
-        try:
-            results = forven.get("/api/results", params={"strategy": strategy_id, "limit": 1})
-            rows = results.get("results") if isinstance(results, dict) else results
-            if isinstance(rows, list) and rows:
-                result_id = rows[0].get("result_id") or rows[0].get("id")
-                result_payload = forven.get(f"/api/results/{result_id}") if result_id else rows[0]
-        except Exception as exc:
-            result_payload = {"error": f"Could not fetch latest result: {exc}"}
-        # Strategy-scoped, structured gate checklist (the per-strategy
-        # `/events` subroute does not exist; readiness is the purpose-built
-        # source and gives structured pass/fail steps directly).
-        # A paper strategy's next hop is live: report the paper->live checklist
-        # and gate, not the gauntlet->paper one it already cleared.
-        strategy_row = container.get("strategy") if isinstance(container, dict) else None
-        stage = str((strategy_row or {}).get("stage") or "").strip().lower() if isinstance(strategy_row, dict) else ""
-        is_paper = stage.startswith("paper")
-        target_stage = "live_graduated" if is_paper else "paper"
-        readiness_path = "paper-live-readiness" if is_paper else "readiness"
-        readiness: Any = None
-        try:
-            readiness = forven.get(f"/api/lifecycle/strategies/{strategy_id}/{readiness_path}")
-        except Exception as exc:
-            readiness = {"error": f"Could not fetch readiness: {exc}"}
-        failed_gates: list[dict[str, Any]] = []
-        if isinstance(readiness, dict):
-            for step in readiness.get("steps") or []:
-                if isinstance(step, dict) and str(step.get("status")).lower() == "failed":
-                    failed_gates.append(
-                        {
-                            "id": str(step.get("name") or "gate"),
-                            "message": step.get("detail") or "",
-                            "severity": "block",
-                            "actionable": step.get("actionable"),
-                            "reason_code": step.get("reason_code"),
-                        }
-                    )
-        ready = readiness.get("ready") if isinstance(readiness, dict) else None
-        next_actions: list[str] = []
-        if ready and is_paper:
-            next_actions.append(
-                "All paper->live gates green — live promotion needs the operator's typed "
-                "GO LIVE approval; don't promote it yourself."
-            )
-        elif ready:
-            next_actions.append("All gates green — call forven_promote_strategy (force=false).")
-            # Passing steps can carry a two-tier caveat (e.g. walk_forward passed
-            # the paper-tier fold criteria while its strict artifact verdict is
-            # FAIL). Failed steps are already surfaced; without this, the caveat
-            # on a PASSED step is dropped and ready:true reads as a false green
-            # next to the artifact's FAIL verdict.
-            if isinstance(readiness, dict):
-                for step in readiness.get("steps") or []:
-                    if not isinstance(step, dict):
-                        continue
-                    detail = str(step.get("detail") or "")
-                    if str(step.get("status")).lower() == "passed" and "strict artifact verdict" in detail:
-                        next_actions.append(f"Note: {detail}")
-        for gate in failed_gates:
-            action = gate.get("actionable")
-            code = gate.get("reason_code")
-            if action in ("run_validation_suite", "re_run_validation_suite"):
-                next_actions.append(
-                    "Missing/failing persisted validation — run forven_run_robustness and poll "
-                    "forven_get_robustness_result."
-                )
-            elif action == "run_optimization":
-                next_actions.append("Run forven_run_optimization for this strategy.")
-            elif action == "run_timeframe_sweep":
-                next_actions.append("Multi-timeframe evidence missing — run backtests on more timeframes.")
-            elif gate["id"] == "stage" and code != "not_found":
-                next_actions.append(
-                    f"Strategy is {code} — out of the pipeline and not promotable. Don't "
-                    "promote it; design a new candidate instead."
-                )
-            elif code == "holdout_reject":
-                next_actions.append(
-                    "The one-shot held-back test FAILED — a merit rejection. Don't promote "
-                    "this strategy or re-tune it against the held-back period; move on to a "
-                    "new candidate."
-                )
-            elif code == "holdout_pending":
-                next_actions.append(
-                    "Held-back test pending — its verdict decides the paper hop. If it has "
-                    "not run yet, a non-forced forven_start_paper_session attempt submits "
-                    "it; then re-check this report."
-                )
-        return {
-            "strategy_id": strategy_id,
-            "strategy": container.get("strategy") if isinstance(container, dict) else container,
-            "latest_result": _compact_backtest_payload(result_payload),
-            "target_stage": target_stage,
-            "promotion_ready": ready,
-            "failed_gates": failed_gates,
-            "latest_gate_failure": failed_gates[0] if failed_gates else None,
-            "next_actions": next_actions,
-        }
+    def forven_get_gate_report(strategy_id: str | None = None) -> dict[str, Any]:
+        from forven.agent.reports import fetch_gate_report
+
+        if strategy_id is None:
+            return forven.get("/api/lifecycle/pipeline/activity")
+        return fetch_gate_report(forven.get, strategy_id)
 
     @server.tool(
         name="forven_get_quant_skills",
@@ -576,12 +484,12 @@ def build_server(client: ForvenClient | None = None) -> FastMCP:
         streams: list[str] | None = None,
         history_days: int | None = None,
         strategy_type: str | None = None,
-    ) -> Any:
+    ) -> dict[str, Any]:
         sid = str(strategy_id or "").strip()
         if sid:
-            return forven.get(f"/api/data/readiness/strategy/{sid}")
+            return forven.get(f"/api/data/readiness/strategy/{route_id(sid)}")
         if not symbol or not timeframe:
-            return {"error": "Pass strategy_id, or symbol and timeframe (e.g. 'BTC/USDT', '1h')."}
+            return {"ok": False, "error": "Pass strategy_id, or symbol and timeframe (e.g. 'BTC/USDT', '1h')."}
         body: dict[str, Any] = {"symbol": symbol, "timeframe": timeframe}
         if streams:
             body["streams"] = list(streams)
@@ -624,15 +532,15 @@ def build_server(client: ForvenClient | None = None) -> FastMCP:
         name="forven_close_session",
         description=(
             "Mark a Drop Zone session closed (idempotent). Defaults to this "
-            "process's active session. Also happens automatically on "
-            "disconnect, so only call it to end a session early."
+            "process's active session. Disconnect closes sessions opened by "
+            "this process and leaves borrowed sessions alone."
         ),
     )
     def forven_close_session(session_id: str | None = None) -> dict[str, Any]:
         sid = str(session_id or "").strip() or sessions.active
         if not sid:
             return {"error": "No active session to close."}
-        result = forven.post(f"/api/ai-dropzone/sessions/{sid}/close")
+        result = forven.post(f"/api/ai-dropzone/sessions/{route_id(sid)}/close")
         sessions.release(sid)
         return result
 
@@ -684,13 +592,13 @@ def build_server(client: ForvenClient | None = None) -> FastMCP:
     @server.tool(
         name="forven_run_backtest",
         description=(
-            "STEP 5 — backtest a registered strategy. dataset_id is "
+            "Optional separate backtest. Do not duplicate a queued workflow. dataset_id is "
             "'SYMBOL-TIMEFRAME' e.g. 'BTC/USDT-1h'. Returns compact "
             "gate-relevant metrics by default (in_sample / out_of_sample); "
             "pass compact=false or use forven_get_result(result_id) for full "
             "trades. parameters overrides default_params for EXPLORATION "
-            "only — gates judge the registered file's defaults, so bake "
-            "winners into the file. data_venue picks the stored candles: "
+            "only. Validate a separate candidate after changing defaults. Read "
+            "the gate report before retrying. data_venue selects stored candles, "
             "'canonical' (default, the Binance USD-M research lake) or a "
             "stored venue series such as 'hyperliquid:perp' / 'okx:spot' "
             "(enrichment streams stay canonical; a venue run never promotes). "
@@ -771,10 +679,9 @@ def build_server(client: ForvenClient | None = None) -> FastMCP:
     @server.tool(
         name="forven_run_optimization",
         description=(
-            "STEP 6 — parameter search for a registered strategy. Persisted "
-            "optimization evidence is itself a paper-gate requirement. After "
-            "it finishes, BAKE the winning params into the strategy file's "
-            "default_params — gates judge the registered defaults."
+            "Optional parameter search for a registered strategy. The configured "
+            "workflow handles its own optimization. Do not resubmit that work. "
+            "Never tune on held-back results."
         ),
     )
     def forven_run_optimization(
@@ -805,7 +712,7 @@ def build_server(client: ForvenClient | None = None) -> FastMCP:
     @server.tool(
         name="forven_run_robustness",
         description=(
-            "STEP 7 — submit the PERSISTED robustness suite: walk_forward, "
+            "Optional independent persisted tests include walk_forward, "
             "cost_stress, param_jitter by default (also accepts monte_carlo, "
             "regime_split). These write the validation artifacts the paper "
             "gate actually reads — transient probes do not count. Runs in "
@@ -813,9 +720,10 @@ def build_server(client: ForvenClient | None = None) -> FastMCP:
             "forven_get_robustness_result, then check forven_get_gate_report. "
             "dataset_id ('BTC/USDT-1h') defaults to the strategy's stored "
             "symbol/timeframe; param_jitter needs a baseline backtest and "
-            "auto-uses the strategy's latest result unless baseline_result_id "
-            "is passed. cost_stress reruns that same baseline's window at 2x "
-            "fees/slippage."
+            "uses the latest eligible backtest unless baseline_result_id "
+            "is supplied. Cost stress evaluates the selected window at higher "
+            "fees/slippage. Check deferred tests in the gate report. An active "
+            "paper engine recheck owns validation until it finishes or needs review."
         ),
     )
     def forven_run_robustness(
@@ -832,32 +740,66 @@ def build_server(client: ForvenClient | None = None) -> FastMCP:
             }
         symbol, timeframe = _split_dataset_id(dataset_id)
         if not symbol or not timeframe:
-            try:
-                container = forven.get(f"/api/strategies/{strategy_id}/container")
-                strat = container.get("strategy") if isinstance(container, dict) else {}
-                symbol = symbol or str((strat or {}).get("symbol") or "").strip() or None
-                timeframe = timeframe or str((strat or {}).get("timeframe") or "").strip() or None
-            except Exception:
-                pass
+            container = forven.get(
+                f"/api/strategies/{route_id(strategy_id)}/container",
+                params={"result_limit": 1, "trade_limit": 1},
+            )
+            strat = container.get("strategy") if isinstance(container, dict) else {}
+            symbol = symbol or str((strat or {}).get("symbol") or "").strip() or None
+            timeframe = timeframe or str((strat or {}).get("timeframe") or "").strip() or None
+
+        report = forven_get_gate_report(strategy_id)
+        workflow = report.get("workflow") or {}
+        if report.get("ok") is False:
+            return {**report, "submitted": {}, "errors": {"strategy": "Check the strategy ID and retry."}}
+        if workflow.get("status") in {"pending", "running"} or report.get("status") in {"queued", "collecting", "in_flight"}:
+            return {
+                "ok": True, "strategy_id": strategy_id, "submitted": {}, "errors": {},
+                "status": "workflow_managed", "workflow": workflow,
+                "next": "Wait for the current workflow and check forven_get_gate_report before submitting another test.",
+            }
+        # The paper engine recheck validates this allocation in isolation. A
+        # concurrent persisted test would restart its evidence review at commit.
+        queue = (report.get("execution") or {}).get("paper_revalidation") or {}
+        if queue.get("status") in {"queued", "running", "retry"}:
+            return {
+                "ok": True, "strategy_id": strategy_id, "submitted": {}, "errors": {},
+                "status": "workflow_managed", "workflow": workflow, "paper_revalidation": queue,
+                "deferred": {test: queue["status"] for test in wanted},
+                "next": "Wait for the paper engine recheck and consult forven_get_gate_report before retrying.",
+            }
+        deferred = _managed_reruns(report, wanted)
+        wanted = [test for test in wanted if test not in deferred]
+        if not wanted:
+            return {
+                "ok": True, "strategy_id": strategy_id, "submitted": {}, "errors": {},
+                "status": "workflow_managed", "workflow": workflow, "deferred": deferred,
+                "next": "Wait for the workflow to collect the new evidence, then check forven_get_gate_report.",
+            }
+
         baseline = str(baseline_result_id or "").strip() or None
         needs_baseline = any(
             _ROBUSTNESS_TESTS[t]["needs"] in ("result", "result_only") or _ROBUSTNESS_TESTS[t].get("baseline")
             for t in wanted
         )
-        if needs_baseline and not baseline:
-            try:
-                results = forven.get("/api/results", params={"strategy": strategy_id, "limit": 10})
-                rows = results.get("results") if isinstance(results, dict) else results
-                for row in rows or []:
-                    if not isinstance(row, dict):
-                        continue
-                    rtype = str(row.get("result_type") or "backtest").strip().lower()
-                    if rtype == "backtest":
-                        baseline = str(row.get("result_id") or row.get("id") or "").strip() or None
-                        if baseline:
-                            break
-            except Exception:
-                pass
+        if needs_baseline and baseline:
+            detail = forven.get(f"/api/results/{route_id(baseline)}", params={"remote_skip": True})
+            if _matching_baseline(detail, strategy_id, require_owner=True) != baseline:
+                return {
+                    "ok": False, "strategy_id": strategy_id, "submitted": {},
+                    **({"deferred": deferred} if deferred else {}),
+                    "error": "Choose a completed, non-experimental baseline belonging to this strategy.",
+                    "next": "Read latest_result in forven_get_gate_report.",
+                }
+        elif needs_baseline and report.get("legacy"):
+            results = forven.get("/api/results", params={"lifecycle_id": strategy_id, "limit": 10, "remote_skip": True})
+            rows = results.get("results") if isinstance(results, dict) else results
+            for row in rows or []:
+                baseline = _matching_baseline(row, strategy_id, require_owner=False)
+                if baseline:
+                    break
+        elif needs_baseline:
+            baseline = (report.get("latest_result") or {}).get("result_id")
 
         submitted: dict[str, Any] = {}
         errors: dict[str, str] = {}
@@ -893,30 +835,35 @@ def build_server(client: ForvenClient | None = None) -> FastMCP:
                 body = {"result_id": baseline}
             try:
                 submitted[test] = forven.post(spec["path"], body)
+            except ForvenAccessError:
+                raise
             except Exception as exc:
                 errors[test] = str(exc)
 
         return {
+            "ok": not errors,
             "strategy_id": strategy_id,
             "symbol": symbol,
             "timeframe": timeframe,
             "baseline_result_id": baseline,
             "submitted": submitted,
             "errors": errors,
+            **({"deferred": deferred} if deferred else {}),
             "next": (
                 "Poll forven_get_robustness_result(result_id) for each submitted "
                 "test until status is no longer 'running', then call "
                 "forven_get_gate_report to see the updated gate ladder."
+                if submitted else "Check the errors and the current gate report before retrying."
             ),
         }
 
     @server.tool(
         name="forven_promote_strategy",
         description=(
-            "STEP 9 — attempt a non-forced lifecycle promotion. Returns "
-            "structured failed_gates when the real gate system blocks it. "
-            "Leave force=false: a genuine rejection is the system working, "
-            "and forced passes poison the paper roster."
+            "Request a gated non-live lifecycle change. Only promote to gauntlet or paper after "
+            "forven_get_gate_report returns the matching target_stage and agent_may_promote=true. "
+            "Pending approvals and missing evidence are separate from failed_gates. "
+            "Other supported targets are quick_screen, archived and rejected. Leave force=false."
         ),
     )
     def forven_promote_strategy(
@@ -926,32 +873,52 @@ def build_server(client: ForvenClient | None = None) -> FastMCP:
         reason: str = "",
         force: bool = False,
     ) -> dict[str, Any]:
-        body: dict[str, Any] = {"to_status": to_status, "reason": reason, "force": force}
-        if from_status:
-            body["from_status"] = from_status
-        return _with_gate_failures(forven.post(f"/api/strategies/{strategy_id}/promote", body))
+        body = promotion_request(to_status, from_status, reason, force)
+        result = forven.post(f"/api/strategies/{route_id(strategy_id)}/promote", body)
+        if not isinstance(result, dict):
+            raise ValueError("Missing promotion response. Check the strategy stage before retrying.")
+        result = {**result, "passed": result.get("ok") is True, "failed_gates": []}
+        if not result["passed"]:
+            # Do not turn every error message into a measured failure.
+            try:
+                report = forven_get_gate_report(strategy_id)
+            except Exception:
+                result["next_actions"] = ["Read forven_get_gate_report before attempting another promotion."]
+            else:
+                result["next_actions"] = report.get("next_actions", [])
+                if not report.get("legacy") and report.get("target_stage") == to_status:
+                    result["failed_gates"] = report.get("failed_gates", [])
+                    result["blockers"] = report.get("blockers", [])
+        return result
 
     @server.tool(
         name="forven_get_paper_readiness",
         description=(
-            "Read current state and latest evidence for paper readiness. This "
-            "does not promote; use forven_start_paper_session to attempt paper."
+            "Inspect the current transition. A null paper_ready means the current gate is "
+            "outside paper admission. Only request paper when agent_may_start_paper is true."
         ),
     )
     def forven_get_paper_readiness(strategy_id: str) -> dict[str, Any]:
         report = forven_get_gate_report(strategy_id)
-        report["target_status"] = "paper"
-        return report
+        # promotion_ready may refer to Quick Screen or probation. Do not
+        # relabel that decision or grant authority for a different stage.
+        target = report.get("target_stage")
+        applicable = report.get("ok") is True and target == "paper"
+        return {
+            **report,
+            "requested_status": "paper",
+            "target_status": target,
+            "paper_ready": report.get("promotion_ready") if applicable else None,
+            "agent_may_start_paper": applicable and report.get("agent_may_promote") is True,
+        }
 
     @server.tool(
         name="forven_start_paper_session",
         description=(
-            "FINAL STEP — promote a gauntlet strategy to PAPER through the "
+            "Request paper admission for a Gauntlet strategy through the "
             "normal lifecycle gate. Only call when forven_get_gate_report "
-            "shows promotion_ready=true with empty failed_gates, or when its "
-            "only failed gate has reason_code holdout_pending: that attempt "
-            "submits the one-shot held-back test, whose verdict then decides. "
-            "Never force."
+            "shows agent_may_promote=true and target_stage=paper. "
+            "Wait for pending work and approvals. Never force."
         ),
     )
     def forven_start_paper_session(
@@ -978,41 +945,38 @@ def build_server(client: ForvenClient | None = None) -> FastMCP:
         ),
     )
     def forven_get_probation(strategy_id: str | None = None) -> dict[str, Any]:
-        if strategy_id:
-            return forven.get(f"/api/probation/strategies/{strategy_id}")
+        if strategy_id is not None:
+            return forven.get(f"/api/probation/strategies/{route_id(strategy_id)}")
         return forven.get("/api/probation")
 
     @server.tool(
         name="forven_reduce_probation_risk",
         description=(
-            "Reduce a live probation strategy's risk: action='pause' stops new "
-            "entries, action='resume' allows them again, action='demote' sends it "
-            "back to paper (open positions run to their own exit first). Starting "
-            "probation, raising size and graduating to full size put more real "
-            "money at risk and are done by the operator in the app."
+            "Pause new live probation entries or demote the strategy to paper. "
+            "Existing positions follow their normal exits. Only the operator can resume "
+            "entries, start probation, increase size or graduate to full live trading."
         ),
     )
-    def forven_reduce_probation_risk(strategy_id: str, action: str, reason: str = "") -> dict[str, Any]:
-        verb = str(action or "").strip().lower()
-        if verb in {"pause", "resume"}:
-            return forven.post(f"/api/probation/strategies/{strategy_id}/pause", {"paused": verb == "pause"})
-        if verb == "demote":
+    def forven_reduce_probation_risk(
+        strategy_id: str, action: _ProbationAction, reason: str = "",
+    ) -> dict[str, Any]:
+        sid = route_id(strategy_id)
+        if action == "pause":
+            return forven.post(f"/api/probation/strategies/{sid}/pause", {"paused": True})
+        if action == "demote":
             return forven.post(
-                f"/api/probation/strategies/{strategy_id}/demote",
+                f"/api/probation/strategies/{sid}/demote",
                 {"reason": reason or "Demoted through MCP"},
             )
-        return {"ok": False, "error": "action must be pause, resume or demote"}
+        return {"ok": False, "error": "Use pause or demote. The operator controls resumption in Forven."}
 
     @server.tool(
         name="forven_run_gauntlet_candidate",
         description=(
-            "Orchestrated shortcut for steps 5+7+8 on a promising candidate: "
-            "compact persisted backtest, optional PERSISTED robustness "
-            "submission (run_robustness=true), then a non-forced promotion "
-            "attempt toward the gauntlet stage. Poll the returned robustness "
-            "result_ids with forven_get_robustness_result, then check "
-            "forven_get_gate_report for the paper hop. Never bypasses gates "
-            "unless force=true is explicitly passed (don't)."
+            "STEP 5 — queue or reuse canonical Quick Screen and Gauntlet work. Read forven_get_gate_report "
+            "for progress and actions. An enqueued response is pending. The configured workflow "
+            "owns all required robustness checks. For independent what-if runs use forven_run_backtest "
+            "or forven_run_robustness separately. Never bypasses a gate."
         ),
     )
     def forven_run_gauntlet_candidate(
@@ -1025,31 +989,23 @@ def build_server(client: ForvenClient | None = None) -> FastMCP:
         robustness_tests: list[str] | None = None,
         force: bool = False,
     ) -> dict[str, Any]:
-        backtest = forven_run_backtest(
-            strategy_id=strategy_id,
-            dataset_id=dataset_id,
-            session_id=session_id,
-            parameters=parameters,
-            trade_mode=trade_mode,
-            compact=True,
-        )
+        if force:
+            raise ValueError("Agent submissions must pass every configured gate.")
+        if robustness_tests:
+            raise ValueError("Use forven_run_robustness to choose individual tests. Enqueue uses the configured suite.")
+        body = {
+            "dataset_id": dataset_id, "trade_mode": trade_mode, "parameters": parameters,
+            "session_id": sessions.resolve(session_id, auto_label="MCP candidate evaluation"),
+        }
+        verdict = forven.post(f"/api/lifecycle/strategies/{route_id(strategy_id)}/enqueue",
+                              {k: v for k, v in body.items() if v is not None})
+        if not isinstance(verdict, dict) or verdict.get("strategy_id") != strategy_id or type(verdict.get("enqueued")) is not bool:
+            raise ValueError("Unexpected queue response. Read forven_get_gate_report before submitting again.")
+        # Keep the existing keys. No separate run or promotion has occurred.
         robustness = None
-        if run_robustness:
-            baseline = backtest.get("result_id") if isinstance(backtest, dict) else None
-            robustness = forven_run_robustness(
-                strategy_id=strategy_id,
-                dataset_id=dataset_id,
-                tests=robustness_tests,
-                baseline_result_id=baseline,
-            )
-        promotion = forven_promote_strategy(
-            strategy_id=strategy_id,
-            from_status="quick_screen",
-            to_status="gauntlet",
-            reason="MCP gauntlet candidate evaluation",
-            force=force,
-        )
-        return {"backtest": backtest, "robustness": robustness, "promotion": promotion}
+        if run_robustness and verdict["enqueued"]:
+            robustness = {"status": "workflow_managed", "workflow_id": verdict.get("workflow_id")}
+        return {"backtest": None, "robustness": robustness, "promotion": None, **verdict}
 
     return server
 
@@ -1057,5 +1013,8 @@ def build_server(client: ForvenClient | None = None) -> FastMCP:
 def main() -> None:
     """Entry point: build the server and run it over stdio."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    # Keep routine request URLs and identifiers out of the stdio client's logs.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("mcp.server.lowlevel.server").setLevel(logging.WARNING)
     server = build_server()
     server.run()  # defaults to stdio

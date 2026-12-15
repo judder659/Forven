@@ -51,12 +51,14 @@ export function accountPolicy(dashboard: ForvenDashboardResponse | null, risk: F
 }
 
 /** Match the five-minute book-equity freshness window used by the risk engine. */
+export const WALLET_MAX_AGE_MS = 300_000;
+
 export function exchangeEquity(dashboard: ForvenDashboardResponse | null, now: number): number | null {
 	const account = dashboard?.account;
 	if (!account || account.degraded || !liveNetwork(dashboard) || !account.network
 		|| !['exchange', 'books_only', 'books_aggregate'].includes(account.source ?? '')) return null;
 	const age = now - Date.parse(account.synced_at ?? '');
-	if (!Number.isFinite(age) || age < -5_000 || age > 300_000) return null;
+	if (!Number.isFinite(age) || age < -5_000 || age > WALLET_MAX_AGE_MS) return null;
 	const equity = account.accountValue;
 	return typeof equity === 'number' && Number.isFinite(equity) && equity >= 0 ? equity : null;
 }

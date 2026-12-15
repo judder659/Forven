@@ -8,7 +8,10 @@ deny cooldown, and the bounded daily queue.
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta, timezone
+
+import pytest
 
 from forven.db import get_db, kv_set
 from forven.live_graduation import (
@@ -191,7 +194,10 @@ def test_queue_creates_approval_and_dedupes(forven_db, monkeypatch):
     pending = _pending_recommendations("s-grad")
     assert len(pending) == 1
     assert pending[0]["requested_status"] == "live_graduated"
-    assert "GO-LIVE" in pending[0]["reason"]  # approval records intent only
+    assert "Approval records your agreement only" in pending[0]["reason"]
+    assert "Start probation" in pending[0]["reason"]
+    assert "GO-LIVE" not in pending[0]["reason"]
+    assert json.loads(pending[0]["payload"])["executes_nothing"] is True
 
     second = queue_graduation_recommendations()
     assert second["queued"] == []
@@ -303,3 +309,83 @@ def test_eligible_pending_recommendation_is_kept(forven_db, monkeypatch):
     result = queue_graduation_recommendations()
     assert result["withdrawn"] == []
     assert len(_pending_recommendations("s-grad")) == 1
+
+
+@pytest.mark.parametrize("marker", ["forced_test_signal", "paper_test_simulation"])
+def test_cost_gate_requires_complete_current_measurements(forven_db: object, marker: str) -> None:
+    _insert_paper_strategy("s-cost-eligible", soak_days=10)
+    _insert_closed_paper_trades("s-cost-eligible", 9)
+    with get_db() as conn:
+        conn.execute("UPDATE trades SET signal_data=? WHERE id='s-cost-eligible-t1'", (json.dumps({marker: True}),))
+        conn.execute("UPDATE trades SET entry_slippage_bps=NULL WHERE id='s-cost-eligible-t2'")
+        conn.execute("UPDATE trades SET exit_slippage_bps=NULL WHERE id='s-cost-eligible-t3'")
+        conn.execute("UPDATE trades SET closed_at=? WHERE id='s-cost-eligible-t4'", (_iso_days_ago(12),))
+        conn.execute("UPDATE trades SET entry_slippage_bps='nan' WHERE id='s-cost-eligible-t5'")
+    ok, reason, stats = check_measured_cost_gate("s-cost-eligible")
+    assert not ok and "4/5" in reason
+    assert stats["trades"] == 4 and stats["mean_round_trip_skew_bps"] == 2
+
+
+def test_recommendation_uses_net_dollars_since_the_latest_paper_start(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_checklist(monkeypatch)
+    _insert_paper_strategy("s-net", soak_days=20)
+    _insert_closed_paper_trades("s-net", 12)
+    with get_db() as conn:
+        conn.execute("UPDATE trades SET pnl_usd=1, leverage=1, fill_entry_price=100, size=1, fees_pct=.02")
+        conn.execute("UPDATE trades SET closed_at=?, pnl_usd=99 WHERE id='s-net-t0'", (_iso_days_ago(25),))
+    verdict = evaluate_graduation_candidate(_strategy_row("s-net"))
+    assert not verdict["eligible"] and "paper forward PnL is not positive" in verdict["reasons"]
+    assert verdict["evidence"]["closed_paper_trades"] == 11
+    assert verdict["evidence"]["paper_pnl_sum"] == -11
+
+
+def test_legacy_approval_gives_current_guidance_without_changing_the_record_or_arm_state(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven.control_plane.approvals import get_approval_context, get_approvals_list, post_approve_approval
+    from forven.control_plane.models import ApprovalDecisionBody
+    from forven.position_caps import read_caps
+
+    _patch_checklist(monkeypatch)
+    _insert_paper_strategy("s-review")
+    _insert_closed_paper_trades("s-review", 12)
+    aid = queue_graduation_recommendations()["queued"][0]["approval_id"]
+    reason = "Evidence here. Approving records intent ONLY — start it with Start probation (or the typed GO-LIVE flow)."
+    with get_db() as conn:
+        conn.execute("UPDATE approvals SET reason=?, payload=? WHERE id=?", (
+            reason, json.dumps({"executes_nothing": True, "next_step":
+                                "operator starts probation (or the typed GO-LIVE flow) with the proposed cap"}), aid,
+        ))
+    for row in (get_approval_context(aid)["approval"], get_approvals_list(target_id="s-review")[0]):
+        assert row["requires_go_live"] is False
+        assert "Start probation" in row["reason"] and "GO-LIVE" not in row["reason"]
+        assert "GO-LIVE" not in row["payload"]["next_step"]
+    assert _pending_recommendations("s-review")[0]["reason"] == reason
+
+    decision = post_approve_approval(aid, ApprovalDecisionBody(actor="operator"))
+    assert decision["ok"] and decision["status"] == "approved" and not decision.get("target_stage")
+    with get_db() as conn:
+        assert conn.execute("SELECT stage FROM strategies WHERE id='s-review'").fetchone()[0] == "paper"
+        assert not read_caps(conn)
+        assert not conn.execute("SELECT 1 FROM strategy_probation").fetchone()
+        assert not conn.execute("SELECT 1 FROM trades WHERE execution_type='live'").fetchone()
+
+
+def test_fractional_lookback_and_cooldown_are_not_rounded_down(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_checklist(monkeypatch)
+    _insert_paper_strategy("s-days")
+    _insert_closed_paper_trades("s-days", 12)
+    settings = {"graduation_skew_lookback_days": 2.5, "graduation_deny_cooldown_days": .5}
+    with get_db() as conn:
+        conn.execute("UPDATE trades SET closed_at=? WHERE strategy_id='s-days'", (_iso_days_ago(2.25),))
+    assert check_measured_cost_gate("s-days", settings)[0]
+    aid = queue_graduation_recommendations(settings)["queued"][0]["approval_id"]
+    with get_db() as conn:
+        conn.execute("UPDATE approvals SET status='denied', updated_at=? WHERE id=?", (_iso_days_ago(.25), aid))
+    second = queue_graduation_recommendations(settings)
+    assert second["queued"] == []
+    assert second["skipped"] == [{"strategy_id": "s-days", "reason": "deny cooldown"}]

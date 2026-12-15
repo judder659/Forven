@@ -4,16 +4,17 @@
 	export let strategyId = '';
 	export let label: string | null = null;
 	export let returnTo: string | null = null;
+	export let resultId: string | null = null;
 	export let className = '';
 	export let titlePrefix = 'Open strategy';
 
 	$: normalizedId = normalizeStrategyId(strategyId);
 	$: text = (label ?? '').trim() || normalizedId || 'Unknown Strategy';
-	$: href = buildStrategyHref(normalizedId, { returnTo });
+	$: href = buildStrategyHref(normalizedId, { returnTo, resultId });
 	$: title = normalizedId ? `${titlePrefix}: ${normalizedId}` : text;
 </script>
 
-{#if normalizedId}
+{#if href}
 	<a
 		href={href}
 		title={title}

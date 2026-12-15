@@ -7,7 +7,11 @@ from typing import Any
 from forven.gauntlet.models import ROBUSTNESS_STEP_KEYS, STEP_TERMINAL_STATUSES
 from forven.gauntlet.settings import build_settings_snapshot, normalize_required_tests
 from forven.gauntlet.store import get_latest_workflow_for_strategy, get_workflow_detail
-from forven.util import normalize_stage
+from forven.transition_evidence import (
+    VALIDATION_PENDING_STATUSES, is_errored_validation_row, result_object, validation_artifacts, validation_job_status,
+    validation_placeholder_current,
+)
+from forven.util import normalize_stage, params_fingerprint
 
 log = logging.getLogger("forven.gauntlet.status")
 
@@ -86,8 +90,8 @@ def _step_payload(step: dict[str, Any]) -> dict[str, Any]:
 def _result_status_to_step_status(config_status: str, verdict: str | None) -> str:
     status = str(config_status or "").strip().lower()
     normalized_verdict = str(verdict or "").strip().upper()
-    if status in {"running", "queued", "pending"}:
-        return "running" if status == "running" else status
+    if status in VALIDATION_PENDING_STATUSES:
+        return {"started": "running", "submitted": "queued"}.get(status, status)
     # An explicit FAIL verdict is a merit failure regardless of run status.
     if normalized_verdict == "FAIL":
         return "failed_gate"
@@ -103,48 +107,38 @@ def _result_status_to_step_status(config_status: str, verdict: str | None) -> st
     return "not_started"
 
 
-def _latest_robustness_results(strategy_id: str) -> dict[str, dict[str, Any]]:
+def _latest_robustness_results(
+    strategy_id: str, current_hash: str | None = None, *, policy: dict | None = None,
+) -> dict[str, dict[str, Any]]:
     from forven.db import get_db
+    from forven.policy import is_nonresult_wfa_row
 
     with get_db() as conn:
-        rows = conn.execute(
-            """
-            SELECT result_id, result_type, metrics_json, config_json, created_at
-            FROM backtest_results
-            WHERE strategy_id = ?
-              AND (deleted_at IS NULL OR TRIM(COALESCE(deleted_at, '')) = '')
-              AND LOWER(TRIM(COALESCE(result_type, ''))) IN (
-                  'walk_forward','monte_carlo','param_jitter','parameter_jitter','cost_stress','regime_split'
-              )
-            ORDER BY datetime(created_at) DESC, result_id DESC
-            """,
-            (strategy_id,),
-        ).fetchall()
-
-    from forven.policy import is_errored_validation_row, is_nonresult_wfa_row
+        rows = validation_artifacts(conn, strategy_id, current_hash, show_stale=True)
 
     latest: dict[str, dict[str, Any]] = {}
-    for row in rows:
+    for row, config in rows:
         result_type = str(row["result_type"] or "").strip().lower()
         step_key = _RESULT_TYPE_TO_STEP.get(result_type)
-        if not step_key or step_key in latest:
+        if not step_key:
             continue
-        metrics = _parse_json(row["metrics_json"], {})
-        config = _parse_json(row["config_json"], {})
-        # Skip-don't-claim, mirroring the paper-gate extractor: an errored/
-        # timed-out row or a completed 0-fold walk_forward measured nothing and
-        # must not displace an older genuine result as "latest" — otherwise
-        # run_paper_promotion_gate merit-fails on a phantom verdict the policy
-        # gate itself would ignore. Pending/running rows still surface (this
-        # reader also drives the live status display).
-        if is_errored_validation_row(
-            metrics if isinstance(metrics, dict) else {},
-            config if isinstance(config, dict) else {},
-        ):
+        previous = latest.get(step_key)
+        if previous and previous["status"] in VALIDATION_PENDING_STATUSES:
             continue
-        if step_key == "walk_forward" and is_nonresult_wfa_row(metrics):
+        metrics = result_object(row["metrics_json"])
+        if metrics is None or is_errored_validation_row(metrics, config):
             continue
-        verdict = metrics.get("verdict") if isinstance(metrics, dict) else None
+        # Show a pending run without publishing a stale verdict. A failed or
+        # malformed retry cannot displace a genuine earlier measurement.
+        run_status = validation_job_status(metrics, config)
+        pending = run_status in VALIDATION_PENDING_STATUSES
+        if pending and not validation_placeholder_current(row["created_at"], policy):
+            continue
+        if previous and not pending:
+            continue
+        if not pending and step_key == "walk_forward" and is_nonresult_wfa_row(metrics):
+            continue
+        verdict = None if pending else metrics.get("verdict")
         not_applicable = (
             step_key == "parameter_jitter"
             and metrics.get("not_applicable") is True
@@ -156,7 +150,7 @@ def _latest_robustness_results(strategy_id: str) -> dict[str, dict[str, Any]]:
         # (blocked_runtime) so run_paper_promotion_gate buckets it as
         # absent_missing (re-queue) instead of merit failed_gate or a pass.
         insufficient_wfa = False
-        if step_key == "walk_forward" and isinstance(metrics, dict):
+        if step_key == "walk_forward" and not pending:
             try:
                 from forven.policy import wfa_insufficient_fold_evidence
 
@@ -169,7 +163,7 @@ def _latest_robustness_results(strategy_id: str) -> dict[str, dict[str, Any]]:
             "status": (
                 "blocked_runtime"
                 if insufficient_wfa
-                else _result_status_to_step_status(str(config.get("status") or metrics.get("status") or ""), "PASS" if not_applicable else verdict)
+                else _result_status_to_step_status(run_status, "PASS" if not_applicable else verdict)
             ),
             "verdict": "INSUFFICIENT" if insufficient_wfa else ("PASS" if not_applicable else (str(verdict).upper() if verdict else None)),
             "not_applicable": not_applicable,
@@ -194,10 +188,35 @@ def _strategy_row(strategy_id: str) -> dict[str, Any] | None:
 
     with get_db() as conn:
         row = conn.execute(
-            "SELECT id, stage, status, metrics, params FROM strategies WHERE id = ?",
+            """SELECT s.id, s.stage, s.status, s.metrics, s.params,
+                      (SELECT a.id FROM approvals a
+                       WHERE a.target_type='strategy' AND a.target_id=s.id
+                         AND a.approval_type='strategy_promotion_approval'
+                         AND a.status IN ('pending_approval','pending')
+                         AND LOWER(TRIM(a.requested_status))='paper'
+                       ORDER BY a.id DESC LIMIT 1) AS pending_paper_approval_id
+               FROM strategies s WHERE s.id=?""",
             (strategy_id,),
         ).fetchone()
     return dict(row) if row else None
+
+
+def _confidence_policy(config: dict) -> dict[str, object] | None:
+    """Return the live gate setting separately from the score frozen on promotion."""
+    from forven import paper_door
+
+    limits = config.get("robustness_thresholds")
+    if not isinstance(limits, dict):
+        return None
+    enabled = limits.get("deflated_sharpe_gate_enabled")
+    minimum = limits.get("min_deflated_sharpe")
+    if not isinstance(enabled, bool) or type(minimum) not in (float, int) or not 0 <= minimum <= 1:
+        return None
+    return {
+        "minimum": minimum,
+        "paper": paper_door.resolve(config)["deflated_sharpe"] if enabled else "off",
+        "probation": enabled,
+    }
 
 
 def get_strategy_gauntlet_status(strategy_id: str, *, dry_run: bool = True) -> dict[str, Any]:
@@ -237,11 +256,21 @@ def get_strategy_gauntlet_status(strategy_id: str, *, dry_run: bool = True) -> d
         return {"ok": False, "error": "strategy_not_found", "strategy_id": clean_strategy_id}
 
     workflow = get_latest_workflow_for_strategy(clean_strategy_id)
-    detail = get_workflow_detail(workflow["id"]) if workflow else {"workflow": None, "steps": []}
+    detail = get_workflow_detail(workflow["id"], include_history=False) if workflow else {"workflow": None, "steps": []}
     workflow_row = detail.get("workflow")
     steps = [_step_payload(step) for step in detail.get("steps", [])]
     step_by_key = {str(step.get("step_key")): step for step in steps}
-    latest_results = _latest_robustness_results(clean_strategy_id)
+    current_params_hash = params_fingerprint(strategy.get("params"))
+    # Read current policy once for the score and its labels. The original workflow
+    # settings can predate an operator's edits. A missing floor does not imply a pass.
+    try:
+        from forven.policy import load_pipeline_config
+
+        current_policy = load_pipeline_config() or {}
+    except Exception:
+        current_policy = {}
+
+    latest_results = _latest_robustness_results(clean_strategy_id, current_params_hash, policy=current_policy)
 
     settings_snapshot = _parse_json(workflow_row.get("settings_snapshot_json"), {}) if workflow_row else {}
     if not isinstance(settings_snapshot, dict) or not settings_snapshot:
@@ -250,12 +279,6 @@ def get_strategy_gauntlet_status(strategy_id: str, *, dry_run: bool = True) -> d
     required_tests = normalize_required_tests(gauntlet_cfg.get("required_tests"))
     if not required_tests:
         required_tests = list(ROBUSTNESS_STEP_KEYS)
-
-    # Stale-validation detection: a result validated one set of params; once the
-    # strategy's params change, its PASS/FAIL no longer describes the strategy.
-    from forven.util import params_fingerprint
-
-    current_params_hash = params_fingerprint(strategy.get("params"))
 
     tests: dict[str, dict[str, Any]] = {}
     passed_tests: set[str] = set()
@@ -272,19 +295,21 @@ def get_strategy_gauntlet_status(strategy_id: str, *, dry_run: bool = True) -> d
             "error": step.get("error"),
             "completed_at": step.get("completed_at"),
         }
-        # Only let the DB artifact override if the workflow step hasn't already
-        # finished with a "passed" status.  The fold-rescue path marks the
-        # walk_forward step as "passed" (verdict="PASS") even when the raw WFA
-        # verdict is FAIL; an older DB artifact with verdict=FAIL must NOT
-        # clobber that authoritative workflow-step outcome.
+        # An accepted fold rescue only applies to the exact completed raw
+        # FAIL it judged, never an absent, hidden or newly running result.
         step_result_id = str(step.get("result_id") or "").strip()
-        latest_result_id = str(result.get("result_id") or "").strip() if result else ""
         step_already_passed = (
             str(step.get("status") or "").lower() == "passed"
-            and (not result or (step_result_id and step_result_id == latest_result_id))
+            and result is not None and bool(step_result_id)
+            and step_result_id == str(result.get("result_id") or "").strip()
+            and result.get("status") == "failed_gate" and result.get("verdict") == "FAIL"
         )
         if result:
             payload.update(result)
+        elif payload["status"] == "passed":
+            # Preserve historical workflow completion, but never leave a
+            # missing result waiting indefinitely without a repair action.
+            payload["error"] = "No completed validation is available. Check its history and retry the test."
         # Fold-rescue transparency (issue #18): a rescued walk_forward step passed the
         # workflow even though the raw WFA verdict was FAIL (its fold pass rate cleared
         # the floor). Without these fields the step renders as an outright PASS while
@@ -373,36 +398,25 @@ def get_strategy_gauntlet_status(strategy_id: str, *, dry_run: bool = True) -> d
     except Exception as exc:
         log.debug("live composite computation failed for %s: %s", strategy_id, exc)
     if composite is None:
-        composite = strategy_metrics.get("composite_robustness_score")
-        if composite is None:
-            composite = strategy_metrics.get("robustness_score") or strategy_metrics.get("robustness") or strategy_metrics.get("gauntlet_score")
-        # Scale-blend guard (fallback path only — the live score above is 0-100 by
-        # construction): legacy writers stored these keys as 0-1 fractions (every
-        # pre-v3 `robustness` value in prod is <= 1.0) while this payload's contract —
-        # and the floor it is compared against — is 0-100. Mirror the frontend history
-        # readers' convention (abs(v) <= 1 -> x100) so a legacy 0.726 surfaces as 72.6
-        # instead of rendering as "0.7 / 100" and false-failing the floor.
-        try:
-            if composite is not None and abs(float(composite)) <= 1.0:
-                composite = round(float(composite) * 100.0, 1)
-        except (TypeError, ValueError):
-            pass
+        # Only the historical ratio fields use a fraction. Modern points
+        # (including a measured zero or one) already use a 0–100 scale.
+        from forven.policy import measured_robustness_points
 
-    min_robustness = gauntlet_cfg.get("min_robustness_score")
+        composite = measured_robustness_points(strategy_metrics)
+        if composite is not None:
+            composite = round(composite, 8)
+
+    # Frozen run settings describe which steps ran. The live and paper
+    # promotion checks instead evaluate today's required pass percentage.
+    # Never compare the weighted ranking to that threshold in the UI.
+    from forven.policy import robustness_score_floor
+
     try:
-        min_robustness = float(min_robustness) if min_robustness is not None else None
-    except (TypeError, ValueError):
+        min_robustness = robustness_score_floor(current_policy["gauntlet"], current_policy["safety_floors"])
+        if not 0 <= min_robustness <= 100:
+            min_robustness = None
+    except (KeyError, TypeError, ValueError, OverflowError):
         min_robustness = None
-    # A missing floor (legacy/hand-built snapshot) must NOT collapse to 0.0 downstream
-    # (which makes the robustness gate vacuous). Fall back to the live policy default.
-    if min_robustness is None:
-        try:
-            from forven.policy import load_pipeline_config
-
-            default_floor = (load_pipeline_config().get("gauntlet") or {}).get("min_robustness_score")
-            min_robustness = float(default_floor) if default_floor is not None else 60.0
-        except Exception:
-            min_robustness = 60.0
 
     workflow_status = str(workflow_row.get("status")) if workflow_row else "not_started"
     if workflow_row:
@@ -413,18 +427,18 @@ def get_strategy_gauntlet_status(strategy_id: str, *, dry_run: bool = True) -> d
     # out or FastAPI's strict JSON encoder 500s the whole endpoint.
     from forven.gauntlet.store import sanitize_non_finite
 
-    # Deflated Sharpe Ratio (optimizer selection-bias guard) — observe-first:
-    # surfaced for inspection regardless of whether its reject gate is enabled.
     try:
         from forven.gauntlet.deflated_sharpe import compute_strategy_dsr
 
-        deflated_sharpe = compute_strategy_dsr(clean_strategy_id, dry_run=dry_run)
+        deflated_sharpe = compute_strategy_dsr(clean_strategy_id, dry_run=dry_run, pipeline_config=current_policy)
     except Exception:
         deflated_sharpe = None
 
     ready_for_paper = False
     promotion_reason: str | None = None
+    pending_paper_approval_id = None
     if normalize_stage(strategy.get("stage")) == "gauntlet":
+        pending_paper_approval_id = strategy.get("pending_paper_approval_id")
         try:
             from forven.policy import evaluate_promotion
 
@@ -436,7 +450,20 @@ def get_strategy_gauntlet_status(strategy_id: str, *, dry_run: bool = True) -> d
                 dry_run=dry_run,
             )
         except Exception as exc:
-            promotion_reason = f"Promotion gate unavailable: {exc}"
+            from forven.policy import GateRejection
+
+            promotion_reason = GateRejection(f"Promotion gate unavailable: {exc}", reason_code="verification_failure")
+        if pending_paper_approval_id is not None:
+            from forven.policy import GateRejection
+
+            review = f"Paper approval #{pending_paper_approval_id} is pending. Review the existing request."
+            if not ready_for_paper and promotion_reason:
+                review += f" Current check: {promotion_reason}"
+            ready_for_paper = False
+            promotion_reason = GateRejection(
+                review, reason_code="operator_promotion_approval_required",
+                validation_steps=getattr(promotion_reason, "validation_steps", ()),
+            )
 
     return sanitize_non_finite({
         "ok": True,
@@ -450,6 +477,7 @@ def get_strategy_gauntlet_status(strategy_id: str, *, dry_run: bool = True) -> d
         "composite_robustness_score": composite,
         "min_robustness_score": min_robustness,
         "deflated_sharpe": deflated_sharpe,
+        "deflated_sharpe_policy": _confidence_policy(current_policy),
         "steps": steps,
         "tests": tests,
         "tests_completed": completed_tests,
@@ -458,5 +486,8 @@ def get_strategy_gauntlet_status(strategy_id: str, *, dry_run: bool = True) -> d
         "required_tests": required_tests,
         "missing_required": missing_required,
         "ready_for_paper": ready_for_paper,
+        "pending_paper_approval_id": pending_paper_approval_id,
         "promotion_reason": promotion_reason,
+        "promotion_reason_code": getattr(promotion_reason, "reason_code", None),
+        "validation_steps": list(getattr(promotion_reason, "validation_steps", ())),
     })

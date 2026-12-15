@@ -59,6 +59,13 @@
 	] as Array<[RailFilter, string, number | null]>;
 
 	function reason(row: DeskRow): { text: string; tone: string } {
+		if (row.session.pending_close_reconcile || row.legs.some(leg => leg.pendingClose)) {
+			return { text: 'Exit pending · verify the venue', tone: 'text-amber-300' };
+		}
+		if (row.session.pending_open_reconcile || row.legs.some(leg => leg.pendingOpen || leg.entryUnconfirmed)) {
+			return { text: 'Entry pending · verify the fill and stop', tone: 'text-amber-300' };
+		}
+		if (row.openPnl === null) return { text: 'Mark unavailable · refresh prices', tone: 'text-amber-300' };
 		if (row.legs.length) {
 			const leg = row.legs[0];
 			const asset = legAsset(leg, row.asset);
@@ -81,7 +88,7 @@
 
 	/** P&L of the position open right now, all legs: dollars and the price move against entry. Null when flat. */
 	function openResult(row: DeskRow): { pnl: number; pct: number | null } | null {
-		if (!row.legs.length) return null;
+		if (!row.legs.length || row.openPnl === null) return null;
 		const pnl = row.perf.open;
 		const notional = row.legMath.length === row.legs.length
 			? row.legs.reduce((sum, leg) => sum + Math.abs(leg.entry * leg.size), 0)
@@ -211,7 +218,7 @@
 								{fmtUsd(open.pnl, { signed: true })}{#if open.pct !== null}<span class="ml-1 text-[11px] font-normal">{fmtPct(open.pct, 1)}</span>{/if}
 							</span>
 						{:else}
-							<span class="shrink-0 font-plex-mono text-[12px] text-sc-ink4" title="No open position" data-testid="desk-rail-open">—</span>
+							<span class="shrink-0 font-plex-mono text-[12px] text-sc-ink4" title={row.legs.length ? 'Open P&L unavailable' : 'No open position'} data-testid="desk-rail-open">—</span>
 						{/if}
 					</div>
 					<div class="flex items-baseline justify-between gap-2 text-[11.5px] text-sc-ink3">

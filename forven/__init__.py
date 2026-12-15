@@ -3,7 +3,7 @@
 
 """Forven — Algorithmic trading operations framework."""
 
-__version__ = "1.0.0.dev1"
+__version__ = "1.0.0"
 
 
 def _cap_math_library_threads() -> None:
@@ -55,12 +55,19 @@ def _archive_version(path=None) -> str | None:
 
 
 def _package_version(declared: str, archive: str | None) -> str:
-    """An exact release tag wins. A previous tag cannot label a newer dev build."""
+    """Respect exact release tags without downgrading a newer source snapshot."""
     import re
 
-    if ".dev" in declared and archive and re.fullmatch(r"\d+\.\d+\.\d+-\d+-g[0-9a-f]+", archive):
+    stamp = re.fullmatch(r"(\d+\.\d+\.\d+)(-\d+-g[0-9a-f]+)?", archive or "")
+    if not stamp:
         return declared
-    return archive or declared
+    if stamp[2]:
+        # git archive can describe the candidate using an earlier release.
+        # Keep the distance suffix only for builds of that release or later.
+        base = tuple(map(int, stamp[1].split(".")))
+        if ".dev" in declared or base < tuple(map(int, declared.split("."))):
+            return declared
+    return stamp[0]
 
 
 __version__ = _package_version(__version__, _archive_version())

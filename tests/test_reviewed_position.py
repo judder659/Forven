@@ -151,6 +151,39 @@ def test_duplicate_malformed_or_unscoped_reviews_fail_closed(desk: TestClient) -
     assert desk.get(URL).json()["position"]["manual_pause"] is False
 
 
+@pytest.mark.parametrize("review_first", [True, False])
+def test_legacy_and_reviewed_clients_share_the_same_position_lock(
+    desk: TestClient, monkeypatch: pytest.MonkeyPatch, review_first: bool,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    entered, finish = Event(), Event()
+    snapshot = desk.get(URL).json()
+    headers = {**SCOPE, HEADER: snapshot["position"]["position_review"]}
+    alias = f"/api/paper/sessions/{snapshot['id']}"
+
+    def hold_price(*args: object) -> float:
+        entered.set()
+        assert finish.wait(timeout=10)
+        return 101.0
+
+    monkeypatch.setattr(paper_control, "_fresh_manual_mark", hold_price)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(
+            desk.post, URL + "/close-position", headers=headers if review_first else {}, json={},
+        )
+        try:
+            assert entered.wait(timeout=10)
+            update = desk.post(
+                alias + "/position/auto-management", headers={} if review_first else headers, json={"paused": True},
+            )
+            assert update.status_code == 409 and "in progress" in update.text
+        finally:
+            finish.set()
+        assert pending.result(timeout=10).status_code == 200
+
+
 def test_previous_session_link_can_still_read_but_cannot_open_on_recreated_strategy(
     desk: TestClient, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

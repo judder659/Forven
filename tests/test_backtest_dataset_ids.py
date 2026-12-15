@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import json
-import sys
-import types
 from datetime import datetime, timezone
 from typing import Any
 from unittest.mock import patch
@@ -53,11 +51,9 @@ def _run(dataset_id: str) -> tuple[dict[str, Any], dict[str, Any], int]:
         captured.update(kwargs)
         return {"ok": True, "metrics": {}, "trades": []}
 
-    fake_module = types.ModuleType("forven.strategies.backtest")
-    fake_module.backtest_strategy = _fake_backtest_strategy
     with patch("forven.api_core.kv_get", return_value={"remote_engine_enabled": False}), patch(
         "forven.api_domains.data.get_datasets_stub", return_value=[dict(r) for r in CATALOG]
-    ), patch.dict(sys.modules, {"forven.strategies.backtest": fake_module}):
+    ), patch("forven.strategies.backtest.backtest_strategy", _fake_backtest_strategy):
         response = post_backtesting_run({"strategy_id": "S00777", "dataset_id": dataset_id})
     return response, captured, calls
 
@@ -79,7 +75,7 @@ def test_unknown_numbered_id_is_refused_without_a_task_row(forven_db, dataset_id
     response, _, calls = _run(dataset_id)
     assert response["ok"] is False
     assert "does not match a stored dataset" in response["error"]
-    assert response["error"].endswith("Use forven_list_datasets for valid ids.")
+    assert response["error"].endswith("Choose an available dataset from Data, 'forven-agent context' or forven_get_context(section='datasets').")
     assert calls == 0
     assert _task_rows() == before
 
@@ -90,7 +86,7 @@ def test_non_market_id_is_refused_without_a_task_row(forven_db, dataset_id: str)
     before = _task_rows()
     response, _, calls = _run(dataset_id)
     assert response["ok"] is False
-    assert response["error"].endswith("Use forven_list_datasets for valid ids.")
+    assert response["error"].endswith("Choose an available dataset from Data, 'forven-agent context' or forven_get_context(section='datasets').")
     assert calls == 0
     assert _task_rows() == before
 

@@ -1,7 +1,7 @@
 // Reading manifest values out of the settings blob, shared by every area.
 import { get } from 'svelte/store';
 import { SETTINGS_MANIFEST, type SettingsEntry } from './manifest';
-import { originalValues } from './dirty';
+import { dirtyFields, originalValues, pendingValues } from './dirty';
 
 export function readByPath(obj: unknown, path: string): unknown {
   return path
@@ -11,8 +11,18 @@ export function readByPath(obj: unknown, path: string): unknown {
 
 /** The saved value of an entry (the blob is FLAT: backendSection only routes the PUT). */
 export function entryValue(settings: unknown, entry: SettingsEntry): unknown {
+  if (entry.type === 'secret') return '';
   const v = readByPath(settings, entry.backendPath);
   return v === undefined ? entry.default : v;
+}
+
+/** Replace a stale baseline from a fresh server read, keeping unsaved edits. */
+export function replaceOriginals(settings: unknown): void {
+  const fresh: Record<string, unknown> = {};
+  for (const entry of SETTINGS_MANIFEST) fresh[entry.id] = entryValue(settings, entry);
+  const dirty = get(dirtyFields);
+  pendingValues.update((values) => Object.fromEntries(Object.entries(values).filter(([id]) => dirty.has(id))));
+  originalValues.set(fresh);
 }
 
 /**

@@ -91,7 +91,7 @@
 						{#each sortedBooks as row (row.session.id)}
 							{@const start = num(row.session.initial_capital) ?? 10_000}
 							{@const capital = num(row.session.capital) ?? start}
-							{@const atRisk = row.legMath.reduce((sum, math) => sum + (math.risk ?? 0), 0)}
+							{@const atRisk = row.legMath.some(math => math?.risk == null) ? null : row.legMath.reduce((sum, math) => sum + (math?.risk ?? 0), 0)}
 							<tr class="border-t border-sc-line">
 								<td class="px-2 py-1.5 text-left font-sans">{row.sid}</td>
 								<td class="px-2 py-1.5 text-right">{fmtUsd(capital, { digits: 0 })}</td>

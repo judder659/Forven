@@ -154,6 +154,7 @@ export {
 
 export {
 	getManualBacktestDefaults,
+	installBacktestExample,
 	previewSignals,
 	submitBacktest,
 	registerCustomStrategy,
@@ -403,6 +404,7 @@ export {
 	getFactoryResetCategories,
 	performFactoryReset,
 	getSystemHeartbeat,
+	getShellHeartbeat,
 	getBackendSoakReport,
 	getForvenAllTrades,
 	getForvenTradesStats,
@@ -417,6 +419,7 @@ export {
 } from './gauntlet';
 export type {
 	SystemHeartbeatResponse,
+	ShellHeartbeatResponse,
 	NavIndicatorKind,
 	NavIndicatorSeverity,
 	SystemNavIndicator,
@@ -769,6 +772,7 @@ export type {
 export {
 	getBrainMemory,
 	getBrainOverview,
+	triggerBrainCycle,
 	putBrainMemory,
 	getBrainMemoryHistory,
 	getBrainDecisions,
@@ -780,6 +784,10 @@ export {
 export type {
 	BrainMemoryState,
 	BrainOverview,
+	BrainRuntimeStatus,
+	BrainScheduleSummary,
+	BrainLastCycleSummary,
+	BrainRunNowResponse,
 	BrainOverviewStats,
 	BrainAttentionItem,
 	BrainActivityRow,

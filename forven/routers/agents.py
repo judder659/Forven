@@ -1,4 +1,5 @@
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel
 
 from forven import api_core as core
 from forven.api_security import require_operator_access
@@ -59,12 +60,23 @@ def post_clear_provider_health(body: dict | None = None):
     return {"cleared": provider or "all", "runtime": get_provider_health_runtime()}
 
 
-@router.post("/api/agents/reconcile-providers")
-def post_reconcile_agent_providers():
-    """Repoint credential-less agents to a configured provider (wizard/manual)."""
-    from forven.agents.provider_health import reconcile_agent_providers
+class ProviderAssignmentReview(BaseModel):
+    provider: str
+    model_id: str
+    agent_ids: list[str]
 
-    return reconcile_agent_providers()
+
+@router.post("/api/agents/reconcile-providers")
+def post_reconcile_agent_providers(body: ProviderAssignmentReview | None = None) -> dict:
+    """Check a reviewed destination, retaining the wizard's automatic setup flow."""
+    from forven.agents.provider_health import ProviderAssignmentChanged, reconcile_agent_providers
+
+    try:
+        if body is None:
+            return reconcile_agent_providers()
+        return reconcile_agent_providers(expected=(body.provider, body.model_id), agent_ids=body.agent_ids)
+    except ProviderAssignmentChanged as exc:
+        raise HTTPException(409, "Model assignments changed. Review the latest agents and provider before moving them.") from exc
 
 
 @router.post("/api/agents/strategy-developers")

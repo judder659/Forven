@@ -8,6 +8,8 @@
 	} from '$lib/api/diagnostics';
 
 	let tasks: ResumableTask[] = [];
+	export let visible = false;
+	export let expanded = true;
 	let dismissed = false;
 	let loading = false;
 	let error = '';
@@ -85,29 +87,26 @@
 	$: countLabel = tasks.length === 1 ? '1 interrupted run' : `${tasks.length} interrupted runs`;
 </script>
 
-{#if visible}
+{#if expanded && visible}
 	<div
-		class="border-b border-yellow-900 bg-yellow-500/5 text-yellow-400 px-4 py-2 flex items-center justify-between gap-3"
+		class="border-b border-sc-line bg-sc-panel2 text-sc-ink2 px-3 py-1 flex items-center justify-between gap-3"
 		role="status"
 	>
 		<div class="flex items-center gap-3 min-w-0">
-			<svg class="w-4 h-4 text-yellow-400 shrink-0" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+			<svg class="w-4 h-4 text-sc-accent shrink-0" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
 				<path d="M12 2L1 21h22L12 2zm0 4.83L19.53 19H4.47L12 6.83zM11 10v4h2v-4h-2zm0 6v2h2v-2h-2z" />
 			</svg>
 			<div class="min-w-0">
-				<div class="text-xs font-bold truncate">
-					{countLabel} from a previous session
-				</div>
-				<div class="text-[11px] text-sc-ink2 truncate">
-					Tasks left running when the app closed are recoverable. Resume to re-queue them.
+				<div class="text-xs font-medium">
+					{countLabel}
 				</div>
 			</div>
 		</div>
 		<div class="flex items-center gap-2 shrink-0">
 			<button
 				type="button"
-				class="rounded-md text-[11px] border border-yellow-900 text-yellow-400 px-2.5 py-1 hover:bg-yellow-500/10 transition-colors disabled:opacity-60"
-				on:click={handleResumeAll}
+				class="rounded-md text-[11px] border border-sc-line2 text-sc-ink2 px-2.5 py-1 hover:bg-yellow-500/10 transition-colors disabled:opacity-60"
+				title="Re-queue interrupted tasks from the previous session" on:click={handleResumeAll}
 				disabled={resumingAll || loading}
 			>
 				{resumingAll ? 'Resuming…' : 'Resume all'}

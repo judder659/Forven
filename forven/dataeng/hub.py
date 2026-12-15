@@ -10,6 +10,7 @@ from typing import Iterable
 import duckdb
 import pandas as pd
 
+from forven.columnar import duckdb_frame
 from forven.dataeng.identity import to_ref
 
 
@@ -273,7 +274,7 @@ def _read_candles_path(
     query = f"SELECT {quoted_columns} FROM read_parquet(?, filename=true){where} ORDER BY timestamp, filename"
     with duckdb.connect(":memory:") as con:
         con.execute("SET TimeZone='UTC'")
-        return con.execute(query, params).fetchdf()
+        return duckdb_frame(con.execute(query, params))
 
 
 def _quote_identifier(value: str) -> str:
@@ -601,7 +602,7 @@ def _enrich_with_duckdb(df: pd.DataFrame, specs: list[_EnrichmentSpec]) -> pd.Da
     """
     with duckdb.connect(":memory:") as con:
         con.register("base", base)
-        enriched = con.execute(query, [*select_params, *join_params]).fetchdf()
+        enriched = duckdb_frame(con.execute(query, [*select_params, *join_params]))
     enriched["timestamp"] = _timestamp_ns(enriched["timestamp"])
     if index_is_time:
         enriched = enriched.set_index("timestamp")

@@ -23,7 +23,9 @@ Read current dataset coverage, effective settings, gate reports, and persisted r
 
 Keep code/parameter revisions, hypothesis provenance, dataset versions, costs, sample periods, and test results linked. Never reuse old metrics as proof for changed logic or overwrite failed results. Respect paper/live parameter locks and the supported revision workflow.
 
-The canonical progression is `quick_screen -> gauntlet -> paper -> live_graduated`; `rejected` and `archived` also exist, and a strategy that cannot be fairly tested is archived as untestable (not a merit failure). Use current transition policy and all required evidence. Never pass `force=true`, modify metrics, or relax thresholds to make a candidate pass. Recommendations, eligibility, approvals, completed transitions, and live deployment are separate facts.
+Follow the evidence path `quick_screen -> gauntlet -> paper -> probation -> live_graduated`. Live probation puts real capital at risk at reduced size. Admission and graduation belong to the operator or an explicitly authorized watchdog. Read the probation record before calling a stored live strategy graduated. Eligibility, approval, transition and execution are distinct.
+
+Use the current gate report when available. Report the measured value and requirement, reason code, missing evidence or data source, and next action. Wait for a queued or running workflow instead of submitting a duplicate. A pending approval belongs to the operator. Keep `untestable:<code>` archives separate from merit rejections. Never pass `force=true`, modify metrics or relax thresholds to make a candidate pass.
 
 ## Boundaries and escalation
 

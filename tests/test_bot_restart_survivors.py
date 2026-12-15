@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from unittest.mock import Mock
+
 
 def _setup(monkeypatch, alive: set[int]):
     from forven.bot_factory import manager as mgr
@@ -24,7 +26,9 @@ def _setup(monkeypatch, alive: set[int]):
         spawned.append("spawn")
         return FakeProc()
 
-    monkeypatch.setattr(mgr.subprocess, "Popen", fake_popen)
+    # A cold dependency import can run Git to read a version number.
+    # Count only this manager's bot launches.
+    monkeypatch.setattr(mgr.BotManager, "_spawn_unsandboxed", staticmethod(fake_popen))
     return mgr, spawned
 
 
@@ -61,8 +65,50 @@ def test_operator_stop_before_the_old_run_exits_is_respected(forven_db, monkeypa
     m = mgr.BotManager()
     m.recover_bots()
     monkeypatch.setattr(m, "_flatten_live_positions_on_stop", lambda *a, **k: [])
+    # Never look up or signal a real PID from a synthetic restart scenario.
+    runner = Mock()
+    runner.cmdline.return_value = [
+        "python", "-m", "forven.bot_factory.runner", "--bot-id", bot_id, "--parent-pid", "54321",
+    ]
+    monkeypatch.setattr(mgr.psutil, "Process", lambda pid: runner)
     m.stop_bot(bot_id)
+    runner.kill.assert_called_once()
+    runner.wait.assert_called_once()
     alive.clear()
     m._respawn_exited_survivors()
 
     assert spawned == []
+
+
+def test_cross_manager_stop_invalidates_deferred_restart_of_owned_run(forven_db, monkeypatch):
+    from forven.db import create_bot, set_bot_run_id, set_bot_status
+
+    alive = {1111}
+    mgr, spawned = _setup(monkeypatch, alive)
+    bot_id = create_bot({"name": "Held", "model": "gpt-4.1-mini"})
+    set_bot_run_id(bot_id, "run-one")
+    set_bot_status(bot_id, "running", pid=1111)
+    manager = mgr.BotManager()
+    manager.recover_bots()
+    alive.clear()
+    set_bot_status(bot_id, "stopped")  # another manager received the operator's Stop
+    manager._respawn_exited_survivors()
+    assert not spawned
+
+
+def test_only_budget_pause_is_recovered_in_maintenance_mode(forven_db, monkeypatch):
+    from forven import db
+
+    mgr, spawned = _setup(monkeypatch, set())
+    for reason in ("Daily LLM cap reached: 1 calls", "Max drawdown breached", "Manual pause"):
+        bot_id = db.create_bot({"name": reason, "model": "gpt-4.1-mini", "max_llm_calls_per_day": 1})
+        db.increment_bot_llm_calls(bot_id)
+        db.set_bot_run_id(bot_id, "old")
+        db.set_bot_status(bot_id, "paused", pid=1111, error_message=reason)
+    manager = mgr.BotManager()
+    assert manager.recover_bots()["recovered"] == 1
+    assert spawned == ["spawn"]
+    for bot in db.list_bots():
+        assert bot["runtime_status"] == "paused"
+        assert bot["error_message"] == bot["name"]
+        assert bot["pid"] == (4242 if bot["name"].startswith("Daily") else 1111)

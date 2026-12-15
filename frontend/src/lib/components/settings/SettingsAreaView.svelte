@@ -14,6 +14,7 @@
 	import SettingsFieldRow from '$lib/components/settings/primitives/SettingsFieldRow.svelte';
 	import { markField, originalValues, pendingValues } from '$lib/settings/dirty';
 	import { effectiveValueFor } from '$lib/settings/effective';
+	import { focusSettingsSection } from '$lib/settings/navigation';
 	import { differsFromDefault, entryValue, isEntryVisible, seedOriginals } from '$lib/settings/values';
 	import { CUSTOM_BLOCKS } from './customBlocks';
 
@@ -27,6 +28,7 @@
 
 	// Secrets never round-trip, so each maps to the sibling flag that says one is saved.
 	const CONFIGURED_FLAGS: Record<string, string> = {
+		'api-keys.polygon': 'polygon_has_key',
 		'hyperliquid.api_secret_key': 'hyperliquid_has_key',
 		'notifications.discord_bot_token': 'discord_bot_token_configured',
 		'notifications.discord_webhook_url': 'discord_webhook_configured',
@@ -113,8 +115,7 @@
 	}
 	function jump(id: string) {
 		const section = document.getElementById('group-' + id);
-		section?.querySelector<HTMLButtonElement>('h2 button[aria-expanded="false"]')?.click();
-		section?.scrollIntoView({block:'start'});
+		if (section) focusSettingsSection(section);
 		currentSection = id;
 	}
 
@@ -127,7 +128,7 @@
 	{#if !onlyChanged && variant === 'default' && groups.length}
 		<div use:trackScroll class="sticky top-0 z-20 flex flex-wrap items-center gap-2 bg-sc-bg py-2 text-sm text-sc-ink2">
 			{#if groups.length > 1}
-				<select class="terminal-select max-w-xs" aria-label="Jump to section" bind:value={currentSection} on:change={(e) => jump(e.currentTarget.value)}>
+				<select class="terminal-select max-w-full sm:max-w-xs" aria-label="Jump to section" bind:value={currentSection} on:change={(e) => jump(e.currentTarget.value)}>
 					<option value="">Jump to section…</option>
 					{#each groups as group}<option value={group.sub.id}>{group.sub.label}</option>{/each}
 				</select>

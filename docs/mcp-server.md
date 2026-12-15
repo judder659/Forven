@@ -1,51 +1,12 @@
-# Forven MCP Server
+# Forven MCP server
 
-Expose the AI Drop Zone to Claude Desktop (or any MCP client) as a set of
-tools, so strategy generation becomes a conversation instead of a
-copy-paste loop.
+An MCP client can use Forven's research tools over stdio. The client starts a small Python process that talks to the same local API as the app. The **AI Clients** tab under **Integrations** shows a connection example for the configured backend.
 
-## What it is
+## Connect a client
 
-An MCP server that wraps the running Forven HTTP API. It speaks the
-Model Context Protocol over stdio — Claude Desktop spawns the process,
-reads the tool list, and calls tools on your behalf as you chat.
-
-## Prerequisites
-
-- Forven backend running (`forven serve` or `python -m uvicorn forven.api:app --port 8003`)
-- Python environment where `forven` is importable (the same venv you run the backend from is fine)
-- Claude Desktop installed, or any other MCP client
-
-## Run locally
-
-```bash
-python -m forven.mcp_server
-```
-
-The process reads MCP frames from stdin and writes to stdout, so running
-it in a terminal mostly looks like it's hanging. That's expected — it's
-waiting for a client.
-
-### Configuration
-
-All via environment variables:
-
-| Variable | Default | Purpose |
-|---|---|---|
-| `FORVEN_API_URL` | `http://127.0.0.1:8003` | Backend base URL |
-| `FORVEN_API_KEY` | *(empty)* | Sent as `x-api-key` when set |
-| `FORVEN_OPERATOR_KEY` | *(empty)* | Sent as `x-operator-key` when set |
-| `FORVEN_MCP_TIMEOUT` | `60` | HTTP timeout in seconds |
-
-If `FORVEN_AUTH_REQUIRED=true` on the backend, you MUST set
-`FORVEN_API_KEY` and `FORVEN_OPERATOR_KEY` or every tool call will 401.
-
-## Wire to Claude Desktop
-
-Edit `claude_desktop_config.json`:
-
-- macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`
-- Windows: `%APPDATA%\Claude\claude_desktop_config.json`
+1. Start Forven with the launcher. For a backend-only session, use `python -m uvicorn forven.api:app --host 127.0.0.1 --port 8003` from the installed environment.
+2. Use the Python interpreter where Forven is installed. Check the backend with `python -m forven.agent health` and operator access with `python -m forven.agent pipeline`.
+3. In your client's local MCP configuration, register the command below. Replace `python` with the absolute path to that interpreter if the client uses a different environment.
 
 ```json
 {
@@ -54,94 +15,88 @@ Edit `claude_desktop_config.json`:
       "command": "python",
       "args": ["-m", "forven.mcp_server"],
       "env": {
-        "FORVEN_API_URL": "http://127.0.0.1:8003",
-        "FORVEN_API_KEY": "your-api-key",
-        "FORVEN_OPERATOR_KEY": "your-operator-key"
+        "FORVEN_API_URL": "http://127.0.0.1:8003"
       }
     }
   }
 }
 ```
 
-If your `python` isn't on PATH inside Claude Desktop's spawn env, use the
-absolute path to the interpreter (e.g. `C:\Users\you\venvs\forven\Scripts\python.exe`).
+4. Restart the client. Check that the `forven_*` tools appear. Ask for `forven_get_gate_report()` to verify access without changing anything. Running `python -m forven.mcp_server` directly in a terminal waits for protocol messages on stdin.
 
-Restart Claude Desktop. You should see a hammer/tool icon in the chat UI
-— click it to confirm the `forven_*` tools are loaded.
+| Environment variable | Default | Purpose |
+|---|---|---|
+| `FORVEN_API_URL` | `http://127.0.0.1:8003` | Backend base URL |
+| `FORVEN_API_KEY` | Unset | API access via `x-api-key` |
+| `FORVEN_OPERATOR_KEY` | Unset | Operator access via `x-operator-key` |
+| `FORVEN_MCP_TIMEOUT` | `60` | HTTP timeout in seconds |
 
-## Sessions are automatic
+The default loopback-only installation accepts keyless requests. Configured keys apply on localhost too. For protected access, supply both keys privately in the MCP process environment. Keep credentials out of prompts, command lines, shared logs and checked-in configuration. A non-loopback bind requires protection.
 
-You no longer need to manage sessions by hand. A Drop Zone session
-auto-opens on the first register/backtest call, every later call tags to
-it, and it closes when the MCP client disconnects. Server-side, sessions
-idle beyond the TTL (default 6h, `FORVEN_DROPZONE_IDLE_TTL_HOURS`) are
-auto-closed as a backstop, so abandoned sessions never pile up as
-"active". `forven_create_session` still exists for setting a meaningful
-label/objective up front, and passing an explicit `session_id` to any
-tool resumes that session.
+The research tools send `agent_request: true` when requesting a transition, so the server applies the automated promotion rules. A program holding full operator credentials can also call REST endpoints directly with operator authority. Only share those credentials with trusted clients.
+
+## Research workflow
+
+1. Read `forven_get_context` with the `overview`, `template`, `datasets` and `gotchas` sections. Pick an available dataset.
+2. Read `forven_get_quant_skills` and check `forven_get_data_readiness` for the symbol, timeframe and any additional streams. A `needs_data` result includes suggested repairs. If an input is `blocked`, choose an available alternative or wait for enough forward data.
+3. Write a strategy in the workspace indicated by the template. Keep held-back data out of research.
+4. Pass the absolute file path to `forven_register_strategy_file`. Save the returned strategy ID.
+5. Call `forven_run_gauntlet_candidate` once with that ID and the dataset. An `enqueued` response means work is pending. The configured workflow owns the backtest, screen, optimization and validation steps. Check current progress before retrying any interrupted request.
+6. Read `forven_get_gate_report(strategy_id)`. Compare measured values to required thresholds in `comparisons`. Inspect `blockers`, `failed_gates`, `data_readiness` and `next_action`. Wait for work or approvals when indicated. Only request a research transition if `agent_may_promote` is true and `target_stage` matches the request. The server checks the gates again.
+
+A capacity wait, incomplete evidence or an `untestable:<code>` archive is distinct from a measured rejection. Respect operator review on a held-back result and never rerun that test to obtain another draw. Live probation admission, resumption, size increases and graduation remain operator decisions or actions of explicitly authorized runtime controls.
+
+## Sessions
+
+Registration, backtests and candidate submission can open a Drop Zone session automatically. Pass a session ID to resume work in that session. On an orderly disconnect the MCP process closes sessions it opened, leaving borrowed sessions alone. The backend idle sweep handles interrupted clients. Open a labeled session explicitly if you want to record an objective.
 
 ## Tool reference
 
-### Read-only
+### Reads
 
-| Tool | Purpose |
+| Tool | What it returns |
 |---|---|
-| `forven_get_context` | Sectioned Drop Zone context. `section='overview'` (default) first, then `template` / `datasets` / `params` / `gotchas` / `endpoints` / `all`. |
-| `forven_list_sessions` | Recent sessions with strategy counts. |
-| `forven_get_session` | Strategies + runs tagged to a session (defaults to the active one). |
-| `forven_list_strategies` | Registered strategies. |
-| `forven_get_recent_runs` | Last N backtest runs. |
-| `forven_get_result` | Full metrics + trades + config for one result. |
-| `forven_get_robustness_result` | Poll a submitted robustness run: status + verdict scorecard. |
-| `forven_get_gate_report` | THE status readout: stage, latest metrics, promotion_ready, failed_gates, next_actions. |
-| `forven_get_paper_readiness` | Gate report framed against the paper target. |
-| `forven_get_quant_skills` | Curated insights by regime. Check before designing. |
-| `forven_get_data_readiness` | The data contract: `strategy_id`, or `symbol` + `timeframe` (+ `streams` such as `['funding','oi']`, `history_days`, `strategy_type`) → verdict ready / needs_data / blocked, a one-sentence summary, and each requirement (candles, history depth, freshness, every feed) with a fix. Check it before writing a strategy that reads anything beyond candles. |
+| `forven_get_context` | A section of the Drop Zone context. Choose `overview`, `template`, `datasets`, `params`, `gotchas`, `endpoints` or `all`. |
+| `forven_list_sessions` | Recent sessions and strategy counts. |
+| `forven_get_session` | Tagged strategies and runs. Defaults to the active session. |
+| `forven_list_strategies` | Registered strategies, optionally filtered by status. |
+| `forven_get_recent_runs` | Recent backtest runs. |
+| `forven_get_result` | Metrics, trades and configuration for a saved result. |
+| `forven_get_robustness_result` | Status and scorecard for a submitted validation. |
+| `forven_get_gate_report` | Without an ID, stage totals, queues and scheduler activity. With an ID, the next decision and its evidence. |
+| `forven_get_paper_readiness` | Current gate report with `paper_ready` and `agent_may_start_paper`. A null `paper_ready` means the current decision is outside paper admission. |
+| `forven_get_quant_skills` | Curated observations by regime. |
+| `forven_get_data_readiness` | Availability and repair instructions for a strategy ID or a symbol, timeframe and streams. |
+| `forven_get_probation` | Live probation overview or one strategy's evidence and triggers. |
 
-### Write
+### Changes
 
-| Tool | Purpose |
+| Tool | What it does |
 |---|---|
-| `forven_create_session` | Optional — open a labeled session (returns id like `ADZ-0007`). |
-| `forven_close_session` | Close a session early (idempotent; happens automatically on disconnect). |
-| `forven_register_strategy_file` | Register one .py file. Auto-tags the active session. |
-| `forven_run_backtest` | Run a backtest (compact gate-relevant metrics by default). Auto-tags. |
-| `forven_create_strategy` | Create a container using a built-in execution family. |
-| `forven_run_optimization` | Parameter search — persisted optimization evidence is a paper-gate requirement. |
-| `forven_run_robustness` | Submit the PERSISTED validation suite (walk_forward, cost_stress, param_jitter) — the artifacts the paper gate reads. |
-| `forven_promote_strategy` | Non-forced lifecycle promotion with structured failed_gates. |
-| `forven_start_paper_session` | Final hop: gauntlet → paper through the real gate. |
-| `forven_run_gauntlet_candidate` | Orchestrated backtest + robustness submission + gauntlet promotion attempt. |
+| `forven_create_session` | Open a labeled research session. |
+| `forven_close_session` | Close a session explicitly. |
+| `forven_register_strategy_file` | Register a local Python file. |
+| `forven_create_strategy` | Create a strategy using a built-in execution family. |
+| `forven_run_gauntlet_candidate` | Queue or reuse the configured workflow for a registered strategy. |
+| `forven_run_backtest` | Run a separate backtest. Returns compact metrics by default. |
+| `forven_run_optimization` | Run an independent parameter search. |
+| `forven_run_robustness` | Submit chosen persisted tests. Defaults to walk-forward, cost stress and parameter jitter. Poll IDs in `submitted`. Check the gate report for `deferred` tests managed by Gauntlet or a paper engine check. |
+| `forven_promote_strategy` | Request a gated non-live transition. Keep `force` false. |
+| `forven_start_paper_session` | Request paper admission from Gauntlet through the normal gate. |
+| `forven_reduce_probation_risk` | Pause new entries or demote to paper. Use the operator controls to resume. |
 
-## The loop an agent should run
+## Connecting external tools to Forven agents
 
-1. `forven_get_context` (overview) → then `section='template'` and `section='gotchas'` before writing code
-2. `forven_get_quant_skills` — priors, to skip known dead ends
-   - Reading funding / OI / basis / IV / long-short / taker / liquidations? `forven_get_data_readiness` for the market first. `blocked` means no download can supply it (liquidation history starts at its forward-only capture) — choose another input rather than build a strategy that can never trade.
-3. Write the strategy `.py` into the workspace
-4. `forven_register_strategy_file` → `strategy_id`
-5. `forven_run_backtest` — iterate until OOS metrics are genuinely good
-6. `forven_run_optimization` → bake winners into the file's `default_params`
-7. `forven_run_robustness` → poll `forven_get_robustness_result` per test
-8. `forven_get_gate_report` → all green? `forven_promote_strategy` (`force=false`, always)
+**Integrations → Agent Tool Servers** is the opposite direction. These servers provide tools to Forven agents. Only enable trusted servers. Enabling a local server runs its command on this computer. Opening its details leaves a disabled server stopped. Testing a disabled server or checking its tools requires confirmation for a one-time connection.
 
-The robustness step is what used to be impossible via MCP: those persisted
-artifacts are the evidence the paper gate reads, so a strategy no longer
-has to wait for the background gauntlet loop to complete the paper hop.
+Saved arguments, environment values, header values and private URLs stay on the backend. Leave a replacement blank to keep a saved value. Remove its row to delete it. Argument replacement replaces the full list, with one argument per row. Review the destination before sending existing credentials to a new command or URL.
+
+For programmatic edits, `GET /api/mcp/servers/{name}` returns names, argument count through null placeholders, and the public URL origin. On PUT, omit an unchanged field. Within an environment or header mapping, null preserves a saved value and a missing name removes it. An empty mapping clears it. An empty argument array removes all arguments. Pass the displayed `updated_at` as `expected_updated_at` in a PUT body or DELETE query. A 409 means the settings changed. Reload them and review the changes before retrying.
 
 ## Troubleshooting
 
-**"Tool call timed out"** — increase `FORVEN_MCP_TIMEOUT`. Full backtests
-can take minutes on cold caches.
-
-**"401 Invalid or missing operator key"** — the backend has auth enabled
-but the MCP env is missing `FORVEN_OPERATOR_KEY`. Set it in the
-Claude Desktop config `env` block.
-
-**"Connection refused"** — backend isn't running or is on a different
-port than `FORVEN_API_URL`.
-
-**Tools don't appear in Claude Desktop** — check the Desktop logs
-(`%APPDATA%\Claude\logs\mcp-server-forven.log` on Windows). Common
-causes: `python` not on PATH, `forven` not importable in the spawned
-env, or the config JSON has a syntax error.
+- **401** — Check which key the error names. Supply the corresponding key to the client and restart it.
+- **503 for a missing server key** — Configure the required key on the backend, then restart Forven.
+- **Timeout or disconnected client** — Check the current workflow, session and saved results before resubmitting. Increase `FORVEN_MCP_TIMEOUT` for a slow local backtest if necessary.
+- **Connection refused** — Check the backend address and port. A desktop client may need the absolute interpreter path.
+- **Tool errors** — Inspect `isError`, `ok` and `error`. A valid MCP reply may contain a refused application request. Use the reported next action.
