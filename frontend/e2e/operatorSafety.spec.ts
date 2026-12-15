@@ -38,7 +38,13 @@ async function shell(page: Page, options: { failed?: boolean; paused?: boolean; 
 test('an unavailable heartbeat shows a retry and never invents paper or autonomy', async ({ page }) => {
 	const options = { failed: true };
 	await shell(page, options);
-	await page.goto('/lab/backtests');
+	// Start the warning assertion after the first failed heartbeat. A cold
+	// page can spend most of the assertion window loading the application.
+	const [heartbeat] = await Promise.all([
+		page.waitForResponse(/\/api\/system\/heartbeat(?:\?.*)?$/),
+		page.goto('/lab/backtests'),
+	]);
+	expect(heartbeat.status()).toBe(503);
 	const header = page.getByTestId('global-control-strip');
 	await expect(page.getByTestId('shell-stale')).toContainText(/could not refresh|unavailable/i);
 	await expect(header).not.toContainText(/Paper ·/i);
