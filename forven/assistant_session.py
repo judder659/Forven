@@ -22,9 +22,11 @@ Event protocol (SSE ``data:`` JSON objects):
 """
 
 import asyncio
+import json
 import logging
 from typing import AsyncIterator
 
+from forven.agent.promotions import proposed_target
 from forven.agents.context import reset_tool_context, set_tool_context
 from forven.agents.tool_registry import execute_tool
 from forven.assistant_db import (
@@ -281,7 +283,8 @@ def _navigate_route_from_output(output) -> str | None:
 def _summarize_action(name: str, tool_input: dict) -> str:
     if name == "promote_strategy":
         sid = tool_input.get("strategy_id") or tool_input.get("id") or "?"
-        target = tool_input.get("target_stage") or tool_input.get("stage") or "the next stage"
+        target = (tool_input.get("new_status") or tool_input.get("target_stage")
+                  or tool_input.get("to_status") or tool_input.get("stage") or "the next stage")
         return f"Promote strategy {sid} to {target}"
     if name == "assign_agent_task":
         agent = tool_input.get("agent_id") or "an agent"
@@ -322,6 +325,7 @@ async def run_turn(
 
     system = build_assistant_context(page_context, allow_actions=allow_actions)
     tools = _build_assistant_tools(allow_actions)
+    offered_names = frozenset(tool["name"] for tool in tools)
     scope_strategy = thread.get("scope_id") if thread.get("scope_kind") == "strategy" else None
 
     tokens = set_tool_context(
@@ -394,7 +398,22 @@ async def run_turn(
                 tc_input = tc.get("input", {}) or {}
                 tc_id = tc.get("id")
 
-                if allow_actions and _is_confirm_tool(tc_name):
+                # A provider can return tools outside the advertised subset.
+                # Interactive Brain permission alone does not authorize a chat action.
+                refusal = None
+                if not isinstance(tc_name, str) or tc_name not in offered_names:
+                    refusal = "Permission denied. This tool is unavailable in the current chat mode."
+                elif not isinstance(tc_input, dict):
+                    refusal = "Error: send the tool arguments as a JSON object."
+                elif tc_name == "promote_strategy" and any(
+                    k in tc_input for k in ("new_status", "target_stage", "to_status", "stage")
+                ):
+                    try:
+                        proposed_target(tc_input)
+                    except ValueError as exc:
+                        refusal = f"Error: {exc}"
+
+                if not refusal and allow_actions and _is_confirm_tool(tc_name):
                     # Don't execute — propose to the operator and stand by. We
                     # still write a tool_result so the provider's tool_use/result
                     # pairing stays valid for the rest of the turn.
@@ -423,7 +442,7 @@ async def run_turn(
 
                 yield {"type": "tool_call", "name": tc_name, "input": tc_input}
                 try:
-                    output = await execute_tool(tc_name, tc_input)
+                    output = refusal or await execute_tool(tc_name, tc_input)
                 except Exception as exc:  # pragma: no cover - defensive
                     output = f"[tool error: {exc}]"
                 append_message(
@@ -475,13 +494,34 @@ async def run_turn(
         reset_tool_context(tokens)
 
 
+def _confirmation_succeeded(name: str, output: object) -> bool:
+    """Require actual success from the three confirmable tools."""
+    text = str(output).strip()
+    if name == "assign_agent_task":
+        return text.startswith("Task assigned to ")
+    if name == "promote_strategy":
+        return text == "promoted" or (text.startswith("Strategy ") and " promoted to " in text)
+    if name == "assistant_register_strategy_file":
+        try:
+            result = json.loads(text)
+        except (ValueError, RecursionError):
+            return False
+        return bool(
+            isinstance(result, dict) and result.get("strategy_id")
+            and result.get("ok") is not False and not result.get("error")
+            and not result.get("untestable_reason") and not result.get("lookahead_blocked")
+            and result.get("stage") not in {"archived", "rejected"}
+        )
+    return False
+
+
 async def confirm_action(thread_id: str, action_id: str, *, approve: bool) -> dict:
     """Execute (or reject) a previously proposed confirm-gated action.
 
     Returns ``{ok, status, message, output?}``. Executes deterministically — no
     LLM re-invocation — because the operator explicitly approved this exact call.
     """
-    from forven.assistant_db import get_message, set_message_status
+    from forven.assistant_db import claim_pending_action, get_message, set_message_status
 
     thread = get_thread(thread_id)
     if not thread:
@@ -494,13 +534,20 @@ async def confirm_action(thread_id: str, action_id: str, *, approve: bool) -> di
         return {"ok": False, "status": action.get("status") or "unknown",
                 "message": f"action already {action.get('status')}"}
 
+    if not claim_pending_action(thread_id, action_id, approve=approve):
+        latest = get_message(action_id) or {}
+        status = latest.get("status")
+        if status == "pending":
+            return {"ok": False, "status": "failed", "message": "Thread archived. Start a new conversation."}
+        return {"ok": False, "status": status or "failed",
+                "message": f"Action already {status or 'handled'}. Review the thread before retrying."}
+
     tc = action.get("tool_call") or {}
     name = str(tc.get("name") or "")
     tool_input = tc.get("input") or {}
     summary = str(tc.get("summary") or name)
 
     if not approve:
-        set_message_status(action_id, "rejected")
         msg = f"Okay — I won't {summary[0].lower()}{summary[1:]}." if summary else "Okay, cancelled."
         append_message(thread_id, role="assistant", content=msg)
         return {"ok": True, "status": "rejected", "message": msg}
@@ -511,13 +558,16 @@ async def confirm_action(thread_id: str, action_id: str, *, approve: bool) -> di
 
     tokens = set_tool_context("brain", f"CONFIRM:{thread_id[:8]}", tools_context="interactive")
     try:
+        # Check saved proposals too, including those from older releases.
+        if name == "promote_strategy":
+            proposed_target(tool_input)
         output = await execute_tool(name, tool_input)
     except Exception as exc:
         output = f"[tool error: {exc}]"
     finally:
         reset_tool_context(tokens)
 
-    failed = str(output).lower().startswith(("error", "[tool error", "permission denied"))
+    failed = not _confirmation_succeeded(name, output)
     set_message_status(action_id, "failed" if failed else "executed")
     note = (("✗ " if failed else "✓ ") + summary + f"\n\n{output}")[:2000]
     append_message(thread_id, role="assistant", content=note)

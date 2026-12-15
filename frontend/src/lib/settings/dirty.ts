@@ -6,6 +6,7 @@ export const originalValues = writable<Record<string, unknown>>({});
 // pendingValues holds the latest in-flight edits keyed by entry id.
 // Sections derive their display `currentValues` from originals + pending.
 export const pendingValues = writable<Record<string, unknown>>({});
+export const savingSettings = writable(false);
 
 function equal(a: unknown, b: unknown): boolean {
   if (a === b) return true;
@@ -45,6 +46,30 @@ export function clearDirty(): void {
   pendingValues.set({});
 }
 
+/** Acknowledge only the exact values in a completed section write. */
+export function acceptSavedSection(section: string, submitted: Record<string, unknown>): void {
+  const originals = { ...get(originalValues) };
+  const pending = { ...get(pendingValues) };
+  const dirty = new Set(get(dirtyFields));
+  for (const entry of SETTINGS_MANIFEST) {
+    const id = entry.id;
+    if (entry.backendSection !== section || !(id in submitted)) continue;
+    // The credential is write-only. Even the in-memory baseline must be empty.
+    originals[id] = entry.type === 'secret' ? '' : submitted[id];
+    if (id in pending && !equal(pending[id], submitted[id])) {
+      // An edit back to the previous original became dirty during the request.
+      if (equal(pending[id], originals[id])) dirty.delete(id);
+      else dirty.add(id);
+    } else {
+      delete pending[id];
+      dirty.delete(id);
+    }
+  }
+  originalValues.set(originals);
+  pendingValues.set(pending);
+  dirtyFields.set(dirty);
+}
+
 function setByDotPath(target: Record<string, unknown>, path: string, value: unknown): void {
   const parts = path.split('.');
   let cursor: Record<string, unknown> = target;
@@ -73,12 +98,25 @@ export function listEmptyNumericDirtyFields(
     const entry = manifestById.get(id);
     if (!entry || entry.type !== 'number') continue;
     const value = currentValues[id];
-    if (value === null || value === undefined || typeof value !== 'number' || Number.isNaN(value)) {
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
       empty.push({ id, label: entry.label });
     }
   }
   return empty;
 }
+
+// These inputs display whole percentages. Send canonical fractions even for
+// 0.25% and 1%, which the legacy API would otherwise treat as 25% and 100%.
+const displayedRatioPaths = new Set([
+  'quick_screen.max_drawdown_pct',
+  'gauntlet.max_drawdown_pct',
+  'gauntlet.mc_max_dd_p95',
+  'paper_trading.max_drawdown_pct',
+  'live_graduated.decay_kill_switch_pct',
+  'paper_pool.retire_max_drawdown_pct',
+  'robustness_thresholds.wfa_fold_pass_rate_min',
+  'robustness_thresholds.param_jitter_pass_rate_min',
+]);
 
 export function groupDirtyByBackendSection(
   currentValues: Record<string, unknown>,
@@ -91,7 +129,12 @@ export function groupDirtyByBackendSection(
     if (!entry) continue;
     const section = entry.backendSection;
     if (!grouped[section]) grouped[section] = {};
-    setByDotPath(grouped[section], entry.backendPath, currentValues[id]);
+    const value = currentValues[id];
+    const stored =
+      section === 'pipeline' && displayedRatioPaths.has(entry.backendPath) && typeof value === 'number'
+        ? value / 100
+        : value;
+    setByDotPath(grouped[section], entry.backendPath, stored);
   }
   return grouped;
 }

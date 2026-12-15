@@ -129,7 +129,7 @@ describe('Health view', () => {
 		api.getSlaCensus.mockResolvedValue({ ...F.fixtureCensus(), total: 0 });
 		app = mount(HealthPage, { target });
 		await settle(20);
-		expect(text()).toContain('Your data lake is empty');
+		expect(text()).toContain('Set up your first market');
 		expect(target.querySelector('a[href="/data/setup"]')).not.toBeNull();
 	});
 });

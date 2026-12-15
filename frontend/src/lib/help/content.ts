@@ -1147,18 +1147,6 @@ Crypto exchanges typically charge 0.1% (10 bps) per trade, meaning a round-trip 
 		category: 'walkforward',
 		fullDescription: 'Runs recurring tests to detect degradation before capital is impacted.'
 	},
-	rolling_backtest_days_setting: {
-		id: 'rolling_backtest_days_setting',
-		term: 'Rolling Backtest Days',
-		shortDescription: 'Lookback window for recurring re-tests.',
-		category: 'walkforward',
-		fullDescription: 'Longer windows are more stable but slower to react; shorter windows adapt faster but are noisier.',
-		interpretations: [
-			{ range: '14 - 60 days', label: 'Recommended', color: 'green', description: 'Good balance of stability and adaptability.' },
-			{ range: '7 - 14 days', label: 'Reactive', color: 'yellow', description: 'Faster response to change, higher false alarms.' },
-			{ range: '> 60 days', label: 'Stable', color: 'yellow', description: 'Smoother signal, slower detection of decay.' }
-		]
-	},
 	walkforward_months_setting: {
 		id: 'walkforward_months_setting',
 		term: 'Walk-Forward Months',
@@ -1296,10 +1284,10 @@ Crypto exchanges typically charge 0.1% (10 bps) per trade, meaning a round-trip 
 		term: 'Data Source API Keys',
 		shortDescription: 'Credentials used for non-exchange market and macro data feeds.',
 		category: 'data',
-		fullDescription: 'Configure API keys for sources like Tiingo, FRED, CoinGecko, Polygon, and Alpaca. Keep only providers you actively use.',
+		fullDescription: 'Settings → System → Data source keys stores your optional Polygon market data key. The server uses POLYGON_API_KEY first when that environment variable is set.',
 		proTips: [
-			'Recommended: keep 1-3 active providers to reduce operational overhead',
-			'Rotate keys at least every 90-180 days'
+			'Test the saved key after making a change.',
+			'The bundled data works without an API key.'
 		]
 	},
 	api_key_entry: {
@@ -1309,8 +1297,8 @@ Crypto exchanges typically charge 0.1% (10 bps) per trade, meaning a round-trip 
 		category: 'data',
 		fullDescription: 'Use this form to set a new key value for a selected provider. Existing keys are replaced when a new value is saved.',
 		proTips: [
-			'Recommended rotation window: every 90-180 days',
-			'Save one key at a time and run a Test right after each update'
+			'Replace a key if you suspect it has been exposed.',
+			'An unavailable check means the service could not verify access. Retry when the connection recovers.'
 		]
 	},
 	ai_provider_authentication: {

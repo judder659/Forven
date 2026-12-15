@@ -229,7 +229,7 @@
 			<div class="px-4 py-6 text-center text-xs text-sc-ink3">Loading notifications…</div>
 		{:else if items.length === 0}
 			<div class="px-4 py-6 text-center text-xs text-sc-ink3">
-				No actionable notifications. New critical issues (risk, trade failures, system health) appear here.
+				No actionable notifications. Recovered health alerts are in the log.
 			</div>
 		{:else}
 			<div class="divide-y divide-sc-line">
@@ -306,6 +306,7 @@
 				{#each logItems as item (item.id)}
 					{@const isOpen = expanded.has(item.id)}
 					{@const acked = Boolean(item.acknowledged_at)}
+					{@const recovered = Boolean(item.recovered_at)}
 					<div class="px-4 py-2.5 {acked ? 'opacity-50' : ''}">
 						<div class="flex items-start justify-between gap-4">
 							<button
@@ -313,7 +314,7 @@
 								on:click={() => toggleExpanded(item.id)}
 								aria-expanded={isOpen}
 							>
-								<span class="mt-1 inline-block w-2 h-2 rounded-full shrink-0 {severityDot(item.severity)}"></span>
+								<span class="mt-1 inline-block w-2 h-2 rounded-full shrink-0 {recovered ? 'bg-emerald-500' : severityDot(item.severity)}"></span>
 								<div class="min-w-0">
 									<div class="text-xs font-bold text-sc-ink truncate">{item.title}</div>
 									{#if item.summary}
@@ -321,14 +322,17 @@
 									{/if}
 									<div class="text-[10px] text-sc-ink3 mt-0.5">
 										{item.source} · {item.event_type} · {formatTimestamp(item.created_at)}
+										{#if recovered}
+											· <span class="text-emerald-400">Recovered {formatTimestamp(item.recovered_at)}</span>
+										{/if}
 										{#if acked}
 											· acked {formatTimestamp(item.acknowledged_at)}
 										{/if}
 									</div>
 								</div>
 							</button>
-							<span class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] px-2 py-0.5 border shrink-0 {severityChip(item.severity)}">
-								{item.severity}
+							<span class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] px-2 py-0.5 border shrink-0 {recovered ? 'text-emerald-400 border-emerald-900 bg-emerald-500/10' : severityChip(item.severity)}">
+								{recovered ? 'Recovered' : item.severity}
 							</span>
 						</div>
 						{#if isOpen && (item.body || item.delivery_error)}

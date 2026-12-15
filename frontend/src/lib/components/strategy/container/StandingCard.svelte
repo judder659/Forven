@@ -1,8 +1,9 @@
 <script lang="ts">
 	import type { HeldBack } from '$lib/utils/strategyContainer/evidence';
-	import { DSR_BAR } from '$lib/utils/strategyContainer/evidence';
+	import type { DeflatedSharpePolicy } from '$lib/api/lifecycle';
+	import { backtestConfidence } from '$lib/utils/strategyContainer/confidence';
 	import type { PaperProgress } from '$lib/utils/strategyContainer/lifecycle';
-	import { fmtDateUtc, fmtNum, isNum, toNumber } from '$lib/utils/strategyContainer/format';
+	import { fmtDateUtc, isNum, toNumber } from '$lib/utils/strategyContainer/format';
 
 	export let composite: number | null = null;
 	export let floor: number | null = null;
@@ -12,11 +13,14 @@
 	export let heldBack: HeldBack | null = null;
 	export let dsr: number | null = null;
 	export let dsrTrials: number | null = null;
+	export let dsrPolicy: DeflatedSharpePolicy | null | undefined = undefined;
+
+	$: confidence = backtestConfidence(dsr, dsrPolicy);
 	export let paper: PaperProgress | null = null;
 	export let tradesPerWeek: number | null = null;
 
 	$: heldTrades = toNumber(heldBack?.metrics.total_trades ?? heldBack?.metrics.trades);
-	$: heldLabel = heldBack?.verdict === 'PASS' ? 'Pass' : heldBack?.verdict === 'FAIL' ? 'Fail' : heldBack?.state === 'exempt' ? 'Exempt' : heldBack?.state === 'running' ? 'Running' : 'Not run';
+	$: heldLabel = heldBack?.label ?? 'Unavailable';
 	const meter = (value: number | null, cap = 1) => (isNum(value) ? Math.max(0, Math.min(1, value / cap)) * 100 : 0);
 </script>
 
@@ -40,7 +44,9 @@
 	<div class="grid grid-cols-[minmax(0,1fr)_auto] items-baseline gap-x-2.5 border-b border-sc-line py-2" data-testid="standing-held-back">
 		<span class="text-[12px] text-sc-ink2">Held-back test</span>
 		<span class={`text-[15px] font-medium ${heldBack?.verdict === 'PASS' ? 'text-[#3cc48f]' : heldBack?.verdict === 'FAIL' ? 'text-[#e5574f]' : 'text-sc-ink2'}`}>{heldLabel}</span>
-		{#if heldBack?.start}
+		{#if heldBack?.state === 'review'}
+			<span class="col-span-2 text-xs text-amber-200">{heldBack.guidance}</span>
+		{:else if heldBack?.start}
 			<span class="col-span-2 text-[12px] text-sc-ink3">
 				{fmtDateUtc(heldBack.start)} – {fmtDateUtc(heldBack.end)}{isNum(heldTrades) ? ` · ${heldTrades} trades` : ''}{isNum(heldBack.shot) ? ` · shot ${heldBack.shot}${isNum(heldBack.maxShots) ? ` of ${heldBack.maxShots}` : ''}${heldBack.family ? ` for the ${heldBack.family} family` : ''}` : ''}
 			</span>
@@ -49,11 +55,13 @@
 
 	<div class="grid grid-cols-[minmax(0,1fr)_auto] items-baseline gap-x-2.5 border-b border-sc-line py-2">
 		<span class="text-[12px] text-sc-ink2">Deflated Sharpe</span>
-		<span class="text-[15px] font-medium font-plex-mono tabular-nums text-sc-ink">{fmtNum(dsr)}</span>
-		<span class="col-span-2 text-[12px] text-sc-ink3">Probability the edge is real{isNum(dsrTrials) ? ` after ${dsrTrials.toLocaleString('en-US')} trials` : ''}; {DSR_BAR} is the usual bar</span>
+		<span class="text-[15px] font-medium font-plex-mono tabular-nums text-sc-ink">{confidence.display}</span>
+		<span class="col-span-2 text-[12px] text-sc-ink3">Backtest{isNum(dsrTrials) ? ` · ${dsrTrials.toLocaleString('en-US')} trials` : ''} · {confidence.rule}</span>
 		<div class="relative col-span-2 mt-1 h-1.5 rounded-full bg-sc-line2">
 			<i class="absolute inset-y-0 left-0 rounded-full bg-sc-ink2" style={`width:${meter(dsr)}%`}></i>
-			<b class="absolute -inset-y-0.5 w-0.5 bg-sc-ink" style={`left:calc(${DSR_BAR * 100}% - 1px)`}></b>
+			{#if confidence.minimum != null}
+				<b class="absolute -inset-y-0.5 w-0.5 bg-sc-ink" style={`left:calc(${confidence.minimum * 100}% - 1px)`}></b>
+			{/if}
 		</div>
 	</div>
 

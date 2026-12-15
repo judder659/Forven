@@ -179,24 +179,29 @@ def test_sandbox_workdir_holds_runner_and_script() -> None:
         tmpdir.cleanup()
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="spawns a real interpreter; CI host is Windows")
 def test_run_code_denies_outbound_sockets_for_real() -> None:
     """End-to-end: the promised 'no network access' is now enforced, not claimed.
 
     Loopback is used deliberately — the deny covers it too, and a bypass that
     only blocked the public internet would still reach the local control plane.
     """
-    result = sandbox.run_code(
-        "import socket\n"
-        "socket.create_connection(('127.0.0.1', 8003), timeout=1)\n"
-        "print('CONNECTED')\n"
-    )
+    import socket
+
+    # A private listener proves that an unreachable or occupied application
+    # port cannot account for the refusal on either Windows or POSIX.
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        result = sandbox.run_code(
+            "import socket\n"
+            f"socket.create_connection({listener.getsockname()!r}, timeout=1)\n"
+            "print('CONNECTED')\n"
+        )
     assert "CONNECTED" not in result["stdout"]
     assert "network access is disabled" in result["stderr"]
     assert result["returncode"] != 0
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="spawns a real interpreter; CI host is Windows")
 def test_run_code_reports_user_line_numbers_through_the_bootstrap() -> None:
     """The bootstrap must not push the agent's traceback out of alignment."""
     result = sandbox.run_code("a = 1\nb = 2\nraise RuntimeError('boom')\n")

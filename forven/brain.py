@@ -11,7 +11,7 @@ import re
 import sqlite3
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Annotated, Literal
+from typing import Annotated, Any, Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -37,10 +37,10 @@ from forven.workspace import (
     append_workspace,
     today_memory_path,
 )
-from forven.util import is_untestable_reason, normalize_stage, untestable_status_reason
+from forven.util import is_untestable_reason, normalize_stage, requested_stage, untestable_status_reason
 from forven.dethrone_cooldown import clear_dethrone_cooldown, dethrone_cooldown_active_until
 from forven import probation_rules, quick_screen_rule
-from forven.policy import evaluate_promotion, load_pipeline_config
+from forven.policy import GateRejection, QuickScreenDeferral, evaluate_promotion, load_pipeline_config, quick_screen_robustness
 from forven.strategies.certification import certify_execution_strategy
 
 try:
@@ -64,8 +64,7 @@ VALID_TRANSITIONS = {
     "paper": {"live_graduated", "archived", "gauntlet", "backtest_failed"},
     "live_graduated": {"archived", "paper", "backtest_failed"},
     "archived": {"quick_screen"},
-    # Manual recovery: user can move rejected back to paper, but gates still apply.
-    # Only user actors (api/manual/ui) can force-bypass gates.
+    # A legacy direct-to-paper request is recorded as blocked with the recovery path.
     "rejected": {"quick_screen", "archived", "paper"},
     "backtest_failed": {"quick_screen", "archived"},
 }
@@ -269,7 +268,7 @@ def _quick_screen_overfitting_guardrails(metrics: dict) -> tuple[bool, str]:
     S9100200 POST-MORTEM GUARDRAILS (6 new gates):
     1. IS Sharpe >= 0 BEFORE OOS evaluation (reject negative in-sample)
     2. IS/OOS divergence: flag >1.3x, reject >1.5x (tightened from 3.0x)
-    3. Robustness >= 50 for quick_screen promotion
+    3. Check measured robustness, deferring a first measurement to Gauntlet
     4. MaxDD > 30% reject regardless of returns  
     5. Minimum 30 trades for statistical significance
     6. Auto-reject IS<0 AND OOS>0 (selection bias detection)
@@ -285,7 +284,7 @@ def _quick_screen_overfitting_guardrails(metrics: dict) -> tuple[bool, str]:
 
     _integrity_anomalies = check_metrics_integrity(metrics)
     if _integrity_anomalies:
-        return False, data_quality_hold_reason(_integrity_anomalies)
+        return False, GateRejection(data_quality_hold_reason(_integrity_anomalies), reason_code="data_quality_hold")
 
     # Load thresholds from pipeline config
     pipeline = load_pipeline_config()
@@ -297,18 +296,16 @@ def _quick_screen_overfitting_guardrails(metrics: dict) -> tuple[bool, str]:
     max_is_maxdd = float(qs_cfg.get("max_is_maxdd_pct", 0.30))
     max_is_oos_ratio = float(qs_cfg.get("max_is_oos_ratio", 1.5))
     flag_is_oos_ratio = float(qs_cfg.get("flag_is_oos_ratio", 1.3))
-    min_robustness = float(qs_cfg.get("min_robustness_score", 50))
     min_trades = int(qs_cfg.get("min_trades", 30))
     min_win_rate = float(qs_cfg.get("min_win_rate", 0.45))
     min_profit_factor = float(qs_cfg.get("min_profit_factor", 1.0))
     
     # Parse metrics — IS/OOS are nested dicts with key "sharpe" (not "sharpe_ratio")
-    is_obj = metrics.get("in_sample") if isinstance(metrics.get("in_sample"), dict) else None
+    is_obj, oos_obj = quick_screen_rule.explicit_slices(metrics)
     is_sharpe = _to_float(is_obj.get("sharpe") if is_obj else metrics.get("is_sharpe"))
     if is_sharpe is None:
         is_sharpe = _to_float(metrics.get("in_sample_sharpe") or metrics.get("sharpe_ratio") or metrics.get("sharpe"))
 
-    oos_obj = metrics.get("out_of_sample") if isinstance(metrics.get("out_of_sample"), dict) else None
     oos_sharpe = _to_float(oos_obj.get("sharpe") if oos_obj else metrics.get("oos_sharpe"))
     if oos_sharpe is None:
         oos_sharpe = _to_float(metrics.get("oos_sharpe"))
@@ -316,17 +313,17 @@ def _quick_screen_overfitting_guardrails(metrics: dict) -> tuple[bool, str]:
     win_rate = _to_float(metrics.get("win_rate"))
     profit_factor = _to_float(metrics.get("profit_factor"))
     max_drawdown = _to_float(metrics.get("max_drawdown") or metrics.get("max_dd") or metrics.get("drawdown") or metrics.get("max_drawdown_pct"))
-    # BUG FIX: top-level "total_trades" is OOS count (set by backtest.py legacy flatten).
-    # Gate5 should check IS trades for statistical significance of the training period.
-    # Fall back to top-level for metrics that don't have nested IS/OOS structure.
-    total_trades = _to_float(is_obj.get("total_trades") if is_obj else None)
+    # Strict tests the largest slice. Fair sample replaces this with the whole
+    # window below. The headline alone usually reports just the OOS count.
+    total_trades = quick_screen_rule.largest_sample_trades(metrics)
     if total_trades is None:
-        total_trades = _to_float(metrics.get("total_trades") or metrics.get("trade_count"))
-    robustness = _to_float(metrics.get("robustness") or metrics.get("robustness_score"))
-
-    # Robustness is stored as a ratio in [-inf, 1.0]; scale to 0-100 for gate comparison
-    if robustness is not None and abs(robustness) <= 1.0:
-        robustness = robustness * 100.0
+        total_trades = _to_float(metrics.get("trade_count"))
+    sample_trades = total_trades
+    if is_obj.get("max_drawdown_pct") is not None:
+        max_drawdown = _to_float(is_obj["max_drawdown_pct"], max_drawdown)
+    robustness_reason, _ = quick_screen_robustness(metrics, qs_cfg)
+    if robustness_reason and robustness_reason.reason_code == "no_metrics_error":
+        return False, robustness_reason
     # Normalize percentages
     if win_rate is not None and win_rate > 1.0:
         win_rate = win_rate / 100.0
@@ -340,10 +337,9 @@ def _quick_screen_overfitting_guardrails(metrics: dict) -> tuple[bool, str]:
         # Fair-sample rule (2026-10 gate plan, phase 1): judge the whole screen
         # window, count both slices toward the trade floor, and record the IS/OOS
         # sign flip, gap and ratio (Gates 1, 2 and 6) instead of rejecting on them.
-        failures.extend(quick_screen_rule.fair_sample_failures(metrics, qs_cfg))
-        if robustness is not None and robustness < min_robustness:
-            failures.append(f"Gate3: Robustness {robustness:.0f} < {min_robustness:g} (reject)")
+        failures, missing = quick_screen_rule.fair_sample_assessment(metrics, qs_cfg)
         whole_trades = quick_screen_rule.whole_window_trades(metrics)
+        sample_trades = whole_trades
         if whole_trades is not None and whole_trades < min_trades:
             failures.append(f"Gate5: Trades {whole_trades:.0f} < {min_trades} over the whole window (reject)")
         divergence = quick_screen_rule.recorded_divergence(metrics)
@@ -352,7 +348,11 @@ def _quick_screen_overfitting_guardrails(metrics: dict) -> tuple[bool, str]:
         is_sharpe = None  # Gates 1, 2 and 6 below are recorded above, not enforced
         max_drawdown = None  # Gate 4 ran on the whole window above
         total_trades = None  # Gate 5 ran on the whole window above
-        robustness = None  # Gate 3 ran above
+    else:
+        missing = quick_screen_rule.screen_measurements(quick_screen_rule.strict_target(metrics)).missing_reason()
+
+    if missing and sample_trades is not None and sample_trades > 0 and sample_trades >= min_trades:
+        return False, GateRejection(missing, reason_code="no_metrics_error")
 
     # Gate 1: IS Sharpe floor
     if is_sharpe is not None and is_sharpe < min_is_sharpe:
@@ -377,12 +377,8 @@ def _quick_screen_overfitting_guardrails(metrics: dict) -> tuple[bool, str]:
     if max_drawdown is not None and max_drawdown > max_is_maxdd:
         failures.append(f"Gate4: MaxDD {max_drawdown:.1%} > {max_is_maxdd:.0%} (reject)")
 
-    # Gate 3: Robustness floor. NOTE: the composite robustness score is mostly
-    # EARNED inside the gauntlet (MC/jitter/WFA results), so at quick_screen time
-    # it is structurally near zero — with a high floor this gate is a catch-22
-    # that empties the pipeline. Keep it tunable and defer it in testing_mode.
-    if robustness is not None and robustness < min_robustness:
-        failures.append(f"Gate3: Robustness {robustness:.0f} < {min_robustness:g} (reject)")
+    if robustness_reason:
+        failures.append(str(robustness_reason))
 
     # Gate 5: Minimum trade count
     if total_trades is not None and total_trades < min_trades:
@@ -407,7 +403,14 @@ def _quick_screen_overfitting_guardrails(metrics: dict) -> tuple[bool, str]:
                 "S9100200 guardrails deferred to optimization+robustness (testing_mode): "
                 + "; ".join(failures)
             )
-        return False, "; ".join(failures)
+        code = "robustness_reject" if robustness_reason else "overfit_reject"
+        if sample_trades is None:
+            code = "no_metrics_error"
+        elif sample_trades == 0:
+            code = "zero_trade"
+        elif sample_trades < min_trades:
+            code = "insufficient_trades"
+        return False, GateRejection("; ".join(failures), reason_code=code)
     if warnings:
         return True, "All hard S9100200 guardrails passed; " + "; ".join(warnings)
 
@@ -743,6 +746,28 @@ def _queue_promotion_approval(
     snapshot = _strategy_approval_snapshot(conn, strategy_id)
     if snapshot:
         payload["strategy_snapshot"] = snapshot
+    if requested_status == "paper":
+        from forven.backtest_publication import strategy_snapshot
+
+        candidate = conn.execute("SELECT * FROM strategies WHERE id=?", (strategy_id,)).fetchone()
+        if candidate:
+            payload["candidate_hash"] = strategy_snapshot(dict(candidate))
+    if actor == "gauntlet_workflow" and requested_status == "paper":
+        from forven.gauntlet.worker import current_attempt
+
+        claim = current_attempt()
+        if claim:
+            confirmed = conn.execute(
+                """SELECT c.result_id FROM gauntlet_steps gate
+                   JOIN gauntlet_steps c ON c.workflow_id=gate.workflow_id AND c.step_key='confirmation_backtest'
+                   WHERE gate.id=? AND gate.step_key='paper_promotion_gate' AND c.status='passed'""",
+                (claim["step_id"],),
+            ).fetchone()
+            payload["workflow_review"] = {
+                "step_id": claim["step_id"], "attempt": claim["attempt"],
+                "candidate_hash": payload.get("candidate_hash"),
+                "confirmation_id": confirmed["result_id"] if confirmed else None,
+            }
 
     approval_id = create_approval(
         _PROMOTION_APPROVAL_TYPE,
@@ -827,11 +852,13 @@ def _paper_dethrone_soak_block(conn, strategy_id: str, current_stage: str) -> st
                 f"paper soak: {age_days:.1f}d of the {min_days:.0f}d minimum before "
                 f"dethrone recommendations"
             )
+        from forven.transition_evidence import PAPER_FORWARD_SQL
+
         trade_row = conn.execute(
             "SELECT COUNT(*) AS c FROM trades "
             "WHERE COALESCE(strategy_id, strategy) = ? AND status = 'CLOSED' "
             "AND LOWER(COALESCE(execution_type, '')) LIKE 'paper%' "
-            "AND datetime(closed_at) >= datetime(?)",
+            f"AND {PAPER_FORWARD_SQL} AND datetime(closed_at) >= datetime(?)",
             (strategy_id, stage_changed_raw),
         ).fetchone()
         closed_trades = int(trade_row["c"]) if trade_row else 0
@@ -1322,7 +1349,7 @@ def _queue_failure_post_mortem(
 
 _TERMINAL_TASK_STAGES = {"archived", "rejected", "backtest_failed", "trash"}
 # Stages whose strategies the scanner runs LIVE exits for (normalize_stage folds
-# live/deployed/ceo_review into live_graduated).
+# live/deployed into live_graduated).
 _LIVE_MANAGED_STAGES = {"live_graduated"}
 _STAGE_CHANGE_BLOCKED_OPEN_LIVE = "stage_change_blocked_open_live_position"
 _OPEN_LIVE_BLOCK_MOTIONS = {"terminal_blocked_open_live_position", _STAGE_CHANGE_BLOCKED_OPEN_LIVE}
@@ -1485,7 +1512,7 @@ def transition_stage(
     evidence: dict | None = None,
     probation_entry: bool = False,
     probation_context: dict | None = None,
-) -> dict[str, str | None]:
+) -> dict[str, Any]:
     """Move a strategy between lifecycle stages in one atomic update path.
 
     ``probation_entry`` (forven.probation only): a paper -> live_graduated move
@@ -1542,6 +1569,51 @@ def _alert_stage_change_blocked_by_open_live(result: dict, actor: str) -> None:
         log.warning("Failed to alert on blocked stage change for %s", strategy_id, exc_info=True)
 
 
+def _reviewed_gauntlet_archive_is_current(
+    conn: sqlite3.Connection, strategy_id: str, review: dict,
+) -> bool:
+    """Validate the exact failed or untestable step under the lifecycle writer lock."""
+    return conn.execute(
+        """SELECT 1 FROM gauntlet_steps st JOIN gauntlet_workflows w ON w.id=st.workflow_id
+           JOIN strategies s ON s.id=w.strategy_id
+           WHERE s.id=? AND s.stage IN ('quick_screen','gauntlet') AND s.stage_changed_at IS ?
+             AND w.id=? AND w.status IN ('failed_gate','blocked_data')
+             AND st.step_key=? AND st.status=? AND st.updated_at IS ? AND st.error_json IS ?
+             AND (st.status=w.status OR (st.status='failed' AND w.status='failed_gate'))
+             AND NOT EXISTS (SELECT 1 FROM gauntlet_workflows newer
+                             WHERE newer.strategy_id=s.id AND newer.definition_version>w.definition_version)""",
+        (strategy_id, review.get("stage_changed_at"), review.get("workflow_id"), review.get("step_key"),
+         review.get("status"), review.get("updated_at"), review.get("error_json")),
+    ).fetchone() is not None
+
+
+def _approved_paper_decision(conn: Any, candidate: dict, claim: dict) -> bool:
+    """Check the original approval and reviewed candidate in the stage transaction."""
+    from forven.backtest_publication import strategy_snapshot
+
+    request = conn.execute(
+        """SELECT requested_status, payload FROM approvals WHERE id=? AND target_id=?
+           AND target_type='strategy' AND approval_type=? AND status='approved' AND decision='approved'""",
+        (claim.get("id"), candidate["id"], _PROMOTION_APPROVAL_TYPE),
+    ).fetchone()
+    payload = claim.get("payload")
+    if not request or not isinstance(payload, dict):
+        return False
+    try:
+        if json.loads(request["payload"] or "{}") != payload:
+            return False
+    except (TypeError, ValueError):
+        return False
+    targets = [t for t in (request["requested_status"], payload.get("recommended_target_stage"),
+                            payload.get("requested_status")) if t]
+    return bool(
+        targets and all(requested_stage(t) == "paper" for t in targets)
+        and (payload.get("strategy_id") or candidate["id"]) == candidate["id"]
+        and requested_stage(payload.get("current_stage") or "gauntlet") == "gauntlet"
+        and ("candidate_hash" not in payload or payload["candidate_hash"] == strategy_snapshot(candidate))
+    )
+
+
 def _transition_stage_impl(
     strategy_id: str,
     target_stage: str,
@@ -1553,12 +1625,17 @@ def _transition_stage_impl(
     evidence: dict | None = None,
     probation_entry: bool = False,
     probation_context: dict | None = None,
-) -> dict[str, str | None]:
-    normalized_target = _normalize_stage(target_stage)
+) -> dict[str, Any]:
+    normalized_target = requested_stage(target_stage)
     probation_entry = bool(probation_entry) and normalized_target == "live_graduated"
     if not normalized_target:
         raise ValueError(f"Invalid stage: {target_stage}")
     force_activity_message: str | None = None
+    # Capture the original request before actor checks can downgrade it.
+    # A declined attempt must never look like an executed administrative move.
+    force_requested = bool(force) or (
+        isinstance(evidence, dict) and evidence.get("requested_override") is True
+    )
     with get_db() as conn:
         row = conn.execute(
             "SELECT id, stage, status, owner, base_id, display_id, notes, metrics, stage_changed_at, type, runtime_type, symbol, timeframe, demotion_count, status_reason, params FROM strategies WHERE id = ?",
@@ -1568,6 +1645,18 @@ def _transition_stage_impl(
             raise ValueError(f"Strategy not found: {strategy_id}")
 
         current_stage = _normalize_stage(row["stage"] or row["status"]) or "quick_screen"
+
+        gauntlet_review = evidence.get("gauntlet_review") if isinstance(evidence, dict) else None
+        if gauntlet_review is not None and (
+            not isinstance(gauntlet_review, dict)
+            or normalized_target != "archived" or current_stage not in {"quick_screen", "gauntlet"}
+        ):
+            # A sweep that lost ownership must not even request a paper/live demotion.
+            return {
+                "strategy_id": strategy_id, "from": current_stage, "to": current_stage,
+                "blocked_reason": "Strategy changed stage after the Gauntlet review.",
+                "reason_code": "stale_validation",
+            }
 
         # Untestable archive (evidence merit=False): the strategy never got a fair
         # test — its code cannot run, it reads future bars, its data is missing,
@@ -1605,8 +1694,9 @@ def _transition_stage_impl(
         # all gates have passed.
 
         def _record_blocked_transition(
-            block_reason: str, motion: str, gate_reason_code: str | None = None
-        ) -> dict[str, str | None]:
+            block_reason: str, motion: str, gate_reason_code: str | None = None,
+            validation_steps: tuple[str, ...] = (),
+        ) -> dict[str, Any]:
             """Record a blocked promotion without changing the strategy's stage.
 
             ``motion`` is this function's own vocabulary and stays the result's
@@ -1623,9 +1713,12 @@ def _transition_stage_impl(
                 "base_id": row["base_id"],
                 "motion": motion,
                 "requested_stage": normalized_target,
+                "force_requested": force_requested,
             }
             if gate_reason_code:
                 details["gate_reason_code"] = gate_reason_code
+            if validation_steps:
+                details["validation_steps"] = list(validation_steps)
 
             conn.execute(
                 "INSERT INTO strategy_events "
@@ -1651,6 +1744,7 @@ def _transition_stage_impl(
                     "from": current_stage,
                     "to": current_stage,
                     "requested_to": normalized_target,
+                    "force_requested": force_requested,
                     "display_id": display_id,
                     "actor": actor,
                     "reason": event_reason,
@@ -1676,11 +1770,13 @@ def _transition_stage_impl(
             }
             if gate_reason_code:
                 blocked["gate_reason_code"] = gate_reason_code
+            if validation_steps:
+                blocked["validation_steps"] = list(validation_steps)
             return blocked
 
-        # FORCE BYPASS: Only the user (via UI/API) or a designated automated SAFETY
-        # actor (e.g. the decay kill-switch) can force-bypass gates. Other automated
-        # actors (system, brain, seeder, agent, evolution) cannot skip gates.
+        # Only risk reductions, terminal moves and recovery to Quick Screen
+        # may use administrative authority. Check direction again here, even
+        # when a caller read an earlier stage before entering the transaction.
         if force and actor.lower() not in _USER_ACTORS and actor.lower() not in _SYSTEM_FORCE_ACTORS:
             log.warning(
                 "Force bypass DENIED for non-user actor %r on %s -> %s",
@@ -1688,6 +1784,17 @@ def _transition_stage_impl(
             )
             force = False  # Downgrade to normal enforcement
 
+        expected = evidence.get("expected_stage") if isinstance(evidence, dict) else None
+        if expected and expected != current_stage:
+            return _record_blocked_transition(
+                f"Status changed (expected {expected}, found {current_stage}). Refresh before changing stage.",
+                "lifecycle_conflict",
+            )
+        if normalized_target == current_stage and skip_approval_gate:
+            return _record_blocked_transition(
+                "This request no longer matches the current stage. Review the latest decision before proceeding.",
+                "stale_validation",
+            )
         if normalized_target == current_stage:
             return {
                 "strategy_id": strategy_id,
@@ -1700,30 +1807,88 @@ def _transition_stage_impl(
         if normalized_target not in VALID_TRANSITIONS.get(current_stage, set()):
             raise ValueError(f"Invalid transition: {current_stage} -> {normalized_target}")
 
+        if current_stage == "rejected" and normalized_target == "paper":
+            return _record_blocked_transition(
+                "Restore the strategy to Quick Screen and validate it again before paper trading.",
+                "quick_screen_required",
+            )
+        promotion = _STAGE_PROGRESS_RANK.get(normalized_target, -1) > _STAGE_PROGRESS_RANK.get(current_stage, -1)
+        administrative_override = isinstance(evidence, dict) and evidence.get("requested_override") is True
+        if (promotion and normalized_target in {"gauntlet", "paper"}
+                and (force or administrative_override)):
+            return _record_blocked_transition(
+                "Promotion checks cannot be waived. Review the gate report and complete the required evidence.",
+                "promotion_override_denied",
+            )
+        if skip_approval_gate and normalized_target != "live_graduated" and (
+            (current_stage, normalized_target) != ("gauntlet", "paper") or actor != "ui"
+            or not isinstance(evidence, dict) or not isinstance(evidence.get("promotion_approval"), dict)
+        ):
+            return _record_blocked_transition(
+                "An approved, matching promotion request is required. Open Approvals and refresh the decision.",
+                "approval_required",
+            )
+
+        # A direct agent request or stale queue snapshot must not take a
+        # promotion away from its operator or workflow. Check again under the
+        # writer, since the decision can change during a long gate evaluation.
+        external_promotion = (
+            actor.lower() in {"research_agent", "brain", "paper_pool"}
+            and not skip_approval_gate and not probation_entry
+            and (current_stage, normalized_target) in {("quick_screen", "gauntlet"), ("gauntlet", "paper")}
+        )
+
+        def _agent_promotion_hold() -> dict[str, Any] | None:
+            from forven.gauntlet.store import latest_workflow_status
+            from forven.pipeline_activity import pending_strategy_approval
+
+            approval = pending_strategy_approval(conn, strategy_id)
+            if approval:
+                blocked = _record_blocked_transition(
+                    f"Review pending approval #{approval['id']} before changing this strategy.",
+                    "operator_promotion_approval_required",
+                )
+                blocked["approval_id"] = str(approval["id"])
+                return blocked
+            status = latest_workflow_status(strategy_id, conn=conn)
+            if actor.lower() == "paper_pool" and status == "blocked_runtime":
+                # The pool can offer a free slot only to a workflow waiting
+                # for a slot, never to one waiting for measurements or repair.
+                waiting = conn.execute(
+                    """SELECT 1 FROM gauntlet_steps WHERE workflow_id=(
+                           SELECT id FROM gauntlet_workflows WHERE strategy_id=?
+                           ORDER BY definition_version DESC, datetime(created_at) DESC LIMIT 1)
+                       AND step_key='paper_promotion_gate' AND status='blocked_runtime'
+                       AND CASE WHEN json_valid(error_json) THEN
+                         json_extract(error_json, '$.reason_code') = 'paper_queue_full' END""", (strategy_id,),
+                ).fetchone()
+                if waiting:
+                    return None
+            if status is not None and status != "passed":
+                return _record_blocked_transition(
+                    f"The Gauntlet workflow is {status}. Read the gate report and follow its next action.",
+                    "workflow_owns_transition",
+                )
+            return None
+
+        if external_promotion and (hold := _agent_promotion_hold()):
+            return hold
+
         if probation_entry and (
             current_stage != "paper" or not isinstance(probation_context, dict)
-            or not probation_context.get("version") or not isinstance(probation_context.get("bypassed"), list)
+            or not probation_context.get("version") or probation_context.get("bypassed") != []
+            or force or skip_approval_gate or administrative_override
         ):
             return _record_blocked_transition(
                 "Probation requires a current paper eligibility check.", "stale_validation"
             )
 
-        # PROBATION-ONLY: paper reaches live through live probation
-        # (forven.probation: probation_entry=True). Anything else asking for
-        # paper -> live (the paper graduation job, agents, fitness, a plain stage
-        # change) is refused here instead of queuing a full-size go-live; an
-        # operator may still skip probation with a forced override and GO LIVE.
-        if (
-            normalized_target == "live_graduated"
-            and current_stage == "paper"
-            and not force
-            and not probation_entry
-        ):
-            return _record_blocked_transition(
-                "Paper goes live through probation: start probation on the strategy page, "
-                "or skip it with an operator override and GO LIVE",
-                "probation_required",
-            )
+        # Only a checked, reduced-size probation can start live trading.
+        # Legacy forced live requests also get the wallet conflict diagnostic
+        # below, before being refused regardless of available funds.
+        probation_message = "Paper goes live through probation. Check eligibility and start probation on the strategy page."
+        if normalized_target == "live_graduated" and not force and not probation_entry:
+            return _record_blocked_transition(probation_message, "probation_required")
 
         if (
             current_stage == "paper"
@@ -1811,8 +1976,7 @@ def _transition_stage_impl(
             return blocked
 
         # LIFECYCLE ORCHESTRATION FIX: Verify backtest data exists before transition.
-        # Respect manual overrides (`force=True`) so operators can recover/test
-        # strategies directly in paper when needed.
+        # Risk reductions and recovery do not require fresh evidence.
         if (not force) and normalized_target not in {"archived", "rejected", "backtest_failed"}:
             can_proceed, verify_msg = verify_backtest_exists_for_stage_transition(strategy_id, normalized_target)
             if not can_proceed:
@@ -1826,7 +1990,7 @@ def _transition_stage_impl(
         # every fresh strategy passes at intake (certification, data availability,
         # lookahead). Without them Recover would put code that cannot run — or code
         # that reads future bars and so scores impossibly well — straight back into
-        # quick_screen. Operator force bypasses, like the other admission gates.
+        # quick_screen. Applies to every admission.
         if (
             not force
             and current_stage in _TERMINAL_TASK_STAGES
@@ -1864,49 +2028,45 @@ def _transition_stage_impl(
         # duplicate (same type/symbol/timeframe/params) is already trading — the two
         # fire on the identical signal and silently DOUBLE exposure on every entry
         # (S05275/S05276: the same Donchian promoted twice booked two identical SOL
-        # longs 4.5s apart). Operator force bypasses, like the other admission gates.
-        if (not force) and normalized_target in {"paper", "deployed", "live_graduated"}:
-            _dup_id = None
-            _dup_error = None
-            try:
-                from forven.db import find_duplicate_trading_strategy
+        # longs 4.5s apart). Applies to every admission.
+        check_duplicate = not force and normalized_target in {"paper", "deployed", "live_graduated"}
 
-                _dup_row = conn.execute(
-                    "SELECT type, symbol, timeframe, params FROM strategies WHERE id = ?",
-                    (strategy_id,),
-                ).fetchone()
-                if _dup_row:
-                    _dup_id = find_duplicate_trading_strategy(
-                        conn,
-                        type_=str(_dup_row["type"] or ""),
-                        symbol=str(_dup_row["symbol"] or ""),
-                        timeframe=str(_dup_row["timeframe"] or "1h"),
-                        params=json.loads(_dup_row["params"] or "{}"),
-                        exclude_id=strategy_id,
-                    )
+        def _duplicate_hold(candidate: sqlite3.Row) -> dict[str, Any] | None:
+            from forven.db import find_duplicate_trading_strategy
+
+            try:
+                duplicate = find_duplicate_trading_strategy(
+                    conn,
+                    type_=str(candidate["type"] or ""),
+                    symbol=str(candidate["symbol"] or ""),
+                    timeframe=str(candidate["timeframe"] or "1h"),
+                    params=json.loads(candidate["params"] or "{}"),
+                    exclude_id=strategy_id,
+                )
             except Exception as exc:
-                _dup_error = str(exc)
                 log.warning("Duplicate-strategy check errored for %s: %s", strategy_id, exc)
-            if _dup_error:
                 return _record_blocked_transition(
-                    f"Duplicate-strategy gate unavailable: {_dup_error}",
+                    f"Duplicate-strategy gate unavailable: {exc}",
                     "duplicate_gate_unavailable",
                 )
-            if _dup_id:
+            if duplicate:
                 log.error("DUPLICATE STRATEGY BLOCKED: %s -> %s (identical to trading %s)",
-                          strategy_id, normalized_target, _dup_id)
+                          strategy_id, normalized_target, duplicate)
                 return _record_blocked_transition(
-                    f"Duplicate-strategy gate: {_dup_id} is already trading the identical "
+                    f"Duplicate-strategy gate: {duplicate} is already trading the identical "
                     "type/symbol/timeframe/params — promoting this one would double exposure "
                     "on every signal (archive one of them first)",
                     "duplicate_trading_strategy",
                 )
+            return None
+
+        if check_duplicate and (hold := _duplicate_hold(row)):
+            return hold
 
         # LIVE-ADMIT-1: going live must not create an entry refusal the backtest
         # never had — a second live strategy on the same coin and side, or wallets
         # that cannot hold every live strategy's margin at once. NOT bypassed by
-        # force: operator GO LIVE runs forced, and a forced overlap is exactly the
-        # silent refusal this gate exists to prevent (risk.go_live_refusal).
+        # any caller, including legacy requests using the old force flag.
         if normalized_target == "live_graduated" and current_stage not in {"live_graduated", "deployed"}:
             try:
                 from forven.exchange.risk import go_live_refusal
@@ -1923,16 +2083,21 @@ def _transition_stage_impl(
             if _admit_refusal:
                 log.error("LIVE ADMISSION BLOCKED: %s -> live_graduated - %s", strategy_id, _admit_refusal)
                 return _record_blocked_transition(f"Live admission: {_admit_refusal}", "live_admission")
+            if not probation_entry:
+                return _record_blocked_transition(probation_message, "probation_required")
 
         # WIP cap enforcement: refuse to admit another strategy into a capped stage
         # when the configured capacity is already full. Skipped for terminal/archival
         # transitions and for operator-forced moves. Paper has no WIP cap: the paper
         # pool (paper_pool.max_strategies) admits and queues paper strategies.
         _wip_skip_stages = {"archived", "rejected", "backtest_failed", "quick_screen", "paper"}
-        if (not force) and normalized_target not in _wip_skip_stages:
+        check_wip = not force and normalized_target not in _wip_skip_stages
+
+        def _wip_hold() -> dict[str, Any] | None:
             try:
                 from forven.lab_features import check_stage_wip_capacity
-                has_cap, current_count, cap, cap_reason = check_stage_wip_capacity(normalized_target)
+
+                has_cap, current_count, cap, cap_reason = check_stage_wip_capacity(normalized_target, connection=conn)
             except Exception as cap_exc:  # pragma: no cover - defensive
                 log.warning("WIP cap check failed for %s: %s", normalized_target, cap_exc)
                 has_cap, current_count, cap, cap_reason = (
@@ -1950,6 +2115,10 @@ def _transition_stage_impl(
                     cap,
                 )
                 return _record_blocked_transition(cap_reason, "wip_cap_exceeded")
+            return None
+
+        if check_wip and (hold := _wip_hold()):
+            return hold
 
         # P1-10: OVERFITTING GUARDRAILS: Run quick_screen overfitting checks before any gauntlet entry
         if normalized_target == "gauntlet" and not force:
@@ -1970,6 +2139,7 @@ def _transition_stage_impl(
                     return _record_blocked_transition(
                         f"quick_screen→gauntlet blocked: {overfit_reason}",
                         "overfitting_guardrails",
+                        gate_reason_code=getattr(overfit_reason, "reason_code", None),
                     )
 
                 # CANONICAL BACKTEST GUARD: Reject quick_screen → gauntlet without canonical backtest evidence.
@@ -1978,37 +2148,9 @@ def _transition_stage_impl(
                 # artifact ({"status":"failed","error":...}, 0 trades) satisfied the old
                 # any-row check and walked S05838 into the gauntlet with zero successful
                 # backtests (2026-07-04).
-                backtest_rows = conn.execute(
-                    """
-                    SELECT br.metrics_json FROM backtest_results br
-                    LEFT JOIN backtest_result_trash bt ON bt.result_id = br.result_id
-                    WHERE br.strategy_id = ?
-                      AND br.result_type = 'backtest'
-                      AND bt.result_id IS NULL
-                      AND br.deleted_at IS NULL
-                    ORDER BY datetime(br.created_at) DESC
-                    LIMIT 50
-                    """,
-                    (strategy_id,),
-                ).fetchall()
-                has_backtest = False
-                for _bt_row in backtest_rows:
-                    try:
-                        _bt_metrics = json.loads(_bt_row["metrics_json"] or "{}")
-                    except Exception:
-                        continue
-                    if not isinstance(_bt_metrics, dict):
-                        continue
-                    if _bt_metrics.get("error") or str(_bt_metrics.get("status") or "").lower() == "failed":
-                        continue
-                    try:
-                        _bt_trades = float(_bt_metrics.get("total_trades") or 0)
-                    except (TypeError, ValueError):
-                        _bt_trades = 0.0
-                    if _bt_trades >= 1:
-                        has_backtest = True
-                        break
-                if not has_backtest:
+                from forven.transition_evidence import has_traded_backtest
+
+                if not has_traded_backtest(conn, strategy_id):
                     log.warning("CANONICAL BACKTEST GUARD BLOCKED %s: no successful traded backtest for gauntlet entry", strategy_id)
                     return _record_blocked_transition(
                         "Gauntlet entry requires a successful canonical backtest with at least one trade",
@@ -2031,9 +2173,19 @@ def _transition_stage_impl(
                         "gauntlet_guardrails",
                     )
 
-        # Enforce strict promotion gates unless manually overridden.
-        if normalized_target in ("paper", "live_graduated") and not force and not probation_entry:
-            passed, gate_reason = evaluate_promotion(strategy_id, current_stage, normalized_target)
+        deferral: dict[str, Any] = {}
+        # Direct API moves must pass the same Quick Screen policy as the
+        # workflow. Re-check it read-only to avoid charging a duplicate strike.
+        if (current_stage, normalized_target) in {("quick_screen", "gauntlet"), ("gauntlet", "paper")}:
+            if normalized_target == "gauntlet":
+                passed, gate_reason = evaluate_promotion(strategy_id, current_stage, normalized_target, dry_run=True)
+                if isinstance(gate_reason, QuickScreenDeferral):
+                    deferral = {
+                        "profitability_deferred": True, "gate_reason_code": gate_reason.reason_code,
+                        "gate_reason": str(gate_reason),
+                    }
+            else:
+                passed, gate_reason = evaluate_promotion(strategy_id, current_stage, normalized_target)
             if not passed:
                 log.warning("Gate REJECTED %s -> %s: %s", strategy_id, normalized_target, gate_reason)
                 # Distinguish transient slot-contention (a capital slot occupied by
@@ -2052,38 +2204,23 @@ def _transition_stage_impl(
                     f"Gate failure: {gate_reason}",
                     motion,
                     gate_reason_code=getattr(gate_reason, "reason_code", None),
+                    validation_steps=getattr(gate_reason, "validation_steps", ()),
                 )
 
-        # Promotion approval gate: for capital-consuming promotions (gauntlet→paper,
-        # paper→live_graduated) we require an operator approval unless auto_approve_promotions
-        # is enabled. Placed AFTER the promotion gates so we only queue approvals
-        # for transitions that would actually succeed otherwise. Unlike dethrone
-        # approvals this does NOT fire for force=True operator overrides.
-        if (
+        # Request approval only after the evidence checks succeed. An
+        # existing decision must be revalidated within the writer lock below.
+        approval_required = (
             _requires_operator_promotion_approval(current_stage, normalized_target)
             and not force
             and not skip_approval_gate
             and not probation_entry
-        ):
-            approval_id, reused = _queue_promotion_approval(
-                conn,
-                strategy_id=strategy_id,
-                current_stage=current_stage,
-                requested_status=normalized_target,
-                actor=actor,
-                reason=reason,
-                evidence=evidence,
-            )
-            action = "Existing promotion approval reused" if reused else "Promotion approval queued"
-            blocked = _record_blocked_transition(
-                (
-                    f"{action} (approval #{approval_id}) before promoting "
-                    f"{strategy_id} from {current_stage} to {normalized_target}"
-                ),
-                "operator_promotion_approval_required",
-            )
-            blocked["approval_id"] = str(approval_id)
-            return blocked
+        )
+
+        paper_admission = (current_stage, normalized_target) == ("gauntlet", "paper")
+        if paper_admission and not approval_required:
+            from forven.policy import prepare_paper_rank
+
+            paper_rank = prepare_paper_rank(conn, strategy_id)
 
         # Gates above deliberately run without a held writer lock because several
         # open their own DB connections. Serialize only the short commit section,
@@ -2107,7 +2244,7 @@ def _transition_stage_impl(
             != str(row["stage_changed_at"] or "")
         )
         if lifecycle_changed:
-            if commit_row and commit_stage == normalized_target:
+            if commit_row and commit_stage == normalized_target and not skip_approval_gate:
                 log.info(
                     "Concurrent transition already completed %s -> %s",
                     strategy_id,
@@ -2138,13 +2275,73 @@ def _transition_stage_impl(
                 "reason_code": "lifecycle_conflict",
             }
 
-        if normalized_target in {"paper", "live_graduated", "deployed"} and not force and any(
-            commit_row[key] != row[key] for key in ("params", "symbol", "timeframe", "type", "runtime_type")
+        if external_promotion and (hold := _agent_promotion_hold()):
+            return hold
+
+        # The last slot can be claimed, or its configured cap reduced, while
+        # the two candidates are being evaluated. Serialize only the final
+        # reservation check with the stage update, never the expensive gates.
+        if check_wip and normalized_target == "gauntlet" and (hold := _wip_hold()):
+            return hold
+
+        if actor == "gauntlet_workflow":
+            from forven.gauntlet.worker import attempt_is_current, current_attempt
+
+            claim = current_attempt()
+            if claim and (
+                not attempt_is_current(conn, claim, strategy_id)
+                or any(commit_row[key] != row[key] for key in ("params", "symbol", "timeframe", "type", "runtime_type"))
+                or (normalized_target == "gauntlet" and commit_row["metrics"] != row["metrics"])
+            ):
+                return {
+                    "strategy_id": strategy_id, "from": current_stage, "to": current_stage,
+                    "blocked_reason": "The Gauntlet attempt or strategy changed. Review current validation.",
+                    "reason_code": "stale_validation",
+                }
+
+        submission = evidence.get("backtest_submission") if isinstance(evidence, dict) else None
+        if actor == "system" and normalized_target == "gauntlet" and submission is not None:
+            from forven.backtest_publication import current_submission
+            from forven.gauntlet.store import latest_workflow_status
+
+            if (
+                not isinstance(submission, dict)
+                or commit_row["metrics"] != row["metrics"]
+                or not current_submission(
+                    conn, dict(commit_row), str(submission.get("result_id") or ""), str(submission.get("job_id") or ""),
+                    workflow_status=latest_workflow_status(strategy_id, conn=conn),
+                )
+            ):
+                return {
+                    "strategy_id": strategy_id, "from": current_stage, "to": current_stage,
+                    "blocked_reason": "The strategy or its evidence changed. Review the latest backtest.",
+                    "reason_code": "stale_validation",
+                }
+
+        reviewed_failure = False
+        if gauntlet_review is not None:
+            if not _reviewed_gauntlet_archive_is_current(conn, strategy_id, gauntlet_review):
+                return {
+                    "strategy_id": strategy_id, "from": current_stage, "to": current_stage,
+                    "blocked_reason": "The Gauntlet step changed while its verdict was being reviewed.",
+                    "reason_code": "stale_validation",
+                }
+            # The workflow's persisted gate failure is direct evidence even if the
+            # strategy row has no fitness score yet. No blanket force is needed.
+            reviewed_failure = actor == "gauntlet_sweep" and gauntlet_review["status"] in {"failed_gate", "failed"}
+
+        if promotion and normalized_target in {"gauntlet", "paper", "live_graduated"} and any(
+            commit_row[key] != row[key] for key in ("params", "symbol", "timeframe", "type", "runtime_type", "metrics")
         ):
             return _record_blocked_transition(
                 "Strategy parameters or execution identity changed during promotion checks; revalidate the current configuration",
                 "stale_validation",
             )
+
+        # Distinct candidates can both pass preflight before either one is
+        # visible as trading. Serialize the final local check with the claim.
+        if check_duplicate and (hold := _duplicate_hold(commit_row)):
+            return hold
 
         if probation_entry:
             from forven.probation import admission_version
@@ -2168,6 +2365,33 @@ def _transition_stage_impl(
             if refusal:
                 return _record_blocked_transition(f"Live admission: {refusal}", "live_admission")
 
+        if approval_required:
+            approval_id, reused = _queue_promotion_approval(
+                conn,
+                strategy_id=strategy_id,
+                current_stage=current_stage,
+                requested_status=normalized_target,
+                actor=actor,
+                reason=reason,
+                evidence=evidence,
+            )
+            if paper_admission:
+                from forven import paper_pool
+
+                # A pending approval holds no slot. The decision will compete
+                # for capacity again against the then-current queue.
+                paper_pool.release_waiter(conn, strategy_id)
+            action = "Existing promotion approval reused" if reused else "Promotion approval queued"
+            blocked = _record_blocked_transition(
+                (
+                    f"{action} (approval #{approval_id}) before promoting "
+                    f"{strategy_id} from {current_stage} to {normalized_target}"
+                ),
+                "operator_promotion_approval_required",
+            )
+            blocked["approval_id"] = str(approval_id)
+            return blocked
+
         execution_validation = None
         if normalized_target == "paper":
             from forven.strategies.execution_contract import capture_confirmation
@@ -2179,6 +2403,36 @@ def _transition_stage_impl(
                     + str(execution_validation.get("reason") or "revalidation required"),
                     "stale_validation",
                 )
+
+            if paper_admission:
+                from forven.policy import recheck_paper_admission
+
+                refusal = recheck_paper_admission(conn, strategy_id, paper_rank)
+                if refusal:
+                    return _record_blocked_transition(
+                        f"Gate failure: {refusal}", "gate_failure", gate_reason_code=refusal.reason_code,
+                    )
+
+            if skip_approval_gate:
+                from forven.gauntlet.engine import finish_approved_paper_gate
+
+                claim = evidence["promotion_approval"]
+                if not _approved_paper_decision(conn, dict(commit_row), claim):
+                    return _record_blocked_transition(
+                        "The reviewed strategy or approval changed. Refresh Approvals and request a new decision.",
+                        "stale_validation",
+                    )
+                if (claim["payload"].get("trigger_actor") == "gauntlet_workflow"
+                        and not finish_approved_paper_gate(conn, dict(commit_row), claim["id"], execution_validation)):
+                    return _record_blocked_transition(
+                        "The Gauntlet workflow or confirmation changed. Review the latest evidence and request a new decision.",
+                        "stale_validation",
+                    )
+
+            if paper_admission:
+                from forven import paper_pool
+
+                paper_pool.release_waiter(conn, strategy_id)
 
         now = datetime.now(timezone.utc).isoformat()
         new_owner = STAGE_TO_AGENT.get(normalized_target)
@@ -2273,7 +2527,7 @@ def _transition_stage_impl(
         # reaped by the 7-day quick_screen stale sweep. An untestable archive is
         # exempt: it records that no fair test was possible, so missing metrics are
         # expected rather than a sign of a ghost container.
-        if normalized_target == "archived" and not force and untestable_reason is None:
+        if normalized_target == "archived" and not force and untestable_reason is None and not reviewed_failure:
             can_archive, error_msg = verify_fitness_before_archive(strategy_id)
             if not can_archive:
                 return _record_blocked_transition(
@@ -2334,11 +2588,25 @@ def _transition_stage_impl(
             and normalized_target == "quick_screen"
         )
 
+        # An engine upgrade can only revive the same failed workflow that
+        # was checked. Cancellation, a newer verdict or an in-flight step
+        # during the probes must prevent both the reset and the stage change.
+        if actor == "engine_rebaseline":
+            from forven.gauntlet.engine import _reset_stale_workflow
+
+            workflow_id = str((evidence or {}).get("workflow_id") or "")
+            if (current_stage != "archived" or normalized_target != "quick_screen" or not workflow_id
+                    or not _reset_stale_workflow(conn, strategy_id, workflow_id, "archived", "revived")):
+                return {
+                    "strategy_id": strategy_id, "from": current_stage, "to": current_stage,
+                    "blocked_reason": "Workflow changed during engine revalidation.",
+                    "reason_code": "stale_validation",
+                }
+
         # Deferred from the top of the function: record the container transition
         # only now that every gate/guardrail/approval check has passed and the
-        # transition is actually happening. This is the first write on `conn`,
-        # so the WAL writer lock is acquired late — after evaluate_promotion() has
-        # finished its own (separate-connection) writes — avoiding self-deadlock.
+        # transition is actually happening. Engine revalidation may have
+        # reset the workflow already within this same transaction.
         log_pipeline_container_transition(
             container_id=strategy_id,
             strategy_id=strategy_id,
@@ -2381,14 +2649,10 @@ def _transition_stage_impl(
         if normalized_target == "live_graduated" and current_stage not in {"live_graduated", "deployed"}:
             from forven.probation import record_admission
 
-            if probation_entry:
-                record_admission(
-                    conn, strategy_id, actor=actor, entered_at=now, probation=True,
-                    size=start_size, bypassed=probation_context["bypassed"],
-                )
-            elif force and actor.lower() in {"api", "manual", "user", "ui"}:
-                record_admission(conn, strategy_id, actor=actor, entered_at=now, probation=False,
-                                 size=100.0, bypassed=["probation"])
+            record_admission(
+                conn, strategy_id, actor=actor, entered_at=now, probation=True,
+                size=start_size, bypassed=[],
+            )
 
         # The strategy actually left its operator-owned stage — any deny
         # cooldown belongs to the stay that just ended. Uses the held conn
@@ -2422,6 +2686,7 @@ def _transition_stage_impl(
                         ),
                         "force": force_transition,
                         "execution_validation": execution_validation,
+                        **deferral,
                     }
                 ),
                 now,
@@ -2820,6 +3085,7 @@ def _transition_stage_impl(
         "display_id": new_display,
         "owner": new_owner,
         "post_mortem_task": post_mortem_task_display_id,
+        **deferral,
     }
 
 
@@ -3577,7 +3843,13 @@ def assign_task_direct(
     source: str = "system",
 ) -> int:
     """Insert task container and optionally gate with approval."""
-    needs_approval = task_type in _approval_required_task_types()
+    # Check the same canonical type that the worker receives. In particular,
+    # whitespace around a required type cannot grant direct queue access.
+    task_type = str(task_type or "").strip()
+    kind = task_type.lower()
+    needs_approval = kind in _approval_required_task_types()
+    if needs_approval:
+        task_type = kind
     approval_payload: dict | None = None
     display_id = ""
     task_id = 0
@@ -3602,7 +3874,7 @@ def assign_task_direct(
             priority=priority,
             source=source,
         )
-        if terminal_stage and str(task_type or "").strip().lower() != "post_mortem":
+        if terminal_stage and kind != "post_mortem":
             conn.execute(
                 """UPDATE agent_tasks
                    SET status = 'cancelled',
@@ -3621,7 +3893,8 @@ def assign_task_direct(
                 resolved_strategy_id,
                 terminal_stage,
             )
-        elif str(task_type or "").strip().lower() not in ("post_mortem", "manual"):
+            return task_id
+        if kind not in ("post_mortem", "manual"):
             dethrone_block = _dethrone_protected_task_block(
                 conn, resolved_strategy_id, title, description
             )
@@ -3639,6 +3912,7 @@ def assign_task_direct(
                     ),
                 )
                 log.info("Cancelled task %s: %s", display_id, dethrone_block)
+                return task_id
 
         if needs_approval:
             conn.execute(
@@ -4034,13 +4308,20 @@ def create_strategy(
     }
 
 
-def update_strategy_params(strategy_id: str, params: dict, *, actor: str = "system"):
+def update_strategy_params(
+    strategy_id: str, params: dict, *, actor: str = "system",
+    before_update: Callable[[sqlite3.Connection], None] | None = None,
+    apply_pin: Callable[[sqlite3.Connection], None] | None = None,
+) -> dict | None:
     """Update strategy parameters.
 
     Paper/live ("operator-owned") strategies have their stored default params
     FROZEN against automated/background writes — only an explicit user actor may
     change them (see params_write_blocked). A blocked write is a no-op that
-    returns {"locked": True} rather than raising.
+    returns {"locked": True} rather than raising. An optional before_update
+    guard runs under the writer lock, immediately before the write. The
+    apply_pin callback runs after the write but before commit. Failure in
+    either rolls back the defaults and any accompanying receipt together.
     """
     with get_db() as conn:
         row = conn.execute(
@@ -4064,8 +4345,14 @@ def update_strategy_params(strategy_id: str, params: dict, *, actor: str = "syst
         raise ValueError(certification_error)
 
     canonical_params = dict(certification.canonical_params)
+    sane, sane_reason = _check_param_sanity(canonical_params)
+    if not sane:
+        return {"error": f"Param sanity check failed: {sane_reason}"}
     now = datetime.now(timezone.utc).isoformat()
     with get_db() as conn:
+        if before_update is not None:
+            conn.execute("BEGIN IMMEDIATE")
+            before_update(conn)
         if str(actor or "").strip().lower() in _USER_ACTORS:
             updated = conn.execute(
                 "UPDATE strategies SET params = ?, updated_at = ? WHERE id = ?",
@@ -4097,13 +4384,12 @@ def update_strategy_params(strategy_id: str, params: dict, *, actor: str = "syst
                 actor,
             )
             return {"locked": True, "strategy_id": strategy_id, "stage": locked_stage}
+        if apply_pin is not None:
+            apply_pin(conn)
     log.info("Updated params for strategy: %s", strategy_id)
     log_activity("info", "brain", f"Updated strategy params: {strategy_id}")
 
-    # Param sanity check — catch degenerate combinations before wasting a backtest slot
-    sane, sane_reason = _check_param_sanity(canonical_params)
-    if not sane:
-        return {"error": f"Param sanity check failed: {sane_reason}"}
+    return None
 
 
 def promote_strategy(strategy_id: str, new_status: str) -> tuple[bool, str]:
@@ -4501,6 +4787,7 @@ def archive_untestable(
     detail: str,
     actor: str,
     force: bool = False,
+    gauntlet_review: dict | None = None,
 ) -> dict[str, str | None]:
     """Move a strategy that could not be fairly tested into the graveyard.
 
@@ -4515,5 +4802,8 @@ def archive_untestable(
         reason=f"Untestable ({code}): {detail}"[:500],
         actor=actor,
         force=force,
-        evidence={"merit": False, "reason_code": f"untestable:{code}", "status_reason": status_reason},
+        evidence={
+            "merit": False, "reason_code": f"untestable:{code}", "status_reason": status_reason,
+            **({"gauntlet_review": gauntlet_review} if gauntlet_review is not None else {}),
+        },
     )

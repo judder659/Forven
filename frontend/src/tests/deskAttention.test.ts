@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/svelte';
 import DeskAttention from '../lib/components/trading/desk/DeskAttention.svelte';
 import type { AttentionItem } from '../lib/utils/tradingDesk/attention';
@@ -74,5 +74,33 @@ describe('DeskAttention dismiss', () => {
 		const worse = items.map((item) => (item.id === 'c' ? { ...item, severity: 'caution' as const } : item));
 		render(DeskAttention, { props: { mode: 'paper', items: worse } });
 		expect(screen.getByText('S3: too early to judge')).toBeTruthy();
+	});
+});
+
+describe('DeskAttention revalidation', () => {
+	beforeEach(() => window.localStorage.clear());
+	afterEach(() => cleanup());
+
+	it('keeps hundreds of strategies searchable and opens the chosen Why tab without dismissing the queue', async () => {
+		const affected = Array.from({ length: 637 }, (_, i) => ({ strategyId: `S${1000 + i}`, label: i === 636 ? 'XRP slow · 4h' : 'BTC · 1h' }));
+		const group: AttentionItem = { id: 'engine-change', severity: 'caution', title: '637 strategies', body: 'Engine changed', affected };
+		const show = vi.fn();
+		const { rerender } = render(DeskAttention, { props: { mode: 'paper', items: [group] }, events: { show } });
+		expect(screen.queryByTestId('desk-attention-dismiss')).toBeNull();
+		const review = screen.getByRole('button', { name: 'Review strategies' });
+		expect(review.getAttribute('aria-expanded')).toBe('false');
+		await fireEvent.click(review);
+		expect(screen.getAllByTestId('desk-engine-review')).toHaveLength(8);
+		await fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
+		expect(screen.getAllByTestId('desk-engine-review')[0].textContent).toContain('S1008');
+		const search = screen.getByRole('searchbox', { name: 'Search affected strategies' });
+		await fireEvent.input(search, { target: { value: 'xrp' } });
+		const chosen = screen.getByTestId('desk-engine-review');
+		expect(chosen.textContent).toContain('S1636');
+		await fireEvent.click(chosen);
+		expect(show.mock.calls[0][0].detail).toEqual({ strategyId: 'S1636', tab: 'why' });
+		expect(window.localStorage.getItem('forven.paper.attentionDismissed')).toBeNull();
+		await rerender({ mode: 'paper', items: [] });
+		expect(screen.queryByText('637 strategies')).toBeNull();
 	});
 });

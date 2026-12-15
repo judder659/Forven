@@ -21,6 +21,8 @@ Design notes:
 from __future__ import annotations
 
 import importlib.metadata as _md
+from importlib.util import find_spec
+from types import ModuleType
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -106,9 +108,29 @@ def _installed_version(name: str) -> str | None:
         return None
 
 
+_JSON_WARNING = "orjson detected. Create a clean Forven environment before starting. Keep your data profile."
+
+
+def _json_present() -> bool:
+    # The old dependency can survive an in-place pip upgrade. Never import it to check.
+    return "orjson" in sys.modules or find_spec("orjson") is not None
+
+
+def load_ccxt() -> ModuleType:
+    """Also protect direct CLI and worker entry points outside the launchers."""
+    if _json_present():
+        raise RuntimeError(_JSON_WARNING)
+    import ccxt
+
+    return ccxt
+
+
 def check_dependencies() -> list[str]:
     """Return one message per missing/incompatible declared dependency ([] == ok)."""
-    return _problems(_declared_requirements(), _installed_version)
+    problems = _problems(_declared_requirements(), _installed_version)
+    if _installed_version("orjson") is not None or _json_present():
+        problems.append(_JSON_WARNING)
+    return problems
 
 
 def main(argv: list[str] | None = None) -> int:

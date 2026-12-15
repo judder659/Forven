@@ -1,0 +1,701 @@
+"""Bounded repair queue for an engine-only change to an admitted paper book.
+
+A normal Gauntlet may optimize or move a strategy. The paper book is frozen:
+only a private replay of its accepted configuration can renew paper entries.
+The original promotion and all live, probation and holdout evidence stay intact.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable
+from contextlib import AbstractContextManager
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+import sqlite3
+from datetime import datetime, timedelta, timezone
+from typing import Any, Literal, get_args
+
+import psutil
+
+from forven.backtest_publication import strategy_snapshot
+from forven.engine_provenance import BACKTEST_ENGINE_VERSION
+from forven.gauntlet.worker import owner_is_alive, process_owner, spare_slot
+from forven.strategies.execution_contract import contract_error
+from forven.transition_evidence import (
+    VALIDATION_PENDING_STATUSES, VISIBLE_BASELINE_SQL, VISIBLE_EVIDENCE_SQL,
+    evidence_timestamp, is_nonresult_validation_row, result_object, validation_artifacts, validation_job_status,
+    validation_placeholder_current,
+)
+
+log = logging.getLogger(__name__)
+PaperRevalidationStatus = Literal["queued", "running", "retry", "held", "passed"]
+_STATES = get_args(PaperRevalidationStatus)
+_PAPER = ("paper", "paper_trading")
+_ACTOR = "paper_engine_revalidation"
+_CODES = {
+    "queued": ("The engine changed after paper admission.", "Wait for the local evidence check."),
+    "running": ("Checking the original paper configuration on this engine.", "Keep Forven running."),
+    "open_position": ("A position is still open.", "The check will start after it closes. Exits stay available."),
+    "validation_pending": ("Another validation is still running.", "Wait for the current run to finish."),
+    "prior_live": ("This paper book followed a live demotion.", "Review the prior live baseline and validate a new paper configuration."),
+    "operator_review": ("This strategy needs an operator decision.", "Review Approvals and the strategy's evidence."),
+    "strategy_changed": ("The strategy or execution settings changed.", "Review the differences and run Gauntlet again."),
+    "missing_history": ("The original confirmation or its history is unavailable.", "Restore the confirmation or rerun Gauntlet."),
+    "missing_data": ("The local market history cannot support this check.", "Check data coverage before rerunning Gauntlet."),
+    "policy_changed": ("The admission policy changed during validation.", "The next check will use the latest thresholds."),
+    "holdout_review": ("The held-back test requires review.", "Review the original test in the strategy's evidence."),
+    "engine_changed": ("The previous result has no compatible execution contract.", "Run Gauntlet on the current settings."),
+    "confirmation": ("The new confirmation did not meet the paper requirements.", "Review the strategy and rerun Gauntlet."),
+    "robustness": ("Current robustness evidence does not clear the paper gate.", "Review the tests in Gauntlet."),
+    "intervals": ("The required intervals do not have current evidence.", "Check the timeframes and their data coverage."),
+    "source": ("The market data source needs verification.", "Review the data source and coverage."),
+    "insufficient_confidence": ("Current selection-bias evidence does not clear the paper gate.", "Review Deflated Sharpe."),
+    "runtime": ("The isolated check could not finish.", "Check Diagnostics and available resources."),
+    "passed": ("Current paper checks passed for the unchanged strategy.", "Normal paper entry checks apply."),
+}
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS paper_engine_revalidation (
+    strategy_id TEXT NOT NULL REFERENCES strategies(id) ON DELETE CASCADE ON UPDATE CASCADE,
+    engine_version INTEGER NOT NULL,
+    admission_id INTEGER NOT NULL,
+    stage_changed_at TEXT,
+    status TEXT NOT NULL,
+    reason_code TEXT NOT NULL,
+    replay_revision INTEGER NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at TEXT,
+    queued_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    result_id TEXT,
+    lease TEXT,
+    owner_json TEXT,
+    PRIMARY KEY (strategy_id, engine_version)
+)
+"""
+_ACTIVE = """
+FROM paper_engine_revalidation q JOIN strategies s ON s.id=q.strategy_id
+WHERE q.engine_version=:engine AND s.stage IN ('paper','paper_trading')
+  AND s.stage_changed_at IS q.stage_changed_at
+"""
+_ORDER = """ ORDER BY CASE q.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1
+                          WHEN 'retry' THEN 2 WHEN 'held' THEN 3 ELSE 4 END,
+                      q.queued_at, q.admission_id, q.strategy_id"""
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _exists(conn: sqlite3.Connection) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='paper_engine_revalidation'"
+    ).fetchone() is not None
+
+
+def _item(row: sqlite3.Row) -> dict[str, Any]:
+    code = row["reason_code"] if row["reason_code"] in _CODES else "runtime"
+    message, action = _CODES[code]
+    return {
+        **{key: row[key] for key in ("strategy_id", "status", "attempts", "next_attempt_at", "updated_at", "result_id")},
+        "reason_code": code, "message": message, "action": action,
+    }
+
+
+def state_by_strategy(
+    conn: sqlite3.Connection, strategy_id: str | None = None,
+) -> dict[str, dict[str, Any]]:
+    """One projection per desk read. A read alone never initializes a queue."""
+    if not _exists(conn):
+        return {}
+    where = " AND q.strategy_id=:sid" if strategy_id is not None else ""
+    rows = conn.execute(
+        "SELECT q.* " + _ACTIVE + where, {"engine": BACKTEST_ENGINE_VERSION, "sid": strategy_id},
+    )
+    return {row["strategy_id"]: _item(row) for row in rows}
+
+
+def overview(
+    conn: sqlite3.Connection, limit: int = 50, offset: int = 0, status: PaperRevalidationStatus | None = None,
+) -> dict[str, Any]:
+    args = {"engine": BACKTEST_ENGINE_VERSION, "limit": min(250, max(1, limit)), "offset": max(0, offset),
+            "status": status}
+    counts = dict.fromkeys(_STATES, 0)
+    items = []
+    if _exists(conn):
+        if not conn.in_transaction:
+            conn.execute("BEGIN")
+        for row in conn.execute("SELECT q.status, COUNT(*) n " + _ACTIVE + " GROUP BY q.status", args):
+            counts[row["status"]] = row["n"]
+        where = " AND q.status=:status" if status else ""
+        rows = conn.execute("SELECT q.* " + _ACTIVE + where + _ORDER + " LIMIT :limit OFFSET :offset", args)
+        items = [_item(row) for row in rows]
+    total = sum(counts.values())
+    return {"engine_version": BACKTEST_ENGINE_VERSION, "counts": counts, "total": total,
+            "filtered_total": counts[status] if status else total, "items": items}
+
+
+def _recover_warmup_holds(conn: sqlite3.Connection) -> int:
+    """Retry pre-fix whole-window holds once, including after an interrupted upgrade."""
+    if not any(row["name"] == "replay_revision" for row in conn.execute("PRAGMA table_info(paper_engine_revalidation)")):
+        conn.execute("ALTER TABLE paper_engine_revalidation ADD COLUMN replay_revision INTEGER NOT NULL DEFAULT 0")
+    # Read the historical records outside the writer lock. Recheck ownership
+    # on update and leave all other holds, leases and successful proofs alone.
+    candidates = conn.execute(
+        f"""SELECT q.strategy_id, q.admission_id, q.stage_changed_at, br.start_date, br.metrics_json
+            FROM paper_engine_revalidation q
+            JOIN strategies s ON s.id=q.strategy_id AND s.stage_changed_at IS q.stage_changed_at
+            JOIN strategy_events e ON e.id=q.admission_id AND e.strategy_id=s.id
+            JOIN backtest_results br ON br.strategy_id=s.id AND br.result_id=CASE WHEN json_valid(e.details_json)
+                THEN json_extract(e.details_json,'$.execution_validation.result_id') END
+            WHERE q.engine_version=? AND q.replay_revision=0 AND q.status='held' AND q.reason_code='missing_history'
+              AND s.stage IN ('paper','paper_trading') AND {VISIBLE_BASELINE_SQL}
+              AND CASE WHEN json_valid(br.config_json) THEN json_type(br.config_json,'$.whole_window')='true' END""",
+        (BACKTEST_ENGINE_VERSION,),
+    )
+    # Legacy regime profit factors can contain Infinity, which SQLite rejects
+    # as JSON. Use the replay reader and inspect only the empty warmup leg.
+    rows = []
+    for candidate in candidates:
+        ins = (result_object(candidate["metrics_json"]) or {}).get("in_sample")
+        if (isinstance(ins, dict) and ins.get("total_trades") == 0 and candidate["start_date"]
+                and ins.get("start_date") == candidate["start_date"] and ins.get("end_date")):
+            rows.append((candidate["strategy_id"], candidate["admission_id"], candidate["stage_changed_at"]))
+    recovered = 0
+    for i in range(0, len(rows), 64):
+        now = _now().isoformat()
+        conn.execute("BEGIN IMMEDIATE")
+        result = conn.executemany(
+            """UPDATE paper_engine_revalidation SET status='queued', reason_code='queued',
+                      replay_revision=1, queued_at=?, updated_at=?, attempts=0
+               WHERE strategy_id=? AND engine_version=? AND admission_id=? AND stage_changed_at IS ?
+                 AND replay_revision=0 AND status='held' AND reason_code='missing_history'""",
+            [(now, now, sid, BACKTEST_ENGINE_VERSION, admission, changed)
+             for sid, admission, changed in rows[i:i + 64]],
+        )
+        recovered += result.rowcount
+        conn.commit()
+    return recovered
+
+
+def discover(conn: sqlite3.Connection) -> int:
+    """Enqueue the last actual admission only. A new paper stint supersedes an old one."""
+    conn.execute(_SCHEMA)
+    inserted = _recover_warmup_holds(conn)
+    rows = conn.execute(
+        """SELECT s.id, s.stage_changed_at, e.id AS admission_id,
+                  e.from_state IN ('live','live_graduated','deployed') AS demoted
+           FROM strategies s JOIN strategy_events e ON e.id=(
+               SELECT id FROM strategy_events WHERE strategy_id=s.id AND to_state='paper'
+               AND from_state<>to_state ORDER BY id DESC LIMIT 1)
+           LEFT JOIN paper_engine_revalidation q ON q.strategy_id=s.id AND q.engine_version=:engine
+           WHERE s.stage IN ('paper','paper_trading')
+             AND (q.admission_id IS NOT e.id OR q.stage_changed_at IS NOT s.stage_changed_at)
+             AND (e.from_state IN ('live','live_graduated','deployed') OR CASE WHEN json_valid(e.details_json) THEN
+              json_type(e.details_json,'$.execution_validation.verified')='true' AND
+              json_type(e.details_json,'$.execution_validation.contract.engine_version')='integer' AND
+              json_extract(e.details_json,'$.execution_validation.contract.engine_version')<>:engine END)
+           ORDER BY e.id, s.id""", {"engine": BACKTEST_ENGINE_VERSION},
+    ).fetchall()
+    for i in range(0, len(rows), 64):
+        now = _now().isoformat()
+        conn.execute("BEGIN IMMEDIATE")
+        result = conn.executemany(
+            """INSERT INTO paper_engine_revalidation
+               (strategy_id, engine_version, admission_id, stage_changed_at, status, reason_code, queued_at, updated_at)
+               SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE EXISTS (
+                 SELECT 1 FROM strategies WHERE id=? AND stage IN ('paper','paper_trading')
+                   AND stage_changed_at IS ?)
+               ON CONFLICT(strategy_id,engine_version) DO UPDATE SET
+                 admission_id=excluded.admission_id, stage_changed_at=excluded.stage_changed_at,
+                 status=excluded.status, reason_code=excluded.reason_code, attempts=0, next_attempt_at=NULL,
+                 queued_at=excluded.queued_at, updated_at=excluded.updated_at,
+                 lease=NULL, owner_json=NULL, result_id=NULL
+               WHERE excluded.admission_id > paper_engine_revalidation.admission_id""",
+            [(r["id"], BACKTEST_ENGINE_VERSION, r["admission_id"], r["stage_changed_at"],
+              "held" if r["demoted"] else "queued", "prior_live" if r["demoted"] else "queued", now, now,
+              r["id"], r["stage_changed_at"]) for r in rows[i:i + 64]],
+        )
+        inserted += result.rowcount
+        conn.commit()
+    return inserted
+
+
+_DB = Callable[[], AbstractContextManager[sqlite3.Connection]]
+_Key = Callable[[str, str], str]
+_Required = Callable[[dict | None], set[str]]
+_BUDGET = 900
+_MAX_FAILURES = 3
+_PASS_LOCK = threading.Lock()
+_POLICY_KEYS = ("forven:settings", "forven:pipeline_thresholds", "forven:pipeline:settings")
+_RESEARCH_KEYS = {
+    "backtest_duration_days", "default_leverage", "backtest_initial_capital", "data_engine",
+    "backtest_fee_bps", "backtest_slippage_bps", "backtest_include_funding",
+    "backtest_data_venue", "backtest_stage_durations", "data_engine_settings",
+}
+_TESTS = {"walk_forward", "monte_carlo", "param_jitter", "cost_stress", "regime_split"}
+
+
+def _reschedule(conn: sqlite3.Connection, claim: dict, code: str, result_id: str | None = None) -> None:
+    now = _now()
+    waiting = code in {"open_position", "policy_changed", "validation_pending"}
+    failures = max(0, claim["attempts"] - int(waiting))
+    status = "passed" if code == "passed" else "held"
+    due = None
+    if waiting or (code == "runtime" and failures < _MAX_FAILURES):
+        status = "retry"
+        minutes = 5 if code == "open_position" else 2 ** min(failures, 5)
+        due = (now + timedelta(minutes=minutes)).isoformat()
+    conn.execute(
+        """UPDATE paper_engine_revalidation SET status=?,reason_code=?,next_attempt_at=?,
+                  updated_at=?,attempts=?,result_id=?,lease=NULL,owner_json=NULL
+           WHERE strategy_id=? AND engine_version=? AND status='running' AND lease=?""",
+        (status, code, due, now.isoformat(), failures, result_id,
+         claim["strategy_id"], BACKTEST_ENGINE_VERSION, claim["lease"]),
+    )
+
+
+def _position_open(conn: sqlite3.Connection, sid: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM trades WHERE status='OPEN' AND (strategy_id=? OR strategy=?) LIMIT 1", (sid, sid),
+    ).fetchone() is not None
+
+
+def claim_next(conn: sqlite3.Connection, *, pass_id: str | None = None) -> dict | None:
+    """Only two workers from the same locked pass may share a profile."""
+    engine = BACKTEST_ENGINE_VERSION
+    now = _now().isoformat()
+    owner: dict[str, Any] = dict(process_owner())
+    if pass_id:
+        owner["pass_id"] = pass_id
+    peers = 0
+    conn.execute("BEGIN IMMEDIATE")
+    for row in conn.execute(
+        "SELECT * FROM paper_engine_revalidation WHERE status='running' AND engine_version=?", (engine,),
+    ).fetchall():
+        previous = result_object(row["owner_json"]) or {}
+        # _PASS_LOCK spans both workers through publication. Only a prior
+        # local pass can be abandoned after a failed write, never our peer.
+        local = bool(pass_id) and previous.get("owner_pid") == owner["owner_pid"]
+        if local and previous.get("pass_id") == pass_id:
+            peers += 1
+            if peers == 2:
+                conn.rollback()
+                return None
+            continue
+        if not local and owner_is_alive(previous, max_age=_BUDGET + 60):
+            conn.rollback()
+            return None
+        _reschedule(conn, dict(row), "open_position" if _position_open(conn, row["strategy_id"]) else "runtime")
+    chosen = conn.execute(
+        "SELECT q.* " + _ACTIVE + """
+        AND (q.status='queued' OR (q.status='retry' AND q.next_attempt_at<=:now))
+        ORDER BY COALESCE(q.next_attempt_at,q.queued_at),q.admission_id,q.strategy_id LIMIT 1""",
+        {"now": now, "engine": engine},
+    ).fetchone()
+    if not chosen:
+        conn.commit()
+        return None
+    lease = uuid4().hex
+    conn.execute(
+        """UPDATE paper_engine_revalidation SET status='running', reason_code='running',
+              next_attempt_at=NULL, attempts=attempts+1, updated_at=?, lease=?, owner_json=?, replay_revision=1
+           WHERE strategy_id=? AND engine_version=?""",
+        (now, lease, json.dumps(owner), chosen["strategy_id"], engine),
+    )
+    conn.commit()
+    return {**dict(chosen), "attempts": chosen["attempts"] + 1, "lease": lease}
+
+
+def _policy(conn: sqlite3.Connection, key: str) -> dict:
+    """Never copy the profile or its provider credentials into a replay."""
+    policy = {}
+    for raw in conn.execute("SELECT key,value FROM kv WHERE key IN (?,?,?,?)", (*_POLICY_KEYS, key)):
+        value = result_object(raw["value"])
+        if value is None:
+            raise ValueError("Malformed policy")
+        if raw["key"] == "forven:settings":
+            research = value.get("research_settings") or {}
+            value = {k: v for k, v in value.items() if k in _RESEARCH_KEYS}
+            value["research_settings"] = {
+                k: v for k, v in research.items() if k in {"research_holdout", "data_engine", "data_quality"}
+            }
+        policy[raw["key"]] = value
+    return policy
+
+
+def _post_admission_cleanup(
+    conn: sqlite3.Connection, workflow: sqlite3.Row, validation: dict,
+) -> bool:
+    """Distinguish the scheduler retiring a finished handoff from cancelling research.
+
+    Some historical approvals moved the strategy to paper before the workflow
+    recorded its last step. The ownership sweep then cancelled that workflow.
+    Never reopen it, and never treat a manually cancelled run as an admission.
+    """
+    if workflow["status"] != "cancelled":
+        return False
+    details = result_object(workflow["error_json"]) or {}
+    expected = "strategy reached operator-owned stage (paper/live); gauntlet workflow cancelled"
+    cancelled = evidence_timestamp(workflow["cancelled_at"])
+    if (not cancelled or details.get("actor") != "gauntlet_sweep"
+            or str(details.get("reason") or "").rstrip(".") != expected):
+        return False
+    audit = conn.execute(
+        """SELECT e.created_at,e.payload_json FROM gauntlet_events e
+           JOIN gauntlet_steps st ON st.workflow_id=e.workflow_id
+           WHERE e.workflow_id=? AND e.event_type='workflow_cancelled'
+             AND st.step_key='confirmation_backtest' AND st.status='passed' AND st.result_id=?
+           ORDER BY e.id DESC LIMIT 1""",
+        (workflow["id"], validation["result_id"]),
+    ).fetchone()
+    if (not audit or evidence_timestamp(audit["created_at"]) != cancelled
+            or result_object(audit["payload_json"]) != details):
+        return False
+    # A later return to paper may repeat the same approved confirmation. Require
+    # the original authorization to predate the cleanup as well as today's book.
+    for event in conn.execute(
+        """SELECT details_json,created_at FROM strategy_events
+           WHERE strategy_id=? AND to_state='paper' AND from_state<>to_state ORDER BY id DESC""",
+        (workflow["strategy_id"],),
+    ):
+        when = evidence_timestamp(event["created_at"])
+        if when is None or when > cancelled:
+            continue
+        accepted = (result_object(event["details_json"]) or {}).get("execution_validation")
+        if (isinstance(accepted, dict) and accepted.get("verified") is True
+                and accepted.get("result_id") == validation["result_id"]
+                and accepted.get("contract") == validation["contract"]):
+            return True
+    return False
+
+
+def _inputs(conn: sqlite3.Connection, claim: dict, divergence_key: _Key) -> tuple[dict, str | None]:
+    """A read-only preflight, repeated in the compare-and-append transaction."""
+    sid = claim["strategy_id"]
+    row = conn.execute(
+        """SELECT s.*, e.id AS admission, e.details_json, e.created_at AS admitted_at
+           FROM strategies s JOIN strategy_events e ON e.id=(
+               SELECT id FROM strategy_events WHERE strategy_id=s.id AND to_state='paper'
+                AND from_state<>to_state ORDER BY id DESC LIMIT 1)
+           WHERE s.id=? AND s.stage IN ('paper','paper_trading') AND s.stage_changed_at IS ?""",
+        (sid, claim["stage_changed_at"]),
+    ).fetchone()
+    if (not row or row["admission"] != claim["admission_id"]
+            or str(row["status"] or "").strip().lower() not in _PAPER):
+        return {}, "strategy_changed"
+    if _position_open(conn, sid):
+        return {}, "open_position"
+    if conn.execute(
+        """SELECT 1 FROM approvals WHERE target_type='strategy' AND target_id=?
+                  AND status IN ('pending','pending_approval','running')
+           UNION ALL SELECT 1 FROM strategy_probation WHERE strategy_id=? AND state<>'demoted'
+           LIMIT 1""", (sid, sid),
+    ).fetchone():
+        return {}, "operator_review"
+    validation = (result_object(row["details_json"]) or {}).get("execution_validation") or {}
+    old = validation.get("contract") or {}
+    previous = old.get("engine_version")
+    if (validation.get("verified") is not True or type(previous) is not int
+            or not 0 < previous < BACKTEST_ENGINE_VERSION):
+        return {}, "engine_changed"
+    original = conn.execute(
+        f"""SELECT br.result_id, br.config_json, br.metrics_json, br.start_date, br.end_date
+            FROM backtest_results br WHERE br.result_id=? AND br.strategy_id=?
+              AND {VISIBLE_BASELINE_SQL}""", (validation.get("result_id"), sid),
+    ).fetchone()
+    if not original or not original["start_date"] or not original["end_date"]:
+        return {}, "missing_history"
+    cfg, metrics = result_object(original["config_json"]), result_object(original["metrics_json"])
+    if (not metrics or not cfg or is_nonresult_validation_row(metrics, cfg)
+            or cfg.get("execution_contract") != old or cfg.get("engine_version", previous) != previous):
+        return {}, "missing_history"
+    key = divergence_key(row["symbol"], row["timeframe"])
+    try:
+        policy = _policy(conn, key)
+    except (ValueError, AttributeError):
+        return {}, "operator_review"
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gauntlet_workflows'").fetchone():
+        workflow = conn.execute(
+            "SELECT id,strategy_id,status,error_json,cancelled_at FROM gauntlet_workflows "
+            "WHERE strategy_id=? ORDER BY definition_version DESC LIMIT 1",
+            (sid,),
+        ).fetchone()
+        if workflow and workflow["status"] != "passed" and not _post_admission_cleanup(conn, workflow, validation):
+            if workflow["status"] in {"failed_gate", "cancelled", "blocked_operator"}:
+                return {}, "operator_review"
+            return {}, "validation_pending"
+    for artifact, job in validation_artifacts(conn, sid, None, summary_only=True):
+        if (validation_job_status(result_object(artifact["metrics_json"]), job) in VALIDATION_PENDING_STATUSES
+                and validation_placeholder_current(artifact["created_at"], policy.get("forven:pipeline_thresholds"))):
+            return {}, "validation_pending"
+    # Read only the selected artifact and the latest optimizer/holdout identities.
+    # All expensive reads and computation happen after the transaction closes.
+    latest = conn.execute(
+        """SELECT result_type, MAX(rowid) AS rid, COUNT(*) AS n FROM backtest_results
+           WHERE strategy_id=? AND result_type IN ('optimization','holdout')
+             AND NULLIF(TRIM(deleted_at),'') IS NULL GROUP BY result_type ORDER BY result_type""", (sid,),
+    ).fetchall()
+    out = metrics.get("out_of_sample") or metrics
+    ins = metrics.get("in_sample") or {}
+    if not isinstance(out, dict) or not isinstance(ins, dict):
+        return {}, "missing_history"
+    if cfg.get("whole_window") is True:
+        dated = ins.get("start_date") is not None or ins.get("end_date") is not None
+        if ins.get("total_trades", None if dated else 0) != 0:
+            return {}, "missing_history"
+    return {
+        "strategy_id": sid, "admission_id": claim["admission_id"], "snapshot": strategy_snapshot(dict(row)),
+        "admitted_at": row["admitted_at"],
+        "implementation": _fingerprint({k: row[k] for k in ("source", "source_ref", "sandbox_only", "compatible_regimes")}),
+        "oos_start": out.get("start_date"), "oos_end": out.get("end_date"),
+        "is_start": ins.get("start_date"), "is_end": ins.get("end_date"),
+        "result_id": original["result_id"], "contract": old, "policy": policy,
+        "historical": [tuple(r) for r in latest], "start": original["start_date"], "end": original["end_date"],
+        "as_of": cfg.get("as_of"), "whole_window": cfg.get("whole_window") is True,
+    }, None
+
+
+def _fingerprint(inputs: dict) -> str:
+    return hashlib.sha256(json.dumps(inputs, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def _result_stamp(row: sqlite3.Row) -> str:
+    return _fingerprint({name: row[name] for name in (
+        "result_id", "strategy_id", "symbol", "timeframe", "result_type",
+        "metrics_json", "config_json", "start_date", "end_date", "created_at",
+    )})
+
+
+def _reused_current(conn: sqlite3.Connection, sid: str, proof: dict) -> bool:
+    stamps = proof.get("reused", {})
+    if not stamps:
+        return True
+    if not isinstance(stamps, dict) or len(stamps) > 6:
+        return False
+    rows = conn.execute(
+        f"""SELECT br.* FROM backtest_results br WHERE br.strategy_id=? AND {VISIBLE_EVIDENCE_SQL}
+            AND br.result_id IN ({','.join('?' for _ in stamps)})""", (sid, *stamps),
+    )
+    return {r["result_id"]: _result_stamp(r) for r in rows} == stamps
+
+
+def _verified(inputs: dict, proof: dict, required_tests: _Required) -> bool:
+    required = proof.get("required")
+    tests = proof.get("tests")
+    contract = proof.get("contract")
+    return (
+        proof.get("admitted") is True and proof.get("fingerprint") == _fingerprint(inputs)
+        and isinstance(proof.get("result_id"), str) and 0 < len(proof["result_id"]) <= 128
+        and proof["result_id"] != inputs["result_id"]
+        and isinstance(contract, dict) and contract == {**inputs["contract"], "engine_version": BACKTEST_ENGINE_VERSION}
+        and isinstance(required, list) and bool(required) and set(required) <= _TESTS
+        and set(required) == required_tests(inputs["policy"].get("forven:pipeline_thresholds"))
+        and isinstance(tests, dict) and set(required) <= tests.keys() <= _TESTS
+        and all(isinstance(test, dict) and test.get("engine_version") == BACKTEST_ENGINE_VERSION
+                and test.get("measured") is True for test in tests.values())
+    )
+
+
+def finish(
+    conn: sqlite3.Connection, claim: dict, inputs: dict, proof: dict, divergence_key: _Key, required_tests: _Required,
+) -> str:
+    """Late or superseded replay cannot change stage, allocation, pins, or live evidence."""
+    sid = claim["strategy_id"]
+    code = proof.get("reason_code")
+    code = code if code in _CODES and code not in {"queued", "running"} else "runtime"
+    if code == "passed":
+        if not inputs or not _verified(inputs, proof, required_tests):
+            code = "robustness"
+        else:
+            # Compute the source digest outside the SQLite writer lock.
+            row = conn.execute("SELECT * FROM strategies WHERE id=?", (sid,)).fetchone()
+            if not row or contract_error(dict(row), proof["contract"]):
+                code = "strategy_changed"
+    conn.execute("BEGIN IMMEDIATE")
+    current = conn.execute(
+        """SELECT 1 FROM paper_engine_revalidation WHERE strategy_id=? AND engine_version=?
+           AND admission_id=? AND status='running' AND lease=?""",
+        (sid, BACKTEST_ENGINE_VERSION, claim["admission_id"], claim["lease"]),
+    ).fetchone()
+    if not current:
+        conn.rollback()
+        return "superseded"
+    result = None
+    if code == "passed":
+        new, blocked = _inputs(conn, claim, divergence_key)
+        if blocked:
+            code = blocked
+        elif new["snapshot"] != inputs["snapshot"]:
+            code = "strategy_changed"
+        elif _fingerprint(new) != _fingerprint(inputs) or not _reused_current(conn, sid, proof):
+            code = "policy_changed"
+        else:
+            result = proof["result_id"]
+            details = {
+                "event": _ACTOR, "admission_id": claim["admission_id"], "original_result_id": inputs["result_id"],
+                "stage_changed_at": claim["stage_changed_at"], "fingerprint": proof["fingerprint"],
+                "tests": proof["tests"], "required": proof["required"],
+                "reused": proof.get("reused", {}), "comparisons": proof.get("comparisons", []),
+                "execution_validation": {"verified": True, "scope": "paper_only",
+                                         "contract": proof["contract"], "result_id": result},
+            }
+            conn.execute(
+                """INSERT INTO strategy_events(strategy_id,from_state,to_state,actor,reason,details_json)
+                   VALUES (?,'paper','paper',?,?,?)""",
+                (sid, _ACTOR, _CODES["passed"][0], json.dumps(details, allow_nan=False)),
+            )
+    _reschedule(conn, claim, code, result)
+    conn.commit()
+    return code
+
+
+def _run_isolated(inputs: dict, source: str, data_dir: Path) -> dict:
+    """Use the installed interpreter, a clean home, and only local market history."""
+    with TemporaryDirectory(prefix="forven-paper-check-") as directory:
+        home = Path(directory).resolve()
+        request = home / "request.json"
+        response = home / "response.json"
+        launch_id = uuid4().hex
+        results = os.environ.get("FORVEN_REPO_RESULTS_DIR") or Path(__file__).resolve().parents[1] / "data/results"
+        request.write_text(json.dumps({
+            "inputs": inputs, "source": source, "results": str(Path(results).absolute()), "launch_id": launch_id,
+        }, allow_nan=False), encoding="utf-8")
+        env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "WINDIR", "LANG", "LC_ALL") if k in os.environ}
+        env.update(
+            HOME=str(home), USERPROFILE=str(home), FORVEN_HOME=str(home),
+            FORVEN_DATA_DIR=str(data_dir.resolve()), FORVEN_REPO_RESULTS_DIR=str(home / "results"),
+            FORVEN_EXECUTION_MODE="paper", FORVEN_BIND_HOST="127.0.0.1",
+            PYTHONPATH=str(Path(__file__).resolve().parents[1]), PYTHONDONTWRITEBYTECODE="1",
+            # A private Python process otherwise owns a second, independent
+            # default four-way subprocess pool. Serialize its nested reruns.
+            FORVEN_BACKTEST_SUBPROCESS_BUDGET="1", FORVEN_ROBUSTNESS_MAX_WORKERS="1",
+            FORVEN_OPTIMIZATION_MAX_WORKERS="1",
+            OPENBLAS_NUM_THREADS="1", NUMEXPR_NUM_THREADS="1", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1",
+            START_DAEMON="0", START_BOT="0", FORVEN_PAPER_REPLAY_ID=launch_id, TMPDIR=str(home), TEMP=str(home), TMP=str(home),
+        )
+        child = subprocess.Popen(
+            [sys.executable, "-m", "forven.paper_replay"], cwd=home, env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=os.name != "nt",
+            creationflags=getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0),
+        )
+        try:
+            code = child.wait(timeout=_BUDGET)
+        except subprocess.TimeoutExpired:
+            try:
+                for descendant in psutil.Process(child.pid).children(recursive=True):
+                    try:
+                        descendant.kill()
+                    except psutil.Error:
+                        pass
+            except psutil.Error:
+                pass
+            child.kill()
+            child.wait(timeout=10)
+            return {"reason_code": "runtime"}
+        if code or not response.is_file() or response.stat().st_size > 1024 * 1024:
+            return {"reason_code": "runtime"}
+        return result_object(response.read_text(encoding="utf-8")) or {"reason_code": "runtime"}
+
+
+def _process_one(
+    db: _DB, data_dir: Path, divergence_key: _Key, required_tests: _Required, register: Callable[[], None],
+    pass_id: str,
+) -> bool:
+    with db() as conn:
+        claim = claim_next(conn, pass_id=pass_id)
+    if not claim:
+        return False
+    inputs = {}
+    try:
+        with db() as conn:
+            conn.execute("BEGIN")
+            inputs, code = _inputs(conn, claim, divergence_key)
+            source = conn.execute("PRAGMA database_list").fetchone()["file"]
+            if not code:
+                row = conn.execute("SELECT * FROM strategies WHERE id=?", (claim["strategy_id"],)).fetchone()
+        if not code:
+            # The scheduler can start before the scanner performs discovery.
+            # Wait outside SQLite for the registry's serialized startup scan.
+            register()
+            # Preflight ignores only engine generation. This adjusted copy
+            # is never evidence and is never stored or passed to the replay.
+            if not row or contract_error(dict(row), {**inputs["contract"], "engine_version": BACKTEST_ENGINE_VERSION}):
+                code = "strategy_changed"
+        proof = {"reason_code": code} if code else _run_isolated(inputs, source, data_dir)
+    except Exception as exc:
+        log.warning("Paper replay failed for %s (%s)", claim["strategy_id"], type(exc).__name__)
+        proof = {"reason_code": "runtime"}
+    with db() as conn:
+        finish(conn, claim, inputs, proof, divergence_key, required_tests)
+    return True
+
+
+def _extra_replay_headroom() -> bool:
+    """Keep smaller or memory-constrained hosts on the serial path."""
+    try:
+        return (os.cpu_count() or 1) >= 8 and psutil.virtual_memory().available >= 4 * 1024**3
+    except (OSError, psutil.Error):
+        return False
+
+
+def start_pass(
+    db: _DB, data_dir: Path, divergence_key: _Key, required_tests: _Required, register: Callable[[], None],
+    *, replay_slot: Callable[[bool], AbstractContextManager[bool]],
+) -> None:
+    """Scan once per scheduler tick and drain a bounded batch without blocking exits."""
+    if not _PASS_LOCK.acquire(blocking=False):
+        return
+
+    pass_id = uuid4().hex
+
+    def _work(deadline: float, extra: bool) -> None:
+        try:
+            for index in range(64):
+                if time.monotonic() >= deadline or (extra and not _extra_replay_headroom()):
+                    break
+                with spare_slot(first_in_pass=index == 0, extra=extra) as available:
+                    if not available:
+                        break
+                    with replay_slot(extra) as granted:
+                        if not granted or not _process_one(db, data_dir, divergence_key, required_tests, register, pass_id):
+                            break
+        except Exception as exc:
+            log.warning("Paper replay paused until the next scheduler tick (%s)", type(exc).__name__)
+
+    def _drain() -> None:
+        partner = None
+        try:
+            with db() as conn:
+                discover(conn)
+                backlog = conn.execute(
+                    "SELECT 1 " + _ACTIVE + " AND q.status='queued' LIMIT 1 OFFSET 1",
+                    {"engine": BACKTEST_ENGINE_VERSION},
+                ).fetchone()
+            deadline = time.monotonic() + 480
+            if backlog and _extra_replay_headroom():
+                partner = threading.Thread(target=_work, args=(deadline, True), name="paper-revalidation-extra", daemon=True)
+                try:
+                    partner.start()
+                except RuntimeError:
+                    partner = None
+            _work(deadline, False)
+        except Exception as exc:
+            log.warning("Paper replay discovery paused until the next scheduler tick (%s)", type(exc).__name__)
+        finally:
+            if partner is not None:
+                partner.join()
+            _PASS_LOCK.release()
+
+    try:
+        threading.Thread(target=_drain, name="paper-revalidation", daemon=True).start()
+    except RuntimeError:
+        _PASS_LOCK.release()

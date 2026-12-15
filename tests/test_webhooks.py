@@ -44,7 +44,7 @@ def test_github_webhook_accepts_valid_push(monkeypatch):
 
     response = client.post(
         "/api/webhooks/github",
-        data=json.dumps(payload),
+        content=json.dumps(payload),
         headers=_signed_headers("secret", payload, delivery_id="delivery-1"),
     )
 
@@ -73,8 +73,8 @@ def test_github_webhook_rejects_duplicate_delivery(monkeypatch):
     monkeypatch.setattr("forven.routers.webhooks._run_post_pull", lambda command, repo_path: "")
 
     headers = _signed_headers("secret", payload, delivery_id="delivery-2")
-    first = client.post("/api/webhooks/github", data=json.dumps(payload), headers=headers)
-    second = client.post("/api/webhooks/github", data=json.dumps(payload), headers=headers)
+    first = client.post("/api/webhooks/github", content=json.dumps(payload), headers=headers)
+    second = client.post("/api/webhooks/github", content=json.dumps(payload), headers=headers)
 
     assert first.status_code == 200
     assert second.status_code == 409
@@ -97,7 +97,7 @@ def test_github_webhook_rejects_stale_delivery(monkeypatch):
 
     response = client.post(
         "/api/webhooks/github",
-        data=json.dumps(payload),
+        content=json.dumps(payload),
         headers=_signed_headers("secret", payload, delivery_id="delivery-3"),
     )
 

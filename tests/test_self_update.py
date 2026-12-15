@@ -105,6 +105,45 @@ def test_channel_defaults_to_stable_and_saves(repos):
 
 
 @pytestmark_git
+def test_unwritable_channel_keeps_previous_preference_and_gives_remedy(
+    repos, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import HTTPException
+
+    from forven.routers import updates
+
+    _, _, home = repos
+    self_update.set_channel("latest")
+
+    def fail_replace(*args: object) -> None:
+        raise PermissionError("private-path")
+
+    monkeypatch.setattr(self_update.os, "replace", fail_replace)
+    with pytest.raises(HTTPException) as failed:
+        updates.post_update_channel(updates.UpdateChannelBody(channel="stable"))
+    assert failed.value.status_code == 503
+    assert "permission" in failed.value.detail and "private-path" not in failed.value.detail
+    assert self_update.get_channel()["channel"] == "latest"
+    assert list(home.iterdir()) == [home / "update_channel.json"]
+
+
+@pytestmark_git
+def test_restart_signal_failure_reports_merged_state_and_recovery(repos, monkeypatch: pytest.MonkeyPatch) -> None:
+    upstream, user, _ = repos
+    target = _commit(upstream, "second")
+    _release(upstream, "0.2.0")
+
+    def unavailable(reason: str) -> str:
+        raise PermissionError("private-path")
+
+    monkeypatch.setattr(self_update, "write_restart_sentinel", unavailable)
+    status = self_update.apply_update()
+    assert status["status"] == "failed" and not status["restart_pending"]
+    assert status["to_sha"] == target == _run(user, "rev-parse", "HEAD")
+    assert "manually" in status["reason"] and "private-path" not in json.dumps(status)
+
+
+@pytestmark_git
 def test_env_channel_wins_and_locks(repos, monkeypatch):
     self_update.set_channel("stable")
     monkeypatch.setenv("FORVEN_UPDATE_CHANNEL", "latest")
@@ -122,6 +161,152 @@ def test_stable_ignores_commits_until_a_release(repos):
     assert status["channel"] == "stable"
     assert status["update_available"] is False
     assert status["reason"] == "No releases have been published yet."
+
+
+@pytestmark_git
+def test_lightweight_tags_are_not_stable_releases_or_restart_proof(repos) -> None:
+    upstream, user, _ = repos
+    head = _commit(upstream, "preview")
+    _run(upstream, "tag", "v9.9.9")
+    _run(upstream, "push", "-q", "origin", "main", "v9.9.9")
+    status = self_update.check_for_update()
+    assert status["update_available"] is False and not status["releases"]
+    _run(user, "merge", "--ff-only", head)
+    assert self_update.capture_update_runtime()["version"] is None
+
+
+@pytestmark_git
+def test_local_only_annotated_tag_cannot_make_an_unreleased_commit_installable(repos) -> None:
+    upstream, user, _ = repos
+    initial = _run(user, "rev-parse", "HEAD")
+    head = _commit(upstream, "preview")
+    _run(upstream, "push", "-q", "origin", "main")
+    _run(user, "fetch", "-q", "origin", "main")
+    _run(user, "tag", "-a", "v8.8.8", head, "-m", "local note")
+    status = self_update.check_for_update()
+    assert not status["can_apply"]
+    assert "verif" in status["blocked_reason"].lower()
+    assert not status["update_available"] and "local note" not in json.dumps(status)
+    assert self_update.apply_update(fetch=False)["status"] == "blocked"
+    assert _run(user, "rev-parse", "HEAD") == initial
+    assert _run(user, "tag", "-l", "v8.8.8") == "v8.8.8"
+
+
+@pytestmark_git
+def test_withdrawal_discards_remote_offer_without_deleting_local_tags(repos) -> None:
+    upstream, user, _ = repos
+    initial = _run(user, "rev-parse", "HEAD")
+    _commit(upstream, "second")
+    _release(upstream, "0.2.0", urgent=True)
+    assert self_update.check_for_update()["can_apply"]
+    _run(user, "tag", "my-local-tag")
+    _run(upstream, "push", "-q", "origin", ":refs/tags/v0.2.0")
+
+    status = self_update.check_for_update()
+    assert not status["fetch_failed"]
+    assert not status["can_apply"] and not status["update_available"]
+    assert not status.get("urgent") and not status["releases"]
+    assert self_update.apply_update(fetch=False)["status"] == "blocked"
+    assert _run(user, "rev-parse", "HEAD") == initial
+    assert _run(user, "tag", "-l").splitlines() == ["my-local-tag", "v0.2.0"]
+
+
+@pytestmark_git
+def test_cached_tag_notes_cannot_be_substituted_on_the_same_commit(repos) -> None:
+    upstream, user, _ = repos
+    head = _commit(upstream, "second")
+    _release(upstream, "0.2.0")
+    assert self_update.check_for_update()["can_apply"]
+    _run(user, "tag", "-f", "-a", "v0.2.0", head, "-m", "Urgent: yes\n\nNew:\n- local edit")
+
+    status = self_update.check_for_update(fetch=False)
+    assert not status["can_apply"] and not status.get("urgent")
+    assert "local edit" not in json.dumps(status)
+    assert self_update.apply_update(fetch=False)["status"] == "blocked"
+
+
+@pytestmark_git
+@pytest.mark.parametrize("channel", ["stable", "latest"])
+def test_apply_rechecks_branch_and_release_after_review(
+    repos, monkeypatch: pytest.MonkeyPatch, channel: str,
+) -> None:
+    upstream, user, _ = repos
+    self_update.set_channel(channel)
+    before = _run(user, "rev-parse", "HEAD")
+    _commit(upstream, "second")
+    _release(upstream, "0.2.0")
+    check = self_update.check_for_update
+
+    def withdraw(*, fetch: bool) -> dict:
+        status = check(fetch=fetch)
+        assert status["can_apply"]
+        if channel == "stable":
+            _run(user, "update-ref", "-d", "refs/forven/updates/origin/v0.2.0")
+        else:
+            _run(user, "update-ref", "refs/remotes/origin/main", before)
+        return status
+
+    monkeypatch.setattr(self_update, "check_for_update", withdraw)
+    assert self_update.apply_update()["status"] == "blocked"
+    assert _run(user, "rev-parse", "HEAD") == before
+
+
+@pytestmark_git
+def test_successful_merge_does_not_return_private_git_output(repos, monkeypatch: pytest.MonkeyPatch) -> None:
+    upstream, _, _ = repos
+    _commit(upstream, "second")
+    _release(upstream, "0.2.0")
+    git = self_update._git
+
+    def diagnose(*args: str, **kwargs: object) -> subprocess.CompletedProcess:
+        result = git(*args, **kwargs)
+        if args[0] == "merge":
+            result.stdout = "private-file-list"
+            result.stderr = "private-local-diagnostic"
+        return result
+
+    monkeypatch.setattr(self_update, "_git", diagnose)
+    status = self_update.apply_update()
+    assert status["status"] == "updated" and "private-" not in json.dumps(status)
+
+
+@pytestmark_git
+def test_failed_fetch_blocks_cached_updates_and_keeps_git_diagnostics_private(
+    repos, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream, user, _ = repos
+    initial = _run(user, "rev-parse", "HEAD")
+    _commit(upstream, "second")
+    _release(upstream, "0.2.0")
+    assert self_update.check_for_update()["can_apply"]
+    original = self_update._git
+
+    def offline(*args: str, **kwargs: object) -> subprocess.CompletedProcess:
+        if args[0] == "fetch":
+            raise RuntimeError("private-transport-error")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(self_update, "_git", offline)
+    status = self_update.check_for_update()
+    assert status["fetch_failed"] and not status["can_apply"]
+    assert status["reason"] and "private-transport-error" not in json.dumps(status)
+    assert self_update.apply_update()["status"] == "blocked"
+    assert _run(user, "rev-parse", "HEAD") == initial
+
+
+@pytestmark_git
+@pytest.mark.parametrize("name, value", [
+    ("FORVEN_UPDATE_BRANCH", "--help"), ("FORVEN_UPDATE_BRANCH", "main..other"),
+    ("FORVEN_UPDATE_REMOTE", "--version"), ("FORVEN_UPDATE_REMOTE", "bad value"),
+])
+def test_invalid_update_configuration_is_an_actionable_status(
+    repos, monkeypatch: pytest.MonkeyPatch, name: str, value: str,
+) -> None:
+    monkeypatch.setenv(name, value)
+    monkeypatch.setattr(self_update, "_git", lambda *a, **kw: pytest.fail("invalid ref reached Git"))
+    status = self_update.check_for_update()
+    assert not status["supported"] and not status["can_apply"]
+    assert name in status["reason"] and value not in status["reason"]
 
 
 @pytestmark_git
@@ -236,3 +421,179 @@ def test_parse_release_notes_reads_markdown_headings():
         "urgent": True,
         "sections": [{"title": "Safety", "items": ["Cap order size", "Halt on bad data"]}],
     }
+
+
+@pytestmark_git
+@pytest.mark.parametrize("project", [
+    'requires-python = ">=99"\ndependencies = []',
+    'dependencies = ["forven-incompatible-fixture>=99"]',
+    'dependencies = ["invalid requirement !!!"]',
+    "dependencies = invalid",
+])
+def test_incompatible_target_does_not_replace_running_source(repos, monkeypatch, project: str) -> None:
+    upstream, user, _ = repos
+    before = _run(user, "rev-parse", "HEAD")
+    (upstream / "pyproject.toml").write_text("[project]\n" + project + "\n", encoding="utf-8")
+    _commit(upstream, "new-runtime")
+    _release(upstream, "1.0.0")
+    monkeypatch.setattr(self_update, "write_restart_sentinel", lambda _: pytest.fail("unexpected restart"))
+    status = self_update.check_for_update()
+    assert status["update_available"] and not status["can_apply"]
+    result = self_update.apply_update(fetch=False)
+    assert result["status"] == "blocked" and not result["restart_pending"]
+    assert "docs/UPGRADE.md" in result["reason"]
+    assert _run(user, "rev-parse", "HEAD") == before
+    assert not (user / "pyproject.toml").exists()
+
+
+@pytestmark_git
+def test_compatible_target_can_still_fast_forward(repos) -> None:
+    upstream, user, _ = repos
+    (upstream / "pyproject.toml").write_text(
+        '[project]\nrequires-python = ">=3.11"\ndependencies = ["packaging", "uninstalled; python_version < \'2\'"]\n',
+        encoding="utf-8",
+    )
+    expected = _commit(upstream, "compatible")
+    _release(upstream, "1.0.0")
+    assert self_update.apply_update()["status"] == "updated"
+    assert _run(user, "rev-parse", "HEAD") == expected
+
+
+@pytestmark_git
+def test_update_runtime_identifies_loaded_revision_and_install_without_paths(repos) -> None:
+    upstream, user, home = repos
+    first = self_update.capture_update_runtime()
+    peer = self_update.capture_update_runtime()
+    assert first["boot_id"] != peer["boot_id"]
+    assert first["install_id"] == peer["install_id"]
+    assert first["boot_sha"] == _run(user, "rev-parse", "HEAD")
+    assert str(user) not in json.dumps(first) and str(home) not in json.dumps(first)
+    assert first["version"] is None
+
+    sha = _commit(upstream, "tagged")
+    _release(upstream, "0.2.0")
+    self_update.apply_update()
+    assert first["boot_sha"] != sha  # the original boot still identifies the old code
+    restarted = self_update.capture_update_runtime()
+    assert restarted["install_id"] == first["install_id"]
+    assert restarted["boot_sha"] == sha and restarted["version"] == "0.2.0"
+    assert restarted["boot_id"] != first["boot_id"]
+
+
+def test_update_runtime_never_queries_git_outside_checkout(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(self_update, "_is_git_checkout", lambda: False)
+    monkeypatch.setattr(self_update, "_git", lambda *a, **kw: pytest.fail("git in packaged install"))
+    snapshot = self_update.capture_update_runtime()
+    assert snapshot["boot_sha"] is None and snapshot["version"] is None
+
+
+def test_update_runtime_requires_operator_and_never_rereads_head(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fastapi import Response
+
+    from forven.api_security import require_operator_access
+    from forven.routers import updates
+
+    route = next(r for r in updates.router.routes if r.path == "/api/system/update/runtime")
+    assert any(d.dependency is require_operator_access for d in route.dependencies)
+    monkeypatch.setattr(self_update, "_git", lambda *a, **kw: pytest.fail("git while polling"))
+    response = Response()
+    runtime = updates.get_update_runtime(response)
+    assert response.headers["cache-control"] == "no-store"
+    assert set(runtime) == {"boot_id", "install_id", "version", "boot_sha"}
+    assert runtime == updates.get_update_runtime(Response())
+
+
+def test_update_runtime_hides_broken_git_and_distinguishes_homes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path,
+) -> None:
+    def broken(*args: str, **kwargs: int) -> str:
+        assert kwargs["timeout"] <= 2
+        raise RuntimeError(str(tmp_path))
+
+    monkeypatch.setattr(self_update, "_is_git_checkout", lambda: True)
+    monkeypatch.setattr(self_update, "_git_out", broken)
+    before = self_update.capture_update_runtime()
+    monkeypatch.setattr(forven_config, "FORVEN_HOME", tmp_path / "other")
+    after = self_update.capture_update_runtime()
+    assert before["install_id"] != after["install_id"]
+    assert after["boot_sha"] is None and str(tmp_path) not in json.dumps(after)
+
+
+@pytestmark_git
+@pytest.mark.parametrize(
+    "change", ["target", "checkout", "during_check", "channel", "install", "remote", "branch", "tag", "untrusted"],
+)
+def test_reviewed_update_refuses_drift_before_merge(repos, monkeypatch: pytest.MonkeyPatch, change: str) -> None:
+    upstream, user, _ = repos
+    middle = _commit(upstream, "middle")
+    _commit(upstream, "reviewed")
+    _release(upstream, "0.2.0")
+    checked = self_update.check_for_update()
+    expected = {key: checked.get(key) for key in (
+        "install_id", "current_sha", "target_sha", "target_version", "channel", "target_remote", "target_branch",
+    )}
+    if change == "target":
+        _commit(upstream, "unreviewed")
+        _release(upstream, "0.3.0")
+        _run(user, "fetch", "--tags", "origin", "main")
+    elif change == "checkout":
+        _run(user, "merge", "--ff-only", middle)
+    elif change == "during_check":
+        check = self_update.check_for_update
+
+        def move_head(*, fetch: bool) -> dict:
+            outcome = check(fetch=fetch)
+            _run(user, "merge", "--ff-only", middle)
+            return outcome
+
+        monkeypatch.setattr(self_update, "check_for_update", move_head)
+    elif change == "channel":
+        self_update.set_channel("latest")  # same target, different channel
+    elif change == "install":
+        monkeypatch.setattr(forven_config, "FORVEN_HOME", user / "another-home")
+    elif change == "remote":
+        expected["target_remote"] = "another"
+    elif change == "branch":
+        expected["target_branch"] = "another"
+    elif change == "tag":
+        expected["target_version"] = "0.1.0"
+    else:
+        expected["target_sha"] = "--help"
+    before = _run(user, "rev-parse", "HEAD")
+    original = self_update._git
+
+    def guarded_git(*args: str, **kwargs: object) -> subprocess.CompletedProcess:
+        assert args[0] != "merge" and "--help" not in args
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(self_update, "_git", guarded_git)
+    monkeypatch.setattr(self_update, "write_restart_sentinel", lambda reason: pytest.fail("unreviewed restart"))
+    result = self_update.apply_update(fetch=False, expected=expected)
+    assert result["status"] == "blocked" and not result["restart_pending"]
+    assert _run(user, "rev-parse", "HEAD") == (middle if change == "during_check" else before)
+
+
+@pytestmark_git
+def test_reviewed_update_matches_runtime_and_applies_only_reviewed_target(repos, monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    from forven.routers import updates
+
+    upstream, user, _ = repos
+    target = _commit(upstream, "reviewed")
+    _release(upstream, "0.2.0")
+    runtime = self_update.capture_update_runtime()
+    checked = updates.get_update_check()
+    assert checked["install_id"] == runtime["install_id"]
+    review = updates.UpdateReview.model_validate(checked)
+
+    async def inline(fn, **kwargs: object) -> dict:
+        return fn(**kwargs)
+
+    monkeypatch.setattr(updates.asyncio, "to_thread", inline)
+    monkeypatch.setattr(updates, "_BOOT_RUNTIME", {**runtime, "boot_sha": "0" * 40})
+    assert asyncio.run(updates.post_update_apply(fetch=False, expected=review))["status"] == "blocked"
+    assert _run(user, "rev-parse", "HEAD") == checked["current_sha"]
+    monkeypatch.setattr(updates, "_BOOT_RUNTIME", runtime)
+    result = asyncio.run(updates.post_update_apply(fetch=False, expected=review))
+    assert result["status"] == "updated" and result["to_sha"] == target

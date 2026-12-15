@@ -17,6 +17,9 @@ const hub = vi.hoisted(() => ({
 
 const api = vi.hoisted(() => ({
 	getForvenSchedulerJobs: vi.fn(),
+	updateForvenAgent: vi.fn(),
+	updateForvenAgentDocument: vi.fn(),
+	testForvenAgentDiscord: vi.fn(),
 	getProviderHealth: vi.fn(),
 	updateForvenSchedulerJob: vi.fn(),
 	getForvenAuthProviders: vi.fn(),
@@ -122,6 +125,80 @@ afterEach(() => {
 });
 
 describe('Agents page', () => {
+	const drawerButton = (name: string) => [...target.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')]
+		.find(button => button.textContent?.trim() === name)!;
+
+	async function openAgentSettings() {
+		appState.url = new URL('http://localhost/agents?agent=simulation-agent');
+		hub.getAgentWorkspace.mockResolvedValue({ documents: {}, runs: [], logs: [] });
+		instance = mount(AgentsPage, { target });
+		await flush();
+		drawerButton('Settings').click();
+		await flush();
+	}
+
+	it('routes Discord to the gateway, clearing only an explicitly confirmed legacy token', async () => {
+		hub.getAgentRow.mockResolvedValue({ id: 'simulation-agent', has_discord_token: true });
+		api.updateForvenAgent.mockResolvedValue({ id: 'simulation-agent', has_discord_token: false });
+		api.testForvenAgentDiscord.mockResolvedValue({ channel: 'research' });
+		await openAgentSettings();
+		const section = target.querySelector('[data-testid="agent-discord"]')!;
+		expect(section?.textContent).toContain('shared Discord bot');
+		expect(section.querySelector('input[type=password]')).toBeNull();
+		expect(section.querySelector('a')?.getAttribute('href')).toBe('/settings#notifications');
+		drawerButton('Send channel test').click();
+		await flush();
+		expect(api.testForvenAgentDiscord).toHaveBeenCalledWith('simulation-agent');
+		drawerButton('Remove unused token').click();
+		await flush();
+		drawerButton('Keep token').click();
+		await flush();
+		expect(api.updateForvenAgent).not.toHaveBeenCalled();
+		drawerButton('Remove unused token').click();
+		await flush();
+		drawerButton('Confirm removal').click();
+		await flush();
+		expect(api.updateForvenAgent).toHaveBeenCalledWith('simulation-agent', { clear_discord_token: true });
+		expect(section.textContent).not.toContain('Remove unused token');
+	});
+
+	it('keeps edits made while an earlier instruction save is pending', async () => {
+		let finish!: () => void;
+		api.updateForvenAgentDocument.mockReturnValue(new Promise<void>((resolve) => { finish = resolve; }));
+		hub.getAgentRow.mockResolvedValue({ id: 'simulation-agent', has_discord_token: false });
+		await openAgentSettings();
+		drawerButton('Instructions').click();
+		await flush();
+		const editor = target.querySelector<HTMLTextAreaElement>('[role=dialog] textarea')!;
+		const edit = async (text: string) => {
+			editor.value = text;
+			editor.dispatchEvent(new Event('input', { bubbles: true }));
+			await flush();
+		};
+		await edit('Submitted text');
+		drawerButton('Save ROLE.md').click();
+		await edit('New draft');
+		finish();
+		await flush();
+		expect(api.updateForvenAgentDocument).toHaveBeenCalledWith('simulation-agent', 'role', 'Submitted text');
+		expect(editor.value).toBe('New draft');
+		expect(drawerButton('Save ROLE.md').disabled).toBe(false);
+		drawerButton('Revert').click();
+		await flush();
+		expect(editor.value).toBe('Submitted text');
+	});
+
+	it('distinguishes an unavailable legacy token check and retries without writing', async () => {
+		hub.getAgentRow.mockRejectedValueOnce(new Error('Offline')).mockResolvedValueOnce({ id: 'simulation-agent', has_discord_token: true });
+		await openAgentSettings();
+		expect(target.textContent).toContain('Could not check for an unused token');
+		expect(drawerButton('Remove unused token')).toBeUndefined();
+		drawerButton('Retry check').click();
+		await flush();
+		expect(drawerButton('Remove unused token')).toBeDefined();
+		expect(api.updateForvenAgent).not.toHaveBeenCalled();
+	});
+
 	it('opens on the overview, even from the old ?tab=roster link, with the headline, roster and what needs you', async () => {
 		appState.url = new URL('http://localhost/agents?tab=roster');
 		instance = mount(AgentsPage, { target });
@@ -134,6 +211,37 @@ describe('Agents page', () => {
 		expect(target.querySelectorAll('[data-testid="agents-attention-item"]')).toHaveLength(2);
 		expect(text).toContain('Strat Dev · 9 blocked runs');
 		expect(hub.getAgentFleet).toHaveBeenCalledWith('24h');
+	});
+
+	it('reports a failed provider health check and retries it without claiming zero needs', async () => {
+		appState.url = new URL('http://localhost/agents');
+		api.getProviderHealth.mockRejectedValueOnce(new Error('Service offline'));
+		instance = mount(AgentsPage, { target });
+		await flush();
+		expect(target.textContent).toContain('Provider health unavailable');
+		const retry = [...target.querySelectorAll('button')].find((button) => button.textContent?.includes('Retry provider check'));
+		expect(retry).toBeDefined();
+		retry?.click();
+		await flush();
+		expect(target.textContent).not.toContain('Provider health unavailable');
+		expect(api.getProviderHealth).toHaveBeenCalledTimes(2);
+	});
+
+	it('ignores a late 24-hour error after switching the fleet to seven days', async () => {
+		appState.url = new URL('http://localhost/agents');
+		let fail!: (error: Error) => void;
+		hub.getAgentFleet.mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }));
+		instance = mount(AgentsPage, { target });
+		await flush();
+		const week = [...target.querySelectorAll('button')].find((button) => button.textContent?.trim() === '7d');
+		week?.click();
+		await flush();
+		fail(new Error('Outdated response'));
+		await flush();
+		expect(target.textContent).not.toContain('Outdated response');
+		expect(target.textContent).toContain('3 agents: 1 working.');
+		expect(hub.getAgentFleet).toHaveBeenLastCalledWith('7d');
+		localStorage.removeItem('forven.agents.window');
 	});
 
 	it('offers no pause switch for the Brain and asks before pausing another agent', async () => {

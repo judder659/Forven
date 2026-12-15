@@ -126,7 +126,8 @@ def test_new_gate_floor_knobs_have_unchanged_defaults(forven_db):
 _QS_METRICS = {
     "total_trades": 60,
     "robustness_score": 50,
-    "in_sample": {"sharpe": 1.0, "profit_factor": 0.95, "total_trades": 60},
+    "in_sample": {"sharpe": 1.0, "profit_factor": 0.95, "total_trades": 60,
+                  "total_return_pct": 0.03, "max_drawdown_pct": 0.08},
     "out_of_sample": {
         "sharpe": 0.9,
         "profit_factor": 0.95,

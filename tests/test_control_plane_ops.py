@@ -161,6 +161,7 @@ def test_trading_halt_reset_reports_when_recovery_still_blocks_entries(forven_db
 
 
 def test_manual_exchange_reconcile_updates_daemon_and_operator_recovery_state(forven_db, monkeypatch):
+    kv_set("forven:settings", {"hyperliquid_wallet": "0x" + "1" * 40, "hyperliquid_testnet": True})
     kv_set(
         "daemon_state",
         {
@@ -181,8 +182,10 @@ def test_manual_exchange_reconcile_updates_daemon_and_operator_recovery_state(fo
     monkeypatch.setattr("forven.exchange.risk.sync_from_trades", lambda: sync_calls.append("sync") or 1)
 
     def _fake_reconcile_all_books(testnet=True, **kwargs):
+        assert testnet is True
         reconcile_calls.append(dict(kwargs))
         return {
+            "testnet": testnet,
             "sqlite_open": 1,
             "exchange_open": 1,
             "synced": True,

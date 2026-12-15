@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import pandas as pd
+from forven.columnar import frame_to_arrow
 from forven.symbol_mapping import detect_asset_class
 
 try:
@@ -26,7 +27,9 @@ except Exception:  # pragma: no cover - optional local dependency
 from forven.config import FORVEN_DB, FORVEN_HOME
 
 try:
-    import ccxt  # type: ignore
+    from forven.preflight import load_ccxt
+
+    ccxt = load_ccxt()
 except Exception:  # pragma: no cover - handled at runtime
     ccxt = None
 
@@ -351,8 +354,12 @@ def parquet_path(symbol: str, timeframe: str) -> Path:
     tf = _assert_safe_dataset_component("timeframe", timeframe)
     # Hard backstop: even if a component slips past the charset checks, resolve() and
     # assert the final path stays under DATA_DIR before any read/write touches it.
-    path = (DATA_DIR / fs_symbol / f"{tf}.parquet").resolve()
-    if not path.is_relative_to(DATA_DIR.resolve()):
+    # Anchor both operations to a single canonical root. On Windows a
+    # concurrent first download can create the previously missing directories
+    # under a junction or short-name alias between two resolutions.
+    root = DATA_DIR.resolve()
+    path = (root / fs_symbol / f"{tf}.parquet").resolve()
+    if not path.is_relative_to(root):
         raise ValueError(f"dataset path escapes the data directory: {symbol!r}/{timeframe!r}")
     return path
 
@@ -661,7 +668,7 @@ def _write_lake_parquet(
         _require_pyarrow_for_lake()
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = Path(str(path) + ".tmp")
-    table = pa.Table.from_pandas(frame, preserve_index=False)
+    table = frame_to_arrow(frame)
     meta = dict(table.schema.metadata or {})
     meta.update(
         {
@@ -911,8 +918,8 @@ def _stored_series_bounds(symbol: str, timeframe: str) -> tuple[int | None, int 
     return first_ms, last_ms
 
 
-def _guard_series_shrink(symbol: str, timeframe: str, out: pd.DataFrame) -> None:
-    """Refuse a full-replace save that would SHRINK the stored series.
+def _guard_series_shrink(symbol: str, timeframe: str, out: pd.DataFrame) -> pd.DataFrame | None:
+    """Refuse destructive replacements and return the prior frame for revision capture.
 
     HARDEN-DATA-OPS (lake-overwrite-on-unreadable-read). save_parquet is
     REPLACEMENT semantics — it rewrites cold and unlinks the tail — and every
@@ -930,7 +937,7 @@ def _guard_series_shrink(symbol: str, timeframe: str, out: pd.DataFrame) -> None
     """
     first_ms, last_ms = _stored_series_bounds(symbol, timeframe)
     if first_ms is None or last_ms is None:
-        return  # nothing stored yet (or an empty stored series) — nothing to lose
+        return None  # nothing stored yet (or an empty stored series) — nothing to lose
     if out is None or out.empty:
         raise LakeShrinkRefused(
             f"Refusing to replace stored {symbol} {timeframe} series with an EMPTY frame"
@@ -955,6 +962,33 @@ def _guard_series_shrink(symbol: str, timeframe: str, out: pd.DataFrame) -> None
             "(within the shrink-guard allowance)",
             symbol, timeframe, max(0.0, lost_leading), max(0.0, lost_trailing),
         )
+
+    # Identical bounds and even a growing row count can hide lost interior
+    # bars. Check against the same cold + tail frame needed for restatements,
+    # keeping the normal append path independent of this full-series check.
+    prior = read_lake_frame(symbol, timeframe)
+    if prior is None or prior.empty:
+        raise LakeShrinkRefused(
+            f"Cannot verify stored {symbol} {timeframe} bars. Check the dataset before replacing it."
+        )
+    stored = pd.DatetimeIndex(prior["timestamp"])
+    incoming = pd.DatetimeIndex(out["timestamp"])
+    window = stored.slice_indexer(incoming[0], incoming[-1])
+    covered = stored[window]
+    if not covered.equals(incoming):
+        # Sorted, distinct inputs and the closed interval above guarantee
+        # every insertion position is within the incoming frame.
+        missing = incoming.take(incoming.searchsorted(covered)) != covered
+        if missing.any():
+            # Allow quarantine to remove corrupt historical rows. A bad new
+            # value must never erase a previously good candle at the same time.
+            lost = _reject_invalid_ohlc(prior.iloc[window].iloc[missing], symbol, timeframe)
+            if not lost.empty:
+                raise LakeShrinkRefused(
+                    f"Refusing to remove {len(lost)} stored bars inside {symbol} {timeframe}, "
+                    f"starting at {lost['timestamp'].iloc[0]}. Merge the existing history before saving."
+                )
+    return prior
 
 
 def _fabricated_bar_ranges(
@@ -1070,13 +1104,13 @@ def save_parquet(
 
     out = _normalize_ohlcv_frame(df)
     out = _reject_invalid_ohlc(out, symbol, timeframe)
-    if not allow_shrink:
-        _guard_series_shrink(symbol, timeframe, out)
+    prior = None if allow_shrink else _guard_series_shrink(symbol, timeframe, out)
     # Point-in-time (T1.6): before this frame overwrites the lake file, append the
     # prior values of any restated bars to the append-only revision log. Additive
     # and best-effort — it only ever writes the separate revisions/ parquet and must
     # never break the lake write.
-    _capture_ohlcv_revisions(symbol, timeframe, out)
+    _capture_ohlcv_revisions(symbol, timeframe, out, prior=prior)
+    del prior
     # Atomic tmp -> fsync -> rename, carrying the synthetic/patched bar ranges
     # already stamped on this series forward.
     _write_lake_parquet(
@@ -1097,14 +1131,16 @@ def save_parquet(
     _invalidate_catalog_cache()
 
 
-def _capture_ohlcv_revisions(symbol: str, timeframe: str, new_frame: pd.DataFrame) -> None:
+def _capture_ohlcv_revisions(
+    symbol: str, timeframe: str, new_frame: pd.DataFrame, *, prior: pd.DataFrame | None
+) -> None:
     """Best-effort point-in-time revision capture (T1.6). Never raises into the write."""
     try:
         from forven.dataeng.revisions import capture_restatements
 
-        capture_restatements(symbol, timeframe, new_frame)
+        capture_restatements(symbol, timeframe, new_frame, prior=prior)
     except Exception as exc:
-        log.debug("revision capture skipped for %s/%s: %s", symbol, timeframe, exc)
+        log.warning("Revision capture skipped for %s/%s: %s", symbol, timeframe, exc)
 
 
 def dataset_last_timestamp_ms(symbol: str, timeframe: str) -> int | None:
@@ -1168,7 +1204,7 @@ def _reject_invalid_ohlc(frame: pd.DataFrame, symbol: str = "", timeframe: str =
     lake, so a single corrupt candle can't silently poison a backtest.
 
     Drops rows where: high < low, open/close fall outside [low, high], any price
-    is non-positive, or volume is negative. Applied at the write chokepoint
+    is non-positive, volume is negative, or any value is non-finite. Applied at the write chokepoint
     (save_parquet), so it covers the REST collector, CSV upload, and Binance
     Vision backfill alike.
     """
@@ -1183,7 +1219,8 @@ def _reject_invalid_ohlc(frame: pd.DataFrame, symbol: str = "", timeframe: str =
         & (o >= l) & (o <= h)
         & (c >= l) & (c <= h)
         & (o > 0) & (h > 0) & (l > 0) & (c > 0)
-        & (v >= 0)
+        # Every price is bounded above by high and below by a positive low.
+        & (h < float("inf")) & (v >= 0) & (v < float("inf"))
     )
     if bool(valid.all()):
         return frame
@@ -1245,13 +1282,11 @@ def detect_series_gaps(timestamps_ms: list[int], timeframe_ms: int) -> list[dict
     return gaps
 
 
-def _stored_timestamps_ms(symbol: str, timeframe: str) -> list[int]:
-    """Sorted, unique bar-open times (epoch ms) of a stored canonical series,
-    read from the ``timestamp`` column of the cold file and its tail only —
-    never a full-series load. [] when absent; raises on an unreadable file."""
+def _stored_timestamp_index(symbol: str, timeframe: str) -> pd.DatetimeIndex:
+    """Read just the sorted, distinct bar opens, including the appended tail."""
     import numpy as np
 
-    parts = []
+    parts: list[pd.DatetimeIndex] = []
     for path in (parquet_path(symbol, timeframe), tail_path(symbol, timeframe)):
         if not path.exists():
             continue
@@ -1259,10 +1294,21 @@ def _stored_timestamps_ms(symbol: str, timeframe: str) -> list[int]:
             _require_pyarrow_for_lake()
         column = pq.read_table(path, columns=["timestamp"]).column("timestamp").to_pandas()
         stamps = pd.to_datetime(column, utc=True, errors="coerce").dropna()
-        parts.append(stamps.astype("int64").to_numpy() // 1_000_000)
+        parts.append(pd.DatetimeIndex(stamps).as_unit("ns"))
     if not parts:
-        return []
-    return np.unique(np.concatenate(parts)).tolist()
+        return pd.DatetimeIndex([], tz="UTC")
+    index = parts[0] if len(parts) == 1 else parts[0].append(parts[1:])
+    # Normalized files are already sorted. A crash during compaction or a
+    # legacy import can introduce overlap. Avoid hashing millions of bars.
+    if not index.is_monotonic_increasing:
+        index = index.sort_values()
+    repeated = index.asi8[1:] == index.asi8[:-1]
+    return index[np.r_[True, ~repeated]] if repeated.any() else index
+
+
+def _stored_timestamps_ms(symbol: str, timeframe: str) -> list[int]:
+    """Sorted bar opens in epoch milliseconds, independent of the parquet unit."""
+    return _stored_timestamp_index(symbol, timeframe).as_unit("ms").asi8.tolist()
 
 
 def scan_ohlcv_gaps(symbol: str, timeframe: str) -> list[dict[str, int]]:
@@ -1903,8 +1949,9 @@ def venue_parquet_path(source: str, market: str, symbol: str, timeframe: str) ->
     mkt = _assert_safe_dataset_component("market", str(market or "").strip().lower())
     fs_symbol = _assert_safe_dataset_component("symbol", symbol_to_fs(symbol))
     tf = _assert_safe_dataset_component("timeframe", timeframe)
-    path = (DATA_DIR / f"source={src}" / f"market={mkt}" / fs_symbol / f"{tf}.parquet").resolve()
-    if not path.is_relative_to(DATA_DIR.resolve()):
+    root = DATA_DIR.resolve()
+    path = (root / f"source={src}" / f"market={mkt}" / fs_symbol / f"{tf}.parquet").resolve()
+    if not path.is_relative_to(root):
         raise ValueError(f"venue dataset path escapes the data directory: {source!r}/{symbol!r}")
     return path
 
@@ -3078,54 +3125,35 @@ def cleanup_parquet_orphans() -> dict[str, Any]:
 def dataset_ohlcv(symbol: str, timeframe: str, limit: int = 100, *, before: object | None = None) -> dict[str, Any]:
     """Most-recent ``limit`` bars for the data viewer.
 
-    Windowed DuckDB read (ORDER BY DESC LIMIT over cold+tail) + footer bounds —
-    the previous full pandas load served 100 rows by materializing MILLIONS on
-    the post-backfill 1m series. Falls back to the full load when DuckDB errors.
+    Project only bar opens across history, then load the requested price
+    window with the same cold/tail merge as replays. This also handles gaps
+    or a partially compacted series without counting a repeated bar twice.
 
-    ``before`` returns the most recent bars stamped strictly earlier (the research
-    holdout seal for agent reads); None keeps the plain latest-bars read.
+    The optional research holdout cutoff excludes bars at or after that time
+    from both prices and the reported count and bounds.
     """
     fs_symbol = symbol_to_fs(symbol)
     capped = max(1, int(limit))
-    before_ts = pd.Timestamp(before) if before is not None else None
-    if before_ts is not None and before_ts.tzinfo is None:
-        before_ts = before_ts.tz_localize("UTC")
+    before_ts = _utc_bound(before)
     try:
-        import duckdb
-
-        paths = [str(p) for p in (parquet_path(fs_symbol, timeframe), tail_path(fs_symbol, timeframe)) if p.exists()]
-        if not paths:
-            raise FileNotFoundError(f"dataset not found: {fs_symbol} {timeframe}")
-        where = "WHERE timestamp < ?" if before_ts is not None else ""
-        params: list[Any] = [paths] + ([before_ts.to_pydatetime()] if before_ts is not None else []) + [capped]
-        with duckdb.connect(":memory:") as con:
-            rows = con.execute(
-                f"""
-                SELECT timestamp, open, high, low, close, volume
-                FROM read_parquet(?)
-                {where}
-                QUALIFY row_number() OVER (PARTITION BY timestamp) = 1
-                ORDER BY timestamp DESC
-                LIMIT ?
-                """,
-                params,
-            ).fetchdf()
-        if rows.empty:
-            raise FileNotFoundError(f"dataset not found: {fs_symbol} {timeframe}")
-        rows = rows.iloc[::-1].reset_index(drop=True)
-        rows["timestamp"] = pd.to_datetime(rows["timestamp"], utc=True).map(_to_iso)
-        record = _footer_dataset_record(fs_symbol, timeframe, get_dataset_source(symbol, timeframe) or "local")
-        # Report the REAL source (e.g. binanceusdm) from the parquet metadata, not a
-        # generic "local", so this endpoint is self-describing and can't be silently
-        # confused with the HyperLiquid-served /api/ohlcv endpoint.
+        stamps = _stored_timestamp_index(fs_symbol, timeframe)
+        if before_ts is not None:
+            stamps = stamps[:stamps.searchsorted(before_ts)]
+        if not len(stamps):
+            raise FileNotFoundError(f"No bars in the requested window for {fs_symbol} {timeframe}")
+        window = stamps[-capped:]
+        rows = read_lake_frame(fs_symbol, timeframe, start=window[0], end=window[-1])
+        if rows is None or not pd.DatetimeIndex(rows["timestamp"]).equals(window):
+            raise ValueError("Stored candles changed during the windowed read")
+        rows["timestamp"] = rows["timestamp"].map(_to_iso)
         return {
             "symbol": fs_symbol,
             "timeframe": timeframe,
-            "source": record["source"],
+            "source": get_dataset_source(symbol, timeframe) or "local",
             "is_fallback": False,
-            "start": record["start_ts"],
-            "end": record["end_ts"],
-            "row_count": int(record["row_count"]),
+            "start": _to_iso(stamps[0]),
+            "end": _to_iso(stamps[-1]),
+            "row_count": len(stamps),
             "data": rows.to_dict("records"),
         }
     except FileNotFoundError:
@@ -3595,7 +3623,7 @@ def export_dataset_bytes(symbol: str, timeframe: str, format: str = "csv") -> tu
             if not _using_pyarrow():
                 _require_pyarrow_for_lake()
             buf = io.BytesIO()
-            pq.write_table(pa.Table.from_pandas(frame, preserve_index=False), buf, compression="zstd")
+            pq.write_table(frame_to_arrow(frame), buf, compression="zstd")
             data = buf.getvalue()
         else:
             data = path.read_bytes()

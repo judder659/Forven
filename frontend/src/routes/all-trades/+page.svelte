@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { onMount, onDestroy, tick } from 'svelte';
 	import { getForvenAllTrades, getForvenTradesStats, markForvenTradeFailed } from '$lib/api';
 	import type { ForvenTrade, ForvenTradesPage, ForvenTradesStats, ForvenTradesQuery } from '$lib/api';
 	import { forvenLivePrices } from '$lib/stores/forvenWebSocket';
@@ -65,7 +66,37 @@
 	let pageSize = 100;
 	let offset = 0;
 
+	let list: HTMLDivElement;
+	let sequence = 0;
+	let statsSequence = 0;
 	let loading = false;
+	let filtersActive = false;
+	let showStats = false;
+	let showFilters = false;
+	$: filtersActive = !!(statusFilter !== 'ALL' || assetFilter || strategyFilter || directionFilter || execTypeFilter || fromDate || toDate || search);
+
+	function rememberList() {
+		try {
+			sessionStorage.setItem('forven.trades.view', JSON.stringify({
+				statusFilter, assetFilter, strategyFilter, directionFilter, execTypeFilter, fromDate, toDate, search,
+				sort, sortDir, pageSize, offset, top: list?.scrollTop ?? 0, left: list?.scrollLeft ?? 0
+			}));
+		} catch { /* Storage is optional. */ }
+	}
+	onMount(() => {
+		try {
+			const raw = sessionStorage.getItem('forven.trades.view');
+			if (!raw) return;
+			const state = JSON.parse(raw);
+			({statusFilter, assetFilter, strategyFilter, directionFilter, execTypeFilter, fromDate, toDate, search,
+				sort, sortDir, pageSize, offset} = state);
+			void Promise.all([loadTrades(),loadStats()]).then(async () => {
+				await tick();
+				if (list) { list.scrollTop = state.top; list.scrollLeft = state.left; }
+			});
+		} catch { /* Ignore unreadable view state. */ }
+	});
+	onDestroy(() => { clearTimeout(searchTimer); rememberList(); });
 	let error = '';
 	let notice = '';
 	let busyTradeId = '';
@@ -91,24 +122,28 @@
 	}
 
 	async function loadTrades(reset = false): Promise<void> {
+		const id = ++sequence;
 		if (reset) offset = 0;
 		loading = true;
 		error = '';
 		try {
 			const page = await getForvenAllTrades(buildQuery());
+			if (id !== sequence) return;
 			trades = page.trades;
 			total = page.total;
 		} catch (e) {
-			error = e instanceof Error ? e.message : 'Failed to load trades';
+			if (id === sequence) error = e instanceof Error ? e.message : 'Failed to load trades';
 		} finally {
-			loading = false;
+			if (id === sequence) loading = false;
 		}
 	}
 
 	async function loadStats(): Promise<void> {
 		try {
 			const { limit, offset: _o, sort: _s, sort_dir: _sd, ...filters } = buildQuery();
-			stats = await getForvenTradesStats(filters);
+			const id = ++statsSequence;
+			const next = await getForvenTradesStats(filters);
+			if (id === statsSequence) stats = next;
 		} catch {
 			/* stat bar is best-effort; the table is the source of truth */
 		}
@@ -363,17 +398,29 @@
 		new Set(trades.map((t) => String(t.asset ?? '').toUpperCase()).filter(Boolean))
 	).sort();
 </script>
+<svelte:window on:pagehide={rememberList} />
 
-<div class="flex flex-col h-full">
-	<div class="panel-header">
-		<span>All Trades</span>
+<div class="flex h-full flex-col overflow-auto">
+	<div class="flex flex-wrap items-center justify-between gap-2 border-b border-sc-line bg-sc-panel px-4 py-3">
+		<div class="flex flex-col items-baseline gap-0 sm:flex-row sm:gap-3">
+			<h1 class="text-[22px] font-semibold">All Trades</h1>
+			<span class="text-xs text-sc-ink2 sm:text-sm">{execTypeFilter === 'live' ? 'Live trades' : execTypeFilter === 'paper' ? 'Simulated paper trades' : 'Paper and live trades combined'}</span>
+		</div>
 		<button class="terminal-button text-[12px]" on:click={() => applyFilters()} disabled={loading}>
 			{loading ? 'Loading…' : 'Refresh'}
 		</button>
 	</div>
 
 	<!-- Stat bar -->
-	<div class="flex flex-wrap items-stretch gap-x-5 gap-y-1 px-4 py-2 border-b border-sc-line text-xs">
+	<div class="flex gap-2 border-b border-sc-line px-4 py-2 sm:hidden">
+		<button class="terminal-button" aria-expanded={showStats} aria-controls="trade-stats" on:click={() => showStats = !showStats}>
+			{showStats ? 'Hide summary' : 'Show summary'}
+		</button>
+		<button class="terminal-button" aria-expanded={showFilters} aria-controls="trade-filters" on:click={() => showFilters = !showFilters}>
+			{showFilters ? 'Hide filters' : 'Filters'}{filtersActive ? ' · active' : ''}
+		</button>
+	</div>
+	<div id="trade-stats" class="{showStats ? 'flex' : 'hidden sm:flex'} flex-wrap items-stretch gap-x-5 gap-y-2 px-4 py-2 border-b border-sc-line text-xs">
 		{#if stats}
 			<div class="stat">
 				<span class="stat-label">Trades</span>
@@ -423,23 +470,23 @@
 
 	<!-- Filters -->
 	<div class="flex flex-col gap-2 px-4 py-2 border-b border-sc-line text-xs">
-		<div class="flex items-center gap-2">
+		<div class="flex flex-wrap items-center gap-2" role="group" aria-label="Trade status">
 			{#each STATUSES as s}
 				<button
 					class="rounded-md px-3 py-1 border {statusFilter === s
 						? 'border-sc-ink text-sc-ink'
 						: 'border-sc-line2 text-sc-ink3 hover:text-sc-ink2'}"
-					on:click={() => setStatus(s)}
+					aria-pressed={statusFilter === s} on:click={() => setStatus(s)}
 				>
 					{s}
 				</button>
 			{/each}
 			<span class="ml-auto text-sc-ink3">{showingFrom}–{showingTo} of {total}</span>
 		</div>
-		<div class="flex flex-wrap items-center gap-2">
+		<div id="trade-filters" class="{showFilters ? 'flex' : 'hidden sm:flex'} flex-wrap items-center gap-2">
 			<input
 				class="filter-input w-24"
-				placeholder="Asset"
+				placeholder="Asset" aria-label="Asset"
 				list="asset-options"
 				bind:value={assetFilter}
 				on:change={() => applyFilters()}
@@ -449,16 +496,16 @@
 			</datalist>
 			<input
 				class="filter-input w-32"
-				placeholder="Strategy"
+				placeholder="Strategy" aria-label="Strategy"
 				bind:value={strategyFilter}
 				on:change={() => applyFilters()}
 			/>
-			<select class="filter-input" bind:value={directionFilter} on:change={() => applyFilters()}>
+			<select class="filter-input" aria-label="Trade direction" bind:value={directionFilter} on:change={() => applyFilters()}>
 				<option value="">Any side</option>
 				<option value="long">Long</option>
 				<option value="short">Short</option>
 			</select>
-			<select class="filter-input" bind:value={execTypeFilter} on:change={() => applyFilters()}>
+			<select class="filter-input" aria-label="Execution type" bind:value={execTypeFilter} on:change={() => applyFilters()}>
 				<option value="">Any type</option>
 				<option value="paper">Paper</option>
 				<option value="live">Live</option>
@@ -471,7 +518,7 @@
 			</label>
 			<input
 				class="filter-input w-40"
-				placeholder="Search id / strategy…"
+				placeholder="Search id / strategy…" aria-label="Search by ID or strategy"
 				bind:value={search}
 				on:input={onSearchInput}
 			/>
@@ -487,20 +534,18 @@
 	{/if}
 
 	<!-- Blotter -->
-	<div class="flex-1 overflow-auto">
-		<table class="w-full text-[11px]">
+	<div bind:this={list} class="min-h-56 flex-1 overflow-auto">
+		<table class="w-full text-xs">
 			<thead class="text-sc-ink3 border-b border-sc-line bg-sc-panel sticky top-0 z-10">
 				<tr>
 					{#each COLUMNS as col}
-						<th
-							class="px-2 py-2 {col.align === 'right' ? 'text-right' : 'text-left'} {col.sortKey
-								? 'cursor-pointer select-none hover:text-sc-ink'
-								: ''}"
-							on:click={() => toggleSort(col)}
-						>
-							{col.label}{#if col.sortKey && sort === col.sortKey}<span class="text-sc-ink"
-									>{sortDir === 'asc' ? ' ▲' : ' ▼'}</span
-								>{/if}
+						<th class="px-2 py-2 {col.align === 'right' ? 'text-right' : 'text-left'}"
+							aria-sort={col.sortKey && sort === col.sortKey ? (sortDir === 'asc' ? 'ascending' : 'descending') : undefined}>
+							{#if col.sortKey}
+								<button class="hover:text-sc-ink" on:click={() => toggleSort(col)}>{col.label}
+									{#if sort === col.sortKey}<span aria-hidden="true">{sortDir === 'asc' ? ' ▲' : ' ▼'}</span>{/if}
+								</button>
+							{:else}{col.label}{/if}
 						</th>
 					{/each}
 				</tr>
@@ -517,7 +562,7 @@
 								<button
 									class="text-sc-ink3 hover:text-sc-ink"
 									on:click={() => toggleExpand(trade.id)}
-									aria-label="Toggle detail"
+									aria-label="Toggle trade {trade.id} detail"
 								>
 									{expandedId === trade.id ? '▾' : '▸'}
 								</button>
@@ -614,7 +659,9 @@
 				{:else}
 					<tr>
 						<td colspan={COLUMNS.length} class="py-8 text-center text-sc-ink3 text-xs">
-							{loading ? 'Loading…' : 'No trades match these filters'}
+							{#if loading}Loading…{:else if error}Trade history unavailable
+							{:else if filtersActive}No trades match these filters. <button class="underline" on:click={clearFilters}>Clear filters</button>
+							{:else}No trades recorded yet. <a class="underline" href="/paper-trades">Open Paper Trades</a>{/if}
 						</td>
 					</tr>
 				{/if}
@@ -623,7 +670,7 @@
 	</div>
 
 	<!-- Pagination -->
-	<div class="flex items-center justify-between gap-2 px-4 py-2 border-t border-sc-line text-xs">
+	<div class="flex flex-wrap items-center justify-between gap-2 px-4 py-2 border-t border-sc-line text-xs">
 		<div class="flex items-center gap-2">
 			<button class="terminal-button text-[12px]" on:click={prevPage} disabled={offset === 0 || loading}>Prev</button>
 			<button
@@ -654,8 +701,8 @@
 		line-height: 1.2;
 	}
 	.stat-label {
-		color: #6b7280;
-		font-size: 10px;
+		color: var(--text-secondary);
+		font-size: 11px;
 		text-transform: uppercase;
 		letter-spacing: 0.03em;
 	}
@@ -664,27 +711,27 @@
 		font-weight: 700;
 	}
 	.stat-sub {
-		color: #4b5563;
-		font-size: 10px;
-	}
-	.filter-input {
-		background: #0c0e11;
-		border: 1px solid #2a2f38;
-		color: #d1d5db;
-		padding: 0.2rem 0.4rem;
+		color: var(--text-secondary);
 		font-size: 11px;
 	}
+	.filter-input {
+		background: var(--bg-secondary);
+		border: 1px solid var(--border-color);
+		border-radius: 0.375rem;
+		color: var(--text-primary);
+		padding: 0.375rem 0.5rem;
+		font-size: 12px;
+	}
 	.filter-input:focus {
-		outline: none;
-		border-color: #2a2f38;
+		border-color: var(--text-secondary);
 	}
 	.detail {
 		display: flex;
 		flex-direction: column;
 	}
 	.detail-k {
-		color: #6b7280;
-		font-size: 10px;
+		color: var(--text-secondary);
+		font-size: 11px;
 		text-transform: uppercase;
 	}
 	.detail-v {

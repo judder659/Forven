@@ -79,11 +79,12 @@ def _bars(start: str, periods: int, freq: str = "h", price: float = 100.0) -> pd
 
 
 def _write_parquet(path: Path, frame: pd.DataFrame, meta: dict[bytes, bytes] | None = None) -> None:
-    import pyarrow as pa
     import pyarrow.parquet as pq
 
+    from forven.columnar import frame_to_arrow
+
     path.parent.mkdir(parents=True, exist_ok=True)
-    table = pa.Table.from_pandas(frame, preserve_index=False)
+    table = frame_to_arrow(frame)
     if meta:
         table = table.replace_schema_metadata({**(table.schema.metadata or {}), **meta})
     pq.write_table(table, path)

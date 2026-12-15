@@ -2305,8 +2305,15 @@ def get_positions(testnet: bool = True, *, account_address: str | None = None) -
     else:
         _, info, address = get_exchange(testnet)
     state = _with_breaker("account", hl_account_breaker, info.user_state, address)
+    # Only an explicit list can establish an empty account. Treating a
+    # missing response as [] can close real positions and strip their stops.
+    if (
+        not isinstance(state, dict) or state.get("error") or state.get("degraded")
+        or state.get("status") in ("err", "error", "failed") or not isinstance(state.get("assetPositions"), list)
+    ):
+        raise ValueError("Incomplete Hyperliquid position response. Verify the account and retry.")
     return {
-        "positions": state.get("assetPositions", []),
+        "positions": state["assetPositions"],
         "marginSummary": state.get("marginSummary", {}),
     }
 

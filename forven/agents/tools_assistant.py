@@ -11,14 +11,11 @@ direct (no-confirmation) use:
     is linked to it.
   * ``assistant_run_backtest`` — runs a LOCAL backtest for a strategy (same
     engine the deepdive tools use), avoiding the remote HTTP backtest service.
-  * ``assistant_register_strategy_file`` — register a custom strategy .py file
-    (drop zone) into quick_screen.
-  * ``assistant_enqueue_candidate`` — pre-screen a strategy and submit it into
-    the GAUNTLET (automated evaluation). Enters evaluation only; never paper/live.
+  * ``assistant_enqueue_candidate`` — queue or reuse the scheduler's canonical
+    Quick Screen and Gauntlet workflow. No direct transition is requested.
 
-Mutating lifecycle actions that put a strategy live or spawn work (promote to
-paper/live, assign work) are intentionally NOT here — they live in the confirm
-tier and route through the operator confirm card.
+The operator must confirm custom strategy imports, task assignment and
+non-live stage changes. Live admission and graduation use separate controls.
 """
 
 import json as _json
@@ -146,18 +143,20 @@ def _tool_get_portfolio_status() -> str:
 @register_tool(
     name="get_pipeline_status",
     description=(
-        "Read the strategy evolution pipeline: counts and example names by stage "
-        "(quick_screen, gauntlet, paper, live_graduated, archived, rejected). "
-        "Use this to answer 'what's in the pipeline?'."
+        "Read active pipeline counts, with live probation separate from graduated live. "
+        "See queue depth, the largest wait and scheduler worker activity. A missing or stale "
+        "sample means the worker count is unknown. Use list_strategies for names and history."
     ),
     input_schema={"type": "object", "properties": {}, "required": []},
     permissions={"brain", None},
 )
 def _tool_get_pipeline_status() -> str:
-    from forven.context import _format_evolution_status
+    from forven.pipeline_activity import pipeline_activity
 
-    text = _format_evolution_status()
-    return text or "No strategies in the pipeline yet."
+    try:
+        return _json.dumps(pipeline_activity(get_db))
+    except Exception:
+        return _json.dumps({"ok": False, "error": "Pipeline data unavailable. Check Diagnostics before queueing work."})
 
 
 @register_tool(
@@ -310,8 +309,9 @@ def _tool_open_app_page(route: str) -> str:
     name="list_strategies",
     description=(
         "List strategies with headline metrics, optionally filtered by stage "
-        "(quick_screen, gauntlet, paper, live_graduated, archived, rejected) and/or "
-        "a search string (matched against id/name/symbol). Use this to answer "
+        "(quick_screen, gauntlet, paper, live_graduated, archived, rejected) or by "
+        "searching id/name/symbol. Stored live_graduated includes probation. "
+        "Check get_gate_report to distinguish it. Use this to answer "
         "'what's on paper?', 'find my BTC strategies', etc. For one strategy's full "
         "detail use get_strategy_detail; for why it can/can't advance use get_gate_report."
     ),
@@ -366,11 +366,9 @@ def _tool_list_strategies(stage: str = "", search: str = "", limit: int = 25) ->
 @register_tool(
     name="get_gate_report",
     description=(
-        "Why can/can't a strategy advance to its next stage (target_stage): "
-        "readiness steps (pass/fail with detail) ending in the real gate as a dry "
-        "run, plus the gauntlet test rollup. For paper strategies the steps are the "
-        "paper→live checklist and gate. THE tool for 'why is this stuck?' / 'what "
-        "does it still need?'."
+        "Read the current gate, actual measurements and thresholds. Follow next_action and "
+        "distinguish evidence waits from failed_gates. Check data_readiness before retrying "
+        "a blocked test. Live probation and graduation require operator controls."
     ),
     input_schema={
         "type": "object",
@@ -382,68 +380,12 @@ def _tool_list_strategies(stage: str = "", search: str = "", limit: int = 25) ->
     permissions={"brain", None},
 )
 def _tool_get_gate_report(strategy_id: str) -> str:
-    sid = str(strategy_id or "").strip()
-    if not sid:
-        return "Error: strategy_id is required."
-    with get_db() as conn:
-        row = conn.execute(
-            "SELECT id, name, stage, status FROM strategies WHERE id = ?", (sid,)
-        ).fetchone()
-    if not row:
-        return f"No strategy found with id {sid}."
-    stage = row["stage"] or row["status"]
-    from forven.policy import check_paper_live_readiness, check_promotion_readiness, normalize_stage
+    # As with get_datasets, resolve the diagnostic service only when this
+    # tool executes. Agent registration must stay independent of the API layer.
+    import importlib
 
-    is_paper = normalize_stage(stage) == "paper"
-    # A paper strategy's next hop is live: report the paper->live gate, not the
-    # gauntlet->paper checklist it already cleared.
-    out: dict = {"strategy_id": sid, "name": row["name"], "stage": stage,
-                 "target_stage": "live_graduated" if is_paper else "paper"}
-
-    try:
-        if is_paper:
-            readiness = check_paper_live_readiness(sid, include_gate=True)
-        else:
-            readiness = check_promotion_readiness(sid)
-        out["promotion_ready"] = readiness.get("ready")
-        out["readiness_steps"] = [
-            {"name": s.get("name"), "status": s.get("status"), "detail": s.get("detail"),
-             "reason_code": s.get("reason_code")}
-            for s in (readiness.get("steps") or [])
-        ]
-    except Exception as exc:
-        out["readiness_error"] = str(exc)
-
-    try:
-        from forven.gauntlet.status import get_strategy_gauntlet_status
-
-        g = get_strategy_gauntlet_status(sid)
-        if isinstance(g, dict) and not g.get("error"):
-            tests = g.get("tests") or {}
-            out["gauntlet"] = {
-                "passed_tests": g.get("passed_tests"),
-                "missing_required": g.get("missing_required"),
-                "current_step": g.get("current_step"),
-                "robustness_score": g.get("robustness_score", g.get("score")),
-                "min_robustness": g.get("min_robustness"),
-                "tests": {
-                    k: {"status": v.get("status"), "verdict": v.get("verdict"), "stale": v.get("stale")}
-                    for k, v in tests.items()
-                    if isinstance(v, dict)
-                },
-            }
-    except Exception as exc:
-        out["gauntlet_error"] = str(exc)
-
-    if is_paper:
-        out["note"] = (
-            "Paper->live: even with every gate green, live promotion needs the "
-            "operator's typed GO LIVE approval."
-        )
-
-    failed = [s["name"] for s in out.get("readiness_steps", []) if s.get("status") == "failed"]
-    out["failed_gates"] = failed
-    return _json.dumps(out, indent=2, default=str)
+    service = importlib.import_module("forven.gate_report")
+    return _json.dumps(service.strategy_gate_report(strategy_id), default=str)
 
 
 _LIVE_STAGES = {"live_graduated", "deployed"}
@@ -1002,95 +944,9 @@ def _tool_assistant_run_backtest(
 
 
 # ---------------------------------------------------------------------------
-# Drop-zone register + enqueue-to-gauntlet (operator-authorized direct use)
-#
-# Lets the assistant run the discovery loop from chat: register a custom
-# strategy file, then submit a candidate into the GAUNTLET (the automated
-# 12-step evaluation). Enqueue enters EVALUATION only — it advances to the
-# 'gauntlet' stage, never to paper/live (those stay confirm-gated via the
-# promote_strategy tool, which surfaces an operator confirm card).
+# Drop Zone tools submit canonical workflow requests without promoting or
+# substituting local screening thresholds for the operator's current settings.
 # ---------------------------------------------------------------------------
-
-# Quick-screen gate thresholds (judged on BOTH the IS and OOS windows of a
-# canonical backtest over the configured Backtest window). Mirrors forven/agent/client.py.
-_QUICK_SCREEN = {
-    "min_profit_factor": 1.05, "min_sharpe": 0.0, "max_sharpe": 5.0,
-    "max_drawdown_pct": 0.30, "min_trades_oos": 15, "min_trades_is": 20,
-    "min_total_return_pct": 0.0,
-}
-
-
-def _bt_side(result: dict, side: str) -> dict:
-    """Pull an in_sample/out_of_sample block from a backtest result (handles
-    both top-level and metrics-nested shapes)."""
-    if isinstance(result, dict):
-        if isinstance(result.get(side), dict):
-            return result[side]
-        m = result.get("metrics")
-        if isinstance(m, dict) and isinstance(m.get(side), dict):
-            return m[side]
-    return {}
-
-
-def _quick_screen(compact: dict) -> dict:
-    """Pre-screen compact IS/OOS metrics against the quick-screen gate."""
-    from forven import quick_screen_rule
-
-    try:
-        from forven.policy import load_pipeline_config
-
-        cfg = load_pipeline_config().get("quick_screen") or {}
-    except Exception:  # noqa: BLE001 - a pre-check never fails on settings
-        cfg = {}
-    if not quick_screen_rule.is_strict(cfg):
-        return _fair_sample_pre_screen(compact, cfg)
-    reasons: list[str] = []
-
-    def num(x):
-        return x if isinstance(x, (int, float)) else None
-
-    for side, min_tr in (("in_sample", _QUICK_SCREEN["min_trades_is"]),
-                         ("out_of_sample", _QUICK_SCREEN["min_trades_oos"])):
-        s = compact.get(side, {}) if isinstance(compact, dict) else {}
-        pf, sh, tr = num(s.get("profit_factor")), num(s.get("sharpe")), num(s.get("total_trades"))
-        dd, ret = num(s.get("max_drawdown_pct")), num(s.get("total_return_pct"))
-        if pf is None or pf < _QUICK_SCREEN["min_profit_factor"]:
-            reasons.append(f"{side} profit_factor {pf} < {_QUICK_SCREEN['min_profit_factor']}")
-        if sh is None or sh < _QUICK_SCREEN["min_sharpe"] or sh > _QUICK_SCREEN["max_sharpe"]:
-            reasons.append(f"{side} sharpe {sh} out of [0,5]")
-        if dd is None or dd >= _QUICK_SCREEN["max_drawdown_pct"]:
-            reasons.append(f"{side} max_drawdown_pct {dd} >= 0.30")
-        if tr is None or tr < min_tr:
-            reasons.append(f"{side} total_trades {tr} < {min_tr}")
-        if ret is None or ret < _QUICK_SCREEN["min_total_return_pct"]:
-            reasons.append(f"{side} total_return_pct {ret} < 0")
-    return {"pass": not reasons, "reasons": reasons}
-
-
-def _fair_sample_pre_screen(compact: dict, cfg: dict) -> dict:
-    """The fair-sample quick screen (2026-10 gate plan) on one backtest's slices.
-
-    Mirrors forven.quick_screen_rule: whole-window trades, Sharpe, profit factor,
-    return and drawdown, plus an out-of-sample slice that must not lose badly. A
-    window short of trades is reported, but the gauntlet's own quick screen widens
-    the window before judging, so it is not a verdict on the strategy.
-    """
-    from forven import quick_screen_rule
-
-    reasons = list(quick_screen_rule.fair_sample_failures(compact, cfg))
-    floor = int(cfg.get("min_trades") or 20)
-    trades = quick_screen_rule.whole_window_trades(compact) or 0
-    if trades < floor:
-        reasons.append(
-            f"{trades:.0f} trades over the whole window < {floor}: the gauntlet's quick screen "
-            f"widens the window (up to {int(cfg.get('max_window_days') or 0)} days) before judging"
-        )
-    for side in ("in_sample", "out_of_sample"):
-        sharpe = (compact.get(side) or {}).get("sharpe") if isinstance(compact, dict) else None
-        if isinstance(sharpe, (int, float)) and sharpe > _QUICK_SCREEN["max_sharpe"]:
-            reasons.append(f"{side} sharpe {sharpe} > {_QUICK_SCREEN['max_sharpe']} (implausible: check for a leak)")
-    return {"pass": not reasons, "reasons": reasons}
-
 
 @register_tool(
     name="assistant_register_strategy_file",
@@ -1129,15 +985,10 @@ def _tool_assistant_register_strategy_file(file_path: str, session_id: str | Non
 @register_tool(
     name="assistant_enqueue_candidate",
     description=(
-        "Submit a quick_screen strategy into the GAUNTLET (the automated 12-step "
-        "evaluation) after a quick pre-screen. Runs a canonical backtest over the "
-        "configured Backtest window (Settings > Lab), "
-        "checks BOTH the in-sample and out-of-sample windows against the quick-screen "
-        "gate, and — only if it passes — advances the strategy to the 'gauntlet' stage "
-        "so the background Advancer evaluates it toward paper. This enters EVALUATION "
-        "ONLY; it never promotes to paper or live (that stays operator-confirmed via "
-        "promote_strategy). Returns the metrics, the pre-screen verdict, and whether "
-        "it was enqueued. dataset_id defaults to the strategy's own symbol+timeframe."
+        "Queue or reuse the registered candidate's canonical Quick Screen and Gauntlet workflow. "
+        "Use the saved dataset and settings. An enqueued result is pending, not a gate pass. "
+        "Read get_gate_report for progress, measurements and repair instructions. "
+        "Never starts a competing backtest or bypasses a gate."
     ),
     input_schema={
         "type": "object",
@@ -1155,59 +1006,8 @@ def _tool_assistant_enqueue_candidate(
     dataset_id: str | None = None,
     trade_mode: str | None = None,
 ) -> str:
-    from forven.api_core import post_backtesting_run
-    from forven.brain import promote_strategy
+    import importlib
 
-    sid = str(strategy_id or "").strip()
-    if not sid:
-        return "Error: strategy_id is required."
-
-    ds = str(dataset_id or "").strip()
-    if not ds:
-        with get_db() as conn:
-            row = conn.execute(
-                "SELECT symbol, timeframe FROM strategies WHERE id = ?", (sid,)
-            ).fetchone()
-        if not row:
-            return f"No strategy found with id {sid}."
-        sym = (row["symbol"] or "BTC").strip()
-        tf = (row["timeframe"] or "1h").strip()
-        if "-" in sym:  # already a dataset-ish string like BTC/USDT-1h
-            ds = sym
-        else:
-            if "/" not in sym:
-                sym = f"{sym}/USDT"
-            ds = f"{sym}-{tf}"
-
-    body = {"strategy_id": sid, "dataset_id": ds, "request_source": "in_app_agent"}
-    if trade_mode:
-        body["trade_mode"] = str(trade_mode).strip()
-    try:
-        result = post_backtesting_run(body)
-    except Exception as exc:
-        return f"Backtest failed for {sid} on {ds}: {exc}"
-    if isinstance(result, dict) and result.get("error"):
-        return f"Backtest error for {sid}: {result['error']}"
-
-    keys = ("profit_factor", "sharpe", "total_trades", "max_drawdown_pct", "win_rate", "total_return_pct")
-    compact = {
-        "in_sample": {k: _bt_side(result, "in_sample").get(k) for k in keys},
-        "out_of_sample": {k: _bt_side(result, "out_of_sample").get(k) for k in keys},
-    }
-    screen = _quick_screen(compact)
-    out = {"strategy_id": sid, "dataset_id": ds, "metrics": compact,
-           "quick_screen": screen, "enqueued": False}
-    if not screen["pass"]:
-        out["message"] = ("Did not pass the quick-screen pre-check; not enqueued. "
-                          + "; ".join(screen["reasons"][:4]))
-        return _json.dumps(out, indent=2, default=str)
-
-    ok, msg = promote_strategy(sid, "gauntlet")
-    advanced = bool(ok) or ("gauntlet" in str(msg).lower())
-    out["enqueued"] = advanced
-    out["promotion_message"] = msg
-    out["message"] = (
-        f"Enqueued {sid} into the gauntlet for automated evaluation toward paper."
-        if advanced else f"Pre-screen passed but enqueue was blocked: {msg}"
-    )
-    return _json.dumps(out, indent=2, default=str)
+    service = importlib.import_module("forven.agent_queue")
+    result = service.enqueue_candidate(strategy_id, dataset_id=dataset_id, trade_mode=trade_mode)
+    return _json.dumps(result, default=str)

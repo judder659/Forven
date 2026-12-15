@@ -27,6 +27,8 @@ ratchet (tests/test_finish_db_layering.py).
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass
 import math
 from typing import Any
 
@@ -49,7 +51,7 @@ def _coerce_optional_float(value: object) -> float | None:
         return None
     try:
         result = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return result if math.isfinite(result) else None
 
@@ -64,6 +66,13 @@ def is_strict(cfg: object) -> bool:
     return rule(cfg) == RULE_STRICT
 
 
+def window_ceiling_days(cfg: object) -> int:
+    """Zero disables widening while retaining the fair-sample counting rule."""
+    raw = cfg.get("max_window_days") if isinstance(cfg, dict) else None
+    ceiling = _coerce_optional_float(raw)
+    return max(0, int(ceiling)) if ceiling is not None else int(DEFAULTS["max_window_days"])
+
+
 def window_ladder(base_days: int, cfg: object) -> list[int]:
     """The wider windows to try after ``base_days``, in order (empty under strict).
 
@@ -72,9 +81,7 @@ def window_ladder(base_days: int, cfg: object) -> list[int]:
     """
     if is_strict(cfg):
         return []
-    raw = (cfg or {}).get("max_window_days", DEFAULTS["max_window_days"]) if isinstance(cfg, dict) else None
-    ceiling = _coerce_optional_float(raw)
-    ceiling_days = int(ceiling) if ceiling is not None else int(DEFAULTS["max_window_days"])
+    ceiling_days = window_ceiling_days(cfg)
     base = max(1, int(base_days or 1))
     rungs: list[int] = []
     days = base
@@ -87,9 +94,43 @@ def window_ladder(base_days: int, cfg: object) -> list[int]:
 def _section(metrics: dict, *keys: str) -> dict:
     for key in keys:
         value = metrics.get(key)
-        if isinstance(value, dict):
-            return value
+        if isinstance(value, dict) and value:
+            # Historic reports put dates and counts alongside a nested metrics
+            # object. Inner observations win without losing the outer metadata.
+            nested = value.get("metrics")
+            section = {**value, **nested} if isinstance(nested, dict) else dict(value)
+            for field, aliases in (
+                ("total_trades", ("trades", "num_trades")),
+                ("sharpe", ("sharpe_ratio",)),
+                ("profit_factor", ("pf",)),
+                ("max_drawdown_pct", ("max_drawdown", "max_dd", "drawdown")),
+                ("total_return_pct", ("total_return",)),
+            ):
+                if section.get(field) is None:
+                    for alias in aliases:
+                        if section.get(alias) is not None:
+                            section[field] = section[alias]
+                            break
+            return section
     return {}
+
+
+def explicit_slices(metrics: dict) -> tuple[dict, dict]:
+    """Read only the stated IS/OOS slices, including legacy aliases and wrappers."""
+    return _section(metrics, "in_sample", "is"), _section(metrics, "out_of_sample", "oos")
+
+
+def _compound_rate(growth: float, months: float, period: float) -> float | None:
+    """Geometric change per period, when representable and supported by a full month."""
+    if months < 1 or not math.isfinite(months) or not math.isfinite(growth) or growth < 0:
+        return None
+    if growth == 0:
+        return -1.0
+    try:
+        result = math.expm1(math.log(growth) * (period / months))
+    except OverflowError:
+        return None
+    return result if math.isfinite(result) else None
 
 
 def combine_is_oos_metrics(in_sample: object, out_of_sample: object) -> dict:
@@ -142,10 +183,14 @@ def combine_is_oos_metrics(in_sample: object, out_of_sample: object) -> dict:
 
     win_rate = (wins / total_trades) if total_trades > 0 else 0.0
     profit_factor = (gross_profit / gross_loss) if gross_loss > 0 else 0.0
-    monthly_return_pct = (total_return_pct / months) if months > 0 else None
-    annualized_return_pct = (
-        (1.0 + total_return_pct) ** (12.0 / months) - 1.0 if months > 0 else None
-    )
+    # A missing slice duration cannot turn the other slice into the denominator
+    # for both. Keep the gate inputs separate from the derived rate display.
+    slices = [part for part in (is_dict, oos_dict) if part]
+    duration_known = all(_num(part, "backtest_months") > 0 for part in slices) and math.isfinite(months)
+    returns_known = all(_coerce_optional_float(part.get("total_return_pct")) is not None for part in slices)
+    usable = duration_known and returns_known and is_return >= -1 and oos_return >= -1
+    monthly_return_pct = _compound_rate(1 + total_return_pct, months, 1) if usable else None
+    annualized_return_pct = _compound_rate(1 + total_return_pct, months, 12) if usable else None
 
     is_avg_trade = _num(is_dict, "avg_trade_pct")
     oos_avg_trade = _num(oos_dict, "avg_trade_pct")
@@ -193,8 +238,12 @@ def combine_is_oos_metrics(in_sample: object, out_of_sample: object) -> dict:
         "profit_factor": profit_factor,
         "total_return_pct": total_return_pct,
         "backtest_months": months,
+        "duration_known": duration_known,
+        "returns_known": returns_known,
         "monthly_return_pct": monthly_return_pct,
         "annualized_return_pct": annualized_return_pct,
+        # Same minimum history as strategies.backtest.compute_metrics.
+        "annualized_return_reliable": annualized_return_pct is not None and months >= 3.0,
         "avg_trade_pct": avg_trade_pct,
         "avg_bars_held": avg_bars_held,
         "sharpe": sharpe,
@@ -215,14 +264,11 @@ def _slices(metrics: dict) -> tuple[dict, dict]:
     (strategies/backtest.py), so a blob with an in-sample section and no
     out-of-sample section reads its out-of-sample slice from the top level.
     """
-    in_sample = _section(metrics, "in_sample", "is")
-    out_of_sample = _section(metrics, "out_of_sample", "oos")
+    in_sample, out_of_sample = explicit_slices(metrics)
     if in_sample and not out_of_sample:
         flat = {key: value for key, value in metrics.items() if not isinstance(value, dict)}
         if _trades(flat) is not None:
-            if flat.get("sharpe") is None and flat.get("sharpe_ratio") is not None:
-                flat["sharpe"] = flat["sharpe_ratio"]
-            out_of_sample = flat
+            out_of_sample = _section({"headline": flat}, "headline")
     return in_sample, out_of_sample
 
 
@@ -276,9 +322,15 @@ def whole_window(metrics: object) -> dict:
 def _trades(section: dict) -> float | None:
     for key in ("total_trades", "trades", "num_trades"):
         value = _coerce_optional_float(section.get(key))
-        if value is not None:
+        if value is not None and value >= 0 and value.is_integer():
             return value
     return None
+
+
+def largest_sample_trades(metrics: dict) -> float | None:
+    """The strict screen uses the largest measured slice, never the sum."""
+    counts = [_trades(section) for section in (metrics, *explicit_slices(metrics))]
+    return max((count for count in counts if count is not None), default=None)
 
 
 def whole_window_trades(metrics: object) -> float | None:
@@ -320,40 +372,107 @@ def _ratio(value: object, default: float) -> float:
     return parsed / 100.0 if abs(parsed) > 1.0 else parsed
 
 
-def fair_sample_failures(metrics: object, cfg: object) -> list[str]:
-    """Why the whole screen window fails the fair-sample rule (empty = it passes).
+@dataclass(frozen=True, slots=True)
+class ScreenMeasurements:
+    """Required performance observations in the engine's original ratio units."""
 
-    ``cfg`` is the ``quick_screen`` config section. The trade floor, integrity,
-    implausible-metrics and robustness checks stay with the callers.
+    total_return: float | None
+    sharpe: float | None
+    drawdown: float | None
+
+    def missing_reason(self) -> str | None:
+        missing = [
+            label for label, value in (
+                ("return", self.total_return), ("Sharpe", self.sharpe), ("drawdown", self.drawdown),
+            ) if value is None
+        ]
+        if not missing:
+            return None
+        return f"Quick Screen cannot measure {', '.join(missing)}. Rerun the screen backtest."
+
+
+def measured_number(section: dict, *names: str) -> float | None:
+    """Accept legacy field names without turning invalid numbers into real zeros."""
+    for name in names:
+        if section.get(name) is not None:
+            return _coerce_optional_float(section[name])
+    return None
+
+
+def screen_measurements(metrics: dict, *, whole: dict | None = None) -> ScreenMeasurements:
+    """A combined result needs observations from every traded slice.
+
+    The reporting view can estimate some fields from one leg alone and uses
+    placeholders on legacy rows. No gate may grade those as measurements.
+    Zero-trade legs carry no decision weight and may lack observations.
+    """
+    traded = [part for part in _slices(metrics) if part and _trades(part) != 0] if whole is not None else []
+    sample = whole if whole is not None else metrics
+
+    def value(*names: str) -> float | None:
+        if any(measured_number(part, *names) is None for part in traded):
+            return None
+        return measured_number(sample, *names)
+
+    return ScreenMeasurements(
+        value("total_return_pct", "total_return"), value("sharpe", "sharpe_ratio"),
+        value("max_drawdown_pct", "max_drawdown", "max_dd", "drawdown"),
+    )
+
+
+def strict_target(metrics: dict) -> dict:
+    """Prefer explicit OOS measurements with historical headline fallbacks."""
+    _, out_of_sample = explicit_slices(metrics)
+    if not out_of_sample:
+        return metrics
+    return {**metrics, **{key: value for key, value in out_of_sample.items() if value is not None}}
+
+
+def fair_sample_assessment(
+    metrics: object, cfg: object, *, observe: Callable[..., None] | None = None,
+) -> tuple[list[str], str | None]:
+    """Return measured failures separately from evidence gaps in the screen.
+
+    The trade floor, integrity, implausible-metrics and robustness checks stay
+    with the callers. A preview can show the genuine observations independently.
     """
     if not isinstance(metrics, dict) or not metrics:
-        return []  # nothing measured: the callers' evidence checks own that case
+        return [], "No quick-screen metrics. Rerun the screen backtest."
     cfg = cfg if isinstance(cfg, dict) else {}
     whole = whole_window(metrics)
     failures: list[str] = []
-
-    total_return_pp = (_coerce_optional_float(whole.get("total_return_pct")) or 0.0) * 100.0
+    observed = screen_measurements(metrics, whole=whole)
+    total_return_pp = observed.total_return * 100.0 if observed.total_return is not None else None
     min_return = _coerce_optional_float(cfg.get("min_total_return_pct"))
     min_return = 0.0 if min_return is None else min_return
-    if total_return_pp < min_return:
+    if observe:
+        observe("return_pct", "Whole-window return", total_return_pp,
+                "gte", min_return, "%")
+    if total_return_pp is not None and total_return_pp < min_return:
         failures.append(f"whole-window return {total_return_pp:.2f}% < {min_return:.2f}%")
 
-    sharpe = _coerce_optional_float(whole.get("sharpe"))
-    if sharpe is None:
-        sharpe = _coerce_optional_float(whole.get("sharpe_ratio")) or 0.0
+    sharpe = observed.sharpe
     min_sharpe = _coerce_optional_float(cfg.get("min_sharpe"))
     min_sharpe = 0.0 if min_sharpe is None else min_sharpe
-    if sharpe <= min_sharpe:
+    if observe:
+        observe("sharpe", "Whole-window Sharpe", sharpe, "gt", min_sharpe,
+                approximate=bool(whole.get("sharpe_is_approximation")))
+    if sharpe is not None and sharpe <= min_sharpe:
         failures.append(f"whole-window Sharpe {sharpe:.2f} is not above {min_sharpe:.2f}")
 
     profit_factor = profit_factor_of(whole)
     min_profit_factor = _coerce_optional_float(cfg.get("min_profit_factor")) or 0.0
+    if observe and min_profit_factor > 0:
+        observe("profit_factor", "Whole-window profit factor", profit_factor, "gte", min_profit_factor)
     if min_profit_factor > 0 and profit_factor is not None and profit_factor < min_profit_factor:
         failures.append(f"whole-window profit factor {profit_factor:.2f} < {min_profit_factor:.2f}")
 
-    max_dd = _ratio(whole.get("max_drawdown_pct", whole.get("max_drawdown")), 0.0)
+    max_dd = _ratio(observed.drawdown, 0.0) if observed.drawdown is not None else None
     max_dd_limit = _ratio(cfg.get("max_drawdown_pct"), 0.30)
-    if max_dd > max_dd_limit:
+    if observe:
+        observe("drawdown_pct", "Maximum drawdown", max_dd, "lte", max_dd_limit, "ratio",
+                approximate=bool(whole.get("max_drawdown_is_approximation")))
+    if max_dd is not None and max_dd > max_dd_limit:
         failures.append(f"max_drawdown_pct {max_dd:.2%} > {max_dd_limit:.2%}")
 
     _in_sample, out_of_sample = _slices(metrics)
@@ -364,11 +483,20 @@ def fair_sample_failures(metrics: object, cfg: object) -> list[str]:
             oos_sharpe = _coerce_optional_float(out_of_sample.get("sharpe_ratio"))
         floor = _coerce_optional_float(cfg.get("min_oos_sharpe"))
         floor = float(DEFAULTS["min_oos_sharpe"]) if floor is None else floor
+        if observe:
+            observe("oos_sharpe", "Out-of-sample Sharpe", oos_sharpe, "gt", floor)
         if oos_sharpe is not None and oos_sharpe <= floor:
             failures.append(
                 f"out-of-sample Sharpe {oos_sharpe:.2f} is not above {floor:.2f} (loses badly out of sample)"
             )
-    return failures
+    return failures, observed.missing_reason()
+
+
+def fair_sample_failures(
+    metrics: object, cfg: object, *, observe: Callable[..., None] | None = None,
+) -> list[str]:
+    """Return measured misses for historical previews. Gates also require complete observations."""
+    return fair_sample_assessment(metrics, cfg, observe=observe)[0]
 
 
 def recorded_divergence(metrics: object) -> str:
@@ -397,8 +525,7 @@ def window_span_days(metrics: object) -> float | None:
 
     if not isinstance(metrics, dict):
         return None
-    in_sample = _section(metrics, "in_sample", "is")
-    out_of_sample = _section(metrics, "out_of_sample", "oos")
+    in_sample, out_of_sample = explicit_slices(metrics)
     start = in_sample.get("start_date") or metrics.get("start_date") or out_of_sample.get("start_date")
     end = out_of_sample.get("end_date") or metrics.get("end_date") or in_sample.get("end_date")
     try:

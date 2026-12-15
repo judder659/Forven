@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount, onDestroy } from 'svelte';
+	import { onMount, onDestroy, tick } from 'svelte';
 	import { goto } from '$app/navigation';
 	import {
 		getForvenAuthProviders,
@@ -43,21 +43,21 @@
 			label: 'Trading Mode',
 			subtitle: 'Paper or Hyperliquid',
 			heading: 'Choose how you want to start',
-			description: 'Start risk-free with Paper Trading, or connect a Hyperliquid API wallet now.',
+			description: 'Paper Trading uses simulated funds. A wallet is optional.',
 		},
 		{
 			id: 'ai',
 			label: 'AI Brain',
 			subtitle: 'Connect a model & pace',
 			heading: 'Connect an AI provider',
-			description: 'Powers strategy research, code generation, and the in-app assistant.',
+			description: 'Optional for manual backtests. Connect a model to use AI research and chat.',
 		},
 		{
 			id: 'data',
 			label: 'Market Data',
 			subtitle: 'Starter price history',
 			heading: 'Starter market data',
-			description: 'Make sure historical price candles are ready so backtests work right away.',
+			description: 'Use bundled historical prices or download additional markets.',
 		},
 		{
 			id: 'ready',
@@ -73,10 +73,15 @@
 		: 'paper';
 	let providers: ForvenAuthProviderStatus[] = [];
 	let providersLoading = true;
+	let providersPending = false;
+	let dataStepVisited = false;
 	let datasetCount = 0;
 	let activeDownloadJobs = 0;
 	let starterDataStarted = false;
 	let finishing = false;
+	let walletBusy = false;
+	let walletDirty = false;
+	let discardAction: (() => void) | null = null;
 	let skipConfirmOpen = false;
 	let maxStepVisited = 0;
 
@@ -85,6 +90,8 @@
 	}
 
 	async function refreshProviders(): Promise<void> {
+		if (providersPending) return;
+		providersPending = true;
 		try {
 			const response = await getForvenAuthProviders();
 			const list = Array.isArray(response)
@@ -95,13 +102,14 @@
 			// Keep prior snapshot on transient error.
 		} finally {
 			providersLoading = false;
+			providersPending = false;
 		}
 	}
 
 	async function checkInitialData(): Promise<void> {
 		try {
-			const catalog = await getCatalog({ stream: ['ohlcv'], limit: 1 });
-			if (typeof catalog?.total === 'number') {
+			const catalog = await getCatalog({ stream: ['ohlcv'], state: ['fresh', 'late', 'breach', 'frozen'], limit: 1 });
+			if (!dataStepVisited && typeof catalog?.total === 'number') {
 				datasetCount = catalog.total;
 			}
 		} catch {
@@ -184,10 +192,29 @@
 		return 'Finish & open workspace';
 	})();
 
+	function checkDraft(action: () => void): void {
+		if (finishing || walletBusy || discardAction) return;
+		if (walletDirty) {
+			discardAction = action;
+			void tick().then(() => dialog?.querySelector<HTMLElement>('[data-wallet-keep]')?.focus());
+		} else {
+			action();
+		}
+	}
+
+	function discardChanges(): void {
+		const action = discardAction;
+		discardAction = null;
+		walletDirty = false;
+		action?.();
+	}
+
 	function goTo(index: number): void {
-		if (index < 0 || index >= STEPS.length) return;
-		skipConfirmOpen = false;
-		wizardStep.set(index);
+		if (index < 0 || index >= STEPS.length || index === $wizardStep) return;
+		checkDraft(() => {
+			skipConfirmOpen = false;
+			wizardStep.set(index);
+		});
 	}
 
 	function handleDataStatusChange(status: {
@@ -195,6 +222,7 @@
 		activeJobs: number;
 		starterStarted: boolean;
 	}): void {
+		dataStepVisited = true;
 		datasetCount = status.datasetCount;
 		activeDownloadJobs = status.activeJobs;
 		starterDataStarted = status.starterStarted;
@@ -233,21 +261,57 @@
 	}
 
 	function requestSkipAll(): void {
+		checkDraft(() => void skipAll());
+	}
+
+	async function skipAll(): Promise<void> {
 		if (aiSatisfied) {
 			void completeWizard();
 			return;
 		}
 		skipConfirmOpen = true;
+		await tick();
+		dialog?.querySelector<HTMLElement>('[data-testid="wizard-skip-confirm"] button')?.focus();
 	}
 
+	let dialog: HTMLDivElement;
+	let prior: HTMLElement | null = null;
+	onMount(() => {
+		prior = document.activeElement as HTMLElement;
+		return () => prior?.focus();
+	});
+	async function focusHeading() {
+		await tick();
+		dialog?.querySelector<HTMLElement>('#wizard-step-heading')?.focus();
+		dialog?.querySelectorAll<HTMLElement>('.step-scroll, [data-step-body]').forEach((body) => {
+			body.scrollTop = 0;
+		});
+	}
+	$: if ($wizardOpen && $wizardStep >= 0) void focusHeading();
+
 	function handleKeydown(event: KeyboardEvent): void {
-		if (event.key === 'Escape' && $wizardOpen && !finishing) {
-			closeWizard();
+		if (event.key === 'Tab' && dialog) {
+			const stops = Array.from(dialog.querySelectorAll<HTMLElement>('button:enabled, a[href], input:enabled, select:enabled, textarea:enabled, [tabindex="0"]'))
+				.filter(el => el.getClientRects().length && el.tabIndex >= 0);
+			const idx = stops.indexOf(document.activeElement as HTMLElement);
+			if (idx < 0 || (event.shiftKey ? idx === 0 : idx === stops.length - 1)) {
+				event.preventDefault();
+				stops[event.shiftKey ? stops.length - 1 : 0]?.focus();
+			}
 		}
+		if (event.key === 'Escape' && $wizardOpen && !finishing) {
+			if (discardAction) discardAction = null;
+			else if (skipConfirmOpen) skipConfirmOpen = false;
+			else checkDraft(closeWizard);
+		}
+	}
+
+	function protectDraft(event: BeforeUnloadEvent): void {
+		if (walletBusy || walletDirty) event.preventDefault();
 	}
 </script>
 
-<svelte:window on:keydown={handleKeydown} />
+<svelte:window on:keydown={handleKeydown} on:beforeunload={protectDraft} />
 
 {#if $wizardOpen}
 	<div
@@ -256,7 +320,7 @@
 		role="presentation"
 	>
 		<div
-			role="dialog"
+			bind:this={dialog} role="dialog"
 			aria-modal="true"
 			aria-labelledby="wizard-step-heading"
 			class="rounded-lg flex flex-col md:flex-row w-full max-w-5xl h-full max-h-[88vh] bg-sc-panel border border-sc-line shadow-2xl overflow-hidden"
@@ -284,110 +348,125 @@
 				</button>
 			</div>
 
-			<section class="flex-1 min-w-0 flex flex-col bg-sc-panel">
-				<header class="flex items-start justify-between gap-4 px-6 py-4 border-b border-sc-line">
-					<div class="min-w-0">
-						<div class="flex items-center gap-2">
-							<span class="font-plex-mono text-[11px] text-sc-ink3">
-								Step {$wizardStep + 1} of {STEPS.length}
-							</span>
+			<section class="flex-1 min-h-0 min-w-0 flex flex-col bg-sc-panel">
+				<div class="step-scroll contents">
+					<header class="flex items-start justify-between gap-4 px-6 py-4 border-b border-sc-line">
+						<div class="min-w-0">
+							<div class="hidden md:flex items-center gap-2">
+								<span class="font-plex-mono text-[11px] text-sc-ink3">
+									Step {$wizardStep + 1} of {STEPS.length}
+								</span>
+							</div>
+							<h2 tabindex="-1" id="wizard-step-heading" class="text-[17px] font-semibold text-sc-ink tracking-[-0.01em] mt-0.5 focus:outline-none">
+								{step.heading}
+							</h2>
+							<p class="text-xs text-sc-ink2 mt-0.5">{step.description}</p>
 						</div>
-						<h2 id="wizard-step-heading" class="text-[17px] font-semibold text-sc-ink tracking-[-0.01em] mt-0.5">
-							{step.heading}
-						</h2>
-						<p class="text-xs text-sc-ink2 mt-0.5">{step.description}</p>
-					</div>
-					<button
-						type="button"
-						class="w-7 h-7 rounded-md flex items-center justify-center text-sc-ink3 hover:text-sc-ink hover:bg-sc-panel2 transition-colors focus:outline-none"
-						on:click={closeWizard}
-						aria-label="Close setup guide"
-						title="Close for now (resumes where you left off)"
-					>
-						✕
-					</button>
-				</header>
+						<button
+							type="button"
+							class="w-7 h-7 rounded-md flex items-center justify-center text-sc-ink3 hover:text-sc-ink hover:bg-sc-panel2 transition-colors focus:outline-none"
+							disabled={finishing || walletBusy}
+							on:click={() => checkDraft(closeWizard)}
+							aria-label="Close setup guide"
+							title="Close for now (resumes where you left off)"
+						>
+							✕
+						</button>
+					</header>
 
-				<div class="flex-1 min-h-0 overflow-y-auto px-6 py-5">
-					{#if step.id === 'welcome'}
-						<WelcomeStep />
-					{:else if step.id === 'trading'}
-						<TradingModeStep
-							{settings}
-							bind:mode={tradingMode}
-							{onSettingsUpdated}
-						/>
-					{:else if step.id === 'ai'}
-						<AiBrainStep
-							{providers}
-							loading={providersLoading}
-							{settings}
-							onProvidersChanged={refreshProviders}
-							{onSettingsUpdated}
-						/>
-					{:else if step.id === 'data'}
-						<MarketDataStep onStatusChange={handleDataStatusChange} />
-					{:else if step.id === 'ready'}
-						<ReadyStep
-							{tradingMode}
-							{hyperliquidConfigured}
-							{hyperliquidTestnet}
-							{connectedProviderIds}
-							{datasetCount}
-							{activeDownloadJobs}
-							{starterDataStarted}
-							{finishing}
-							onJumpToStep={goTo}
-							onLaunchRoute={(href) => void completeWizard(href)}
-						/>
+					<div data-step-body class="flex-1 min-h-0 overflow-y-auto px-6 py-5">
+						{#if step.id === 'welcome'}
+							<WelcomeStep />
+						{:else if step.id === 'trading'}
+							<TradingModeStep
+								{settings}
+								bind:mode={tradingMode}
+								bind:busy={walletBusy}
+								bind:dirty={walletDirty}
+								{checkDraft}
+								{onSettingsUpdated}
+							/>
+						{:else if step.id === 'ai'}
+							<AiBrainStep
+								{providers}
+								loading={providersLoading}
+								{settings}
+								onProvidersChanged={refreshProviders}
+								{onSettingsUpdated}
+							/>
+						{:else if step.id === 'data'}
+							<MarketDataStep onStatusChange={handleDataStatusChange} />
+						{:else if step.id === 'ready'}
+							<ReadyStep
+								{tradingMode}
+								{hyperliquidConfigured}
+								{hyperliquidTestnet}
+								{connectedProviderIds}
+								{datasetCount}
+								{activeDownloadJobs}
+								{starterDataStarted}
+								{finishing}
+								onJumpToStep={goTo}
+								onLaunchRoute={(href) => void completeWizard(href)}
+							/>
+						{/if}
+					</div>
+
+					{#if skipConfirmOpen}
+						<div
+							class="px-6 py-3 border-t border-amber-500/30 bg-amber-500/[0.06] flex flex-wrap items-center justify-between gap-3"
+							role="region"
+							aria-label="Confirm skipping setup"
+							data-testid="wizard-skip-confirm"
+						>
+							<p class="text-xs text-amber-200/90">
+								Skip without connecting an AI provider? You can still explore and run manual backtests, and connect an AI provider anytime in <span class="font-medium text-sc-ink">Agents → Setup</span>.
+							</p>
+							<div class="flex flex-wrap items-center gap-2">
+								<button
+									type="button"
+									class="terminal-button text-[12px]"
+									on:click={() => {
+										skipConfirmOpen = false;
+										goTo(2);
+									}}
+								>
+									Connect AI first
+								</button>
+								<button
+									type="button"
+									class="terminal-button-primary text-[12px]"
+									disabled={finishing}
+									data-testid="wizard-skip-confirm-yes"
+									on:click={() => void completeWizard()}
+								>
+									{finishing ? 'Closing…' : 'Yes, skip for now'}
+								</button>
+							</div>
+						</div>
 					{/if}
 				</div>
 
-				{#if skipConfirmOpen}
-					<div
-						class="px-6 py-3 border-t border-amber-500/30 bg-amber-500/[0.06] flex flex-wrap items-center justify-between gap-3"
-						role="region"
-						aria-label="Confirm skipping setup"
-						data-testid="wizard-skip-confirm"
-					>
-						<p class="text-xs text-amber-200/90">
-							Skip without connecting an AI provider? You can still explore and run manual backtests, and connect an AI provider anytime in <span class="font-medium text-sc-ink">Agents → Setup</span>.
-						</p>
-						<div class="flex items-center gap-2 flex-shrink-0">
-							<button
-								type="button"
-								class="terminal-button text-[12px]"
-								on:click={() => {
-									skipConfirmOpen = false;
-									goTo(2);
-								}}
-							>
-								Connect AI first
-							</button>
-							<button
-								type="button"
-								class="terminal-button-primary text-[12px]"
-								disabled={finishing}
-								data-testid="wizard-skip-confirm-yes"
-								on:click={() => void completeWizard()}
-							>
-								{finishing ? 'Closing…' : 'Yes, skip for now'}
-							</button>
+				{#if discardAction}
+					<div class="shrink-0 border-t border-amber-500/30 bg-amber-500/[0.06] px-4 py-3" role="alert">
+						<p class="text-xs font-medium text-amber-200">Discard unsaved wallet changes?</p>
+						<div class="mt-2 flex flex-wrap gap-2">
+							<button type="button" data-wallet-keep class="terminal-button text-xs" on:click={() => (discardAction = null)}>Keep editing</button>
+							<button type="button" class="terminal-button text-xs text-red-300" on:click={discardChanges}>Discard changes</button>
 						</div>
 					</div>
-				{/if}
-
-				<footer class="flex items-center justify-between gap-3 px-6 py-3.5 border-t border-sc-line bg-sc-panel">
+				{:else}
+				<footer class="flex shrink-0 flex-wrap items-center justify-between gap-3 px-6 py-3.5 border-t border-sc-line bg-sc-panel">
 					<button
 						type="button"
 						class="terminal-button text-[12px]"
-						disabled={$wizardStep === 0 || finishing}
+						disabled={$wizardStep === 0 || finishing || walletBusy}
 						on:click={() => goTo($wizardStep - 1)}
 					>
 						← Back
 					</button>
 
-					<div class="flex items-center gap-2">
+					<div class="flex min-w-0 items-center gap-2">
 						{#if step.id === 'ready'}
 							<button
 								type="button"
@@ -402,7 +481,7 @@
 							<button
 								type="button"
 								class="terminal-button-primary text-[12px]"
-								disabled={finishing}
+								disabled={finishing || walletBusy}
 								data-testid="wizard-next-btn"
 								on:click={() => goTo($wizardStep + 1)}
 							>
@@ -411,7 +490,29 @@
 						{/if}
 					</div>
 				</footer>
+				{/if}
 			</section>
 		</div>
 	</div>
 {/if}
+
+<style>
+	/* At high zoom the heading and footer can consume the entire dialog.
+	   Scroll the heading with the step, keeping navigation reachable. */
+	@media (max-width: 359px), (max-height: 540px) {
+		.step-scroll {
+			display: block;
+			flex: 1;
+			min-height: 0;
+			overflow: auto;
+			overflow-wrap: anywhere;
+		}
+		.step-scroll > header, .step-scroll > [data-step-body], footer {
+			padding: 0.5rem;
+			gap: 0.5rem;
+		}
+		.step-scroll > [data-step-body] {
+			overflow: visible;
+		}
+	}
+</style>

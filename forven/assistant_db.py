@@ -230,6 +230,9 @@ def append_message(
     new_id = f"asm_{uuid.uuid4().hex[:12]}"
     now = _now()
     with get_db() as conn:
+        # Allocate and persist the sequence in one writer transaction. A tool
+        # completion and another chat turn can otherwise claim the same slot.
+        conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
             "SELECT COALESCE(MAX(seq), 0) FROM assistant_messages WHERE thread_id = ?",
             (thread_id,),
@@ -281,6 +284,19 @@ def get_message(message_id: str) -> dict[str, Any] | None:
             (message_id,),
         ).fetchone()
     return _row_to_message(row) if row else None
+
+
+def claim_pending_action(thread_id: str, action_id: str, *, approve: bool) -> bool:
+    """Only one decision may take effect, and only while the thread is active."""
+    with get_db() as conn:
+        claimed = conn.execute(
+            """UPDATE assistant_messages SET status = ?
+               WHERE id = ? AND thread_id = ? AND role = 'action' AND status = 'pending'
+                 AND EXISTS (SELECT 1 FROM assistant_threads WHERE id = ? AND archived_at IS NULL)""",
+            ("approved" if approve else "rejected", action_id, thread_id, thread_id),
+        )
+        conn.commit()
+        return claimed.rowcount == 1
 
 
 def set_message_status(message_id: str, status: str) -> None:

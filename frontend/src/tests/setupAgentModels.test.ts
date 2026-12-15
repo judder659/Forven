@@ -178,3 +178,71 @@ describe('Setup · Agent models', () => {
 		expect(api.updateForvenModelPolicy.mock.calls[0][0].fallback_chains['agent:brain']).toEqual(brainChain);
 	});
 });
+
+describe('Setup · Saved task credentials', () => {
+	it('requires deliberate clearing, supports discard and refreshes the saved state', async () => {
+		const recall = { provider: 'openai', model_id: 'gpt-6-luna', api_key_configured: true, base_url_configured: true, revision: 'before' };
+		api.getBrainAuxiliary.mockResolvedValue({ auxiliary: { recall } });
+		instance = mount(SetupAgentModels, { target, props: {} });
+		await flush();
+		const confirm = () => target.querySelector('input[aria-label="Clear saved credentials for Memory recall"]') as HTMLInputElement;
+		expect(confirm()?.checked).toBe(false);
+		expect(target.textContent).toContain('Saved key and endpoint');
+		await choose('Memory recall model', '');
+		expect(button('Save changes').disabled).toBe(true);
+		confirm().click();
+		await flush();
+		expect(button('Save changes').disabled).toBe(false);
+		button('Discard').click();
+		await flush();
+		expect(confirm().checked).toBe(false);
+		expect(api.updateBrainAuxiliary).not.toHaveBeenCalled();
+		await choose('Memory recall model', '');
+		confirm().click();
+		await flush();
+		api.getBrainAuxiliary.mockResolvedValue({ auxiliary: {} });
+		button('Save changes').click();
+		await flush();
+		expect(api.updateBrainAuxiliary).toHaveBeenCalledWith({
+			recall: { provider: null, model_id: null, expected_revision: 'before', clear_credentials: true },
+		});
+		expect(confirm()).toBeNull();
+		expect(api.updateForvenModelPolicy).not.toHaveBeenCalled();
+	});
+
+	it('blocks writes while the auxiliary snapshot is missing and retries safely', async () => {
+		api.getBrainAuxiliary.mockRejectedValueOnce(new Error('temporarily offline'));
+		instance = mount(SetupAgentModels, { target, props: {} });
+		await flush();
+		expect(target.textContent).toContain('background-task models');
+		await choose('Alpha model', OPUS);
+		expect(button('Save changes').disabled).toBe(true);
+		expect(api.updateForvenAgentModel).not.toHaveBeenCalled();
+		button('Discard').click();
+		await flush();
+		button('Retry').click();
+		await flush();
+		expect(target.textContent).not.toContain('background-task models');
+	});
+});
+
+it('requires a fresh review after the server rejects an outdated credential clear', async () => {
+	const recall = { provider: 'openai', model_id: 'gpt-6-luna', api_key_configured: true, revision: 'v1' };
+	api.getBrainAuxiliary.mockResolvedValue({ auxiliary: { recall } });
+	api.updateBrainAuxiliary.mockRejectedValueOnce(Object.assign(new Error('Model settings have changed.'), { status: 409 }));
+	instance = mount(SetupAgentModels, { target, props: {} });
+	await flush();
+	const confirm = () => target.querySelector('input[aria-label="Clear saved credentials for Memory recall"]') as HTMLInputElement;
+	confirm().click();
+	await flush();
+	button('Save changes').click();
+	await flush();
+	expect(button('Save changes').disabled).toBe(true);
+	expect(target.textContent).toContain('Model settings have changed.');
+	api.getBrainAuxiliary.mockResolvedValue({ auxiliary: { recall: { ...recall, revision: 'v2' } } });
+	button('Reload and discard edits').click();
+	await flush();
+	expect(confirm().checked).toBe(false);
+	expect(api.updateBrainAuxiliary).toHaveBeenCalledTimes(1);
+	expect(api.updateForvenModelPolicy).not.toHaveBeenCalled();
+});

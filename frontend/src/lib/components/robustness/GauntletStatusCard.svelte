@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { createEventDispatcher, onDestroy, onMount } from 'svelte';
+	import { createEventDispatcher, onDestroy, onMount, tick } from 'svelte';
 	import {
 		getGauntletStatus,
 		type DeflatedSharpeInfo,
@@ -8,6 +8,7 @@
 		type GauntletTestKey,
 	} from '$lib/api/lifecycle';
 	import { getApprovals } from '$lib/api/forven';
+	import { backtestConfidence } from '$lib/utils/strategyContainer/confidence';
 
 	export let strategyId: string;
 	export let stage: string | null | undefined = null;
@@ -48,6 +49,8 @@
 	let loading = true;
 	let error: string | null = null;
 	let pendingApprovalId: number | null = null;
+	let approvalUnavailable = false;
+	let generation = 0;
 	let pollHandle: ReturnType<typeof setTimeout> | null = null;
 	let destroyed = false;
 
@@ -62,7 +65,7 @@
 		const s = (displayTests[k]?.status ?? '').toLowerCase();
 		return s === 'submitted' || s === 'running' || s === 'queued' || s === 'pending';
 	});
-	$: staleTests = status ? TEST_ORDER.filter((k) => displayTests[k]?.stale === true) : [];
+	$: staleTests = status ? TEST_ORDER.filter((k) => isStale(displayTests[k])) : [];
 
 	function cancelPoll() {
 		if (pollHandle) {
@@ -79,35 +82,60 @@
 		}, pollIntervalMs);
 	}
 
-	async function loadPendingApproval() {
-		try {
-			const rows = await getApprovals({
-				status: 'pending',
-				approval_type: 'strategy_promotion_approval',
-				target_id: strategyId,
-				limit: 1,
-			});
-			const first = Array.isArray(rows) ? rows[0] : null;
-			const id = first && typeof first.id === 'number' ? first.id : null;
-			pendingApprovalId = id;
-		} catch {
-			pendingApprovalId = null;
+	async function paperApproval(next: GauntletStatus, id: string): Promise<number | null> {
+		if (next.pending_paper_approval_id !== undefined) {
+			if (next.pending_paper_approval_id === null) return null;
+			if (!Number.isSafeInteger(next.pending_paper_approval_id) || next.pending_paper_approval_id <= 0) {
+				throw new Error('Invalid paper approval ID');
+			}
+			return next.pending_paper_approval_id;
 		}
+		// During an upgrade an older API may omit the queue projection.
+		if (!next.ok || (next.stage ?? stage)?.toLowerCase() !== 'gauntlet') return null;
+		const rows = await getApprovals({
+			status: 'pending_approval',
+			approval_type: 'strategy_promotion_approval',
+			target_type: 'strategy',
+			target_id: id,
+		});
+		const request = rows.find((row) => row.target_id === id && row.requested_status === 'paper');
+		if (!request) return null;
+		if (!Number.isSafeInteger(request.id) || request.id <= 0) throw new Error('Invalid paper approval ID');
+		return request.id;
 	}
 
 	async function load(opts: { silent?: boolean } = {}) {
+		const id = strategyId;
+		const request = ++generation;
+		const current = () => !destroyed && generation === request && strategyId === id;
+		cancelPoll();
 		if (!opts.silent) loading = true;
 		error = null;
 		try {
-			const next = await getGauntletStatus(strategyId);
-			status = next;
-			dispatch('refresh', { status: next });
-			void loadPendingApproval();
+			const next = await getGauntletStatus(id);
+			if (!current()) return;
+			if (next.strategy_id !== id) throw new Error('The response belongs to another strategy. Refresh to retry.');
+			let approvalId: number | null = null;
+			let unavailable = false;
+			try {
+				approvalId = await paperApproval(next, id);
+			} catch {
+				unavailable = true;
+			}
+			if (!current()) return;
+			pendingApprovalId = approvalId;
+			approvalUnavailable = unavailable;
+			status = approvalId !== null || unavailable ? { ...next, ready_for_paper: false } : next;
+			dispatch('refresh', { status });
 		} catch (err) {
-			error = err instanceof Error ? err.message : 'Failed to load gauntlet status';
+			if (current()) error = err instanceof Error ? err.message : 'Failed to load Gauntlet status. Refresh to retry.';
 		} finally {
-			loading = false;
-			schedulePoll();
+			if (current()) {
+				loading = false;
+				// Let the new test entries update hasInFlight, including on first load.
+				await tick();
+				if (current()) schedulePoll();
+			}
 		}
 	}
 
@@ -129,6 +157,7 @@
 		lastStrategyId = strategyId;
 		status = null;
 		pendingApprovalId = null;
+		approvalUnavailable = false;
 		void load();
 	}
 
@@ -138,21 +167,21 @@
 		return v >= 100 ? '100' : v.toFixed(1);
 	}
 
-	function scoreTone(score: number | null | undefined, min: number | null | undefined): string {
-		if (score == null) return 'border-sc-line2 bg-sc-panel2 text-sc-ink2';
-		const v = Number(score);
-		const floor = min == null ? 50 : Number(min);
-		if (v >= floor + 20) return 'border-emerald-900 bg-emerald-500/10 text-emerald-400';
-		if (v >= floor) return 'border-yellow-900 bg-yellow-500/10 text-yellow-400';
-		return 'border-red-900 bg-red-500/10 text-red-400';
+	function isStale(entry: GauntletTestEntry | null | undefined): boolean {
+		return !!(entry?.stale || entry?.stale_engine || entry?.stale_source);
 	}
 
-	function dsrTone(dsr: number): string {
-		// Informational thresholds (the reject gate is opt-in): ~0.95 is the
-		// conventional significance bar for the Deflated Sharpe probability.
-		if (dsr >= 0.95) return 'border-emerald-900 bg-emerald-500/10 text-emerald-400';
-		if (dsr >= 0.8) return 'border-yellow-900 bg-yellow-500/10 text-yellow-400';
-		return 'border-red-900 bg-red-500/10 text-red-400';
+	function staleReason(entry: GauntletTestEntry | null | undefined): string {
+		if (entry?.stale_engine) return 'The backtest engine changed';
+		if (entry?.stale_source) return 'The strategy code changed';
+		return 'Params changed';
+	}
+
+	function dsrTone(verdict: string): string {
+		if (verdict === 'PASS') return 'border-emerald-900 bg-emerald-500/10 text-emerald-400';
+		if (verdict === 'LOW') return 'border-yellow-900 bg-yellow-500/10 text-yellow-400';
+		if (verdict === 'FAIL') return 'border-red-900 bg-red-500/10 text-red-400';
+		return 'border-sc-line text-sc-ink2';
 	}
 
 	function dsrTrialsLine(info: DeflatedSharpeInfo): string {
@@ -167,8 +196,8 @@
 	function dsrTitle(info: DeflatedSharpeInfo): string {
 		const swarm = info.swarm_cluster_attempts ?? 0;
 		const base =
-			'Deflated Sharpe Ratio: probability the edge is real after correcting for selection bias ' +
-			`across ${info.n_trials ?? '?'} effective trials (~0.95 = conventional significance).`;
+			'Backtest confidence adjusted for selection bias' +
+			(info.n_trials == null ? '.' : ` across ${info.n_trials} trials.`);
 		if (swarm > 0) {
 			return (
 				base +
@@ -182,12 +211,15 @@
 	function pillTone(entry: GauntletTestEntry | null | undefined): string {
 		const s = (entry?.status ?? 'not_started').toLowerCase();
 		const v = (entry?.verdict ?? '').toUpperCase();
+		if (isStale(entry) || ((s === 'succeeded' || s === 'passed') && (!v || entry?.error))) {
+			return 'border-amber-900 bg-amber-500/10 text-amber-400';
+		}
 		if ((s === 'succeeded' || s === 'passed') && entry?.rescued_by_fold_pass_rate) {
 			// Fold-rescued: passed the workflow on the fold floor, not on the raw
 			// WFA verdict — amber so it reads differently from an outright pass.
 			return 'border-amber-900 bg-amber-500/10 text-amber-400';
 		}
-		if ((s === 'succeeded' || s === 'passed') && (!v || v === 'PASS')) {
+		if (isPassed(entry)) {
 			return 'border-emerald-900 bg-emerald-500/10 text-emerald-400';
 		}
 		if ((s === 'succeeded' || s === 'passed' || s === 'failed_gate') && v === 'FAIL') {
@@ -205,9 +237,9 @@
 	function pillLabel(entry: GauntletTestEntry | null | undefined): string {
 		const s = (entry?.status ?? 'not_started').toLowerCase();
 		const v = (entry?.verdict ?? '').toUpperCase();
-		if ((s === 'succeeded' || s === 'passed') && entry?.rescued_by_fold_pass_rate) return 'PASS*';
+		if ((s === 'succeeded' || s === 'passed') && (!v || entry?.error)) return 'RETRY';
+		if (isPassed(entry) && entry?.rescued_by_fold_pass_rate) return 'PASS*';
 		if ((s === 'succeeded' || s === 'passed') && v) return v;
-		if (s === 'succeeded' || s === 'passed') return 'PASS';
 		if (s === 'running' || s === 'submitted') return 'RUN';
 		if (s === 'queued' || s === 'pending') return 'QUEUED';
 		if (s === 'failed_gate') return 'FAIL';
@@ -240,7 +272,7 @@
 	function isPassed(entry: GauntletTestEntry | null | undefined): boolean {
 		const s = (entry?.status ?? '').toLowerCase();
 		const v = (entry?.verdict ?? '').toUpperCase();
-		return (s === 'succeeded' || s === 'passed') && (!v || v === 'PASS');
+		return (s === 'succeeded' || s === 'passed') && v === 'PASS' && !entry?.error && !isStale(entry);
 	}
 
 	function tileTone(key: GauntletTestKey): string {
@@ -259,7 +291,7 @@
 		<div class="flex items-center gap-2">
 			<span class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink2">Gauntlet Status</span>
 			{#if hasInFlight}
-				<span class="border border-yellow-900 bg-yellow-500/10 px-1.5 py-px font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-yellow-400 animate-pulse">Live</span>
+				<span class="border border-yellow-900 bg-yellow-500/10 px-1.5 py-px font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-yellow-400 animate-pulse">Running</span>
 			{/if}
 		</div>
 		<button
@@ -287,24 +319,26 @@
 		<div class="flex flex-wrap items-center gap-3">
 			<div
 				data-testid="gauntlet-composite-score"
-				class={`border px-3 py-2 ${scoreTone(status.composite_robustness_score, status.min_robustness_score)}`}
-				title={status.min_robustness_score != null ? `Gauntlet threshold: ${status.min_robustness_score}` : ''}
+				class="border border-sc-line2 bg-sc-panel2 px-3 py-2 text-sc-ink2"
+				title="Used to rank strategies. Promotion checks the share of required tests passed after all results are in."
 			>
-				<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] opacity-80">Composite</div>
+				<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] opacity-80">Weighted score</div>
 				<div class="text-lg font-bold leading-tight">{formatScore(status.composite_robustness_score)}</div>
 				<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] opacity-70">
-					/ 100{status.min_robustness_score != null ? ` · floor ${status.min_robustness_score}` : ''}
+					/ 100 · ranking only
 				</div>
 			</div>
 			{#if status.deflated_sharpe?.dsr != null}
 				{@const dsrInfo = status.deflated_sharpe}
+				{@const confidence = backtestConfidence(dsrInfo.dsr ?? null, status.deflated_sharpe_policy)}
 				<div
 					data-testid="gauntlet-dsr"
-					class={`border px-3 py-2 ${dsrTone(Number(dsrInfo.dsr))}`}
+					class={`border px-3 py-2 ${dsrTone(confidence.verdict)}`}
 					title={dsrTitle(dsrInfo)}
 				>
 					<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] opacity-80">Deflated Sharpe</div>
-					<div class="text-lg font-bold leading-tight">{Number(dsrInfo.dsr).toFixed(2)}</div>
+					<div class="text-lg font-bold leading-tight">{confidence.display}</div>
+					<div class="text-xs">{confidence.rule}</div>
 					<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] opacity-70">{dsrTrialsLine(dsrInfo)}</div>
 				</div>
 			{/if}
@@ -333,7 +367,7 @@
 			</div>
 		</div>
 
-		<div class="grid grid-cols-5 gap-1.5">
+		<div class="grid grid-cols-[repeat(auto-fit,minmax(8rem,1fr))] gap-1.5">
 			{#each TEST_ORDER as key}
 				{@const entry = displayTests[key] ?? null}
 				<button
@@ -342,8 +376,8 @@
 					aria-pressed={selectedTestKey === key}
 					on:click={() => dispatch('selectTest', { key })}
 					class={`rounded-md border px-2 py-1.5 text-left transition-colors focus:outline-none focus:border-sc-ink3 ${tileTone(key)}`}
-					title={entry?.stale
-						? `${TEST_LABELS[key]}: strategy params changed AFTER this test ran — its verdict no longer describes the current strategy. Re-run to revalidate.`
+					title={isStale(entry)
+						? `${staleReason(entry)} since this test ran. Re-run ${TEST_LABELS[key]} to verify it.`
 						: entry?.rescued_by_fold_pass_rate
 							? rescueTitle(key, entry)
 							: entry?.error
@@ -351,14 +385,14 @@
 								: TEST_LABELS[key]}
 				>
 					<div class="truncate font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-current opacity-70">{TEST_LABELS[key]}</div>
-					<div class="mt-0.5 flex items-center gap-1">
+					<div class="mt-0.5 flex flex-wrap items-center gap-1">
 						<span
 							data-testid={`gauntlet-test-verdict-${key}`}
 							class={`inline-block border px-1.5 py-px font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] ${pillTone(entry)}`}
 						>
 							{pillLabel(entry)}
 						</span>
-						{#if entry?.stale}
+						{#if isStale(entry)}
 							<span
 								data-testid={`gauntlet-test-stale-${key}`}
 								class="inline-block border border-yellow-900 bg-yellow-500/10 px-1.5 py-px font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-yellow-400"
@@ -373,7 +407,9 @@
 
 		{#if staleTests.length > 0}
 			<div data-testid="gauntlet-stale-warning" class="border border-yellow-900 bg-yellow-500/5 px-2.5 py-2 text-[11px] text-yellow-400">
-				Params changed since {staleTests.map((k) => TEST_LABELS[k] ?? k).join(', ')} ran — those verdicts describe the OLD configuration. Re-run to revalidate.
+				{#each staleTests as key}
+					<div>{staleReason(displayTests[key])} since {TEST_LABELS[key]} ran. Re-run this test to verify the current strategy.</div>
+				{/each}
 			</div>
 		{/if}
 
@@ -383,7 +419,11 @@
 			</div>
 		{/if}
 
-		{#if pendingApprovalId != null}
+		{#if approvalUnavailable}
+			<div role="status" class="rounded-md border border-sc-line2 bg-sc-panel px-2.5 py-2 text-[12px] text-sc-ink2">
+				Could not check paper approvals. Refresh before submitting a promotion.
+			</div>
+		{:else if pendingApprovalId != null}
 			<div
 				data-testid="gauntlet-approval-pending"
 				class="rounded-md flex items-center justify-between gap-2 border border-sc-line2 bg-sc-panel px-2.5 py-2 text-[11px] text-sc-ink2"
@@ -396,7 +436,7 @@
 					Review
 				</a>
 			</div>
-		{:else if status.ready_for_paper}
+		{:else if status.ready_for_paper && (status.stage ?? stage)?.toLowerCase() === 'gauntlet' && !hasInFlight && staleTests.length === 0}
 			<div
 				data-testid="gauntlet-ready-for-paper"
 				class="flex items-center justify-between gap-2 border border-emerald-900 bg-emerald-500/5 px-2.5 py-2 text-[11px] text-emerald-400"
@@ -404,6 +444,7 @@
 				<span>Backend promotion gate passed — submit the stage change.</span>
 				<button
 					type="button"
+					disabled={loading}
 					on:click={() => status && dispatch('promote', { status })}
 					class="rounded-md border border-emerald-900 bg-emerald-500/10 px-2 py-0.5 text-[12px] font-medium text-emerald-400 transition-colors hover:bg-emerald-500/20"
 				>
@@ -412,7 +453,7 @@
 			</div>
 		{:else if isGauntlet && status.promotion_reason}
 			<div data-testid="gauntlet-promotion-blocked" class="border border-yellow-900 bg-yellow-500/5 px-2.5 py-2 text-[11px] text-yellow-400">
-				Backend promotion gate: {status.promotion_reason}
+				Paper promotion is waiting. {status.promotion_reason}
 			</div>
 		{/if}
 	{/if}

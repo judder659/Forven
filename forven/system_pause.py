@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
-from forven.db import _now, kv_get, kv_set
+from forven.db import _bump_kv_write_generation, _now, get_db_immediate, kv_get, kv_read_scope
 
 log = logging.getLogger(__name__)
 
@@ -105,7 +108,7 @@ def get_system_pause_state() -> dict[str, Any]:
     # If nothing has ever been written, fall back to the safe default.
     if stored_mode is None and "paused" not in state and "generation_paused" not in state:
         derived_mode = _DEFAULT_MODE
-        paused, generation_paused = _mode_to_flags(derived_mode)
+        _, generation_paused = _mode_to_flags(derived_mode)
     return {
         "paused": paused,
         "paused_at": str(paused_at) if paused and paused_at else None,
@@ -137,6 +140,38 @@ def is_autonomy_paused() -> bool:
     return get_system_mode() == MODE_MANUAL
 
 
+@contextmanager
+def _edit_system_state(*, select_mode: bool = False) -> Iterator[dict[str, Any]]:
+    """Serialize mode, halt and generation changes across all workers.
+
+    Read only after acquiring SQLite's writer lock. A failed compatibility
+    write or backlog transition must roll the entire change back.
+    """
+    from forven.system_mode_policy import sync_manual_mode_transition
+
+    with get_db_immediate() as conn, kv_read_scope(connection=conn):
+        state = _load_system_state()
+        previous = _effective_stored_mode(state) or _flags_to_mode(
+            _coerce_bool(state.get("paused")), _coerce_bool(state.get("generation_paused")),
+        )
+        if "paused" not in state:
+            state["paused"] = _coerce_bool(kv_get(_LEGACY_SYSTEM_PAUSED_KEY, False))
+        state.setdefault("generation_paused", _mode_to_flags(previous)[1])
+        state["system_mode"] = previous
+        yield state
+        now = _now()
+        conn.executemany(
+            "INSERT OR REPLACE INTO kv (key, value, updated_at) VALUES (?, ?, ?)",
+            [
+                (_SYSTEM_STATE_KEY, json.dumps(state), now),
+                (_LEGACY_SYSTEM_PAUSED_KEY, json.dumps(_coerce_bool(state["paused"])), now),
+            ],
+        )
+        if select_mode or previous != state["system_mode"]:
+            sync_manual_mode_transition(previous_mode=previous, current_mode=state["system_mode"], connection=conn)
+    _bump_kv_write_generation()
+
+
 def set_system_paused(paused: bool, *, paused_at: str | None = None) -> dict[str, Any]:
     """Persist the canonical pause state and bridge the legacy key during rollout.
 
@@ -149,37 +184,13 @@ def set_system_paused(paused: bool, *, paused_at: str | None = None) -> dict[str
     persisted a mode.
     """
     normalized_paused = bool(paused)
-    state = _load_system_state()
-    stored_mode = _effective_stored_mode(state)
-    previous_mode = stored_mode or _flags_to_mode(
-        _coerce_bool(state.get("paused"), False),
-        _coerce_bool(state.get("generation_paused"), False),
-    )
-    if normalized_paused:
-        normalized_paused_at = str(paused_at or state.get("paused_at") or _now()).strip() or _now()
-    else:
+    with _edit_system_state() as state:
         normalized_paused_at = None
-    state["paused"] = normalized_paused
-    state["paused_at"] = normalized_paused_at
-    if stored_mode is not None:
-        state["system_mode"] = stored_mode
-    else:
-        generation_paused = _coerce_bool(state.get("generation_paused"), False)
-        derived = _flags_to_mode(normalized_paused, generation_paused)
-        log.warning(
-            "set_system_paused: no stored system mode — deriving %r from pause flags",
-            derived,
-        )
-        state["system_mode"] = derived
-    if state["system_mode"] != previous_mode:
-        state["system_mode_at"] = normalized_paused_at or _now()
-    else:
+        if normalized_paused:
+            normalized_paused_at = str(paused_at or state.get("paused_at") or _now()).strip() or _now()
+        state["paused"] = normalized_paused
+        state["paused_at"] = normalized_paused_at
         state["system_mode_at"] = state.get("system_mode_at") or normalized_paused_at or _now()
-    kv_set(_SYSTEM_STATE_KEY, state)
-    kv_set(_LEGACY_SYSTEM_PAUSED_KEY, normalized_paused)
-    from forven.system_mode_policy import sync_manual_mode_transition
-
-    sync_manual_mode_transition(previous_mode=previous_mode, current_mode=state["system_mode"])
     return {
         "paused": normalized_paused,
         "paused_at": normalized_paused_at,
@@ -203,40 +214,23 @@ def set_generation_paused(
     modes explicitly (``set_system_mode``) to re-enable autonomy.
     """
     normalized_paused = bool(paused)
-    state = _load_system_state()
-    stored_mode = _effective_stored_mode(state)
-    previous_mode = stored_mode or _flags_to_mode(
-        _coerce_bool(state.get("paused"), False),
-        _coerce_bool(state.get("generation_paused"), False),
-    )
-    if stored_mode == MODE_MANUAL and not normalized_paused:
-        log.warning(
-            "resume-generation requested while system mode is manual — keeping "
-            "manual mode and generation paused (use set_system_mode to leave "
-            "manual explicitly)"
-        )
-        normalized_paused = True
-        paused_at = paused_at or state.get("generation_paused_at")
-    if normalized_paused:
-        normalized_paused_at = (
-            str(paused_at or state.get("generation_paused_at") or _now()).strip()
-            or _now()
-        )
-    else:
+    with _edit_system_state() as state:
+        manual = state["system_mode"] == MODE_MANUAL
+        if manual and not normalized_paused:
+            log.warning("Generation remains paused in manual mode. Change system mode to enable autonomy.")
+            normalized_paused = True
+            paused_at = paused_at or state.get("generation_paused_at")
         normalized_paused_at = None
-    state["generation_paused"] = normalized_paused
-    state["generation_paused_at"] = normalized_paused_at
-    if stored_mode == MODE_MANUAL:
-        state["system_mode"] = MODE_MANUAL
+        if normalized_paused:
+            normalized_paused_at = str(paused_at or state.get("generation_paused_at") or _now()).strip() or _now()
+        state["generation_paused"] = normalized_paused
+        state["generation_paused_at"] = normalized_paused_at
+        if not manual:
+            next_mode = _flags_to_mode(_coerce_bool(state.get("paused")), normalized_paused)
+            if next_mode != state["system_mode"]:
+                state["system_mode_at"] = normalized_paused_at or _now()
+            state["system_mode"] = next_mode
         state["system_mode_at"] = state.get("system_mode_at") or _now()
-    else:
-        system_paused = _coerce_bool(state.get("paused"), False)
-        state["system_mode"] = _flags_to_mode(system_paused, normalized_paused)
-        state["system_mode_at"] = normalized_paused_at or state.get("system_mode_at") or _now()
-    kv_set(_SYSTEM_STATE_KEY, state)
-    from forven.system_mode_policy import sync_manual_mode_transition
-
-    sync_manual_mode_transition(previous_mode=previous_mode, current_mode=state["system_mode"])
     return {
         "generation_paused": normalized_paused,
         "generation_paused_at": normalized_paused_at,
@@ -258,24 +252,13 @@ def set_system_mode(mode: str, *, changed_at: str | None = None) -> dict[str, An
             f"invalid system mode: {mode!r} (expected one of {VALID_MODES})"
         )
     _, generation_paused = _mode_to_flags(normalized)
-    state = _load_system_state()
-    previous_mode = _normalize_mode(state.get("system_mode")) or _flags_to_mode(
-        _coerce_bool(state.get("paused"), False),
-        _coerce_bool(state.get("generation_paused"), False),
-    )
-    timestamp = str(changed_at or _now()).strip() or _now()
-
-    system_paused = _coerce_bool(state.get("paused"), False)
-
-    state["system_mode"] = normalized
-    state["system_mode_at"] = timestamp
-    state["generation_paused"] = generation_paused
-    state["generation_paused_at"] = timestamp if generation_paused else None
-
-    kv_set(_SYSTEM_STATE_KEY, state)
-    from forven.system_mode_policy import sync_manual_mode_transition
-
-    sync_manual_mode_transition(previous_mode=previous_mode, current_mode=normalized)
+    with _edit_system_state(select_mode=True) as state:
+        timestamp = str(changed_at or _now()).strip() or _now()
+        system_paused = _coerce_bool(state.get("paused"), False)
+        state["system_mode"] = normalized
+        state["system_mode_at"] = timestamp
+        state["generation_paused"] = generation_paused
+        state["generation_paused_at"] = timestamp if generation_paused else None
     return {
         "system_mode": normalized,
         "system_mode_at": timestamp,

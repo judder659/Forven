@@ -37,6 +37,41 @@ export interface BrainAttentionItem {
 	severity: 'critical' | 'warning' | 'info' | string;
 	title: string;
 	detail: string;
+	href?: string | null;
+	action_label?: string | null;
+}
+
+export interface BrainScheduleSummary {
+	id: string;
+	name: string;
+	enabled: boolean;
+	schedule_type: string;
+	schedule_expr: string;
+	timezone: string | null;
+	last_run_at: string | null;
+	next_run_at: string | null;
+	running_since: string | null;
+	last_status: string | null;
+	last_error: string | null;
+}
+
+export interface BrainLastCycleSummary {
+	id: number;
+	cycle_id: string | null;
+	outcome_display: string;
+	linked_task_count: number;
+	situation_summary: string | null;
+	created_at: string | null;
+}
+
+export interface BrainRuntimeStatus {
+	enabled: boolean;
+	provider: string | null;
+	model_id: string | null;
+	pending_cycles: number;
+	running_cycles: number;
+	last_cycle: BrainLastCycleSummary | null;
+	schedules: BrainScheduleSummary[];
 }
 
 export interface BrainActivityRow {
@@ -70,6 +105,7 @@ export interface BrainRepeatedFailure {
 
 export interface BrainOverview {
 	memory: BrainOverviewMemory;
+	status?: BrainRuntimeStatus;
 	stats: BrainOverviewStats;
 	attention: BrainAttentionItem[];
 	activity: BrainActivityRow[];
@@ -82,12 +118,34 @@ export async function getBrainOverview(): Promise<BrainOverview> {
 	return fetchApi<BrainOverview>('/brain/overview');
 }
 
+export interface BrainRunNowResponse {
+	ok: boolean;
+	queued: boolean;
+	already_pending: boolean;
+	task_id: number;
+	status: string;
+}
+
+export async function triggerBrainCycle(
+	options: { message?: string; force?: boolean } = {}
+): Promise<BrainRunNowResponse> {
+	return fetchApi<BrainRunNowResponse>('/brain/run-now', {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify({
+			message: options.message ?? null,
+			force: options.force ?? false
+		})
+	});
+}
+
 // --------------------------------------------------------------------------- //
 // Memory                                                                      //
 // --------------------------------------------------------------------------- //
 
 export interface BrainMemoryState {
 	body: string;
+	revision?: string;
 	updated_at: string | null;
 	updated_by: string | null;
 	char_count: number;
@@ -123,7 +181,7 @@ export async function getBrainMemory(): Promise<BrainMemoryState> {
 
 export async function putBrainMemory(
 	body: string,
-	options?: { mutatedBy?: string }
+	options?: { mutatedBy?: string; expectedRevision?: string }
 ): Promise<BrainMemoryState> {
 	return fetchApi<BrainMemoryState>('/brain/memory', {
 		method: 'PUT',
@@ -131,6 +189,7 @@ export async function putBrainMemory(
 		body: JSON.stringify({
 			body,
 			mutation_type: 'replace',
+			expected_revision: options?.expectedRevision,
 			mutated_by: options?.mutatedBy ?? 'operator'
 		})
 	});
@@ -198,6 +257,8 @@ export interface BrainDecisionsListQuery {
 	actionType?: string;
 	strategyId?: string;
 	outcome?: BrainDecisionOutcome;
+	hasTasks?: boolean;
+	hours?: number;
 	limit?: number;
 	offset?: number;
 }
@@ -210,6 +271,8 @@ export async function getBrainDecisions(
 	if (query.actionType) params.set('action_type', query.actionType);
 	if (query.strategyId) params.set('strategy_id', query.strategyId);
 	if (query.outcome) params.set('outcome', query.outcome);
+	if (query.hasTasks !== undefined) params.set('has_tasks', String(query.hasTasks));
+	if (query.hours !== undefined) params.set('hours', String(query.hours));
 	if (query.limit !== undefined) params.set('limit', String(query.limit));
 	if (query.offset !== undefined) params.set('offset', String(query.offset));
 	const qs = params.toString();
@@ -288,8 +351,14 @@ export type BrainAuxiliaryTaskKind =
 export interface BrainAuxiliaryEntry {
 	provider: string | null;
 	model_id: string | null;
-	base_url: string | null;
-	api_key: string | null;
+	/** Secret values are write-only. A readback supplies only these presence flags. */
+	base_url?: string | null;
+	api_key?: string | null;
+	base_url_configured?: boolean;
+	api_key_configured?: boolean;
+	revision?: string;
+	expected_revision?: string;
+	clear_credentials?: boolean;
 }
 
 export interface BrainAuxiliaryResponse {

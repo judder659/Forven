@@ -1,133 +1,90 @@
-# Upgrade notes
+# Upgrade to Forven 1.0.0
 
-How updating a self-hosted Forven install behaves, and the few things worth knowing.
+Use a planned maintenance window for this migration. Read this page before starting a newer checkout, even if you intend to use a different port. It can open the same profile, apply migrations and resume workers. Earlier launchers keep their original update behavior until replaced.
 
-> **One recommendation up front: back up your database before updating.** It lives at
-> `~/.forven/forven.db`. Schema migrations apply automatically and are idempotent, but a
-> backup is cheap insurance — especially if you're jumping across several versions.
-> `cp ~/.forven/forven.db ~/.forven/forven.db.bak-$(date +%s)`
+## 1. Record the starting state
 
----
+- Record the exact revision, package version, active profile, data and result locations, environment, network and last successful reconciliation. Keep this record private.
+- Check open positions, protective orders, pending requests, jobs, bots, scheduled tasks, automation settings and risk limits. If stopping would interrupt monitoring or leave an account in doubt, defer the update.
+- Identify automatic restarts, launchers, watchdogs and other writers using this profile. Arrange a safe stop for all of them. Keep the old application, environment and source available for rollback.
 
-## How updates arrive
+## 2. Back up the complete installation
 
-Forven offers updates as **releases**: one tested version a week (Mondays), each with short
-notes grouped as New, Fixes and Safety. A safety fix that can't wait ships the same day as a
-small patch release marked **Urgent**.
+Stop all writers and verify the databases are closed before making a directory copy. **A live copy of `forven.db` alone can omit committed changes still in its write-ahead log.** A managed database backup covers the main database only. Keep a separate, access-controlled snapshot outside managed retention.
 
-- A pill in the top bar ("v0.2.0 available") opens **What's new** with the notes and an
-  **Update now** button. Updating shows each step (Download, Install, Restart, Back online)
-  and a Retry button if a step fails. *Remind me tomorrow* hides the pill for a day (urgent
-  releases always show, with a one-line banner).
-- **Settings > System > Updates** shows the installed version, a release history, and the
-  update channel: **Stable** (releases only, the default) or **Latest** (every change as soon
-  as it lands, for testers). `FORVEN_UPDATE_CHANNEL` in `.env` overrides the setting.
-- Forven checks for updates at most once a day. Updating is a git fast-forward, so it needs
-  only git, which every install already has. Your own untracked files don't block it; edits
-  to Forven's tracked files do, with a message saying so.
+| Preserve | Include |
+|---|---|
+| Whole profile | `FORVEN_HOME` (default `~/.forven`), `forven.db`, `forven_lab.db`, `bot-memory.sqlite3` if present, all SQLite sidecars, `chroma/bots`, workspace, settings, authentication files, backups and local configuration. |
+| Code and environment | The matching checkout or package, local edits, `forven/strategies/custom/`, private `.env` files and original launcher configuration. Ignored files may be missing from a Git archive. |
+| Market data and reports | Actual storage trees, including repository files and external `FORVEN_DATA_DIR` and `FORVEN_REPO_RESULTS_DIR` overrides. |
+| Encryption key | Preserve the original key separately in protected recovery storage. A profile copy alone may omit it. |
 
----
+If you supply `FORVEN_ENCRYPTION_KEY`, retain the original value in your secret store. Otherwise check `%LOCALAPPDATA%\Forven\.forven_key` on Windows or `$XDG_CONFIG_HOME/forven/.forven_key` (default `~/.config/forven/.forven_key`) on macOS and Linux. Older profiles can contain `.forven_key` inside the home directory. The application can copy a legacy key into the preferred location. Never overwrite an unrelated installation’s key.
 
-## Engine safety + correctness release (2026-06)
+If encrypted data exists and the matching key is unavailable, restore that key before continuing. Generating a replacement cannot decrypt the existing data. Do not put secrets, profile archives or unredacted logs in issue reports.
 
-A full audit of the paper + live trading engine fixed both critical findings and all 19
-high-severity findings (kernel-path safety parity, promotion-gate integrity, restart/freeze
-recovery, live-exchange edge cases).
+## 3. Rehearse recovery
 
-### What happens automatically (no action needed)
+If you use [Storage & archives](USER_MANUAL.md#store-backups-and-older-results-on-another-drive), keep the archive, private catalog and recovery passphrase. Decrypt each required file into a new local folder before verification. Keep scheduled transfers off in rehearsal profiles to protect the original archive. For missing Gauntlet parent records, see [offline recovery](REPAIR_DETACHED_GAUNTLET.md).
 
-- **Schema migrations self-apply on first launch.** `init_db()` runs them, tracks them in a
-  `schema_migrations` table, and skips any already applied — so new columns/indexes install
-  themselves on startup. No manual step.
-- **The paper-engine "history flood" is auto-prevented.** On first boot, a migration stamps
-  your paper book's go-live to *now*, so the corrected engine records new paper trades **from
-  the upgrade forward** instead of replaying (and double-counting) your entire prior history.
-  Fresh installs are untouched.
-- **The promotion gate self-heals.** It now counts only trades recorded by the corrected
-  engine, so your *existing* paper trades are simply ignored (never corrupted, never counted)
-  and fresh evidence accumulates from the upgrade onward.
+1. Keep the backup untouched. Restore a separate working copy in isolation. Verify file hashes, result identifiers and counts, custom strategy source, settings and workspace documents before allowing any writes.
+2. Run SQLite `PRAGMA integrity_check` and `PRAGMA foreign_key_check` on each restored database. Require `ok` and no foreign-key violations. Investigate any difference before continuing.
+3. For application testing, use a disposable copy without usable credentials, external connectivity, enabled integrations or execution workers. Isolate the OS configuration directory, profile, source, data and results. Never start a second worker against the original database. The launcher switches for the separate daemon and Discord bot do not disable all API workers.
+4. Compare the migrated copy with the original. Account for expected schema changes, imported observations and queued revalidation. Check both an older report and a newly saved paper-only example. Test restoring the old snapshot with its matching old code in another directory.
 
-### What to understand (not "do")
+For release engineering, the [recovery rehearsal](RELEASING.md#100-recovery-rehearsal) uses synthetic records. Its default path starts at v0.6.0 with 5,001 results, upgrades and adds one result, restores the 5,002-result copy, rolls back to 5,001 and verifies the independent newer copy still has 5,002. The drill checks stored records, files and bot memory. It cannot establish provider access, merge two ledgers or undo external activity.
 
-- **Promotion progress effectively restarts.** Because pre-upgrade paper trades no longer count
-  toward "go live," a strategy that looked almost ready will need to build fresh paper evidence
-  on the corrected engine before it promotes. Nothing is broken — this is deliberate: strategies
-  should never be promoted to real money on numbers from the old (broken) engine.
+## 4. Install and start the selected revision
 
-### Recommended, but optional
+For a source installation, select the approved revision and use a fresh virtual environment. Use Python 3.11.5 or later, plus Node.js 20.19+ on 20.x, 22.12+ on 22.x or 24+. From the repository root, with the new environment active, run the following.
 
-- **Clean-slate the paper book** so dashboards/equity stop showing old broken-engine trades.
-  The auto-migration already prevents the flood; this just clears the stale trades from view:
-  ```
-  python scripts/reset_paper_trades.py            # dry-run report (shows what would be cleared)
-  python scripts/reset_paper_trades.py --apply    # backs up the DB, then clears paper trades; KEEPS live trades
-  ```
-  Tip: pause/Emergency-Halt the paper service (or stop the daemon) before `--apply` so the
-  scanner doesn't open a fresh trade mid-reset.
-- **Re-score backtest metrics** (stored metrics were computed on the old engine and are stale).
-  You can do this per strategy by re-running its backtest in the app/MCP (no downtime), or in
-  bulk with `scripts/rescore_paper_strategies.py --apply` / `scripts/assign_execution_profiles.py
-  --apply --force`. Note: the bulk scripts re-download market data per strategy and can take
-  hours for a large population — run them with the daemon stopped, ideally overnight. The kernel
-  default sizing is sane in the meantime, so this is a refinement, not a blocker.
+```bash
+python -m pip install -e .
+python -m forven.preflight
+cd frontend
+npm ci
+cd ..
+```
 
-### Behavior changes to expect (awareness only)
+Resolve every preflight failure before starting. An older environment may still contain `orjson`. Recreate the environment without changing the databases. For a packaged installation, use the matching backend and dashboard from the same approved build.
 
-- **More timeframes now trade.** Strategies on 30m / 2h / 3m / 8h / 12h (and others) that were
-  *silently never trading* in live/paper will start executing. Glance at your active roster after
-  upgrading — a previously "dead" strategy may become active.
-- **Stricter safety = possibly new alerts.** A hung scanner or frozen-but-alive daemon now goes
-  RED and alerts; stale-data periods skip new entries; orphan exchange positions get an emergency
-  stop; the kill-switch can no longer be silently lifted by a transient outage. New alerts you
-  hadn't seen before are the system working, not breaking.
-- **Brief startup gate.** On boot, *new live entries* are blocked for a few seconds until the
-  daemon confirms the exchange is aligned (open positions stay protected by their resting stops).
-  This self-clears.
+Check the destination paths, launcher environment, startup settings and network before starting one instance. The Bash launcher sources a repository `.env` if present. Keep the bind local with `FORVEN_BIND_HOST=127.0.0.1`. Use paper mode and keep automation disabled during verification. See [launcher instructions](FIRST_RUN_CHECKLIST.md).
 
-### New operator-tunable settings (sane defaults; change only if needed)
+### Expected changes
 
-- `daemon_tick_max_stale_seconds` (default 600) — how stale the daemon's heartbeat may get before
-  it's flagged frozen.
-- `reconcile_empty_read_confirm_count` (default 2) — consecutive empty exchange reads required
-  before the reconciler will treat live positions as genuinely closed (guards against a glitchy
-  empty read mass-closing real positions).
-- `scanner_max_candle_staleness_bars` (default 2) — how many bars past close before candle data
-  is treated as stale and new entries are blocked.
+- **Schema and recovery.** Startup applies outstanding schema changes. Recorded one-time migrations stay recorded. Check Diagnostics and Operations for interrupted replays, validation recovery, stale locks and pending jobs before resubmitting work.
+- **Backtest engine 13.** Older versioned evidence can queue for revalidation. Reports retain their original provenance. The current engine scores the requested window separately from indicator warmup, accounts for fees and funding at the measured size and requires continuous minute data to establish a target hit before a stop. Check coverage and costs when comparing results.
+- **Automatic paper rechecks.** With the scheduler running, Forven replays unchanged paper settings on the original scored dates. It retries earlier history holds caused by warmup dates once. Open positions keep their exits and wait for closure. Follow progress in the Forge or under **Paper rechecks** in Operations. A pass applies only to paper. Probation and live trading still require their own evidence and approvals.
+- **Recheck speed.** Forven can run two paper rechecks at once when both the Gauntlet worker limit and backtest subprocess budget are at least three. The second check uses spare capacity on hosts with at least eight logical CPUs and 4 GiB of available memory. Smaller installations continue one at a time.
+- **Market identity.** With automatic Quick Screen enabled, Gauntlet can correct a conflicting internal asset parameter when the saved market, screen, confirmation and source agree. It records the correction and restarts validation from Quick Screen. Conflicting evidence, pending approvals and existing held-back tests stay on review.
+- **Strategy evidence.** A demonstration, experiment or diagnostic run cannot qualify as an ordinary baseline. Pending work, unavailable evidence and infrastructure issues are separate from measured failures. An `untestable:<code>` archive identifies a testing problem. Review approvals, paper capacity, probation state and mandatory graduation checks before changing any automation.
+- **Bot memory.** Place the complete stopped Chroma 1.x snapshot under `chroma/bots` before the first regular read for each bot. Forven imports materialized observations once per bot into `bot-memory.sqlite3`. FTS5 keyword recall can change order and relevance. Search alone does not start an import. Preserve the archive and the new store. They do not synchronize. See [bot memory migration](BOT_MEMORY.md).
+- **Agent guidance.** Startup preserves nonempty workspace instructions. Review local role documents and provider destinations before resuming paid work. New defaults do not replace existing operator guidance.
 
----
+### Review older installations, including the June 2026 migrations
 
-## Security hardening release (2026-06)
+- Existing operational strategy IDs stay attached to workflows, reports, positions and probation. Standalone built-in and ad-hoc report references can still receive an S number. If a Gauntlet step lacks its workflow, preserve the original evidence and compare against a matching backup. Do not assign it to another strategy.
+- If a database predates schema version 10 and contains live strategies or open positions, startup pauses for reconciliation. Keep the original application and the matching snapshot available. Never change a schema number to bypass this check.
 
-A security audit closed an in-process strategy-import RCE chain and tightened the sandbox. Most
-of it is transparent; a few things are worth knowing.
+- An existing paper book without a cutoff can receive a go-live timestamp to prevent a historical flood of duplicate trades. Pre-upgrade trades can remain visible while fresh qualifying evidence accumulates. Do not clear the book to advance a gate.
+- A one-time migration can rewrite pure indicator imports in custom source from `forven.scanner` to `forven.strategies.indicators`. Compare the files against your backup. Strategies that fetch their own series or import unsupported modules can be refused. Rework them to use data supplied by the engine before testing again.
+- If the upgrade detects duplicate open trades while adding the unique index, it stops without closing those positions or freeing their reservations. Keep the snapshot and reconcile against the original account before retrying. Never mark a position closed just to make the migration pass.
+- **Review the live position cap even if you previously set it yourself.** An older migration could change a saved `max_concurrent_positions` of 1 to 5. Version 1.0.0 preserves saved caps when first applying the migration. It does not reverse a change already recorded by an older release. Verify the effective value against the intended limit before any exchange activity.
 
-### What happens automatically (no action needed)
+## 5. Verify before resuming
 
-- **Custom-strategy imports are auto-migrated.** The strategy sandbox no longer lets untrusted
-  code import `forven.scanner` (it re-exports the database handle, secret decryption, and a
-  live-order sink). Its *pure indicator* helpers (`rsi`, `atr`, `adx`, `stochastic`, …) now live
-  behind the allowlisted `forven.strategies.indicators` facade. A one-time startup migration
-  rewrites your own `custom/` strategies' `from forven.scanner import rsi, atr, …` to
-  `from forven.strategies.indicators import …`, so a strategy that used those indicators keeps
-  working with no edit. (Shipped builtins/composites were migrated in the release itself.)
-- **Code-bundled strategy import runs out-of-process.** Importing a *shared* strategy that bundles
-  Python now executes that code only inside a locked-down worker (no DB, no network, no secrets),
-  never in the app process. Import/backtest still works — it's just contained.
+Confirm version 1.0.0, the expected revision, profile, execution mode and health. Open saved reports and strategy links. Compare counts, settings and risk limits. Check jobs, pending approvals, bots and per-bot observations. Compare behavior in simulation before resuming any automation.
 
-### Behavior changes to expect (awareness only)
+**Paper is the only supported execution mode.** Testnet submits exchange orders. Mainnet can risk real funds during probation. Keep automatic entry and graduation disabled during the upgrade. If the installation previously used an exchange, independently reconcile orders, fills, balances, positions, stops and wallet identity. A stale or empty reading cannot confirm closure.
 
-- **Cross-asset / self-fetching custom strategies stop loading.** A custom strategy that fetched
-  its OWN market data inside the strategy — `from forven.data import …`, `from forven.data_manager
-  import …`, `from forven.strategies.sentiment import fetch_funding_rates`, or `from forven.scanner
-  import fetch_candles` — is now refused: the sandbox can't supply a second asset's series, so it
-  would run on incomplete data. These are **not** auto-migrated (there is no safe rewrite). If you
-  have one, it needs reworking to take its data from the engine (single-asset funding/OI is already
-  enriched for you) or it stays inactive. The pure-indicator case above is the common one and is
-  handled for you.
-- **Live concurrency default bumps 1 → 5.** A migration rewrites a *persisted* live
-  `max_concurrent_positions` of exactly `1` (the old default) to `5`; a value you set yourself is
-  left alone. (Live trades **testnet** by default; mainnet stays gated behind `FORVEN_ALLOW_MAINNET`.)
-- **Mainnet requires an agent wallet.** Live trading on mainnet — only when you explicitly set
-  `FORVEN_ALLOW_MAINNET=1` — now refuses a master-account private key and requires a verified
-  agent/API wallet, so even a full compromise cannot move funds off the platform. Testnet is
-  unaffected.
+## If anything differs
+
+Stop the rollout. Preserve the failed installation and a second, current snapshot before restoring anything. Keep a record of all activity since the earlier snapshot. Restore the old revision **with its matching pre-upgrade snapshot** in a separate location. Never open a new schema in old code or copy an old database over the only newer ledger.
+
+Compare the independent snapshots and reconcile external activity before resuming. Do not replay an uncertain request. Retain the newer snapshot for forward recovery. See [when an update fails](RELEASING.md#when-an-update-fails).
+
+## Future updates
+
+For eligible Git installations, **Settings → System → Updates** offers Stable release tags by default. Latest tracks the configured branch head. `FORVEN_UPDATE_CHANNEL` can lock the selection. Use a clean checkout on the expected branch. The updater only fast-forwards and checks the target’s Python requirements first. If dashboard dependencies change, the launcher prepares a separate npm tree before switching.
+
+After a restart, the dashboard checks for a different backend boot on the same installation and the requested revision. Stable also checks the release tag. Verify health, jobs and account state separately. A failed preparation can leave an older process running. Check the actual checkout and logs before retrying.

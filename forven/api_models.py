@@ -12,7 +12,7 @@ should not live inside a 12k-line module they then have to import.
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool
 
 
 # â”€â”€ Pydantic models for POST bodies â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -27,6 +27,7 @@ class BacktestingRunBody(BaseModel):
 
 class BacktestPreviewBody(BaseModel):
     strategy_name: str = Field(min_length=1, max_length=256)
+    offline_example: bool = False
     strategy_version: str | None = None
     symbol: str = "BTC"
     timeframe: str = "1h"
@@ -150,6 +151,9 @@ class BacktestSubmitBody(BaseModel):
     leverage: float | None = Field(default=None, gt=0, le=125)
     lifecycle_id: str | None = None
     preserve_result: bool = False
+    # The first-run example must use local history only. It is retained in
+    # history separately from evidence eligible for promotion or pinning.
+    offline_example: bool = False
     # Point-in-time pin (ISO-8601): reconstruct the data as it was known at
     # this instant from the revision log. Gauntlet stages pass their
     # candidate's creation time so every stage scores identical data.
@@ -163,6 +167,10 @@ class BacktestSubmitBody(BaseModel):
     # only indicator warmup. The gauntlet's confirmation run sets it so the
     # optimizer's holdout is judged in full.
     whole_window: bool = False
+
+    @property
+    def stored_result_type(self) -> str:
+        return "example" if self.offline_example else "backtest"
 
 
 class StrategyHeatmapAxis(BaseModel):
@@ -240,22 +248,22 @@ class PaperClosePositionBody(BaseModel):
 
 
 class PaperPartialCloseBody(BaseModel):
-    qty: float | None = Field(default=None, gt=0)
-    pct: float | None = Field(default=None, gt=0, le=100)
+    qty: float | None = Field(default=None, strict=True, allow_inf_nan=False, gt=0)
+    pct: float | None = Field(default=None, strict=True, allow_inf_nan=False, gt=0, le=100)
 
 
 class PaperOpenPositionBody(BaseModel):
     direction: str = Field(..., pattern="^(?i)(long|short)$")
-    size: float | None = Field(default=None, gt=0)
-    risk_pct: float | None = Field(default=None, gt=0, le=100)
-    leverage: float = Field(default=1.0, gt=0, le=50)
-    stop_loss_price: float | None = Field(default=None, gt=0)
-    take_profit_price: float | None = Field(default=None, gt=0)
+    size: float | None = Field(default=None, strict=True, allow_inf_nan=False, gt=0)
+    risk_pct: float | None = Field(default=None, strict=True, allow_inf_nan=False, gt=0, le=100)
+    leverage: float = Field(default=1.0, strict=True, allow_inf_nan=False, gt=0, le=50)
+    stop_loss_price: float | None = Field(default=None, strict=True, allow_inf_nan=False, gt=0)
+    take_profit_price: float | None = Field(default=None, strict=True, allow_inf_nan=False, gt=0)
 
 
 class PaperAdjustLevelBody(BaseModel):
     # null clears the level; a positive number sets it.
-    price: float | None = Field(default=None)
+    price: float | None = Field(..., strict=True, allow_inf_nan=False, gt=0)
 
 
 class PaperAutoManagementBody(BaseModel):
@@ -276,7 +284,8 @@ class LegacyAgentUpdateBody(BaseModel):
     enabled: bool | None = None
     visibility: str | None = None
     instructions: str | None = None
-    discord_token: str | None = None
+    discord_token: str | None = None  # Legacy writer. Nonempty credentials are rejected.
+    clear_discord_token: StrictBool = False
 
 
 class LegacyAgentModelBody(BaseModel):
@@ -296,6 +305,8 @@ class AgentDiscordTestBody(BaseModel):
 
 
 class ModelPolicyUpdateBody(BaseModel):
+    primary_provider: str | None = None
+    primary_model: str | None = None
     provider_priority: list[str] | None = None
     default_models: dict[str, str] | None = None
     fallback_chains: dict[str, list[dict[str, str]]] | None = None

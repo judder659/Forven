@@ -156,7 +156,17 @@ def test_kernel_reports_candle_and_walk_time_as_item_parts(forven_db, monkeypatc
         scanner.manage_positions_via_kernel(STRAT_ID, strat, account_equity=10000.0)
     finally:
         scanner._ITEM_PARTS_LOCAL.parts = None
+    assert 0 <= parts["kernel_enrich"] <= parts["kernel_candles"]
+    assert 0 <= parts["kernel_sim"] <= parts["kernel_walk"]
+    parts.clear()
+    scanner._ITEM_PARTS_LOCAL.parts = parts
+    try:
+        scanner.manage_positions_via_kernel(STRAT_ID, strat, account_equity=10000.0)
+    finally:
+        scanner._ITEM_PARTS_LOCAL.parts = None
+    assert state["walks"] == 1
     assert {"kernel_candles", "kernel_walk"} <= set(parts)
+    assert "kernel_enrich" not in parts and "kernel_sim" not in parts
 
 
 def test_settings_memo_sees_this_process_writes_at_once(forven_db):

@@ -297,6 +297,7 @@ def test_get_dashboard_exposes_pause_and_recovery_state(forven_db, monkeypatch):
         "network": "testnet",
     }
     assert payload["account"] == {
+        "degraded": False,
         "accountValue": 1002.33,
         "totalMarginUsed": 16.19,
         "withdrawable": 986.2,

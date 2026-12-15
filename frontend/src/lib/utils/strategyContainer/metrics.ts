@@ -45,6 +45,31 @@ function text(value: unknown): string | null {
 	return typeof value === 'string' && value.trim() ? value : null;
 }
 
+/** Resolved settings describe what ran. Old reports only stored the top-level request. */
+export function runExecution(result: Pick<BacktestResult, 'config'> | null | undefined) {
+	const config = asBag(result?.config);
+	const contract = asBag(config.execution_contract);
+	const controls = asBag(contract.execution_controls);
+	const number = (key: string) => {
+		for (const value of [contract[key], config[key]]) {
+			if (typeof value !== 'number' && typeof value !== 'string') continue;
+			const parsed = toNumber(value);
+			if (parsed !== null) return parsed;
+		}
+		return null;
+	};
+	return {
+		fee: number('fee_bps'),
+		slippage: number('slippage_bps'),
+		capital: number('initial_capital'),
+		leverage: number('leverage'),
+		engine: number('engine_version'),
+		sizingMode: text(controls.sizing_mode) ?? text(config.sizing_mode),
+		tradeMode: text(contract.trade_mode) ?? text(config.trade_mode),
+		positionModel: text(contract.position_model) ?? text(config.position_model),
+	};
+}
+
 /** Read an engine metrics block (a slice, a side, a regime) into fractions. */
 export function readSlice(value: unknown): Slice | null {
 	const bag = asBag(value);

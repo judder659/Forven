@@ -173,8 +173,6 @@ def test_promotion_to_live_closes_open_paper_positions(forven_db, monkeypatch, p
         "live_graduated",
         reason="Operator started probation",
         actor="api",
-        force=True,
-        skip_approval_gate=True,
         probation_entry=True,
         probation_context=probation_context("S-PROMO1"),
     )
@@ -203,8 +201,6 @@ def test_promotion_to_live_skips_paper_close_without_fresh_mark(forven_db, monke
         "live_graduated",
         reason="Operator started probation",
         actor="api",
-        force=True,
-        skip_approval_gate=True,
         probation_entry=True,
         probation_context=probation_context("S-PROMO2"),
     )

@@ -204,10 +204,11 @@ def _sha256_file(path: Path) -> str:
 
 
 def _write_snapshot_parquet(path: Path, frame: pd.DataFrame, metadata: dict[str, str]) -> None:
-    import pyarrow as pa
     import pyarrow.parquet as pq
 
-    table = pa.Table.from_pandas(frame, preserve_index=False)
+    from forven.columnar import frame_to_arrow
+
+    table = frame_to_arrow(frame)
     schema_meta = dict(table.schema.metadata or {})
     for key, value in metadata.items():
         schema_meta[str(key).encode("utf-8")] = str(value).encode("utf-8")

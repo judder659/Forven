@@ -649,6 +649,17 @@ def test_recalculate_robustness_score_reconciles_gauntlet_to_paper(forven_db):
     robustness_router._recalculate_robustness_score(strategy_id)
     robustness_router._reconcile_stage_after_validation(strategy_id)
 
+    # The durable workflow owns promotion until it completes. A manual
+    # validation finishing early cannot skip its remaining checks.
+    with get_db() as conn:
+        held = conn.execute("SELECT stage FROM strategies WHERE id=?", (strategy_id,)).fetchone()
+        assert held["stage"] == "gauntlet"
+        conn.execute(
+            "UPDATE gauntlet_workflows SET status='passed', completed_at=datetime('now') WHERE id=?",
+            (workflow["id"],),
+        )
+    robustness_router._reconcile_stage_after_validation(strategy_id)
+
     with get_db() as conn:
         row = conn.execute(
             "SELECT stage, status, metrics FROM strategies WHERE id = ?",

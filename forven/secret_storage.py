@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import logging
 import os
+import sqlite3
 import sys
+import tempfile
+import threading
+from contextlib import closing
 from pathlib import Path
 
 from cryptography.fernet import Fernet
@@ -48,6 +52,8 @@ def _restrict_to_owner(path: Path) -> None:
 
 _CACHED_FERNET: Fernet | None = None
 _CACHED_KEY_BYTES: bytes | None = None
+_CACHED_KEY_PATH: Path | None = None
+_KEY_LOCK = threading.RLock()
 
 
 def _preferred_key_path() -> Path:
@@ -90,128 +96,124 @@ def _key_path() -> Path:
     return preferred
 
 
-def _migrate_legacy_key_if_needed() -> None:
-    """Copy an existing legacy key to the preferred path once.
-
-    Leaves the legacy file in place; subsequent loads read the preferred copy.
-    Best-effort — any failure just falls through to the legacy path at read time.
-    """
-    preferred = _preferred_key_path()
-    if preferred.exists():
-        return
-    legacy = _legacy_key_path()
-    if not legacy.exists():
-        return
+def _publish_key(path: Path, key: bytes) -> None:
+    """Publish a complete owner-only key under the caller's file lock."""
+    Fernet(key)  # Do not copy a damaged legacy key over a recoverable setup.
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".forven-key-", dir=path.parent)
+    temp = Path(name)
     try:
-        preferred.parent.mkdir(parents=True, exist_ok=True)
-        preferred.write_text(legacy.read_text(encoding="utf-8"), encoding="utf-8")
-        _restrict_to_owner(preferred)
-        log.info("Migrated encryption key from %s to %s", legacy, preferred)
-    except Exception as exc:
-        log.warning("Could not migrate encryption key to %s: %s", preferred, exc)
+        with os.fdopen(fd, "wb") as stream:
+            _restrict_to_owner(temp)
+            stream.write(key + b"\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        if path.exists() or path.is_symlink():
+            raise FileExistsError("The master key changed during setup. Retry the operation.")
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def _has_existing_encrypted_data() -> bool:
-    """True if an auth.json with any fernet:-prefixed value exists.
-
-    Used as a guard against silently generating a fresh key that would orphan
-    the ciphertext. Best-effort: any read/parse failure returns False so we
-    don't wedge startup on a malformed store.
-    """
+    """Check every credential store before first use, without generating a key."""
+    auth = Path(cfg.AUTH_FILE)
     try:
-        auth_file = Path(cfg.AUTH_FILE)
-        if not auth_file.exists():
+        for path in (auth, Path(cfg.CONFIG_FILE), *auth.parent.glob(auth.name + ".bak.*")):
+            try:
+                if _ENCRYPTION_PREFIX.encode() in path.read_bytes():
+                    return True
+            except FileNotFoundError:
+                continue
+        database = Path(cfg.FORVEN_DB)
+        try:
+            database.stat()
+        except FileNotFoundError:
             return False
-        return _ENCRYPTION_PREFIX in auth_file.read_text(encoding="utf-8")
-    except Exception:
-        return False
+        # Use a read-only probe before startup, independently of the API and
+        # KV layer (ordinary KV reads would recursively try to decrypt).
+        uri = database.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='kv'").fetchone():
+                return False
+            return conn.execute(
+                "SELECT 1 FROM kv WHERE key IN ('forven:settings:secrets','forven:settings:api-keys') "
+                "AND instr(value, ?) > 0 LIMIT 1", (_ENCRYPTION_PREFIX,),
+            ).fetchone() is not None
+    except (OSError, sqlite3.Error) as exc:
+        raise RuntimeError(
+            "Could not verify the existing credential stores. Check permissions or restore the original "
+            "database and encryption key before retrying."
+        ) from exc
 
 
-def _load_fernet_key() -> bytes:
-    """Resolve the Fernet key for this process.
-
-    Priority:
-      1. $FORVEN_ENCRYPTION_KEY (explicit override).
-      2. Preferred key file, else legacy key file.
-      3. In-process cached key (when the file transiently disappears — this
-         prevents regenerating a fresh key that would orphan existing ciphertext).
-      4. Newly generated key, written to the preferred path under a file lock.
-    """
+def _load_fernet_key() -> tuple[bytes, Path | None]:
+    """Resolve the key and its recovery path. Environment keys stay in memory."""
     if str(os.environ.get("FORVEN_NO_MASTER_KEY") or "").strip() == "1":
-        # Bot subprocesses are spawned without key access (bot_factory.manager);
-        # fail closed rather than reading the key file or generating a new key.
         raise RuntimeError("The master encryption key is not available in this process.")
     configured = str(os.environ.get("FORVEN_ENCRYPTION_KEY") or "").strip()
     if configured:
-        return configured.encode("utf-8")
+        return configured.encode("utf-8"), None
 
     cfg.ensure_dirs()
-    _migrate_legacy_key_if_needed()
-
-    live_path = _key_path()
-    if live_path.exists():
-        return live_path.read_text(encoding="utf-8").strip().encode("utf-8")
-
-    # File is missing. If we already loaded a key this process, reuse it and
-    # try to restore the file — NEVER silently generate a fresh key that would
-    # orphan existing encrypted data.
-    if _CACHED_KEY_BYTES is not None:
-        log.warning(
-            "Encryption key file missing at %s; reusing cached in-process key.",
-            live_path,
-        )
-        try:
-            live_path.parent.mkdir(parents=True, exist_ok=True)
-            live_path.write_text(_CACHED_KEY_BYTES.decode("utf-8") + "\n", encoding="utf-8")
-            _restrict_to_owner(live_path)
-        except Exception as exc:
-            log.warning("Could not restore key file at %s: %s", live_path, exc)
-        return _CACHED_KEY_BYTES
-
-    # First-ever key for this install. Generate under a file lock so concurrent
-    # process starts don't each write their own.
     preferred = _preferred_key_path()
-    preferred.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = preferred.with_suffix(preferred.suffix + ".lock")
-    with FileLock(str(lock_path), timeout=10):
-        # Re-check under lock — another process may have written it already.
-        if preferred.exists():
-            return preferred.read_text(encoding="utf-8").strip().encode("utf-8")
-        # Refuse to generate a fresh key when ciphertext already exists at
-        # cfg.AUTH_FILE — a fresh key would orphan every configured provider.
-        # This has happened before: a test with a tmp FORVEN_HOME ran without
-        # patching _preferred_key_path, so it wrote a fresh key to the real
-        # %LOCALAPPDATA%/Forven/ location while the live auth.json stayed
-        # encrypted with the legacy key.
-        if _has_existing_encrypted_data():
-            raise RuntimeError(
-                f"Refusing to generate a fresh Fernet key at {preferred}: "
-                f"encrypted data already exists but no matching key was found. "
-                f"Restore the original key to {preferred} or set "
-                f"FORVEN_ENCRYPTION_KEY before continuing."
-            )
-        generated = Fernet.generate_key()
-        preferred.write_text(generated.decode("utf-8") + "\n", encoding="utf-8")
-        _restrict_to_owner(preferred)
-        log.info("Generated local encryption key at %s", preferred)
-        return generated
+    if preferred.exists():
+        return preferred.read_bytes().strip(), preferred
+
+    # Restoration, legacy migration and initial creation all compete for the
+    # same destination. Recheck it while holding the cross-process lock.
+    legacy = _legacy_key_path()
+    try:
+        preferred.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock_path = preferred.with_suffix(preferred.suffix + ".lock")
+        with FileLock(str(lock_path), timeout=10):
+            if preferred.exists():
+                return preferred.read_bytes().strip(), preferred
+            if _CACHED_KEY_PATH == preferred and _CACHED_KEY_BYTES is not None:
+                _publish_key(preferred, _CACHED_KEY_BYTES)
+                log.warning("Restored this profile's missing local encryption key from memory.")
+                return _CACHED_KEY_BYTES, preferred
+            if legacy.exists():
+                key = legacy.read_bytes().strip()
+                _publish_key(preferred, key)
+                log.info("Copied the legacy encryption key to its private directory.")
+                return key, preferred
+            if _has_existing_encrypted_data():
+                raise RuntimeError(
+                    f"Refusing to generate a fresh Fernet key at {preferred}: "
+                    "encrypted data already exists but no matching key was found. "
+                    f"Restore the original key to {preferred} or set "
+                    "FORVEN_ENCRYPTION_KEY before continuing."
+                )
+            key = Fernet.generate_key()
+            _publish_key(preferred, key)
+            return key, preferred
+    except OSError:
+        if not preferred.exists() and legacy.exists():
+            return legacy.read_bytes().strip(), legacy
+        if not preferred.exists() and _CACHED_KEY_PATH == preferred and _CACHED_KEY_BYTES is not None:
+            log.warning("Could not restore the local encryption key. Retain this process and restore the file.")
+            return _CACHED_KEY_BYTES, preferred
+        raise
 
 
 def _get_fernet() -> Fernet:
-    global _CACHED_FERNET, _CACHED_KEY_BYTES
-    key = _load_fernet_key()
-    if _CACHED_FERNET is not None and _CACHED_KEY_BYTES == key:
-        return _CACHED_FERNET
-    _CACHED_KEY_BYTES = key
-    _CACHED_FERNET = Fernet(key)
-    return _CACHED_FERNET
+    global _CACHED_FERNET, _CACHED_KEY_BYTES, _CACHED_KEY_PATH
+    with _KEY_LOCK:
+        key, path = _load_fernet_key()
+        if _CACHED_FERNET is not None and _CACHED_KEY_BYTES == key and _CACHED_KEY_PATH == path:
+            return _CACHED_FERNET
+        # Construct first. A failed parse must never bind an invalid key to
+        # the previous, still usable Fernet instance.
+        cipher = Fernet(key)
+        _CACHED_FERNET, _CACHED_KEY_BYTES, _CACHED_KEY_PATH = cipher, key, path
+        return cipher
 
 
 def _reset_cache_for_tests() -> None:
-    """Clear the in-process key cache. Intended for tests only."""
-    global _CACHED_FERNET, _CACHED_KEY_BYTES
-    _CACHED_FERNET = None
-    _CACHED_KEY_BYTES = None
+    global _CACHED_FERNET, _CACHED_KEY_BYTES, _CACHED_KEY_PATH
+    with _KEY_LOCK:
+        _CACHED_FERNET = _CACHED_KEY_BYTES = _CACHED_KEY_PATH = None
 
 
 def is_encrypted_secret(value: object) -> bool:

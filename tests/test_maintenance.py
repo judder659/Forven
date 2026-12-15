@@ -399,3 +399,191 @@ def test_a_cleared_checkpoint_leaves_no_row(forven_db):
 
     assert _kv_keys(f"agent_checkpoint:{task_id}") == set()
     assert load_execution(task_id, "agent-test").checkpoint == {}
+
+
+# --- result artifact disk guards -------------------------------------------
+
+
+def _write_artifact(results_dir, name: str, size_bytes: int = 128, *, age_seconds: float = 7200) -> str:
+    import os
+    import time
+
+    path = results_dir / name
+    path.write_bytes(b"x" * size_bytes)
+    mtime = time.time() - age_seconds
+    os.utime(path, (mtime, mtime))
+    return str(path)
+
+
+def _insert_strategy(strategy_id: str, status: str, pinned_backtest_id: str | None = None) -> None:
+    with get_db() as conn:
+        conn.execute(
+            """INSERT INTO strategies (id, name, type, status, pinned_backtest_id)
+               VALUES (?, ?, 'custom', ?, ?)""",
+            (strategy_id, strategy_id, status, pinned_backtest_id),
+        )
+
+
+def _insert_backtest_result(
+    result_id: str,
+    strategy_id: str,
+    *,
+    created_at: str | None = None,
+    deleted_at: str | None = None,
+) -> None:
+    with get_db() as conn:
+        conn.execute(
+            """INSERT INTO backtest_results
+               (result_id, strategy_id, result_type, symbol, timeframe, metrics_json, config_json, created_at, deleted_at)
+               VALUES (?, ?, 'backtest', 'BTC/USDT', '1h', '{}', '{}', ?, ?)""",
+            (result_id, strategy_id, created_at or _ts(1), deleted_at),
+        )
+
+
+def test_prune_trashed_backtest_results_unlinks_disk_artifacts(forven_db):
+    from forven.config import repo_results_dir
+    from forven.maintenance import prune_trashed_backtest_results
+
+    results_dir = repo_results_dir()
+    results_dir.mkdir(parents=True, exist_ok=True)
+
+    _insert_strategy("S_TRASH", "archived")
+    _insert_strategy("S_PINNED", "paper", pinned_backtest_id="BT_PINNED")
+    _insert_backtest_result("BT_OLD_TRASH", "S_TRASH", created_at=_ts(24 * 30), deleted_at=_ts(24 * 20))
+    _insert_backtest_result("BT_PINNED", "S_PINNED", created_at=_ts(24 * 30), deleted_at=_ts(24 * 20))
+
+    _write_artifact(results_dir, "BT_OLD_TRASH_chart.json")
+    _write_artifact(results_dir, "BT_OLD_TRASH_equity.json")
+    _write_artifact(results_dir, "BT_PINNED_chart.json")
+
+    deleted = prune_trashed_backtest_results(14)
+    assert deleted == 1
+    assert not (results_dir / "BT_OLD_TRASH_chart.json").exists()
+    assert not (results_dir / "BT_OLD_TRASH_equity.json").exists()
+    assert (results_dir / "BT_PINNED_chart.json").exists()
+
+
+def test_prune_result_artifacts_sweeps_aged_orphans_and_preserves_protected(forven_db):
+    from forven.config import repo_results_dir
+    from forven.maintenance import prune_result_artifacts
+
+    results_dir = repo_results_dir()
+    results_dir.mkdir(parents=True, exist_ok=True)
+
+    _insert_strategy("S_LIVE", "live_graduated", pinned_backtest_id="BT_PIN")
+    _insert_backtest_result("BT_KEEP", "S_LIVE")
+    with get_db() as conn:
+        conn.execute(
+            "INSERT INTO backtest_runs (run_id, strategy_id, is_metrics_json, oos_metrics_json) VALUES (?, ?, '{}', '{}')",
+            ("RUN_KEEP", "S_LIVE"),
+        )
+
+    _write_artifact(results_dir, "bt_orphan_old_chart.json", age_seconds=7200)
+    _write_artifact(results_dir, "bt_orphan_recent_chart.json", age_seconds=60)
+    _write_artifact(results_dir, "rob_regime_123_payload.json", age_seconds=7200)
+    _write_artifact(results_dir, "BT_KEEP_chart.json", age_seconds=7200)
+    _write_artifact(results_dir, "BT_PIN_equity.json", age_seconds=7200)
+    _write_artifact(results_dir, "RUN_KEEP_trades.json", age_seconds=7200)
+
+    removed = prune_result_artifacts(max_total_gb=0, archived_chart_days=0, min_age_seconds=3600)
+    assert removed == 1
+    assert not (results_dir / "bt_orphan_old_chart.json").exists()
+    assert (results_dir / "bt_orphan_recent_chart.json").exists()
+    assert (results_dir / "rob_regime_123_payload.json").exists()
+    assert (results_dir / "BT_KEEP_chart.json").exists()
+    assert (results_dir / "BT_PIN_equity.json").exists()
+    assert (results_dir / "RUN_KEEP_trades.json").exists()
+
+
+def test_prune_result_artifacts_archived_chart_retention(forven_db):
+    from forven.config import repo_results_dir
+    from forven.maintenance import prune_result_artifacts
+
+    results_dir = repo_results_dir()
+    results_dir.mkdir(parents=True, exist_ok=True)
+
+    _insert_strategy("S_ARCH", "archived")
+    _insert_strategy("S_PAPER", "paper")
+    _insert_backtest_result("BT_ARCH_OLD", "S_ARCH")
+    _insert_backtest_result("BT_ARCH_NEW", "S_ARCH")
+    _insert_backtest_result("BT_PAPER_OLD", "S_PAPER")
+
+    _write_artifact(results_dir, "BT_ARCH_OLD_chart.json", age_seconds=20 * 86400)
+    _write_artifact(results_dir, "BT_ARCH_OLD_equity.json", age_seconds=20 * 86400)
+    _write_artifact(results_dir, "BT_ARCH_NEW_chart.json", age_seconds=2 * 86400)
+    _write_artifact(results_dir, "BT_PAPER_OLD_chart.json", age_seconds=20 * 86400)
+
+    removed = prune_result_artifacts(max_total_gb=0, archived_chart_days=14, min_age_seconds=3600)
+    assert removed == 1
+    assert not (results_dir / "BT_ARCH_OLD_chart.json").exists()
+    assert (results_dir / "BT_ARCH_OLD_equity.json").exists()
+    assert (results_dir / "BT_ARCH_NEW_chart.json").exists()
+    assert (results_dir / "BT_PAPER_OLD_chart.json").exists()
+
+
+def test_prune_result_artifacts_enforces_size_cap_by_priority(forven_db):
+    from forven.config import repo_results_dir
+    from forven.maintenance import prune_result_artifacts
+
+    results_dir = repo_results_dir()
+    results_dir.mkdir(parents=True, exist_ok=True)
+
+    _insert_strategy("S_ARCH", "archived")
+    _insert_strategy("S_PAPER", "paper")
+    _insert_backtest_result("BT_TRASH", "S_ARCH", deleted_at=_ts(2))
+    _insert_backtest_result("BT_ARCH", "S_ARCH")
+    _insert_backtest_result("BT_PAPER", "S_PAPER")
+
+    # 4 files of 1000 bytes each = 4000 bytes; set budget to ~2200 bytes.
+    _write_artifact(results_dir, "BT_TRASH_equity.json", size_bytes=1000, age_seconds=5000)
+    _write_artifact(results_dir, "BT_ARCH_chart.json", size_bytes=1000, age_seconds=6000)
+    _write_artifact(results_dir, "BT_ARCH_equity.json", size_bytes=1000, age_seconds=7000)
+    _write_artifact(results_dir, "BT_PAPER_chart.json", size_bytes=1000, age_seconds=9000)
+
+    budget_gb = 2200 / (1024**3)
+    removed = prune_result_artifacts(max_total_gb=budget_gb, archived_chart_days=0, min_age_seconds=3600)
+    assert removed == 2
+    # Trashed first, then archived _chart.json; archived equity + active paper chart survive.
+    assert not (results_dir / "BT_TRASH_equity.json").exists()
+    assert not (results_dir / "BT_ARCH_chart.json").exists()
+    assert (results_dir / "BT_ARCH_equity.json").exists()
+    assert (results_dir / "BT_PAPER_chart.json").exists()
+
+
+def test_run_db_maintenance_reports_result_artifacts_removed(forven_db):
+    from forven.config import repo_results_dir
+
+    results_dir = repo_results_dir()
+    results_dir.mkdir(parents=True, exist_ok=True)
+    _write_artifact(results_dir, "bt_dangling_chart.json", age_seconds=7200)
+
+    summary = run_db_maintenance({"results_artifacts_max_gb": 15, "retention_archived_result_artifacts_days": 14})
+    assert summary["result_artifacts_removed"] == 1
+    assert not (results_dir / "bt_dangling_chart.json").exists()
+
+
+def test_chart_artifact_write_respects_min_free_disk_gb(forven_db, monkeypatch):
+    from collections import namedtuple
+
+    from forven import backtest_api, maintenance
+    from forven.config import repo_results_dir
+    from forven.db import kv_set
+
+    DiskUsage = namedtuple("DiskUsage", ["total", "used", "free"])
+    results_dir = repo_results_dir()
+    results_dir.mkdir(parents=True, exist_ok=True)
+
+    # Simulate only 2 GiB free while floor is 10 GiB -> chart write skipped.
+    kv_set("forven:pipeline:settings", {"results_min_free_disk_gb": 10})
+    monkeypatch.setattr(
+        maintenance.shutil,
+        "disk_usage",
+        lambda _path: DiskUsage(100 * 1024**3, 98 * 1024**3, 2 * 1024**3),
+    )
+    backtest_api._write_backtest_chart_artifacts("BT_LOW", "JOB_LOW", {"bars": [], "strategy_name": "S"})
+    assert not (results_dir / "BT_LOW_chart.json").exists()
+
+    # Disable guard (0) -> writes normally even when free disk is low.
+    kv_set("forven:pipeline:settings", {"results_min_free_disk_gb": 0})
+    backtest_api._write_backtest_chart_artifacts("BT_OK", "JOB_OK", {"bars": [], "strategy_name": "S"})
+    assert (results_dir / "BT_OK_chart.json").exists()

@@ -179,3 +179,58 @@ describe('providerState', () => {
 		expect(namesList(['Brain', 'Strat Dev', 'Risk Manager', 'Quant Researcher'])).toBe('Brain, Strat Dev, Risk Manager and 1 more');
 	});
 });
+
+describe('private auxiliary settings', () => {
+	function current() {
+		return draftFromServer(agents, {
+			recall: {
+				provider: 'minimax', model_id: 'MiniMax-M3', base_url: null, api_key: null,
+				api_key_configured: true, base_url_configured: true, revision: 'r1',
+			},
+			approval: {
+				provider: 'openai', model_id: 'gpt-6-luna', base_url: null, api_key: null,
+				api_key_configured: false, base_url_configured: false, revision: 'r1',
+			},
+		}, null, policy);
+	}
+
+	it('keeps credentials out of draft state even from a legacy server', () => {
+		const { draft } = draftFromServer(agents, {
+			recall: { provider: 'openai', model_id: 'saved', base_url: 'https://private.invalid', api_key: 'private-value' },
+		}, null, policy);
+		expect(draft.aux.recall.hasCredentials).toBe(true);
+		expect(JSON.stringify(draft)).not.toContain('private');
+	});
+
+	it('leaves unrelated task models and the primary model alone on fallback edits', async () => {
+		const { agents: rows, draft } = current();
+		const next = cloneDraft(draft);
+		next.agents['risk-manager'].fallbacks = [];
+		await saveRouting(draft, next, rows, policy);
+		expect(api.updateBrainAuxiliary).not.toHaveBeenCalled();
+		expect(api.updateForvenAgentModel).not.toHaveBeenCalled();
+		expect(api.updateForvenModelPolicy).toHaveBeenCalledWith({ fallback_chains: { 'agent:risk-manager': [] } });
+	});
+
+	it('rejects private provider switches before any patch, then saves only the confirmed slot', async () => {
+		const { agents: rows, draft } = current();
+		const next = cloneDraft(draft);
+		next.agents.brain.key = 'openai:gpt-6-sol';
+		next.aux.recall.key = 'openai:gpt-6-luna';
+		await expect(saveRouting(draft, next, rows, policy)).rejects.toThrow(/Memory recall/);
+		expect(api.updateForvenAgentModel).not.toHaveBeenCalled();
+		expect(api.updateBrainAuxiliary).not.toHaveBeenCalled();
+		expect(api.updateForvenModelPolicy).not.toHaveBeenCalled();
+		next.aux.recall.clearCredentials = true;
+		expect(routingChanges(draft, next, rows, (key) => key)).toContainEqual(expect.objectContaining({
+			what: 'credentials', who: 'Memory recall', after: 'clear on save',
+		}));
+		await saveRouting(draft, next, rows, policy);
+		expect(api.updateBrainAuxiliary).toHaveBeenCalledWith({
+			recall: { provider: 'openai', model_id: 'gpt-6-luna', expected_revision: 'r1', clear_credentials: true },
+		});
+		expect(api.updateForvenModelPolicy).toHaveBeenCalledWith(expect.objectContaining({
+			primary_provider: 'openai', primary_model: 'gpt-6-sol',
+		}));
+	});
+});

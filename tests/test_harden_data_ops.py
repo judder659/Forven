@@ -828,3 +828,62 @@ def test_slot_budget_cache_expires_and_env_stays_exact(monkeypatch):
     monkeypatch.setenv("FORVEN_BACKTEST_SUBPROCESS_BUDGET", "5")
     assert conc._budget_for_slot() == 5
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("gap_start,extra", [(10, 0), (10, 20), (54, 12)])
+def test_full_replace_preserves_stored_interior_bars_and_tail(
+    lake: object, gap_start: int, extra: int
+) -> None:
+    start = _closed_start(100)
+    data_mod.save_parquet(_bars(start, 50), SYMBOL, TF)
+    assert data_mod.append_bars(SYMBOL, TF, _bars(start + timedelta(hours=50), 10)) == 10
+    files = (data_mod.parquet_path(SYMBOL, TF), data_mod.tail_path(SYMBOL, TF))
+    originals = {path: path.read_bytes() for path in files}
+
+    # Bounds and row count alone cannot prove the earlier history is present.
+    replacement = _bars(start, 60 + extra).drop(index=range(gap_start, gap_start + 5))
+    with pytest.raises(data_mod.LakeShrinkRefused, match="5 stored bars"):
+        data_mod.save_parquet(replacement, SYMBOL, TF)
+    assert {path: path.read_bytes() for path in files} == originals
+    assert len(data_mod.load_parquet(SYMBOL, TF)) == 60
+
+
+def test_full_replace_preserves_existing_gaps_and_accepts_backfills(lake: object) -> None:
+    start = _closed_start(100)
+    initial = _bars(start, 50).drop(index=[2, 5, 9])
+    data_mod.save_parquet(initial, SYMBOL, TF)
+    data_mod.save_parquet(_bars(start, 55).drop(index=[2, 5]), SYMBOL, TF)
+    assert len(data_mod.load_parquet(SYMBOL, TF)) == 53
+
+
+@pytest.mark.parametrize("column", ["high", "volume"])
+def test_non_finite_candles_cannot_enter_cold_or_tail_storage(lake: object, column: str) -> None:
+    start = _closed_start(100)
+    bars = _bars(start, 10)
+    bars.loc[2, column] = float("inf")
+    data_mod.save_parquet(bars, SYMBOL, TF)
+    assert len(data_mod.load_parquet(SYMBOL, TF)) == 9
+    extra = _bars(start + timedelta(hours=10), 2)
+    extra.loc[0, column] = float("inf")
+    assert data_mod.append_bars(SYMBOL, TF, extra) == 1
+
+
+def test_bad_restatement_cannot_displace_valid_history(lake: object) -> None:
+    start = _closed_start(100)
+    bars = _bars(start, 10)
+    data_mod.save_parquet(bars, SYMBOL, TF)
+    bars.loc[3, "high"] = 0.0
+    with pytest.raises(data_mod.LakeShrinkRefused):
+        data_mod.save_parquet(bars, SYMBOL, TF)
+    assert data_mod.load_parquet(SYMBOL, TF)["high"].tolist() == [100.0] * 10
+
+
+def test_full_save_shares_the_revision_capture_read(lake: object, monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+
+    start = _closed_start(100)
+    data_mod.save_parquet(_bars(start, 10), SYMBOL, TF)
+    reader = Mock(wraps=data_mod.read_lake_frame)
+    monkeypatch.setattr(data_mod, "read_lake_frame", reader)
+    data_mod.save_parquet(_bars(start, 12), SYMBOL, TF)
+    reader.assert_called_once_with(SYMBOL, TF)

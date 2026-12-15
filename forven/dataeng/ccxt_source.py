@@ -53,7 +53,9 @@ class CcxtSource:
     def _exchange(self) -> object:
         if self.exchange is not None:
             return self.exchange
-        import ccxt  # type: ignore
+        from forven.preflight import load_ccxt
+
+        ccxt = load_ccxt()
 
         exchange_cls = getattr(ccxt, self.id)
         self.exchange = exchange_cls({"enableRateLimit": True, "timeout": 30000})

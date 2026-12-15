@@ -6,15 +6,19 @@
 	 */
 	import type { ForvenDashboardResponse, ForvenRiskStatus } from '$lib/api';
 	import type { LiveFleet } from '$lib/api/dashboard';
-	import { finite, formatPct, formatUsd, meterTone, pnlTone } from '$lib/utils/liveDashboard';
+	import { exchangeEquity, WALLET_MAX_AGE_MS } from '$lib/utils/tradingDesk/gates';
+	import { finite, formatAge, formatPct, formatUsd, meterTone, pnlTone } from '$lib/utils/liveDashboard';
 
 	export let dashboard: ForvenDashboardResponse | null = null;
 	export let risk: ForvenRiskStatus | null = null;
 	export let fleet: LiveFleet | null = null;
 
 	$: account = dashboard?.account ?? {};
-	$: equity = finite(account.accountValue);
-	$: realBalance = equity !== null && equity > 0 && String(account.source ?? '').toLowerCase() !== 'paper';
+	export let now = Date.now();
+	$: equity = exchangeEquity(dashboard, now);
+	$: realBalance = equity !== null;
+	$: walletAge = account.synced_at ? formatAge(account.synced_at, now) : '';
+	$: stale = !!account.synced_at && now - Date.parse(account.synced_at) > WALLET_MAX_AGE_MS;
 	$: budget = risk?.portfolio_budget_live ?? null;
 	$: books = Object.entries(budget?.per_book ?? {})
 		.map(([label, book]) => ({ label, equity: finite(book.equity_usd) }))
@@ -22,7 +26,7 @@
 
 	$: dayStart = finite(dashboard?.daily_risk?.start_equity);
 	$: dayNow = finite(dashboard?.daily_risk?.current_equity);
-	$: dayPnl = dayStart !== null && dayNow !== null ? dayNow - dayStart : null;
+	$: dayPnl = realBalance && dayStart !== null && dayNow !== null ? dayNow - dayStart : null;
 	$: dayPct = dayPnl !== null && dayStart ? dayPnl / dayStart : null;
 	$: dailyLimit = finite(risk?.limits?.daily_loss_limit);
 	$: dayLossUsed = dayPct !== null && dailyLimit ? Math.max(0, -dayPct) / dailyLimit : null;
@@ -37,6 +41,7 @@
 	$: openRiskLimit = finite(budget?.total_open_risk_limit_usd);
 	$: openRiskUsed = finite(budget?.total_open_risk_used_frac);
 
+	let expanded = false;
 	$: realized = fleet?.realized ?? null;
 
 	function width(fraction: number | null): string {
@@ -45,72 +50,105 @@
 	}
 </script>
 
-<div class="grid grid-cols-2 gap-2 lg:grid-cols-5" data-testid="account-tiles">
-	<div class="rounded-md border border-sc-line bg-sc-panel px-3 py-2">
-		<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Live equity</div>
-		<div class="mt-1 font-mono text-lg font-bold text-sc-ink">
+<section class="overflow-hidden rounded-xl border border-sc-line bg-sc-panel" data-testid="account-tiles">
+	<div class="grid items-center gap-5 p-4 sm:p-6 lg:grid-cols-[minmax(220px,0.38fr)_minmax(0,1fr)]">
+		<div class="flex flex-col items-start">
+			<h2 class="text-sm text-sc-ink2">Exchange equity</h2>
+			<div class="mt-1 break-all text-3xl font-semibold tracking-tight text-sc-ink tabular-nums xl:text-4xl">{realBalance ? formatUsd(equity) : 'Unavailable'}</div>
+			{#if realBalance}
+				<span class="mt-1 text-xs text-sc-ink3">Wallet synced {walletAge} ago</span>
+			{:else}
+				<p class="mt-2 text-sm text-amber-300" role="status">
+					{stale ? 'Wallet data is stale. Last sync ' + walletAge + ' ago.' : 'Wallet balance could not be verified.'}
+					<a href="/live-trades" class="underline">Check live trades</a>
+				</p>
+			{/if}
+			<div class="mt-2 flex flex-wrap gap-2 text-sm">
+				<span class="font-medium {pnlTone(dayPnl)}">
+					{formatUsd(dayPnl, true)}
+					{#if dayPct !== null} ({dayPct >= 0 ? '+' : '−'}{formatPct(Math.abs(dayPct), 2)}){/if}
+				</span>
+				<span class="text-sc-ink3">today (UTC)</span>
+			</div>
+			<div class="mt-4 flex flex-wrap gap-x-4 gap-y-1 text-sm text-sc-ink2 lg:mt-6 lg:flex-col">
+				<span class:text-amber-300={(drawdownUsed ?? 0) >= 0.8}>Drawdown {formatPct(drawdown, 1)}</span>
+				<span class:text-amber-300={(openRiskUsed ?? 0) >= 0.8}>Open risk {formatUsd(openRisk)}</span>
+				{#if (dayLossUsed ?? 0) >= 0.8}<span class="text-amber-300">Daily loss limit used {formatPct(dayLossUsed, 0)}</span>{/if}
+			</div>
+			<button type="button" class="mt-4 text-sm font-medium text-sc-accent hover:underline" aria-expanded={expanded}
+				aria-controls="account-details" on:click={() => expanded = !expanded}>{expanded ? 'Hide details −' : 'Account details +'}</button>
+		</div>
+		<slot />
+	</div>
+	<div id="account-details" hidden={!expanded} class="border-t border-sc-line p-4">
+	<div class="grid grid-cols-2 gap-3 lg:grid-cols-5">
+	<div class="min-w-0 p-2">
+		<div class="text-[13px] font-medium text-sc-ink2">Exchange equity</div>
+		<div class="mt-1 font-mono break-words text-lg font-semibold text-sc-ink">
 			{realBalance ? formatUsd(equity) : 'Unavailable'}
 		</div>
-		<div class="mt-1 text-[10px] text-sc-ink3">
-			{#if books.length > 0}
+		<div class="mt-1 text-xs text-sc-ink3">
+			{#if realBalance && books.length > 0}
 				{books.map((book) => `${book.label} ${formatUsd(book.equity)}`).join(' · ')}
 			{:else if realBalance}
 				free {formatUsd(finite(account.withdrawable))} · margin {formatUsd(finite(account.totalMarginUsed))}
 			{:else}
-				No exchange balance reported
+				Waiting for a verified balance
 			{/if}
 		</div>
 	</div>
 
-	<div class="rounded-md border border-sc-line bg-sc-panel px-3 py-2">
-		<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Today (UTC)</div>
-		<div class="mt-1 font-mono text-lg font-bold {pnlTone(dayPnl)}">
+	<div class="min-w-0 p-2">
+		<div class="text-[13px] font-medium text-sc-ink2">Today (UTC)</div>
+		<div class="mt-1 font-mono break-words text-lg font-semibold {pnlTone(dayPnl)}">
 			{formatUsd(dayPnl, true)}
 			<span class="text-xs font-normal">{dayPct !== null ? `(${dayPct >= 0 ? '+' : '−'}${formatPct(Math.abs(dayPct), 2)})` : ''}</span>
 		</div>
 		<div class="mt-1 h-1 bg-sc-raise" title="Share of the daily loss limit used">
 			<div class="h-1 {meterTone(dayLossUsed)}" style="width: {width(dayLossUsed)}"></div>
 		</div>
-		<div class="mt-1 text-[10px] text-sc-ink3">
+		<div class="mt-1 text-xs text-sc-ink3">
 			{dailyLimit ? `daily loss limit ${formatPct(dailyLimit, 0)}` : 'daily loss limit —'}
 		</div>
 	</div>
 
-	<div class="rounded-md border border-sc-line bg-sc-panel px-3 py-2">
-		<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Drawdown</div>
-		<div class="mt-1 font-mono text-lg font-bold text-sc-ink">{formatPct(drawdown, 1)}</div>
+	<div class="min-w-0 p-2">
+		<div class="text-[13px] font-medium text-sc-ink2">Drawdown</div>
+		<div class="mt-1 font-mono break-words text-lg font-semibold text-sc-ink">{formatPct(drawdown, 1)}</div>
 		<div class="mt-1 h-1 bg-sc-raise" title="Share of the max-drawdown limit used">
 			<div class="h-1 {meterTone(drawdownUsed)}" style="width: {width(drawdownUsed)}"></div>
 		</div>
-		<div class="mt-1 text-[10px] text-sc-ink3">
+		<div class="mt-1 text-xs text-sc-ink3">
 			peak {formatUsd(hwm)} · limit {formatPct(maxDrawdown, 0)}
 		</div>
 	</div>
 
-	<div class="rounded-md border border-sc-line bg-sc-panel px-3 py-2">
-		<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Open risk to stops</div>
-		<div class="mt-1 font-mono text-lg font-bold text-sc-ink">{formatUsd(openRisk)}</div>
+	<div class="min-w-0 p-2">
+		<div class="text-[13px] font-medium text-sc-ink2">Open risk to stops</div>
+		<div class="mt-1 font-mono break-words text-lg font-semibold text-sc-ink">{formatUsd(openRisk)}</div>
 		<div class="mt-1 h-1 bg-sc-raise" title="Share of the portfolio risk budget used">
 			<div class="h-1 {meterTone(openRiskUsed)}" style="width: {width(openRiskUsed)}"></div>
 		</div>
-		<div class="mt-1 text-[10px] text-sc-ink3">budget {formatUsd(openRiskLimit)}</div>
+		<div class="mt-1 text-xs text-sc-ink3">budget {formatUsd(openRiskLimit)}</div>
 	</div>
 
-	<div class="rounded-md col-span-2 border border-sc-line bg-sc-panel px-3 py-2 lg:col-span-1" data-testid="realized-tile">
-		<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3" title="Closed live trades, net of recorded fees and funding">
+	<div class="min-w-0 col-span-2 p-2 lg:col-span-1" data-testid="realized-tile">
+		<div class="text-[13px] font-medium text-sc-ink2" title="Closed live trades, net of recorded fees and funding">
 			Realized net · 30d
 		</div>
-		<div class="mt-1 font-mono text-lg font-bold {pnlTone(realized?.['30d'].net_pnl_usd)}">
+		<div class="mt-1 font-mono break-words text-lg font-semibold {pnlTone(realized?.['30d'].net_pnl_usd)}">
 			{realized ? formatUsd(realized['30d'].net_pnl_usd, true) : '—'}
 		</div>
 		{#if realized}
-			<div class="mt-1 text-[10px] text-sc-ink3">
+			<div class="mt-1 text-xs text-sc-ink3">
 				{realized['30d'].closed} trades · win {formatPct(realized['30d'].win_rate, 0)} · PF {realized['30d'].profit_factor?.toFixed(2) ?? '—'}
 			</div>
-			<div class="text-[10px] text-sc-ink3">
+			<div class="text-xs text-sc-ink3">
 				7d <span class={pnlTone(realized['7d'].net_pnl_usd)}>{formatUsd(realized['7d'].net_pnl_usd, true)}</span>
 				· all <span class={pnlTone(realized.all.net_pnl_usd)}>{formatUsd(realized.all.net_pnl_usd, true)}</span>
 			</div>
 		{/if}
 	</div>
 </div>
+	</div>
+</section>

@@ -19,8 +19,10 @@ def _patch_gate(monkeypatch, transition):
 
     monkeypatch.setattr(tasks, "_workflow_settings", lambda wf: {})
     monkeypatch.setattr(tasks, "_detail_for_workflow", lambda wid: {})
-    monkeypatch.setattr(tasks, "_step_output", lambda detail, key: {"metrics": {}})
-    monkeypatch.setattr(tasks, "_quick_screen_failures", lambda metrics, cfg: [])
+    monkeypatch.setattr(tasks, "_step_output", lambda detail, key: {"metrics": {
+        "total_trades": 40, "sharpe": 1.2, "profit_factor": 1.3,
+        "total_return_pct": 0.07, "max_drawdown_pct": 0.09,
+    }})
     monkeypatch.setattr(brain, "transition_stage", lambda **kw: transition)
     return tasks
 

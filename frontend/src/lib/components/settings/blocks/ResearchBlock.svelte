@@ -3,6 +3,8 @@
 	// (its Save button), not through the settings save bar.
 	import ResearchSettingsPanel from '$lib/components/settings/ResearchSettingsPanel.svelte';
 	import { updateSettingsSection, type ResearchSettings } from '$lib/api';
+	import { refreshSettings } from '$lib/settings/read';
+	import { onDestroy } from 'svelte';
 
 	export let settings: Record<string, unknown>;
 
@@ -48,16 +50,22 @@
 	let researchSettingsDraft: any = mergeResearchDraft(settings?.research_settings);
 
 	let researchSaving = false;
+	let dismiss: ReturnType<typeof setTimeout> | undefined;
+	let disposed = false;
+	onDestroy(() => { disposed = true; clearTimeout(dismiss); });
 	let researchBanner: { tone: 'success' | 'error'; message: string } | null = null;
 
 	async function handleResearchSave(event: CustomEvent<ResearchSettings>): Promise<void> {
+		clearTimeout(dismiss);
 		researchSaving = true;
 		researchBanner = null;
 		try {
 			await updateSettingsSection('research', { research_settings: event.detail });
+			refreshSettings();
+			if (disposed) return;
 			researchSettingsDraft = mergeResearchDraft(event.detail);
 			researchBanner = { tone: 'success', message: 'Research settings saved.' };
-			setTimeout(() => (researchBanner = null), 2500);
+			dismiss = setTimeout(() => (researchBanner = null), 2500);
 		} catch (err) {
 			researchBanner = {
 				tone: 'error',

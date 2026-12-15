@@ -1,19 +1,62 @@
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, Field
 
+from forven.api_desk_review import check_desk_review
 from forven.api_security import require_operator_access
 from forven.control_plane import ops as control_plane_ops
+from forven.control_plane import folder_picker, storage
 from forven.control_plane.models import (
     ConfirmBody,
     ExecutionModeBody,
+    KillSwitchToggleBody,
     RecoveryRollbackBody,
     SchedulerJobUpdate,
     SystemModeBody,
 )
 
 router = APIRouter(tags=["ops"], dependencies=[Depends(require_operator_access)])
+
+
+@router.get("/api/system/storage")
+def get_storage() -> dict:
+    return storage.handle("status")
+
+
+@router.post("/api/system/storage/refresh")
+def refresh_storage() -> dict:
+    return storage.handle("refresh")
+
+
+@router.post("/api/system/storage/archive/browse")
+async def browse_archive_folder(request: Request) -> dict[str, str | None]:
+    return await folder_picker.browse(request)
+
+
+@router.post("/api/system/storage/archive/test")
+def test_archive_folder(body: storage.FolderRequest) -> dict:
+    return storage.handle("test", body)
+
+
+@router.put("/api/system/storage/archive")
+def save_archive(body: storage.ArchiveRequest, request: Request) -> dict:
+    return storage.handle("save", body, request=request)
+
+
+@router.post("/api/system/storage/archive/disconnect")
+def disconnect_archive(body: storage.StorageRequest) -> dict:
+    return storage.handle("disconnect", body)
+
+
+@router.post("/api/system/storage/archive/preview")
+def preview_archive(body: storage.StorageRequest) -> dict:
+    return storage.handle("preview", body)
+
+
+@router.post("/api/system/storage/archive/run")
+def run_archive(body: storage.TransferRequest) -> dict:
+    return storage.handle("run", body)
 
 
 @router.get("/api/system/runtime/threads")
@@ -170,19 +213,19 @@ def post_kill_switch_reset(body: ConfirmBody):
     return control_plane_ops.post_kill_switch_reset(body)
 
 
-@router.post("/api/system/trading/reset")
+@router.post("/api/system/trading/reset", dependencies=[Depends(check_desk_review)])
 def post_trading_halt_reset(body: ConfirmBody):
     return control_plane_ops.post_trading_halt_reset(body)
 
 
-@router.post("/api/risk/equity/rebaseline")
+@router.post("/api/risk/equity/rebaseline", dependencies=[Depends(check_desk_review)])
 def post_equity_rebaseline(body: ConfirmBody):
     return control_plane_ops.post_equity_rebaseline(body)
 
 
 @router.post("/api/kill-switch/toggle")
-def post_kill_switch_toggle(body: dict):
-    return control_plane_ops.post_kill_switch_toggle(body)
+def post_kill_switch_toggle(body: KillSwitchToggleBody) -> dict[str, object]:
+    return control_plane_ops.post_kill_switch_toggle(body.model_dump())
 
 
 @router.post("/api/emergency-halt")

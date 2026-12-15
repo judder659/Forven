@@ -383,7 +383,7 @@ async def connect(config: MCPServerConfig) -> MCPSession:
         return session
     except Exception as exc:
         await close(session)
-        record_status(config.name, ok=False, error=f"{type(exc).__name__}: {exc}")
+        record_status(config.name, ok=False, error=f"{type(exc).__name__}. Check server settings and test the connection.")
         raise
 
 
@@ -562,14 +562,16 @@ def _make_mcp_handler(server_name: str, tool_name: str):
         config = load_server_config(server_name)
         if config is None:
             return f"[mcp error] server {server_name!r} not configured"
+        if not config.enabled:
+            return f"[mcp error] server {server_name!r} is disabled. Ask the operator to review its settings."
         try:
             session = await connect(config)
-        except Exception as exc:
-            return f"[mcp error] connect to {server_name!r} failed: {exc}"
+        except Exception:
+            return f"[mcp error] Cannot connect to {server_name!r}. Test the server in Integrations."
         try:
             return await call_tool(session, tool_name, params or {})
-        except MCPProtocolError as exc:
-            return f"[mcp error] {exc}"
+        except MCPProtocolError:
+            return "[mcp error] The server rejected this call. Check the tool arguments or test the connection."
         finally:
             await close(session)
 
@@ -633,7 +635,7 @@ async def register_all_enabled_servers() -> dict[str, int]:
             count = await register_server_tools(server)
             out[server] = count
         except Exception as exc:
-            log.warning("mcp_client.register_all: %r failed: %s", server, exc)
+            log.warning("mcp_client.register_all: %r failed (%s)", server, type(exc).__name__)
             out[server] = 0
     return out
 

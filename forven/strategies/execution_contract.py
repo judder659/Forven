@@ -7,6 +7,7 @@ import importlib
 import json
 import math
 import sqlite3
+from contextlib import nullcontext
 from typing import Any
 
 CONTRACT_VERSION = 2
@@ -110,7 +111,9 @@ _LIVE_STAGES = ("live_graduated", "deployed", "live")
 _OPERATOR_ACTORS = {"api", "ui", "manual", "user"}
 
 
-def accepted_execution(conn: sqlite3.Connection, strategy_id: str) -> dict[str, Any]:
+def accepted_execution(
+    conn: sqlite3.Connection, strategy_id: str, *, include_paper_recheck: bool = False,
+) -> dict[str, Any]:
     """Read the last actual paper promotion, never an arbitrary later backtest.
 
     A demotion from live to paper binds no new confirmation, and a legacy live book
@@ -121,21 +124,35 @@ def accepted_execution(conn: sqlite3.Connection, strategy_id: str) -> dict[str, 
     ``contract_error`` still compares that evidence with the current configuration.
     """
     events = conn.execute(
-        "SELECT from_state, to_state, actor, details_json FROM strategy_events WHERE strategy_id=? "
-        "AND ((to_state='paper' AND from_state<>to_state) "
+        "SELECT id, from_state, to_state, actor, details_json FROM strategy_events WHERE strategy_id=? "
+        "AND ((to_state='paper' AND (from_state<>to_state OR (? AND actor='paper_engine_revalidation'))) "
         f"OR (from_state=to_state AND to_state IN {_LIVE_STAGES!r})) ORDER BY id DESC",
-        (strategy_id,),
+        (strategy_id, include_paper_recheck),
     )
     demotion: dict[str, Any] | None = None
+    paper_recheck: dict[str, Any] | None = None
     for event in events:
         details = _object(event["details_json"])
         validation = _object(details.get("execution_validation"))
         if event["to_state"] != "paper":
-            if (demotion is not None and details.get("event") == "live_execution_baseline"
-                    and event["actor"] in _OPERATOR_ACTORS and validation.get("verified")):
+            if (include_paper_recheck and demotion is not None and details.get("event") == "live_execution_baseline"
+                    and event["actor"] in _OPERATOR_ACTORS and validation.get("verified") is True):
                 return validation
             continue
-        if validation.get("verified"):
+        if event["from_state"] == "paper":
+            if paper_recheck is None and demotion is None and details.get("event") == "paper_engine_revalidation":
+                paper_recheck = details
+            continue
+        if validation.get("verified") is True:
+            if (paper_recheck and paper_recheck.get("admission_id") == event["id"]
+                    and paper_recheck.get("original_result_id") == validation.get("result_id")):
+                refreshed = _object(paper_recheck.get("execution_validation"))
+                if (refreshed.get("verified") is True and refreshed.get("scope") == "paper_only"
+                        and conn.execute(
+                            "SELECT 1 FROM strategies WHERE id=? AND stage IN ('paper','paper_trading') "
+                            "AND stage_changed_at IS ?", (strategy_id, paper_recheck.get("stage_changed_at")),
+                        ).fetchone()):
+                    return refreshed
             return validation
         if event["from_state"] not in _LIVE_STAGES:
             return demotion if demotion is not None else validation
@@ -151,13 +168,13 @@ def paper_initial_capital(conn: sqlite3.Connection, strategy_id: str) -> float:
     or relabel historical promotion evidence as current.
     """
     try:
-        accepted = accepted_execution(conn, strategy_id)
+        accepted = accepted_execution(conn, strategy_id, include_paper_recheck=True)
     except sqlite3.OperationalError:
         # Minimal compatibility schemas (migration probes and old paper books)
         # do not have strategy_events yet; they retain the legacy sandbox floor.
         accepted = {}
     contract = _object(accepted.get("contract"))
-    if not accepted.get("verified") or "initial_capital" not in contract:
+    if accepted.get("verified") is not True or "initial_capital" not in contract:
         return 10000.0
     capital = float(contract["initial_capital"])
     if not math.isfinite(capital) or capital <= 0:
@@ -184,24 +201,35 @@ def capture_confirmation(conn: sqlite3.Connection, row: dict[str, Any]) -> dict[
             "verified": error is None, "reason": error}
 
 
-def execution_binding(row: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+def execution_binding(
+    row: dict[str, Any], *, read_conn: sqlite3.Connection | None = None,
+) -> tuple[dict[str, Any], str | None]:
     get_db = importlib.import_module("forven.db").get_db
 
     try:
-        with get_db() as conn:
-            accepted = accepted_execution(conn, str(row["id"]))
+        # The scanner can reuse its reader without caching evidence. Dispatch
+        # still opens a fresh connection to check for intervening changes.
+        with (nullcontext(read_conn) if read_conn is not None else get_db()) as conn:
+            accepted = accepted_execution(
+                conn, str(row["id"]), include_paper_recheck=row.get("stage") in {"paper", "paper_trading"},
+            )
             if row.get("stage") in {"live_graduated", "deployed", "live"}:
                 accepted_live_baseline = importlib.import_module("forven.strategies.live_revalidation").accepted_live_baseline
                 accepted = accepted_live_baseline(conn, row) or accepted
     except sqlite3.Error:
         return {}, "Promotion execution evidence is temporarily unavailable; new entries are blocked"
     contract = _object(accepted.get("contract"))
-    if not accepted.get("verified"):
+    if accepted.get("verified") is not True:
         if row.get("stage") in {"live_graduated", "deployed", "live"}:
             return {}, "Live execution settings are unverified; validate the existing live configuration before new entries"
         return {}, "Promotion execution settings are unverified; fresh gauntlet validation is required before new entries"
     error = contract_error(row, contract)
-    return ({**contract, "result_id": accepted.get("result_id")} if error is None else {}), error
+    if error is not None:
+        return {}, error
+    binding = {**contract, "result_id": accepted.get("result_id")}
+    if accepted.get("scope") == "paper_only":
+        binding["paper_only"] = True
+    return binding, None
 
 
 def current_execution_error(strategy_id: str, expected_result_id: str | None) -> str | None:

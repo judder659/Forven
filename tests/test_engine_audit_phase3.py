@@ -144,6 +144,8 @@ def test_fetch_candles_serves_cache_when_it_covers_request(monkeypatch):
     import forven.scanner as sc
 
     monkeypatch.setattr("forven.sim.clock.is_sim_active", lambda: False)
+    # Model a snapshot store large enough to supply the full replay.
+    monkeypatch.setattr(sc, "MAX_SNAPSHOT_ROWS", 1500)
     monkeypatch.setattr(sc, "load_candle_snapshot", lambda coin, interval="1h": (_ohlcv(1500), 0))
     monkeypatch.setattr(sc, "ohlcv_rows_to_dataframe", lambda rows: rows)
     monkeypatch.setattr(sc, "_scanner_bool_setting", lambda k, d=True: True)

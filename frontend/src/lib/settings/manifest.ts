@@ -65,7 +65,7 @@ export interface SettingsEntry {
    */
   offlineDefault?: unknown;
   type: 'number' | 'text' | 'toggle' | 'select' | 'secret' | 'csv';
-  options?: Array<{ value: string; label: string }>;
+  options?: Array<{ value: string; label: string; disabled?: boolean }>;
   area: SettingsAreaId;
   subsection: string;
   backendSection: string;
@@ -92,7 +92,7 @@ export const SETTINGS_AREAS: SettingsArea[] = [
   { id: 'hyperliquid', label: 'Exchange', description: 'Hyperliquid wallets, credentials, network, margin mode and long/short accounts.', deepLinks: [{ label: 'Bot Factory', href: '/bot-factory' }] },
   { id: 'lab', label: 'Strategy pipeline', description: 'The path a strategy takes, in order: quick screen, gauntlet, paper, probation, live.', deepLinks: [{ label: 'Pipeline', href: '/pipeline' }] },
   { id: 'backtesting', label: 'Backtesting', description: 'Defaults for the backtests you start and the window each pipeline stage tests on, plus research sources.', deepLinks: [] },
-  { id: 'data', label: 'Data', description: 'Data engine, freshness, collection, the research universe, and storage cleanup.', deepLinks: [{ label: 'Data Manager', href: '/data' }] },
+  { id: 'data', label: 'Data', description: 'Data engine, freshness, collection, the research universe, storage and encrypted archives.', deepLinks: [{ label: 'Data Manager', href: '/data' }] },
   { id: 'ai', label: 'AI & agents', description: 'How much AI work runs per day and the in-app assistant. Providers and models live on the Agents page.', deepLinks: [{ label: 'Agents', href: '/agents' }] },
   { id: 'notifications', label: 'Notifications', description: 'Which events pop up in the app or go to Discord, sidebar badges, and the Discord connection.', deepLinks: [] },
   { id: 'system', label: 'System', description: 'Updates, data keys, the remote engine, experimental features and performance tuning.', deepLinks: [] },
@@ -142,7 +142,7 @@ export const SETTINGS_SUBSECTIONS: SettingsSubsection[] = [
   { id: 'lab-pipeline-probation', area: 'lab', label: 'Probation', description: 'The stage between paper and full live size: small real-money size first, growing as live trades match the backtest.' },
   { id: 'lab-pipeline-paper-live-gates', area: 'lab', label: 'Old paper-to-live gate (retired)', description: 'Paper now reaches live only through probation (above), so these no longer decide promotion. Probation still reuses the breadth test and the sequential-test strength and backtest weight; the rest are kept for reference.', advanced: true },
   { id: 'lab-pipeline-live-graduated', area: 'lab', label: 'Live strategies', description: 'Retiring live strategies that decay, and how long new paper strategies are protected from agent demotions.' },
-  { id: 'lab-graduation-recommender', area: 'lab', label: 'Live-graduation recommender', description: 'Replaced by probation. Shown only on installs that still have it switched on; turn it off here and the group disappears.', advanced: true },
+  { id: 'lab-graduation-recommender', area: 'lab', label: 'Legacy probation recommendations', description: 'This daily scan only suggests paper strategies for review. Check each strategy before choosing Start probation. Turn off this legacy feature and save to retire these recommendations.', advanced: true },
   { id: 'lab-pipeline-safety-floors', area: 'lab', label: 'Safety floors', description: 'Hard limits no preset or field above can loosen. The live ones guard real money.', advanced: true },
   { id: 'lab-pipeline-capacity', area: 'lab', label: 'Archive', description: 'How many archived strategies the Lab loads.', advanced: true },
 
@@ -152,6 +152,7 @@ export const SETTINGS_SUBSECTIONS: SettingsSubsection[] = [
   { id: 'lab-research', area: 'backtesting', label: 'Research', description: 'Idea sources, the held-back data test, and the automatic search grid.' },
 
   // Data
+  { id: 'data-archive', area: 'data', label: 'Storage & archives', description: 'Live databases stay on this computer. Copy eligible backups and results to an encrypted archive on a mounted or mapped drive.' },
   { id: 'data-engine-core', area: 'data', label: 'Data engine', description: 'Local-first DuckDB engine: point-in-time reads, auto catch-up and the source-reconciliation gate.', deepLinkTo: '/data' },
   { id: 'data-freshness', area: 'data', label: 'Freshness', description: 'How current each stored series must be, by who uses it. Allowed lag is the larger of (missed bars + 1) x the timeframe and the floor. The pipeline tier is the gauntlet data gate itself.', deepLinkTo: '/data' },
   { id: 'data-collection', area: 'data', label: 'Collection', description: 'The automatic collection queue that keeps series fresh: most overdue first, within a per-venue request budget.', deepLinkTo: '/data' },
@@ -250,19 +251,19 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
   // Mode & capital
   {
     id: 'trading-mode.trading_mode',
-    label: 'Fallback network mode',
+    label: 'Default execution mode',
     default: 'paper',
     type: 'select',
     options: [
       { value: 'paper', label: 'Paper' },
-      { value: 'live', label: 'Live' },
+      { value: 'live', label: 'Live (unavailable here)', disabled: true },
     ],
     area: 'hyperliquid',
     subsection: 'hl-credentials',
     backendSection: 'trading-mode',
     backendPath: 'trading_mode',
     description:
-      'Picks the network only when your credentials do not set one. It does not decide by itself whether real money trades: live strategies trade real money when Use testnet is off and the mainnet switch on this computer is on. See Live trading & risk, Real money.',
+      'This build accepts Paper here. Check the exchange network, mainnet permissions, and any separately armed strategies or bots before trading. Choosing Paper does not close existing positions.',
     usedBy: ['forven.api_core', 'forven.bot', 'forven.runtime_worker'],
     advanced: true,
     order: 5,
@@ -971,7 +972,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
   {
     id: 'risk.regime_gate_block_long',
     label: 'Block longs in these regimes',
-    default: 'TREND_DOWN,HIGH_VOL',
+    default: 'HIGH_VOL,TREND_DOWN',
     type: 'text',
     area: 'trading',
     subsection: 'trading-risk-regime-gating',
@@ -1058,8 +1059,8 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
   // -------------------- LAB: PIPELINE --------------------
   // Stance preset selector. Picking a non-custom value persists `pipeline_preset`
   // and the backend (policy._apply_pipeline_preset) resolves the whole knob bundle
-  // on load. Editing any individual pipeline knob below flips this to "custom"
-  // (handled in SettingsLab.svelte) so per-knob overrides win as-is.
+  // on load. Editing a preset-owned field selects Custom. Independent controls
+  // are preserved by both the server and PipelineStanceBlock.
   {
     id: 'pipeline.pipeline_preset',
     label: 'Stance preset',
@@ -1076,7 +1077,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     backendSection: 'pipeline',
     backendPath: 'pipeline_preset',
     description:
-      'Bundle of gate thresholds applied at load. Relaxed = easiest path to paper (min_trades 5, WFA fold 25%, paper 5 closed trades). Default = balanced (min_trades 20, WFA fold 33%, paper 10 closed trades). Strict = rigorous (min_trades 30, WFA fold 50%, paper 50 closed trades, cost-stress required). Custom = the per-knob values below are used as-is.',
+      'Relaxed, Default and Strict require 5, 20 and 30 quick-screen trades respectively. Strict also requires cost stress. Editing a preset threshold selects Custom. The quick-screen rule, paper admission mode, probation and safety floors stay as configured.',
     usedBy: ['forven.policy'],
     hidden: true,
   },
@@ -1762,8 +1763,8 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     backendSection: 'pipeline',
     backendPath: 'testing_mode',
     description:
-      'Skips every safety gate so each strategy flows through the whole pipeline. Only for testing the plumbing; never leave it on.',
-    usedBy: ['forven.strategy_lifecycle', 'forven.routers.strategies'],
+      'Allows research to enter Gauntlet without passing the Quick Screen score checks. Backtest integrity checks, paper approval and live safety rules still apply. This can increase CPU use.',
+    usedBy: ['forven.policy', 'forven.brain'],
     order: 1,
   },
 
@@ -1784,7 +1785,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     backendSection: 'pipeline',
     backendPath: 'quick_screen.rule',
     description:
-      'Fair sample: the window widens (365 -> 730 -> 1,460 days, data permitting) until it holds the minimum trades, the whole window is judged (Sharpe above the minimum, profit factor at or above the floor), the out-of-sample slice only has to avoid losing badly, and the in-sample/out-of-sample gap and ratio are recorded, not enforced. Strict quick screen: a fixed window with the split in-sample and out-of-sample checks, as before the 2026-10 gate plan.',
+      'Fair sample widens the window until enough trades are available and checks the whole period. Strict uses a fixed window. It requires in-sample Sharpe above 0.1, out-of-sample Sharpe above −0.1 and a Sharpe gap of at most 1.5.',
     usedBy: ['forven.quick_screen_rule', 'forven.policy', 'forven.brain', 'forven.gauntlet.tasks'],
     order: 1,
   },
@@ -1907,7 +1908,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     backendSection: 'pipeline',
     backendPath: 'quick_screen.min_robustness_score',
     description:
-      'Robustness score (0-100) a strategy needs at the quick screen. New strategies earn most of this score later in the gauntlet, so anything above 0 here empties the funnel.',
+      'Minimum robustness score out of 100. Existing scores are checked immediately. New strategies earn their score in the Gauntlet. All must meet this floor on current test results before paper trading.',
     usedBy: ['forven.brain'],
     advanced: true,
     order: 9,
@@ -1922,7 +1923,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     backendSection: 'pipeline',
     backendPath: 'quick_screen.min_is_sharpe',
     description:
-      'In-sample Sharpe floor of the overfitting check. 0 rejects only a negative in-sample edge; the Strict preset uses 0.2.',
+      'Additional minimum for the strict quick-screen rule. That rule always requires in-sample Sharpe above 0.1. A higher minimum applies inclusively.',
     usedBy: ['forven.policy', 'forven.brain'],
     advanced: true,
     order: 10,
@@ -1975,20 +1976,6 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     order: 1,
   },
   {
-    id: 'risk.allow_unsupported_backtest_risk_controls',
-    label: 'Allow strategies the backtest cannot fully simulate',
-    default: false,
-    type: 'toggle',
-    area: 'lab',
-    subsection: 'lab-gauntlet-bars',
-    backendSection: 'risk',
-    backendPath: 'allow_unsupported_backtest_risk_controls',
-    description: 'When OFF (default), strategies whose stop-loss/take-profit/sizing the local backtest cannot enforce are blocked from promotion into paper/live. Turn ON only to bypass the parity gate while iterating.',
-    usedBy: ['forven.policy'],
-    advanced: true,
-    order: 13,
-  },
-  {
     id: 'pipeline.gauntlet_step_stale_minutes',
     label: 'Recover a stuck step after',
     unit: 'min',
@@ -1998,8 +1985,8 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     subsection: 'lab-gauntlet-runtime',
     backendSection: 'pipeline',
     backendPath: 'gauntlet_step_stale_minutes',
-    description: 'Minutes before a running gauntlet workflow step is recovered as retryable runtime-blocked after restart.',
-    usedBy: ['forven.gauntlet.engine', 'forven.api'],
+    description: 'Minutes without progress before the scheduler retries a stuck Gauntlet step. Startup also checks for interrupted work after one minute.',
+    usedBy: ['forven.gauntlet.engine', 'forven.api', 'forven.scheduler'],
     advanced: true,
     order: 1,
   },
@@ -2133,7 +2120,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     subsection: 'lab-gauntlet-bars',
     backendSection: 'pipeline',
     backendPath: 'gauntlet.required_tests',
-    description: 'Robustness tests that must pass before graduation.',
+    description: 'Select the evidence required for paper admission. Include walk-forward, or clear every test to require the entire suite. The paper admission mode determines which failures block entry.',
     usedBy: ['forven.strategy_lifecycle', 'forven.routers.robustness'],
     order: 2,
   },
@@ -2141,14 +2128,6 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     id: 'pipeline.gauntlet.mc_max_dd_p95',
     label: 'Max Monte Carlo drawdown (95th percentile)',
     unit: '%',
-    // %-shaped mirror of a fraction-shaped rail: policy stores 0.40 and
-    // _RATIO_THRESHOLD_PATHS accepts either form on write, so 40 round-trips.
-    // The backend would serve 0.4 here because policy._UI_PERCENT_THRESHOLD_PATHS
-    // (which converts 0.30 -> 30 at the settings read boundary) does not list
-    // this path — so the FIELD already renders 0.4 under a "%" label. Overlaying
-    // would only make the caption match that bug. The real fix is three lines in
-    // policy._UI_PERCENT_THRESHOLD_PATHS; until then this caption stays %-shaped.
-    defaultFromBackend: false,
     default: 40,
     type: 'number',
     area: 'lab',
@@ -2262,10 +2241,6 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     id: 'pipeline.robustness_thresholds.wfa_fold_pass_rate_min',
     label: 'Share of folds that must profit',
     unit: '%',
-    // Backend stores the fraction 0.33 (a ratio rail — see policy._RATIO_THRESHOLD_PATHS,
-    // which accepts either form); this field is the %-shaped mirror of it. Not
-    // overlaid from the backend for the same reason as gauntlet.mc_max_dd_p95 above.
-    defaultFromBackend: false,
     default: 33,
     type: 'number',
     area: 'lab',
@@ -2281,8 +2256,6 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     id: 'pipeline.robustness_thresholds.param_jitter_pass_rate_min',
     label: 'Share of nudged settings that must profit',
     unit: '%',
-    // Backend stores the fraction 0.50 (ratio rail, see the note above).
-    defaultFromBackend: false,
     default: 50,
     type: 'number',
     area: 'lab',
@@ -2306,7 +2279,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     backendSection: 'pipeline',
     backendPath: 'robustness_thresholds.deflated_sharpe_gate_enabled',
     description:
-      'When ON, the gauntlet->paper gate rejects strategies whose Deflated Sharpe Ratio (Sharpe corrected for optimizer selection bias / number of trials) is below the minimum. ON by default; strategies already in paper or live are not re-judged. The DSR is always computed and shown on the Robustness tab.',
+      'Corrects Sharpe for the number of research trials. The research paper mode can record this result for later. Strict paper mode enforces the minimum before admission. The live gate uses backtest and forward trades.',
     usedBy: ['forven.policy'],
     order: 1,
   },
@@ -2421,8 +2394,8 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     backendSection: 'pipeline',
     backendPath: 'robustness_thresholds.param_jitter_max_iterations',
     description:
-      'Hard cap on parameter-jitter reruns regardless of the requested count. Each rerun is a full backtest over the baseline window, so this bounds the total compute and prevents the sweep from overrunning the step timeout.',
-    usedBy: ['forven.routers.robustness'],
+      'The maximum number of parameter changes to test. A verdict needs at least 10 measured reruns. Automatic checks request up to 30 and may run fewer on slow strategies.',
+    usedBy: ['forven.robustness.engine'],
     advanced: true,
     order: 2,
   },
@@ -2437,14 +2410,14 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     backendSection: 'pipeline',
     backendPath: 'robustness_thresholds.param_jitter_max_bars',
     description:
-      'Per-rerun bar cap for parameter-jitter reruns (~4380 = 6 months at 1h). Smaller than the other tests because jitter runs many reruns; still wide enough to capture the baseline trades. Lower it if param_jitter is slow; raise it for more window coverage.',
-    usedBy: ['forven.routers.robustness'],
+      'Each rerun uses at least 720 bars when available. At hourly intervals the default 4,380 bars cover about six months. Use a longer window for strategies that trade infrequently.',
+    usedBy: ['forven.robustness.engine'],
     advanced: true,
     order: 3,
   },
   {
     id: 'pipeline.robustness_thresholds.param_jitter_deadline_seconds',
-    label: 'Time limit',
+    label: 'Minimum time budget',
     unit: 'seconds',
     default: 240,
     type: 'number',
@@ -2453,8 +2426,8 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     backendSection: 'pipeline',
     backendPath: 'robustness_thresholds.param_jitter_deadline_seconds',
     description:
-      'Wall-clock safety net for the parameter-jitter sweep. Once exceeded (and at least one rerun has completed), the verdict is computed from the completed reruns instead of overrunning the step timeout. Set 0 to disable.',
-    usedBy: ['forven.routers.robustness'],
+      'Allow at least this much time for the sweep when possible. Use 0 for an automatic estimate based on rerun speed. The 18-minute ceiling and the worker timeout still apply. A verdict needs at least 10 measured reruns.',
+    usedBy: ['forven.robustness.engine'],
     advanced: true,
     order: 4,
   },
@@ -2528,7 +2501,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     backendSection: 'pipeline',
     backendPath: 'robustness_thresholds.wfa_min_fold_trades',
     description:
-      'Minimum OOS trades a walk-forward fold must have to count toward the fold pass-rate. Near-empty folds (e.g. a trend system sitting out a flat window) are excluded from both numerator and denominator so they cannot drag the pass-rate into a false reject.',
+      'A walk-forward fold needs at least this many out-of-sample trades to count. The minimum is 1. Folds below this threshold never affect the pass rate.',
     usedBy: ['forven.policy'],
     order: 3,
   },
@@ -2879,13 +2852,11 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     order: 1,
   },
 
-  // LIVE-LOOP-1: paper→live graduation recommender. Recommendation-only —
-  // eligible paper strategies (soak + forward PnL + strict checklist + a
-  // MEASURED-cost gate on real fills) get an operator approval with a proposed
-  // arm size; arming still goes through the typed GO-LIVE flow.
+  // Existing users can turn off this legacy advisory scan. The self-referential
+  // visibility rule keeps it unavailable on new or already-disabled installs.
   {
     id: 'risk.live_graduation_recommender_enabled',
-    label: 'Live-graduation recommender',
+    label: 'Keep sending daily recommendations',
     default: false,
     type: 'toggle',
     area: 'lab',
@@ -2894,7 +2865,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     backendSection: 'risk',
     backendPath: 'live_graduation_recommender_enabled',
     description:
-      'Daily scan of paper strategies for live-readiness: soak, forward-positive paper PnL, the strict paper→live checklist, and a measured-cost gate (real fill skew must sit inside the modeled cost budget the strategy was validated at). Eligible candidates queue an APPROVAL with a proposed arm size — nothing goes live without the typed GO-LIVE flow.',
+      'Review profitable paper strategies that meet the time, measured cost and probation requirements. Recording agreement never starts trading or sets a position limit.',
     usedBy: ['forven.live_graduation', 'forven.scheduler'],
     deepLinkTo: '/agents#decisions',
     order: 1,
@@ -2911,7 +2882,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     backendSection: 'risk',
     backendPath: 'graduation_min_soak_days',
     description:
-      'Minimum days a strategy must have been in the paper stage before the recommender will consider it.',
+      'Time in paper before the daily scan considers a strategy.',
     usedBy: ['forven.live_graduation'],
     order: 2,
   },
@@ -2926,7 +2897,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     showWhen: { id: 'risk.live_graduation_recommender_enabled', equals: [true] },
     backendSection: 'risk',
     backendPath: 'graduation_min_paper_trades',
-    description: 'Minimum CLOSED paper trades before graduation is considered.',
+    description: 'Closed paper trades required for a recommendation.',
     usedBy: ['forven.live_graduation'],
     order: 3,
   },
@@ -2942,13 +2913,13 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     backendSection: 'risk',
     backendPath: 'graduation_min_measured_trades',
     description:
-      'Minimum closed paper trades WITH fill-skew telemetry inside the lookback. Below this the measured-cost gate fails closed — unproven costs never graduate.',
+      'Required number of closed paper trades with measured slippage at both entry and exit within the lookback window.',
     usedBy: ['forven.live_graduation'],
     order: 4,
   },
   {
     id: 'risk.graduation_base_arm_usd',
-    label: 'Starting size',
+    label: 'Suggested starting size',
     unit: 'USD',
     default: 100,
     type: 'number',
@@ -2958,7 +2929,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     backendSection: 'risk',
     backendPath: 'graduation_base_arm_usd',
     description:
-      'Starting notional proposed for a graduating strategy.',
+      'Suggested position value for review. This setting never changes the size of an order.',
     usedBy: ['forven.live_graduation'],
     order: 5,
   },
@@ -2973,7 +2944,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     showWhen: { id: 'risk.live_graduation_recommender_enabled', equals: [true] },
     backendSection: 'risk',
     backendPath: 'graduation_max_arm_usd',
-    description: 'Hard cap on the proposed arm size regardless of the risk multiplier.',
+    description: 'Upper limit on the suggested position value. Actual position limits stay unchanged.',
     usedBy: ['forven.live_graduation'],
     order: 6,
   },
@@ -2989,7 +2960,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     backendSection: 'risk',
     backendPath: 'graduation_daily_limit',
     description:
-      'Maximum graduation approvals queued per UTC day — keeps the approvals inbox reviewable.',
+      'Maximum recommendations sent to Approvals per UTC day. Set to zero to pause new suggestions.',
     usedBy: ['forven.live_graduation'],
     order: 7,
   },
@@ -3005,7 +2976,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     backendSection: 'risk',
     backendPath: 'graduation_deny_cooldown_days',
     description:
-      'After an operator denies a graduation recommendation, the same strategy is not re-recommended for this many days.',
+      'After you deny a recommendation, wait this many days before suggesting the same strategy again.',
     usedBy: ['forven.live_graduation'],
     order: 8,
   },
@@ -3020,7 +2991,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     showWhen: { id: 'risk.live_graduation_recommender_enabled', equals: [true] },
     backendSection: 'risk',
     backendPath: 'graduation_skew_lookback_days',
-    description: 'Window of closed paper trades used by the measured-cost gate.',
+    description: 'How far back the daily scan checks measured paper trading costs.',
     usedBy: ['forven.live_graduation'],
     order: 9,
   },
@@ -3200,21 +3171,6 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     backendPath: 'evolution_duration_days',
     description: 'Backtest window for the autopilot evolution validation matrix (per-context, capped ~30k bars). 0 = inherit the Default backtest window.',
     usedBy: ['forven.evolution', 'forven.api_core'],
-    order: 7,
-  },
-  {
-    id: 'backtesting-defaults.rolling_backtest_days',
-    label: 'Health re-check window',
-    unit: 'days',
-    default: 30,
-    type: 'number',
-    area: 'backtesting',
-    subsection: 'lab-backtest-defaults',
-    backendSection: 'backtesting-defaults',
-    backendPath: 'rolling_backtest_days',
-    description:
-      'Window used by the continuous health re-runs of strategies already in paper or live.',
-    usedBy: ['forven.api_core', 'forven.health_monitor'],
     order: 7,
   },
   {
@@ -4456,6 +4412,65 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     description: 'Run VACUUM during the daily DB maintenance job to reclaim disk space. Heavy operation — off by default.',
     usedBy: ['forven.maintenance', 'forven.api_core'],
     order: 8,
+  },
+  {
+    id: 'pipeline.results_artifact_retention_enabled',
+    label: 'Move old backtest files to recovery',
+    default: false,
+    type: 'toggle',
+    area: 'data',
+    subsection: 'data-storage',
+    backendSection: 'pipeline',
+    backendPath: 'results_artifact_retention_enabled',
+    description:
+      'Allow daily cleanup to move eligible files into data/results/.forven-quarantine and compress large files. Recovery copies stay there until you remove them. Trash retention is separate.',
+    usedBy: ['forven.maintenance', 'forven.scheduler'],
+    order: 9,
+  },
+  {
+    id: 'pipeline.retention_archived_result_artifacts_days',
+    label: 'Keep archived backtest charts for',
+    unit: 'days',
+    default: 14,
+    type: 'number',
+    area: 'data',
+    subsection: 'data-storage',
+    backendSection: 'pipeline',
+    backendPath: 'retention_archived_result_artifacts_days',
+    description:
+      'When cleanup is enabled, daily maintenance moves older charts for archived or rejected strategies to a private recovery folder. Active and pinned results stay in place. Enter 0 to disable age limits.',
+    usedBy: ['forven.maintenance'],
+    order: 10,
+  },
+  {
+    id: 'pipeline.results_artifacts_max_gb',
+    label: 'Space target for backtest files',
+    unit: 'GiB',
+    default: 15,
+    type: 'number',
+    area: 'data',
+    subsection: 'data-storage',
+    backendSection: 'pipeline',
+    backendPath: 'results_artifacts_max_gb',
+    description:
+      'When cleanup is enabled and usage is above this target, daily maintenance moves eligible files to the recovery folder, starting with trashed results and archived charts. Protected files may keep usage above the target. Enter 0 to disable it.',
+    usedBy: ['forven.maintenance'],
+    order: 11,
+  },
+  {
+    id: 'pipeline.results_min_free_disk_gb',
+    label: 'Free space to reserve for backtests',
+    unit: 'GiB',
+    default: 10,
+    type: 'number',
+    area: 'data',
+    subsection: 'data-storage',
+    backendSection: 'pipeline',
+    backendPath: 'results_min_free_disk_gb',
+    description:
+      'When space runs low, Forven skips saving chart copies. Results are still recorded and charts can be rebuilt from available data. Enter 0 to disable this guard.',
+    usedBy: ['forven.backtest_api'],
+    order: 12,
   },
   {
     id: 'pipeline.db_backup_keep_daily',

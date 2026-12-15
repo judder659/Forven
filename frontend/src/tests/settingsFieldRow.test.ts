@@ -26,6 +26,20 @@ async function flush(): Promise<void> {
 }
 
 describe('SettingsFieldRow', () => {
+	it('shows a legacy live mode without offering an unsupported switch', async () => {
+		const { SETTINGS_MANIFEST } = await import('../lib/settings/manifest');
+		const entry = SETTINGS_MANIFEST.find((entry) => entry.id === 'trading-mode.trading_mode')!;
+		target = document.createElement('div');
+		document.body.appendChild(target);
+		instance = mount(SettingsFieldRow, {
+			target, props: { ...entry, value: 'live', defaultValue: entry.default },
+		});
+		await flush();
+		expect(target.querySelector('select')?.value).toBe('live');
+		expect(target.querySelector<HTMLOptionElement>('option[value="live"]')?.disabled).toBe(true);
+		expect(target.querySelector<HTMLOptionElement>('option[value="paper"]')?.disabled).toBe(false);
+	});
+
 	it('renders label, description, unit, default, and setting id', async () => {
 		target = document.createElement('div');
 		document.body.appendChild(target);

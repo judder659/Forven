@@ -1,7 +1,7 @@
 <script lang="ts">
 	// Throughput preset dial for AI & agents.
 	import { SETTINGS_MANIFEST, type SettingsEntry } from '$lib/settings/manifest';
-	import { markField, pendingValues } from '$lib/settings/dirty';
+	import { markField, originalValues, pendingValues } from '$lib/settings/dirty';
 	import { entryValue } from '$lib/settings/values';
 
 	export let settings: Record<string, unknown>;
@@ -39,22 +39,22 @@
 		{
 			name: 'trickle',
 			label: 'Trickle',
-			blurb: '4 strategy-creation tasks/day, hours-scale agent cadence, single-file workers — for hard-capped free models.',
+			blurb: 'Runs small batches with long pauses to limit AI usage.',
 		},
 		{
 			name: 'conserve',
 			label: 'Conserve',
-			blurb: '12 strategy-creation tasks/day, slowed cadence, small batches — for free or rate-limited routes; the fix if you are seeing provider 429s.',
+			blurb: 'Uses smaller batches and a slower schedule if you hit provider limits.',
 		},
 		{
 			name: 'balanced',
 			label: 'Balanced',
-			blurb: '40 strategy-creation tasks/day — the shipped defaults for a normal paid provider key.',
+			blurb: 'The default pace for routine research.',
 		},
 		{
 			name: 'max',
 			label: 'Max',
-			blurb: '120 strategy-creation tasks/day, minutes-scale cadence, all workers up — requires a high-limit paid or local model; a free route will rate-limit instantly.',
+			blurb: 'Uses the most workers and AI capacity. Check your provider’s limits and costs first.',
 		},
 	];
 
@@ -86,10 +86,11 @@
 	}
 	// Reference $pendingValues DIRECTLY so Svelte tracks the dependency (a function
 	// that reads the store internally is invisible to the compiler and goes stale).
-	$: activeThroughputPreset = deriveThroughputPreset($pendingValues, throughputBundles);
+	$: activeThroughputPreset = deriveThroughputPreset({ ...$originalValues, ...$pendingValues }, throughputBundles);
 	$: activeThroughputMeta = THROUGHPUT_PRESET_META.find(
 		(m) => m.name === activeThroughputPreset,
 	);
+	$: activeBundle = throughputBundles[activeThroughputPreset];
 
 	// Fills every bundle knob synchronously (form updates live, before any save).
 	function applyThroughputPreset(name: string): void {
@@ -108,7 +109,7 @@
 	data-testid="throughput-preset-dial"
 	class="rounded-md border border-sc-line bg-sc-panel2 p-3 mb-3 space-y-2"
 >
-	<div class="flex items-center justify-between gap-3">
+	<div class="flex flex-wrap items-center justify-between gap-3">
 		<label for="throughput-preset-select" class="text-sm text-sc-ink2"
 			>Throughput preset</label
 		>
@@ -119,15 +120,20 @@
 			on:change={(e) => applyThroughputPreset((e.target as HTMLSelectElement).value)}
 		>
 			{#each THROUGHPUT_PRESET_META as m (m.name)}
-				<option value={m.name}>{m.label}</option>
+				<option value={m.name} disabled={!throughputBundles[m.name]}>{m.label}</option>
 			{/each}
 			<option value="custom" disabled>Custom</option>
 		</select>
 	</div>
 	<p class="text-xs text-sc-ink3">
-		{activeThroughputMeta
-			? activeThroughputMeta.blurb
-			: 'Custom — hand-tuned values. Picking a preset fills every throughput knob and the resource-tuning workers; nothing is saved until you hit Save.'}
+		{#if activeThroughputMeta && activeBundle}
+			Up to {activeBundle.strategy_creation_daily_budget} strategy creation tasks per day.
+			{activeThroughputMeta.blurb}
+		{:else if !Object.keys(throughputBundles).length}
+			Research presets are unavailable. Reload Settings to try again.
+		{:else}
+			Custom schedule. Choose a preset to fill the schedule, daily budget and worker limits, then select Save all.
+		{/if}
 	</p>
 	{#if schedulerControlOff}
 		<p class="text-xs text-yellow-400">

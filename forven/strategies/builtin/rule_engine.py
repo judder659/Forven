@@ -44,9 +44,8 @@ TYPE_NAME = "rule_engine"
 
 _OHLCV_COLUMNS = {"open", "high", "low", "close", "volume"}
 # Crypto-native enrichment columns (order flow, funding, liquidations). They are
-# joined backward (no lookahead) when collected; missing data fills with 0.0 per
-# DATA_SCHEMA, so we always expose them as referenceable series (0.0 when absent)
-# rather than raising at runtime if a dataset lacks them.
+# joined backward (no lookahead) when collected. Referenced feeds must be
+# measured on the relevant bar. A missing series cannot stand in for a zero.
 _ENRICHMENT_COLUMNS = {
     "funding_rate", "open_interest", "taker_buy_sell_ratio",
     "ls_ratio", "long_liq_usd", "short_liq_usd", "liq_imbalance",
@@ -92,13 +91,21 @@ def build_series_table(df: pd.DataFrame, spec: dict) -> dict[str, pd.Series]:
     for col in _OHLCV_COLUMNS:
         if col in df.columns:
             table[col] = df[col].astype(float)
-    # Enrichment columns are always referenceable; fill 0.0 when the dataset
-    # lacks them (treat 0 as "no data", matching DATA_SCHEMA).
+    required = spec_feed_columns(spec)
     for col in _ENRICHMENT_COLUMNS:
-        table[col] = df[col].astype(float) if col in df.columns else pd.Series(0.0, index=df.index)
+        # Keep unused compatibility columns available for chart callers.
+        if col in df.columns:
+            table[col] = df[col].astype(float)
+        else:
+            table[col] = pd.Series(np.nan if col in required else 0.0, index=df.index)
     for ind in spec.get("indicators") or []:
-        if isinstance(ind, dict):
-            table.update(compute_indicator(df, ind))
+        if not isinstance(ind, dict):
+            continue
+        outputs = compute_indicator(df, ind)
+        for feed in _indicators.required_columns(str(ind.get("kind") or "")):
+            available = np.isfinite(table[feed])
+            outputs = {key: values.where(available) for key, values in outputs.items()}
+        table.update(outputs)
     return table
 
 
@@ -163,7 +170,9 @@ def eval_condition(cond: dict, table: dict[str, pd.Series], params: dict, index:
     # Never fire on bars where either operand is undefined (NaN warmup bars).
     # Ordered comparisons already yield False on NaN, but != yields True on
     # NaN!=NaN, so mask explicitly for all operators.
-    valid = left.notna() & right.notna()
+    valid = np.isfinite(left) & np.isfinite(right)
+    if op in {"crosses_above", "crosses_below"}:
+        valid = valid & valid.shift(1, fill_value=False)
     return res.where(valid, other=False).reindex(index).fillna(False).astype(bool)
 
 
@@ -505,8 +514,10 @@ class RuleEngineStrategy(BaseStrategy):
             return Signal(entry_signal=True, direction="long", price=price)
         if bool(sig.short_entries.iloc[-1]):
             return Signal(entry_signal=True, direction="short", price=price)
-        if bool(sig.long_exits.iloc[-1]) or bool(sig.short_exits.iloc[-1]):
-            return Signal(exit_signal=True, price=price)
+        if bool(sig.long_exits.iloc[-1]):
+            return Signal(exit_signal=True, direction="long", price=price)
+        if bool(sig.short_exits.iloc[-1]):
+            return Signal(exit_signal=True, direction="short", price=price)
         return Signal()
 
 

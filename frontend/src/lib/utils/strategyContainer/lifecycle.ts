@@ -28,14 +28,14 @@ export interface RailStage {
 /** A live strategy's probation standing (live at reduced size). */
 export interface ProbationProgress {
 	sizePct: number;
-	liveTrades: number;
-	graduateTrades: number;
+	liveTrades: number | null;
+	graduateTrades: number | null;
 }
 
 export interface PaperProgress {
 	days: number | null;
 	needDays: number | null;
-	trades: number;
+	trades: number | null;
 	needTrades: number | null;
 }
 
@@ -64,6 +64,8 @@ export function buildRail(input: {
 	liveDays: number | null;
 	/** Set while a live strategy trades on probation; it then sits on the Probation step. */
 	probation?: ProbationProgress | null;
+	/** Unavailable or restricted live authorization takes precedence over a size claim. */
+	liveNotice?: string | null;
 }): RailStage[] {
 	const stored = normalizeLifecycleStage(input.stage);
 	const stage = stored === 'live_graduated' && input.probation ? 'probation' : stored;
@@ -102,23 +104,24 @@ export function buildRail(input: {
 			const paper = input.paper;
 			if (state === 'now' && paper) {
 				const days = isNum(paper.days) ? Math.floor(paper.days) : null;
-				const trades = isNum(paper.needTrades) ? `${paper.trades} of ${paper.needTrades} matched trades` : `${paper.trades} matched trades`;
+				const trades = !isNum(paper.trades) ? 'Trade count pending' : isNum(paper.needTrades) ? `${paper.trades} of ${paper.needTrades} matched trades` : `${paper.trades} matched trades`;
 				const dayText = days !== null && isNum(paper.needDays) && paper.needDays > 0 ? `day ${days} of ${paper.needDays}` : null;
 				meta = [trades, dayText].filter(Boolean).join(' · ');
-				progress = isNum(paper.needTrades) && paper.needTrades > 0 ? Math.min(1, paper.trades / paper.needTrades) : null;
+				progress = isNum(paper.trades) && isNum(paper.needTrades) && paper.needTrades > 0 ? Math.min(1, paper.trades / paper.needTrades) : null;
 			} else {
 				meta = state === 'done' ? `Left paper ${fmtDateUtc(nextEntered ?? entries.live_graduated ?? null)}` : 'Forward test with no money';
 			}
 		} else if (item.key === 'probation') {
 			const p = input.probation;
 			if (state === 'now' && p) {
-				meta = `${Math.round(p.sizePct)}% size · ${p.liveTrades} of ${p.graduateTrades} live trades`;
-				progress = p.graduateTrades > 0 ? Math.min(1, p.liveTrades / p.graduateTrades) : null;
+				meta = input.liveNotice || `${Math.round(p.sizePct)}% size · ${p.liveTrades ?? '—'} of ${p.graduateTrades ?? '—'} live trades`;
+				progress = isNum(p.liveTrades) && isNum(p.graduateTrades) && p.graduateTrades > 0
+					? Math.min(1, p.liveTrades / p.graduateTrades) : null;
 			} else {
 				meta = state === 'done' ? 'Done' : 'Live at reduced size';
 			}
 		} else {
-			meta = state === 'now' ? `${isNum(input.liveDays) ? `Day ${Math.floor(input.liveDays)}` : 'Live'} · full size` : 'Full size';
+			meta = state === 'now' ? input.liveNotice || `${isNum(input.liveDays) ? `Day ${Math.floor(input.liveDays)}` : 'Live'} · full size` : 'Full size';
 		}
 		if (state === 'stopped') {
 			meta = `${stage === 'rejected' ? 'Rejected' : 'Archived'} here${exit ? ` · ${fmtDateUtc(exit.created_at)}` : ''}`;

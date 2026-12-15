@@ -6,6 +6,9 @@
 	export let settings: Record<string, unknown> = {};
 	export let mode: 'paper' | 'hyperliquid' = 'paper';
 	export let onSettingsUpdated: (() => Promise<void> | void) | undefined = undefined;
+	export let dirty = false;
+	export let busy = false;
+	export let checkDraft: (action: () => void) => void;
 
 	$: alreadyConfigured = Boolean(settings?.hyperliquid_has_key);
 	$: savedWallet = String(settings?.hyperliquid_wallet ?? '').trim();
@@ -17,6 +20,7 @@
 	let customApiAddress = '';
 	let useTestnet = true;
 	let showKey = false;
+	let mainnetConfirmed = false;
 	let editingExisting = false;
 	let initializedFromSettings = false;
 
@@ -24,11 +28,33 @@
 	let testing = false;
 	let formError: string | null = null;
 	let verifyResult: { ok: boolean; title: string; detail: string } | null = null;
+	$: busy = saving || testing;
+	$: dirty = mode === 'hyperliquid' && (!alreadyConfigured || editingExisting)
+		&& Boolean(apiPrivateKey || walletAddress.trim() !== savedWallet || customApiAddress.trim() !== savedApiAddress);
+
+	function resetDraft(): void {
+		walletAddress = savedWallet;
+		customApiAddress = savedApiAddress;
+		useTestnet = savedTestnet || settings.mainnet_armed !== true;
+		apiPrivateKey = '';
+		showKey = false;
+		mainnetConfirmed = false;
+		formError = null;
+		verifyResult = null;
+		editingExisting = false;
+	}
+
+	function choosePaper(): void {
+		checkDraft(() => {
+			resetDraft();
+			mode = 'paper';
+		});
+	}
 
 	$: if (!initializedFromSettings && settings && Object.keys(settings).length > 0) {
 		walletAddress = savedWallet;
 		customApiAddress = savedApiAddress;
-		useTestnet = savedTestnet;
+		useTestnet = savedTestnet || settings.mainnet_armed !== true;
 		initializedFromSettings = true;
 	}
 
@@ -47,6 +73,9 @@
 	}
 
 	function validateInputs(): string | null {
+		if (!useTestnet && (settings.mainnet_armed !== true || !mainnetConfirmed)) {
+			return 'Confirm that Mainnet uses real funds before saving.';
+		}
 		const wallet = walletAddress.trim();
 		const key = apiPrivateKey.trim().replace(/^0x/i, '');
 		const apiAddr = customApiAddress.trim();
@@ -67,7 +96,8 @@
 		return null;
 	}
 
-	async function verifyConnection(): Promise<void> {
+	async function verifyConnection(expectedWallet = savedWallet, testnet = savedTestnet): Promise<void> {
+		if (testing) return;
 		testing = true;
 		verifyResult = null;
 		try {
@@ -85,13 +115,19 @@
 			const balances = [perp ? `Perp: ${perp}` : null, spot ? `Spot: ${spot}` : null]
 				.filter(Boolean)
 				.join(' · ');
-			const networkLabel = (editingExisting ? useTestnet : savedTestnet) ? 'Testnet' : 'Mainnet';
+			if (!expectedWallet || !balances || snap.master?.address?.toLowerCase() !== expectedWallet.toLowerCase()) {
+				verifyResult = {
+					ok: false,
+					title: 'Wallet read not verified',
+					detail: 'No current balance for this address. Check the wallet and network in Settings → Exchange, then test again.',
+				};
+				return;
+			}
+			const networkLabel = testnet ? 'Testnet' : 'Mainnet';
 			verifyResult = {
 				ok: true,
 				title: `Connected to Hyperliquid (${networkLabel})`,
-				detail: balances
-					? `Master wallet ${shortenAddress(snap.master?.address || savedWallet || walletAddress)} reachable (${balances}).`
-					: `Master wallet ${shortenAddress(snap.master?.address || savedWallet || walletAddress)} reachable.`,
+				detail: `Read ${shortenAddress(expectedWallet)} (${balances}). Order permissions were not tested.`,
 			};
 		} catch (err) {
 			verifyResult = {
@@ -105,6 +141,7 @@
 	}
 
 	async function saveAndVerify(): Promise<void> {
+		if (saving || testing) return;
 		formError = null;
 		verifyResult = null;
 		const validationError = validateInputs();
@@ -113,6 +150,8 @@
 			return;
 		}
 
+		const submittedWallet = walletAddress.trim();
+		const submittedTestnet = useTestnet;
 		saving = true;
 		try {
 			const payload: Record<string, unknown> = {
@@ -128,9 +167,11 @@
 
 			await updateSettingsSection('hyperliquid', payload);
 			apiPrivateKey = '';
+			showKey = false;
+			mainnetConfirmed = false;
 			editingExisting = false;
 			await onSettingsUpdated?.();
-			await verifyConnection();
+			await verifyConnection(submittedWallet, submittedTestnet);
 		} catch (err) {
 			formError = err instanceof Error ? err.message : 'Could not save Hyperliquid credentials.';
 		} finally {
@@ -146,23 +187,21 @@
 			role="radio"
 			aria-checked={mode === 'paper'}
 			data-testid="trading-mode-paper"
+			disabled={busy}
 			class="rounded-lg border p-4 text-left transition-all focus:outline-none focus-visible:ring-1 focus-visible:ring-sc-ink3
 				{mode === 'paper'
 					? 'border-emerald-500/60 bg-emerald-500/[0.07]'
 					: 'border-sc-line bg-sc-bg/70 hover:border-sc-line2 hover:bg-sc-panel2/60'}"
-			on:click={() => {
-				mode = 'paper';
-				formError = null;
-			}}
+			on:click={choosePaper}
 		>
-			<div class="flex items-center justify-between gap-2 mb-1.5">
+			<div class="flex flex-wrap items-center justify-between gap-2 mb-1.5">
 				<span class="text-[13.5px] font-semibold text-sc-ink">Start with Paper Trading</span>
 				<span class="font-plex-cond text-[10px] font-medium uppercase tracking-[0.08em] px-2 py-0.5 rounded border border-emerald-500/40 bg-emerald-500/15 text-emerald-300">
 					Recommended
 				</span>
 			</div>
 			<p class="text-xs text-sc-ink2 leading-relaxed">
-				Zero keys, zero risk. Every strategy gets a simulated <span class="text-sc-ink font-medium">$10,000</span> paper balance on live market prices.
+				Practice with simulated funds at market prices. Paper strategies send no exchange orders.
 			</p>
 			<p class="mt-2.5 text-[11px] text-sc-ink3">
 				Best if you’re exploring Forven or testing ideas first.
@@ -174,6 +213,7 @@
 			role="radio"
 			aria-checked={mode === 'hyperliquid'}
 			data-testid="trading-mode-hyperliquid"
+			disabled={busy}
 			class="rounded-lg border p-4 text-left transition-all focus:outline-none focus-visible:ring-1 focus-visible:ring-sc-ink3
 				{mode === 'hyperliquid'
 					? 'border-sc-ink/60 bg-sc-panel2'
@@ -183,20 +223,20 @@
 				formError = null;
 			}}
 		>
-			<div class="flex items-center justify-between gap-2 mb-1.5">
+			<div class="flex flex-wrap items-center justify-between gap-2 mb-1.5">
 				<span class="text-[13.5px] font-semibold text-sc-ink">Connect Hyperliquid</span>
 				{#if alreadyConfigured}
 					<span class="font-plex-cond text-[10px] font-medium uppercase tracking-[0.08em] px-2 py-0.5 rounded border border-emerald-500/40 bg-emerald-500/15 text-emerald-300">
-						Connected ✓
+						Credentials saved
 					</span>
 				{:else}
 					<span class="font-plex-cond text-[10px] font-medium uppercase tracking-[0.08em] px-2 py-0.5 rounded border border-sc-line2 text-sc-ink3">
-						Testnet or Live
+						{settings.mainnet_armed === true ? 'Testnet or Mainnet' : 'Testnet'}
 					</span>
 				{/if}
 			</div>
 			<p class="text-xs text-sc-ink2 leading-relaxed">
-				Link a Hyperliquid API wallet to trade on Testnet (play money) or eventually graduate strategies to real funds.
+				Link a Hyperliquid API wallet for Testnet (simulated funds).
 			</p>
 			<p class="mt-2.5 text-[11px] text-sc-ink3">
 				Optional — you can also add this later in Settings → Exchange.
@@ -211,9 +251,14 @@
 				<span>Paper Trading is ready — no exchange keys required</span>
 			</div>
 			<p class="text-xs text-sc-ink2 leading-relaxed">
-				You can run backtests, let AI agents research &amp; build strategies, and paper-trade live markets right away.
-				Whenever you’re ready for Hyperliquid Testnet or Mainnet later, head to <span class="text-sc-ink">Settings → Exchange</span>.
+				Start with a manual backtest. AI research and chat are optional. To connect a wallet later, go to <span class="text-sc-ink">Settings → Exchange</span>.
 			</p>
+			{#if alreadyConfigured || settings.trading_mode === 'live'}
+				<p class="text-xs font-medium text-amber-300" role="status">
+					{!savedTestnet ? 'Mainnet uses real funds.' : 'Testnet is configured.'}
+					Choosing this guide does not stop existing bots or change the saved network.
+				</p>
+			{/if}
 		</div>
 	{:else}
 		{#if alreadyConfigured && !editingExisting}
@@ -222,9 +267,9 @@
 					<div>
 						<div class="flex items-center gap-2">
 							<span class="text-emerald-400 text-sm" aria-hidden="true">✓</span>
-							<h3 class="text-[13.5px] font-semibold text-sc-ink">Hyperliquid is connected</h3>
+							<h3 class="text-[13.5px] font-semibold text-sc-ink">Hyperliquid credentials saved</h3>
 							<span class="font-plex-cond text-[10.5px] uppercase tracking-[0.08em] px-2 py-0.5 rounded border {savedTestnet ? 'border-emerald-500/40 text-emerald-300 bg-emerald-500/10' : 'border-amber-500/40 text-amber-300 bg-amber-500/10'}">
-								{savedTestnet ? 'Testnet (play money)' : 'Mainnet'}
+								{savedTestnet ? 'Testnet · simulated' : 'Mainnet · real funds'}
 							</span>
 						</div>
 						<p class="text-xs text-sc-ink2 mt-1">
@@ -239,20 +284,15 @@
 							type="button"
 							class="terminal-button text-[12px]"
 							disabled={testing}
-							on:click={verifyConnection}
+							on:click={() => verifyConnection()}
 						>
 							{testing ? 'Checking…' : 'Test connection'}
 						</button>
 						<button
 							type="button"
 							class="terminal-button text-[12px]"
-							on:click={() => {
-								walletAddress = savedWallet;
-								customApiAddress = savedApiAddress;
-								useTestnet = savedTestnet;
-								editingExisting = true;
-								verifyResult = null;
-							}}
+							disabled={busy}
+							on:click={() => { resetDraft(); editingExisting = true; }}
 						>
 							Update keys
 						</button>
@@ -276,7 +316,7 @@
 				<div class="rounded-md border border-sc-line bg-sc-panel2/80 p-3.5 space-y-2.5">
 					<div class="flex flex-wrap items-center justify-between gap-2">
 						<h3 class="text-[12.5px] font-semibold text-sc-ink">
-							How to create a safe Hyperliquid API wallet (takes 1 minute)
+							How to create a safe Hyperliquid API wallet
 						</h3>
 						<a
 							href={apiPortalUrl}
@@ -294,7 +334,7 @@
 						<li>Paste your <span class="text-sc-ink font-medium">main wallet address</span> and the new <span class="text-sc-ink font-medium">API private key</span> below.</li>
 					</ol>
 					<p class="text-[11px] text-sc-ink3 border-t border-sc-line pt-2">
-						<span class="text-emerald-400 font-medium">Security note:</span> A Hyperliquid API wallet can only place and cancel orders. It can <span class="text-sc-ink2 font-medium">never withdraw funds</span> from your account.
+						Use a dedicated API wallet. You should <span class="text-sc-ink2 font-medium">never withdraw funds</span> or share your main wallet’s private key to set up Forven.
 					</p>
 				</div>
 
@@ -307,26 +347,33 @@
 								{useTestnet
 									? 'border-emerald-500/60 bg-emerald-500/10 text-sc-ink'
 									: 'border-sc-line bg-sc-panel text-sc-ink2 hover:border-sc-line2'}"
-							on:click={() => (useTestnet = true)}
+							aria-pressed={useTestnet}
+							disabled={busy}
+							on:click={() => { useTestnet = true; mainnetConfirmed = false; verifyResult = null; }}
 						>
 							<span class="block text-xs font-semibold">Testnet (Recommended)</span>
 							<span class="block text-[11px] text-sc-ink3 mt-0.5">Uses Hyperliquid play money — safe for testing live wiring.</span>
 						</button>
+						{#if settings.mainnet_armed === true}
 						<button
 							type="button"
 							class="rounded-md border px-3 py-2 text-left transition-colors
 								{!useTestnet
 									? 'border-amber-500/60 bg-amber-500/10 text-sc-ink'
 									: 'border-sc-line bg-sc-panel text-sc-ink2 hover:border-sc-line2'}"
-							on:click={() => (useTestnet = false)}
+							aria-pressed={!useTestnet}
+							disabled={busy}
+							on:click={() => { useTestnet = false; mainnetConfirmed = false; verifyResult = null; }}
 						>
 							<span class="block text-xs font-semibold">Mainnet</span>
-							<span class="block text-[11px] text-sc-ink3 mt-0.5">Real account. Live orders stay locked until you also arm Mainnet in Settings.</span>
+							<span class="block text-[11px] text-sc-ink3 mt-0.5">Real funds. Check exchange authorization before trading.</span>
 						</button>
+						{/if}
 					</div>
 				</div>
 
 				<form class="space-y-3" on:submit|preventDefault={saveAndVerify}>
+					<fieldset disabled={busy} class="min-w-0 space-y-3">
 					<label class="block space-y-1">
 						<span class="block text-xs font-medium text-sc-ink2">Your main Hyperliquid wallet address</span>
 						<input
@@ -391,6 +438,13 @@
 						</label>
 					</details>
 
+					{#if !useTestnet}
+						<label class="flex items-start gap-2 rounded-md border border-red-500/50 bg-red-500/10 p-3 text-xs text-red-300">
+							<input type="checkbox" data-testid="confirm-mainnet" bind:checked={mainnetConfirmed} />
+							I understand Mainnet uses real funds. Save these credentials for Mainnet.
+						</label>
+					{/if}
+					</fieldset>
 					{#if formError}
 						<p class="text-xs text-red-400" role="alert">{formError}</p>
 					{/if}
@@ -411,18 +465,16 @@
 						<button
 							type="submit"
 							class="terminal-button-primary text-[12px]"
-							disabled={saving || testing}
+							disabled={busy || (!useTestnet && (!mainnetConfirmed || settings.mainnet_armed !== true))}
 						>
-							{saving ? 'Saving…' : testing ? 'Verifying…' : 'Save & verify connection'}
+							{testing ? 'Checking wallet…' : saving ? 'Saving…' : useTestnet ? 'Save & verify connection' : 'Save Mainnet credentials'}
 						</button>
 						{#if editingExisting}
 							<button
 								type="button"
 								class="terminal-button text-[12px]"
-								on:click={() => {
-									editingExisting = false;
-									formError = null;
-								}}
+								disabled={busy}
+								on:click={() => checkDraft(resetDraft)}
 							>
 								Cancel
 							</button>
@@ -430,10 +482,8 @@
 							<button
 								type="button"
 								class="text-xs text-sc-ink3 hover:text-sc-ink px-2 py-1"
-								on:click={() => {
-									mode = 'paper';
-									formError = null;
-								}}
+								disabled={busy}
+								on:click={choosePaper}
 							>
 								Actually, I’ll use Paper Trading for now
 							</button>

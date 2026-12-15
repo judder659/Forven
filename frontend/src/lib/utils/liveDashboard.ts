@@ -6,7 +6,57 @@ import type { ForvenDashboardResponse, ForvenRiskStatus, ForvenTrade } from '$li
 import type { LiveFleet, LiveFleetStrategy, SchedulerJobSummary } from '$lib/api/dashboard';
 
 export function isLiveTrade(trade: ForvenTrade): boolean {
-	return String(trade.execution_type ?? '').toLowerCase() === 'live';
+	const execution = String(trade.execution_type ?? '').trim().toLowerCase();
+	if (execution === 'paper' || execution === 'replay') return false;
+	return execution === 'live' || String(trade.source ?? '').trim().toLowerCase() === 'exchange';
+}
+
+/** A connected stream sends an empty map when marks expire. Do not merge
+ * older HTTP quotes back into that snapshot. */
+export function dashboardMarks(
+	dashboard: ForvenDashboardResponse | null, live: Record<string, number>, connected: boolean, now: number,
+): Record<string, number> {
+	if (connected) return live;
+	const stamp = dashboard?.prices_as_of;
+	if (typeof stamp !== 'number') return {};
+	const age = now - stamp * 1000;
+	return age >= 0 && age <= 120_000 ? dashboard?.prices ?? {} : {};
+}
+
+function count(value: unknown): number | null {
+	return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+/** A disarmed strategy can still own an open position. Positive evidence from
+ * any current response takes precedence over a zero in another response. */
+export function liveActivity(
+	dashboard: ForvenDashboardResponse | null,
+	risk: ForvenRiskStatus | null,
+	trades: ForvenTrade[] | null,
+	fleet?: LiveFleet | null,
+) {
+	const strategies = count(dashboard?.live_strategy_count);
+	const bots = count(dashboard?.live_bot_count);
+	const reported = count(risk?.open_positions);
+	const budget = count(risk?.portfolio_budget_live?.positions?.length);
+	const open = trades ? trades.filter(isLiveTrade).length : null;
+	const fleetStrategies = count(fleet?.strategies?.length);
+	const fleetBots = count(fleet?.live_bots_armed);
+	const strategyCount = Math.max(strategies ?? 0, fleetStrategies ?? 0);
+	const botCount = Math.max(bots ?? 0, fleetBots ?? 0);
+	const positionCount = Math.max(open ?? 0, reported ?? 0, budget ?? 0);
+	const live = strategyCount + botCount + positionCount > 0;
+	const mismatch = (strategies !== null && fleetStrategies !== null && strategies !== fleetStrategies)
+		|| (bots !== null && fleetBots !== null && bots !== fleetBots)
+		|| (open !== null && ((reported !== null && reported !== open) || (budget !== null && budget !== open)));
+	const reconciling = Boolean(dashboard?.recovery?.active || dashboard?.recovery?.requires_operator
+		|| risk?.recovery_active || risk?.recovery_requires_operator);
+	const idle = !live && strategies === 0 && bots === 0 && risk !== null && !reconciling
+		&& (fleet === undefined || (fleetStrategies === 0 && fleetBots === 0))
+		&& trades !== null && trades.every(trade => String(trade.execution_type).toLowerCase() === 'paper');
+	const paperOnly = idle && dashboard?.execution_mode === 'paper';
+	const liveIdle = idle && dashboard?.execution_mode === 'live';
+	return { strategyCount, botCount, positionCount, live, mismatch, paperOnly, liveIdle };
 }
 
 export function finite(value: unknown): number | null {
@@ -73,8 +123,17 @@ export function strategyLabel(strategy: Pick<LiveFleetStrategy, 'strategy_id' | 
 }
 
 export function liveNetwork(dashboard: ForvenDashboardResponse | null): 'mainnet' | 'testnet' | null {
-	const raw = String(dashboard?.account?.network ?? dashboard?.recovery?.network ?? '').trim().toLowerCase();
+	const normalize = (value: unknown) => typeof value === 'string' ? value.trim().toLowerCase() : value;
+	const account = normalize(dashboard?.account?.network);
+	const recovery = normalize(dashboard?.recovery?.network);
+	if (dashboard?.account?.degraded && !account) return null;
+	if (account != null && recovery != null && account !== recovery) return null;
+	const raw = account ?? recovery;
 	return raw === 'mainnet' || raw === 'testnet' ? raw : null;
+}
+
+export function exchangeLabel(network: ReturnType<typeof liveNetwork>): string {
+	return network === 'testnet' ? 'Testnet · simulated orders' : network === 'mainnet' ? 'Mainnet · real money' : 'Network unknown';
 }
 
 /** The kill switch is disarmed only when the setting is explicitly off. */

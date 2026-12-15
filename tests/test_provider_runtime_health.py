@@ -77,3 +77,50 @@ def test_legacy_degraded_entry_without_streak_still_counts():
     assert prh.is_persistently_degraded({"state": "degraded"})
     assert not prh.is_persistently_degraded({"state": "degraded", "fail_streak": 1})
     assert not prh.is_persistently_degraded({"state": "ok"})
+
+
+def test_health_records_safe_advice_even_when_provider_quotes_an_opaque_secret(forven_db):
+    import secrets
+
+    from forven.db import kv_get
+
+    marker = secrets.token_hex(16)
+    prh.record_provider_event("minimax", "auth", f"Rejected input {marker}")
+    entry = kv_get(prh._KEY)["minimax"]
+    assert marker not in str(entry)
+    assert entry["kind"] == "auth" and entry["state"] == "down"
+    assert "reconnect" in entry["message"].lower()
+
+
+def test_legacy_health_keeps_status_but_never_returns_raw_exceptions(forven_db, monkeypatch):
+    import secrets
+
+    from forven.db import kv_get, kv_set
+
+    marker = secrets.token_hex(16)
+    monkeypatch.setattr(prh, "_connected_providers", lambda: {"openrouter", "minimax"})
+    kv_set(prh._KEY, {
+        "openrouter": {"provider": "openrouter", "kind": "quota", "state": "down",
+                       "message": f"Quota for {marker}", "base_url": f"https://{marker}.example.invalid", "fail_streak": 2},
+        "minimax": {"provider": "minimax", "kind": "fallback", "state": "degraded",
+                    "message": f"Failed due to {marker}", "fallback_to": "openai"},
+    })
+    health = prh.get_provider_health_runtime()
+    assert marker not in str(health)
+    assert health[0]["provider"] == "openrouter" and health[0]["fail_streak"] == 2
+    assert "spend cap" in health[0]["message"]
+    assert "openai" in health[1]["message"] and "minimax" in health[1]["message"]
+    assert marker in str(kv_get(prh._KEY))
+
+
+def test_invalid_legacy_health_report_remains_visible_until_replaced(forven_db, monkeypatch):
+    from forven.db import kv_set
+
+    monkeypatch.setattr(prh, "_connected_providers", lambda: {"groq"})
+    kv_set(prh._KEY, {"groq": "invalid metadata"})
+    [health] = prh.get_provider_health_runtime()
+    assert health["provider"] == "groq" and health["state"] == "degraded"
+    assert prh.is_persistently_degraded(health)
+    assert "invalid metadata" not in health["message"]
+    prh.record_provider_ok("groq")
+    assert prh.get_provider_health_runtime()[0]["state"] == "ok"

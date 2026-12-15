@@ -9,12 +9,12 @@ const config = {
 	preprocess: vitePreprocess(),
 
 	kit: {
+		// Forven uses the FastAPI client. Keep remote handlers off while supporting
+		// Node 20 with Kit 2 (GHSA-3r8g-jcqq-3p5j).
+		experimental: { remoteFunctions: false },
 		adapter: usePackaged
-			? adapterStatic({ pages: 'build', assets: 'build', fallback: 'index.html', strict: false })
+			? adapterStatic({ pages: 'build', assets: 'build', fallback: 'index.html' })
 			: adapterAuto(),
-		prerender: {
-			handleUnseenRoutes: 'warn'
-		},
 		// SECURITY (audit 2026-06-22, M5): a Content-Security-Policy is the
 		// defense-in-depth backstop for the localStorage-resident API/operator
 		// keys — any in-origin script execution (a future DOM-XSS, a malicious

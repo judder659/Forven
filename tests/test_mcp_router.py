@@ -310,3 +310,105 @@ def test_update_toggling_enabled_re_registers(client):
         assert not any(k.startswith(f"mcp_{name}_") for k in _REGISTRY)
     finally:
         _cleanup(name=name)
+
+
+def test_private_server_fields_are_write_only_and_round_trip_without_loss(client) -> None:
+    from forven.agents.mcp_client import load_server_config
+    from forven.diagnostics import _mcp_servers_section
+
+    name = "private-presentation"
+    path = f"/api/mcp/servers/{name}"
+    _cleanup(name=name)
+    try:
+        payload = {
+            "name": name,
+            "transport": "http",
+            "url": "https://mcp.example.test/private-path?access_token=test-query",
+            "enabled": False,
+            "args": ["arg with spaces", "test-argument"],
+            "headers": {"Authorization": "Bearer test-header", "X-Secret": "remove-this"},
+            "env": {"SERVICE_KEY": "test-key", "MODE": "test-mode"},
+            "tools_include": ["one"],
+        }
+        created = client.post("/api/mcp/servers", json=payload)
+        assert created.status_code == 201
+        version = created.json()["updated_at"]
+        with get_db() as conn:
+            conn.execute("UPDATE mcp_servers SET last_error=? WHERE name=?", ("401 Bearer test-header test-key", name))
+        masked = client.get(path)
+        edited = client.put(path, json={
+            "expected_updated_at": version,
+            "env": masked.json()["env"],
+            "headers": masked.json()["headers"],
+            "args": masked.json()["args"],
+            "tools_include": None,
+        })
+        assert edited.status_code == 200
+        assert edited.json()["tools_include"] is None
+        for response in (created, masked, edited, client.get("/api/mcp/servers")):
+            for secret in ("test-key", "test-header", "test-query", "test-argument", "private-path", "test-mode"):
+                assert secret not in response.text
+        assert "test-header" not in str(_mcp_servers_section())
+        assert masked.json()["url_origin"] == "https://mcp.example.test"
+        assert masked.json()["env"] == {"SERVICE_KEY": None, "MODE": None}
+        config = load_server_config(name)
+        assert config.args == payload["args"]
+        assert config.env == payload["env"]
+        assert config.headers == payload["headers"]
+        assert config.url == payload["url"]
+        assert client.put(path, json={"env": {"LOST": None}}).status_code == 409
+        assert client.put(path, json={"expected_updated_at": version, "env": {}}).status_code == 409
+        assert client.delete(path, params={"expected_updated_at": version}).status_code == 409
+        changed = client.put(path, json={
+            "expected_updated_at": edited.json()["updated_at"],
+            "env": {"SERVICE_KEY": None, "MODE": "replaced"},
+            "headers": {"Authorization": None},
+            "args": ["new arg with spaces", "unchanged  padding "],
+        })
+        assert changed.status_code == 200
+        config = load_server_config(name)
+        assert config.env == {"SERVICE_KEY": "test-key", "MODE": "replaced"}
+        assert config.headers == {"Authorization": "Bearer test-header"}
+        assert config.args == ["new arg with spaces", "unchanged  padding "]
+        assert client.delete(path, params={"expected_updated_at": changed.json()["updated_at"]}).status_code == 204
+    finally:
+        _cleanup(name=name)
+
+
+def test_mcp_probe_errors_do_not_reveal_credentials(client, monkeypatch: pytest.MonkeyPatch) -> None:
+    from forven.routers import mcp
+
+    async def offline(config: object) -> None:
+        raise RuntimeError("test-key: check https://host.example/?token=test-secret")
+
+    monkeypatch.setattr(mcp, "mcp_connect", offline)
+    name = "private-errors"
+    _cleanup(name=name)
+    try:
+        created = client.post("/api/mcp/servers", json={
+            "name": name, "command": "unused", "transport": "stdio",
+            "enabled": False, "env": {"KEY": "test-key"},
+        })
+        assert created.status_code == 201
+        failed = client.post(f"/api/mcp/servers/{name}/test")
+        assert failed.json()["ok"] is False and "command" in failed.json()["error"]
+        tools = client.get(f"/api/mcp/servers/{name}/tools")
+        assert tools.status_code == 502
+        assert "test-key" not in failed.text + tools.text
+        assert "test-secret" not in failed.text + tools.text
+    finally:
+        _cleanup(name=name)
+
+
+def test_mcp_rejects_unaddressable_names_and_embedded_credentials(client) -> None:
+    for name in (".", "..", "agent/server"):
+        response = client.post("/api/mcp/servers", json={
+            "name": name, "command": "unused", "transport": "stdio", "enabled": False,
+        })
+        assert response.status_code == 400
+    response = client.post("/api/mcp/servers", json={
+        "name": "unsafe-url", "transport": "http", "enabled": False,
+        "url": "https://user:test-private@example.test/rpc",
+    })
+    assert response.status_code == 400
+    assert "headers" in response.text and "test-private" not in response.text

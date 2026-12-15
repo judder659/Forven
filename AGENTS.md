@@ -2,13 +2,13 @@
 
 ## Project Overview
 
-Forven is a local-first algorithmic trading operations framework. It acts as an autonomous workspace for quantitative trading: strategy creation, backtesting, deployment, and risk management.
+Forven 1.0.0 is a local-first workspace for strategy research, backtesting, evidence review and risk management. Keep paper mode as the supported default.
 
-- **Backend**: Python 3.11+ / FastAPI - serves on `http://127.0.0.1:8003`
+- **Backend**: Python 3.11.5+ / FastAPI - serves on `http://127.0.0.1:8003`
 - **Frontend**: SvelteKit 2 (Svelte 5) + TailwindCSS + Vite - serves on `http://127.0.0.1:5173`
 - **Database**: SQLite via `forven/db.py`
 - **Backtesting**: Built-in bar-by-bar engine with vectorized signal generation
-- **Vector Store**: ChromaDB
+- **Bot memory** uses SQLite FTS5 in `bot-memory.sqlite3`. Brain working notes and workspace files are separate.
 - **Exchange**: CCXT / Hyperliquid integration under `forven/exchange/`
 
 ---
@@ -27,21 +27,25 @@ forven/                    # Python backend package
     approvals.py           #   /api/approvals
     auth.py                #   /api/auth/providers/*
     backtesting.py         #   /api/backtesting/*
+    bot_factory.py         #   /api/bot-factory/*, replays and memory
+    brain.py               #   /api/brain/*
     data.py                #   /api/data/* and dataset routes
+    diagnostics.py         #   /api/diagnostics/*
+    gauntlet.py            #   Validation workflows and steps
     jobs.py                #   /api/jobs
     legacy.py              #   /api/forven/* compatibility routes
     lifecycle.py           #   /api/lifecycle/*
-    memory.py              #   /api/memory/*
+    mcp.py                 #   /api/mcp/servers
     notifications.py       #   /api/notifications/*
     ops.py                 #   /api/system/*, /api/logs, scheduler, resets
     paper.py               #   /api/paper/*
     quant_factory.py       #   /api/quant-factory
     robustness.py          #   /api/robustness/*
-    simulation.py          #   /api/simulation/*
+    probation.py           #   /api/probation/*
     status.py              #   /, /api/health, dashboard and status routes
     strategies.py          #   /api/strategies and results routes
     system.py              #   /api/settings/*, brain chat, system helpers
-    tasks.py               #   /api/tasks and pipeline task audit routes
+    tasks.py               #   /api/agent-tasks and task audits
     trading.py             #   /api/trades/*
     verdict.py             #   /verdict/*
     webhooks.py            #   /api/webhooks/*
@@ -62,31 +66,36 @@ forven/                    # Python backend package
   policy.py                # Pipeline stages and gate criteria
   scanner.py               # Market screener / scanner logic
   scheduler.py             # Cron-style task scheduling
-  simulation.py            # Core simulation engine
+  gauntlet/                # Persisted validation workflows and recovery
+  bot_factory/             # Worker lifecycle, replay, memory and bot execution checks
+  agent/                   # HTTP client and forven-agent CLI
+  frontend_static.py       # Packaged pages and approved parameterized deep links
 
 frontend/                  # SvelteKit frontend
   src/
     routes/
       +page.svelte         #   / (dashboard)
-      data/                #   /data
+      data/                #   /data, acquisition, coverage, series and jobs
       strategy-creator/    #   /strategy-creator
       backtest/new/        #   /backtest/new (manual backtest)
       lab/                 #   /lab (The Forge)
-        strategy/[id]/     #   /lab/strategy/:id
+        backtests/         #   /lab/backtests (Backtest history)
+        strategy/[id]/     #   /lab/strategy/:id, including ?resultId= and #probation
       paper-trades/        #   /paper-trades
       live-trades/         #   /live-trades
       all-trades/          #   /all-trades
       risk/                #   /risk
       propr/               #   /propr (hidden integration flag only)
-      bot-factory/         #   /bot-factory
-      agents/              #   /agents (Management)
-      brain/               #   /brain (Management)
-      approval/            #   /approval (Management)
-      diagnostics/         #   /diagnostics (Management)
-      pipeline/            #   /pipeline (Management)
-      integrations/        #   /integrations (Management; AI clients + MCP servers)
-      settings/            #   /settings
+      bot-factory/         #   /bot-factory, /editor, /arena and /:id under that route
+      agents/              #   /agents, /agents/toolsets, Runs, Schedules and Setup
+      brain/               #   /brain and /brain/:kind/:id
+      approval/            #   /approval redirects to /agents#decisions
+      diagnostics/         #   /diagnostics
+      pipeline/            #   /pipeline (Operations)
+      integrations/        #   /integrations, /integrations/mcp and server details
+      settings/            #   /settings and /settings/profile
       tasks/[id]/          #   /tasks/:id (/tasks redirects to /agents?tab=tasks)
+      trading/             #   /trading routes legacy links to a trading desk
     lib/
       api/                 # Typed API client modules
       stores/              # Svelte writable stores
@@ -105,7 +114,9 @@ templates/workspace/       # agent workspace file templates
 
 - **Import style**: Always use absolute imports - `from forven.module import X`, never relative.
 - **Router pattern**: Keep FastAPI endpoints thin and delegate business logic to focused modules.
-- **Pipeline stages**: `quick_screen -> gauntlet -> paper -> live_graduated`, with `rejected` and `archived` where applicable (see `forven/policy.py` and `forven/roster.py`). A strategy that cannot be fairly tested is archived with an `untestable:<code>` status_reason (not a merit failure); there is no separate parking stage. Older status labels, including `research_only`, are compatibility aliases.
+- **Pipeline stages** follow `quick_screen → gauntlet → paper → probation → live_graduated`, with `rejected` and `archived` outcomes. See `forven/policy.py`, `forven/strategy_lifecycle.py` and `forven/probation.py`. Preserve compatibility aliases such as `research_only`. An archive with `status_reason=untestable:<code>` records a testability problem, separate from merit rejection.
+- **Gate decisions** use structured `GateRejection` reason codes. Distinguish a measured failure from missing evidence, pending work, approval holds and infrastructure problems. Keep gates, order confirmation, reconciliation, kill switches, account checks and API-key enforcement intact. Never force an upward transition, infer eligibility from a display label or spend another held-back test to clear a review.
+- **Data safety** requires an isolated test profile and separate market data, result and custom strategy paths. Protect SQLite sidecars, encryption keys and each profile’s files. See [upgrade and rollback](docs/UPGRADE.md).
 - **Type hints**: All function signatures should have type hints.
 - **Linter**: Ruff.
 - **Tests**: pytest under `tests/`.
@@ -122,34 +133,20 @@ templates/workspace/       # agent workspace file templates
 
 ## Running the Project
 
-```powershell
-# Full stack (recommended on Windows)
-powershell -ExecutionPolicy Bypass -File .\start_all.ps1
+Use the [first-run checklist](docs/FIRST_RUN_CHECKLIST.md) for Windows and Unix launchers. Run the following from the repository root in an isolated environment. Install the Python test extra and run `npm ci` inside `frontend` first. Use Node.js 20.19+ on 20.x, 22.12+ on 22.x, or 24+.
 
-# Full stack (macOS/Linux)
-bash start_all.sh
-
-# Backend only
-python -m uvicorn --app-dir . forven.api:app --host 127.0.0.1 --port 8003 --reload
-
-# Frontend only
-cd frontend
-npm run dev
-
-# CLI
+```bash
+python -m forven.preflight
 python -m forven --help
-
-# Tests
-python -m pytest tests -q
-
-# Linting
 python -m ruff check forven tests
+python -m pytest tests -q
+(cd frontend && npm run check && npm test)
+(cd frontend && npm run test:e2e)
 ```
 
-Important:
+For separate development processes, start `python -m uvicorn --app-dir . forven.api:app --host 127.0.0.1 --port 8003 --reload` and run `npm run dev` inside `frontend` in another terminal. `python -m forven` is the CLI. Starting the backend can migrate an existing profile, recover workers and start scheduled tasks. Never use a live profile for tests.
 
-- `python -m forven` launches the CLI, not the API server.
-- `start_all.ps1` is the most complete bootstrap path on Windows and can auto-create `.venv` plus install missing dependencies.
+Read the [release guide](docs/RELEASING.md) for isolated wheel, packaged frontend, parity and recovery checks. Keep `pyproject.toml`, `forven/__init__.py`, `frontend/package.json`, its lockfile and release notes aligned.
 
 ---
 
@@ -170,6 +167,7 @@ Important:
    - Create `frontend/src/routes/<name>/`
    - Add `+page.svelte` and optional loader files
    - Add typed API client functions if the route needs new backend data
+   - Review the sidebar, assistant navigation, packaged path handling and link checks. Test a direct page load as well as in-app navigation.
 
 ---
 
@@ -180,36 +178,32 @@ Important:
 - Use relative imports in backend code
 - Put business logic directly in router files
 - Use raw `fetch()` in Svelte components when a typed API client belongs in `frontend/src/lib/api/`
-- Install new Python dependencies without updating `pyproject.toml`
+- Install new Python dependencies without updating `pyproject.toml` and the applicable pins in `packaging/requirements-frozen.txt`. Preserve dependency floors and caps. Keep `orjson` out of the environment.
 
 ---
 
 ## Driving Forven programmatically (no MCP) — `forven.agent`
 
-The Forven MCP server is only a thin **stdio wrapper** over the backend REST API
-on `:8003` (the same API the frontend uses). When you can't use MCP — Codex, the
-Tauri app, a sidecar, CI, or when MCP drops — use the **zero-dependency HTTP
-harness** instead. It does everything MCP does.
+The [HTTP harness](forven/agent/README.md), typed TypeScript client and [MCP stdio server](docs/mcp-server.md) use the same REST backend. The Python HTTP client uses only the standard library. Verify connectivity with `health` and operator access with `pipeline`. Use IDs returned by the current installation in place of the examples.
 
-**Shell (Claude Code / Codex):** every command prints JSON to stdout.
 ```bash
 python -m forven.agent health
+python -m forven.agent pipeline
 python -m forven.agent context --out .tmp/ctx.json     # datasets, template, param families (large)
 python -m forven.agent list --status paper
 python -m forven.agent gate-report S02545              # why a strategy is/isn't promotable
 python -m forven.agent readiness --symbol BTC/USDT --timeframe 1h --streams funding,oi   # is the data there?
-# write a strategy .py to forven/strategies/custom/, then one-shot the genuine pipeline:
+# Register trusted local source and start or reuse its asynchronous validation workflow.
 python -m forven.agent enqueue --file /abs/path/strat.py --dataset BTC/USDT-1h
 python -m forven.agent wait-paper --strategies S02545,S02604 --timeout 1800
 ```
-Also installed as the `forven-agent` console script. Full command list + the gate
-reality (quick_screen / cost_stress / deflated-Sharpe) are in `forven/agent/README.md`.
+The `forven-agent` console script exposes the same commands. A queued response is pending. Retain the strategy and workflow IDs and check `gate-report` for the next action. Read `ok`, `error` and the process exit code before assuming success.
 
 **Python (sidecars/embedding):**
 ```python
 from forven.agent import ForvenAgentClient
 fc = ForvenAgentClient()                       # http://127.0.0.1:8003, env-overridable
-verdict = fc.enqueue_candidate("/abs/strat.py", "BTC/USDT-1h")   # register→backtest→screen→promote (force=false)
+verdict = fc.enqueue_candidate("/abs/strat.py", "BTC/USDT-1h")   # asynchronous, server-gated
 ```
 
 **In-app / Tauri / browser (TypeScript):** use `frontend/src/lib/api/agent.ts`
@@ -219,10 +213,7 @@ import ForvenAgent from '$lib/api/agent';
 const v = await ForvenAgent.enqueueCandidate('/abs/strat.py', 'BTC/USDT-1h');
 ```
 
-Rules: never pass `force=true` to skip a gate; set `compatible_regimes =
-["trending","volatile","range_bound"]` on custom strategies; no `stop_loss_pct`
-in `default_params`. Auth (only if `:8003` is exposed beyond localhost): set
-`FORVEN_API_KEY` / `FORVEN_OPERATOR_KEY`.
+Never pass `force=true` to skip a gate. Set `compatible_regimes = ["trending", "volatile", "range_bound"]` on custom strategies and keep `stop_loss_pct` out of `default_params`. Verify parity between `generate_signals` and the per-bar implementation. Use `FORVEN_API_KEY` and `FORVEN_OPERATOR_KEY` privately on protected installations, including localhost when configured. A non-loopback bind requires both. Never embed access keys in the dashboard bundle.
 
 ## Maintaining the in-app agents' guidance
 

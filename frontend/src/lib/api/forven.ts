@@ -1,9 +1,11 @@
 import {
 	ACTIVE_API_BASE,
 	API_BASE,
+	deskReviewHeaders,
 	fetchApi,
 } from './core';
 import type { TaskAuditEvent, TaskContainer } from './lifecycle';
+import { canMoveStage, manualStageTarget, persistedStage } from '$lib/utils/lifecyclePresentation';
 import type { PendingSignal, SessionIndicatorsResponse, TradeMarkersResponse } from './paper';
 
 export type ForvenProvider =
@@ -27,6 +29,9 @@ export type ForvenProvider =
 // ============== Forven Classic Compatibility ==============
 
 export interface ForvenDashboardResponse {
+	system_mode?: SystemMode | null;
+	system_mode_at?: string | null;
+	paused_manual_counts?: PausedManualCounts;
 	/** Global label only — strategy stage decides live execution. Use the live counts below. */
 	execution_mode?: 'paper' | 'live' | string;
 	/** Strategies at the live_graduated stage (they send real orders). */
@@ -53,6 +58,8 @@ export interface ForvenDashboardResponse {
 		network?: string | null;
 	};
 	account?: {
+		account_scope?: string | null;
+		degraded?: boolean;
 		accountValue?: number;
 		totalMarginUsed?: number;
 		withdrawable?: number;
@@ -61,6 +68,8 @@ export interface ForvenDashboardResponse {
 		synced_at?: string | null;
 	};
 	prices?: Record<string, number>;
+	/** Unix seconds of the daemon tick, independent of HTTP refresh time. */
+	prices_as_of?: number | null;
 	scan_count?: number;
 	daemon_running?: boolean;
 	started_at?: string | null;
@@ -143,6 +152,8 @@ export interface ForvenRiskStatus {
 	/** Largest single-trade risk fraction across open positions (display-only). */
 	current_per_trade_risk?: number;
 	recovery_active?: boolean;
+	recovery_requires_operator?: boolean;
+	recovery_network?: string | null;
 	recovery_status?: string;
 	recovery_summary?: string;
 	/** REGIME-GATE-1: direction×regime entry gate status (null on gate errors). */
@@ -220,6 +231,7 @@ export interface ForvenRiskStatus {
 		}>;
 		groups?: Record<string, string[]>;
 		/** GO-LIVE-1: per-strategy notional ceilings accepted at go-live. */
+		ceiling_error?: string | null;
 		strategy_ceilings?: Record<string, {
 			ceiling_usd?: number;
 			asset?: string | null;
@@ -330,6 +342,8 @@ export interface ForvenSentimentSnapshot {
 }
 
 export interface ForvenTrade {
+	pending_close_reconcile?: boolean;
+	pending_open_reconcile?: boolean;
 	id?: string;
 	display_id?: string;
 	asset?: string;
@@ -544,7 +558,7 @@ export interface ForvenAgentUpdatePayload {
 	enabled?: boolean;
 	visibility?: 'visible' | 'internal';
 	instructions?: string;
-	discord_token?: string;
+	clear_discord_token?: true;
 }
 export interface ForvenAgentDocumentBody {
 	content: string;
@@ -815,6 +829,7 @@ export interface ForvenNotification {
 	created_at: string;
 	delivered_at?: string | null;
 	acknowledged_at?: string | null;
+	recovered_at?: string | null;
 	delivery_error?: string | null;
 	repair_task?: NotificationRepairTaskSummary | null;
 }
@@ -988,6 +1003,9 @@ export async function forceCloseForvenTrade(
 	pnl_usd: number | null;
 	closed_at: string | null;
 	source?: 'sqlite' | 'exchange';
+	book?: string | null;
+	execution_type?: string;
+	pending_close_reconcile?: boolean;
 	cancelled_reduce_only_orders?: number;
 	cancel_error?: string | null;
 }> {
@@ -1414,15 +1432,16 @@ export async function setSystemMode(mode: SystemMode): Promise<SystemModeRespons
 	});
 }
 
-export async function resetTradingHalt(): Promise<TradingResetResponse> {
+export async function resetTradingHalt(accountScope?: string): Promise<TradingResetResponse> {
 	return fetchApi('/system/trading/reset', {
 		method: 'POST',
+		headers: deskReviewHeaders(accountScope),
 		body: JSON.stringify({ confirm: true }),
 	});
 }
 
 /** EQ-BASIS-3: re-anchor HWM / daily start / last equity to a fresh books-aware live read. */
-export async function rebaselineEquityAnchors(): Promise<{
+export async function rebaselineEquityAnchors(accountScope?: string): Promise<{
 	ok: boolean;
 	equity: number;
 	high_water_mark: number;
@@ -1432,6 +1451,7 @@ export async function rebaselineEquityAnchors(): Promise<{
 }> {
 	return fetchApi('/risk/equity/rebaseline', {
 		method: 'POST',
+		headers: deskReviewHeaders(accountScope),
 		body: JSON.stringify({ confirm: true }),
 	});
 }
@@ -1444,6 +1464,7 @@ export interface AgentProviderWarning {
 	agent_id: string;
 	provider: string;
 	fallback: string | null;
+	fallback_model?: string | null;
 }
 
 /**
@@ -1494,13 +1515,13 @@ export async function getProviderHealth(): Promise<ProviderHealthResponse> {
 	};
 }
 
-export async function reconcileAgentProviders(): Promise<{
+export async function reconcileAgentProviders(review?: { provider: string; model_id: string; agent_ids: string[] }): Promise<{
 	updated: number;
 	provider: string | null;
 	model_id: string | null;
 	agents: string[];
 }> {
-	return fetchApi('/agents/reconcile-providers', { method: 'POST' });
+	return fetchApi('/agents/reconcile-providers', { method: 'POST', body: review ? JSON.stringify(review) : undefined });
 }
 
 /**
@@ -1536,12 +1557,8 @@ export async function setForvenExecutionMode(mode: 'paper' | 'live' | 'mainnet')
 	});
 }
 
-export async function triggerForvenEmergencyHalt(): Promise<{ ok: boolean; closed?: unknown[] }> {
-	return fetchApi('/forven/emergency-halt', {
-		method: 'POST',
-		body: JSON.stringify({ confirm: true }),
-	});
-}
+/** Legacy import name. All callers use the same confirmed action and response. */
+export const triggerForvenEmergencyHalt = triggerEmergencyHalt;
 
 export async function resetForvenKillSwitch(): Promise<{ ok: boolean }> {
 	return fetchApi('/forven/kill-switch/reset', {
@@ -1560,7 +1577,11 @@ export async function toggleForvenKillSwitch(enabled: boolean): Promise<{ ok: bo
 export interface EmergencyHaltResponse {
 	ok: boolean;
 	error?: string;
-	closed?: unknown[];
+	system_paused?: boolean | null;
+	closed?: Array<{ coin: string; size: number; side: 'buy' | 'sell' }>;
+	requires_reconciliation?: boolean;
+	unconfirmed_count?: number;
+	open_live_rows?: number | null;
 }
 
 export interface KillSwitchToggleResponse {
@@ -1570,12 +1591,13 @@ export interface KillSwitchToggleResponse {
 }
 
 /**
- * Trigger an emergency halt: close all open positions immediately.
+ * Pause trading and request emergency exits. Inspect confirmation per wallet.
  * Canonical endpoint (`POST /api/emergency-halt`); requires confirm=true.
  */
 export async function triggerEmergencyHalt(): Promise<EmergencyHaltResponse> {
 	return fetchApi('/api/emergency-halt', {
 		method: 'POST',
+		timeoutMs: 90_000,
 		body: JSON.stringify({ confirm: true }),
 	});
 }
@@ -1593,25 +1615,6 @@ export async function setKillSwitchEnabled(enabled: boolean): Promise<KillSwitch
 	});
 }
 
-function resolveWsApiKey(): string {
-	// Mirror buildAuthHeaders() in core.ts: env first, then localStorage. Browsers
-	// can't set WS handshake headers, so the key rides as a query param instead.
-	try {
-		const fromEnv = String((import.meta as { env?: Record<string, unknown> }).env?.VITE_FORVEN_API_KEY ?? '').trim();
-		if (fromEnv) return fromEnv;
-	} catch {
-		/* ignore */
-	}
-	try {
-		if (typeof window !== 'undefined') {
-			return (window.localStorage.getItem('forven_api_key') ?? '').trim();
-		}
-	} catch {
-		/* ignore */
-	}
-	return '';
-}
-
 function toLiveWsUrl(base: string): string {
 	let wsBase = base.replace('http://', 'ws://').replace('https://', 'wss://');
 	if (base.startsWith('/')) {
@@ -1621,12 +1624,8 @@ function toLiveWsUrl(base: string): string {
 			: '127.0.0.1:8003';
 		wsBase = `${protocol}//${host}${base}`;
 	}
-	// SECURITY (audit 2026-06-22, L3): when an API key is configured, pass it so
-	// the WS handshake authorizes. Omitted entirely when no key is set, so the
-	// default localhost URL stays clean.
-	const apiKey = resolveWsApiKey();
-	const query = apiKey ? `?key=${encodeURIComponent(apiKey)}` : '';
-	return `${wsBase}/ws/live${query}`;
+	const api = wsBase.endsWith('/api') ? wsBase : `${wsBase}/api`;
+	return `${api}/ws/live`;
 }
 
 export function getForvenLiveWebSocketUrls(): string[] {
@@ -1706,19 +1705,19 @@ export async function getNowWorking(): Promise<NowWorkingRow[]> {
 	return fetchApi('/lab/now-working');
 }
 
+export class StageChangeError extends Error {
+	constructor(message: string, readonly reasonCode: string | null, readonly approvalId: string | null) {
+		super(approvalId ? `${message} Open Approvals to review request #${approvalId}.` : message);
+		this.name = 'StageChangeError';
+	}
+}
+
 export async function promoteForvenStrategy(
 	strategyId: string,
 	toStatus: string,
 	options?: {
 		fromStatus?: string;
-		fromOwner?: string;
 		reason?: string;
-		force?: boolean;
-		override?: boolean;
-		/** GO-LIVE-1: typed confirmation phrase ("GO LIVE") required to land in live_graduated. */
-		confirm?: string;
-		/** GO-LIVE-1: initial per-asset notional ceiling (USD), enforced per live order. */
-		liveNotionalCeilingUsd?: number;
 	}
 ): Promise<{
 	ok: boolean;
@@ -1727,9 +1726,17 @@ export async function promoteForvenStrategy(
 	to_status: string;
 	updated_at: string;
 }> {
+	const target = manualStageTarget(toStatus);
+	const from = persistedStage(options?.fromStatus);
+	if (options?.fromStatus !== undefined && (!from || !canMoveStage(from, target))) {
+		throw new Error('That stage change is unavailable. Refresh the strategy and review the next gate.');
+	}
 	const result = await fetchApi<{
 		ok?: boolean;
 		error?: unknown;
+		reason_code?: string;
+		gate_reason_code?: string;
+		approval_id?: string | number;
 		strategy_id?: string;
 		from_status?: string;
 		to_status?: string;
@@ -1737,38 +1744,50 @@ export async function promoteForvenStrategy(
 	}>(`/forven/strategies/${encodeURIComponent(strategyId)}/promote`, {
 		method: 'POST',
 		body: JSON.stringify({
-			to_status: toStatus,
-			from_status: options?.fromStatus,
-			from_owner: options?.fromOwner,
+			to_status: target,
+			from_status: from ?? undefined,
 			reason: options?.reason,
-			force: options?.force ?? false,
-			override: options?.override ?? false,
-			confirm: options?.confirm,
-			live_notional_ceiling_usd: options?.liveNotionalCeilingUsd,
+			force: false,
+			override: false,
 		}),
 	});
 	if (result?.ok === false) {
 		const message = typeof result.error === 'string' && result.error.trim()
 			? result.error.trim()
-			: 'Strategy transition failed';
-		throw new Error(message);
+			: 'The stage did not change. Review the strategy’s gate details.';
+		throw new StageChangeError(
+			message, result.gate_reason_code ?? result.reason_code ?? null,
+			String(result.approval_id ?? '').trim() || null,
+		);
+	}
+	if (result?.ok !== true || result.strategy_id !== strategyId ||
+		!result.from_status || !canMoveStage(result.from_status, target) ||
+		(from && result.from_status !== from) || result.to_status !== target ||
+		typeof result.updated_at !== 'string' || !result.updated_at.trim()) {
+		throw new Error('The stage change could not be confirmed. Refresh the strategy before trying again.');
 	}
 	return {
-		ok: Boolean(result?.ok ?? true),
-		strategy_id: String(result?.strategy_id ?? strategyId),
-		from_status: String(result?.from_status ?? ''),
-		to_status: String(result?.to_status ?? toStatus),
-		updated_at: String(result?.updated_at ?? new Date().toISOString()),
+		ok: true,
+		strategy_id: result.strategy_id,
+		from_status: result.from_status,
+		to_status: result.to_status,
+		updated_at: result.updated_at,
 	};
 }
 
 /** GO-LIVE-1: set (or clear, with null) a strategy's per-asset live notional ceiling. */
 export async function setLiveNotionalCeiling(
 	strategyId: string,
-	ceilingUsd: number | null
+	ceilingUsd: number | null,
+	scope?: string
 ): Promise<{ ok: boolean; strategy_id: string; ceiling: Record<string, unknown> | null }> {
+	// JSON encodes NaN and infinity as null, which would remove this limit.
+	if (ceilingUsd !== null && (!Number.isFinite(ceilingUsd) || ceilingUsd < .01 || Number(ceilingUsd.toFixed(2)) !== ceilingUsd)) {
+		throw new Error('Enter a positive USD amount with up to two decimal places or explicitly remove the cap.');
+	}
 	return fetchApi(`/strategies/${encodeURIComponent(strategyId)}/live-ceiling`, {
 		method: 'PUT',
+		headers: deskReviewHeaders(scope),
 		body: JSON.stringify({ ceiling_usd: ceilingUsd }),
 	});
 }
@@ -2392,6 +2411,13 @@ export async function getSettings(): Promise<ForvenSettings> {
 }
 
 export async function updateSettingsSection(section: string, data: Record<string, unknown>): Promise<{ status: string }> {
+	if (section === 'api-keys') {
+		const key = data.polygon;
+		if (Object.keys(data).length !== 1 || typeof key !== 'string' || !key.trim()) {
+			throw new Error('Enter a Polygon key or use Remove saved key.');
+		}
+		return setApiKey('polygon', key.trim());
+	}
 	if (section === 'pipeline') {
 		return fetchApi(`/settings/pipeline`, {
 			method: 'PUT',
@@ -2435,19 +2461,38 @@ export async function getApiKeys(): Promise<ApiKeyStatus[]> {
 	return fetchApi('/settings/api-keys');
 }
 
-export async function setApiKey(source: string, apiKey: string): Promise<{ status: string }> {
-	return fetchApi('/settings/api-keys', {
+type KeyReceipt = { status: string; source: string };
+export type KeyCheck = KeyReceipt & {
+	tested_at: string;
+	test_status: 'success' | 'failed' | 'unavailable';
+	message: string;
+};
+
+function keyReceipt<T extends KeyReceipt>(source: string, receipt: T): T {
+	if (receipt?.source !== source || receipt.status !== 'ok') {
+		throw new Error('Could not confirm the data key change. Refresh Settings before retrying.');
+	}
+	return receipt;
+}
+
+export async function setApiKey(source: string, apiKey: string): Promise<KeyReceipt> {
+	return keyReceipt(source, await fetchApi<KeyReceipt>('/settings/api-keys', {
 		method: 'POST',
 		body: JSON.stringify({ source, api_key: apiKey })
-	});
+	}));
 }
 
-export async function deleteApiKey(source: string): Promise<{ status: string }> {
-	return fetchApi(`/settings/api-keys/${source}`, { method: 'DELETE' });
+export async function deleteApiKey(source: string): Promise<KeyReceipt> {
+	return keyReceipt(source, await fetchApi<KeyReceipt>(`/settings/api-keys/${encodeURIComponent(source)}`, { method: 'DELETE' }));
 }
 
-export async function testApiKey(source: string): Promise<{ status: string; source: string; tested_at: string }> {
-	return fetchApi(`/settings/api-keys/${source}/test`, { method: 'POST' });
+export async function testApiKey(source: string): Promise<KeyCheck> {
+	const receipt = keyReceipt(source, await fetchApi<KeyCheck>(`/settings/api-keys/${encodeURIComponent(source)}/test`, { method: 'POST' }));
+	if (!['success', 'failed', 'unavailable'].includes(receipt.test_status) ||
+		typeof receipt.message !== 'string' || !receipt.message.trim() || !Number.isFinite(Date.parse(receipt.tested_at))) {
+		throw new Error('The key check returned an incomplete result. Refresh Settings and retry.');
+	}
+	return receipt;
 }
 
 // ============== System Heartbeat ==============
@@ -2487,6 +2532,18 @@ export interface SystemHeartbeatResponse {
 
 export async function getSystemHeartbeat(): Promise<SystemHeartbeatResponse> {
 	return fetchApi('/system/heartbeat');
+}
+
+type ShellSections = 'dashboard' | 'risk' | 'sentiment' | 'regime' | 'scanner_state' | 'open_trades';
+export type ShellHeartbeatResponse = {
+	[Section in ShellSections]: SystemHeartbeatResponse[Section] | null;
+} & {
+	nav_indicators: Record<string, SystemNavIndicator>;
+	unavailable: string[];
+};
+
+export async function getShellHeartbeat(): Promise<ShellHeartbeatResponse> {
+	return fetchApi('/system/heartbeat?view=shell');
 }
 
 export type BackendSoakStatus = 'ok' | 'warn' | 'fail';

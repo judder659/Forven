@@ -46,7 +46,13 @@
 	let copied = false;
 	let pollTimer: ReturnType<typeof setTimeout> | null = null;
 
-	onDestroy(() => stopPolling());
+	let disposed = false;
+	onDestroy(() => {
+		disposed = true;
+		token = '';
+		if (flow) void cancelOAuth();
+		else stopPolling();
+	});
 
 	function stopPolling() {
 		if (pollTimer) clearTimeout(pollTimer);
@@ -54,6 +60,7 @@
 	}
 
 	async function saveToken() {
+		if (busy) return;
 		if (!token.trim()) {
 			error = 'Paste an API key or access token first.';
 			return;
@@ -61,11 +68,13 @@
 		busy = true;
 		error = null;
 		try {
-			await setForvenAuthProvider(key, { api_key: token.trim() });
+			const result = await setForvenAuthProvider(key, { api_key: token.trim() });
+			if (!result?.ok) throw new Error();
 			token = '';
-			dispatch('connected');
-		} catch (err) {
-			error = err instanceof Error ? err.message : 'The key was not accepted.';
+			if (!disposed) dispatch('connected');
+		} catch {
+			// Provider errors may include the raw key or authorization header.
+			error = 'Could not verify the key. Check the provider, key and server connection, then retry.';
 		} finally {
 			busy = false;
 		}
@@ -76,8 +85,9 @@
 		busy = true;
 		error = null;
 		try {
-			await setForvenAuthProvider(key, {});
-			dispatch('connected');
+			const result = await setForvenAuthProvider(key, {});
+			if (!result?.ok) throw new Error('Sign in to the CLI on this computer and try again.');
+			if (!disposed) dispatch('connected');
 		} catch (err) {
 			error = err instanceof Error ? err.message : `${name} could not be connected.`;
 		} finally {
@@ -98,21 +108,28 @@
 		busy = true;
 		error = null;
 		try {
-			await setForvenAuthProvider(key, { base_url: baseUrl.trim() });
-			dispatch('connected');
-		} catch (err) {
-			error = err instanceof Error ? err.message : 'The base URL was not accepted.';
+			const url = new URL(baseUrl.trim());
+			if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+				error = 'Use an HTTP or HTTPS server address without credentials, query or fragment.';
+				return;
+			}
+			const result = await setForvenAuthProvider(key, { base_url: baseUrl.trim() });
+			if (!result?.ok) throw new Error();
+			if (!disposed) dispatch('connected');
+		} catch {
+			error = 'Could not verify the server address. Check the URL and confirm that the server is running.';
 		} finally {
 			busy = false;
 		}
 	}
 
 	function schedulePoll(state: string, seconds: number) {
+		if (disposed || flow?.state !== state) return;
 		stopPolling();
 		pollTimer = setTimeout(async () => {
 			try {
 				const status = await pollForvenAuthProviderOAuth(key, state);
-				if (!flow) return; // cancelled while the request was out
+				if (disposed || flow?.state !== state) return;
 				switch (status.status) {
 					case 'complete':
 						stopPolling();
@@ -125,7 +142,7 @@
 					case 'error': {
 						stopPolling();
 						flowStatus = status.status;
-						error = `Sign-in ${status.status}: ${('error' in status && status.error) || status.status}`;
+						error = 'Sign-in did not complete. Cancel and start a new sign-in.';
 						return;
 					}
 					case 'slow_down':
@@ -137,6 +154,7 @@
 						schedulePoll(state, seconds);
 				}
 			} catch {
+				if (disposed || flow?.state !== state) return;
 				flowStatus = 'retrying';
 				schedulePoll(state, Math.min(seconds * 2, 10));
 			}
@@ -148,6 +166,10 @@
 		error = null;
 		try {
 			const res = await startForvenAuthProviderOAuth(key);
+			if (disposed) {
+				await cancelForvenAuthProviderOAuth(key, res.state);
+				return;
+			}
 			flow = { ...res, code: '' };
 			if (res.flow === 'authorization_code' && res.auto_callback === false) {
 				flowStatus = 'manual_paste';
@@ -177,12 +199,15 @@
 		busy = true;
 		error = null;
 		try {
-			await completeForvenAuthProviderOAuth(key, { code: code || undefined, state: flow.state, code_verifier: flow.code_verifier });
+			const state = flow.state;
+			const result = await completeForvenAuthProviderOAuth(key, { code: code || undefined, state, code_verifier: flow.code_verifier });
+			if (disposed || flow?.state !== state) return;
+			if (!result?.ok || !['active', 'expiring_soon'].includes(result.status)) throw new Error();
 			stopPolling();
 			flow = null;
 			dispatch('connected');
-		} catch (err) {
-			error = err instanceof Error ? err.message : 'The sign-in could not be completed.';
+		} catch {
+			if (flow) error = 'Sign-in failed. Check the callback code or cancel and start again.';
 		} finally {
 			busy = false;
 		}
@@ -208,7 +233,7 @@
 		if (!url) return;
 		copied = await copyTextToClipboard(url);
 		if (copied) setTimeout(() => (copied = false), 2000);
-		else error = `Copy failed. Select and copy the link: ${url}`;
+		else error = 'Copy failed. Open the sign-in link again or allow clipboard access.';
 	}
 
 	const STATUS_TEXT: Record<string, string> = {
@@ -250,7 +275,7 @@
 				</p>
 			{/if}
 			{#if flow.flow === 'authorization_code'}
-				<input class="w-full rounded-md border border-sc-line2 bg-sc-panel px-2.5 py-1.5 font-plex-mono text-[12px] text-sc-ink outline-none placeholder:text-sc-ink4 focus:border-sc-ink4" placeholder="Callback URL or code" bind:value={flow.code} aria-label="Callback URL or code" />
+				<input type="password" autocomplete="off" spellcheck="false" class="w-full rounded-md border border-sc-line2 bg-sc-panel px-2.5 py-1.5 font-plex-mono text-[12px] text-sc-ink outline-none placeholder:text-sc-ink4 focus:border-sc-ink4" placeholder="Callback URL or code" bind:value={flow.code} aria-label="Callback URL or code" />
 			{/if}
 			{#if flow.bind_error}
 				<p class="m-0 text-[11px] text-[#e7b24a]">The local callback listener could not start ({flow.bind_error}); paste the code instead.</p>
@@ -264,7 +289,7 @@
 				{#if flow.authorize_url || flow.verification_url}
 					<button type="button" class="rounded-md border border-sc-line2 px-3 py-1 text-[12px] text-sc-ink2 hover:text-sc-ink" on:click={copyLink}>{copied ? 'Copied' : 'Copy link'}</button>
 				{/if}
-				<button type="button" class="rounded-md border border-sc-line2 px-3 py-1 text-[12px] text-sc-ink2 hover:text-sc-ink" on:click={cancelOAuth}>Cancel</button>
+				<button type="button" class="rounded-md border border-sc-line2 px-3 py-1 text-[12px] text-sc-ink2 hover:text-sc-ink" disabled={busy} on:click={cancelOAuth}>Cancel</button>
 			</div>
 		</div>
 	{:else if usesCli}
@@ -290,21 +315,21 @@
 			{/if}
 			<div class="flex flex-wrap items-center gap-2">
 				<button type="button" class="rounded-md bg-sc-ink px-3 py-1.5 text-[12px] font-medium text-black hover:bg-white disabled:opacity-40" disabled={busy} on:click={connectCli}>{busy ? 'Checking…' : 'Connect'}</button>
-				<button type="button" class="rounded-md border border-sc-line2 px-3 py-1.5 text-[12px] text-sc-ink2 hover:text-sc-ink" on:click={() => dispatch('cancel')}>Cancel</button>
+				<button type="button" class="rounded-md border border-sc-line2 px-3 py-1.5 text-[12px] text-sc-ink2 hover:text-sc-ink" disabled={busy} on:click={() => dispatch('cancel')}>Cancel</button>
 			</div>
 		</div>
 	{:else if usesBaseUrl}
 		<form class="flex flex-wrap items-end gap-2" on:submit|preventDefault={saveBaseUrl}>
-			<label class="grid min-w-[16rem] flex-1 gap-1 text-[11.5px] text-sc-ink3">
+			<label class="grid min-w-0 basis-full sm:basis-64 sm:flex-1 gap-1 text-[11.5px] text-sc-ink3">
 				Server base URL
 				<input class="w-full rounded-md border border-sc-line2 bg-sc-bg px-2.5 py-1.5 font-plex-mono text-[12px] text-sc-ink outline-none placeholder:text-sc-ink4 focus:border-sc-ink4" placeholder={provider.base_url ?? 'http://localhost:1234/v1'} bind:value={baseUrl} />
 			</label>
 			<button type="submit" class="rounded-md bg-sc-ink px-3 py-1.5 text-[12px] font-medium text-black hover:bg-white disabled:opacity-40" disabled={busy}>{busy ? 'Saving…' : 'Connect'}</button>
-			<button type="button" class="rounded-md border border-sc-line2 px-3 py-1.5 text-[12px] text-sc-ink2 hover:text-sc-ink" on:click={() => dispatch('cancel')}>Cancel</button>
+			<button type="button" class="rounded-md border border-sc-line2 px-3 py-1.5 text-[12px] text-sc-ink2 hover:text-sc-ink" disabled={busy} on:click={() => dispatch('cancel')}>Cancel</button>
 		</form>
 	{:else}
 		<form class="flex flex-wrap items-end gap-2" on:submit|preventDefault={saveToken}>
-			<label class="grid min-w-[16rem] flex-1 gap-1 text-[11.5px] text-sc-ink3">
+			<label class="grid min-w-0 basis-full sm:basis-64 sm:flex-1 gap-1 text-[11.5px] text-sc-ink3">
 				API key
 				<input type="password" autocomplete="off" class="w-full rounded-md border border-sc-line2 bg-sc-bg px-2.5 py-1.5 font-plex-mono text-[12px] text-sc-ink outline-none placeholder:text-sc-ink4 focus:border-sc-ink4" placeholder="Paste the key" bind:value={token} />
 			</label>
@@ -312,7 +337,7 @@
 			{#if provider.supports_oauth}
 				<button type="button" class="rounded-md border border-sc-line2 px-3 py-1.5 text-[12px] text-sc-ink2 hover:border-sc-ink hover:text-sc-ink disabled:opacity-40" disabled={busy} on:click={startOAuth}>Sign in instead</button>
 			{/if}
-			<button type="button" class="rounded-md border border-sc-line2 px-3 py-1.5 text-[12px] text-sc-ink2 hover:text-sc-ink" on:click={() => dispatch('cancel')}>Cancel</button>
+			<button type="button" class="rounded-md border border-sc-line2 px-3 py-1.5 text-[12px] text-sc-ink2 hover:text-sc-ink" disabled={busy} on:click={() => dispatch('cancel')}>Cancel</button>
 		</form>
 		<p class="m-0 text-[11px] text-sc-ink3">
 			The key is checked with {name} before it is saved.

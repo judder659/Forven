@@ -282,3 +282,19 @@ def test_weekly_funnel_job_is_seeded():
     from forven.scheduler import _DEFAULT_JOB_IDS
 
     assert "forven-weekly-funnel-report" in _DEFAULT_JOB_IDS
+
+
+def test_disabled_widening_keeps_whole_window_count_and_full_trade_floor(monkeypatch) -> None:
+    from forven import quick_screen_rule
+    from forven.strategies import candidate_checks
+
+    screen = {"rule": "fair_sample", "max_window_days": 0}
+    monkeypatch.setattr("forven.policy.load_pipeline_config", lambda: {"quick_screen": screen})
+    metrics = {"in_sample": {"total_trades": 22}, "out_of_sample": {"total_trades": 8}}
+    assert quick_screen_rule.window_ladder(365, screen) == []
+    assert candidate_checks.required_candidate_trades(30, 365) == 30
+    assert candidate_checks._effective_trades(metrics) == 30
+
+    screen["rule"] = "strict"
+    assert candidate_checks.required_candidate_trades(30, 365) == 30
+    assert candidate_checks._effective_trades(metrics) == 22

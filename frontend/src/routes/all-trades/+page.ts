@@ -4,7 +4,8 @@ import type { ForvenTradesPage, ForvenTradesStats } from '$lib/api';
 
 export const ssr = false;
 
-export const load: PageLoad = async () => {
+export const load: PageLoad = async ({ parent }) => {
+	if (!(await parent()).access?.granted) return { initialPage: null, initialStats: null };
 	const [pageResult, statsResult] = await Promise.allSettled([
 		getForvenAllTrades({ limit: 100, sort: 'opened_at', sort_dir: 'desc' }),
 		getForvenTradesStats()

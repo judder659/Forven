@@ -18,6 +18,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 
 import forven.propr_mirror as pm
+from forven.db import get_db, kv_set
 
 NOW = datetime(2026, 8, 1, 12, 0, tzinfo=timezone.utc)
 
@@ -55,7 +56,18 @@ class FakePropr:
         return {"ETH": 2000.0, "BTC": 60_000.0}
 
     def set_leverage(self, asset, leverage):
-        return {}
+        return {"leverage": leverage}
+
+    def resolve_account(self) -> tuple[str, str]:
+        return "test-account", "test-attempt"
+
+    def get_order(self, oid: str) -> dict | None:
+        if oid != "o-entry" or not self.orders:
+            return None
+        asset, side, qty = self.orders[-1]
+        return {"orderId": oid, "accountId": "test-account", "base": asset, "side": side,
+                "status": "filled", "cumulativeQuantity": qty, "averageFillPrice": 2000,
+                "reduceOnly": False}
 
     def market_order(self, asset, side, size, **kwargs):
         self.orders.append((asset, side, size))
@@ -72,7 +84,7 @@ class FakePropr:
 
     def cancel_order(self, asset, oid):
         self.cancelled.append(oid)
-        return {}
+        return {"cancelled": True, "order_id": oid}
 
 
 def _row(trade_id="T1", asset="ETH", direction="long", stop=1900.0):
@@ -185,13 +197,28 @@ def test_open_fails_closed_when_the_venue_is_unreadable(forven_db, monkeypatch):
     assert propr.orders == []
 
 
+def _admitted_long(monkeypatch) -> dict:
+    """The open path verifies the persisted source and opt-in before submission."""
+    monkeypatch.setattr(pm, "propr_enabled", lambda: True)
+    kv_set("forven:settings", {
+        pm.MIRROR_ENABLED_KEY: True, pm.MIRROR_STRATEGIES_KEY: {"S1": (NOW - timedelta(days=1)).isoformat()},
+    })
+    with get_db() as conn:
+        conn.execute(
+            "INSERT INTO trades (id, strategy, strategy_id, asset, direction, leverage, execution_type, "
+            "opened_at, status, signal_data) VALUES ('T1','S1','S1','ETH','long',2,'paper',?,'OPEN',?)",
+            (NOW.isoformat(), '{"stop_loss_price":1900.0}'),
+        )
+    return pm._roster_trades({"S1"})[0]
+
+
 def test_open_proceeds_alongside_a_same_side_leg(forven_db, monkeypatch):
     """Same-side merging is the venue's normal behaviour — never blocked."""
-    monkeypatch.setattr(pm, "mirror_roster", lambda: {"S1": "t"})
+    row = _admitted_long(monkeypatch)
     propr = FakePropr(positions=[{"asset": "ETH", "positionSide": "long", "quantity": "0.5"}])
     state = {"E1": {"status": "open", "asset": "ETH", "direction": "long"}}
 
-    pm._mirror_open(propr, _row(direction="long"), state, 5000.0, NOW)
+    pm._mirror_open(propr, row, state, 5000.0, NOW)
 
     assert state["T1"]["status"] == "open"
     assert len(propr.orders) == 1
@@ -199,14 +226,14 @@ def test_open_proceeds_alongside_a_same_side_leg(forven_db, monkeypatch):
 
 def test_open_ignores_retired_opposite_side_entries(forven_db, monkeypatch):
     """Only OPEN legs can conflict — a closed/venue_missing record is history."""
-    monkeypatch.setattr(pm, "mirror_roster", lambda: {"S1": "t"})
+    row = _admitted_long(monkeypatch)
     propr = FakePropr()
     state = {
         "E1": {"status": "closed", "asset": "ETH", "direction": "short"},
         "E2": {"status": "venue_missing", "asset": "ETH", "direction": "short"},
     }
 
-    pm._mirror_open(propr, _row(direction="long"), state, 5000.0, NOW)
+    pm._mirror_open(propr, row, state, 5000.0, NOW)
 
     assert state["T1"]["status"] == "open"
     assert len(propr.orders) == 1
@@ -418,6 +445,7 @@ def test_terminal_record_with_pending_bracket_cleanup_does_not_age_out(
         lambda *_a, **_k: {"error": "cancel endpoint unavailable"},
     )
 
+    monkeypatch.setattr(propr, "get_order", lambda oid: {"orderId": oid, "status": "open"})
     stale = (NOW - timedelta(days=pm._STATE_RETENTION_DAYS + 1)).isoformat()
     pm._save_state({
         "E1": {

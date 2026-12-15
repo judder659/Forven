@@ -2,6 +2,8 @@
 
 import logging
 import shutil
+import stat
+import tempfile
 import threading
 from dataclasses import dataclass, field
 from datetime import date, timedelta
@@ -11,7 +13,9 @@ from typing import Any
 import yaml
 from rich.console import Console
 
-from forven.config import OPENCLAW_WORKSPACE, WORKSPACE_DIR, LEGACY_WORKSPACE_DIR, ensure_dirs
+from forven.config import OPENCLAW_WORKSPACE, WORKSPACE_DIR, LEGACY_WORKSPACE_DIR, ensure_dirs, repo_results_dir
+from forven.util import replace_staged_file
+from forven.workspace_reset import ResultReset
 
 console = Console()
 log = logging.getLogger("forven.workspace")
@@ -138,16 +142,31 @@ def _workspace_roots() -> list[Path]:
     return roots
 
 
-def write_workspace(filename: str, content: str):
-    """Write a workspace file (atomic)."""
+def write_workspace(filename: str, content: str) -> None:
+    """Publish complete documents even when several workers initialize a profile."""
     ensure_dirs()
 
-    def _write(path: Path):
+    def _write(path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(content, encoding="utf-8")
-        # replace is safer on Windows than rename for existing targets.
-        tmp.replace(path)
+        tmp: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=path.parent, prefix=".forven-", suffix=".tmp", delete=False,
+            ) as handle:
+                tmp = Path(handle.name)
+                handle.write(content)
+            try:
+                existing = path.lstat()
+            except FileNotFoundError:
+                pass  # New workspace documents keep the private temporary-file mode.
+            else:
+                if stat.S_ISREG(existing.st_mode):
+                    tmp.chmod(existing.st_mode & 0o777)
+            replace_staged_file(tmp, path)
+            tmp = None
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
 
     _write(WORKSPACE_DIR / filename)
     # Mirror writes to legacy workspace to keep `.judex` and `.forven` in sync.
@@ -290,6 +309,16 @@ def _create_defaults():
     (WORKSPACE_DIR / "agents").mkdir(exist_ok=True)
 
     console.print("[bold green]Default workspace created from templates[/bold green]")
+
+
+def plan_result_reset(home: Path) -> ResultReset:
+    """Capture both workspace result locations without holding the DB lock.
+
+    Like default document restoration, this is file handling for the currently
+    selected workspace. An operator can map one of the roots to shared storage.
+    The reset owns individual result artifacts, never the containing folders.
+    """
+    return ResultReset(home, (repo_results_dir(), home / "data" / "results"))
 
 
 def restore_default_documents() -> None:

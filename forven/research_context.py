@@ -175,9 +175,8 @@ def build_research_context(
 
     Includes the agent's SOUL/AGENTS guidance and the same shared reference
     other agent contexts carry (IDENTITY.md and DATA_SCHEMA.md), so research
-    agents propose data-grounded hypotheses that
-    respect the trading rules. Broad ChromaDB recall is still intentionally
-    omitted; novelty/inspiration is governed by the research contract instead.
+    agents propose data-grounded hypotheses that respect the trading rules.
+    The research contract controls access to historical inspiration.
     """
     sections = [f"# YOUR ROLE\n{_clean_text(role_md)}"]
 

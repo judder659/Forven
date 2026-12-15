@@ -1,37 +1,32 @@
 <script lang="ts">
-	import { onDestroy, onMount, tick } from 'svelte';
+	import { accountPolicy, resettableHalt } from '$lib/utils/tradingDesk/gates';
+	import { liveActivity, liveNetwork } from '$lib/utils/liveDashboard';
+	import { browserCredentials, forgetAccess } from '$lib/api/core';
+	import { onMount } from 'svelte';
 	import { fly } from 'svelte/transition';
 	import { forvenWsConnected } from '$lib/stores/forvenWebSocket';
 	import {
 		forvenDashboard,
+		shellHealth,
+		forvenOpenTrades,
 		forvenRisk,
 		forvenSentiment,
 		forvenRegime,
 	} from '$lib/stores/forven';
 	import { simulationActive, simulationPhase, simulationTime } from '$lib/stores/simulation';
-	import {
-		getSystemStatus,
-		setSystemMode,
-		resetTradingHalt,
-		setForvenExecutionMode,
-		triggerForvenEmergencyHalt,
-		type PausedManualCounts,
-		type SystemMode,
-	} from '$lib/api';
+	import type { PausedManualCounts, SystemMode } from '$lib/api';
 	import { dismissable } from '$lib/actions/dismissable';
-	import { createRealtimeRefresh, type RealtimeRefreshController } from '$lib/utils/realtime';
+	import { triggerHeartbeat } from '$lib/stores/heartbeat';
+	import { modes, operatorReview, reviewHalt, reviewMode, reviewReset, systemModeDescription } from '$lib/stores/operatorReview';
+	import OperatorReview from './OperatorReview.svelte';
 	import {
 		formatRegimeLabel,
 		regimeBadgeClass,
-		regimeSwatchClass,
 		type RegimeLike,
 	} from '$lib/utils/labRegime';
 	import LivePnlTicker from '$lib/components/forven/LivePnlTicker.svelte';
 	import UpdatePill from '$lib/components/updates/UpdatePill.svelte';
 	import NotificationCenter from '$lib/components/NotificationCenter.svelte';
-
-	type ModalAction = 'mode-toggle' | 'emergency-halt' | 'trading-reset' | 'system-mode-change' | null;
-	type ExecutionMode = 'paper' | 'live';
 
 	interface RegimeSnapshot extends RegimeLike {
 		confidence?: number | null;
@@ -44,44 +39,22 @@
 
 	const REGIME_ASSETS = ['BTC', 'ETH', 'SOL'] as const;
 
-	let systemPaused = false;
-	let generationPaused = false;
-	let systemMode: SystemMode = 'manual';
-	let systemModeTarget: SystemMode = 'manual';
-	let wsConnected = false;
-	let realtime: RealtimeRefreshController | null = null;
-	let actionError = '';
-	let actionBusy = false;
-	let modalOpen = false;
-	let modalAction: ModalAction = null;
-	// FE-05: focus target when the confirm dialog opens.
-	let cancelButton: HTMLButtonElement | null = null;
-	let executionMode: ExecutionMode = 'paper';
-	let modeSwitchTarget: ExecutionMode = 'live';
-	let pausedManualCounts: PausedManualCounts = emptyPausedManualCounts();
-
 	let healthOpen = false;
 	let marketOpen = false;
+	let connecting = true;
+	let connectedBefore = false;
+	$: if ($forvenWsConnected) connectedBefore = true;
+	let modeOpen = false;
 
-	const SYSTEM_MODES: { value: SystemMode; label: string; short: string }[] = [
-		{ value: 'manual', label: 'Manual', short: 'MANUAL' },
-		{ value: 'semi_auto', label: 'Semi', short: 'SEMI' },
-		{ value: 'auto', label: 'Auto', short: 'AUTO' },
-	];
+	onMount(() => {
+		const timer = setTimeout(() => connecting = false, 5000);
+		return () => clearTimeout(timer);
+	});
 
-	function normalizeSystemMode(mode: unknown): SystemMode {
-		if (mode === 'auto' || mode === 'semi_auto' || mode === 'manual') return mode;
-		return 'manual';
-	}
-
-	function systemModeDescription(mode: SystemMode): string {
-		if (mode === 'manual') {
-			return 'Manual mode: all autonomous background work freezes. Scheduled jobs stop, queued autonomous runs pause, and only direct operator actions can run until you leave manual mode.';
-		}
-		if (mode === 'semi_auto') {
-			return 'Semi-automatic mode: agents will not write new ideas on their own. Ideas you submit are built into strategies and fully evaluated by the Gauntlet and lifecycle machinery. Trading stays active.';
-		}
-		return 'Fully automatic mode: agents write new ideas and build strategies from them within the daily budget, and the pipeline evaluates and promotes them. Live trading is active.';
+	function requestSystemMode(target: SystemMode): void {
+		if (!systemMode || !current) return;
+		healthOpen = false;
+		reviewMode($forvenDashboard, target);
 	}
 
 	function emptyPausedManualCounts(): PausedManualCounts {
@@ -103,57 +76,58 @@
 
 	function pausedManualSummary(counts: PausedManualCounts): string {
 		if (counts.total <= 0) {
-			return 'Manual mode — background work frozen. Only direct operator actions run.';
+			return 'Manual mode pauses autonomous work. Trading has separate controls.';
 		}
 		const pausedLabel = counts.total === 1 ? '1 queued run paused' : `${counts.total} queued runs paused`;
 		return `Manual mode — background work frozen (${pausedLabel}).`;
 	}
 
-	function normalizeMode(mode: unknown): ExecutionMode {
-		return mode === 'live' ? 'live' : 'paper';
+	$: current = $shellHealth === 'ready';
+	$: systemMode = current ? modes.find(option => option.value === $forvenDashboard?.system_mode)?.value ?? null : null;
+	$: pausedManualCounts = normalizePausedManualCounts($forvenDashboard?.paused_manual_counts);
+	const signedIn = Object.values(browserCredentials()).some(Boolean);
+	function signOut(): void {
+		forgetAccess();
+		window.location.reload();
 	}
 
-	$: executionMode = normalizeMode($forvenDashboard?.execution_mode);
-	// execution_mode is only a global label: strategies at the live stage and
-	// live-armed bots are what send real orders, so count those instead.
-	$: liveArmed = ($forvenDashboard?.live_strategy_count ?? 0) + ($forvenDashboard?.live_bot_count ?? 0);
-	$: hlNetwork = (() => {
-		if (!$forvenDashboard) return null;
-		const raw = ($forvenDashboard.account?.network || '').toString().trim().toLowerCase();
-		if (raw === 'mainnet' || raw === 'testnet') return raw;
-		return executionMode === 'live' ? 'mainnet' : 'testnet';
-	})();
-	$: daemonStatus = $forvenDashboard ? ($forvenDashboard.daemon_running ? 'ACTIVE' : 'OFFLINE') : 'SYNCING';
+	$: activity = liveActivity($forvenDashboard, $forvenRisk, $forvenOpenTrades);
+	$: liveArmed = activity.strategyCount + activity.botCount;
+	$: liveDetail = liveArmed ? `${liveArmed} armed` : `${activity.positionCount} open`;
+	$: hlNetwork = liveNetwork($forvenDashboard);
+	$: daemonStatus = current && $forvenDashboard ? ($forvenDashboard.daemon_running ? 'ACTIVE' : 'OFFLINE') : 'SYNCING';
 	$: sentimentScore = typeof ($forvenSentiment as Record<string, unknown> | null)?.composite === 'number'
 		? ($forvenSentiment as Record<string, number>).composite
 		: null;
-	$: tradingAllowed = $forvenDashboard?.trading_allowed ?? true;
-	$: tradingReason = ($forvenDashboard as Record<string, unknown> | null)?.trading_reason as string || 'OK';
+	$: canReset = current && resettableHalt($forvenDashboard, $forvenRisk);
+	$: gate = accountPolicy($forvenDashboard, $forvenRisk);
+	$: tradingAllowed = current || gate === false ? gate : null;
+	$: tradingReason = $forvenDashboard?.trading_allowed === false && $forvenDashboard.trading_reason || 'Check Risk for details';
 	$: killSwitchActive = Boolean($forvenRisk?.kill_switch_active || ($forvenDashboard?.risk as Record<string, unknown> | undefined)?.kill_switch_active);
-	$: modeSwitchTarget = executionMode === 'paper' ? 'live' : 'paper';
 	$: wsConnected = $forvenWsConnected;
 	$: simTimeFormatted = $simulationTime ? new Date($simulationTime).toLocaleString() : '--';
 	$: simPhase = ($simulationPhase || 'idle').toUpperCase();
 
+	$: streamLost = !wsConnected && (connectedBefore || !connecting);
 	$: healthState = (() => {
-		if (daemonStatus === 'OFFLINE' || !wsConnected) {
+		if (!current || daemonStatus === 'SYNCING' || (!wsConnected && !streamLost)) {
 			return {
-				label: !wsConnected && daemonStatus === 'OFFLINE' ? 'Offline' : !wsConnected ? 'WS Offline' : 'Daemon Off',
-				dot: 'bg-red-500',
-				pill: 'border-red-900/80 bg-red-500/10 text-red-300',
+				label: $shellHealth === 'stale' ? 'Status stale' : 'Checking',
+				dot: 'bg-yellow-400',
+				pill: 'border-yellow-900/70 bg-yellow-500/5 text-yellow-300',
 			};
 		}
-		if (daemonStatus === 'SYNCING') {
+		if (daemonStatus === 'OFFLINE' || streamLost) {
 			return {
-				label: 'Syncing',
-				dot: 'bg-yellow-400 animate-pulse',
-				pill: 'border-yellow-900/70 bg-yellow-500/5 text-yellow-300',
+				label: streamLost && daemonStatus === 'OFFLINE' ? 'Offline' : streamLost ? 'Reconnecting' : 'Daemon off',
+				dot: 'bg-red-500',
+				pill: 'border-red-900/80 bg-red-500/10 text-red-300',
 			};
 		}
 		return {
 			label: 'Online',
 			dot: 'bg-emerald-400',
-			pill: 'border-sc-line2 bg-sc-panel2/60 text-sc-ink2 hover:text-sc-ink hover:bg-sc-raise',
+			pill: 'border-transparent text-sc-ink2 hover:text-sc-ink hover:bg-sc-raise',
 		};
 	})();
 
@@ -165,49 +139,11 @@
 		})).filter((entry): entry is { asset: (typeof REGIME_ASSETS)[number]; snapshot: RegimeSnapshot } => entry.snapshot !== null);
 	})();
 
-	$: primaryRegime = regimeEntries[0] ?? null;
+
 
 	$: modeGroupTitle = systemMode === 'manual'
 		? pausedManualSummary(pausedManualCounts)
-		: systemModeDescription(systemMode);
-
-	$: modalTitle = getModalTitle(modalAction, modeSwitchTarget);
-	$: modalMessage = getModalMessage(modalAction, executionMode, modeSwitchTarget);
-	$: modalDanger =
-		modalAction === 'emergency-halt'
-		|| modalAction === 'trading-reset'
-		|| (modalAction === 'mode-toggle' && modeSwitchTarget === 'live')
-		|| (modalAction === 'system-mode-change' && systemModeTarget === 'auto');
-
-	function getModalTitle(action: ModalAction, targetMode: 'paper' | 'live'): string {
-		if (action === 'system-mode-change') {
-			const target = SYSTEM_MODES.find((m) => m.value === systemModeTarget);
-			return `Switch to ${target?.label ?? systemModeTarget} mode`;
-		}
-		if (action === 'emergency-halt') return 'Emergency Halt';
-		if (action === 'trading-reset') return 'Reset Trading Halt';
-		if (action === 'mode-toggle') return `Switch To ${targetMode.toUpperCase()}`;
-		return '';
-	}
-
-	function getModalMessage(action: ModalAction, currentMode: 'paper' | 'live', targetMode: 'paper' | 'live'): string {
-		if (action === 'system-mode-change') {
-			return systemModeDescription(systemModeTarget);
-		}
-		if (action === 'emergency-halt') {
-			return 'This will immediately close all open positions via market orders.';
-		}
-		if (action === 'trading-reset') {
-			return 'This clears the current trading halt, resets risk halt flags, and resumes the runtime gate. Only continue if the trigger cause is resolved.';
-		}
-		if (action === 'mode-toggle') {
-			if (targetMode === 'live') {
-				return `Switch from ${currentMode.toUpperCase()} to LIVE mode? Live mode can send real orders.`;
-			}
-			return `Switch from ${currentMode.toUpperCase()} to PAPER mode?`;
-		}
-		return '';
-	}
+		: systemMode ? systemModeDescription(systemMode) : 'Refresh status to check autonomy.';
 
 	function regimeArrow(snapshot: RegimeSnapshot): string {
 		const label = formatRegimeLabel(snapshot);
@@ -251,114 +187,23 @@
 		return 'Extreme Fear';
 	}
 
-	async function loadSystemStatus() {
-		try {
-			const result = await getSystemStatus();
-			systemPaused = result.paused;
-			generationPaused = result.generation_paused ?? false;
-			systemMode = normalizeSystemMode(result.system_mode);
-			pausedManualCounts = normalizePausedManualCounts(result.paused_manual_counts);
-		} catch {
-			// System status unavailable - keep last known state
-		}
-	}
-
-	function openModal(action: ModalAction) {
-		healthOpen = false;
-		marketOpen = false;
-		actionError = '';
-		modalAction = action;
-		modalOpen = true;
-		// FE-05: land focus on Cancel, not on whatever the page had focused —
-		// otherwise a stray Enter after opening the Emergency Halt confirm
-		// re-triggers the button behind the dialog.
-		void tick().then(() => cancelButton?.focus());
-	}
-
-	// FE-05: Escape must cancel. The dialog previously had no keyboard exit at
-	// all, and its scrim did not even take clicks.
-	function handleModalKeydown(event: KeyboardEvent) {
-		if (!modalOpen) return;
-		if (event.key === 'Escape') {
-			event.preventDefault();
-			closeModal();
-		}
-	}
-
-	function requestSystemMode(target: SystemMode) {
-		if (target === systemMode) return;
-		systemModeTarget = target;
-		openModal('system-mode-change');
-	}
-
-	function closeModal(force = false) {
-		modalOpen = false;
-		modalAction = null;
-		if (force || !actionBusy) {
-			actionError = '';
-		}
-	}
-
-	async function confirmModal() {
-		if (!modalAction) return;
-		actionBusy = true;
-		actionError = '';
-		try {
-			if (modalAction === 'system-mode-change') {
-				const result = await setSystemMode(systemModeTarget);
-				systemMode = normalizeSystemMode(result.system_mode);
-				pausedManualCounts = normalizePausedManualCounts(result.paused_manual_counts);
-				closeModal(true);
-				void loadSystemStatus();
-				return;
-			} else if (modalAction === 'mode-toggle') {
-				await setForvenExecutionMode(modeSwitchTarget);
-			} else if (modalAction === 'emergency-halt') {
-				await triggerForvenEmergencyHalt();
-			} else if (modalAction === 'trading-reset') {
-				await resetTradingHalt();
-			}
-			await loadSystemStatus();
-			closeModal(true);
-		} catch (err) {
-			actionError = err instanceof Error ? err.message : 'Action failed';
-		} finally {
-			actionBusy = false;
-		}
-	}
-
-	onMount(() => {
-		void loadSystemStatus();
-		realtime = createRealtimeRefresh(loadSystemStatus, {
-			fallbackMs: 30_000,
-			wsDebounceMs: 1200,
-			wsEvents: ['kill_switch_activated', 'kill_switch_cleared', 'strategy_transition', 'trade'],
-		});
-		realtime.start();
-	});
-
-	onDestroy(() => {
-		realtime?.stop();
-		realtime = null;
-	});
 </script>
 
-<!-- FE-05: Escape cancels the confirm dialog. Must live at the top level —
-     `<svelte:window>` cannot be nested inside a block. -->
-<svelte:window on:keydown={handleModalKeydown} />
+{#if $operatorReview}<OperatorReview review={$operatorReview} />{/if}
 
 <header
-	class="relative z-30 h-[52px] shrink-0 border-b border-sc-line bg-sc-panel px-4 flex items-center justify-between gap-3 select-none"
+	class="relative z-30 min-h-[58px] flex-wrap py-2 shrink-0 border-b border-sc-line bg-sc-bg px-3 sm:px-5 flex items-center gap-x-4 gap-y-1 select-none"
 	data-testid="global-control-strip"
 >
 	<!-- Left Zone: System Health, Environment & Update Pill -->
-	<div class="flex min-w-0 items-center gap-2">
+	<div class="flex flex-wrap items-center gap-2">
+		<slot name="navigation" />
 		<!-- System Health Popover -->
-		<div class="relative inline-flex" use:dismissable={() => (healthOpen = false)}>
+		<div class="inline-flex sm:relative" use:dismissable={() => (healthOpen = false)}>
 			<button
 				type="button"
 				data-testid="system-health-trigger"
-				class={`inline-flex h-7 items-center gap-2 rounded-md border px-2.5 font-plex-cond text-[11px] font-medium uppercase tracking-[0.06em] whitespace-nowrap transition-colors ${
+				class={`inline-flex h-7 items-center gap-2 rounded-md border px-1 text-[13px] font-medium whitespace-nowrap transition-colors ${
 					healthOpen ? 'border-sc-ink bg-sc-raise text-sc-ink' : healthState.pill
 				}`}
 				aria-expanded={healthOpen}
@@ -391,7 +236,7 @@
 					role="dialog"
 					aria-label="System health and runtime status"
 					transition:fly={{ y: -4, duration: 130 }}
-					class="absolute left-0 top-full z-50 mt-1.5 w-72 rounded-md border border-sc-line2 bg-sc-panel p-3 shadow-2xl"
+					class="absolute left-3 sm:left-0 top-full z-50 mt-1.5 max-h-[48dvh] w-72 max-w-[90vw] overflow-y-auto rounded-md border border-sc-line2 bg-sc-panel p-3 shadow-2xl"
 				>
 					<div class="mb-2 flex items-center justify-between">
 						<span class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">
@@ -428,7 +273,7 @@
 						<div class="flex items-center justify-between px-2.5 py-2">
 							<span class="text-sc-ink2">Execution</span>
 							<span class="font-plex-cond text-[11px] uppercase tracking-[0.06em] text-sc-ink">
-								{liveArmed > 0 ? `LIVE ×${liveArmed}` : executionMode.toUpperCase()}
+								{activity.live ? liveDetail : current && activity.liveIdle ? 'Live mode' : current && activity.paperOnly ? 'Paper' : 'Unknown'}
 								{#if hlNetwork}
 									<span class={`ml-1 ${hlNetwork === 'mainnet' ? 'text-red-400' : 'text-emerald-400'}`}>
 										· {hlNetwork.toUpperCase()}
@@ -442,18 +287,21 @@
 								href="/risk"
 								on:click={() => (healthOpen = false)}
 								class={`font-plex-cond text-[11px] uppercase tracking-[0.06em] hover:underline ${
-									tradingAllowed ? 'text-emerald-400' : 'text-red-400'
+									tradingAllowed == null ? 'text-sc-ink3' : tradingAllowed ? 'text-emerald-400' : 'text-red-400'
 								}`}
 							>
-								{tradingAllowed ? 'Allowed' : 'Halted'}
+								{tradingAllowed == null ? 'Unknown' : tradingAllowed ? ($forvenDashboard?.account?.source === 'paper' ? 'Simulated account' : 'Allowed by policy') : 'Halted'}
 							</a>
 						</div>
+						{#if signedIn}
+							<button class="w-full px-2.5 py-2 text-left hover:underline" on:click={signOut}>Sign out of this dashboard</button>
+						{/if}
 					</div>
 
 					<div class="mt-2.5 rounded-md border border-sc-line bg-sc-bg/60 px-2.5 py-2">
 						<div class="flex items-center justify-between gap-2">
 							<span class="font-plex-cond text-[10px] font-medium uppercase tracking-[0.08em] text-sc-ink3">
-								Autonomy · {SYSTEM_MODES.find((m) => m.value === systemMode)?.label ?? systemMode}
+								Autonomy · {modes.find((m) => m.value === systemMode)?.label ?? 'Unknown'}
 							</span>
 							{#if systemMode === 'manual'}
 								<button
@@ -477,9 +325,11 @@
 							{#if systemMode === 'manual'}
 								{pausedManualSummary(pausedManualCounts)}
 							{:else if systemMode === 'semi_auto'}
-								Autonomous idea generation is off; submitted ideas run through the pipeline.
-							{:else}
+								Idea generation is off. Submitted ideas still run through the pipeline.
+							{:else if systemMode === 'auto'}
 								Full autonomous pipeline active within daily budget.
+							{:else}
+								Refresh the dashboard to check autonomy.
 							{/if}
 						</p>
 					</div>
@@ -488,15 +338,25 @@
 		</div>
 
 		<!-- Environment / Exposure Pill -->
-		{#if liveArmed > 0}
+		{#if activity.live}
 			<a
 				href="/live-trades"
-				class="inline-flex h-7 items-center gap-1.5 rounded-md border border-red-900/90 bg-red-500/10 px-2.5 font-plex-cond text-[11px] font-semibold uppercase tracking-[0.06em] text-red-400 whitespace-nowrap hover:bg-red-500/20 transition-colors"
-				title={`${liveArmed} live ${liveArmed === 1 ? 'strategy/bot sends' : 'strategies/bots send'} real orders`}
+				class="inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-xs font-semibold capitalize whitespace-nowrap hover:underline {hlNetwork === 'testnet' ? 'border-emerald-900/80 bg-emerald-500/10 text-emerald-400' : 'border-red-900/90 bg-red-500/10 text-red-400'}"
+				title={`${liveArmed} armed · ${activity.positionCount} open positions · ${hlNetwork ?? 'network unknown'}`}
 			>
-				<span class="h-1.5 w-1.5 rounded-full bg-red-400 animate-pulse"></span>
-				Live ×{liveArmed}
+				<span class="h-1.5 w-1.5 rounded-full bg-current"></span>
+				{hlNetwork ?? 'Network unknown'} · {liveDetail}{current ? '' : ' · last known'}
 			</a>
+		{:else if current && activity.liveIdle}
+			<a href="/live-trades" class="inline-flex h-7 items-center rounded-md border px-2 text-xs font-semibold capitalize hover:underline {hlNetwork === 'testnet' ? 'border-emerald-800 text-emerald-400' : 'border-red-800 text-red-300'}"
+				title="Live execution is configured. No open positions or armed strategies or bots reported.">
+				Live mode · {hlNetwork ?? 'network unknown'}
+			</a>
+		{:else if current && activity.paperOnly}
+			<span class="inline-flex h-7 items-center rounded-md border border-sc-line2 bg-sc-panel2 px-2 font-plex-cond text-[11px] font-semibold uppercase tracking-[0.06em] whitespace-nowrap text-sc-ink2"
+				title="No armed strategies, armed bots or open live positions reported">
+				Paper{hlNetwork ? ` · ${hlNetwork} configured` : ' · simulated'}
+			</span>
 		{:else if hlNetwork}
 			<span
 				class={`inline-flex h-7 items-center rounded-md border px-2 font-plex-cond text-[11px] font-semibold uppercase tracking-[0.06em] whitespace-nowrap ${
@@ -505,26 +365,26 @@
 						: 'border-emerald-900/70 bg-emerald-500/5 text-emerald-400/90'
 				}`}
 				title={hlNetwork === 'mainnet'
-					? `HyperLiquid MAINNET (${executionMode.toUpperCase()}) — orders use real funds`
-					: `HyperLiquid testnet (${executionMode.toUpperCase()}) — no real funds at risk`}
+					? `HyperLiquid MAINNET — orders use real funds`
+					: `HyperLiquid testnet — no real funds at risk`}
 			>
-				{hlNetwork === 'mainnet' ? 'MAINNET' : 'TESTNET'}
+				{hlNetwork === 'mainnet' ? 'MAINNET' : 'TESTNET'} · checking
 			</span>
 		{:else}
 			<span
 				class={`inline-flex h-7 items-center rounded-md border px-2 font-plex-cond text-[11px] font-medium uppercase tracking-[0.06em] whitespace-nowrap ${
-					executionMode === 'live'
+					$forvenDashboard?.execution_mode === 'live'
 						? 'border-red-900/80 bg-red-500/10 text-red-400'
 						: 'border-sc-line2 bg-sc-panel2/40 text-sc-ink3'
 				}`}
-				title={`Execution mode: ${executionMode.toUpperCase()} — no strategies or bots are trading real money`}
+				title="Waiting for verified exchange status"
 			>
-				{executionMode.toUpperCase()}
+				Network unknown
 			</span>
 		{/if}
 
 		<!-- Surfaced only when trading is halted or kill switch is active -->
-		{#if killSwitchActive || !tradingAllowed}
+		{#if killSwitchActive || tradingAllowed === false}
 			<a
 				href="/risk"
 				class="inline-flex h-7 items-center gap-1.5 rounded-md border border-red-900 bg-red-500/15 px-2.5 font-plex-cond text-[11px] font-semibold uppercase tracking-[0.06em] text-red-300 whitespace-nowrap hover:bg-red-500/25 transition-colors"
@@ -538,15 +398,14 @@
 		<UpdatePill />
 	</div>
 
-	<!-- Center Zone: Live P&L & Market Telemetry Popover -->
-	<div class="flex min-w-0 items-center gap-2">
-		<LivePnlTicker />
+	<slot name="notices" />
+	<div class="flex items-center sm:ml-auto">
 
-		<div class="relative inline-flex" use:dismissable={() => (marketOpen = false)}>
+		<div class="inline-flex sm:relative" use:dismissable={() => (marketOpen = false)}>
 			<button
 				type="button"
 				data-testid="market-telemetry-trigger"
-				class={`inline-flex h-7 items-center gap-2 rounded-md border px-2.5 whitespace-nowrap transition-colors ${
+				class={`inline-flex h-7 items-center gap-1 rounded-md border px-1 whitespace-nowrap transition-colors ${
 					marketOpen
 						? 'border-sc-ink bg-sc-raise text-sc-ink'
 						: 'border-sc-line2 bg-sc-panel2/60 text-sc-ink2 hover:bg-sc-raise hover:text-sc-ink'
@@ -559,30 +418,7 @@
 					if (marketOpen) healthOpen = false;
 				}}
 			>
-				{#if regimeEntries.length > 0 && primaryRegime}
-					<span class="inline-flex items-center gap-1.5">
-						<span class="inline-flex items-center gap-1" aria-hidden="true">
-							{#each regimeEntries as entry (entry.asset)}
-								<span
-									class={`h-1.5 w-1.5 rounded-full ${regimeSwatchClass(entry.snapshot)}`}
-									title={`${entry.asset}: ${formatRegimeLabel(entry.snapshot)}`}
-								></span>
-							{/each}
-						</span>
-						<span class="hidden sm:inline font-plex-cond text-[11px] font-medium uppercase tracking-[0.06em] text-sc-ink">
-							{primaryRegime.asset} {regimeArrow(primaryRegime.snapshot)} {formatRegimeLabel(primaryRegime.snapshot)}
-						</span>
-					</span>
-					<span class="h-3.5 w-px bg-sc-line2" aria-hidden="true"></span>
-				{/if}
-
-				<span class="inline-flex items-center gap-1">
-					<span class="font-plex-cond text-[10px] font-semibold uppercase tracking-[0.08em] text-sc-ink3">F&amp;G</span>
-					<span class={`font-mono text-[11px] font-medium tabular-nums ${sentimentTextClass(sentimentScore)}`}>
-						{sentimentScore !== null ? Math.round(sentimentScore) : '--'}
-					</span>
-				</span>
-
+				<span class="text-[13px]">Markets</span>
 				<svg
 					class={`h-3 w-3 text-sc-ink3 transition-transform ${marketOpen ? 'rotate-180' : ''}`}
 					viewBox="0 0 20 20"
@@ -603,8 +439,10 @@
 					role="dialog"
 					aria-label="Market telemetry"
 					transition:fly={{ y: -4, duration: 130 }}
-					class="absolute left-1/2 top-full z-50 mt-1.5 w-80 -translate-x-1/2 rounded-md border border-sc-line2 bg-sc-panel p-3 shadow-2xl"
+					class="absolute right-3 top-full z-50 mt-1.5 max-h-[48dvh] w-80 max-w-[90vw] overflow-y-auto sm:right-0 rounded-md border border-sc-line2 bg-sc-panel p-3 shadow-2xl"
 				>
+					<div class="mb-3 text-sm text-sc-ink2">Unrealized P&amp;L</div>
+					<div class="mb-3"><LivePnlTicker /></div>
 					<!-- Fear & Greed Block -->
 					<div class="rounded-md border border-sc-line bg-sc-panel2/70 p-2.5">
 						<div class="flex items-baseline justify-between gap-2">
@@ -690,48 +528,64 @@
 	</div>
 
 	<!-- Right Zone: System Mode, Emergency Halt & Notifications -->
-	<div class="flex min-w-0 items-center justify-end gap-2">
-		<div
-			class="inline-flex h-7 items-center rounded-md border border-sc-line2 bg-sc-bg/70 p-0.5 gap-0.5"
-			role="group"
-			aria-label="System mode"
-			title={modeGroupTitle}
-		>
-			{#each SYSTEM_MODES as option (option.value)}
-				<button
-					type="button"
-					class={`inline-flex h-full items-center gap-1 rounded-[4px] px-2 font-plex-cond text-[11px] font-medium uppercase tracking-[0.06em] whitespace-nowrap transition-colors ${
-						systemMode === option.value
-							? option.value === 'auto'
-								? 'bg-red-500/15 text-red-300'
-								: option.value === 'semi_auto'
-									? 'bg-sc-raise text-sc-ink'
-									: 'bg-yellow-500/15 text-yellow-300'
-							: 'text-sc-ink3 hover:text-sc-ink'
-					}`}
-					on:click={() => requestSystemMode(option.value)}
-					aria-pressed={systemMode === option.value}
-				>
-					<span>{option.short}</span>
-					{#if option.value === 'manual' && systemMode === 'manual' && pausedManualCounts.total > 0}
-						<span
-							class="inline-flex h-3.5 min-w-[14px] items-center justify-center rounded bg-yellow-500/20 px-1 font-mono text-[9px] tabular-nums text-yellow-300"
-							title={pausedManualSummary(pausedManualCounts)}
-						>
-							{pausedManualCounts.total}
-						</span>
-					{/if}
-				</button>
-			{/each}
+	<div class="flex flex-wrap items-center justify-end gap-1.5 max-sm:ml-auto">
+		<div class="inline-flex sm:relative" use:dismissable={() => (modeOpen = false)}>
+			<button type="button" class="inline-flex h-8 items-center gap-1.5 px-1 text-[13px] font-medium text-sc-ink2 hover:text-sc-ink"
+				aria-label="Automation mode" aria-expanded={modeOpen} title={systemMode ? modeGroupTitle : 'Automation mode unavailable'}
+				on:click={() => (modeOpen = !modeOpen)}>
+				{systemMode ? modes.find(m => m.value === systemMode)?.short : 'Mode unknown'}
+				{#if systemMode && systemMode === 'manual' && pausedManualCounts.total > 0}({pausedManualCounts.total}){/if}
+				<svg class="h-3 w-3" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m3 6 5 5 5-5"/></svg>
+			</button>
+			{#if modeOpen}
+				<div class="absolute right-3 sm:right-0 top-full z-50 mt-2 w-72 max-w-[90vw] rounded-lg border border-sc-line2 bg-sc-panel p-4 shadow-xl">
+					<p class="mb-3 text-sm font-medium">Automation mode</p>
+					<div
+						class="inline-flex h-7 items-center rounded-md border border-sc-line2 bg-sc-bg/70 p-0.5 gap-0.5"
+						role="group"
+						aria-label="System mode"
+						title={modeGroupTitle}
+					>
+						{#each modes as option (option.value)}
+							<button
+								type="button"
+								class={`inline-flex h-full items-center gap-1 rounded-[4px] px-2 font-plex-cond text-[11px] font-medium uppercase tracking-[0.06em] whitespace-nowrap transition-colors ${
+									systemMode === option.value
+										? option.value === 'auto'
+											? 'bg-red-500/15 text-red-300'
+											: option.value === 'semi_auto'
+												? 'bg-sc-raise text-sc-ink'
+												: 'bg-yellow-500/15 text-yellow-300'
+										: 'text-sc-ink3 hover:text-sc-ink'
+								}`}
+								disabled={!systemMode}
+								on:click={() => { modeOpen = false; requestSystemMode(option.value); }}
+								title={systemModeDescription(option.value)} aria-label={option.value === 'semi_auto' ? 'Semi-automatic' : option.label} aria-pressed={systemMode === option.value}
+							>
+								<span>{option.short}</span>
+								{#if option.value === 'manual' && systemMode === 'manual' && pausedManualCounts.total > 0}
+									<span
+										class="inline-flex h-3.5 min-w-[14px] items-center justify-center rounded bg-yellow-500/20 px-1 font-mono text-[9px] tabular-nums text-yellow-300"
+										title={pausedManualSummary(pausedManualCounts)}
+									>
+										{pausedManualCounts.total}
+									</span>
+								{/if}
+							</button>
+						{/each}
+					</div>
+					<p class="mt-3 text-xs leading-relaxed text-sc-ink2">{systemMode ? modeGroupTitle : 'Waiting for system status.'}</p>
+				</div>
+			{/if}
 		</div>
 
 		<span class="h-4 w-px bg-sc-line" aria-hidden="true"></span>
 
-		{#if !tradingAllowed}
+		{#if canReset}
 			<button
 				type="button"
 				class="inline-flex h-7 items-center rounded-md border border-sc-line2 bg-sc-panel2/60 px-2.5 font-plex-cond text-[11px] font-medium uppercase tracking-[0.06em] text-sc-ink2 hover:bg-sc-raise hover:text-sc-ink whitespace-nowrap transition-colors"
-				on:click={() => openModal('trading-reset')}
+				on:click={() => reviewReset($forvenDashboard, $forvenRisk)}
 			>
 				Reset Halt
 			</button>
@@ -741,8 +595,8 @@
 			type="button"
 			data-testid="emergency-halt-btn"
 			class="inline-flex h-7 items-center gap-1.5 rounded-md border border-red-900/80 bg-red-500/5 px-2.5 font-plex-cond text-[11px] font-semibold uppercase tracking-[0.06em] text-red-400 hover:bg-red-500 hover:border-red-500 hover:text-sc-ink whitespace-nowrap transition-colors"
-			title="Emergency Halt — immediately close all open positions via market orders"
-			on:click={() => openModal('emergency-halt')}
+			title="Pause new entries and request exits for all live positions"
+			on:click={() => reviewHalt($forvenDashboard)}
 		>
 			<svg class="h-3.5 w-3.5 shrink-0" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
 				<path
@@ -751,25 +605,32 @@
 					clip-rule="evenodd"
 				/>
 			</svg>
-			<span><span class="hidden xl:inline">Emergency </span>Halt</span>
+			<span><span class="hidden xl:inline">Emergency</span> Halt</span>
 		</button>
 
 		<NotificationCenter />
+		<slot />
 	</div>
 </header>
 
 <!-- Critical Alert Strips Only (WS Offline, Trading Halted, Simulation Active) -->
-{#if !wsConnected}
+{#if $shellHealth === 'stale'}
+	<div data-testid="shell-stale" role="alert" class="flex items-center justify-between gap-3 border-b border-amber-800/50 bg-amber-500/10 px-4 py-2 text-xs text-amber-300">
+		<span>Could not refresh all dashboard readings. Some values may be out of date.</span>
+		<button type="button" class="shrink-0 underline" on:click={triggerHeartbeat}>Retry</button>
+	</div>
+{/if}
+{#if streamLost}
 	<div
 		data-testid="ws-offline-banner"
 		class="border-b border-red-900/80 bg-red-500/10 px-4 py-1.5 flex items-center gap-2 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-red-300"
 	>
-		<span class="h-1.5 w-1.5 shrink-0 rounded-full bg-red-400 animate-pulse"></span>
-		<span>Connection lost — reconnecting to Forven websocket…</span>
+		<span class="h-1.5 w-1.5 shrink-0 rounded-full bg-red-400"></span>
+		<span>Live updates paused. Reconnecting…</span>
 	</div>
 {/if}
 
-{#if !tradingAllowed}
+{#if tradingAllowed === false}
 	<div
 		data-testid="trading-halted-banner"
 		class="border-b border-red-900/80 bg-red-500/10 px-4 py-1.5 flex items-center justify-between gap-2 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-red-300"
@@ -778,13 +639,17 @@
 			<span class="h-1.5 w-1.5 shrink-0 rounded-full bg-red-400"></span>
 			<span class="truncate">Trading halted: {tradingReason}</span>
 		</span>
-		<button
-			type="button"
-			class="shrink-0 rounded-md border border-red-900/80 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.06em] text-red-200 hover:bg-red-500/20 transition-colors"
-			on:click={() => openModal('trading-reset')}
-		>
-			Reset Halt
-		</button>
+		{#if canReset}
+			<button
+				type="button"
+				class="shrink-0 rounded-md border border-red-900/80 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.06em] text-red-200 hover:bg-red-500/20 transition-colors"
+				on:click={() => reviewReset($forvenDashboard, $forvenRisk)}
+			>
+				Reset Halt
+			</button>
+		{:else}
+			<a href="/risk" class="shrink-0 underline">Review Risk</a>
+		{/if}
 	</div>
 {/if}
 
@@ -794,7 +659,7 @@
 		class="border-b border-sc-line2 bg-sc-ink/5 px-4 py-1.5 flex items-center justify-between gap-2 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink"
 	>
 		<span class="flex items-center gap-2">
-			<span class="h-1.5 w-1.5 shrink-0 rounded-full bg-sc-ink animate-pulse"></span>
+			<span class="h-1.5 w-1.5 shrink-0 rounded-full bg-sc-ink"></span>
 			Simulation Active &mdash; Virtual Time: {simTimeFormatted} &mdash; {simPhase}
 		</span>
 		<a
@@ -803,49 +668,5 @@
 		>
 			Open Strategies
 		</a>
-	</div>
-{/if}
-
-<!-- FE-05: this confirm gates Emergency Halt (closes every open position at
-     market) and the paper->live mode switch, but its scrim carried
-     `pointer-events-none` — so it was a picture of a modal, not a modal. Clicks
-     landed on the controls BEHIND it, including the very buttons it was asking
-     about, and it trapped neither focus nor Escape. Scrim now takes pointer
-     events, the dialog is announced as modal, Escape cancels, and focus starts on
-     Cancel so a stray Enter can never confirm a destructive action. -->
-{#if modalOpen && modalAction}
-	<!-- svelte-ignore a11y-click-events-have-key-events -->
-	<!-- svelte-ignore a11y-no-static-element-interactions -->
-	<div class="fixed inset-0 z-[10010] bg-sc-bg/80 backdrop-blur-[1px] flex items-center justify-center p-4" on:click={() => closeModal()}>
-		<div
-			class="rounded-md w-full max-w-md border border-sc-line2 bg-sc-panel p-4 space-y-3 shadow-2xl"
-			role="dialog"
-			aria-modal="true"
-			aria-labelledby="global-control-modal-title"
-			tabindex="-1"
-			on:click|stopPropagation
-		>
-			<h3 id="global-control-modal-title" class={`text-sm font-bold uppercase tracking-wider ${modalDanger ? 'text-red-400' : 'text-sc-ink'}`}>{modalTitle}</h3>
-			<p class="text-xs text-sc-ink2 leading-relaxed">{modalMessage}</p>
-			{#if actionError}
-				<div class="rounded-md text-xs border border-red-900 bg-red-500/5 text-red-400 px-2.5 py-1.5">{actionError}</div>
-			{/if}
-			<div class="flex justify-end gap-2 pt-1">
-				<button
-					bind:this={cancelButton}
-					class="rounded-md px-3 py-1.5 text-[12px] border border-sc-line2 text-sc-ink2 hover:text-sc-ink hover:bg-sc-raise transition-colors"
-					on:click={() => closeModal()}
-				>
-					Cancel
-				</button>
-				<button
-					class={`rounded-md px-3 py-1.5 text-[12px] border transition-colors ${modalDanger ? 'border-red-900 text-red-400 hover:bg-red-500 hover:border-red-500 hover:text-sc-ink' : 'border-sc-ink text-sc-ink hover:bg-sc-ink hover:text-black'}`}
-					on:click={confirmModal}
-					disabled={actionBusy}
-				>
-					{actionBusy ? 'Working...' : 'Confirm'}
-				</button>
-			</div>
-		</div>
 	</div>
 {/if}

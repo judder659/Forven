@@ -1,11 +1,15 @@
 import asyncio
 import logging
+from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException
-from fastapi.responses import ORJSONResponse
-from pydantic import BaseModel, Field
+from fastapi.responses import Response
+from pydantic import BaseModel, Field, TypeAdapter
+
+from forven.position_caps import LivePositionCap
 from forven import api_core as core
 from forven.api_domains import data as data_domain
+from forven.api_desk_review import check_desk_review
 from forven.api_security import require_operator_access
 from forven import strategy_lifecycle as lifecycle
 from forven.routers import verdict as verdict_routes
@@ -43,18 +47,20 @@ router = APIRouter(tags=["strategies"], dependencies=[Depends(require_operator_a
 def _parse_backtesting_dataset_id(dataset_id: str) -> tuple[str, str]:
     return parse_backtesting_dataset_context(dataset_id)
 
+
+# Serialize the already-scrubbed rows directly. An extra jsonable_encoder
+# walk is expensive for full archived inventories (tens of megabytes).
+_strategy_list = TypeAdapter(list[dict[str, Any]])
+
+
 @router.get("/api/strategies")
-def read_strategies(status: str | None = None, limit: int | None = None, offset: int = 0):
-    # Return ORJSONResponse explicitly to skip FastAPI's jsonable_encoder step,
-    # which is ~35x slower than orjson on the ~30MB payload produced by the
-    # full graveyard query. Declaring response_class alone is not enough —
-    # FastAPI still jsonable-encodes the value before handing it to the
-    # response class, so we have to hand it the Response directly.
+def read_strategies(status: str | None = None, limit: int | None = None, offset: int = 0) -> Response:
     bounded_offset = max(0, int(offset or 0))
     resolved_limit = core.resolve_strategy_query_limit(status, limit, offset=bounded_offset)
-    if resolved_limit == 0:
-        return ORJSONResponse([])
-    return ORJSONResponse(lifecycle.read_strategies(status=status, limit=resolved_limit, offset=bounded_offset))
+    rows = [] if resolved_limit == 0 else lifecycle.read_strategies(
+        status=status, limit=resolved_limit, offset=bounded_offset
+    )
+    return Response(_strategy_list.dump_json(rows), media_type="application/json")
 
 
 @router.get("/api/strategies/prebuilt")
@@ -218,140 +224,11 @@ def archive_quant_skill(name: str):
 
 
 @router.get("/api/ai-dropzone/context")
-def get_ai_dropzone_context():
-    """Machine-readable context for IDE agents — everything needed to generate and test strategies."""
-    import os
-    from pathlib import Path
+def get_ai_dropzone_context() -> dict[str, Any]:
+    """Machine-readable strategy template, data catalog and registration workflow."""
+    from forven.api_domains.agent_context import strategy_generation_context
 
-    from forven.strategies.certification import EXECUTION_CERTIFIED_FAMILIES
-    from forven.strategies.params import _FAMILY_ALLOWED_PARAMS, _COMMON_ALLOWED_PARAMS
-
-    template_path = Path(__file__).parent.parent / "strategies" / "STRATEGY_TEMPLATE.md"
-    template_content = ""
-    if template_path.exists():
-        template_content = template_path.read_text(encoding="utf-8")
-
-    custom_dir = Path(__file__).parent.parent / "strategies" / "custom"
-    existing_files = []
-    if custom_dir.exists():
-        existing_files = sorted(f.name for f in custom_dir.glob("*.py") if f.name != "__init__.py")
-
-    # Get available datasets
-    datasets_stub = []
-    try:
-        from forven.dataeng.dead_markets import drop_dead_datasets
-
-        # Dead markets (delisted or renamed coins) are left out of the agents' choices.
-        datasets_stub = drop_dead_datasets(data_domain.get_datasets_stub(remote_skip=True))
-    except Exception:
-        pass
-
-    return {
-        "role": "strategy_generation_agent",
-        "description": (
-            "You are an autonomous strategy generation agent. Your goal is to create "
-            "profitable trading strategies by writing Python files that extend BaseStrategy. "
-            "You have FULL creative freedom — invent novel approaches, combine indicators "
-            "in unconventional ways, and iterate based on backtest results."
-        ),
-        "workspace": os.getcwd(),
-        "strategy_template": template_content,
-        "file_location": str(custom_dir),
-        "existing_custom_strategies": existing_files,
-        "prebuilt_families": sorted(EXECUTION_CERTIFIED_FAMILIES),
-        "family_restriction": None,
-        "creative_freedom": (
-            "TYPE_NAME can be ANY snake_case string. You are NOT restricted to prebuilt families. "
-            "Invent your own strategy families. The system will backtest anything that implements BaseStrategy."
-        ),
-        "canonical_params": {
-            "_common": sorted(_COMMON_ALLOWED_PARAMS),
-            **{family: sorted(params) for family, params in _FAMILY_ALLOWED_PARAMS.items()
-               if family in EXECUTION_CERTIFIED_FAMILIES},
-        },
-        "param_naming_rules": (
-            "You have full freedom to use any parameter names your strategy needs. "
-            "Composite strategies mixing indicators from multiple families are encouraged. "
-            "For pre-built families, using canonical_params names enables automatic alias "
-            "resolution and chart overlays. Extra params beyond the canonical list are accepted. "
-            "Only rule-blob params (entry_conditions, exit_conditions, filters, indicators) "
-            "and invalid value ranges (e.g., oversold > overbought) will block execution."
-        ),
-        "available_datasets": datasets_stub,
-        "api_endpoints": {
-            "intake_register_file": {
-                "method": "POST",
-                "path": "/api/strategies/intake/register-file",
-                "description": "Preferred for agents: register ONE strategy file. Body: {\"file_path\": \"<absolute path to .py>\"}. Returns strategy_id + stage.",
-            },
-            "intake_scan": {
-                "method": "POST",
-                "path": "/api/strategies/intake/scan",
-                "description": "Operator-driven bulk scan of custom/. Defaults to dry-run; pass {\"do_register\": true} to also create DB containers for every new file.",
-            },
-            "intake_recent": {"method": "GET", "path": "/api/strategies/intake/recent", "description": "Recently ingested strategies"},
-            "backtest_run": {"method": "POST", "path": "/api/backtesting/run", "description": "Submit a backtest run"},
-            "backtest_submit": {"method": "POST", "path": "/api/backtests", "description": "Submit single backtest"},
-            "optimization": {"method": "POST", "path": "/api/optimizations", "description": "Submit parameter optimization"},
-            "results": {"method": "GET", "path": "/api/results", "description": "Get backtest results (query: ?strategy={id})"},
-            "runs": {"method": "GET", "path": "/api/backtesting/runs", "description": "Recent backtesting runs"},
-            "strategies": {"method": "GET", "path": "/api/strategies", "description": "List all strategies"},
-            "bootstrap": {"method": "GET", "path": "/api/backtesting/bootstrap", "description": "Datasets, capabilities, prompt packs"},
-            "quant_skills": {"method": "GET", "path": "/api/quant-skills", "description": "Curated quant insights — check before writing strategies. Params: regime, skill_type, min_confidence, limit"},
-            "session_create": {"method": "POST", "path": "/api/ai-dropzone/sessions", "description": "Open a session to group your work. Body: {label, actor, objective}. Returns session id (ADZ-####)."},
-            "session_list": {"method": "GET", "path": "/api/ai-dropzone/sessions", "description": "List recent sessions with strategy counts"},
-            "session_detail": {"method": "GET", "path": "/api/ai-dropzone/sessions/{id}", "description": "Session detail: tagged strategies and recent runs"},
-            "session_close": {"method": "POST", "path": "/api/ai-dropzone/sessions/{id}/close", "description": "Close a session (idempotent)"},
-            "robustness_walk_forward": {"method": "POST", "path": "/api/robustness/walk-forward/submit", "description": "PERSISTED walk-forward analysis. Body: {strategy_id, symbol, timeframe}. Returns {job_id, result_id}; poll /api/robustness/results/{result_id}."},
-            "robustness_cost_stress": {"method": "POST", "path": "/api/robustness/cost-stress/submit", "description": "PERSISTED cost-stress (2x fees/slippage). Body: {strategy_id, symbol, timeframe, baseline_result_id}; the rerun replays the baseline backtest's window, so pass the same baseline as param_jitter."},
-            "robustness_param_jitter": {"method": "POST", "path": "/api/robustness/param-jitter/submit", "description": "PERSISTED parameter-jitter stability. Body: {strategy_id, result_id} where result_id is a baseline backtest result."},
-            "robustness_result": {"method": "GET", "path": "/api/robustness/results/{result_id}", "description": "Poll a submitted robustness run: status + verdict scorecard."},
-            "readiness": {"method": "GET", "path": "/api/lifecycle/strategies/{id}/readiness", "description": "Structured promotion checklist: per-gate pass/fail + actionable next step."},
-            "promote": {"method": "POST", "path": "/api/strategies/{id}/promote", "description": "Attempt a lifecycle promotion. Body: {to_status, reason, force:false}. Never pass force=true to skip gates."},
-        },
-        "workflow": [
-            "1. Read this context (it is sectioned — fetch only what you need).",
-            "2. GET /api/quant-skills — load priors before designing; use them to avoid known dead ends.",
-            "3. Design a strategy and write a .py file extending BaseStrategy into file_location. Read the gotchas list FIRST — it encodes every registration/gate trap.",
-            "4. POST /api/strategies/intake/register-file with {\"file_path\": \"<absolute path>\", \"session_id\": \"<optional>\"} → strategy_id + stage (quick_screen if certified; otherwise archived with an untestable_reason — fix the file and register again).",
-            "5. POST /api/backtesting/run {strategy_id, dataset_id, session_id?} — iterate on the design until out-of-sample metrics look genuinely good (PF > ~1.05, positive Sharpe, MaxDD < 30%, >= 15 trades).",
-            "6. POST /api/backtesting/optimize — parameter search. Then BAKE the winning params into the file's default_params (gates judge the registered file's defaults, not your run overrides).",
-            "7. Submit the PERSISTED robustness suite (walk-forward, cost-stress, param-jitter via /api/robustness/*/submit) — these write the validation artifacts the paper gate reads. Poll /api/robustness/results/{result_id} until done.",
-            "8. GET /api/lifecycle/strategies/{id}/readiness — every gate green, or is the only failed step promotion_gate with reason_code holdout_pending (that attempt submits the one-shot held-back test)? POST /api/strategies/{id}/promote with force=false.",
-            "9. Report honest failures — gates rejecting a weak strategy is the system working. Never force a pass.",
-        ],
-        "gotchas": [
-            "TYPE_NAME must be globally unique snake_case and must not reuse a registered family name — duplicates are rejected at registration. certified:false ('no runtime class registered') is NORMAL for novel families and does not block backtests.",
-            "Declare '_timeframe' in default_params (e.g. '4h') matching the dataset you validate on — intake defaults to 1h and the gates evaluate on the stored timeframe, so a 4h-only edge dies at a 1h quick_screen.",
-            "Gates judge the REGISTERED file's default_params, not backtest parameter overrides. Bake winning params into the file BEFORE running validation.",
-            "Re-registering the same TYPE_NAME/file is rejected ('already registered as Sxxxxx'). Logic edits take effect on the next backtest without re-registering (code loads live from the file), but the default_params snapshot does NOT refresh — changing defaults means a new file + new TYPE_NAME.",
-            "Implement vectorized generate_signals() (return the 4-tuple long_entry/long_exit/short_entry/short_exit for dual-side) and keep it STATELESS — the engine owns position state. Without it the per-bar fallback is O(N^2) and can hit the timeout kill.",
-            "Trading short or both sides? Declare BOTH: `supported_trade_modes = {'long_only', 'short_only', 'both'}` (class attribute, the subset you actually implement) AND `trade_mode` in default_params ('both'/'short_only'). Without either declaration the engine defaults to long_only and rejects the run with \"does not support trade_mode='both'\" — an explicit trade_mode in YOUR default_params is honored, but a mode passed only as a backtest request override on an undeclared class is not.",
-            "generate_signal/generate_signals are STATELESS: the engine does NOT inject a current position. Reading self.position / self.entry_price / self.position_size / self.position_manager (any per-trade state) raises AttributeError and the run is rejected at registration (execution smoke probe) — and would otherwise crash every backtest. Gate exits on indicator conditions (e.g. z reverting past a threshold), never on a tracked position side.",
-            "Never read future bars (.shift(-1) etc.). Registration runs a lookahead probe and archives leaky strategies as untestable; implausible metrics (e.g. Sharpe > 10) auto-reject.",
-            "Banned imports: the 'ta' library and os/subprocess/socket/eval/etc. — the AST security scan rejects the file. Compute indicators in native pandas/numpy.",
-            "Signal contract: `from forven.strategies.base import BaseStrategy, Signal` — this is the ONLY allowlisted import path (there is NO forven.strategies.signal module; guessing one costs a rejected registration). Signal is a DATACLASS, not an enum: fields are entry_signal/exit_signal (bool), price (float), direction ('long'|'short'), confidence (float), indicators (dict). There is no Signal.NEUTRAL/BUY/SELL — 'no trade' is Signal(entry_signal=False). trade_mode values are the strings 'long_only'|'short_only'|'both'.",
-            "Do not put risk_pct/risk_per_trade or stop_loss_pct/take_profit_pct in default_params — sizing/risk is engine-owned. Bound drawdown with logic-based exits using your own param names.",
-            "A TYPE_NAME containing a mean-reversion token (reversion, stochastic, williams, zscore, bb_fade, funding, gap_fill, pivot_point, connors_rsi) gets an automatic ADX cap (~25). Set adx_max explicitly in default_params to control regime gating yourself.",
-            "Derivatives enrichment columns (funding_rate, open_interest, ls_ratio, taker_buy_sell_ratio, ...) join only when collected and may have shallow in-sample history. Guard `if col in df.columns` and probe that in_sample.total_trades > 0 before committing to a flow-based design.",
-            "funding_rate is a PER-HOUR rate (Binance 8h rates are divided by 8; HL is natively hourly): typical |values| are 1e-6..1e-5 and the long-run median is ~+5e-6. Absolute thresholds calibrated to per-8h intuition (e.g. 'extreme = 0.01% = 1e-4', or bps-scale filters) are ~8x too strict against this column and produce permanent zero-trade strategies — divide per-8h thresholds by 8, or use z-scores/rolling percentiles which are scale-free.",
-            "Rare-entry designs starve the gates: you need >= 15 trades total and enough out-of-sample trades for walk-forward folds (~1y window, ~70/30 IS/OOS split).",
-            "Transient verdict probes do NOT count toward promotion. Only the persisted robustness endpoints (/api/robustness/*/submit) write the validation artifacts the paper gate reads.",
-            "A Monte Carlo PASS is NOT evidence the edge is real — it bootstraps the realized trades, so it only certifies sequencing/tail-risk stability of that trade set. Never cite it as edge proof when arguing for promotion; edge existence is what walk-forward and regime-split test.",
-            "Beating zero is not alpha. Every walk-forward also measures out-of-sample alpha after removing buy-and-hold of the same asset and a fixed trend-following rule (same days, same costs) — the payload's baseline_hurdle block. A strategy that mostly rides market direction scores ~0 there and is blocked at paper->live by default. Design for returns that market exposure and a basic trend rule do not explain.",
-            "When the research holdout is on (GET /api/robustness/holdout/{strategy_id} shows the cutoff), every backtest, optimization and walk-forward ends at the cutoff — a window past it shifts back, keeping its length — and get_local_ohlcv returns bars before it. The held-back period is for ONE test per candidate before paper, spent automatically the moment every other paper check is green (usually as the last robustness result lands, else on a promote attempt); the gate answers 'Held-back test pending' until the verdict lands (poll that GET; a PASS promotes on its own, a FAIL is final). It is never re-run for the same params and each strategy family gets a few per quarter, so finalize params BEFORE the last robustness run, and don't spend variants hoping for a second draw.",
-        ],
-        "sessions": {
-            "purpose": "A session is a lightweight grouping token. Tag registrations and backtests with session_id to make 'what did I try in iteration #7' queryable.",
-            "create": "POST /api/ai-dropzone/sessions with {label, actor, objective} → returns id (e.g. ADZ-0007).",
-            "tag_intake": "Pass session_id in the intake/register-file body.",
-            "tag_backtest": "Pass session_id at the top level of the /api/backtesting/run body — recorded in the run's config_json.",
-            "list": "GET /api/ai-dropzone/sessions?limit=20",
-            "detail": "GET /api/ai-dropzone/sessions/{id} — returns strategies + recent runs tagged to this session.",
-            "close": "POST /api/ai-dropzone/sessions/{id}/close",
-            "lifecycle": "Sessions idle beyond the TTL (default 6h, FORVEN_DROPZONE_IDLE_TTL_HOURS) are auto-closed; the MCP server also closes its own sessions on disconnect. Activity on a tagged session keeps it open.",
-        },
-    }
+    return strategy_generation_context()
 
 
 @router.post("/api/ai-dropzone/sessions")
@@ -394,13 +271,17 @@ def close_ai_dropzone_session(session_id: str):
 
 
 @router.get("/api/strategies/{strategy_id}/container")
-def get_strategy_container(strategy_id: str, result_limit: int = 200, trade_limit: int = 500):
+def get_strategy_container(
+    strategy_id: str, result_limit: int = 200, trade_limit: int = 500, result_id: str | None = None,
+) -> dict[str, Any]:
     # Clamp like sibling list endpoints so a caller can't request an unbounded pull into
     # memory on the request thread. trade_limit stays generous — long-running paper/live
     # ledgers can legitimately exceed a few thousand fills.
     result_limit = max(1, min(int(result_limit), 1000))
     trade_limit = max(1, min(int(trade_limit), 20000))
-    return lifecycle.get_strategy_container(strategy_id, result_limit=result_limit, trade_limit=trade_limit)
+    return lifecycle.get_strategy_container(
+        strategy_id, result_limit=result_limit, trade_limit=trade_limit, result_id=result_id,
+    )
 
 
 @router.get("/api/strategies/{strategy_id}/execution-growth")
@@ -465,60 +346,8 @@ class BatchTransitionBody(BaseModel):
 
 
 @router.post("/api/strategies/batch-transition")
-def batch_transition_strategies(body: BatchTransitionBody):
-    """Transition multiple strategies to a target stage in one call.
-
-    This is an OPERATOR-initiated batch from the Forge, so it force-bypasses the
-    dethrone-approval / WIP / backtest-verification gates exactly like the single-row
-    Move Stage (which promotes with actor=api, force=True) — the operator's click IS
-    the approval. Without force, a bulk Archive of paper/live strategies only QUEUED
-    dethrone approvals and silently reported "failed", so nothing visibly happened.
-    Hard guards that force does NOT bypass (the VALID_TRANSITIONS graph, ghost-
-    container protection) still surface per-id in ``failed`` so the UI can show why.
-    """
-    from forven.brain import transition_stage
-
-    # An operator batch may force past the dethrone-approval / WIP / backtest-verification
-    # gates for ARCHIVE / reject / demote / lateral moves — the click is the approval. But a
-    # PROMOTION to a capital stage must STILL pass evaluate_promotion: transition_stage only
-    # runs the gate when force is False (brain.py), so a blanket force=True here would let any
-    # caller bulk-promote unvetted strategies straight to paper/live, bypassing the gate.
-    # Never force a promotion to a capital stage; those go through the gate and surface in
-    # ``failed`` with a blocked_reason if they don't qualify.
-    _CAPITAL_STAGES = {"paper", "paper_trading", "deployed", "live_graduated"}
-    _force = str(body.stage or "").strip().lower() not in _CAPITAL_STAGES
-
-    succeeded: list[str] = []
-    failed: list[dict] = []
-    for sid in body.ids:
-        try:
-            result = transition_stage(
-                strategy_id=sid,
-                target_stage=body.stage,
-                reason=body.reason,
-                actor="ui",
-                force=_force,
-            )
-            # transition_stage never raises for a *blocked* move (WIP cap,
-            # approval-required, gate failure, …); it returns a dict whose
-            # "blocked_reason" key is set. Classify those as failures instead
-            # of silently reporting them as transitioned. A success or a no-op
-            # (already in the target stage / already archived) has no
-            # blocked_reason and counts as succeeded.
-            blocked_reason = (result or {}).get("blocked_reason")
-            if blocked_reason:
-                entry = {"id": sid, "error": str(blocked_reason)}
-                approval_id = (result or {}).get("approval_id")
-                if approval_id is not None:
-                    entry["approval_id"] = approval_id
-                failed.append(entry)
-            else:
-                succeeded.append(sid)
-        except Exception as exc:
-            failed.append({"id": sid, "error": str(exc)})
-
-    # "ok" reflects whether every transition succeeded, not merely that the request ran.
-    return {"ok": not failed, "transitioned": succeeded, "failed": failed}
+def batch_transition_strategies(body: BatchTransitionBody) -> dict:
+    return lifecycle.batch_transition_strategies(body.ids, body.stage, body.reason)
 
 
 @router.post("/api/strategies/{strategy_id}/promote")
@@ -527,32 +356,21 @@ def promote_strategy(strategy_id: str, body: lifecycle.StrategyPromoteBody):
 
 
 class LiveCeilingBody(BaseModel):
-    # None clears the ceiling (the account-wide budget caps still apply).
-    ceiling_usd: float | None = Field(default=None, gt=0)
+    # Only explicit null clears a ceiling. An omitted or misspelled field must
+    # never silently remove an operator's limit.
+    ceiling_usd: LivePositionCap | None
 
 
-@router.put("/api/strategies/{strategy_id}/live-ceiling")
-def update_strategy_live_ceiling(strategy_id: str, body: LiveCeilingBody):
+@router.put("/api/strategies/{strategy_id}/live-ceiling", dependencies=[Depends(check_desk_review)])
+def update_strategy_live_ceiling(strategy_id: str, body: LiveCeilingBody) -> dict[str, object]:
     """GO-LIVE-1: set or clear a strategy's per-asset live notional ceiling.
 
     The ceiling is normally set at the go-live confirmation; this lets the
     operator adjust it afterwards (or add one to a strategy that went live
     before ceilings existed). Enforced per order on every live open path."""
-    from forven.db import get_db
-    from forven.exchange.risk import set_live_notional_ceiling
+    from forven.control_plane.ops import update_strategy_live_ceiling as update_ceiling
 
-    sid = strategy_id.strip()
-    with get_db() as conn:
-        row = conn.execute("SELECT id, symbol FROM strategies WHERE id = ?", (sid,)).fetchone()
-    if not row:
-        raise HTTPException(status_code=404, detail="Strategy not found")
-    try:
-        entry = set_live_notional_ceiling(
-            sid, body.ceiling_usd, asset=row["symbol"], actor="ui",
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return {"ok": True, "strategy_id": sid, "ceiling": entry or None}
+    return update_ceiling(strategy_id, body.ceiling_usd)
 
 @router.patch("/api/lifecycle/strategies/{strategy_id}/params")
 def update_strategy_default_params(strategy_id: str, body: PatchResultParamsBody):
@@ -567,10 +385,12 @@ def update_strategy_default_params(strategy_id: str, body: PatchResultParamsBody
 class ExecutionAcceptBody(BaseModel):
     result_id: str = Field(min_length=1, max_length=200)
     reason: str = Field(min_length=1, max_length=500)
+    review_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
 class ExecutionRestoreBody(BaseModel):
     reason: str = Field(min_length=1, max_length=500)
+    review_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
 @router.get("/api/strategies/{strategy_id}/execution-check")
@@ -592,10 +412,12 @@ def accept_execution_backtest(strategy_id: str, body: ExecutionAcceptBody):
 
     try:
         return execution_check.accept_backtest(
-            strategy_id.strip(), body.result_id.strip(), reason=body.reason, actor="ui",
+            strategy_id.strip(), body.result_id.strip(), reason=body.reason, actor="ui", review_id=body.review_id,
         )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except execution_check.StaleReviewError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -606,9 +428,13 @@ def restore_execution_params(strategy_id: str, body: ExecutionRestoreBody):
     from forven.strategies import execution_check
 
     try:
-        return execution_check.restore_validated_params(strategy_id.strip(), reason=body.reason, actor="ui")
+        return execution_check.restore_validated_params(
+            strategy_id.strip(), reason=body.reason, actor="ui", review_id=body.review_id,
+        )
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except execution_check.StaleReviewError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -652,6 +478,16 @@ def get_backtest_results(
 @router.patch("/api/results/{result_id}/params")
 def patch_result_params(result_id: str, body: PatchResultParamsBody):
     return core.update_backtest_result_params(result_id, body.params)
+
+@router.get("/api/backtest-history")
+def backtest_history(
+    search: str = "", symbol: str = "", kind: str = "",
+    sort: str = "created", direction: str = "desc", offset: int = 0, limit: int = 50,
+) -> dict:
+    from forven.api_domains.backtest_history import history_page
+
+    return history_page(search, symbol, kind, sort, direction, offset, limit)
+
 
 @router.get("/api/results/count")
 def get_backtest_results_count(
@@ -701,11 +537,19 @@ def list_indicators():
 
 
 @router.get("/api/backtests/defaults")
-def get_manual_backtest_defaults() -> dict:
+def get_manual_backtest_defaults(example: bool = False) -> dict:
     """What a manual backtest uses for each setting left blank, and the holdout cutoff."""
     from forven.api_domains.manual_backtest import manual_backtest_defaults
 
-    return manual_backtest_defaults()
+    return manual_backtest_defaults(example=example)
+
+
+@router.post("/api/backtests/example-data")
+def post_backtest_example_data() -> dict:
+    """Install bundled historical candles if the example market is empty."""
+    from forven.api_domains.manual_backtest import install_example_data
+
+    return install_example_data()
 
 
 @router.post("/api/backtests/preview")

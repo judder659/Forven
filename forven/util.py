@@ -6,9 +6,48 @@ import logging
 import math
 import os
 import secrets
+import time
+from pathlib import Path
 from typing import Any
 
+from forven.roster import LEGACY_REVIEW_STAGES
+
 log = logging.getLogger("forven")
+
+
+# Untrusted strategy code runs ONLY inside the out-of-process strategy worker
+# (forven.sandbox.strategy_worker sets FORVEN_IN_STRATEGY_WORKER). That worker must
+# never reach the production database: the confused-deputy modules it can still
+# import (forven.scanner re-exports get_db/kv_get/kv_set; forven.data/data_manager)
+# funnel DB reads, secret decryption (kv_get), trade tampering and settings /
+# kill-switch writes through the guarded SQLite connection factories. Refusing a connection
+# here is the boundary that makes a guard bypass inert (see
+# the 2026-06 strategy-import security audit, R3). The parent process never
+# sets this flag, so the guard is a no-op outside the sandbox.
+_STRATEGY_WORKER_FLAG = "FORVEN_IN_STRATEGY_WORKER"
+
+
+def assert_db_access_allowed() -> None:
+    """Guard every local SQLite store before opening a connection."""
+    if os.environ.get(_STRATEGY_WORKER_FLAG):
+        raise RuntimeError(
+            "database access is disabled inside the strategy sandbox "
+            "(forven.db connection requested from the isolated strategy worker)"
+        )
+
+
+def replace_staged_file(staged: Path, destination: Path) -> None:
+    """Publish a closed temporary file, tolerating brief Windows sharing conflicts."""
+    # Retry only the atomic rename. The caller retains ownership of the
+    # staged file and handles cleanup if the destination stays unavailable.
+    for attempt in range(6):
+        try:
+            staged.replace(destination)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32) or attempt == 5:
+                raise
+            time.sleep(0.01 * 2**attempt)
 
 
 def is_remote() -> bool:
@@ -54,9 +93,14 @@ def normalize_stage(value: str | None) -> str:
     strategy that cannot be fairly tested is archived with an untestable
     status_reason instead (see untestable_status_reason).
     """
+    return requested_stage(value) or "quick_screen"
+
+
+def requested_stage(value: str | None) -> str | None:
+    """Canonical write target. Never reinterpret a typo or retired review as recovery."""
     normalized = str(value or "").strip().lower()
-    if not normalized:
-        return "quick_screen"
+    if not normalized or normalized in LEGACY_REVIEW_STAGES:
+        return None
 
     aliases = {
         # quick_screen aliases
@@ -90,10 +134,6 @@ def normalize_stage(value: str | None) -> str:
         "deployed": "live_graduated",
         "live": "live_graduated",
         "execution": "live_graduated",
-        "review": "live_graduated",
-        "ceo_review": "live_graduated",
-        "ceoreview": "live_graduated",
-        "ceo-review": "live_graduated",
         "promoted": "live_graduated",
         
         # Terminal states
@@ -117,7 +157,7 @@ def normalize_stage(value: str | None) -> str:
         "rejected",
         "backtest_failed",
     }
-    return mapped if mapped in valid else "quick_screen"
+    return mapped if mapped in valid else None
 
 
 UNTESTABLE_PREFIX = "untestable"

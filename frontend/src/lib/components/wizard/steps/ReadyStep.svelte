@@ -13,22 +13,28 @@
 	export let onLaunchRoute: (href: string) => void;
 
 	$: aiReady = connectedProviderIds.length > 0;
-	$: dataReady = datasetCount > 0 || activeDownloadJobs > 0 || starterDataStarted;
+	$: dataReady = datasetCount > 0 && activeDownloadJobs === 0;
 
 	$: connectedNames = connectedProviderIds.map((id) => providerLabel(id)).join(', ');
 
-	const LAUNCH_ACTIONS = [
+	$: LAUNCH_ACTIONS = [
+		{
+			href: '/backtest/new?example=1',
+			title: 'Run a Manual Backtest',
+			badge: 'Start here',
+			description: 'Try a built-in strategy with local or bundled BTC history. No AI provider or exchange account required.',
+		},
+		...(!dataReady ? [{
+			href: activeDownloadJobs || starterDataStarted ? '/data/jobs' : '/data/setup',
+			title: activeDownloadJobs || starterDataStarted ? 'Check download progress' : 'Set up market data',
+			badge: 'More markets',
+			description: 'Choose a market data preset or check your active downloads.',
+		}] : []),
 		{
 			href: '/lab',
 			title: 'Open The Forge',
-			badge: 'Recommended first stop',
-			description: 'Submit a trading idea or let AI agents research, code, and test strategies for you.',
-		},
-		{
-			href: '/backtest/new',
-			title: 'Run a Manual Backtest',
-			badge: 'Quick test',
-			description: 'Pick a built-in strategy and run it against historical candles in seconds.',
+			badge: aiReady ? 'AI research' : 'Browse strategies',
+			description: aiReady ? 'Submit an idea for research.' : 'Explore the pipeline. Connect a provider for AI research.',
 		},
 		{
 			href: '/',
@@ -53,9 +59,9 @@
 			</h3>
 			<p class="text-xs text-sc-ink2 leading-relaxed">
 				{#if aiReady}
-					Everything essential is in place. Your agents will automatically use {connectedNames}, and you’re safely protected from accidental real-money orders.
+					Connected to {connectedNames}. Check market data below before starting a test.
 				{:else}
-					You can browse, backtest built-in strategies, and paper-trade right away. Connect an AI provider whenever you want agents to brainstorm ideas or use the chat assistant.
+					Try the manual backtest below with bundled historical prices. You can connect AI later in Agents → Setup.
 				{/if}
 			</p>
 		</div>
@@ -72,13 +78,14 @@
 					<span class="w-5 h-5 rounded-full bg-emerald-500/15 border border-emerald-500/40 text-emerald-400 flex items-center justify-center text-[11px] flex-shrink-0" aria-hidden="true">✓</span>
 					<div class="min-w-0">
 						<p class="text-[12.5px] font-medium text-sc-ink">Trading mode</p>
-						<p class="text-[11.5px] text-sc-ink3 truncate">
-							{#if hyperliquidConfigured && tradingMode === 'hyperliquid'}
-								Hyperliquid connected ({hyperliquidTestnet ? 'Testnet · play money' : 'Mainnet'})
-							{:else if hyperliquidConfigured}
-								Paper Trading selected (Hyperliquid keys also saved)
+						<p class="text-xs leading-relaxed text-sc-ink2">
+							{#if hyperliquidConfigured}
+								{tradingMode === 'paper' ? 'Paper guide · saved network unchanged' : 'Hyperliquid credentials saved'}
+								<strong class={hyperliquidTestnet ? 'text-emerald-400' : 'text-red-400'}>
+									{hyperliquidTestnet ? 'Testnet · simulated orders' : 'Mainnet · real funds'}
+								</strong>
 							{:else}
-								Paper Trading — simulated $10,000 sandboxes, zero real funds at risk
+								Paper Trading · simulated funds
 							{/if}
 						</p>
 					</div>
@@ -102,11 +109,11 @@
 					{/if}
 					<div class="min-w-0">
 						<p class="text-[12.5px] font-medium text-sc-ink">AI Brain</p>
-						<p class="text-[11.5px] text-sc-ink3 truncate">
+						<p class="text-[11.5px] text-sc-ink3 break-words">
 							{#if aiReady}
 								Connected: {connectedNames}
 							{:else}
-								Not connected yet — needed for AI strategy creation &amp; chat
+								Optional for backtests
 							{/if}
 						</p>
 					</div>
@@ -130,15 +137,15 @@
 					{/if}
 					<div class="min-w-0">
 						<p class="text-[12.5px] font-medium text-sc-ink">Market data</p>
-						<p class="text-[11.5px] text-sc-ink3 truncate">
+						<p class="text-[11.5px] text-sc-ink3 break-words">
 							{#if activeDownloadJobs > 0}
 								Starter download running in background ({activeDownloadJobs} active)
 							{:else if datasetCount > 0}
-								{datasetCount} local price series ready
+								{datasetCount} local price series stored. Check coverage for your test.
 							{:else if starterDataStarted}
 								Starter download queued in background
 							{:else}
-								None downloaded yet — you can fetch free candles anytime on the Data page
+								Bundled example available
 							{/if}
 						</p>
 					</div>
@@ -158,12 +165,12 @@
 		<h3 id="ready-launchpad-heading" class="font-plex-cond text-[11px] font-semibold uppercase tracking-[0.1em] text-sc-ink3">
 			Where would you like to start?
 		</h3>
-		<div class="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+		<div class="grid grid-cols-1 md:grid-cols-2 gap-2.5">
 			{#each LAUNCH_ACTIONS as action (action.href)}
 				<button
 					type="button"
 					disabled={finishing}
-					data-testid="wizard-launch-{action.href === '/' ? 'dashboard' : action.href.slice(1).replace('/', '-')}"
+					data-testid="wizard-launch-{action.href === '/' ? 'dashboard' : action.href.split('?')[0].slice(1).replace('/', '-')}"
 					class="rounded-lg border border-sc-line bg-sc-bg/70 hover:border-sc-ink/50 hover:bg-sc-panel2 p-3.5 text-left transition-all flex flex-col justify-between gap-2 focus:outline-none focus-visible:ring-1 focus-visible:ring-sc-ink3 disabled:opacity-50"
 					on:click={() => onLaunchRoute(action.href)}
 				>

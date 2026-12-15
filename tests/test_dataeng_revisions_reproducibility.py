@@ -183,3 +183,79 @@ def test_reconstruct_as_of_same_instant_tie_picks_oldest_link(lake):
     assert _close_at(reconstruct_as_of(main, SYMBOL, TF, "2026-01-01T12:30:00Z")) == 1.0
     # At/after the instant, the chain has collapsed to the current main value C.
     assert _close_at(reconstruct_as_of(main, SYMBOL, TF, "2026-01-01T13:00:00Z")) == 3.0
+
+
+@pytest.mark.parametrize("configured", [True, False])
+@pytest.mark.parametrize("unreadable", [True, False])
+def test_pinned_backtest_cannot_substitute_scanner_candles(
+    monkeypatch: pytest.MonkeyPatch, configured: bool, unreadable: bool
+) -> None:
+    from forven.strategies import backtest as bt
+
+    pin = TS.isoformat()
+
+    def stored(*args: object, **kwargs: object) -> pd.DataFrame:
+        assert kwargs["as_of"] == pin
+        if unreadable:
+            raise OSError("lake unavailable")
+        return pd.DataFrame()
+
+    def scanner(*args: object, **kwargs: object) -> None:
+        pytest.fail("a pinned backtest reached the live scanner")
+
+    monkeypatch.setattr(bt, "_resolve_point_in_time_as_of", lambda: pin if configured else None)
+    monkeypatch.setattr(bt, "_load_dataset_frame", stored)
+    monkeypatch.setattr(bt, "fetch_candles", scanner)
+    with pytest.raises(d.AsOfReconstructionError, match="BTC 1h.*2026-01-01"):
+        bt.load_backtest_candles("BTC", timeframe=TF, as_of=None if configured else pin, enrich_market_data=False)
+
+
+def test_mixed_fractional_precision_retains_the_correct_revision(lake: object) -> None:
+    main = _frame([_bar(TS, 1.0, 9.0, 0.5, 3.0, 10)])
+    append_revision(SYMBOL, TF, main.assign(close=1.0), "2026-01-01T13:00:00Z")
+    append_revision(SYMBOL, TF, main.assign(close=2.0), "2026-01-01T14:00:00.123456Z")
+    assert _close_at(reconstruct_as_of(main, SYMBOL, TF, "2026-01-01T13:10:00Z")) == 2.0
+
+
+@pytest.mark.parametrize("damaged", ["unreadable", "missing_column", "invalid_clock", "invalid_sequence"])
+def test_restatements_preserve_damaged_revision_log_and_fail_pinned_reads(lake: object, damaged: str) -> None:
+    from forven.dataeng.revisions import _write_parquet_frame, revision_path
+
+    prior = _frame([_bar(TS, 1.0, 9.0, 0.5, 1.0, 10)])
+    main = prior.assign(close=2.0)
+    d.save_parquet(main, SYMBOL, TF)
+    path = revision_path(SYMBOL, TF)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if damaged == "unreadable":
+        path.write_bytes(b"damaged")
+    else:
+        revision = prior.assign(observed_at="2026-01-01T13:00:00Z", seq=1)
+        if damaged == "missing_column":
+            revision = revision.drop(columns="open")
+        elif damaged == "invalid_clock":
+            revision["observed_at"] = "unavailable"
+        else:
+            revision["seq"] = None
+        _write_parquet_frame(path, revision)
+    original = path.read_bytes()
+
+    with pytest.raises(d.AsOfReconstructionError, match="revision log"):
+        reconstruct_as_of(main, SYMBOL, TF, TS)
+    # An ordinary latest save is still allowed, but it must not replace the
+    # only record of earlier evidence with just the most recent restatement.
+    d.save_parquet(main.assign(close=3.0), SYMBOL, TF)
+    assert path.read_bytes() == original
+    assert _close_at(d.load_parquet(SYMBOL, TF)) == 3.0
+    with pytest.raises(d.AsOfReconstructionError, match="revision log"):
+        d.load_parquet(SYMBOL, TF, as_of=TS)
+
+
+def test_revision_log_uses_the_same_dataset_path_rules(lake: object) -> None:
+    from forven.dataeng.revisions import revision_path, revisions_root
+
+    assert revision_path(SYMBOL, TF) == revisions_root() / "BTC-USDT" / "1h.parquet"
+    assert revision_path("BRK.B", TF).parent.name == "BRK.B"
+    with pytest.raises(ValueError, match="invalid dataset timeframe"):
+        revision_path(SYMBOL, "bad/timeframe")
+    with pytest.raises(ValueError, match="invalid dataset symbol"):
+        revision_path(".invalid", TF)

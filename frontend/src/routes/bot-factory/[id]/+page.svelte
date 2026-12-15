@@ -1,4 +1,11 @@
 <script lang="ts">
+	import { disarmBot, startReviewedBot, savedBotIdentity, stopReceipt } from '$lib/api/botExecution';
+	import BotArmReview from '$lib/components/BotArmReview.svelte';
+	import { forvenDashboard } from '$lib/stores/forven';
+	import { exchangeLabel, liveNetwork } from '$lib/utils/liveDashboard';
+	$: network = liveNetwork($forvenDashboard);
+	$: exchange = exchangeLabel(network);
+
 	function ruleSummary(b: { bot_type?: string | null; rule_params?: Record<string, any> | null }): string {
 		const p = b.rule_params || {};
 		if (b.bot_type === 'grid')
@@ -17,23 +24,16 @@
 		getBotTrades,
 		getBotDecisions,
 		getBotVersions,
-		getBotMemory,
 		getBotPositions,
 		getBotStats,
 		diffBotVersions,
-		startBot,
 		stopBot,
 		useDefaultModel,
-		goLiveBot,
-		goPaperBot,
 		closeBotPosition,
-		listWallets,
 		getBotDecision,
 		getBotPerformance,
 		getBotChart,
 		applyRecommendedBotSettings,
-		getBotLiveGate,
-		type BotLiveGate,
 		type BotDecisionDetail,
 		type BotPerformance,
 		type BotChart,
@@ -41,7 +41,6 @@
 		type BotTrade,
 		type BotDecision,
 		type BotConfigVersion,
-		type BotMemoryEntry,
 		type BotPositionsSnapshot,
 		type BotStats,
 		type BotVersionDiff,
@@ -49,6 +48,7 @@
 	import { addToast } from '$lib/stores/processTracker';
 	import EquityChart from '$lib/components/EquityChart.svelte';
 	import CandlestickChart from '$lib/components/CandlestickChart.svelte';
+	import BotMemoryPanel from '$lib/components/BotMemoryPanel.svelte';
 	import BotReplayPanel from '$lib/components/BotReplayPanel.svelte';
 	import { forvenLivePrices } from '$lib/stores/forvenWebSocket';
 	import {
@@ -60,12 +60,19 @@
 	let trades: BotTrade[] = [];
 	let decisions: BotDecision[] = [];
 	let versions: BotConfigVersion[] = [];
-	let memoryEntries: BotMemoryEntry[] = [];
+	let loadId = 0;
+	let mounted = false;
+	let loadedId = '';
+	let chartRequest = 0;
+	let inspectRequest = 0;
+	let confirmStart = '';
+	let operationBusy = false;
 	let positions: BotPositionsSnapshot | null = null;
 	let stats: BotStats | null = null;
 	let loading = true;
 	let error: string | null = null;
 	let confirmStop = false;
+	let stopNotice = '';
 	let activeView: 'performance' | 'replay' | 'activity' | 'positions' | 'trades' | 'versions' | 'memory' = 'performance';
 	let botPerf: BotPerformance | null = null;
 	let chart: BotChart | null = null;
@@ -109,8 +116,29 @@
 
 	$: botId = $page.params.id;
 	$: statusLabel = bot?.runtime_status || bot?.status || 'unknown';
-	$: isRunning = statusLabel === 'running';
+	$: isRunning = statusLabel === 'running' || statusLabel === 'paused' || !!bot?.run_id;
 	$: isLiveMode = bot?.execution_mode === 'live';
+	$: reviewIdentity = bot && JSON.stringify([savedBotIdentity(bot), network, $forvenDashboard?.account?.account_scope]);
+	$: if (confirmStart && confirmStart !== reviewIdentity) confirmStart = '';
+	$: if (mounted && botId !== loadedId) {
+		loadedId = botId ?? '';
+		bot = null;
+		botPerf = null;
+		chart = null;
+		chartPair = null;
+		positions = null;
+		versions = [];
+		activeView = 'performance';
+		closeInspector();
+		compareV1 = compareV2 = null;
+		versionDiff = null;
+		versionDiffError = startError = null;
+		stopNotice = '';
+		confirmStop = confirmGoPaper = goLiveOpen = false;
+		confirmClosePos = null;
+		loading = true;
+		void load();
+	}
 
 	// Live unrealized P&L summed across currently-open positions: WS mark first,
 	// then the snapshot's mark (daemon KV). Positions with no mark at all
@@ -167,6 +195,8 @@
 
 	async function load() {
 		const currentBotId = botId;
+		const request = ++loadId;
+		const current = () => mounted && request === loadId && botId === currentBotId;
 		if (!currentBotId) {
 			error = 'Missing bot id';
 			loading = false;
@@ -174,26 +204,35 @@
 		}
 
 		try {
-			[bot, trades, decisions, versions, memoryEntries, positions, stats] = await Promise.all([
+			const state = await Promise.all([
 				getBot(currentBotId),
 				getBotTrades(currentBotId, 50),
 				getBotDecisions(currentBotId, 100),
 				getBotVersions(currentBotId),
-				getBotMemory(currentBotId, 50).catch(() => []),
 				getBotPositions(currentBotId).catch(() => null),
 				getBotStats(currentBotId).catch(() => null),
 			]);
-			// Cockpit views are extra: the page still works without them.
-			[botPerf, chart] = await Promise.all([
-				getBotPerformance(currentBotId).catch(() => botPerf),
-				getBotChart(currentBotId, chartPair).catch(() => chart),
-			]);
-			if (chart && !chartPair) chartPair = chart.pair;
-			error = null;
-		} catch (e: any) {
-			error = e.message || 'Failed to load bot';
-		} finally {
+			if (!current()) return;
+			if (!state[0] || state[0].id !== currentBotId) throw new Error('The requested bot is unavailable.');
+			[bot, trades, decisions, versions, positions, stats] = state;
 			loading = false;
+			error = null;
+			const chartId = ++chartRequest;
+			// Cockpit views are extra: the page still works without them.
+			const [performance, prices] = await Promise.all([
+				getBotPerformance(currentBotId).catch(() => null),
+				getBotChart(currentBotId, chartPair).catch(() => null),
+			]);
+			if (!current()) return;
+			botPerf = performance;
+			if (chartId === chartRequest) {
+				chart = prices;
+				if (chart && !chartPair) chartPair = chart.pair;
+			}
+		} catch (e: any) {
+			if (current()) error = e.message || 'Failed to load bot';
+		} finally {
+			if (current()) loading = false;
 		}
 	}
 
@@ -203,22 +242,33 @@
 	let fixingModel = false;
 
 	async function handleStart() {
-		if (!botId) return;
+		if (!bot || bot.id !== botId || isRunning || operationBusy || modeBusy || goLiveOpen) return;
+		if (isLiveMode && (!reviewIdentity || confirmStart !== reviewIdentity)) return;
+		const review = reviewIdentity;
+		const target = botId;
 		startError = null;
+		operationBusy = true;
 		try {
-			await startBot(botId);
+			await startReviewedBot(bot, () => mounted && botId === target && reviewIdentity === review
+				&& (!isLiveMode || confirmStart === review),
+				isLiveMode ? { network, account: $forvenDashboard?.account?.account_scope } : undefined);
 			addToast('Bot started', 'success');
 			await load();
-		} catch (e: any) {
-			startError = e.message || 'Start failed';
+		} catch (e) {
+			if (target === botId) startError = e instanceof Error ? e.message : 'Could not start the bot.';
+		} finally {
+			operationBusy = false;
+			confirmStart = '';
 		}
 	}
 
 	async function handleUseDefaultModel() {
-		if (!botId) return;
+		if (!botId || bot?.id !== botId || isLiveMode || fixingModel) return;
 		fixingModel = true;
 		try {
-			bot = await useDefaultModel(botId);
+			const updated = await useDefaultModel(botId);
+			if (updated.id !== botId) return;
+			bot = updated;
 			startError = null;
 			addToast(`Model switched to ${bot.model}`, 'success');
 		} catch (e: any) {
@@ -230,9 +280,13 @@
 
 	async function selectChartPair(pair: string) {
 		if (!botId) return;
+		const request = ++chartRequest;
+		const id = botId;
 		chartPair = pair;
+		chart = null;
 		try {
-			chart = await getBotChart(botId, pair);
+			const prices = await getBotChart(id, pair);
+			if (id === botId && request === chartRequest) chart = prices;
 		} catch (e: any) {
 			addToast(`Couldn't load the ${pair} chart: ${e.message}`, 'error');
 		}
@@ -240,29 +294,34 @@
 
 	async function openInspector(decisionId: number) {
 		if (!botId) return;
+		const request = ++inspectRequest;
 		inspectLoading = true;
 		inspectError = null;
 		inspecting = null;
 		try {
-			inspecting = await getBotDecision(botId, decisionId);
+			const details = await getBotDecision(botId, decisionId);
+			if (request === inspectRequest) inspecting = details;
 		} catch (e: any) {
-			inspectError = e.message || 'Could not load this decision';
+			if (request === inspectRequest) inspectError = e.message || 'Could not load this decision';
 		} finally {
-			inspectLoading = false;
+			if (request === inspectRequest) inspectLoading = false;
 		}
 	}
 
 	function closeInspector() {
+		inspectRequest++;
 		inspecting = null;
 		inspectError = null;
 		inspectLoading = false;
 	}
 
 	async function handleApplyRecommended() {
-		if (!botId) return;
+		if (!botId || bot?.id !== botId || isLiveMode || applyingRecommended) return;
 		applyingRecommended = true;
 		try {
-			bot = await applyRecommendedBotSettings(botId);
+			const updated = await applyRecommendedBotSettings(botId);
+			if (updated.id !== botId) return;
+			bot = updated;
 			addToast('Bot now decides once per new candle', 'success');
 		} catch (e: any) {
 			addToast(`Change failed: ${e.message}`, 'error');
@@ -305,97 +364,53 @@
 	}
 
 	async function handleStop() {
+		if (!botId || !confirmStop || bot?.id !== botId || operationBusy) return;
+		operationBusy = true;
 		confirmStop = false;
-		if (!botId) return;
 		try {
-			const res = await stopBot(botId);
-			const flattened = res.flattened ?? [];
-			const closed = flattened.filter((f) => f.state === 'closed').length;
-			const pending = flattened.filter((f) => f.state === 'pending').length;
-			const failed = flattened.filter((f) => f.state === 'failed').length;
-			if (failed > 0) {
-				addToast(`Bot stopped — ${failed} live close(s) FAILED, check positions`, 'error', undefined, 12_000);
-			} else if (closed || pending) {
-				const parts = [];
-				if (closed) parts.push(`${closed} position(s) closed`);
-				if (pending) parts.push(`${pending} pending exchange reconcile`);
-				addToast(`Bot stopped — ${parts.join(', ')}`, 'success', undefined, 8000);
-			} else {
-				addToast('Bot stopped', 'success');
-			}
+			const target = botId;
+			const live = isLiveMode;
+			const receipt = stopReceipt(await stopBot(target), live);
+			if (!mounted || target !== botId) return;
+			stopNotice = receipt.tone === 'success' ? '' : receipt.message;
+			addToast(receipt.message, receipt.tone, undefined, 12000);
 			await load();
 		} catch (e: any) {
 			addToast(`Stop failed: ${e.message}`, 'error');
+		} finally {
+			operationBusy = false;
 		}
 	}
 
 	// ── Execution mode (paper / live) ────────────────────────────────
 	let goLiveOpen = false;
-	let goLiveConfirm = '';
-	let goLiveCeiling: number | null = null;
-	let goLiveWallet: string = ''; // '' = master / direction books (shared)
-	let walletOptions: string[] = [];
-	let walletOptionsLoading = false;
-	let walletOptionsError: string | null = null;
 	let confirmGoPaper = false;
 	let modeBusy = false;
-	let liveGate: BotLiveGate | null = null;
 
-	async function openGoLiveDrawer() {
-		goLiveOpen = !goLiveOpen;
-		if (!goLiveOpen) return;
-		liveGate = null;
-		if (botId) getBotLiveGate(botId).then((g) => (liveGate = g)).catch(() => (liveGate = null));
-		walletOptionsLoading = true;
-		walletOptionsError = null;
-		try {
-			// light=true: labels only, no exchange round-trips — the select must
-			// populate instantly and never hang on a slow balance read.
-			const snapshot = await listWallets(true);
-			walletOptions = snapshot.registered.map((w) => w.label);
-			// Preselect the bot's previously armed wallet if it still exists.
-			const prev = bot?.live_wallet ?? '';
-			goLiveWallet = prev && walletOptions.includes(prev) ? prev : '';
-		} catch (e: any) {
-			walletOptions = [];
-			walletOptionsError = String(e.message || e);
-		} finally {
-			walletOptionsLoading = false;
-		}
-	}
+	$: if (isRunning || isLiveMode || bot?.bot_type !== 'ai') goLiveOpen = false;
+	$: if (isRunning || !isLiveMode) confirmGoPaper = false;
+	$: if (!isRunning) confirmStop = false;
 
-	async function handleGoLive() {
-		if (!botId || modeBusy) return;
-		modeBusy = true;
-		try {
-			bot = await goLiveBot(
-				botId,
-				goLiveConfirm.trim(),
-				goLiveCeiling ?? 0,
-				goLiveWallet || null
-			);
-			addToast('Bot armed for LIVE execution', 'success');
-			goLiveOpen = false;
-			goLiveConfirm = '';
-			goLiveCeiling = null;
-			await load();
-		} catch (e: any) {
-			addToast(`Go live failed: ${e.message}`, 'error');
-		} finally {
-			modeBusy = false;
-		}
+	function armed(updated: BotConfig) {
+		if (updated.id !== botId) return;
+		goLiveOpen = false;
+		bot = updated;
+		addToast('Bot armed · ' + exchange, 'success');
+		void load();
 	}
 
 	async function handleGoPaper() {
-		if (!botId || modeBusy) return;
+		if (!botId || bot?.id !== botId || !confirmGoPaper || !isLiveMode || modeBusy) return;
 		confirmGoPaper = false;
 		modeBusy = true;
 		try {
-			bot = await goPaperBot(botId);
+			const saved = await disarmBot(botId);
+			if (saved.id !== botId) return;
+			bot = saved;
 			addToast('Bot returned to paper mode', 'success');
 			await load();
-		} catch (e: any) {
-			addToast(`Go paper failed: ${e.message}`, 'error');
+		} catch (e) {
+			addToast(e instanceof Error ? e.message : 'Could not verify paper mode.', 'error');
 		} finally {
 			modeBusy = false;
 		}
@@ -406,13 +421,16 @@
 	let closeBusy = new Set<string>();
 
 	async function handleClosePosition(tradeId: string) {
-		if (!botId || closeBusy.has(tradeId)) return;
+		if (!botId || bot?.id !== botId || closeBusy.has(tradeId) || confirmClosePos !== tradeId
+			|| !positions?.open_positions.some(p => p.trade_id === tradeId)) return;
 		confirmClosePos = null;
 		closeBusy = new Set(closeBusy).add(tradeId);
 		try {
 			const result = await closeBotPosition(botId, tradeId);
-			if (result.status === 'pending') {
-				addToast('Close order sent — awaiting exchange reconcile', 'info');
+			if (result.trade_id !== tradeId || !['closed', 'pending'].includes(result.status)) {
+				addToast('The close is unverified. Check Positions before retrying.', 'warning');
+			} else if (result.status === 'pending') {
+				addToast('Close order sent. Awaiting exchange confirmation.', 'info');
 			} else {
 				const pnl = result.net_pnl;
 				addToast(
@@ -538,6 +556,7 @@
 	async function runVersionDiff() {
 		const id = botId;
 		if (!id || compareV1 == null || compareV2 == null) return;
+		const v1 = compareV1, v2 = compareV2;
 		diffLoading = true;
 		versionDiff = null;
 		versionDiffError = null;
@@ -545,6 +564,7 @@
 			const result = (await diffBotVersions(id, compareV1, compareV2)) as
 				| BotVersionDiff
 				| VersionDiffError;
+			if (id !== botId || v1 !== compareV1 || v2 !== compareV2) return;
 			if (isDiffError(result)) {
 				const avail = result.available?.length ? ` Available: ${result.available.join(', ')}.` : '';
 				versionDiffError = `${result.error}.${avail}`;
@@ -552,7 +572,7 @@
 				versionDiff = result;
 			}
 		} catch (e: any) {
-			versionDiffError = e?.message || 'Failed to compare versions';
+			if (id === botId) versionDiffError = e?.message || 'Failed to compare versions';
 		} finally {
 			diffLoading = false;
 		}
@@ -567,10 +587,11 @@
 	}
 
 	onMount(() => {
-		load();
+		mounted = true;
 		// WS-driven refresh with polling only as an offline fallback; live marks
 		// stream reactively from forvenLivePrices (no per-page price sockets).
 		realtime = createRealtimeRefresh(load, {
+			seeded: true,
 			fallbackMs: 15_000,
 			wsDebounceMs: 1000,
 			wsEvents: ['trade', 'kill_switch_activated', 'kill_switch_cleared', 'risk_alert'],
@@ -579,6 +600,9 @@
 	});
 
 	onDestroy(() => {
+		mounted = false;
+		loadId++;
+		inspectRequest++;
 		realtime?.stop();
 	});
 </script>
@@ -591,17 +615,17 @@
 	{#if loading}
 		<div class="py-20 text-center font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Loading…</div>
 	{:else if error || !bot}
-		<div class="py-20 text-center text-sm text-red-400">{error || 'Bot not found'}</div>
+		<div class="py-20 text-center text-sm text-red-400">{error || 'Bot not found'} <button class="underline" on:click={load}>Retry</button><a href="/bot-factory" class="block mt-3 text-sc-ink underline">Back to bots</a></div>
 	{:else}
 		<!-- Header -->
 		<div class="mb-6 border-b border-sc-line pb-4">
 			<button on:click={() => goto('/bot-factory')} class="mb-1 text-[11px] text-sc-ink3 hover:text-sc-ink">&larr; Bot Factory</button>
-			<div class="flex items-start justify-between">
+			<div class="flex flex-wrap items-start justify-between gap-3 [overflow-wrap:anywhere]">
 				<div>
-					<div class="flex items-center gap-2.5">
+					<div class="flex flex-wrap items-center gap-2.5">
 						<h1 class="text-[22px] font-semibold tracking-[-0.01em] text-sc-ink">{bot.name}</h1>
 						{#if isLiveMode}
-							<span class="border border-red-900 bg-red-500/10 px-2 py-0.5 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-red-400">Live</span>
+							<span class="border border-red-900 bg-red-500/10 px-2 py-0.5 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-red-400">{exchange}</span>
 							{#if bot.live_wallet}
 								<span class="border border-sc-line2 px-2 py-0.5 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink2" title="All live orders route to this isolated sub-account">⌂ {bot.live_wallet}</span>
 							{/if}
@@ -612,7 +636,7 @@
 							{/if}
 						{/if}
 					</div>
-					<div class="mt-1.5 flex items-center gap-3 text-xs text-sc-ink3">
+					<div class="mt-1.5 flex flex-wrap items-center gap-3 text-xs text-sc-ink3">
 						{#if bot.bot_type && bot.bot_type !== 'ai'}
 							<span>{ruleSummary(bot)}</span>
 						{:else}
@@ -634,10 +658,10 @@
 						{/if}
 					</div>
 				</div>
-				<div class="flex gap-2">
+				<div class="flex flex-wrap gap-2">
 					{#if isRunning}
 						{#if confirmStop}
-							<button on:click={handleStop} class="terminal-button-danger text-[12px]">
+							<button on:click={handleStop} disabled={operationBusy} class="terminal-button-danger text-[12px]">
 								{isLiveMode && liveOpenCount > 0 ? `Confirm Stop + Close ${liveOpenCount}` : 'Confirm Stop'}
 							</button>
 							<button on:click={() => (confirmStop = false)} class="terminal-button text-[12px]">Cancel</button>
@@ -645,16 +669,25 @@
 							<button on:click={() => (confirmStop = true)} class="terminal-button-danger text-[12px]">Stop</button>
 						{/if}
 					{:else}
-						<button on:click={handleStart} class="terminal-button text-[12px] hover:border-emerald-500 hover:bg-emerald-500 hover:text-black">Start</button>
+						{#if isLiveMode}
+							{#if confirmStart}
+								<button disabled={operationBusy || !network} on:click={handleStart} class="terminal-button-danger text-[12px]">Confirm start</button>
+								<button disabled={operationBusy} on:click={() => confirmStart = ''} class="terminal-button text-[12px]">Cancel</button>
+							{:else}
+								<button disabled={modeBusy || operationBusy || !network || confirmGoPaper || bot.bot_type !== 'ai'} on:click={() => confirmStart = reviewIdentity ?? ''} class="terminal-button-danger text-[12px]">Start {network === 'testnet' ? 'Testnet' : 'Live'}…</button>
+							{/if}
+						{:else}
+							<button on:click={handleStart} disabled={goLiveOpen || modeBusy || operationBusy} class="terminal-button text-[12px]">Start paper</button>
+						{/if}
 						{#if isLiveMode}
 							{#if confirmGoPaper}
 								<button on:click={handleGoPaper} disabled={modeBusy} class="terminal-button-primary text-[12px]">Confirm Paper</button>
 								<button on:click={() => (confirmGoPaper = false)} class="terminal-button text-[12px]">Cancel</button>
 							{:else}
-								<button on:click={() => (confirmGoPaper = true)} disabled={modeBusy} class="terminal-button text-[12px]">Go Paper</button>
+								<button on:click={() => (confirmGoPaper = true)} disabled={modeBusy || operationBusy || !!confirmStart} class="terminal-button text-[12px]">Go Paper</button>
 							{/if}
-						{:else}
-							<button on:click={openGoLiveDrawer} disabled={modeBusy} class="terminal-button-danger text-[12px]">Go Live…</button>
+						{:else if bot.bot_type === 'ai'}
+							<button on:click={() => goLiveOpen = !goLiveOpen} disabled={modeBusy || operationBusy} class="terminal-button-danger text-[12px]">{goLiveOpen ? 'Cancel review' : 'Review live checks'}</button>
 						{/if}
 					{/if}
 					<button on:click={() => goto(`/bot-factory/editor?id=${bot?.id ?? ''}`)} class="terminal-button text-[12px]">Edit</button>
@@ -662,10 +695,15 @@
 			</div>
 		</div>
 
+		{#if isLiveMode && confirmStart}
+			<p role="alert" class="mb-4 text-[13px] text-red-400">Starting {bot.name} allows orders on {exchange} using {bot.live_wallet ?? 'the shared wallet'}. Verify the account and limits before confirming.</p>
+		{:else if isLiveMode && !network}
+			<p role="alert" class="mb-4 text-[13px] text-amber-400">Check the exchange network in Settings before starting this bot.</p>
+		{/if}
 		{#if startError || (bot.model_check && !bot.model_check.ok && !isRunning)}
 			<div class="mb-6 flex flex-wrap items-center justify-between gap-3 border border-red-900 bg-red-500/5 px-4 py-3 text-xs text-red-400">
-				<span>{startError ?? `${bot.model_check?.reason} Start will refuse it until you pick another model.`}</span>
-				{#if bot.model_check && !bot.model_check.ok && bot.model_check.default_model}
+				<span>{startError ?? `${bot.model_check?.reason} Review this bot’s settings before starting.`}</span>
+				{#if !isLiveMode && bot.model_check && !bot.model_check.ok && bot.model_check.default_model}
 					<button on:click={handleUseDefaultModel} disabled={fixingModel} class="terminal-button text-[12px]">
 						{fixingModel ? 'Switching…' : `Use ${bot.model_check.default_model}`}
 					</button>
@@ -673,11 +711,11 @@
 			</div>
 		{/if}
 
-		{#if (bot.bot_type ?? 'ai') === 'ai' && bot.decision_cadence !== 'candle_close'}
+		{#if !isLiveMode && (bot.bot_type ?? 'ai') === 'ai' && bot.decision_cadence !== 'candle_close'}
 			<div class="mb-6 flex flex-wrap items-center justify-between gap-3 border border-sc-line bg-sc-panel px-4 py-3 text-xs text-sc-ink2">
 				<span>
 					This bot asks its model every {bot.cooldown_seconds}s, but its {bot.timeframe ?? '1h'} candles only change once per candle.
-					Deciding once per candle uses far fewer AI calls; stops, targets and drawdown are still checked every minute.
+					Deciding once per candle uses fewer AI calls. Stops, targets and drawdown checks stay active.
 					{#if isRunning}A bot started before this update needs a restart to pick it up.{/if}
 				</span>
 				<button on:click={handleApplyRecommended} disabled={applyingRecommended} class="terminal-button text-[12px]">
@@ -686,101 +724,24 @@
 			</div>
 		{/if}
 
-		{#if confirmStop && isLiveMode && liveOpenCount > 0}
+		{#if stopNotice}
+			<p role="alert" class="mb-4 text-sm text-amber-400">{stopNotice} <button class="underline" on:click={() => stopNotice = ''}>Dismiss</button></p>
+		{/if}
+		{#if confirmStop && isLiveMode && !positions}
+			<p role="alert" class="mb-4 text-sm text-amber-400">Position count unavailable. Stopping also requests reduce-only closes for open exchange positions. Verify the fills afterward.</p>
+		{:else if confirmStop && isLiveMode && liveOpenCount > 0}
 			<div class="mb-6 border border-red-900 bg-red-500/5 px-4 py-3 text-xs text-red-400">
-				Stopping will close {liveOpenCount} open live position{liveOpenCount === 1 ? '' : 's'} on Hyperliquid
-				({bot.live_wallet || 'master'}) with reduce-only market order{liveOpenCount === 1 ? '' : 's'}. This is real and irreversible — confirm to proceed.
+				Stopping requests closure of {liveOpenCount} open live position{liveOpenCount === 1 ? '' : 's'} on Hyperliquid
+				({bot.live_wallet || 'master'}) with reduce-only market order{liveOpenCount === 1 ? '' : 's'}. {exchange}. Closing cannot be undone.
 			</div>
 		{/if}
 
-		{#if goLiveOpen && !isRunning && !isLiveMode}
-			<div class="mb-6 border border-red-900 bg-red-500/5 p-4">
-				<h3 class="text-[13px] font-semibold text-red-400">Arm live execution</h3>
-				<p class="mt-2 text-xs leading-relaxed text-sc-ink2">
-					This bot will place <span class="font-bold text-red-400">real Hyperliquid orders</span> sized off its
-					allocated capital, admission-checked against the account's live risk budget (portfolio caps, correlation
-					gate, liquidity guard, kill switch) on every open. Every live order carries a protective stop from the bot's
-					stop-loss setting{bot.stop_loss_pct == null ? ' — set stop_loss_pct in the editor first' : ` (${bot.stop_loss_pct}%)`}.
-				</p>
-				<div class="mt-3 rounded border border-sc-line bg-sc-panel p-3">
-					<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">
-						Live gate {liveGate ? (liveGate.passed ? '· passed' : '· not passed yet') : '· checking…'}
-					</div>
-					{#if liveGate}
-						<ul class="mt-1.5 space-y-1 text-[12px]">
-							{#each liveGate.checks as c}
-								<li class="flex gap-2">
-									<span class={c.ok ? 'text-emerald-400' : 'text-red-400'}>{c.ok ? '✓' : '✗'}</span>
-									<span class="text-sc-ink">{c.label}</span>
-									<span class="text-sc-ink3">{c.detail}</span>
-								</li>
-							{/each}
-						</ul>
-					{/if}
-				</div>
-				<div class="mt-4 flex flex-wrap items-end gap-3">
-					<div class="flex flex-col gap-1">
-						<label for="go-live-wallet" class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">
-							Wallet{#if walletOptionsLoading}<span class="ml-1 normal-case text-sc-ink3">(loading…)</span>{/if}
-						</label>
-						<select id="go-live-wallet" bind:value={goLiveWallet} disabled={walletOptionsLoading} class="terminal-select w-52">
-							<option value="">Master / shared (default)</option>
-							{#each walletOptions as label}
-								<option value={label}>{label} (isolated sub-account)</option>
-							{/each}
-						</select>
-						{#if walletOptionsError}
-							<span class="text-[10px] text-red-400">Wallet list failed: {walletOptionsError}</span>
-						{/if}
-					</div>
-					<div class="flex flex-col gap-1">
-						<label for="go-live-ceiling" class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Per-order notional ceiling (USD)</label>
-						<input
-							id="go-live-ceiling"
-							type="number"
-							min="1"
-							bind:value={goLiveCeiling}
-							placeholder="e.g. 250"
-							class="terminal-input w-44 focus:border-red-500"
-						/>
-					</div>
-					<div class="flex flex-col gap-1">
-						<label for="go-live-confirm" class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Type <span class="font-bold text-red-400">GO LIVE</span> to confirm</label>
-						<input
-							id="go-live-confirm"
-							type="text"
-							bind:value={goLiveConfirm}
-							placeholder="GO LIVE"
-							class="terminal-input w-44 focus:border-red-500"
-						/>
-					</div>
-					<button
-						on:click={handleGoLive}
-						disabled={modeBusy || !liveGate?.passed || goLiveConfirm.trim().toUpperCase() !== 'GO LIVE' || !goLiveCeiling || goLiveCeiling <= 0 || bot.stop_loss_pct == null}
-						class="terminal-button-danger text-[12px]"
-					>
-						{modeBusy ? 'Arming…' : 'Arm Live'}
-					</button>
-					<button on:click={() => (goLiveOpen = false)} class="terminal-button text-[12px]">Cancel</button>
-				</div>
-				{#if bot.stop_loss_pct == null}
-					<p class="mt-2 text-[11px] text-yellow-500">Live mode requires a stop-loss % — set it in the editor before arming.</p>
-				{/if}
-				{#if goLiveWallet}
-					<p class="mt-2 text-[11px] text-sc-ink2">
-						All live orders route to the <span class="font-bold text-sc-ink">{goLiveWallet}</span> sub-account —
-						sized and budgeted against ITS balance only, fully isolated from the pipeline's wallet.
-					</p>
-				{:else if walletOptions.length === 0}
-					<p class="mt-2 text-[11px] text-sc-ink3">
-						No named wallets registered — create one in
-						<a href="/settings#hyperliquid" class="text-sc-ink2 underline hover:text-sc-ink">Settings › HyperLiquid</a>
-						to isolate this bot's capital from the pipeline.
-					</p>
-				{/if}
+		{#if goLiveOpen && !isRunning && !isLiveMode && bot.bot_type === 'ai'}
+			<div class="mb-6">
+				<BotArmReview {bot} bind:busy={modeBusy} current={() => mounted && goLiveOpen && bot?.id === botId}
+					cancel={() => goLiveOpen = false} {armed} />
 			</div>
 		{/if}
-
 		{#if bot.error_message && !isRunning}
 			<div class="mb-4 border border-red-900 bg-red-500/5 p-3 text-xs text-red-400">
 				{bot.error_message}
@@ -865,7 +826,7 @@
 		{/if}
 
 		<!-- View tabs -->
-		<div class="mb-0 flex gap-0 border-b border-sc-line">
+		<div class="mb-0 flex flex-wrap gap-0 border-b border-sc-line">
 			{#each [['performance', 'Performance'], ['replay', 'Replay'], ['activity', 'Activity'], ['positions', 'Positions'], ['trades', 'Trades'], ['memory', 'Memory'], ['versions', 'Versions']] as [key, label]}
 				<button
 					on:click={() => (activeView = key as typeof activeView)}
@@ -881,7 +842,7 @@
 		<div class="rounded-md border border-t-0 border-sc-line bg-sc-panel">
 			{#if activeView === 'performance'}
 				{#if !botPerf}
-					<div class="p-8 text-center text-sm text-sc-ink3">Performance is not available right now.</div>
+					<div class="p-8 text-center text-sm text-sc-ink3">Performance is unavailable. <button class="underline" on:click={load}>Retry</button></div>
 				{:else}
 					{@const ps = botPerf.summary}
 					{@const benchCoin = ps.benchmark_symbol.split('/')[0]}
@@ -956,7 +917,7 @@
 					</div>
 				{/if}
 			{:else if activeView === 'replay'}
-				<BotReplayPanel {bot} />
+				{#key bot.id}<BotReplayPanel {bot} />{/key}
 			{:else if activeView === 'activity'}
 				{#if decisions.length === 0}
 					<div class="p-8 text-center text-sm text-sc-ink3">
@@ -1005,7 +966,9 @@
 					</div>
 				{/if}
 			{:else if activeView === 'positions'}
-				{#if !positions || positions.open_positions.length === 0}
+				{#if !positions}
+					<div role="alert" class="p-4 text-sm text-amber-400">Positions could not be verified. <button class="underline" on:click={load}>Retry</button></div>
+				{:else if positions.open_positions.length === 0}
 					<div class="p-8 text-center text-sm text-sc-ink3">
 						No open positions. {isRunning ? 'The bot will open positions when it finds a setup.' : 'Start the bot to begin trading.'}
 					</div>
@@ -1069,7 +1032,7 @@
 										<td class="px-4 py-3 text-sc-ink">{pos.ticker}</td>
 										<td class="px-4 py-3">
 											{#if pos.execution_type === 'live'}
-												<span class="border border-red-900 bg-red-500/10 px-1.5 py-px font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-red-400">Live</span>
+												<span class="border border-red-900 bg-red-500/10 px-1.5 py-px font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-red-400">{exchange}</span>
 											{:else}
 												<span class="border border-sc-line2 px-1.5 py-px font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink2">Paper</span>
 											{/if}
@@ -1229,47 +1192,7 @@
 					</div>
 				{/if}
 			{:else if activeView === 'memory'}
-				{#if memoryEntries.length === 0}
-					<div class="p-8 text-center text-sm text-sc-ink3">
-						No memories yet. {isRunning ? "The bot will store observations and trade outcomes as it runs." : 'Start the bot to begin building memory.'}
-					</div>
-				{:else}
-					<div class="divide-y divide-sc-line">
-						{#each memoryEntries as entry}
-							{@const meta = entry.metadata || {}}
-							{@const entryType = (meta.type as string) || 'memory'}
-							<div class="p-4">
-								<div class="flex items-center justify-between">
-									<div class="flex items-center gap-2">
-										<span
-											class="px-1.5 py-px font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em]
-												{entryType === 'trade_outcome' && meta.outcome === 'win' ? 'border border-emerald-900 bg-emerald-500/10 text-emerald-400' : ''}
-												{entryType === 'trade_outcome' && meta.outcome === 'loss' ? 'border border-red-900 bg-red-500/10 text-red-400' : ''}
-												{entryType === 'trade_outcome' && meta.outcome === 'flat' ? 'border border-sc-line2 text-sc-ink2' : ''}
-												{entryType === 'trade_entry' ? 'border border-sc-line2 text-sc-ink2' : ''}
-												{entryType === 'observation' ? 'border border-yellow-900 bg-yellow-500/10 text-yellow-400' : ''}
-												{entryType === 'trade_exit' ? 'border border-sc-line2 text-sc-ink2' : ''}
-												{entryType === 'memory' ? 'border border-sc-line2 text-sc-ink2' : ''}"
-										>{entryType.replace('_', ' ')}</span>
-										{#if meta.ticker}
-											<span class="text-xs text-sc-ink2">{meta.ticker}</span>
-										{/if}
-										{#if entryType === 'trade_outcome' && typeof meta.pnl === 'number'}
-											<span class="text-xs font-medium {meta.pnl >= 0 ? 'text-emerald-400' : 'text-red-400'}">
-												{meta.pnl >= 0 ? '+' : ''}${meta.pnl.toFixed(2)}
-												{#if typeof meta.pnl_pct === 'number'}
-													({meta.pnl_pct >= 0 ? '+' : ''}{meta.pnl_pct.toFixed(2)}%)
-												{/if}
-											</span>
-										{/if}
-									</div>
-									<span class="text-xs text-sc-ink3">{formatTime((meta.timestamp as string) || null)}</span>
-								</div>
-								<p class="mt-2 text-sm text-sc-ink2 leading-relaxed">{entry.text}</p>
-							</div>
-						{/each}
-					</div>
-				{/if}
+				{#key bot.id}<BotMemoryPanel botId={bot.id} />{/key}
 			{:else if activeView === 'versions'}
 				{#if versions.length === 0}
 					<div class="p-8 text-center text-sm text-sc-ink3">No config changes recorded yet.</div>
@@ -1284,7 +1207,7 @@
 									<label for="diff-v1" class="text-xs text-sc-ink3">From version</label>
 									<select
 										id="diff-v1"
-										bind:value={compareV1}
+										bind:value={compareV1} on:change={() => { versionDiff = null; versionDiffError = null; }}
 										class="rounded-md border border-sc-line2 bg-sc-bg px-3 py-1.5 text-sm text-sc-ink focus:border-sc-ink focus:outline-none"
 									>
 										{#each versions as v}
@@ -1297,7 +1220,7 @@
 									<label for="diff-v2" class="text-xs text-sc-ink3">To version</label>
 									<select
 										id="diff-v2"
-										bind:value={compareV2}
+										bind:value={compareV2} on:change={() => { versionDiff = null; versionDiffError = null; }}
 										class="rounded-md border border-sc-line2 bg-sc-bg px-3 py-1.5 text-sm text-sc-ink focus:border-sc-ink focus:outline-none"
 									>
 										{#each versions as v}

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mount, unmount } from 'svelte';
+import { mount, tick, unmount } from 'svelte';
 
 const appStoreMocks = vi.hoisted(() => ({
 	page: {
@@ -66,5 +66,21 @@ describe('Sidebar navigation', () => {
 		expect(dataIndex).toBeGreaterThanOrEqual(0);
 		expect(creatorIndex).toBe(dataIndex + 1);
 		expect(links).not.toContain('Crucibles');
+	});
+
+	it('finds secondary pages by task and clears the filter with Escape', async () => {
+		app = mount(Sidebar, { target });
+		const search = target.querySelector('input[type="search"]') as HTMLInputElement;
+		expect(target.querySelector('[aria-current="page"]')?.getAttribute('href')).toBe('/data');
+		expect(target.querySelector('a[href="/lab/backtests"]')).toBeTruthy();
+		expect(target.querySelector('a[href="/propr"]')).toBeNull();
+		search.value = 'code REVIEW';
+		search.dispatchEvent(new Event('input'));
+		await tick();
+		expect(target.querySelector('a[href="/pipeline?tab=code-review"]')).toBeTruthy();
+		search.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape'}));
+		await tick();
+		expect(search.value).toBe('');
+		expect(target.querySelector('a[href="/pipeline?tab=code-review"]')).toBeNull();
 	});
 });

@@ -25,7 +25,7 @@
 
 <section class="terminal-card" id={id ? `group-${id}` : undefined} data-testid={id ? `group-${id}` : undefined}>
   <header class="flex flex-wrap items-center justify-between gap-2 border-b border-sc-line px-4 py-2">
-    <h2 class="flex items-center gap-2 text-[14px] font-semibold text-sc-ink2">
+    <h2 tabindex="-1" class="flex items-center gap-2 text-[14px] font-semibold text-sc-ink2">
       {#if collapsed}
         <button
           type="button"

@@ -189,6 +189,20 @@ class KernelResult:
     exit_signals: dict[str, list[str]] = field(default_factory=dict)
 
 
+def funding_window(rates: np.ndarray, entry_bar: int, exit_idx: int) -> tuple[float, bool]:
+    """Sum observed rates in [entry_bar, exit_idx) and report full coverage."""
+    if entry_bar == exit_idx:
+        return 0.0, True
+    if exit_idx < entry_bar:
+        return 0.0, False
+    # Clip only for reading. Comparing against the requested span keeps
+    # missing first/last bars distinct from an actual zero-duration hold.
+    window = rates[max(0, entry_bar):max(0, exit_idx)]
+    valid = np.isfinite(window)
+    complete = len(window) == exit_idx - entry_bar and bool(valid.all())
+    return float(np.sum(window, where=valid)), complete
+
+
 def _accrue_funding_gross(
     funding: "FundingContext | None",
     direction: str,
@@ -210,17 +224,7 @@ def _accrue_funding_gross(
     """
     if funding is None:
         return None, True
-    rates = funding.rates
-    n = len(rates)
-    lo = max(int(entry_bar), 0)
-    hi = min(int(exit_idx), n)
-    if hi <= lo:
-        # Zero-bar hold accrues no funding — trivially complete (mirrors the
-        # bars_held<=0 branch in _apply_funding_to_trades).
-        return 0.0, True
-    window = rates[lo:hi]
-    complete = not bool(np.isnan(window).any())
-    funding_sum = float(np.nansum(window))
+    funding_sum, complete = funding_window(funding.rates, int(entry_bar), int(exit_idx))
     sign = _trade_direction_sign(direction)
     funding_gross = -sign * funding_sum * funding.hours_per_bar * max(float(leverage), 0.0)
     return funding_gross, complete

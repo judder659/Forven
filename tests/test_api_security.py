@@ -47,6 +47,109 @@ def test_api_key_middleware_exempts_health(monkeypatch):
     assert response.json() == {"status": "ok"}
 
 
+@pytest.mark.parametrize("path", [
+    "/api/health/status", "/api/health/alerts", "/api/healthy", "/api/shutdown/status", "/api/webhooks/new",
+])
+def test_only_public_liveness_and_signed_webhooks_are_exempt(
+    path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FORVEN_API_KEY", "test-only")
+    app = _build_test_app()
+    app.add_api_route(path, lambda: {"private": True}, methods=["GET"])
+    client = TestClient(app)
+    assert client.get(path).status_code == 401
+    assert client.get(path, headers={"x-api-key": "test-only"}).json() == {"private": True}
+
+
+@pytest.mark.parametrize("host", ["127.example", "127.0.0.1.example", "127..1", "[127.0.0.1.exposed]"])
+def test_only_literal_loopback_addresses_are_trusted(host: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("FORVEN_API_KEY", raising=False)
+    monkeypatch.delenv("FORVEN_OPERATOR_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="non-loopback"):
+        assert_safe_bind_host(host)
+
+
+def test_required_auth_is_not_an_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FORVEN_AUTH_REQUIRED", "1")
+    monkeypatch.delenv("FORVEN_API_KEY", raising=False)
+    monkeypatch.setenv("FORVEN_OPERATOR_KEY", "test-only")
+    with pytest.raises(RuntimeError, match="non-loopback"):
+        assert_safe_bind_host("0.0.0.0")
+
+
+def test_dashboard_handshake_reflects_both_key_requirements_without_returning_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven.routers.status import router
+
+    app = FastAPI()
+    app.add_middleware(ApiKeyMiddleware)
+    app.include_router(router)
+    client = TestClient(app)
+    url = "/api/health/access"
+    monkeypatch.delenv("FORVEN_AUTH_REQUIRED", raising=False)
+    monkeypatch.delenv("FORVEN_API_KEY", raising=False)
+    monkeypatch.delenv("FORVEN_OPERATOR_KEY", raising=False)
+    assert client.get(url).json() == {
+        "api_required": False, "operator_required": False, "granted": True, "configured": True
+    }
+    monkeypatch.setenv("FORVEN_API_KEY", "app-dummy")
+    assert client.get(url).json() == {
+        "api_required": True, "operator_required": True, "granted": False, "configured": False
+    }
+    monkeypatch.setenv("FORVEN_OPERATOR_KEY", "operator-dummy")
+    for headers in ({}, {"X-API-Key": "app-dummy"}, {"X-Operator-Key": "operator-dummy"}):
+        assert client.get(url, headers=headers).json() == {
+            "api_required": True, "operator_required": True, "granted": False, "configured": True
+        }
+    response = client.get(url, headers={"X-API-Key": "app-dummy", "X-Operator-Key": "operator-dummy"})
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json() == {
+        "api_required": True, "operator_required": True, "granted": True, "configured": True
+    }
+    monkeypatch.delenv("FORVEN_API_KEY")
+    assert client.get(url).json() == {
+        "api_required": False, "operator_required": True, "granted": False, "configured": True
+    }
+
+
+@pytest.mark.parametrize("path", ["/api/ws/live", "/ws/live"])
+def test_websocket_protocol_auth_checks_origin_and_never_echoes_secret(
+    monkeypatch: pytest.MonkeyPatch, path: str,
+) -> None:
+    import base64
+
+    from starlette.websockets import WebSocketDisconnect
+
+    from forven.routers.websockets import router
+
+    monkeypatch.setenv("FORVEN_API_KEY", "a/b+c==")
+    monkeypatch.delenv("FORVEN_CSRF_PROTECT", raising=False)
+    app = FastAPI()
+    app.include_router(router)
+    client = TestClient(app)
+    credential = "forven.auth." + base64.urlsafe_b64encode(b"a/b+c==").decode().rstrip("=")
+    offered = ["forven.v1", credential]
+    for protocols, headers in [
+        ([], {}), (["forven.v1", "forven.auth.wrong"], {}), ([credential], {}),
+        (offered, {"origin": "https://invalid.example"}),
+    ]:
+        with pytest.raises(WebSocketDisconnect) as refused:
+            with client.websocket_connect(path, subprotocols=protocols, headers=headers):
+                pytest.fail("Unverified socket accepted")
+        assert refused.value.code == 1008
+    with client.websocket_connect(path, subprotocols=offered) as ws:
+        assert ws.accepted_subprotocol == "forven.v1"
+        assert ws.receive_json()["type"] == "init"
+    with client.websocket_connect(path, headers={"X-API-Key": "a/b+c=="}) as ws:
+        assert ws.accepted_subprotocol is None
+    monkeypatch.delenv("FORVEN_API_KEY")
+    monkeypatch.setenv("FORVEN_AUTH_REQUIRED", "true")
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect(path):
+            pytest.fail("Missing mandatory API key must keep the socket closed")
+
+
 def test_api_key_middleware_requires_api_key(monkeypatch):
     monkeypatch.setenv("FORVEN_API_KEY", "api-key-123")
     client = TestClient(_build_test_app())

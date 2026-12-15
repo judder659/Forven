@@ -25,11 +25,56 @@ class CloseReceipt:
 
 
 def _positive_float(value: object) -> float | None:
+    if isinstance(value, bool):
+        return None
     try:
         parsed = float(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return parsed if isfinite(parsed) and parsed > 0 else None
+
+
+def definitive_open_refusal(result: object) -> str | None:
+    """Distinguish explicit adapter refusals from a lost acknowledgement."""
+    if isinstance(result, RuntimeError) and str(result).startswith("HyperLiquid refused the order: "):
+        return str(result)
+    if isinstance(result, dict) and result.get("error") and (
+        result.get("liquidity_blocked") or result.get("status") == "err"
+    ):
+        return str(result["error"])
+    return None
+
+
+def parse_open_receipt(
+    result: object, requested_size: float, *, netting: bool = False,
+) -> tuple[float, float] | None:
+    """Return the observed price and quantity, never the quote or submitted size."""
+    if not isinstance(result, dict) or result.get("error") or result.get("fill_price_unknown"):
+        return None
+    requested = _positive_float(requested_size)
+    submitted = _positive_float(result.get("requested_size", requested_size))
+    price = _positive_float(result.get("entry_price")) or _positive_float(result.get("fill_price"))
+    size = _positive_float(result.get("filled_size"))
+    # The SDK can supply the requested quantity as a fallback when totalSz
+    # is missing. A native entry response must carry the actual fill fields.
+    # The netting engine can independently confirm volume via position delta.
+    response = result.get("response")
+    if isinstance(response, dict) and not (netting and result.get("netting_fill_price_estimated")):
+        data = response.get("data")
+        if isinstance(data, dict) and "statuses" in data:
+            statuses = data.get("statuses")
+            if not isinstance(statuses, list) or not statuses or not isinstance(statuses[0], dict):
+                return None
+            fill = statuses[0].get("filled")
+            if not isinstance(fill, dict):
+                return None
+            size = _positive_float(fill.get("totalSz"))
+            price = _positive_float(fill.get("avgPx"))
+    if not requested or not submitted or not size or not price:
+        return None
+    if size > min(requested, submitted) + max(1e-12, min(requested, submitted) * 1e-9):
+        return None
+    return price, size
 
 
 def parse_close_receipt(result: object, requested_size: float) -> CloseReceipt:
@@ -46,18 +91,21 @@ def parse_close_receipt(result: object, requested_size: float) -> CloseReceipt:
 
     fill_price = _positive_float(result.get("exit_price")) or _positive_float(result.get("fill_price"))
     raw_filled = result.get("filled_size")
-    if raw_filled is None:
+    if raw_filled is None or isinstance(raw_filled, bool):
         return CloseReceipt("unknown", requested, None, requested, fill_price)
 
     try:
         filled = float(raw_filled)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return CloseReceipt("unknown", requested, None, requested, fill_price)
 
     if not isfinite(filled) or filled < 0:
         return CloseReceipt("unknown", requested, None, requested, fill_price)
 
-    filled = min(filled, requested) if requested > 0 else filled
+    # An oversized receipt cannot safely be attributed to this lot.
+    if filled > requested + requested * 1e-12:
+        return CloseReceipt("unknown", requested, None, requested, fill_price)
+    filled = min(filled, requested)
     residual = max(requested - filled, 0.0)
     dust = max(1e-9, requested * 1e-6)
     if filled <= dust:
@@ -70,4 +118,4 @@ def parse_close_receipt(result: object, requested_size: float) -> CloseReceipt:
     return CloseReceipt(outcome, requested, filled, residual, fill_price)
 
 
-__all__ = ["CloseReceipt", "parse_close_receipt"]
+__all__ = ["CloseReceipt", "definitive_open_refusal", "parse_close_receipt", "parse_open_receipt"]

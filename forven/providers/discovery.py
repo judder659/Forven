@@ -22,6 +22,7 @@ from forven.auth.store import get_profile, get_token
 from forven.codex_responses import is_openai_oauth_token
 from forven.providers import claude_code
 from forven.providers.frontier import FRONTIER_MODELS
+from forven.providers.presentation import provider_auth_error, provider_connection_error
 
 log = logging.getLogger("forven.api")
 
@@ -746,13 +747,14 @@ def _discover_provider_models(
                 response.raise_for_status()
                 payload = response.json()
         except Exception as exc:
+            error = provider_connection_error(exc)
             _AGENT_MODEL_LIST_CACHE[provider] = {
                 "fetched_at": now,
                 "models": fallback,
-                "error": str(exc),
+                "error": error,
                 "source": source,
             }
-            return fallback, str(exc)
+            return fallback, error
 
         discovered = _extract_discovery_models(payload, provider)
         if not discovered:
@@ -788,10 +790,11 @@ def _discover_provider_models(
                 response.raise_for_status()
                 payload = response.json()
         except Exception as exc:
+            error = provider_connection_error(exc)
             _AGENT_MODEL_LIST_CACHE[provider] = {
-                "fetched_at": now, "models": fallback, "error": str(exc), "source": source,
+                "fetched_at": now, "models": fallback, "error": error, "source": source,
             }
-            return fallback, str(exc)
+            return fallback, error
 
         discovered_records: list[dict] = []
         for model in (payload.get("data") or []):
@@ -832,13 +835,14 @@ def _discover_provider_models(
     try:
         token, used_configured_profile = (token_getter or _get_provider_discovery_token)(provider)
     except Exception as exc:
+        error = provider_auth_error(exc)
         _AGENT_MODEL_LIST_CACHE[provider] = {
             "fetched_at": now,
             "models": fallback,
-            "error": str(exc),
+            "error": error,
             "source": "compat-fallback",
         }
-        return fallback, str(exc)
+        return fallback, error
 
     if used_configured_profile:
         source = "provider-api"
@@ -866,7 +870,7 @@ def _discover_provider_models(
                 response.raise_for_status()
                 payload = response.json()
         except Exception as exc:
-            last_error = str(exc)
+            last_error = provider_connection_error(exc)
             continue
 
         normalized = _extract_discovery_models(payload, provider)

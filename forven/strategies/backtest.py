@@ -32,6 +32,7 @@ import multiprocessing
 
 
 from collections import Counter, OrderedDict
+from collections.abc import Callable
 from datetime import datetime, timezone
 
 
@@ -240,54 +241,57 @@ def _describe_signal_walk_error(exc: Exception) -> str:
     return msg
 
 
-def _resolve_worker_strategy_class(original_strategy_type: str, family_strategy_type: str):
-    """Resolve a strategy class inside an isolated worker, importing the MINIMUM
-    registry slice needed.
+def _resolve_worker_strategy_class(
+    original_strategy_type: str, family_strategy_type: str,
+) -> type[BaseStrategy] | None:
+    """Resolve the exact builtin before scanning unrelated custom modules.
 
-    Full ``discover()`` imports AND AST-security-scans every active custom strategy
-    module — measured at ~12s on EVERY spawn — which the optimizer grid and
-    parameter_jitter pay dozens-to-hundreds of times per run, dwarfing the actual
-    simulation. A BUILT-IN strategy (a vectorized/checker type) is never backed by a
-    custom module, so builtin-only discovery (~0.07s) resolves it identically. Custom
-    or unrecognized types fall back to full discovery, so their resolution is
-    byte-identical to before — throughput is never traded for correctness.
+    Most shipped classes are outside the vectorized/checker tables. Their
+    registered names are reserved, so custom discovery cannot override them.
+    Always probe the original type, never a variant's family.
     """
-    norm = str(original_strategy_type or "").strip().lower()
-    if norm in _VECTORIZABLE_TYPES or norm in SIGNAL_CHECKERS:
-        # Built-in original: builtin discovery alone resolves the class (or leaves it
-        # None for pure checker/vectorized types, which run via the checker path).
-        try:
-            from forven.strategies.registry import _TYPE_MAP, discover
+    from forven.strategies.registry import _TYPE_MAP, discover
 
-            discover(include_custom=False)
-            return _TYPE_MAP.get(norm)
-        except (ImportError, AttributeError, SyntaxError):
+    norm = str(original_strategy_type or "").strip().lower()
+    try:
+        discover(include_custom=False)
+    except (ImportError, AttributeError, SyntaxError):
+        if norm in _VECTORIZABLE_TYPES or norm in SIGNAL_CHECKERS:
             return None
-    # Custom or unrecognized type: full discovery (today's exact resolution).
+        raise
+    cls = _TYPE_MAP.get(norm)
+    if norm in _VECTORIZABLE_TYPES or norm in SIGNAL_CHECKERS:
+        return cls
+    if cls is not None and cls.__module__.startswith("forven.strategies.builtin."):
+        return cls
     return _resolve_strategy_class(original_strategy_type)
 
 
-def _oos_split_index(n_rows: int, warmup: int, whole_window: bool = False) -> int:
+def _oos_split_index(
+    n_rows: int, warmup: int, whole_window: bool = False, context_rows: int = 0,
+) -> int:
     """Where out-of-sample trades start counting in an ``n_rows`` frame.
 
-    Normally the last 30%. With ``whole_window`` the whole frame after its
+    Normally the last 30% of the requested sample. Extra history loaded
+    before a date window is indicator context and cannot move that split.
+    With ``whole_window`` the whole frame after its
     ``warmup`` context bars is out-of-sample: the gauntlet's confirmation run
     scores the optimizer's holdout this way, because parameter selection never
     saw any of it (splitting it 70/30 again threw away 70% of the untouched
     evidence and forced the holdout to be ~3x longer)."""
     if whole_window:
         return max(1, min(int(warmup), n_rows - 1))
-    return int(n_rows * 0.70)
+    return context_rows + int((n_rows - context_rows) * 0.70)
 
 
 def _in_and_out_of_sample_frames(
-    df: "pd.DataFrame", warmup: int, whole_window: bool = False
+    df: "pd.DataFrame", warmup: int, whole_window: bool = False, context_rows: int = 0,
 ) -> tuple["pd.DataFrame", "pd.DataFrame", "pd.Timestamp"]:
     """Split a backtest frame into its in-sample head (first 70%) and the
     out-of-sample tail padded with ``warmup`` context bars, plus the timestamp
     where out-of-sample trades start counting. ``whole_window`` makes the
     in-sample head just the warmup context (see :func:`_oos_split_index`)."""
-    split_idx = _oos_split_index(len(df), warmup, whole_window)
+    split_idx = _oos_split_index(len(df), warmup, whole_window, context_rows)
     return df.iloc[:split_idx], df.iloc[max(0, split_idx - warmup):], df.index[split_idx]
 
 
@@ -309,6 +313,7 @@ def _isolated_backtest_worker(
     initial_capital: float = 10000.0,
     asset: str | None = None,
     whole_window: bool = False,
+    context_rows: int = 0,
 ) -> dict:
     """Run IS/OOS signal walks in an isolated child process.
 
@@ -339,7 +344,9 @@ def _isolated_backtest_worker(
         if strategy_obj is None and not checker and family_strategy_type not in _VECTORIZABLE_TYPES:
             return {"error": f"Unknown strategy type: {original_strategy_type}"}
 
-    is_df, oos_context_df, oos_start_timestamp = _in_and_out_of_sample_frames(df, warmup, whole_window)
+    is_df, oos_context_df, oos_start_timestamp = _in_and_out_of_sample_frames(
+        df, warmup, whole_window, context_rows,
+    )
     oos_df = df.iloc[len(is_df):]
 
     try:
@@ -362,14 +369,9 @@ def _isolated_backtest_worker(
         # skipped here; legacy/slow-path trades are funded now — single application either way.
         is_trades, _ = _apply_funding_to_trades(is_trades, is_df, leverage, resolved_timeframe)
 
-    is_equity_curve = _build_equity_curve_from_trades(is_trades, is_df, initial_capital)
-    is_metrics = compute_metrics(
-        is_trades, len(is_df), timeframe=resolved_timeframe,
-        start_date=is_df.index[0].isoformat(), end_date=is_df.index[-1].isoformat(),
-        trade_mode=trade_mode,
-        equity_curve=is_equity_curve,
-    )
-
+    # The walk and funding offsets need the entire padded input. The score,
+    # time base and chart must begin at the first actual in-window candle.
+    is_scored = is_df.iloc[:0] if whole_window else is_df.iloc[context_rows:]
     try:
         oos_trades = _filter_trades_from_start(
             _run_signal_walk(
@@ -391,6 +393,26 @@ def _isolated_backtest_worker(
         # ran on), not oos_df, so funding must be looked up against that frame.
         # Kernel-funded trades are skipped inside _apply_funding_to_trades (single application).
         oos_trades, _ = _apply_funding_to_trades(oos_trades, oos_context_df, leverage, resolved_timeframe)
+
+    return _score_backtest_legs(
+        is_trades, oos_trades, is_scored, oos_context_df, oos_df, initial_capital, resolved_timeframe, trade_mode,
+    )
+
+
+def _score_backtest_legs(
+    is_trades: list[dict], oos_trades: list[dict], is_scored: pd.DataFrame, oos_context_df: pd.DataFrame,
+    oos_df: pd.DataFrame, initial_capital: float, resolved_timeframe: str, trade_mode: str,
+) -> dict:
+    """Use the measured trade ledgers and actual evaluation periods for both legs."""
+    oos_start_timestamp = oos_df.index[0]
+    is_equity_curve = _build_equity_curve_from_trades(is_trades, is_scored, initial_capital)
+    is_metrics = compute_metrics(
+        is_trades, len(is_scored), timeframe=resolved_timeframe,
+        start_date=is_scored.index[0].isoformat() if len(is_scored) else None,
+        end_date=is_scored.index[-1].isoformat() if len(is_scored) else None,
+        trade_mode=trade_mode,
+        equity_curve=is_equity_curve,
+    )
 
     oos_equity_curve = _build_equity_curve_from_trades(
         oos_trades,
@@ -865,7 +887,10 @@ def get_strategy_supported_trade_modes(
     # strict guard is unchanged for a caller merely REQUESTING an undeclared
     # mode on a long-only strategy.
     declared_defaults = getattr(strategy_obj, "default_params", None) if strategy_obj is not None else None
-    if declared_defaults is None and strategy_type:
+    from forven.strategies.sandbox_proxy import is_sandbox_only_type
+
+    is_sandbox_only = bool(getattr(strategy_obj, "sandbox_only", False)) or is_sandbox_only_type(strategy_type)
+    if declared_defaults is None and strategy_type and not is_sandbox_only:
         try:
             from forven.strategies.registry import _TYPE_MAP, discover
 
@@ -898,14 +923,6 @@ def get_strategy_supported_trade_modes(
     # dual-side strategy isn't rejected as "does not support trade_mode='both'". Scoped to
     # sandbox-only types so the strict guard is unchanged for first-party strategies we
     # CAN introspect.
-    is_sandbox_only = bool(getattr(strategy_obj, "sandbox_only", False))
-    if not is_sandbox_only and strategy_type:
-        try:
-            from forven.strategies.sandbox_proxy import is_sandbox_only_type
-
-            is_sandbox_only = is_sandbox_only_type(strategy_type)
-        except Exception:
-            is_sandbox_only = False
     if is_sandbox_only:
         supported.add(_default_trade_mode_from_params(params))
 
@@ -1208,6 +1225,7 @@ def _filter_backtest_frame_to_window(
     # (grid_search pre-loads candles once and re-windows them per trial);
     # normalizing must not strip the enrichment columns strategies key on.
     working = _normalize_backtest_frame(frame, keep_extra_columns=True)
+    working.attrs.pop("forven_context_rows", None)
 
     if working.empty:
 
@@ -1240,6 +1258,9 @@ def _filter_backtest_frame_to_window(
         warmup_start = max(0, start_idx - max(int(warmup_bars), 0))
 
         working = working.iloc[warmup_start:]
+        # Count the actual prefix, including short histories or holdout
+        # shifts. Never assume all 210 extra candles were available.
+        working.attrs["forven_context_rows"] = start_idx - warmup_start
 
         if working.empty:
 
@@ -1257,10 +1278,12 @@ def _sync_strategy_metrics_and_promote_if_eligible(
     metrics: dict | None,
     *,
     promotion_reason: str,
+    result_id: str | None = None,
+    job_id: str | None = None,
 ) -> None:
     """Persist backtest metrics onto a strategy row and auto-promote quick-screen candidates."""
 
-    if not strategy_id or not isinstance(metrics, dict) or not metrics:
+    if not strategy_id or (not result_id and (not isinstance(metrics, dict) or not metrics)):
 
         return
 
@@ -1268,15 +1291,28 @@ def _sync_strategy_metrics_and_promote_if_eligible(
 
     try:
 
+        from forven.backtest_publication import current_submission, metrics_for_new_run, strategy_snapshot
+        from forven.gauntlet.store import latest_workflow_status
+
         with get_db() as conn:
 
             row = conn.execute(
-                "SELECT stage, status, metrics, timeframe FROM strategies WHERE id = ?",
+                "SELECT * FROM strategies WHERE id = ?",
                 (strategy_id,),
             ).fetchone()
 
             if not row:
 
+                return
+
+            if result_id:
+                metrics = current_submission(
+                    conn, dict(row), result_id, str(job_id or ""),
+                    workflow_status=latest_workflow_status(strategy_id, conn=conn),
+                )
+                if not metrics:
+                    return
+            elif latest_workflow_status(strategy_id, conn=conn) not in {None, "passed"}:
                 return
 
             strategy_stage = str(row["stage"] or row["status"] or "").strip().lower()
@@ -1339,7 +1375,8 @@ def _sync_strategy_metrics_and_promote_if_eligible(
                     "Skipping metrics update for %s: backtest window %.1f days < minimum %d days for %s timeframe",
                     strategy_id, backtest_days, min_days, strat_tf,
                 )
-                # Still allow promotion check with existing metrics
+                if result_id:
+                    return
                 metrics = existing_metrics
             else:
                 # --- Best-of rule (degeneracy-aware) ---
@@ -1365,17 +1402,15 @@ def _sync_strategy_metrics_and_promote_if_eligible(
                         "(existing_degenerate=%s, new_degenerate=%s)",
                         strategy_id, existing_sharpe, new_sharpe, existing_degenerate, new_degenerate,
                     )
-                    # Keep existing but still store the result in backtest_results (already done upstream)
+                    # The current run remains in history. It cannot promote
+                    # the strategy on the strength of an unrelated older run.
+                    if result_id:
+                        return
                     metrics = existing_metrics
                 else:
-                    # New metrics are better or first run — preserve robustness fields
-                    _preserve_keys = (
-                        "composite_robustness_score", "robustness_tests_passed", "robustness_tests_total",
-                        "archetype_fingerprint",
-                    )
-                    for pk in _preserve_keys:
-                        if pk in existing_metrics and pk not in metrics:
-                            metrics[pk] = existing_metrics[pk]
+                    # A previous battery's composite otherwise outranks this
+                    # run's own measured retention ratio at Quick Screen.
+                    metrics = metrics_for_new_run(metrics, existing_metrics)
 
             # Data-quality quarantine: persist implausible payloads (so they are
             # visible for investigation) but flag them and raise an alert. The
@@ -1387,6 +1422,18 @@ def _sync_strategy_metrics_and_promote_if_eligible(
             if integrity_anomalies:
                 metrics[DATA_QUALITY_FLAGS_KEY] = integrity_anomalies
 
+            # No gate, market read or slow computation runs under this lock.
+            # Recheck the source, result and concurrent edits just before writing.
+            conn.execute("BEGIN IMMEDIATE")
+            fresh = conn.execute("SELECT * FROM strategies WHERE id=?", (strategy_id,)).fetchone()
+            if (not fresh or fresh["metrics"] != row["metrics"]
+                    or strategy_snapshot(dict(fresh)) != strategy_snapshot(dict(row))):
+                return
+            workflow_status = latest_workflow_status(strategy_id, conn=conn)
+            if workflow_status not in {None, "passed"} or (result_id and not current_submission(
+                conn, dict(fresh), result_id, str(job_id or ""), workflow_status=workflow_status,
+            )):
+                return
             updated = conn.execute(
                 """UPDATE strategies
                    SET metrics = ?, updated_at = ?
@@ -1438,7 +1485,7 @@ def _sync_strategy_metrics_and_promote_if_eligible(
         if not passed:
 
             log.info(
-                "Backtest gate not met for %s: %s â€” strategy remains in %s",
+                "Backtest gate not met for %s: %s — strategy remains in %s",
                 strategy_id, gate_reason, strategy_stage,
             )
 
@@ -1446,21 +1493,24 @@ def _sync_strategy_metrics_and_promote_if_eligible(
 
         from forven.brain import transition_stage
 
-        transition_stage(
+        transition = transition_stage(
             strategy_id,
             target_stage,
             reason=promotion_reason,
             actor="system",
+            evidence={"backtest_submission": {"result_id": result_id, "job_id": job_id}} if result_id else None,
         )
-
-        log.info("Backtest auto-promoted %s to %s", strategy_id, target_stage)
+        if transition.get("to") == target_stage:
+            log.info("Backtest auto-promoted %s to %s", strategy_id, target_stage)
 
     except Exception as exc:
 
         log.warning("Backtest auto-promotion failed for %s: %s", strategy_id, exc)
 
 
-def _check_data_requirements(strategy_type: str, asset: str, timeframe: str, bars: int) -> str | None:
+def _check_data_requirements(
+    strategy_type: str, asset: str, timeframe: str, bars: int, *, auto_fetch: bool = True,
+) -> str | None:
     """Pre-flight check: verify the strategy's data requirements can be met.
 
 
@@ -1516,7 +1566,10 @@ def _check_data_requirements(strategy_type: str, asset: str, timeframe: str, bar
 
             else:
 
-                # No local data â€” try to auto-fetch if exchange is CCXT-compatible
+                if not auto_fetch:
+                    return f"Load local {req_asset} {req_tf} candles before running this offline example."
+
+                # Fetch missing candles only in normal, connected operation.
 
                 if req_exchange in ("any", "binance", "bybit", "okx", "coinbase", "kraken"):
 
@@ -1574,8 +1627,10 @@ def _resolve_strategy_class(strategy_type: str | None) -> type[BaseStrategy] | N
         _TYPE_MAP, discover, find_archived_runtime_class, resolve_runtime_type,
     )
 
+    from forven.strategies.sandbox_proxy import is_sandbox_only_type
+
     normalized_type = str(strategy_type or "").strip().lower()
-    if not normalized_type:
+    if not normalized_type or is_sandbox_only_type(normalized_type):
         return None
     discover()
     resolved, _meta = resolve_runtime_type(normalized_type, normalized_type)
@@ -1672,7 +1727,37 @@ def _resolve_market_data_series(normalized_asset: str, start_ms: int, end_ms: in
     )
 
 
-def _enrich_with_market_data(df: pd.DataFrame, asset: str) -> pd.DataFrame:
+def _offline_example_series(
+    asset: str, start_ms: int, end_ms: int,
+) -> tuple[list[tuple[int, float]], list[tuple[int, float]], pd.Timedelta]:
+    """Read the example's existing settlement data without a download or self-heal."""
+    from forven.market_data import (
+        DEFAULT_FUNDING_INTERVAL_HOURS, _binance_symbol,
+        _read_binance_funding_parquet_series, resolve_market_data_source,
+    )
+
+    if resolve_market_data_source() == "binance":
+        # The shipped BTC/USDT example uses eight-hour Binance settlements.
+        # The local reader normalizes each actual print to its per-hour value.
+        hours = DEFAULT_FUNDING_INTERVAL_HOURS
+        funding = _read_binance_funding_parquet_series(
+            _binance_symbol(asset), start_ms - int(hours * 3_600_000), end_ms,
+        )
+        oi = []  # Local open interest joins via data_manager.enrich.
+    else:
+        from forven.market_data_collector import get_funding_rate_series, get_open_interest_series
+
+        hours = 1.0
+        funding = get_funding_rate_series(asset, start_ms=start_ms, end_ms=end_ms)
+        oi = get_open_interest_series(asset, start_ms=start_ms, end_ms=end_ms)
+    # A partial local file must not project its last print over the rest
+    # of the example and certify missing funding as complete.
+    return funding, oi, pd.Timedelta(hours=hours) - pd.Timedelta(nanoseconds=1)
+
+
+def _enrich_with_market_data(
+    df: pd.DataFrame, asset: str, *, offline_example: bool = False,
+) -> pd.DataFrame:
     """Join supplementary market data (funding rate, OI) into the candle DataFrame,
     from the configured source (Binance by default — same venue as the candles, so
     backtest and paper agree). Aligns records to candle timestamps via a
@@ -1696,7 +1781,11 @@ def _enrich_with_market_data(df: pd.DataFrame, asset: str) -> pd.DataFrame:
         end_ms = int(df.index[-1].timestamp() * 1000)
 
         # Source-aware funding + OI (Binance by default — no HyperLiquid).
-        funding_data, oi_data = _resolve_market_data_series(normalized_asset, start_ms, end_ms)
+        funding_tolerance = None
+        if offline_example:
+            funding_data, oi_data, funding_tolerance = _offline_example_series(normalized_asset, start_ms, end_ms)
+        else:
+            funding_data, oi_data = _resolve_market_data_series(normalized_asset, start_ms, end_ms)
 
         # Funding rates
         # Replacement semantics: a frame that already carries these columns
@@ -1715,7 +1804,7 @@ def _enrich_with_market_data(df: pd.DataFrame, asset: str) -> pd.DataFrame:
             df = pd.merge_asof(
                 df, fr_df,
                 left_index=True, right_index=True,
-                direction="backward",
+                direction="backward", tolerance=funding_tolerance,
             )
             log.debug("Enriched %s with %d funding rate records", asset, len(fr_df))
 
@@ -1929,6 +2018,7 @@ def load_backtest_candles(
     enrich_market_data: bool = True,
     as_of: object | None = None,
     data_venue: str | None = None,
+    offline_example: bool = False,
 ) -> pd.DataFrame:
     """Load candles for backtesting, preferring local parquet datasets.
 
@@ -2017,8 +2107,12 @@ def load_backtest_candles(
                 required_bars,
             )
 
+            context_rows = frame.attrs.get("forven_context_rows", 0)
             if enrich_market_data:
-                frame = _enrich_with_market_data(frame, asset)
+                if offline_example:
+                    frame = _enrich_with_market_data(frame, asset, offline_example=True)
+                else:
+                    frame = _enrich_with_market_data(frame, asset)
             try:
                 from forven.data_manager import data_manager
                 # Order-flow streams only (ls_ratio / taker_buy_sell_ratio /
@@ -2036,11 +2130,30 @@ def load_backtest_candles(
                 log.warning("DataManager enrich skipped for %s/%s: %s", symbol, resolved_timeframe, _enrich_exc)
             from forven.strategies.data_availability import ensure_enrichment_columns
 
-            # Callers that opt out of market data get the raw joined frame.
-            return ensure_enrichment_columns(frame) if enrich_market_data else frame
+            # Keep sub-bar arbitration on the same pair, venue and historical
+            # pin as the parent candles, including after slicing into folds.
+            result = ensure_enrichment_columns(frame) if enrich_market_data else frame
+            if context_rows:
+                result.attrs["forven_context_rows"] = context_rows
+            result.attrs["forven_candle_source"] = {
+                "symbol": symbol,
+                "venue": ":".join(venue) if venue else "canonical",
+                "as_of": pd.Timestamp(as_of).isoformat() if as_of is not None else None,
+            }
+            return result
 
+        if offline_example:
+            raise DataVenueError(
+                f"No local {asset} {resolved_timeframe} candles for this example. "
+                "Install the bundled history or choose an available dataset."
+            )
         if venue is not None:
             raise DataVenueError(f"No stored {':'.join(venue)} candles for {asset} {resolved_timeframe}")
+        if as_of is not None:
+            raise AsOfReconstructionError(
+                f"No stored {asset} {resolved_timeframe} candles available as of {as_of}. "
+                "Load history for that period or choose a later pin."
+            )
 
     except (AsOfReconstructionError, DataVenueError):
         # A pinned read that cannot be reconstructed, or an explicit venue that
@@ -2049,9 +2162,19 @@ def load_backtest_candles(
         raise
     except Exception as exc:
 
+        if offline_example:
+            raise DataVenueError(
+                f"The local example candles for {asset} {resolved_timeframe} could not be read. "
+                f"Check the dataset in Data and try again. {exc}"
+            ) from exc
         if venue is not None:
             raise DataVenueError(
                 f"{':'.join(venue)} candles for {asset} {resolved_timeframe} could not be read: {exc}"
+            ) from exc
+        if as_of is not None:
+            raise AsOfReconstructionError(
+                f"Cannot read stored {asset} {resolved_timeframe} candles as of {as_of}: {exc}. "
+                "Check the dataset and its revision log before retrying."
             ) from exc
         log.warning(
             "Dataset candle load failed (falling back to scanner) for %s %s: %s",
@@ -2085,6 +2208,7 @@ def load_backtest_candles(
         required_bars,
     )
 
+    context_rows = frame.attrs.get("forven_context_rows", 0)
     if enrich_market_data:
         frame = _enrich_with_market_data(frame, asset)
     try:
@@ -2105,7 +2229,10 @@ def load_backtest_candles(
     from forven.strategies.data_availability import ensure_enrichment_columns
 
     # Callers that opt out of market data get the raw joined frame.
-    return ensure_enrichment_columns(frame) if enrich_market_data else frame
+    result = ensure_enrichment_columns(frame) if enrich_market_data else frame
+    if context_rows:
+        result.attrs["forven_context_rows"] = context_rows
+    return result
 
 
 def _dedupe_chart_messages(messages: list[str]) -> list[str]:
@@ -4055,7 +4182,10 @@ def build_backtest_chart_context_from_result_detail(result_detail: dict) -> dict
         strategy_params=resolved_params,
         trades=trades,
         extra_warnings=warnings,
-        allow_remote_fallback=bool(detail.get("_allow_remote_fallback", True)),
+        allow_remote_fallback=(
+            bool(detail.get("_allow_remote_fallback", True))
+            and not config.get("offline_example") and detail.get("result_type") != "example"
+        ),
     )
 
 
@@ -5040,7 +5170,7 @@ def _build_funding_context(
     price-only and the caller's post-walk :func:`_apply_funding_to_trades` still marks the
     result funding-incomplete (unchanged behaviour). When present, the ``rates`` array is
     the raw per-bar funding rate (NaN preserved so a missing bar surfaces as
-    funding-incomplete, exactly like the post-walk pass's window.isna() check).
+    funding-incomplete, just as in the post-walk pass).
 
     Sign/scale are applied inside the kernel's ``_accrue_funding_gross`` to mirror
     :func:`_apply_funding_to_trades` bit-for-bit (verified by
@@ -5048,7 +5178,7 @@ def _build_funding_context(
     """
     if df is None or "funding_rate" not in getattr(df, "columns", []):
         return None
-    rates = df["funding_rate"].to_numpy(dtype=float)  # NaN preserved for incomplete bars
+    rates = df["funding_rate"].to_numpy(dtype=float, na_value=np.nan)  # preserve gaps
     hours = _hours_per_bar(str(timeframe or "1h"))
     return _kernel.FundingContext(rates=rates, hours_per_bar=float(hours))
 
@@ -5074,29 +5204,25 @@ def _apply_funding_to_trades(
         return trades, True
 
     has_col = df is not None and "funding_rate" in getattr(df, "columns", [])
-    if not has_col:
-        # No funding data at all for this asset/window — price PnL is unchanged
-        # but the result is funding-incomplete so the promotion gate can hold it.
-        for t in trades:
-            t["funding_applied"] = True
-            t["funding_complete"] = False
-            t["funding_cost_pct"] = 0.0
-        return trades, False
-
-    fr = df["funding_rate"]
-    n = len(fr)
+    rates = df["funding_rate"].to_numpy(dtype=float, na_value=np.nan) if has_col else None
     hours = _hours_per_bar(timeframe)
     lev = max(float(leverage), 0.0)
     all_complete = True
     for t in trades:
-        # SINGLE-APPLICATION INVARIANT: a trade the kernel already funded in-walk carries
-        # ``_funding_from_kernel``. Never re-apply funding to it — just honor its stamped
-        # completeness so the aggregate all_complete flag stays correct.
-        if t.get("_funding_from_kernel"):
-            if not bool(t.get("funding_complete", True)):
+        # An accounting retry cannot double-charge a trade or erase its
+        # original evidence if the optional enrichment is no longer present.
+        if t.get("_funding_from_kernel") or t.get("_funding_from_post_walk"):
+            if not t.get("funding_complete", False):
                 all_complete = False
             continue
-        entry_bar = max(int(t.get("entry_bar", 0)), 0)
+        if rates is None:
+            # Keep missing coverage explicit for every unfunded trade.
+            t["funding_applied"] = True
+            t["funding_complete"] = False
+            t["funding_cost_pct"] = 0.0
+            all_complete = False
+            continue
+        entry_bar = int(t.get("entry_bar", 0))
         bars_held = max(int(t.get("bars_held", 0)), 0)
         if bars_held <= 0:
             # Zero-bar trade (e.g. a final-bar entry force-closed at the same bar) holds
@@ -5107,17 +5233,17 @@ def _apply_funding_to_trades(
             t["funding_applied"] = True
             t["funding_complete"] = True
             continue
-        exit_bar = min(entry_bar + bars_held, n)
-        window = fr.iloc[entry_bar:exit_bar]
-        complete = bool(len(window)) and not bool(window.isna().any())
-        funding_sum = float(window.fillna(0.0).sum()) if len(window) else 0.0
+        funding_sum, complete = _kernel.funding_window(rates, entry_bar, entry_bar + bars_held)
         sign = _trade_direction_sign(str(t.get("direction", "long")))
         # funding_pnl < 0 for a long when funding_rate > 0 (long pays the funding).
         # Funding accrues on the actual notional held, so it scales with the
         # position's size_fraction (1.0 for the legacy full-notional path). Read the
         # FULL-precision size_fraction the price-PnL leg used (size_fraction_raw),
         # falling back to the 4dp display value for non-kernel trade producers.
-        size_fraction = float(t.get("size_fraction_raw", t.get("size_fraction", 1.0)) or 1.0)
+        size = t.get("size_fraction_raw")
+        if size is None:
+            size = t.get("size_fraction")
+        size_fraction = 1.0 if size is None else float(size)
         funding_pnl = -sign * funding_sum * hours * lev * size_fraction
         t["funding_cost_pct"] = round(float(funding_pnl), 6)
         t["funding_cost_pct_raw"] = float(funding_pnl)
@@ -5127,6 +5253,7 @@ def _apply_funding_to_trades(
         t["pnl_pct"] = round(t["pnl_pct_raw"], 5)
         if "equity_at_entry" in t:
             t["pnl_usd"] = float(t["equity_at_entry"]) * t["pnl_pct_raw"]
+        t["_funding_from_post_walk"] = True
         if not complete:
             all_complete = False
     return trades, all_complete
@@ -5230,7 +5357,7 @@ def _run_directional_signal_series(
 
     # Fees and slippage are paid on the leveraged notional, so the per-equity
     # drag scales with leverage. (A 4.5bps fee on 3x notional costs 13.5bps of equity.)
-    round_trip_drag = 2.0 * (max(float(fee_bps or 0.0), 0.0) + max(float(slippage_bps or 0.0), 0.0)) / 10000.0 * max(float(leverage), 0.0)
+    round_trip_drag = _kernel.round_trip_drag(fee_bps, slippage_bps, leverage)
 
     ec = _normalize_execution_controls(execution_controls)
     if ec is None:
@@ -5721,9 +5848,9 @@ def _isolated_strategy_exec_enabled() -> bool:
 def _strategy_should_isolate(strategy_obj) -> bool:
     """Isolate untrusted strategies — locally-authored custom (forven.strategies.custom.*)
     AND untrusted-origin imported (sandbox_only) ones. Builtins/composites are
-    first-party and run in-process. Requires a vectorized generate_signals; the
-    per-bar generate_signal path is also isolated when reached."""
-    if strategy_obj is None or not hasattr(strategy_obj, "generate_signals"):
+    first-party and run in-process. The worker boundary covers signal generation
+    regardless of whether the strategy implements a vectorized method."""
+    if strategy_obj is None:
         return False
     # Untrusted-origin (imported) strategies are ALWAYS sandboxed — the proxy never
     # holds the real class, so its signals MUST come from the worker.
@@ -5740,19 +5867,33 @@ def _force_isolated_exec(strategy_obj) -> bool:
     return bool(getattr(strategy_obj, "sandbox_only", False))
 
 
+def _requires_isolated_signals(strategy_obj: object) -> bool:
+    """Keep imported strategies isolated even if the optional custom flag is off."""
+    return _force_isolated_exec(strategy_obj) or (
+        _strategy_should_isolate(strategy_obj) and _isolated_strategy_exec_enabled()
+    )
+
+
 def _intrabar_resolution_enabled() -> bool:
     """Operator flag for 1m sub-bar arbitration of both-touched bars.
     Default OFF: turning it on changes fill outcomes (fewer pessimistic
     stop-first calls) and therefore requires a re-baseline."""
     try:
         from forven.api_core import get_settings
+        from forven.db import kv_read_scope
 
-        return bool(get_settings().get("kernel_intrabar_resolution", False))
+        # One reader for this lookup only. Keep all settings resolution
+        # (including the pipeline overlay) and re-read on every walk.
+        with kv_read_scope():
+            return bool(get_settings().get("kernel_intrabar_resolution", False))
     except Exception:
         return False
 
 
-def _build_intrabar_resolver(symbol: str, timeframe: str, index: "pd.Index"):
+def _build_intrabar_resolver(
+    symbol: str, timeframe: str, index: pd.Index, *,
+    venue: tuple[str, str] | None = None, as_of: object | None = None,
+) -> Callable[[object, str, float, float], str | None] | None:
     """Resolver(bar_ts, direction, stop, tp) -> "stop" | "tp" | None, built
     from the stored 1m series covering the frame's window.
 
@@ -5770,10 +5911,15 @@ def _build_intrabar_resolver(symbol: str, timeframe: str, index: "pd.Index"):
         tf_ms = _timeframe_to_ms(timeframe)
         start = pd.Timestamp(index[0])
         end = pd.Timestamp(index[-1]) + pd.Timedelta(milliseconds=tf_ms)
-        m1 = DataHub().candles(symbol, "1m", start=start, end=end)
+        if venue is None:
+            m1 = DataHub().candles(symbol, "1m", start=start, end=end, as_of=as_of)
+        else:
+            from forven.data import load_venue_frame
+
+            m1 = load_venue_frame(*venue, symbol, "1m", start=start, end=end, as_of=as_of)
         if m1 is None or m1.empty:
             return None
-        ts_ms = (pd.to_datetime(m1["timestamp"], utc=True).astype("int64") // 1_000_000).to_numpy()
+        ts_ms = pd.DatetimeIndex(pd.to_datetime(m1["timestamp"], utc=True)).as_unit("ms").asi8
         m1_high = m1["high"].astype(float).to_numpy()
         m1_low = m1["low"].astype(float).to_numpy()
     except Exception as exc:
@@ -5782,7 +5928,7 @@ def _build_intrabar_resolver(symbol: str, timeframe: str, index: "pd.Index"):
 
     import numpy as _np
 
-    def _resolve(bar_ts, direction: str, stop: float, tp: float) -> str | None:
+    def _resolve(bar_ts: object, direction: str, stop: float, tp: float) -> str | None:
         try:
             bar_start = pd.Timestamp(bar_ts)
             if bar_start.tzinfo is None:
@@ -5795,6 +5941,12 @@ def _build_intrabar_resolver(symbol: str, timeframe: str, index: "pd.Index"):
                 return None
             is_long = direction == "long"
             for i in range(lo, hi):
+                # A missing earlier minute could have hit the stop. Only a
+                # continuous path from the bar open can prove target first.
+                if ts_ms[i] != start_ms + (i - lo) * 60_000:
+                    return None
+                if not (0.0 < m1_low[i] <= m1_high[i] < float("inf")):
+                    return None
                 stop_hit = (m1_low[i] <= stop) if is_long else (m1_high[i] >= stop)
                 tp_hit = (m1_high[i] >= tp) if is_long else (m1_low[i] <= tp)
                 if stop_hit and tp_hit:
@@ -5855,7 +6007,8 @@ def run_strategy_execution(
         runtime_params.get("direction") or runtime_params.get("position") or "long"
     ).strip().lower()
 
-    if (_isolated_strategy_exec_enabled() or _force_isolated_exec(strategy_obj)) and _strategy_should_isolate(strategy_obj):
+    isolated = _requires_isolated_signals(strategy_obj)
+    if isolated:
         # Run the untrusted strategy's signal logic OUT-OF-PROCESS (secret-free env,
         # network denied, confined FS). The worker normalizes with this exact
         # trade_mode/default_direction, so re-normalizing below is idempotent and the
@@ -5881,7 +6034,7 @@ def run_strategy_execution(
         # routes each entry/exit by the signal's direction (one both-mode kernel run, no
         # long+short straddle). Backtest reaches this BEFORE _run_signal_walk's 'both'
         # split (run_strategy_execution is tried first), so backtest+scanner agree.
-        if (_isolated_strategy_exec_enabled() or _force_isolated_exec(strategy_obj)) and _strategy_should_isolate(strategy_obj):
+        if isolated:
             # Walk the untrusted strategy's per-bar generate_signal OUT-OF-PROCESS too —
             # byte-identical (same _signals_from_per_bar runs in the worker).
             from forven.sandbox.strategy_worker import compute_per_bar_signals_isolated
@@ -5893,6 +6046,13 @@ def run_strategy_execution(
         else:
             vectorized = _signals_from_per_bar(strategy_obj, df, warmup=warmup, trade_mode=trade_mode)
     if vectorized is None:
+        if isolated:
+            # A refusal is final. Returning None would let callers probe or run
+            # isolated per-bar code in the trusted process.
+            raise RuntimeError(
+                "The isolated worker produced no usable signals. Check the per-bar adapter "
+                "and make the strategy's signal method deterministic before retrying."
+            )
         return None  # no vectorized AND no per-bar signals → caller uses the slow path
     if len(df) < warmup + 2:
         return _kernel.KernelResult()  # signals exist but not enough bars → no trades
@@ -5937,7 +6097,11 @@ def run_strategy_execution(
     # triggers all resolve identically for the same lake state (parity).
     intrabar_resolver = None
     if symbol and timeframe and str(timeframe) != "1m" and _intrabar_resolution_enabled():
-        intrabar_resolver = _build_intrabar_resolver(symbol, str(timeframe), d.index)
+        origin = d.attrs.get("forven_candle_source") or {}
+        intrabar_resolver = _build_intrabar_resolver(
+            origin.get("symbol") or symbol, str(timeframe), d.index,
+            venue=data_venue_key(origin.get("venue")), as_of=origin.get("as_of"),
+        )
     # Fund the kernel walk in-line (backtest opt-in) so kelly sizing sees funding-adjusted
     # returns instead of price-only ones (which biased high-funding strategies to size UP).
     # Built from THIS frame (d) so the per-bar array aligns positionally with the walk; the
@@ -6067,73 +6231,108 @@ def _run_vectorized_backtest(
     )
 
 
+def _remote_trade_leg(
+    trades: list[dict], frame: pd.DataFrame, contract: dict, count: int,
+) -> list[dict]:
+    """Reprice both fills and funding locally. Never score a peer's reported P&L."""
+    if not isinstance(trades, list) or type(count) is not int or count != len(trades) or count > 2 * len(frame):
+        raise ValueError("missing or inconsistent trade ledger")
+    leverage = contract["leverage"]
+    mode = contract["trade_mode"]
+    timeframe = contract["timeframe"]
+    funding = _build_funding_context(frame, leverage, timeframe) if contract["include_funding"] else None
+    drag = _kernel.round_trip_drag(contract["fee_bps"], contract["slippage_bps"], leverage)
+    repriced: list[dict] = []
+    last_exit: dict[str, int] = {}
+    for trade in trades:
+        side = trade["direction"]
+        entry = frame.index.get_loc(pd.Timestamp(trade["entry_time"]))
+        end = frame.index.get_loc(pd.Timestamp(trade["exit_time"]))
+        if (
+            any(type(trade[field]) not in (int, float) for field in (
+                "size_fraction_raw", "equity_at_entry", "entry_price", "exit_price",
+            ))
+            or side not in ("long", "short") or mode not in ("both", f"{side}_only")
+            or entry <= contract["warmup"] or entry < last_exit.get(side, -1) or end < entry
+            or not 0 < trade["size_fraction_raw"] <= 1
+            or not 0 < trade["equity_at_entry"] < math.inf
+            or not 0 < trade["entry_price"] == frame["open"].iat[entry]
+            or not 0 < frame["low"].iat[end] <= trade["exit_price"] <= frame["high"].iat[end] < math.inf
+            or (trade.get("exit_at_open") and trade["exit_price"] != frame["open"].iat[end])
+        ):
+            raise ValueError("invalid trade, side, sizing or fill")
+        last_exit[side] = end
+        _kernel.finalize(
+            repriced, [], {
+                "entry_bar": entry, "entry_price": trade["entry_price"], "entry_time": str(frame.index[entry]),
+                "size_fraction": trade["size_fraction_raw"], "equity_at_entry": trade["equity_at_entry"],
+                "regime": trade.get("regime"),
+            }, side, trade["exit_price"], end, str(frame.index[end]), trade["exit_reason"],
+            leverage=leverage, trade_mode=mode, round_trip_drag=drag, funding=funding,
+            open_at_end=trade.get("open_at_end") is True,
+        )
+        if "exit_at_open" in trade:
+            repriced[-1]["exit_at_open"] = trade["exit_at_open"] is True
+    if contract["include_funding"]:
+        _apply_funding_to_trades(repriced, frame, leverage, timeframe)
+    return repriced
+
+
 def _run_remote_backtest(
-    strategy_id: str, asset: str, strategy_type: str, params: dict, bars: int, url: str,
-    trade_mode: str | None = None,
-):
+    strategy_id: str, asset: str, url: str, frame: pd.DataFrame, contract: dict,
+) -> dict | None:
+    """Delegate only a reproducible run. The legacy demo returned canned metrics.
+
+    A compatible peer must return the same execution contract and candle
+    fingerprint, plus the two trade ledgers. Local scoring, artifact writes
+    and gate checks are identical to the on-device path.
+    """
     import httpx
 
-    payload = {
-        "strategy_code": strategy_type,
-        "symbol": asset,
-        "timeframe": "1h",
-        "parameters": params,
-    }
-    if trade_mode:
-        payload["trade_mode"] = trade_mode
-
-    api_key = os.environ.get("FORVEN_COMPUTE_API_KEY", "").strip()
-
-    headers = {"X-API-Key": api_key} if api_key else {}
-
-    target = f"{url.rstrip('/')}/backtest/run"
-
-    try:
-
-        resp = httpx.post(target, json=payload, headers=headers, timeout=30.0)
-
-        resp.raise_for_status()
-
-        data = resp.json()
-
-    except (httpx.HTTPError, httpx.TimeoutException, ValueError) as e:
-
-        log.error("Remote backtest failed: %s", e)
-
+    fingerprint = _per_bar_frame_signature(frame)
+    if not fingerprint:
         return None
-
-    rm = data.get("metrics", {})
-
-    # P1-3: Preserve IS/OOS structures from remote backtest results.
-    remote_is = rm.get("in_sample") or rm.get("is") or {}
-    remote_oos = rm.get("out_of_sample") or rm.get("oos") or {}
-    if not isinstance(remote_is, dict):
-        remote_is = {}
-    if not isinstance(remote_oos, dict):
-        remote_oos = {}
-
-    mapped_metrics = {
-        "in_sample": remote_is,
-        "out_of_sample": remote_oos,
-        "robustness": 0.95,
-        "total_trades": rm.get("total_trades", 0),
-        "sharpe": rm.get("sharpe_ratio", 0.0),
-        "max_drawdown_pct": rm.get("max_drawdown_pct", 0.0),
-        "profit_factor": rm.get("profit_factor", 0.0),
-        "total_return_pct": rm.get("total_return_pct", 0.0),
-        "win_rate": rm.get("win_rate_pct", 0.0) / 100.0,
+    payload = {
+        "strategy_id": strategy_id, "strategy_code": contract["runtime_type"], "symbol": asset,
+        "timeframe": contract["timeframe"], "bars": len(frame), "parameters": contract["params"],
+        "start_date": frame.index[0].isoformat(), "end_date": frame.index[-1].isoformat(),
+        "trade_mode": contract["trade_mode"], "fee_bps": contract["fee_bps"],
+        "slippage_bps": contract["slippage_bps"], "execution_contract": contract,
     }
-
-    return {
-        "trades": [],
-        "metrics": mapped_metrics,
-        "bars": bars,
-        "asset": asset,
-        "start_date": "2024-01-01T00:00:00Z",
-        "end_date": datetime.now(timezone.utc).isoformat(),
-        "is_remote": True,
-        "remote_run_id": data.get("run_id")
-    }
+    api_key = os.environ.get("FORVEN_COMPUTE_API_KEY", "").strip()
+    headers = {"X-API-Key": api_key} if api_key else {}
+    try:
+        response = httpx.post(f"{url.rstrip('/')}/backtest/run", json=payload, headers=headers, timeout=30.0)
+        response.raise_for_status()
+        data = response.json()
+        if (
+            not isinstance(data, dict) or data.get("error") or data.get("status", "completed") != "completed"
+            or not isinstance(data.get("run_id"), str) or not data["run_id"].strip()
+            or data.get("frame_fingerprint") != fingerprint
+            or data.get("bars") != len(frame)
+            or pd.Timestamp(data["start_date"]) != frame.index[0] or pd.Timestamp(data["end_date"]) != frame.index[-1]
+            or data["metrics"]["execution_contract"] != contract
+        ):
+            raise ValueError("peer did not confirm the selected data, dates and execution settings")
+        is_df, context, boundary = _in_and_out_of_sample_frames(frame, contract["warmup"])
+        legs = data["metrics"]
+        is_trades = _remote_trade_leg(data["is_trades"], is_df, contract, legs["in_sample"]["total_trades"])
+        oos_trades = _remote_trade_leg(data["trades"], context, contract, legs["out_of_sample"]["total_trades"])
+        if len(_filter_trades_from_start(oos_trades, boundary)) != len(oos_trades):
+            raise ValueError("out-of-sample trade in warmup period")
+        result = _score_backtest_legs(
+            is_trades, oos_trades, is_df, context, frame.iloc[len(is_df):], contract["initial_capital"],
+            contract["timeframe"], contract["trade_mode"],
+        )
+        result["remote_run_id"] = data["run_id"]
+        return result
+    except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError, OverflowError) as exc:
+        log.warning(
+            "Remote backtest for %s could not be verified (%s). Using local execution. "
+            "Check the peer version, candle history and trade ledgers.",
+            strategy_id, type(exc).__name__,
+        )
+        return None
 
 
 def resolve_default_leverage(settings: dict | None = None) -> float:
@@ -6192,6 +6391,7 @@ def backtest_strategy(
     as_of: str | None = None,
     data_venue: str | None = None,
     whole_window: bool = False,
+    offline_example: bool = False,
 ) -> dict:
     """Run a backtest for a single strategy over historical candles.
 
@@ -6281,8 +6481,12 @@ def backtest_strategy(
     # incorrectly mapped to the "funding" family (which requires live funding data)
 
     from forven.strategies.registry import _TYPE_MAP, discover
+    from forven.strategies.sandbox_proxy import SandboxOnlyStrategy, is_sandbox_only_type
 
-    discover()  # Ensure registry is populated
+    # A sandbox-only type is resolved by its exact module in the worker.
+    # Loading unrelated local extensions cannot supply its class here.
+    if not is_sandbox_only_type(original_strategy_type):
+        discover()
 
     resolved_family_type = resolve_strategy_family(original_strategy_type)
     family_variant_uses_builtin = (
@@ -6317,7 +6521,6 @@ def backtest_strategy(
 
     params = canonical.params if hasattr(canonical, "params") else params
     strategy_probe = None
-    from forven.strategies.sandbox_proxy import is_sandbox_only_type, SandboxOnlyStrategy
 
     if is_sandbox_only_type(original_strategy_type):
         # Untrusted-origin (imported) strategy: a non-executing proxy stands in for
@@ -6412,110 +6615,21 @@ def backtest_strategy(
 
     # Check settings for remote engine delegation
 
-    # A venue series lives in this lake only, so venue runs never delegate.
-    if settings.get("remote_engine_enabled") and settings.get("remote_engine_url") and venue is None:
-
-        log.info("Delegating backtest %s to remote compute engine", strategy_id)
-
-        remote_res = _run_remote_backtest(
-            strategy_id,
-            asset,
-            original_strategy_type,
-            params,
-            resolved_bars,
-            settings["remote_engine_url"],
-            trade_mode=resolved_trade_mode,
-        )
-
-        if remote_res is not None:
-
-            if persist_legacy_run:
-
-                # Keep the legacy backtest_runs record only for callers that still
-
-                # rely on B-prefixed run IDs and their artifact layout.
-
-                try:
-
-                    run_id = None
-
-                    with get_db() as conn:
-
-                        run_id = next_container_id(conn, "B")
-
-                        conn.execute(
-                            "INSERT INTO backtest_runs (run_id, strategy_id, is_metrics_json, oos_metrics_json, robustness_score) VALUES (?, ?, ?, ?, ?)",
-                            (run_id, strategy_id, json.dumps(remote_res["metrics"]["in_sample"]), json.dumps(remote_res["metrics"]), remote_res["metrics"]["robustness"])
-                        )
-
-                except (sqlite3.Error, TypeError, KeyError) as exc:
-
-                    log.warning("Failed to store remote backtest run: %s", exc)
-
-                if run_id:
-
-                    try:
-
-                        from forven.api_core import _persist_backtest_result_row
-
-                        remote_metrics = remote_res.get("metrics", {}) if isinstance(remote_res, dict) else {}
-
-                        remote_config = {
-                            "strategy_id": strategy_id,
-                            "strategy_type": original_strategy_type,
-                            "symbol": asset,
-                            "asset": asset,
-                            "timeframe": str(params.get("timeframe") or resolved_timeframe),
-                            "params": params,
-                            "start": str(remote_res.get("start_date") or ""),
-                            "end": str(remote_res.get("end_date") or ""),
-                            "bars": int(resolved_bars),
-                            "leverage": float(leverage),
-                            "trade_mode": resolved_trade_mode,
-                            "position_model": remote_metrics.get("position_model"),
-                            "is_remote": True,
-                            "remote_run_id": remote_res.get("remote_run_id"),
-                        }
-
-                        _persist_backtest_result_row(
-                            result_id=run_id,
-                            strategy_id=strategy_id,
-                            result_type="backtest",
-                            symbol=asset,
-                            timeframe=str(params.get("timeframe") or resolved_timeframe),
-                            start_date=str(remote_res.get("start_date") or "").strip() or None,
-                            end_date=str(remote_res.get("end_date") or "").strip() or None,
-                            metrics=remote_metrics,
-                            config={k: v for k, v in remote_config.items() if v is not None},
-                        )
-
-                    except Exception as exc:
-
-                        log.warning("Failed to persist canonical remote backtest row for %s: %s", strategy_id, exc)
-
-            if run_id:
-
-                remote_res["run_id"] = run_id
-
-            remote_metrics = remote_res.get("metrics", {}) if isinstance(remote_res, dict) else {}
-
-            if sync_strategy_state:
-
-                _sync_strategy_metrics_and_promote_if_eligible(
-                    strategy_id,
-                    remote_metrics,
-                    promotion_reason="Auto-promoted after remote backtest gate pass",
-                )
-
-            return remote_res
-
-        log.warning("Remote delegation failed, falling back to local Python execution")
+    # Demonstrations stay local. Their caller persists a separate example
+    # result, never a canonical strategy score or a legacy promotion run.
+    if offline_example:
+        sync_strategy_state = False
+        persist_legacy_run = False
 
     # Pre-flight: check data requirements if strategy declares them
 
-    data_preflight = _check_data_requirements(original_strategy_type, asset, resolved_timeframe, resolved_bars)
+    data_preflight = _check_data_requirements(
+        original_strategy_type, asset, resolved_timeframe, resolved_bars, auto_fetch=not offline_example,
+    )
 
     if data_preflight:
+        if offline_example:
+            return {"error": data_preflight, "trades": [], "metrics": {}}
 
         log.warning("Data preflight warning for %s: %s", strategy_id, data_preflight)
 
@@ -6526,7 +6640,8 @@ def backtest_strategy(
         from forven.strategies.data_availability import evaluate_data_availability
 
         _avail = evaluate_data_availability(
-            original_strategy_type, asset, resolved_timeframe, strategy_id=strategy_id, params=params
+            original_strategy_type, asset, resolved_timeframe, strategy_id=strategy_id, params=params,
+            **({"auto_fetch": False} if offline_example else {}),
         )
     except Exception as _avail_exc:  # defensive: an unknown feed set cannot certify input
         from forven.strategies.data_availability import DataAvailabilityResult
@@ -6582,6 +6697,7 @@ def backtest_strategy(
                 end_date=end_date,
                 as_of=as_of,
                 data_venue=data_venue,
+                **({"offline_example": True} if offline_example else {}),
             )
         except (AsOfReconstructionError, DataVenueError) as exc:
             log.warning("Backtest %s data load refused: %s", strategy_id, exc)
@@ -6605,41 +6721,51 @@ def backtest_strategy(
 
         return {"error": f"Parameter lookback ({max_lookback}) exceeds or equals available bars ({len(df)})", "trades": [], "metrics": {}}
 
-    data_start = df.index[0].isoformat()
-
+    context_rows = int(df.attrs.get("forven_context_rows", 0)) if start_date else 0
+    if len(df) - context_rows < 2:
+        return {
+            "error": "The selected window has fewer than two candles. Widen the dates or load more history.",
+            "trades": [],
+            "metrics": {},
+        }
+    data_start = df.index[context_rows].isoformat()
     data_end = df.index[-1].isoformat()
 
-    # Integrate funding data for funding strategy backtesting
+    # Keep the configured venue's point-in-time, per-hour rates and gaps.
+    # A second lookup in the legacy sentiment cache replaced these with
+    # per-settlement rates or zeros. Bare frames need the same normalized join
+    # as load_backtest_candles, even when preflight found a file on disk.
+    if family_strategy_type == "funding" and ("funding_rate" not in df or df["funding_rate"].isna().all()):
+        df = _enrich_with_market_data(df, asset, **({"offline_example": True} if offline_example else {}))
+        if "funding_rate" not in df or df["funding_rate"].isna().all():
+            return {
+                "error": f"No funding observations for {asset} in the selected backtest window.",
+                "trades": [],
+                "metrics": {},
+            }
 
-    if family_strategy_type == "funding":
-
-        from forven.strategies.sentiment import get_funding_for_backtest
-
-        df = df.copy()
-
-        # Convert timestamp to milliseconds if needed
-
-        if "timestamp" in df.columns:
-            ts_source = df["timestamp"]
-        else:
-            ts_source = pd.Series(df.index, index=df.index, name="timestamp")
-
-        if pd.api.types.is_integer_dtype(ts_source.dtype):
-            ts_col = ts_source.astype("int64")
-        else:
-            ts_col = (
-                pd.to_datetime(ts_source, utc=True, errors="coerce")
-                - pd.Timestamp("1970-01-01", tz="UTC")
-            ) // pd.Timedelta("1ms")
-            ts_col = ts_col.ffill().bfill().astype("int64")
-
-        df['funding_rate'] = ts_col.apply(
-            lambda ts: get_funding_for_backtest(asset.replace('-USDT', '').replace('/', ''), int(ts))
-        )
-
-    from forven.strategies.execution_contract import EXECUTION_WARMUP
+    from forven.strategies.execution_contract import EXECUTION_WARMUP, make_contract
 
     warmup = EXECUTION_WARMUP  # shared with forward execution
+
+    contract = make_contract(
+        runtime_type=original_strategy_type, asset=asset, timeframe=resolved_timeframe,
+        params=params, identity=execution_identity, leverage=float(leverage),
+        fee_bps=resolved_fee_bps, slippage_bps=resolved_slippage_bps,
+        initial_capital=resolved_initial_capital, execution_controls=execution_controls,
+        trade_mode=resolved_trade_mode, regime_gate=regime_gate,
+        include_funding=resolved_include_funding, warmup=warmup,
+    )
+
+    # Pinned, venue-specific, custom, controlled and caller-supplied windows
+    # require local execution. A remote peer cannot silently change the sample.
+    remote = None
+    if (
+        settings.get("remote_engine_enabled") and settings.get("remote_engine_url") and not offline_example
+        and venue is None and candles_df is None and not (start_date or end_date or as_of or whole_window)
+        and not execution_controls and execution_identity.get("module", "").startswith("forven.strategies.builtin.")
+    ):
+        remote = _run_remote_backtest(strategy_id, asset, settings["remote_engine_url"], df, contract)
 
     # ---- Process-isolated execution ----
     # Run the AI's signal generation in a separate OS process so that
@@ -6652,7 +6778,9 @@ def backtest_strategy(
     # redundant (and secret-bearing) second subprocess. Inline → single isolation.
     from forven.strategies.sandbox_proxy import is_sandbox_only_type as _is_sandbox_only
 
-    if _should_use_process_isolation() and not _is_sandbox_only(original_strategy_type):
+    if remote is not None:
+        worker_result = remote
+    elif _should_use_process_isolation() and not _is_sandbox_only(original_strategy_type):
         n_bars = len(df)
         backtest_timeout = _resolve_backtest_timeout(n_bars)
         log.info("Submitting backtest %s to isolated worker (timeout=%ds, bars=%d)", strategy_id, backtest_timeout, n_bars)
@@ -6685,7 +6813,7 @@ def backtest_strategy(
                 execution_controls,
                 resolved_initial_capital,
                 asset,
-                whole_window=whole_window,
+                whole_window=whole_window, context_rows=context_rows,
             )
             try:
                 worker_result = _wait_for_worker_result(executor, future, backtest_timeout)
@@ -6728,7 +6856,7 @@ def backtest_strategy(
                             execution_controls,
                             resolved_initial_capital,
                             asset,
-                            whole_window=whole_window,
+                            whole_window=whole_window, context_rows=context_rows,
                         )
                         worker_result = _wait_for_worker_result(executor, future, backtest_timeout)
                 except Exception as retry_e:
@@ -6767,7 +6895,7 @@ def backtest_strategy(
                 execution_controls,
                 resolved_initial_capital,
                 asset,
-                whole_window=whole_window,
+                whole_window=whole_window, context_rows=context_rows,
             )
 
     check_work_budget()
@@ -6780,7 +6908,7 @@ def backtest_strategy(
     oos_trades = worker_result["oos_trades"]
     oos_metrics = worker_result["oos_metrics"]
 
-    split_idx = _oos_split_index(len(df), warmup, whole_window)
+    split_idx = _oos_split_index(len(df), warmup, whole_window, context_rows)
     oos_df = df.iloc[split_idx:]
 
     is_sharpe = float(is_metrics.get("sharpe", 0) or 0)
@@ -6834,15 +6962,16 @@ def backtest_strategy(
 
     # Enrichment coverage: persisted with the metrics so funding-blind windows
     # are visible in results and gateable, instead of silently mis-measured.
-    # Measured on the exact frame the backtest ran on.
-    metrics["funding_coverage_pct"] = _enrichment_coverage_pct(df, "funding_rate")
-    metrics["open_interest_coverage_pct"] = _enrichment_coverage_pct(df, "open_interest")
+    # The unscored prefix cannot hide a coverage gap or create a false one.
+    scored = df.iloc[context_rows:]
+    metrics["funding_coverage_pct"] = _enrichment_coverage_pct(scored, "funding_rate")
+    metrics["open_interest_coverage_pct"] = _enrichment_coverage_pct(scored, "open_interest")
     # Order-flow enrichment (ls_ratio / taker_buy_sell_ratio) joins are
     # 0-filled where unmatched, so these read as presence indicators: 0.0 means
     # the column never reached the frame (no parquet, or the enrich join
     # silently no-opped — the failure mode behind audit lead B-5).
-    metrics["ls_ratio_coverage_pct"] = _enrichment_coverage_pct(df, "ls_ratio")
-    metrics["taker_ratio_coverage_pct"] = _enrichment_coverage_pct(df, "taker_buy_sell_ratio")
+    metrics["ls_ratio_coverage_pct"] = _enrichment_coverage_pct(scored, "ls_ratio")
+    metrics["taker_ratio_coverage_pct"] = _enrichment_coverage_pct(scored, "taker_buy_sell_ratio")
 
     log.info(
         "Backtest %s: Robustness: %.2f | IS Sharpe=%.2f, OOS Sharpe=%.2f | OOS Trades=%d, Return=%.1f%%",
@@ -6869,10 +6998,10 @@ def backtest_strategy(
     # frontend shades the IS portion; the OOS divider is the OOS equity_curve's first
     # timestamp. Compressed so large frames stay renderable in the browser.
     full_equity_curve = _downsample_curve(
-        _build_equity_curve_from_trades(list(is_trades) + list(oos_trades), df, resolved_initial_capital)
+        _build_equity_curve_from_trades(list(is_trades) + list(oos_trades), scored, resolved_initial_capital)
     )
     full_benchmark_curve = _downsample_curve(
-        _build_buy_and_hold_curve(df, resolved_initial_capital)
+        _build_buy_and_hold_curve(scored, resolved_initial_capital)
     )
 
     # Stamp the OHLCV source this strategy was VALIDATED on, so a promotion gate
@@ -6881,7 +7010,7 @@ def backtest_strategy(
     try:
         from forven.data import get_dataset_source
 
-        data_source = get_dataset_source(asset, str(timeframe or "1h"))
+        data_source = get_dataset_source(asset, resolved_timeframe)
     except Exception:
         data_source = None
     if data_source and isinstance(metrics, dict):
@@ -6891,16 +7020,7 @@ def backtest_strategy(
         return {"error": "Strategy source changed during backtest; rerun validation", "trades": [], "metrics": {}}
     if execution_identity:
         metrics["execution_identity"] = execution_identity
-    from forven.strategies.execution_contract import make_contract
-
-    metrics["execution_contract"] = make_contract(
-        runtime_type=original_strategy_type, asset=asset, timeframe=resolved_timeframe,
-        params=params, identity=execution_identity, leverage=float(leverage),
-        fee_bps=resolved_fee_bps, slippage_bps=resolved_slippage_bps,
-        initial_capital=resolved_initial_capital, execution_controls=execution_controls,
-        trade_mode=resolved_trade_mode, regime_gate=regime_gate,
-        include_funding=resolved_include_funding, warmup=warmup,
-    )
+    metrics["execution_contract"] = contract
     # Legacy execution can return plausible trades while ignoring the profile.
     # The shared kernel supplies entry-capital and concrete-unit evidence.
     executed_trades = list(is_trades) + list(oos_trades)
@@ -6917,7 +7037,8 @@ def backtest_strategy(
         # gauntlet/deflated_sharpe.py), so these are persisted beside them.
         "is_trades": list(is_trades),
         "metrics": metrics,
-        "bars": bars,
+        "bars": len(scored),
+        "requested_bars": bars,
         "asset": asset,
         "data_source": data_source,
         "start_date": data_start,
@@ -6930,6 +7051,14 @@ def backtest_strategy(
         "benchmark_curve_full": full_benchmark_curve,
     }
 
+    if remote is not None:
+        result.update(is_remote=True, remote_run_id=remote["remote_run_id"])
+
+    if offline_example and resolved_include_funding and not metrics["funding_complete"]:
+        result["warnings"] = [
+            "Local funding history is incomplete. Load the missing funding data in Data and "
+            "rerun a regular backtest to include those payments."
+        ]
     if risk_parity_warning:
 
         result["warning"] = risk_parity_warning
@@ -6974,18 +7103,22 @@ def backtest_strategy(
                 "strategy_type": original_strategy_type,
                 "symbol": asset,
                 "asset": asset,
-                "timeframe": str(params.get("timeframe") or oos_metrics.get("timeframe") or resolved_timeframe),
+                "timeframe": resolved_timeframe,
                 "params": params,
                 "start": data_start,
                 "end": data_end,
                 "evaluation_start": str(oos_metrics.get("start_date") or ""),
                 "evaluation_end": str(oos_metrics.get("end_date") or ""),
-                "bars": int(bars),
+                "bars": int(result["bars"]),
+                "requested_bars": int(bars),
                 "warmup": int(warmup),
                 "leverage": float(leverage),
                 "trade_mode": resolved_trade_mode,
                 "position_model": "hedged" if resolved_trade_mode == "both" else "single_side",
             }
+
+            if remote is not None:
+                backtest_config.update(is_remote=True, remote_run_id=remote["remote_run_id"])
 
             try:
 
@@ -7024,7 +7157,9 @@ def backtest_strategy(
 
             log.warning("Failed to persist backtest trade artifacts for %s: %s", run_id, exc)
 
-    if sync_strategy_state:
+    # For non-persisting runs the caller owns publication. The API first
+    # saves canonical evidence and artifacts, and only then syncs the row.
+    if sync_strategy_state and run_id and not result.get("persist_failed"):
         _sync_strategy_metrics_and_promote_if_eligible(
             strategy_id,
             metrics,
@@ -8549,7 +8684,7 @@ def _run_signal_walk(checker, df, params: dict, warmup: int, leverage: float,
 
     # Round-trip fee + slippage drag, scaled by leverage (paid on notional).
     # The slow walk previously applied no costs, making fallback strategies look free.
-    round_trip_drag = 2.0 * (max(float(fee_bps or 0.0), 0.0) + max(float(slippage_bps or 0.0), 0.0)) / 10000.0 * max(float(leverage), 0.0)
+    round_trip_drag = _kernel.round_trip_drag(fee_bps, slippage_bps, leverage)
 
     # Optional fast path: a strategy exposing vectorized generate_signals runs
     # through the SAME shared kernel pipeline (run_strategy_execution) the live/paper
@@ -8564,7 +8699,7 @@ def _run_signal_walk(checker, df, params: dict, warmup: int, leverage: float,
             include_funding=include_funding,
         )
     except RuntimeError as exc:
-        if _VECTORIZED_PATH_UNAVAILABLE not in str(exc):
+        if _VECTORIZED_PATH_UNAVAILABLE not in str(exc) or _requires_isolated_signals(strategy_obj):
             raise
         _kernel_result = None
     if _kernel_result is not None:
@@ -8575,6 +8710,14 @@ def _run_signal_walk(checker, df, params: dict, warmup: int, leverage: float,
             # Same funding context the walk ran with (None when include_funding is off or
             # the frame has no funding_rate), so the end-of-data close funds consistently.
             funding=_kernel_result.funding,
+        )
+
+    # A purity refusal has the same consequence here as in the scanner:
+    # never substitute a second implementation or an untrusted legacy walk.
+    if per_bar_strategy_is_impure(strategy_obj, df, warmup):
+        raise RuntimeError(
+            "Per-bar signals are non-deterministic, stateful or failed the consistency check. "
+            "Compute each signal only from its candle window and retry."
         )
 
     # Fast path: vectorized signal generation for built-in strategy types.
@@ -8772,7 +8915,8 @@ def _run_signal_walk(checker, df, params: dict, warmup: int, leverage: float,
 
         entry_price = float(active_trade["entry_price"])
 
-        pnl_pct = ((price - entry_price) / entry_price) * _trade_direction_sign(active_direction) * leverage - round_trip_drag
+        drag = _kernel._trade_drag(round_trip_drag, entry_price, price)
+        pnl_pct = ((price - entry_price) / entry_price) * _trade_direction_sign(active_direction) * leverage - drag
 
         trade = {
             "entry_bar": int(active_trade["entry_bar"]),
@@ -8782,6 +8926,8 @@ def _run_signal_walk(checker, df, params: dict, warmup: int, leverage: float,
             "exit_time": str(d.index[fill_idx]),
             "bars_held": max(0, fill_idx - int(active_trade["entry_bar"])),
             "pnl_pct": round(float(pnl_pct), 5),
+            "pnl_pct_raw": float(pnl_pct),
+            "cost_drag_pct": round(float(drag), 8),
             "direction": active_direction,
             "trade_mode": trade_mode,
             "position_model": "single_side",
@@ -8807,7 +8953,8 @@ def _run_signal_walk(checker, df, params: dict, warmup: int, leverage: float,
 
         entry_price = float(active_trade["entry_price"])
 
-        pnl_pct = ((exit_price - entry_price) / entry_price) * _trade_direction_sign(active_direction) * leverage - round_trip_drag
+        drag = _kernel._trade_drag(round_trip_drag, entry_price, exit_price)
+        pnl_pct = ((exit_price - entry_price) / entry_price) * _trade_direction_sign(active_direction) * leverage - drag
 
         trades.append(
             {
@@ -8818,6 +8965,8 @@ def _run_signal_walk(checker, df, params: dict, warmup: int, leverage: float,
                 "exit_time": str(d.index[final_idx]),
                 "bars_held": max(0, final_idx - int(active_trade["entry_bar"])),
                 "pnl_pct": round(float(pnl_pct), 5),
+                "pnl_pct_raw": float(pnl_pct),
+                "cost_drag_pct": round(float(drag), 8),
                 "direction": active_direction,
                 "trade_mode": trade_mode,
                 "position_model": "single_side",
@@ -8842,6 +8991,7 @@ def preview_strategy_signals(
     start_date: str | None = None,
     end_date: str | None = None,
     trade_mode: str = "long_only",
+    offline_example: bool = False,
 ) -> dict:
     """Fast in-process signal pre-flight for the manual backtester.
 
@@ -8866,23 +9016,18 @@ def preview_strategy_signals(
         df = load_backtest_candles(
             asset=asset, bars=bars, timeframe=timeframe or "1h",
             start_date=start_date, end_date=end_date,
+            **({"offline_example": True} if offline_example else {}),
         )
     except Exception as exc:  # noqa: BLE001 — preview must never hard-fail the page
         warnings.append(f"Could not load candles: {exc}")
         return empty
 
-    total_bars = int(len(df))
+    context_rows = int(df.attrs.get("forven_context_rows", 0)) if start_date else 0
+    total_bars = len(df) - context_rows
     empty["total_bars"] = total_bars
-    if total_bars < 210:
-        warnings.append(f"Only {total_bars} bars available — at least ~210 are needed before any signal can fire.")
+    if len(df) < 210:
+        warnings.append(f"Only {len(df)} bars available — at least ~210 are needed before any signal can fire.")
         return empty
-
-    # Resolve the signal checker / strategy class the same way the worker does.
-    try:
-        from forven.strategies.registry import discover
-        discover()
-    except (ImportError, AttributeError, SyntaxError):
-        pass
 
     family_type = str(strategy_type or "").strip()
     strategy_obj = None
@@ -8916,7 +9061,7 @@ def preview_strategy_signals(
         warnings.append(f"Signal generation failed: {exc}")
         return empty
 
-    entry_bars = [int(t.get("entry_bar", 0)) for t in trades]
+    entry_bars = [int(t.get("entry_bar", 0)) - context_rows for t in trades]
     entry_count = len(trades)
     exit_count = sum(1 for t in trades if not t.get("open_at_end"))
 
@@ -8931,7 +9076,9 @@ def preview_strategy_signals(
         out = []
         for t in items[:5]:
             out.append({
-                "bar": int(t.get(bar_key, 0)),
+                "bar": int(t.get(bar_key, 0)) - context_rows + (
+                    int(t.get("bars_held", 0)) if time_key == "exit_time" else 0
+                ),
                 "timestamp": str(t.get(time_key, "")),
                 "price": float(t.get(price_key, 0.0) or 0.0),
             })

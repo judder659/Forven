@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { createEventDispatcher, onMount, tick } from 'svelte';
+	import { beforeNavigate } from '$app/navigation';
 	import {
 		getAgentRow,
 		getAgentWorkspace,
@@ -11,6 +12,7 @@
 	import { deleteForvenAgent, testForvenAgentDiscord, updateForvenAgent, updateForvenAgentDocument } from '$lib/api';
 	import { grantMCPServer, listMCPGrants, listMCPServers, revokeMCPServer, type MCPGrant, type MCPServer } from '$lib/api/mcp';
 	import { addToast } from '$lib/stores/processTracker';
+	import { taskHref } from '$lib/utils/navigationLinks';
 	import type { AttentionAction, AttentionItem } from '$lib/utils/agentsHub/attention';
 	import { STATE_META, agentJob, canPause, fallbackNote, modelParts, stateLine, typeLabel } from '$lib/utils/agentsHub/agents';
 	import type { FailoverContext } from '$lib/utils/agentsHub/failover';
@@ -71,9 +73,11 @@
 	let mcpBusy: string | null = null;
 
 	let nameDraft = agent.name;
+	let savedName = agent.name;
 	let nameSaving = false;
-	let hasDiscordToken = false;
-	let discordToken = '';
+	let legacyToken: 'loading' | 'stored' | 'empty' | 'error' = 'loading';
+	let confirmRemoval = false;
+	let discordError = '';
 	let discordSaving = false;
 	let discordTesting = false;
 	let deleting = false;
@@ -115,11 +119,13 @@
 	}
 
 	async function loadRow() {
+		legacyToken = 'loading';
+		confirmRemoval = false;
 		try {
 			const row = await getAgentRow(agent.id);
-			hasDiscordToken = Boolean(row.has_discord_token);
+			legacyToken = row.id !== agent.id ? 'error' : row.has_discord_token ? 'stored' : 'empty';
 		} catch {
-			// The settings tab still works without the token flag.
+			legacyToken = 'error';
 		}
 	}
 
@@ -153,13 +159,15 @@
 
 	async function saveDoc() {
 		const key = docKey;
+		const submitted = drafts[key];
+		const file = activeDoc.file;
 		docSaving = true;
 		try {
-			await updateForvenAgentDocument(agent.id, key, drafts[key]);
-			saved = { ...saved, [key]: drafts[key] };
-			addToast(`${activeDoc.file} saved. The next run reads it.`, 'success');
+			await updateForvenAgentDocument(agent.id, key, submitted);
+			saved = { ...saved, [key]: submitted };
+			addToast(`${file} saved. The next run reads it.`, 'success');
 		} catch (error) {
-			addToast(error instanceof Error ? error.message : `Could not save ${activeDoc.file}.`, 'error');
+			addToast(error instanceof Error ? error.message : `Could not save ${file}.`, 'error');
 		} finally {
 			docSaving = false;
 		}
@@ -167,10 +175,11 @@
 
 	async function saveName() {
 		const name = nameDraft.trim();
-		if (!name || name === agent.name) return;
+		if (!name || name === savedName) return;
 		nameSaving = true;
 		try {
 			await renameAgent(agent.id, name);
+			savedName = name;
 			addToast(`Renamed to “${name}”.`, 'success');
 			dispatch('changed');
 		} catch (error) {
@@ -180,29 +189,34 @@
 		}
 	}
 
-	async function saveDiscordToken() {
-		const token = discordToken.trim();
-		if (!token) return;
+	async function removeLegacyToken() {
+		if (!confirmRemoval || legacyToken !== 'stored' || discordSaving) return;
 		discordSaving = true;
+		discordError = '';
 		try {
-			const updated = await updateForvenAgent(agent.id, { discord_token: token });
-			hasDiscordToken = Boolean(updated.has_discord_token ?? true);
-			discordToken = '';
-			addToast('Discord bot token saved.', 'success');
+			const updated = await updateForvenAgent(agent.id, { clear_discord_token: true });
+			if (updated.id !== agent.id || updated.has_discord_token !== false) {
+				throw new Error('Removal could not be verified. Check the agent again.');
+			}
+			legacyToken = 'empty';
+			addToast('Unused agent token removed. The shared bot is unchanged.', 'success');
 		} catch (error) {
-			addToast(error instanceof Error ? error.message : 'Could not save the token.', 'error');
+			discordError = error instanceof Error ? error.message : 'Could not remove the token. Try again.';
+			await loadRow();
 		} finally {
+			confirmRemoval = false;
 			discordSaving = false;
 		}
 	}
 
 	async function testDiscord() {
 		discordTesting = true;
+		discordError = '';
 		try {
-			const result = await testForvenAgentDiscord(agent.id, discordToken.trim() || undefined);
+			const result = await testForvenAgentDiscord(agent.id);
 			addToast(`Test message sent to #${result.channel}.`, 'success');
 		} catch (error) {
-			addToast(error instanceof Error ? error.message : 'The test message failed.', 'error');
+			discordError = error instanceof Error ? error.message : 'Check the shared bot settings and try again.';
 		} finally {
 			discordTesting = false;
 		}
@@ -225,9 +239,14 @@
 	}
 
 	function requestClose() {
-		if (dirtyDocs.length > 0 && !confirm('You have unsaved instruction changes. Close and discard them?')) return;
 		dispatch('close');
 	}
+
+	beforeNavigate(({ to, cancel, willUnload }) => {
+		if (!dirtyDocs.length && nameDraft.trim() === savedName) return;
+		if (to?.url.pathname === '/agents' && !to.url.searchParams.get('tab') && to.url.searchParams.get('agent') === agent.id) return;
+		if (willUnload || !confirm('Discard unsaved changes to this agent?')) cancel();
+	});
 
 	function onKey(event: KeyboardEvent) {
 		if (event.key === 'Escape') requestClose();
@@ -274,9 +293,9 @@
 		aria-label={`${agent.name} details`}
 		data-testid="agent-drawer"
 	>
-		<header class="border-b border-sc-line bg-sc-panel px-5 pb-0 pt-4">
-			<div class="flex items-start justify-between gap-4">
-				<div class="min-w-0">
+		<header class="max-h-[50dvh] shrink-0 overflow-y-auto border-b border-sc-line bg-sc-panel px-4 pt-3 sm:px-5 sm:pt-4">
+			<div class="flex flex-col justify-between gap-2 sm:flex-row sm:items-start sm:gap-4">
+				<div class="min-w-0 [overflow-wrap:anywhere]">
 					<div class="flex flex-wrap items-center gap-x-2.5 gap-y-1">
 						<h2 class="text-[18px] font-semibold text-sc-ink">{agent.name}</h2>
 						<span class={`inline-flex items-center rounded border px-1.5 py-px text-[11px] ${TONE_PILL[meta.tone]}`}>{meta.label}</span>
@@ -287,7 +306,7 @@
 						<span class="font-plex-mono">{agent.id}</span> · <span class="font-plex-mono text-sc-ink2">{model.model}</span> on {model.provider}
 					</p>
 				</div>
-				<div class="flex shrink-0 items-center gap-1.5">
+				<div class="flex shrink-0 items-center gap-1.5 max-sm:w-full">
 					<button type="button" class="rounded-md border border-sc-line2 px-2.5 py-1 text-[12px] text-sc-ink2 hover:border-sc-ink hover:text-sc-ink disabled:opacity-40" disabled={workspaceLoading} title="Reload memory, documents and runs" on:click={() => void loadWorkspace()}>{workspaceLoading ? 'Loading…' : 'Reload'}</button>
 					{#if canPause(agent)}
 						<button
@@ -298,16 +317,16 @@
 							on:click={() => dispatch('toggle', agent)}
 						>{toggleBusy ? 'Working…' : agent.enabled ? 'Pause' : 'Resume'}</button>
 					{/if}
-					<button bind:this={closeButton} type="button" class="rounded-md border border-sc-line2 px-2 py-1 text-[12px] text-sc-ink2 hover:border-sc-ink hover:text-sc-ink" aria-label="Close" on:click={requestClose}>✕</button>
+					<button bind:this={closeButton} type="button" class="ml-auto rounded-md border border-sc-line2 px-2 py-1 text-[12px] text-sc-ink2 hover:border-sc-ink hover:text-sc-ink" aria-label="Close" on:click={requestClose}>✕</button>
 				</div>
 			</div>
-			<nav class="-mb-px mt-3 flex gap-1 overflow-x-auto" aria-label="Agent sections">
+			<nav class="-mb-px mt-2 grid grid-cols-3 gap-x-1 sm:mt-3 sm:flex sm:overflow-x-auto" aria-label="Agent sections">
 				{#each TABS as item (item.id)}
 					<button
 						type="button"
 						aria-current={tab === item.id ? 'page' : undefined}
-						class={`whitespace-nowrap border-b-2 px-3 py-2 text-[12.5px] transition-colors ${tab === item.id ? 'border-sc-ink text-sc-ink' : 'border-transparent text-sc-ink3 hover:text-sc-ink'}`}
-						on:click={() => (tab = item.id)}
+						class={`whitespace-nowrap border-b-2 px-1.5 py-2 text-[12.5px] transition-colors sm:px-3 ${tab === item.id ? 'border-sc-ink text-sc-ink' : 'border-transparent text-sc-ink3 hover:text-sc-ink'}`}
+						on:click={() => { confirmRemoval = false; tab = item.id; }}
 					>
 						{item.label}
 						{#if item.id === 'instructions' && dirtyDocs.length > 0}<span class="ml-1 text-[#e7b24a]">●</span>{/if}
@@ -316,7 +335,7 @@
 			</nav>
 		</header>
 
-		<div class="min-h-0 flex-1 overflow-y-auto px-5 py-4">
+		<div class="min-h-0 flex-1 overflow-y-auto px-4 py-3 [overflow-wrap:anywhere] sm:px-5 sm:py-4">
 			{#if tab === 'overview'}
 				<div class="grid gap-4">
 					<p class="m-0 text-[12.5px] text-sc-ink2">{stateLine(agent, now)}</p>
@@ -386,7 +405,7 @@
 							{@const seconds = runSeconds(run.started_at, run.completed_at)}
 							<li class="grid grid-cols-[minmax(0,1fr)_auto] gap-3 px-3 py-2 hover:bg-sc-hover">
 								<div class="min-w-0">
-									<a class="block truncate text-[12px] text-sc-ink hover:underline" href={`/tasks/${encodeURIComponent(run.display_id ?? `T${run.id}`)}?returnTo=${encodeURIComponent('/agents')}`}>{run.title || typeLabel(run.type)}</a>
+									<a class="block truncate text-[12px] text-sc-ink hover:underline" href={taskHref(run, '/agents')}>{run.title || typeLabel(run.type)}</a>
 									<span class="block truncate text-[11px] text-sc-ink3">
 										<span class={TONE_TEXT[runStatusTone(run.status)]}>{run.status}</span> · {typeLabel(run.type)}{seconds !== null ? ` · ${fmtSeconds(seconds)}` : ''}{run.total_tokens ? ` · ${fmtTokens(run.total_tokens)} tok` : ''}{run.cost_usd ? ` · ${fmtCost(run.cost_usd)}` : ''}{run.model_id ? ` · ${run.model_id}` : ''}
 									</span>
@@ -517,7 +536,7 @@
 						<label class="grid gap-1 text-[12px] text-sc-ink2" for="agent-name">Display name</label>
 						<div class="flex gap-2">
 							<input id="agent-name" class="min-w-0 flex-1 rounded-md border border-sc-line2 bg-sc-bg px-2.5 py-1.5 text-[12.5px] text-sc-ink outline-none placeholder:text-sc-ink4 focus:border-sc-ink4" maxlength="60" bind:value={nameDraft} />
-							<button type="button" class="rounded-md border border-sc-line2 px-3 py-1 text-[12px] text-sc-ink2 hover:border-sc-ink hover:text-sc-ink disabled:opacity-40" disabled={nameSaving || !nameDraft.trim() || nameDraft.trim() === agent.name} on:click={saveName}>{nameSaving ? 'Saving…' : 'Rename'}</button>
+							<button type="button" class="rounded-md border border-sc-line2 px-3 py-1 text-[12px] text-sc-ink2 hover:border-sc-ink hover:text-sc-ink disabled:opacity-40" disabled={nameSaving || !nameDraft.trim() || nameDraft.trim() === savedName} on:click={saveName}>{nameSaving ? 'Saving…' : 'Rename'}</button>
 						</div>
 					</section>
 					<section class="rounded-md border border-sc-line bg-sc-panel px-3.5 py-3">
@@ -539,14 +558,32 @@
 							<p class="m-0 mt-1 text-[12px] text-sc-ink3">{job.pauseEffect} A run already in progress finishes.</p>
 						</section>
 					{/if}
-					<section class="grid gap-2 rounded-md border border-sc-line bg-sc-panel px-3.5 py-3">
-						<h3 class="m-0 text-[12.5px] font-medium text-sc-ink">Discord bot</h3>
-						<p class="m-0 text-[12px] text-sc-ink3">Give this agent its own Discord bot so it can post and answer in its channel. {hasDiscordToken ? 'A token is saved; enter a new one to replace it.' : 'No token saved.'}</p>
-						<div class="flex flex-wrap gap-2">
-							<input type="password" autocomplete="off" class="min-w-[220px] flex-1 rounded-md border border-sc-line2 bg-sc-bg px-2.5 py-1.5 text-[12.5px] text-sc-ink outline-none placeholder:text-sc-ink4 focus:border-sc-ink4" placeholder={hasDiscordToken ? '•••••••• saved' : 'Bot token'} bind:value={discordToken} />
-							<button type="button" class="rounded-md border border-sc-line2 px-3 py-1 text-[12px] text-sc-ink2 hover:border-sc-ink hover:text-sc-ink disabled:opacity-40" disabled={discordSaving || !discordToken.trim()} on:click={saveDiscordToken}>{discordSaving ? 'Saving…' : 'Save token'}</button>
-							<button type="button" class="rounded-md border border-sc-line2 px-3 py-1 text-[12px] text-sc-ink2 hover:border-sc-ink hover:text-sc-ink disabled:opacity-40" disabled={discordTesting || (!hasDiscordToken && !discordToken.trim())} on:click={testDiscord}>{discordTesting ? 'Sending…' : 'Send test'}</button>
+					<section class="grid gap-2 rounded-md border border-sc-line bg-sc-panel px-3.5 py-3" data-testid="agent-discord">
+						<h3 class="m-0 text-[12.5px] font-medium text-sc-ink">Discord messages</h3>
+						<p class="m-0 text-[12px] text-sc-ink2">This agent uses the shared Discord bot. A test posts one message to the agent’s channel.</p>
+						<div class="flex flex-wrap items-center gap-3 text-[12px]">
+							<a class="text-[#94c1ff] hover:underline" href="/settings#notifications">Configure Discord →</a>
+							<button type="button" class="rounded-md border border-sc-line2 px-3 py-1.5 text-sc-ink2 hover:text-sc-ink disabled:opacity-40" disabled={discordTesting || discordSaving} on:click={testDiscord}>{discordTesting ? 'Sending…' : 'Send channel test'}</button>
 						</div>
+						{#if discordError}
+							<p class="m-0 break-words text-[12px] text-[#f2956f]" role="alert">{discordError}</p>
+						{/if}
+						{#if legacyToken === 'loading'}
+							<p class="m-0 text-[12px] text-sc-ink3">Checking for an unused token…</p>
+						{:else if legacyToken === 'error'}
+							<p class="m-0 text-[12px] text-[#e7b24a]" role="alert">Could not check for an unused token. <button type="button" class="underline" on:click={loadRow}>Retry check</button></p>
+						{:else if legacyToken === 'stored'}
+							<div class="flex flex-wrap items-center gap-2 border-t border-sc-line pt-2 text-[12px]">
+								{#if confirmRemoval}
+									<p class="m-0 w-full text-[#e7b24a]">Permanently remove this agent’s unused token? The shared bot and older backups will stay unchanged.</p>
+									<button class="rounded-md border border-sc-line2 px-3 py-1.5" type="button" disabled={discordSaving} on:click={() => (confirmRemoval = false)}>Keep token</button>
+									<button class="rounded-md border border-[#e5574f]/60 px-3 py-1.5 text-[#f2956f]" type="button" disabled={discordSaving || discordTesting} on:click={removeLegacyToken}>{discordSaving ? 'Removing…' : 'Confirm removal'}</button>
+								{:else}
+									<p class="m-0 text-sc-ink2">An older version saved a separate token here. Revoke it in Discord if no other service uses it.</p>
+									<button class="rounded-md border border-sc-line2 px-3 py-1.5 text-sc-ink2 hover:text-sc-ink" type="button" on:click={() => (confirmRemoval = true)}>Remove unused token</button>
+								{/if}
+							</div>
+						{/if}
 					</section>
 					{#if !agent.is_core}
 						<section class="rounded-md border border-[#e5574f]/35 bg-[#e5574f]/[0.04] px-3.5 py-3">

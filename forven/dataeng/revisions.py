@@ -29,7 +29,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from forven.data import _now_iso, _replace_with_retry, symbol_to_fs
+from forven.data import AsOfReconstructionError, _assert_safe_dataset_component, _now_iso, _replace_with_retry, symbol_to_fs
 
 log = logging.getLogger(__name__)
 
@@ -67,7 +67,13 @@ def revisions_root() -> Path:
 
 
 def revision_path(symbol: str, timeframe: str) -> Path:
-    return revisions_root() / symbol_to_fs(symbol) / f"{timeframe}.parquet"
+    fs_symbol = _assert_safe_dataset_component("symbol", symbol_to_fs(symbol))
+    tf = _assert_safe_dataset_component("timeframe", timeframe)
+    root = revisions_root().resolve()
+    path = (root / fs_symbol / f"{tf}.parquet").resolve()
+    if not path.is_relative_to(root):
+        raise ValueError("revision log path escapes the revisions directory")
+    return path
 
 
 def _read_parquet_frame(path: Path) -> pd.DataFrame | None:
@@ -90,10 +96,11 @@ def _write_parquet_frame(path: Path, frame: pd.DataFrame) -> None:
     tmp = Path(str(path) + ".tmp")
     # SECURITY (audit 2026-06-22, L7): write parquet only, never pickle, so the
     # reader never has a reason to deserialize a pickle. pyarrow is a hard dep.
-    import pyarrow as pa
     import pyarrow.parquet as pq
 
-    table = pa.Table.from_pandas(frame, preserve_index=False)
+    from forven.columnar import frame_to_arrow
+
+    table = frame_to_arrow(frame)
     pq.write_table(table, tmp, compression="zstd")
     # Force the tmp bytes durable before the rename — a power loss between
     # write and replace must not leave a truncated log and a dangling target.
@@ -116,6 +123,38 @@ def read_revisions(symbol: str, timeframe: str) -> pd.DataFrame | None:
     if not set(_REVISION_COLUMNS).issubset(frame.columns):
         return None
     return frame[_REVISION_COLUMNS]
+
+
+def _checked_revisions(symbol: str, timeframe: str, *, decode_times: bool) -> pd.DataFrame | None:
+    """Only a missing file means there were no restatements.
+
+    A damaged log must stay intact for recovery. A subsequent append cannot
+    repair earlier evidence by silently starting a new log at sequence one.
+    """
+    frame = read_revisions(symbol, timeframe)
+    if frame is None:
+        path = revision_path(symbol, timeframe)
+        if path.exists():
+            raise AsOfReconstructionError(f"revision log unreadable: {path}. Restore it from backup.")
+        return None
+
+    # ISO stamps written on a whole second omit the fractional part. Inferring
+    # one format from the first row would silently discard the other precision.
+    observed = pd.to_datetime(frame["observed_at"], utc=True, errors="coerce", format="ISO8601")
+    bars = pd.to_datetime(frame["timestamp"], utc=True, errors="coerce", format="ISO8601")
+    seq = pd.to_numeric(frame["seq"], errors="coerce")
+    if (
+        observed.isna().any() or bars.isna().any() or seq.isna().any()
+        or (seq < 1).any() or (seq % 1 != 0).any() or seq.duplicated().any()
+        or not np.isfinite(frame[_PRICE_COLUMNS].to_numpy(dtype="float64", na_value=np.nan)).all()
+    ):
+        raise AsOfReconstructionError(
+            f"Invalid revision log for {symbol} {timeframe}. Restore it from backup."
+        )
+    # Keep the original ISO text on disk when appending new rows.
+    if decode_times:
+        return frame.assign(timestamp=bars, observed_at=observed, seq=seq)
+    return frame.assign(seq=seq)
 
 
 def _restated_prior_rows(prior: pd.DataFrame | None, new: pd.DataFrame | None) -> pd.DataFrame:
@@ -160,14 +199,8 @@ def append_revision(symbol: str, timeframe: str, prior_rows: pd.DataFrame, obser
         return 0
     path = revision_path(symbol, timeframe)
     with _get_revision_lock(symbol, timeframe):
-        existing = _read_parquet_frame(path)
-
-        start_seq = 0
-        if existing is not None and not existing.empty and "seq" in existing.columns:
-            try:
-                start_seq = int(pd.to_numeric(existing["seq"], errors="coerce").max())
-            except (TypeError, ValueError):
-                start_seq = 0
+        existing = _checked_revisions(symbol, timeframe, decode_times=False)
+        start_seq = int(existing["seq"].max()) if existing is not None else 0
 
         rows = prior_rows.copy()
         rows["timestamp"] = pd.to_datetime(rows["timestamp"], utc=True, errors="coerce")
@@ -175,15 +208,15 @@ def append_revision(symbol: str, timeframe: str, prior_rows: pd.DataFrame, obser
         rows["seq"] = list(range(start_seq + 1, start_seq + 1 + len(rows)))
         rows = rows[_REVISION_COLUMNS]
 
-        if existing is not None and not existing.empty and set(_REVISION_COLUMNS).issubset(existing.columns):
-            combined = pd.concat([existing[_REVISION_COLUMNS], rows], ignore_index=True)
-        else:
-            combined = rows
+        combined = pd.concat([existing, rows], ignore_index=True) if existing is not None else rows
         _write_parquet_frame(path, combined)
     return len(rows)
 
 
-def capture_restatements(symbol: str, timeframe: str, new_frame: pd.DataFrame, *, observed_at: str | None = None) -> int:
+def capture_restatements(
+    symbol: str, timeframe: str, new_frame: pd.DataFrame, *,
+    observed_at: str | None = None, prior: pd.DataFrame | None = None,
+) -> int:
     """Append the prior values of any bars restated by ``new_frame``.
 
     Called from ``data.save_parquet`` BEFORE the new frame replaces the lake file,
@@ -193,12 +226,10 @@ def capture_restatements(symbol: str, timeframe: str, new_frame: pd.DataFrame, *
     that revision. Best-effort and additive: it only ever writes to the separate
     revisions log, never to the lake.
     """
-    try:
+    if prior is None:
         from forven.data import read_lake_frame
 
         prior = read_lake_frame(symbol, timeframe)
-    except Exception:
-        prior = None
     restated = _restated_prior_rows(prior, new_frame)
     if restated.empty:
         return 0
@@ -407,8 +438,6 @@ def reconstruct_as_of(main_frame: pd.DataFrame, symbol: str, timeframe: str, as_
     (an unparseable ``as_of``, a revision log that exists but cannot be read):
     returning the latest values instead would silently break the pin (plan F4).
     """
-    from forven.data import AsOfReconstructionError
-
     try:
         return _reconstruct_as_of(main_frame, symbol, timeframe, as_of)
     except AsOfReconstructionError:
@@ -418,8 +447,6 @@ def reconstruct_as_of(main_frame: pd.DataFrame, symbol: str, timeframe: str, as_
 
 
 def _reconstruct_as_of(main_frame: pd.DataFrame, symbol: str, timeframe: str, as_of: object) -> pd.DataFrame:
-    from forven.data import AsOfReconstructionError
-
     as_of_ts = pd.Timestamp(as_of)
     if pd.isna(as_of_ts):
         raise AsOfReconstructionError(f"as_of is not a timestamp: {as_of!r}")
@@ -438,18 +465,9 @@ def _reconstruct_as_of(main_frame: pd.DataFrame, symbol: str, timeframe: str, as
     if result.empty:
         return result
 
-    revisions = read_revisions(symbol, timeframe)
-    if revisions is None or revisions.empty:
-        log_path = revision_path(symbol, timeframe)
-        if log_path.exists():
-            # Present but unreadable or malformed: "no restatements" would be a lie.
-            raise AsOfReconstructionError(f"revision log unreadable: {log_path}")
+    revs = _checked_revisions(symbol, timeframe, decode_times=True)
+    if revs is None:
         return result
-
-    revs = revisions.copy()
-    revs["observed_at"] = pd.to_datetime(revs["observed_at"], utc=True, errors="coerce")
-    revs["timestamp"] = pd.to_datetime(revs["timestamp"], utc=True, errors="coerce")
-    revs["seq"] = pd.to_numeric(revs["seq"], errors="coerce").fillna(0)
     qualifying = revs[revs["observed_at"] > as_of_ts]
     if qualifying.empty:
         return result

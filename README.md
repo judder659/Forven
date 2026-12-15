@@ -9,8 +9,8 @@
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0--or--later-blue.svg" alt="License: AGPL-3.0-or-later"></a>
   <a href="https://github.com/judder659/Forven/actions/workflows/ci.yml"><img src="https://github.com/judder659/Forven/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
-  <img src="https://img.shields.io/badge/python-3.11%2B-3776ab.svg" alt="Python 3.11+">
-  <img src="https://img.shields.io/badge/SvelteKit-5-ff3e00.svg" alt="SvelteKit 5">
+  <img src="https://img.shields.io/badge/python-3.11.5%2B-3776ab.svg" alt="Python 3.11.5+">
+  <img src="https://img.shields.io/badge/Svelte-5-ff3e00.svg" alt="Svelte 5">
   <a href="https://forven.app"><img src="https://img.shields.io/badge/docs-forven.app-0b7285.svg" alt="Docs"></a>
   <a href="https://discord.gg/vzSQTneq6a"><img src="https://img.shields.io/badge/chat-Discord-5865f2.svg" alt="Discord"></a>
 </p>
@@ -18,32 +18,22 @@
 ---
 
 > [!WARNING]
-> **Research software. Not financial advice.** Forven runs in **paper mode** by default: strategies trade with simulated fills against live market data, and no real money is at risk. Real-money trading exists in the code but is unsupported, off by default, and needs several deliberate opt-ins. Backtest and paper results do not predict live results, and Forven's own metrics can be wrong. See [`DISCLAIMER.md`](DISCLAIMER.md).
+> **Forven 1.0.0 is research software.** Paper mode is the default and the only supported execution mode. It simulates fills. Testnet sends orders to a test exchange. Mainnet can spend real funds, including during probation. Neither a backtest nor a paper result establishes profitability. See the [disclaimer](DISCLAIMER.md).
 
-## Why Forven
+## What you can do
 
-Most trading ideas look good in a backtest and fail with real data. Forven is built around that fact. It generates many candidate strategies, tries hard to break each one, and only lets the survivors collect forward evidence in paper trading. Everything runs on your own machine, with your own model and exchange credentials, and there is no Forven account or server.
+Start with a built-in strategy and historical BTC prices on your own machine. You can run a manual backtest, read the report and compare results without an AI subscription or an exchange account. There is no Forven account. Connecting a provider sends requests and relevant context to that provider and can incur charges.
 
-## Features
+- **Research** covers data coverage, Strategy Creator, manual backtests, searchable history and The Forge. Reports show their engine version, costs and missing observations.
+- **Trading** separates simulated fills, exchange activity and the combined trade history. Risk shows limits and the kill switch.
+- **Automation** includes AI research agents, Brain and Bot Factory. Create a grid, DCA, signal follower or AI bot, replay its saved settings and compare results in Arena.
+- **System** includes pipeline activity in Operations, Diagnostics, Integrations and Settings. Use the [agent client](forven/agent/README.md) or [MCP server](docs/mcp-server.md) to inspect the same backend from other tools.
 
-| | |
-|---|---|
-| **AI research team** | Strategy, quant-research, risk and execution agents propose hypotheses, write strategy code and run it through validation. Works with OpenAI, Anthropic, MiniMax, OpenRouter, DeepSeek, Gemini, Mistral, xAI and Groq, by API key or (for supported providers) OAuth sign-in. |
-| **Backtester** | Bar-by-bar execution with vectorised signal generation, cost and slippage modelling, and a research holdout period that strategies never see during development. |
-| **The Gauntlet** | A robustness battery (walk-forward, Monte Carlo, parameter jitter, cost stress, regime split) plus an optional Deflated Sharpe check. It decides which strategies advance. |
-| **Paper trading** | Survivors paper-trade automatically with stop-losses, a drawdown kill switch and fill reconciliation. A breadth test across about 15 coins can let a strategy paper-trade several coins at once. |
-| **Live probation** | Probation uses real money at reduced size. By default it requires five matching home-market paper trades, or two over at least 21 days for slow strategies, alongside the other entry checks. Automatic entry and graduation are off by default. |
-| **Bot Factory** | Build AI-driven or rule-based bots (grid, DCA, signal follower), replay them on history and compare them side by side. Bots never hold exchange keys, and on Windows they run in a sandbox. |
-| **Dashboard** | A SvelteKit operator console for the pipeline, strategies, agents, risk, data, approvals and diagnostics. |
-| **MCP server** | Drive Forven from Claude, Codex or any other MCP client. See [`docs/mcp-server.md`](docs/mcp-server.md). |
+## Quick start from source
 
-## Project status
+**Already used Forven on this machine?** Read the [upgrade guide](docs/UPGRADE.md) before launching. A new checkout can open your existing databases and resume work. The following steps assume a fresh profile.
 
-Forven is under active development and changes quickly. It is a research tool: **no strategy produced by Forven has yet been proven profitable in live trading**, and you should treat every reported number with skepticism until it holds up on forward data.
-
-## Quick start
-
-**Requirements:** Python 3.11+, Node.js 20.19+ (or 22+) and git.
+Use Git, Python 3.11.5 or later, and Node.js 20.19+ on 20.x, 22.12+ on 22.x, or 24+. Check the revision you intend to run. Cloning the default branch alone does not identify a release.
 
 ```bash
 git clone https://github.com/judder659/Forven.git
@@ -52,102 +42,88 @@ cd Forven
 
 ### Windows
 
-The PowerShell launcher creates `.venv`, installs backend and frontend dependencies, initialises the database and starts everything:
+In PowerShell, start the launcher from the repository root. It prepares the environment and checks dependencies.
 
 ```powershell
+$env:FORVEN_BIND_HOST = '127.0.0.1'
+$env:FORVEN_EXECUTION_MODE = 'paper'
 $env:START_BOT = '0'
 $env:START_DAEMON = '0'
 powershell -ExecutionPolicy Bypass -File .\start_all.ps1
 ```
 
-For a desktop window with Start, Stop and Restart buttons, see [`docs/desktop-launcher.md`](docs/desktop-launcher.md).
-
-### macOS / Linux
+### macOS and Linux
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
 python -m pip install -e .
-(cd frontend && npm install)
-cp .env.example .env
-START_BOT=0 START_DAEMON=0 bash start_all.sh
+python -m forven.preflight
+(cd frontend && npm ci)
+FORVEN_BIND_HOST=127.0.0.1 FORVEN_EXECUTION_MODE=paper START_BOT=0 START_DAEMON=0 bash start_all.sh
 ```
 
-On Linux, `./launcher.sh install` adds Forven to your applications menu, opening a launcher window to start, reload the backend, restart or stop, and `./launcher.sh autostart on` starts Forven after every reboot; see [`docs/desktop-launcher.md`](docs/desktop-launcher.md#linux).
+The Bash launcher sources a local `.env` if present. Review it first because it can override the shell values. The [desktop launcher guide](docs/desktop-launcher.md) describes the optional launch controls.
 
-Then open **http://127.0.0.1:5173**. The API listens on `http://127.0.0.1:8003` (health check: `/api/health`). [`docs/FIRST_RUN_CHECKLIST.md`](docs/FIRST_RUN_CHECKLIST.md) walks through the first session.
+### Run your first backtest
 
-### Connect a model provider
+1. Open [the dashboard](http://127.0.0.1:5173). Select **Paper Trading**, skip the AI connection and continue without a market download.
+2. Choose **Run a Manual Backtest**, or open [Try an example](http://127.0.0.1:5173/backtest/new?example=1). If the BTC/USDT hourly library is empty, choose **Use bundled BTC history**.
+3. Select **Run backtest** once, then **Open full report**. Check the scoring period, trades, costs and any coverage warnings. The offline example cannot be pinned or used to qualify a strategy.
+4. Open **Research → Manual Backtest** for a regular run. Find saved reports in **Backtest history**. The [first-run checklist](docs/FIRST_RUN_CHECKLIST.md) covers missing data, interrupted jobs and troubleshooting.
 
-Your keys stay on your machine and are never sent to any Forven server.
+### Optional connections
 
-- **API key:** add it in the dashboard under **Settings → Agents**, or set the provider's environment variable before starting (for example `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`).
-- **OAuth sign-in:** `python -m forven auth login openai` (or `minimax`). Check with `python -m forven auth status`.
+Use **Agents → Setup → Providers** to connect a model, then **Agent models** to review assignments. For supported command-line logins, use `python -m forven auth login openai` or `python -m forven auth login minimax` and check `python -m forven auth status`. Exchange credentials and the network are under **Settings → Exchange**. Keep both connections optional during the first session.
 
-Exchange credentials (Hyperliquid testnet by default) are added under **Settings**. Paper trading needs no exchange keys.
-
-## How it works
+## How a strategy advances
 
 ```mermaid
 flowchart LR
-    A[AI agents] -->|propose| B[Backtest]
+    A[Strategy] --> B[Quick Screen]
     B --> C[Gauntlet]
-    C -->|survivors| D[Paper trading]
-    D -->|entry checks| E[Live probation]
-    E -->|graduation checks| F[Full size]
-    C -->|fail| G[Archive]
-    D -->|losing| G
+    C --> D[Paper]
+    D --> E[Probation]
+    E --> F[Graduated live]
+    B -->|measured failure| G[Rejected]
+    C -->|measured failure| G
+    B -->|untestable| H[Archived]
 ```
 
-1. **Propose.** Agents write strategies from hypotheses, research sources and past results.
-2. **Test.** Each strategy is backtested, then put through the Gauntlet.
-3. **Paper.** Survivors trade simulated positions. Pool caps are optional. The separate sequential evidence report defaults to 20 forward trades and 30 days. Probation has its own entry criteria.
-4. **Probation.** Real money is at risk from the first probation order. The standard rule has no minimum duration. Strategies below three backtest trades per month use the slow rule. Only complete home-market trades from the current paper period and validated configuration count. The net result must be at least breakeven.
-5. **Graduation.** Default targets are 25% at entry, 50% after five measured live trades and full-size review after ten. Missing returns block increases. Manual starts require `PROBATION` and manual graduation requires `GO LIVE`. Enabling automatic entry also enables size steps. Automatic graduation is separate. Enabled actions can occur without another confirmation.
+This diagram shows the main path. **Operations → Strategies** shows queues, worker activity and reasons for waiting. In **The Forge**, open the strategy to see the measured value, the requirement and the next action. Missing evidence, a busy worker and a full paper pool do not count as merit failures. A strategy archived as `untestable:<code>` needs its testing issue addressed.
 
-More detail: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and [`docs/USER_MANUAL.md`](docs/USER_MANUAL.md).
-
-## Tech stack
-
-| Layer | Technology |
-|---|---|
-| Backend | Python 3.11+, FastAPI, uvicorn |
-| Frontend | SvelteKit 2, Svelte 5, Tailwind CSS, Vite |
-| Storage | SQLite and workspace files under `FORVEN_HOME` (default `~/.forven`); ChromaDB for agent memory; DuckDB/Parquet market data |
-| Exchanges | Hyperliquid (testnet by default), via CCXT and the Hyperliquid SDK |
+Quick Screen checks the backtest and data. The Gauntlet checks robustness, including walk-forward, parameter jitter, Monte Carlo, regime split and cost stress. Paper admission can require operator approval. Paper results build forward evidence. Probation and graduation each have further mandatory checks. Automatic entry and graduation are off by default. See the [user manual](docs/USER_MANUAL.md) for the current rules and the [1.0.0 notes](docs/release-notes/v1.0.0.md) for changes.
 
 ## Configuration and safety
 
-Start from [`.env.example`](.env.example) and set only what you need. The settings that matter most:
+| Setting | What to check |
+|---|---|
+| `FORVEN_HOME` | The profile defaults to `~/.forven`. Preserve it, any external encryption key, custom strategies, market data and result files before upgrading. |
+| `FORVEN_EXECUTION_MODE` | Keep `paper`. The unsupported exchange path has additional checks. Mainnet requires explicit authorization including `FORVEN_ALLOW_MAINNET=1`. |
+| `FORVEN_BIND_HOST` | Set `127.0.0.1` explicitly for local access. A non-loopback bind requires both server access keys. |
+| `FORVEN_API_KEY` and `FORVEN_OPERATOR_KEY` | Configured keys apply even on localhost. Verify the server address at sign-in. Never put these keys in a frontend build, a URL or a chat message. |
+| `START_BOT` and `START_DAEMON` | These control the separate Discord bot and daemon processes. The backend can still run scheduled work and recover existing Bot Factory workers. |
 
-| Setting | Default | What it does |
-|---|---|---|
-| `FORVEN_EXECUTION_MODE` | `paper` | `paper` is the only supported mode. `live` is unsupported; a real-money order also needs `FORVEN_ALLOW_MAINNET=1` and mainnet credentials. |
-| `FORVEN_BIND_HOST` | `127.0.0.1` | Localhost only, for both the API and the dashboard on :5173. Binding to `0.0.0.0` or a LAN address requires `FORVEN_API_KEY` and `FORVEN_OPERATOR_KEY`, or the app refuses to start; it also lets other devices open the dashboard. |
-| `FORVEN_API_KEY`, `FORVEN_OPERATOR_KEY` | unset | Protect the API and its dangerous endpoints. Set both if anything beyond your own machine can reach it. |
-| `START_BOT`, `START_DAEMON` | varies | Start the Discord bot and the separate trading daemon. |
-| `FORVEN_HOME` | `~/.forven` | Where the database, logs and workspace live. |
+Use **Settings → Data → Storage & archives** to check local space and [archive backups and older results](docs/USER_MANUAL.md#store-backups-and-older-results-on-another-drive) on a mounted drive. Live databases stay local.
 
-Never commit `.env`, `*.db`, auth tokens or API keys (they are gitignored). Security reports go through [`SECURITY.md`](SECURITY.md).
+See [the environment template](.env.example) and [security reporting](SECURITY.md). Keep credentials, private databases and backups out of version control.
 
 ## Development
 
+The backend uses FastAPI and SQLite. The frontend uses SvelteKit 2, Svelte 5, Tailwind CSS and Vite. The source dashboard uses port 5173 and the API uses port 8003 by default. `python -m forven --help` lists CLI commands. [Architecture](docs/ARCHITECTURE.md) maps the services and the [repository guide](AGENTS.md) covers code conventions.
+
+Run checks in a separate checkout and disposable profile. Install the test extra and dashboard dependencies first.
+
 ```bash
-# Backend only
-python -m uvicorn --app-dir . forven.api:app --host 127.0.0.1 --port 8003 --reload
-
-# Frontend only
-cd frontend && npm run dev
-
-# CLI
-python -m forven --help
-
-# Tests and checks
-python -m pytest tests -q
+python -m pip install -e '.[test]'
+(cd frontend && npm ci)
 python -m ruff check forven tests
-cd frontend && npm test && npm run check
+python -m pytest tests -q
+(cd frontend && npm run check && npm test)
 ```
+
+See the [release guide](docs/RELEASING.md) for browser, clean-install and recovery checks.
 
 ## Documentation and community
 

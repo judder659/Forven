@@ -171,7 +171,9 @@ def _make_bot():
 def test_start_bot_uses_the_sandbox_when_usable(forven_db, monkeypatch):
     bot_id = _make_bot()
     monkeypatch.setattr(mgr, "bot_sandbox_status", lambda: iso.SandboxStatus(True, []))
-    monkeypatch.setattr(mgr.subprocess, "Popen", lambda *a, **k: pytest.fail("started unsandboxed"))
+    # A cold import of the market data client can run Git to read a dependency
+    # version. Intercept only this manager's normal bot launch.
+    monkeypatch.setattr(mgr.BotManager, "_spawn_unsandboxed", lambda *a, **k: pytest.fail("started unsandboxed"))
     seen = {}
 
     def fake_spawn(argv, *, env, cwd, log_path):
@@ -204,7 +206,7 @@ def test_start_bot_falls_back_to_a_normal_start(forven_db, monkeypatch, status):
     bot_id = _make_bot()
     monkeypatch.setattr(mgr, "bot_sandbox_status", lambda: status)
     monkeypatch.setattr(mgr, "spawn_sandboxed", lambda *a, **k: pytest.fail("used the sandbox"))
-    monkeypatch.setattr(mgr.subprocess, "Popen", lambda *a, **k: _FakePopen())
+    monkeypatch.setattr(mgr.BotManager, "_spawn_unsandboxed", lambda *a, **k: _FakePopen())
     assert mgr.BotManager().start_bot(bot_id)["pid"] == 4242
 
 
@@ -216,7 +218,7 @@ def test_start_bot_falls_back_when_the_sandboxed_spawn_fails(forven_db, monkeypa
         raise iso.SandboxUnavailable("CreateProcessAsUserW failed")
 
     monkeypatch.setattr(mgr, "spawn_sandboxed", fail)
-    monkeypatch.setattr(mgr.subprocess, "Popen", lambda *a, **k: _FakePopen())
+    monkeypatch.setattr(mgr.BotManager, "_spawn_unsandboxed", lambda *a, **k: _FakePopen())
     assert mgr.BotManager().start_bot(bot_id)["pid"] == 4242
 
 

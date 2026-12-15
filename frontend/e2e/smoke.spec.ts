@@ -24,7 +24,7 @@ test.describe('startup and canonical execution status', () => {
 		expect(settings.trading_mode).toBe('paper');
 	});
 
-	test('the app shell renders with the risk disclaimer', async ({ page }) => {
+	test('the app shell renders with the risk disclaimer', async ({ page, baseURL }) => {
 		const liveFrame = new Promise<string>((resolve) => {
 			page.on('websocket', (socket) => {
 				if (new URL(socket.url()).pathname !== '/api/ws/live') return;
@@ -36,7 +36,7 @@ test.describe('startup and canonical execution status', () => {
 		// banner must be visible — its absence on first load means either the
 		// shell failed to render or the paper-only disclaimer regressed.
 		await expect(page.getByText('Paper + testnet only.')).toBeVisible({ timeout: 15_000 });
-		expect(await liveFrame).toBe('ws://127.0.0.1:4173/api/ws/live');
+		expect(await liveFrame).toBe(new URL('/api/ws/live', baseURL).href.replace(/^http/, 'ws'));
 	});
 });
 

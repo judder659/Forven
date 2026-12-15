@@ -5,10 +5,12 @@ was missing, so an update that added or bumped an npm package left the
 dashboard on stale packages until someone reinstalled by hand. This records a
 hash of the lockfile next to the installed packages and reinstalls when it
 changes. The ``start_all`` supervisors and the Windows watchdog call it after
-an in-app update, with the dashboard stopped (Windows locks files a running
-Vite holds open).
+an in-app update. Prepare dependencies separately while Vite runs. Stop
+Vite only to activate the verified directory, since Windows locks open files.
 
     python -m forven.frontend_deps check     # exit 0 = in step, 3 = install needed
+    python -m forven.frontend_deps prepare   # stage a clean npm ci
+    python -m forven.frontend_deps activate  # switch modules with Vite stopped
     python -m forven.frontend_deps install   # npm install, then record the lockfile hash
 
 Standard library only, so it runs before anything else is importable.
@@ -21,6 +23,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 NEEDS_INSTALL = 3
@@ -93,6 +96,83 @@ def install(frontend: Path | None = None) -> int:
     return 0
 
 
+def _stage(frontend: Path) -> Path:
+    digest = hashlib.sha256()
+    for manifest in ("package.json", "package-lock.json"):
+        digest.update(hashlib.sha256((frontend / manifest).read_bytes()).digest())
+    return frontend.parent / ".tmp" / f"dashboard-{digest.hexdigest()}"
+
+
+def _ready(stage: Path) -> bool:
+    modules = stage / "node_modules"
+    return (
+        not stage.is_symlink() and not modules.is_symlink()
+        and not (stage / "previous").exists() and not needs_install(stage)
+        and _stage(stage).name == stage.name
+        and any((modules / ".bin" / name).is_file() for name in ("vite", "vite.cmd"))
+    )
+
+
+def prepare(frontend: Path | None = None) -> int:
+    """Install into an isolated directory. Never modify packages used by Vite."""
+    frontend = frontend or _frontend_dir()
+    try:
+        stage = _stage(frontend)
+        if _ready(stage):
+            return 0
+        npm = _npm()
+        if not npm:
+            raise OSError("npm not found")
+        stage.parent.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=stage.parent) as scratch:
+            work = Path(scratch)
+            for manifest in ("package.json", "package-lock.json"):
+                shutil.copyfile(frontend / manifest, work / manifest)
+            result = subprocess.call(
+                [npm, "ci", "--no-audit", "--no-fund", "--engine-strict"],
+                cwd=str(work), timeout=_INSTALL_TIMEOUT_S, creationflags=_CREATION_FLAGS,
+            )
+            if result or _stage(work).name != stage.name or _stage(frontend) != stage:
+                raise OSError("npm ci failed or the package manifests changed")
+            if not any((work / "node_modules" / ".bin" / name).is_file() for name in ("vite", "vite.cmd")):
+                raise OSError("npm ci did not install Vite")
+            _stamp_path(work).write_text(str(_lock_hash(work)) + "\n", encoding="utf-8")
+            # Build a complete directory before publishing it for activation.
+            if stage.exists():
+                raise OSError("a previous stage is incomplete")
+            work.rename(stage)
+        return 0
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"Dashboard preparation failed: {exc}", file=sys.stderr)
+        return 1
+
+
+def activate(frontend: Path | None = None) -> int:
+    """Replace only a matching, prepared dependency tree. Restore on rename failure."""
+    frontend = frontend or _frontend_dir()
+    try:
+        stage = _stage(frontend)
+        if not _ready(stage):
+            raise OSError("no matching dashboard packages")
+        modules = frontend / "node_modules"
+        previous = stage / "previous"
+        if modules.is_symlink() or previous.exists():
+            raise OSError("nonstandard or interrupted installation requires review")
+        if modules.exists():
+            modules.rename(previous)
+        try:
+            (stage / "node_modules").rename(modules)
+        except OSError:
+            if previous.exists():
+                previous.rename(modules)
+            raise
+        shutil.rmtree(stage, ignore_errors=True)
+        return 0
+    except OSError as exc:
+        print(f"Dashboard activation failed: {exc}", file=sys.stderr)
+        return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     command = args[0] if args else "check"
@@ -104,7 +184,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if command == "install":
         return install()
-    print(f"usage: python -m forven.frontend_deps [check|install] (got {command!r})", file=sys.stderr)
+    if command == "prepare":
+        return prepare()
+    if command == "activate":
+        return activate()
+    print(f"usage: python -m forven.frontend_deps [check|install|prepare|activate] (got {command!r})", file=sys.stderr)
     return 2
 
 

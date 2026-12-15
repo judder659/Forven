@@ -225,7 +225,9 @@ def fair_sample_window_days() -> float | None:
         quick_screen = load_pipeline_config().get("quick_screen") or {}
         if str(quick_screen.get("rule") or "strict").strip().lower() != "fair_sample":
             return None
-        return max(1.0, float(quick_screen.get("max_window_days") or 1460))
+        from forven.quick_screen_rule import window_ceiling_days
+
+        return float(window_ceiling_days(quick_screen))
     except Exception:
         return None
 
@@ -299,29 +301,25 @@ def quick_screen_preview(metrics: object) -> tuple[str, list[str]]:
         cfg = {}
     whole = quick_screen_rule.whole_window(metrics)
 
-    def _num(value: object) -> float | None:
-        try:
-            number = float(value)
-        except (TypeError, ValueError):
-            return None
-        return number if math.isfinite(number) else None
-
+    observed = quick_screen_rule.screen_measurements(metrics, whole=whole)
     parts = []
-    total_return = _num(whole.get("total_return_pct"))
+    total_return = observed.total_return
     if total_return is not None:
         parts.append(f"return {total_return * 100:+.2f}%")
-    sharpe = _num(whole.get("sharpe", whole.get("sharpe_ratio")))
+    sharpe = observed.sharpe
     if sharpe is not None:
         parts.append(f"Sharpe {sharpe:.2f}")
     profit_factor = quick_screen_rule.profit_factor_of(whole)
     if profit_factor is not None:
         parts.append("profit factor inf" if math.isinf(profit_factor) else f"profit factor {profit_factor:.2f}")
     in_sample, out_of_sample = quick_screen_rule._slices(metrics)
-    is_sharpe = _num(in_sample.get("sharpe", in_sample.get("sharpe_ratio")))
-    oos_sharpe = _num(out_of_sample.get("sharpe", out_of_sample.get("sharpe_ratio")))
+    is_sharpe = quick_screen_rule.measured_number(in_sample, "sharpe", "sharpe_ratio")
+    oos_sharpe = quick_screen_rule.measured_number(out_of_sample, "sharpe", "sharpe_ratio")
     if is_sharpe is not None and oos_sharpe is not None:
         parts.append(f"in-sample/out-of-sample Sharpe {is_sharpe:.2f}/{oos_sharpe:.2f}")
-    failures = list(quick_screen_rule.fair_sample_failures(metrics, cfg))
+    failures, missing = quick_screen_rule.fair_sample_assessment(metrics, cfg)
+    if missing:
+        parts.append(missing)
     if is_sharpe is not None and oos_sharpe is not None and is_sharpe > 0 > oos_sharpe:
         # The robustness score is the OOS/IS Sharpe ratio and must not be negative.
         failures.append("out-of-sample Sharpe is negative while in-sample is positive (robustness below 0)")

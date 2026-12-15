@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sqlite3
 
 ENABLED_VALUES = {"1", "true", "yes", "on"}
 UNLIMITED_CAP_VALUES = {"", "0", "none", "null", "unlimited", "off", "disabled"}
@@ -63,7 +64,7 @@ PIPELINE_SATURATION_THRESHOLD = 100
 PIPELINE_RESUME_THRESHOLD = 60
 
 
-def stage_wip_cap(stage: str) -> int | None:
+def stage_wip_cap(stage: str, *, required: bool = False) -> int | None:
     """Return the configured WIP cap for ``stage`` or None if no cap applies."""
     normalized = str(stage or "").strip().lower()
     if not normalized:
@@ -82,7 +83,8 @@ def stage_wip_cap(stage: str) -> int | None:
         if override is not sentinel:
             return _coerce_wip_cap(override)
     except Exception:
-        pass
+        if required:
+            raise
     return STAGE_WIP_CAPS.get(normalized)
 
 
@@ -91,28 +93,31 @@ def count_active_in_stage(stage: str) -> int:
     normalized = str(stage or "").strip().lower()
     if not normalized:
         return 0
-    try:
-        from forven.db import get_db
-        with get_db() as conn:
-            row = conn.execute(
-                """SELECT COUNT(*) AS c FROM strategies
-                   WHERE LOWER(TRIM(stage)) = ?
-                     AND LOWER(TRIM(COALESCE(status, ''))) NOT IN ('archived', 'rejected')""",
-                (normalized,),
-            ).fetchone()
-        return int(row["c"]) if row else 0
-    except Exception as exc:
-        log.warning("count_active_in_stage(%s) failed: %s", normalized, exc)
-        return 0
+    from forven.db import kv_read_scope
+
+    with kv_read_scope() as conn:
+        row = conn.execute(
+            """SELECT COUNT(*) AS c FROM strategies
+               WHERE LOWER(TRIM(stage)) = ?
+                 AND LOWER(TRIM(COALESCE(status, ''))) NOT IN ('archived', 'rejected')""",
+            (normalized,),
+        ).fetchone()
+    return int(row["c"])
 
 
-def check_stage_wip_capacity(target_stage: str) -> tuple[bool, int, int | None, str]:
-    """Return (has_capacity, current_count, cap, reason) for a transition into target_stage.
+def check_stage_wip_capacity(
+    target_stage: str, *, connection: sqlite3.Connection | None = None,
+) -> tuple[bool, int, int | None, str]:
+    """Read the configured cap and occupancy on the caller's admission transaction.
 
     When no cap is configured, ``cap`` is None and ``has_capacity`` is True.
+    A failed read must never be interpreted as an empty stage.
     """
-    cap = stage_wip_cap(target_stage)
-    current = count_active_in_stage(target_stage)
+    from forven.db import kv_read_scope
+
+    with kv_read_scope(connection=connection):
+        cap = stage_wip_cap(target_stage, required=True)
+        current = count_active_in_stage(target_stage)
     if cap is None:
         return True, current, None, f"No WIP cap configured for stage '{target_stage}'"
     if current >= cap:
@@ -121,6 +126,58 @@ def check_stage_wip_capacity(target_stage: str) -> tuple[bool, int, int | None, 
             "Promote or archive an existing one before admitting another."
         )
     return True, current, cap, f"{current}/{cap} active in '{target_stage}'"
+
+
+def _saturation_thresholds() -> tuple[int, int]:
+    from forven.db import kv_get
+
+    # Load dynamic thresholds: check dedicated KV keys first, then
+    # fall back to forven:settings (set via the frontend settings page),
+    # then module-level constants.
+    try:
+        settings = kv_get("forven:settings", {})
+        if not isinstance(settings, dict):
+            settings = {}
+        sat_threshold = int(
+            kv_get("pipeline:saturation_threshold")
+            or settings.get("pipeline_saturation_threshold")
+            or PIPELINE_SATURATION_THRESHOLD
+        )
+        resume_threshold = int(
+            kv_get("pipeline:resume_threshold")
+            or settings.get("pipeline_resume_threshold")
+            or PIPELINE_RESUME_THRESHOLD
+        )
+    except Exception:
+        sat_threshold = PIPELINE_SATURATION_THRESHOLD
+        resume_threshold = PIPELINE_RESUME_THRESHOLD
+
+    return sat_threshold, resume_threshold
+
+
+def archive_recheck_room(conn: sqlite3.Connection) -> int:
+    """Respect intake limits without counting paper books or consuming a queue slot.
+
+    Re-read under the lifecycle writer lock after probing the strategy. An
+    independent submission can take the last spot between discovery and reset.
+    """
+    from forven.db import kv_get, kv_read_scope
+
+    with kv_read_scope(connection=conn):
+        threshold, resume = _saturation_thresholds()
+        counts = dict(conn.execute(
+            """SELECT LOWER(TRIM(stage)), COUNT(*) FROM strategies
+               WHERE LOWER(TRIM(stage)) IN ('quick_screen', 'gauntlet')
+               GROUP BY LOWER(TRIM(stage))"""
+        ).fetchall())
+        active = sum(counts.values())
+        if kv_get("pipeline:saturated") and active > resume:
+            return 0
+        room = threshold - active
+        cap = stage_wip_cap("quick_screen", required=True)
+        if cap is not None:
+            room = min(room, cap - counts.get("quick_screen", 0))
+        return max(0, room)
 
 
 def is_pipeline_saturated() -> tuple[bool, int, str]:
@@ -144,26 +201,7 @@ def is_pipeline_saturated() -> tuple[bool, int, str]:
             ).fetchone()
         active_count = int(row["c"]) if row else 0
 
-        # Load dynamic thresholds: check dedicated KV keys first, then
-        # fall back to forven:settings (set via the frontend settings page),
-        # then module-level constants.
-        try:
-            settings = kv_get("forven:settings", {})
-            if not isinstance(settings, dict):
-                settings = {}
-            sat_threshold = int(
-                kv_get("pipeline:saturation_threshold")
-                or settings.get("pipeline_saturation_threshold")
-                or PIPELINE_SATURATION_THRESHOLD
-            )
-            resume_threshold = int(
-                kv_get("pipeline:resume_threshold")
-                or settings.get("pipeline_resume_threshold")
-                or PIPELINE_RESUME_THRESHOLD
-            )
-        except Exception:
-            sat_threshold = PIPELINE_SATURATION_THRESHOLD
-            resume_threshold = PIPELINE_RESUME_THRESHOLD
+        sat_threshold, resume_threshold = _saturation_thresholds()
 
         # Hysteresis: once saturated, stay saturated until we drop below resume threshold
         was_saturated = bool(kv_get("pipeline:saturated"))

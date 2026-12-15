@@ -148,10 +148,11 @@ def _apply_rebuild(fs_symbol: str, tf: str, new_frame: pd.DataFrame) -> dict:
         old = load_parquet(fs_symbol, tf)
         if old is not None and not old.empty:
             # Preserve the full old series (cold + tail merged) before the swap.
-            import pyarrow as pa
             import pyarrow.parquet as pq
 
-            pq.write_table(pa.Table.from_pandas(old, preserve_index=False), backup, compression="zstd")
+            from forven.columnar import frame_to_arrow
+
+            pq.write_table(frame_to_arrow(old), backup, compression="zstd")
         # save_parquet clears the tail sidecar and stamps source/market.
         #
         # allow_shrink is REQUIRED here and only here: a perp rebuild starts at

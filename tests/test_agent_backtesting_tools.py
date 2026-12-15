@@ -74,6 +74,7 @@ def _insert_result(
     metrics: dict | None = None,
     timeframe: str = "1h",
     created_at: str | None = None,
+    config: dict | None = None,
 ) -> None:
     now = created_at or datetime.now(timezone.utc).isoformat()
     with get_db() as conn:
@@ -92,7 +93,7 @@ def _insert_result(
                 "2025-01-01T00:00:00+00:00",
                 "2026-01-01T00:00:00+00:00",
                 json.dumps(metrics or {}),
-                "{}",
+                json.dumps(config or {}),
                 now,
             ),
         )
@@ -187,6 +188,9 @@ def test_agent_run_backtest_resolves_a_sandbox_registration_to_its_runtime(forve
 
 
 def test_agent_verdict_persistence_normalizes_gauntlet_aliases(forven_db):
+    from forven.engine_provenance import BACKTEST_ENGINE_VERSION
+    from forven.policy import _check_multi_tf_backtests
+
     _insert_strategy(
         "s-agent-verdict",
         stage="gauntlet",
@@ -198,15 +202,17 @@ def test_agent_verdict_persistence_normalizes_gauntlet_aliases(forven_db):
             "robustness_score": 82,
         },
     )
-    # Insert backtest results across multiple timeframes (multi-TF sweep)
-    # Use explicit timestamps to enforce correct artifact ordering
+    # A claimed verdict cannot supply the interval measurements. Each
+    # fixture run carries its own trade count, return and parameter identity.
+    run = {"status": "succeeded", "params": {}, "engine_version": BACKTEST_ENGINE_VERSION}
     for i, tf in enumerate(["1h", "4h", "1d"]):
         _insert_result(
             "s-agent-verdict",
             result_id=f"bt-tf-{tf}-{i}",
             result_type="backtest",
             timeframe=tf,
-            metrics={"sharpe": 1.8, "total_return_pct": 15.0},
+            metrics={"sharpe": 1.8, "total_trades": 45 - 4 * i, "total_return_pct": 0.15 - 0.01 * i},
+            config=run,
             created_at="2026-01-01T00:00:00+00:00",
         )
     _insert_result(
@@ -216,12 +222,21 @@ def test_agent_verdict_persistence_normalizes_gauntlet_aliases(forven_db):
         metrics={"best_fitness": 82.0, "wfa_verdict": True, "sharpe": 1.9, "total_return_pct": 18.0},
         created_at="2026-01-02T00:00:00+00:00",
     )
-    # Confirmation backtest AFTER optimization
+    # Confirmation backtest AFTER optimization. Engine returns are fractions.
+    confirmation_metrics = {
+        "total_trades": 45,
+        "sharpe": 1.85,
+        "profit_factor": 1.9,
+        "max_drawdown_pct": 0.08,
+        "robustness_score": 82,
+        "total_return_pct": 0.17,
+    }
     _insert_result(
         "s-agent-verdict",
         result_id="confirm-bt-s-agent-verdict",
         result_type="backtest",
-        metrics={"sharpe": 1.85, "total_return_pct": 17.0},
+        metrics=confirmation_metrics,
+        config=run,
         created_at="2026-01-03T00:00:00+00:00",
     )
     # Validation test artifact rows AFTER optimization AND after strategy updated_at
@@ -309,7 +324,24 @@ def test_agent_verdict_persistence_normalizes_gauntlet_aliases(forven_db):
     assert "regime_split" in verdict_tests
     assert "parameter_stability" in verdict_tests
     assert "regime_performance" in verdict_tests
+    assert verdict_tests["parameter_jitter"] == verdict_tests["parameter_stability"]
+    assert verdict_tests["regime_split"] == verdict_tests["regime_performance"]
 
+    # Persisting an agent's PASS must neither invent the missing OOS return
+    # nor advance a strategy before the measured confirmation is applied.
+    assert "total_return_pct" not in metrics
+    passed, reason = evaluate_promotion("s-agent-verdict", "gauntlet", "paper")
+    assert passed is False
+    assert reason.reason_code == "no_metrics_error"
+    assert "out-of-sample return" in reason
+
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE strategies SET metrics = ? WHERE id = ?",
+            (json.dumps({**metrics, **confirmation_metrics}), "s-agent-verdict"),
+        )
+    measured, detail, intervals = _check_multi_tf_backtests("s-agent-verdict")
+    assert measured and intervals == ["1h", "4h", "1d"], detail
     passed, reason = evaluate_promotion("s-agent-verdict", "gauntlet", "paper")
     assert passed is True, reason
 

@@ -11,10 +11,16 @@ on:
   workflow_dispatch:
     inputs:
       kind:
-        description: 'weekly (needs CI + nightly Windows green) or hotfix (CI green, patch version)'
+        description: 'Weekly, hotfix or explicitly approved major (CI and full Windows required)'
         type: choice
-        options: [weekly, hotfix]
+        options: [weekly, hotfix, major]
         default: weekly
+      candidate:
+        description: 'Major only. Full tested SHA on main'
+        type: string
+      approve_major:
+        description: 'Leave blank for preview. To publish an approved major, enter vX.Y.Z@<full SHA>'
+        type: string
       urgent:
         description: 'Mark the release urgent (amber pill + banner in the app)'
         type: boolean
@@ -22,7 +28,7 @@ on:
       dry_run:
         description: 'Only print what would be released'
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: write
@@ -35,6 +41,7 @@ concurrency:
 
 jobs:
   release:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -58,9 +65,14 @@ jobs:
           RELEASE_NOTES_BASE_URL: ${{ vars.RELEASE_NOTES_BASE_URL }}
           RELEASE_NOTES_MODEL: ${{ vars.RELEASE_NOTES_MODEL }}
           KIND: ${{ inputs.kind || 'weekly' }}
+          CANDIDATE: ${{ inputs.candidate }}
+          APPROVAL: ${{ inputs.approve_major }}
           URGENT: ${{ inputs.urgent && '--urgent' || '' }}
           DRY_RUN: ${{ inputs.dry_run && '--dry-run' || '' }}
         run: |
           git config user.name "forven-release"
           git config user.email "forven-release@users.noreply.github.com"
-          python scripts/release.py --kind "$KIND" $URGENT $DRY_RUN
+          args=(--kind "$KIND")
+          if [[ -n "$CANDIDATE" ]]; then args+=("--candidate=$CANDIDATE"); fi
+          if [[ -n "$APPROVAL" ]]; then args+=("--approve-major=$APPROVAL"); fi
+          python scripts/release.py "${args[@]}" $URGENT $DRY_RUN

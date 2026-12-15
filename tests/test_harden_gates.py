@@ -1370,7 +1370,7 @@ def test_live_gate_distinguishes_stale_evidence_from_absent_evidence(forven_db):
     assert getattr(absent, "reason_code", None) == "missing_evidence"
 
 
-def test_stale_evidence_rejection_never_auto_archives(forven_db):
+def test_stale_evidence_rejection_never_auto_archives(forven_db, monkeypatch) -> None:
     """The stale-evidence code MUST stay in the retryable registry.
 
     This is the trap that nearly shipped: improving the message above by minting a
@@ -1382,15 +1382,12 @@ def test_stale_evidence_rejection_never_auto_archives(forven_db):
     import forven.policy as policy
     from forven.gauntlet.engine import RETRYABLE_BLOCK_REASON_CODES
 
-    policy._load_gauntlet_artifact_counts = lambda _sid: {"walk_forward": 4}
-    try:
-        rejection = policy._strict_robustness_reject(
-            "S_STALE", None, {}, {"gauntlet": {}, "robustness_thresholds": {}}
-        )
-    finally:
-        import importlib
-
-        importlib.reload(policy)
+    # Reloading the entire policy module changes the identity of structured
+    # gate decisions already imported by the transition and reporting layers.
+    monkeypatch.setattr(policy, "_load_gauntlet_artifact_counts", lambda _sid: {"walk_forward": 4})
+    rejection = policy._strict_robustness_reject(
+        "S_STALE", None, {}, {"gauntlet": {}, "robustness_thresholds": {}}
+    )
 
     code = getattr(rejection, "reason_code", None)
     assert code == "stale_engine_artifacts", f"unexpected reason code {code!r}"

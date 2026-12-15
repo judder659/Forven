@@ -174,6 +174,7 @@ describe('SettingsSystem throughput preset dial', () => {
 		expect(pend['research.strategy_creation_daily_budget']).toBe(2);
 		// Derived value follows the pending edits before any save.
 		expect(dialSelect().value).toBe('trickle');
+		expect(target.textContent).toContain('Up to 2 strategy creation tasks per day.');
 		// The RENDERED inputs must update too — regression guard: rows fed from a
 		// helper that read $pendingValues internally never re-rendered on
 		// programmatic fills (store had the values, UI showed stale ones).

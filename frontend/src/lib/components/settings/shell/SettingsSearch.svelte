@@ -8,18 +8,29 @@
   let highlightIndex = -1;
   let wrapperEl: HTMLDivElement;
 
-  $: results = searchSettings(SETTINGS_MANIFEST, query).slice(0, 8);
+  // A dedicated save flow must be discoverable without creating a global setting.
+  type SectionLink = Pick<SettingsEntry, 'id' | 'area' | 'label' | 'subsection'>;
+  const archive = SETTINGS_SUBSECTIONS.find((section) => section.id === 'data-archive');
+  function matches(text: string): Array<SettingsEntry | SectionLink> {
+    const q = text.trim().toLowerCase();
+    const fields: Array<SettingsEntry | SectionLink> = searchSettings(SETTINGS_MANIFEST, text);
+    if (archive && q && (archive.label.toLowerCase().includes(q) || ['backup', 'disk space', 'encrypted archive'].includes(q))) {
+      fields.unshift({ id: `group-${archive.id}`, area: archive.area, label: archive.label, subsection: archive.id });
+    }
+    return fields.slice(0, 8);
+  }
+  $: results = matches(query);
   $: showDropdown = query.trim().length > 0;
   // Reset highlight whenever the query changes.
   $: query, (highlightIndex = -1);
 
   const subMap = new Map(SETTINGS_SUBSECTIONS.map((s) => [s.id, s]));
 
-  function pick(entry: SettingsEntry) {
+  function pick(entry: SettingsEntry | SectionLink) {
     if (typeof window !== 'undefined') {
       window.location.hash = `#${entry.area}/${entry.id}`;
     }
-    onPick?.(entry);
+    if ('type' in entry) onPick?.(entry);
     query = '';
     highlightIndex = -1;
   }
@@ -60,7 +71,7 @@
     type="search"
     bind:value={query}
     on:keydown={handleKeydown}
-    placeholder="Search settings…"
+    aria-label="Search settings" placeholder="Search settings…"
     role="combobox"
     aria-expanded={showDropdown && results.length > 0}
     aria-controls="settings-search-results"

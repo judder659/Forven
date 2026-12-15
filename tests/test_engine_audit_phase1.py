@@ -246,7 +246,7 @@ def test_close_hold_expires(monkeypatch):
     assert sc._close_held_for_reconcile({"signal_data": "{}"}) is False
 
 
-def test_kernel_open_live_skips_short_in_long_only(monkeypatch):
+def test_kernel_open_live_skips_short_in_long_only(monkeypatch, liquid_market):
     import forven.scanner as sc
     from forven.exchange import books
 
@@ -261,7 +261,7 @@ def test_kernel_open_live_skips_short_in_long_only(monkeypatch):
     assert opened["db"] is False  # no order, no trade row
 
 
-def test_kernel_open_live_reports_open_failure(monkeypatch, forven_db):
+def test_kernel_open_live_reports_open_failure(monkeypatch, forven_db, liquid_market):
     import forven.scanner as sc
     import forven.exchange.risk as risk
     from forven.exchange import books
@@ -277,7 +277,7 @@ def test_kernel_open_live_reports_open_failure(monkeypatch, forven_db):
     monkeypatch.setattr(sc, "_get_real_account_equity", lambda: 10000.0)
 
     def _boom(*a, **k):
-        raise RuntimeError("margin rejected")
+        raise sc.LiveOpenRefused("margin rejected")
 
     reported = {}
     monkeypatch.setattr(sc, "_execute_direct", _boom)

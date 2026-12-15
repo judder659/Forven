@@ -34,6 +34,12 @@ vi.mock('$lib/api', () => ({
 	updateSettingsSection: updateSettingsSectionMock,
 }));
 
+vi.mock('$lib/api/backtesting', () => ({
+	getManualBacktestDefaults: async () => ({
+		holdout_cutoff: new Date(Date.now() - 173.5 * 86400000).toISOString(),
+	}),
+}));
+
 vi.mock('$lib/api/wallets', () => ({
 	listWallets: listWalletsMock,
 }));
@@ -141,6 +147,165 @@ function mountWizard(props: Record<string, unknown> = { settings: {} }): void {
 	instance = mount(SetupWizardModal, { target, props });
 }
 
+describe('Wallet setup', () => {
+	const wallet = '0x' + '1'.repeat(40);
+	const button = (label: string) => [...target.querySelectorAll('button')].find(b => b.textContent?.trim().startsWith(label))!;
+	const field = (id: string) => target.querySelector<HTMLInputElement>(id)!;
+	const step = async (index: number) => { wizardStep.set(index); await flush(); };
+	const fill = (selector: string, value: string) => {
+		field(selector).value = value;
+		field(selector).dispatchEvent(new Event('input', { bubbles: true }));
+	};
+
+	it.each([null, { address: wallet, perp_usd: null, spot_usd: null },
+		{ address: '0x' + '2'.repeat(40), perp_usd: 10, spot_usd: 0 },
+	])('does not present missing or mismatched balances as a verified connection (%j)', async master => {
+		listWalletsMock.mockResolvedValue({ master, discovery_error: null });
+		mountWizard({ settings: { hyperliquid_has_key: true, hyperliquid_wallet: wallet } });
+		await step(1);
+		expect(target.textContent).toContain('Hyperliquid credentials saved');
+		button('Test connection').click();
+		await flush();
+		expect(target.textContent).toContain('Wallet read not verified');
+		expect(target.textContent).not.toContain('Connected to Hyperliquid');
+	});
+
+	it('keeps a Mainnet warning when exploring Paper on an existing installation', async () => {
+		mountWizard({ settings: { hyperliquid_has_key: true, hyperliquid_testnet: false, mainnet_armed: true } });
+		await step(1);
+		button('Start with Paper').click();
+		await flush();
+		expect(target.textContent).toContain('Mainnet uses real funds');
+		expect(target.textContent).toContain('does not stop existing bots');
+		await step(4);
+		expect(target.textContent).toContain('Mainnet · real funds');
+		expect(updateSettingsSectionMock).not.toHaveBeenCalled();
+	});
+
+	it('requires explicit Mainnet confirmation even on keyboard submit', async () => {
+		mountWizard({ settings: { mainnet_armed: true } });
+		await step(1);
+		button('Connect Hyperliquid').click();
+		await flush();
+		button('Mainnet').click();
+		await flush();
+		fill('form input[type=text]', wallet);
+		fill('#wizard-hl-key', '0x' + 'a'.repeat(64));
+		const submit = () => target.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+		await flush();
+		submit();
+		await flush();
+		expect(updateSettingsSectionMock).not.toHaveBeenCalled();
+		expect(listWalletsMock).not.toHaveBeenCalled();
+		const confirmation = field('[data-testid="confirm-mainnet"]');
+		expect(confirmation.checked).toBe(false);
+		confirmation.click();
+		await flush();
+		submit();
+		await flush();
+		expect(updateSettingsSectionMock).toHaveBeenCalledWith('hyperliquid', expect.objectContaining({ use_testnet: false }));
+		expect(target.textContent).toContain('Connected to Hyperliquid (Mainnet)');
+		expect(target.textContent).toContain('Order permissions were not tested');
+	});
+
+	it('protects an unsaved key and forgets it after an explicit discard', async () => {
+		mountWizard();
+		await step(1);
+		button('Connect Hyperliquid').click();
+		await flush();
+		fill('#wizard-hl-key', 'temporary-unsaved-value');
+		await flush();
+		field('[data-testid="wizard-next-btn"]').click();
+		await flush();
+		expect(target.textContent).toContain('Discard unsaved wallet changes?');
+		button('Keep editing').click();
+		await flush();
+		expect(field('#wizard-hl-key').value).toBe('temporary-unsaved-value');
+		field('[data-testid="wizard-next-btn"]').click();
+		await flush();
+		button('Discard changes').click();
+		await flush();
+		expect(target.querySelector('[data-testid="wizard-step-ai"]')).toBeTruthy();
+		await step(1);
+		expect(field('#wizard-hl-key').value).toBe('');
+		expect(updateSettingsSectionMock).not.toHaveBeenCalled();
+		expect(JSON.stringify(localStorage)).not.toContain('temporary-unsaved-value');
+		expect(JSON.stringify(sessionStorage)).not.toContain('temporary-unsaved-value');
+	});
+});
+
+describe('Wizard data and pace', () => {
+	const pace = (label: string) => [...target.querySelectorAll<HTMLButtonElement>('[aria-label="AI usage pace"] button')]
+		.find(b => b.textContent?.includes(label))!;
+	const bundles = {
+		trickle: { strategy_creation_daily_budget: 4 },
+		conserve: { strategy_creation_daily_budget: 12 },
+		balanced: { strategy_creation_daily_budget: 40 },
+		max: { strategy_creation_daily_budget: 120 },
+	};
+	it('shows the effective preset and commits a full pace in one request', async () => {
+		const changed = vi.fn();
+		mountWizard({ settings: { throughput_presets: bundles, throughput_preset_effective: 'trickle' }, onSettingsUpdated: changed });
+		wizardStep.set(2);
+		await flush();
+		expect(pace('Trickle').getAttribute('aria-checked')).toBe('true');
+		expect(pace('Conserve').getAttribute('aria-checked')).toBe('false');
+		pace('Balanced').click();
+		await flush();
+		expect(updateSettingsSectionMock).toHaveBeenCalledTimes(1);
+		expect(updateSettingsSectionMock).toHaveBeenCalledWith('throughput', { preset: 'balanced' });
+		expect(changed).toHaveBeenCalledTimes(1);
+	});
+
+	it('never calls a custom worker budget Balanced or presents a failed write as saved', async () => {
+		mountWizard({ settings: { throughput_presets: bundles, throughput_preset_effective: 'custom',
+			research_settings: { strategy_creation_daily_budget: 40 } } });
+		wizardStep.set(2);
+		await flush();
+		expect(target.querySelector('[aria-label="AI usage pace"] [aria-checked=true]')).toBeNull();
+		expect(target.textContent).toContain('Custom pace');
+		updateSettingsSectionMock.mockRejectedValueOnce(new Error('Save failed'));
+		pace('Balanced').click();
+		await flush();
+		expect(target.textContent).toContain('Save failed');
+		expect(target.querySelector('[aria-label="AI usage pace"] [aria-checked=true]')).toBeNull();
+	});
+
+	it('retries catalog failures and does not certify an arbitrary local series as ready', async () => {
+		mountWizard();
+		await flush();
+		getCatalogMock.mockRejectedValueOnce(new Error('Catalog busy'));
+		wizardStep.set(3);
+		await flush();
+		expect(target.textContent).toContain('Catalog busy');
+		getCatalogMock.mockResolvedValueOnce({ total: 1, rows: [{ symbol: 'BTC-USDT', timeframe: '4h', state: 'breach' }] });
+		target.querySelector<HTMLButtonElement>('[data-testid="catalog-retry"]')!.click();
+		await flush();
+		expect(target.textContent).not.toContain('Catalog busy');
+		expect(target.textContent).not.toContain('Ready for backtesting');
+		expect(target.textContent).toContain('Check coverage');
+	});
+
+	it('does not revive a download poller after the operator leaves the data step', async () => {
+		mountWizard();
+		await flush();
+		let finish!: (value: unknown) => void;
+		listJobsMock.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+		wizardStep.set(3);
+		await flush();
+		wizardStep.set(4);
+		await flush();
+		const interval = vi.spyOn(globalThis, 'setInterval');
+		try {
+			finish({ jobs: [{ status: 'running' }] });
+			await flush();
+			expect(interval).not.toHaveBeenCalled();
+		} finally {
+			interval.mockRestore();
+		}
+	});
+});
+
 describe('SetupWizardModal (revamped guided onboarding)', () => {
 	it('renders the welcoming safety sandbox and 4-stage pipeline on step 1', async () => {
 		mountWizard();
@@ -151,7 +316,7 @@ describe('SetupWizardModal (revamped guided onboarding)', () => {
 		expect(text).toContain('safe sandbox by default');
 		expect(text).toContain('Backtest & Gauntlet');
 		expect(text).toContain('Paper Trading');
-		expect(text).toContain('Live (Opt-in)');
+		expect(text).toContain('Exchange (optional)');
 	});
 
 	it('defaults to Paper Trading on step 2 with zero warnings and advances without window.confirm', async () => {
@@ -248,7 +413,7 @@ describe('SetupWizardModal (revamped guided onboarding)', () => {
 			symbol: 'BTC-USDT',
 			timeframe: '1h',
 			venue: 'canonical',
-			history: { mode: 'days', days: 730 },
+			history: { mode: 'days', days: 905 },
 		});
 		expect(target.querySelector('[data-testid="data-jobs-list"]')).toBeTruthy();
 		expect(target.textContent).toContain('BTC/USDT 1h (canonical)');

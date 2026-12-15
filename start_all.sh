@@ -21,9 +21,17 @@ export PYTHONPATH="$DIR${PYTHONPATH:+:${PYTHONPATH}}"
 UVICORN_APP_DIR="$DIR"
 
 BACKEND_PORT="${FORVEN_PORT:-8003}"
-BACKEND_HOST="${FORVEN_BIND_HOST:-${FORVEN_HOST:-127.0.0.1}}"
 BACKEND_WORKERS="${BACKEND_WORKERS:-2}"
 FRONTEND_PORT="${FRONTEND_PORT:-5173}"
+# Never give Vite a broader listener than the API it proxies.
+if ! addresses="$(python3 -m forven.launcher_bind "$BACKEND_PORT")"; then
+	echo "[start_all][error] Check Python and the service addresses. No service was started." >&2
+	exit 1
+fi
+read -r BACKEND_HOST PROBE_HOST <<< "$addresses"
+[[ -n "$BACKEND_HOST" && -n "$PROBE_HOST" ]] || exit 1
+export FORVEN_BIND_HOST="$BACKEND_HOST"
+FRONTEND_HOST="$BACKEND_HOST"
 START_BOT="${START_BOT:-1}"
 FORVEN_ENABLE_REGIME_LAB="${FORVEN_ENABLE_REGIME_LAB:-0}"
 case "$(printf '%s' "$FORVEN_ENABLE_REGIME_LAB" | tr '[:upper:]' '[:lower:]')" in
@@ -35,7 +43,6 @@ export VITE_ENABLE_REGIME_LAB="${VITE_ENABLE_REGIME_LAB:-$FORVEN_ENABLE_REGIME_L
 START_LAB_WORKER="${START_LAB_WORKER:-$FORVEN_ENABLE_REGIME_LAB}"
 START_DAEMON="${START_DAEMON:-0}"
 FORCE_RESTART="${FORCE_RESTART:-1}"
-DB_PATH="${FORVEN_DB_PATH:-$DIR/data/forven.db}"
 TMP_DIR="$DIR/.tmp"
 LOG_DIR="$TMP_DIR/logs"
 
@@ -47,12 +54,12 @@ BOT_LOG="$LOG_DIR/forven_bot.log"
 LAB_WORKER_LOG="$LOG_DIR/forven_lab_worker.log"
 DAEMON_LOG="$LOG_DIR/forven_daemon.log"
 
-BACKEND_HEALTH_URL="http://127.0.0.1:${BACKEND_PORT}/api/health"
-FRONTEND_HEALTH_URL="http://127.0.0.1:${FRONTEND_PORT}/api/health"
-FRONTEND_ROOT_URL="http://127.0.0.1:${FRONTEND_PORT}/"
-FORVEN_HEALTH_URL="http://127.0.0.1:${BACKEND_PORT}/api/health"
+BACKEND_HEALTH_URL="http://${PROBE_HOST}:${BACKEND_PORT}/api/health"
+FRONTEND_HEALTH_URL="http://${PROBE_HOST}:${FRONTEND_PORT}/api/health"
+FRONTEND_ROOT_URL="http://${PROBE_HOST}:${FRONTEND_PORT}/"
+FORVEN_HEALTH_URL="http://${PROBE_HOST}:${BACKEND_PORT}/api/health"
 
-export FORVEN_CLIENT_BASE="${FORVEN_CLIENT_BASE:-http://127.0.0.1:${BACKEND_PORT}}"
+export FORVEN_CLIENT_BASE="${FORVEN_CLIENT_BASE:-http://${PROBE_HOST}:${BACKEND_PORT}}"
 
 PIDS=()
 BOT_PID=""
@@ -76,21 +83,37 @@ listener_pids() {
 	fi
 }
 
-# PIDs with FILE open (exact path).
-file_holder_pids() {
-	local file="$1"
-	if [[ -d /proc/self/fd ]]; then
-		find /proc/[0-9]*/fd -maxdepth 1 -lname "$file" 2>/dev/null | cut -d/ -f3 | sort -u || true
-	else
-		lsof -t "$file" 2>/dev/null | sort -u || true
-	fi
+# A numeric PID, lock file or listening port is not proof of ownership.
+# Only signal a tracked direct child of this supervisor. Its parent process
+# owns orderly shutdown of uvicorn workers and the runtime.
+is_supervised_child() {
+	local pid="$1" parent
+	[[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+	parent="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+	[[ "$parent" == "$$" ]]
 }
 
 cleanup() {
-	local pid
+	local pid running waited=0 grace="${FORVEN_STOP_GRACE_SECONDS:-45}"
+	[[ "$grace" =~ ^[1-9][0-9]{0,4}$ ]] || grace=45
+	trap '' INT TERM
 	for pid in "${PIDS[@]:-}"; do
-		if [[ -n "${pid:-}" ]] && kill -0 "$pid" 2>/dev/null; then
-			kill "$pid" 2>/dev/null || true
+		if is_supervised_child "$pid"; then
+			kill -TERM "$pid" 2>/dev/null || true
+		fi
+	done
+	while ((waited < grace)); do
+		running=""
+		for pid in "${PIDS[@]:-}"; do
+			if is_supervised_child "$pid"; then running=1; break; fi
+		done
+		[[ -z "$running" ]] && return 0
+		sleep 1
+		waited=$((waited + 1))
+	done
+	for pid in "${PIDS[@]:-}"; do
+		if is_supervised_child "$pid"; then
+			warn "PID $pid is still shutting down. Check its log before restarting."
 		fi
 	done
 }
@@ -103,35 +126,19 @@ wait_for_http() {
 	local url="${1:?wait_for_http requires a URL}"
 	local label="${2:-HTTP check}"
 	local attempts="${3:-60}"
-	local i
+	local i pid="${BACKEND_PID:-}"
+	if [[ "$url" == "$FRONTEND_ROOT_URL" || "$url" == "$FRONTEND_HEALTH_URL" ]]; then
+		pid="${FRONTEND_PID:-}"
+	fi
 	for ((i = 1; i <= attempts; i++)); do
-		if curl -fsS -m 3 "$url" >/dev/null 2>&1; then
+		if ! is_supervised_child "$pid"; then
+			warn "$label stopped during startup. Check the service log."
+			return 1
+		fi
+		if curl -fsS --noproxy "*" -m 3 "$url" >/dev/null 2>&1; then
 			info "$label is healthy ($url)"
 			return 0
 		fi
-		sleep 1
-	done
-	return 1
-}
-
-wait_for_http_any() {
-	local label="${1:-Service}"
-	local attempts="${2:-60}"
-	shift
-	shift || true
-	local -a urls=("$@")
-	if (( ${#urls[@]} == 0 )); then
-		return 1
-	fi
-	local i
-	local url
-	for ((i = 1; i <= attempts; i++)); do
-		for url in "${urls[@]}"; do
-			if curl -fsS -m 3 "$url" >/dev/null 2>&1; then
-				info "$label is healthy ($url)"
-				return 0
-			fi
-		done
 		sleep 1
 	done
 	return 1
@@ -159,55 +166,39 @@ move_log_aside() {
 	done < <(ls -1 "${path}".* 2>/dev/null | sort -r | awk -v keep="$keep" 'NR > keep')
 }
 
-kill_port_listener() {
+require_free_port() {
 	local port="$1"
-	local pids
-	pids="$(listener_pids "$port")"
-	if [[ -z "$pids" ]]; then
-		return 0
+	if [[ ! "$port" =~ ^[1-9][0-9]{0,4}$ ]] || ((port > 65535)); then
+		die "Invalid service port. Choose an integer from 1 to 65535."
 	fi
-	local pid ppid top=""
-	# Signal only the top of the tree (the uvicorn parent, whose own parent is
-	# not a listener) and let it stop its workers. Signalling the workers too
-	# raced uvicorn's supervisor: a worker exited before the parent handled its
-	# SIGTERM, the supervisor respawned it, and the respawned worker outlived
-	# the parent as an orphan running old code (2026-11-19 and 11-24).
-	for pid in $pids; do
-		ppid="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')"
-		case " $(echo $pids) " in
-			*" $ppid "*) ;;
-			*) top="$top $pid" ;;
-		esac
-	done
-	[[ -z "$top" ]] && top="$pids"
-	for pid in $top; do
-		warn "Stopping PID ${pid} listening on port ${port}"
-		kill "$pid" 2>/dev/null || true
-	done
-	# Wait for the processes to EXIT, not just to close the port: uvicorn stops
-	# listening first and then runs its shutdown (marks agent tasks interrupted,
-	# stops bots). Starting the new backend before that finishes let the old one
-	# stop bots the new one had just found alive and skipped.
-	local grace="${FORVEN_STOP_GRACE_SECONDS:-30}"
-	local waited=0 alive
-	while ((waited < grace)); do
-		alive=""
-		for pid in $pids; do
-			kill -0 "$pid" 2>/dev/null && alive="1"
-		done
-		[[ -z "$alive" ]] && break
-		sleep 1
-		waited=$((waited + 1))
-	done
-	for pid in $pids; do
-		if kill -0 "$pid" 2>/dev/null; then
-			warn "Force-stopping PID ${pid} on port ${port} after ${grace}s"
-			kill -9 "$pid" 2>/dev/null || true
-		fi
-	done
+	if [[ -n "$(listener_pids "$port")" ]] || {
+		command -v ss >/dev/null 2>&1 && [[ -n "$(ss -Hltn "sport = :$port" 2>/dev/null)" ]];
+	}; then
+		die "Port $port is in use. Stop the owning service or choose another port. Nothing was stopped."
+	fi
+}
+
+kill_port_listener() {
+	local port="$1" pid waited=0 grace="${FORVEN_STOP_GRACE_SECONDS:-45}"
 	if [[ "$port" == "$BACKEND_PORT" ]]; then
-		stop_orphaned_backend_workers
+		pid="${BACKEND_PID:-}"
+	else
+		pid="${FRONTEND_PID:-}"
 	fi
+	if is_supervised_child "$pid"; then
+		kill -TERM "$pid" 2>/dev/null || true
+		while is_supervised_child "$pid" && ((waited < grace)); do
+			sleep 1
+			waited=$((waited + 1))
+		done
+		if is_supervised_child "$pid"; then
+			die "PID $pid is still shutting down. Check its log before restarting."
+		fi
+		if [[ "$port" == "$BACKEND_PORT" ]]; then
+			stop_orphaned_backend_workers
+		fi
+	fi
+	require_free_port "$port"
 }
 
 # A backend worker whose uvicorn parent is gone (reparented to init, systemd
@@ -230,17 +221,12 @@ stop_orphaned_backend_workers() {
 				*) continue ;;
 			esac
 		fi
-		case "$cmd" in
-			*"$DIR/"*) ;;
-			*)
-				if [[ -d /proc/self/fd ]]; then
-					cwd="$(readlink "/proc/$pid/cwd" 2>/dev/null || true)"
-				else
-					cwd="$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1)"
-				fi
-				[[ "$cwd" == "$DIR" ]] || continue
-				;;
-		esac
+		if [[ -d /proc/self/fd ]]; then
+			cwd="$(readlink "/proc/$pid/cwd" 2>/dev/null || true)"
+		else
+			cwd="$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1)"
+		fi
+		[[ "$cwd" == "$DIR" ]] || continue
 		orphans="$orphans $pid"
 	done < <(ps -ww -eo pid=,ppid=,command= 2>/dev/null)
 	[[ -z "$orphans" ]] && return 0
@@ -248,93 +234,21 @@ stop_orphaned_backend_workers() {
 		warn "Stopping orphaned backend worker PID ${pid} (its server had already exited)"
 		kill "$pid" 2>/dev/null || true
 	done
-	sleep 3
-	for pid in $orphans; do
-		kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true
-	done
+	# A reparented process is not our child. A later PID lookup cannot
+	# confirm identity, so never escalate to SIGKILL on this snapshot.
+	sleep 1
 	return 0
 }
 
-clear_stale_db_locks() {
-	[[ -f "$DB_PATH" ]] || return 0
-	local lock_pids cmd pid remaining
-	lock_pids="$(file_holder_pids "$DB_PATH")"
-	[[ -z "$lock_pids" ]] && return 0
-
-	for pid in $lock_pids; do
-		cmd="$(ps -p "$pid" -o args= 2>/dev/null || true)"
-		if [[ "$cmd" == *"uvicorn"* || "$cmd" == *"python"* ]]; then
-			warn "Releasing stale DB lock holder PID ${pid}: ${cmd}"
-			kill "$pid" 2>/dev/null || true
-		else
-			warn "DB lock held by non-backend process PID ${pid}: ${cmd}"
-		fi
-	done
-
-	sleep 1
-	remaining="$(file_holder_pids "$DB_PATH")"
-	for pid in $remaining; do
-		cmd="$(ps -p "$pid" -o args= 2>/dev/null || true)"
-		if [[ "$cmd" == *"uvicorn"* || "$cmd" == *"python"* ]]; then
-			warn "Force-releasing DB lock holder PID ${pid}"
-			kill -9 "$pid" 2>/dev/null || true
-		fi
-	done
-}
-
-kill_stale_bot() {
-	local lock_file="${FORVEN_HOME:-$HOME/.forven}/bot.lock"
-	[[ -f "$lock_file" ]] || return 0
-	local pid
-	pid="$(cat "$lock_file" 2>/dev/null | tr -d '[:space:]')"
-	[[ -n "$pid" && "$pid" =~ ^[0-9]+$ ]] || return 0
-	if kill -0 "$pid" 2>/dev/null; then
-		warn "Stopping stale bot process PID ${pid}"
-		kill "$pid" 2>/dev/null || true
-		sleep 1
-		if kill -0 "$pid" 2>/dev/null; then
-			warn "Force-stopping bot PID ${pid}"
-			kill -9 "$pid" 2>/dev/null || true
-		fi
-	fi
-	rm -f "$lock_file"
-}
-
 get_lab_worker_status_line() {
-	python3 -c 'from forven.lab_worker_service import get_lab_worker_status; s = get_lab_worker_status(); w = s.get("worker") or {}; print(f"{1 if s.get(\"active\") else 0}|{w.get(\"pid\") or \"\"}")' 2>/dev/null || true
+	python3 -c 'from forven.lab_worker_service import get_lab_worker_status; s = get_lab_worker_status(); w = s.get("worker") or {}; print("%d|%s" % (bool(s.get("active")), w.get("pid") or ""))'
 }
 
-kill_stale_lab_worker() {
-	local status_line active pid
-	status_line="$(get_lab_worker_status_line)"
-	active="${status_line%%|*}"
-	pid="${status_line##*|}"
-	if [[ "$active" != "1" && ! "$pid" =~ ^[0-9]+$ ]]; then
-		return 0
-	fi
-	if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
-		warn "Stopping stale Regime Lab worker PID ${pid}"
-		kill "$pid" 2>/dev/null || true
-		sleep 1
-		if kill -0 "$pid" 2>/dev/null; then
-			warn "Force-stopping Regime Lab worker PID ${pid}"
-			kill -9 "$pid" 2>/dev/null || true
-		fi
-	fi
-}
-
-info "Cleaning up stale listeners and lock holders..."
-kill_port_listener "$BACKEND_PORT"
-kill_port_listener "$FRONTEND_PORT"
-kill_stale_bot
-if [[ "$FORCE_RESTART" == "1" ]]; then
-	kill_stale_lab_worker
-fi
-clear_stale_db_locks
-
-if [[ -n "$(file_holder_pids "$DB_PATH")" ]]; then
-	die "SQLite lock still held at ${DB_PATH}. Check: ls -l /proc/*/fd 2>/dev/null | grep ${DB_PATH}"
-fi
+info "Checking service ports..."
+[[ "$BACKEND_PORT" != "$FRONTEND_PORT" ]] || die "Choose different API and dashboard ports."
+[[ "${FORVEN_STOP_GRACE_SECONDS:-45}" =~ ^[1-9][0-9]{0,4}$ ]] || die "Choose a positive shutdown timeout."
+require_free_port "$BACKEND_PORT"
+require_free_port "$FRONTEND_PORT"
 
 info "Starting backend on port ${BACKEND_PORT}..."
 BACKEND_MODULE="forven.api:app"
@@ -357,6 +271,15 @@ if ! python3 -m forven.preflight; then
 	fi
 fi
 
+# Fail once with guidance instead of letting a multi-worker supervisor
+# continually respawn children against a rejected bind or incomplete schema.
+if ! python3 -c 'from forven.api_security import assert_auth_keys_configured; assert_auth_keys_configured()'; then
+	die "Check FORVEN_BIND_HOST and both API keys. No service was started."
+fi
+if ! python3 -m forven db init; then
+	die "Database startup failed. Check storage, permissions and the migration log before retrying."
+fi
+
 move_log_aside "$BACKEND_LOG"
 python3 -m uvicorn --app-dir "$UVICORN_APP_DIR" "$BACKEND_MODULE" --host "$BACKEND_HOST" --port "$BACKEND_PORT" --workers "$BACKEND_WORKERS" > "$BACKEND_LOG" 2>&1 &
 BACKEND_PID=$!
@@ -371,12 +294,30 @@ info "Waiting 2s for backend warm-up..."
 sleep 2
 
 if [[ "$START_BOT" == "1" ]]; then
+	# The gateway is optional. A fresh installation has no token yet.
+	if python3 -c '
+from forven.bot import get_bot_token
+try:
+    get_bot_token()
+except ValueError:
+    raise SystemExit(3)
+'; then
+		:
+	elif [[ "$?" == "3" ]]; then
+		info "Discord is not connected. Add a token in Settings if you want the optional gateway."
+		START_BOT=0
+	else
+		die "Could not read the Discord configuration. Check profile access or use START_BOT=0."
+	fi
+fi
+
+if [[ "$START_BOT" == "1" ]]; then
 	info "Starting Forven Discord Bot..."
 	BOT_MODULE="forven.bot"
 	if ! module_available "$BOT_MODULE"; then
 		die "Required bot module not found: ${BOT_MODULE}"
 	fi
-	python3 -c "from forven.bot import run_bot; run_bot()" > "$BOT_LOG" 2>&1 &
+	python3 -m forven bot start > "$BOT_LOG" 2>&1 &
 	BOT_PID=$!
 	PIDS+=("$BOT_PID")
 	sleep 1
@@ -390,14 +331,12 @@ if [[ "$START_LAB_WORKER" == "1" ]]; then
 	status_line="$(get_lab_worker_status_line)"
 	active="${status_line%%|*}"
 	pid="${status_line##*|}"
-	if [[ "$FORCE_RESTART" != "1" && "$active" == "1" && "$pid" =~ ^[0-9]+$ ]]; then
-		info "Reusing healthy Regime Lab worker (PID ${pid})..."
-	else
-		if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
-			warn "Stopping existing Regime Lab worker PID ${pid}"
-			kill "$pid" 2>/dev/null || true
-			sleep 1
+	if [[ "$active" == "1" && "$pid" =~ ^[1-9][0-9]*$ ]]; then
+		if [[ "$FORCE_RESTART" == "1" ]]; then
+			die "A Regime Lab worker is already active. Stop it first or set FORCE_RESTART=0 to reuse it."
 		fi
+		info "Reusing healthy Regime Lab worker (PID $pid)..."
+	else
 		info "Starting Regime Lab worker..."
 		python3 -m forven lab worker > "$LAB_WORKER_LOG" 2>&1 &
 		LAB_WORKER_PID=$!
@@ -432,8 +371,12 @@ start_frontend() {
 	info "Starting frontend on port ${FRONTEND_PORT}..."
 	(
 		cd "$DIR/frontend"
-		# Bind Vite on the IPv6 unspecified address so both localhost (::1) and 127.0.0.1 work.
-		npm run dev -- --host :: --port "$FRONTEND_PORT"
+		if [[ ! -f .svelte-kit/tsconfig.json ]]; then
+			node node_modules/@sveltejs/kit/svelte-kit.js sync || exit 1
+		fi
+		# Exec the same dev entry as package.json so Vite itself receives
+		# TERM. An npm wrapper can exit first and leave a live dashboard.
+		exec node "$DIR/frontend/node_modules/vite/bin/vite.js" dev --config vite.config.ts --host "$FRONTEND_HOST" --port "$FRONTEND_PORT" --strictPort
 	) > "$FRONTEND_LOG" 2>&1 &
 	FRONTEND_PID=$!
 	PIDS+=("$FRONTEND_PID")
@@ -456,8 +399,8 @@ if ! wait_for_http "$FORVEN_HEALTH_URL" "Backend"; then
 fi
 
 info "Ready:"
-info "  Frontend: http://127.0.0.1:${FRONTEND_PORT}"
-info "  Backend:  http://127.0.0.1:${BACKEND_PORT}"
+info "  Frontend: http://${PROBE_HOST}:${FRONTEND_PORT}"
+info "  Backend:  http://${PROBE_HOST}:${BACKEND_PORT}"
 [[ "$START_LAB_WORKER" == "1" ]] && info "  Lab Worker: running (Regime Lab queue processor)"
 [[ "$START_DAEMON" == "1" ]] && info "  Daemon:   running (data/risk loop)"
 info "Press Ctrl+C to stop all started services."
@@ -467,14 +410,39 @@ while true; do
 	# checkout and drops this sentinel. Bounce the backend so it reloads the
 	# pulled code. (The frontend dev server hot-reloads source changes itself.)
 	if [[ -f "$DIR/.tmp/restart.request" ]]; then
-		info "Self-update restart requested - bouncing backend to load new code..."
-		rm -f "$DIR/.tmp/restart.request" 2>/dev/null || true
-		kill_port_listener "$BACKEND_PORT"
-		# The update may declare new or bumped Python packages: install them
-		# before the backend imports anything.
-		if ! python3 -m forven.preflight --install; then
-			warn "Python dependencies still unsatisfied after the update; see the output above."
+		if ! rm "$DIR/.tmp/restart.request"; then
+			warn "Could not claim restart request. Leaving services running."
+			sleep 2
+			continue
 		fi
+		if ! python3 -m forven.preflight; then
+			: >"$DIR/.tmp/restart.request.failed"
+			warn "Restart blocked by Python dependencies. Keep the existing backend running and follow docs/UPGRADE.md."
+			continue
+		fi
+		if ! python3 -m forven.frontend_deps check >/dev/null; then
+			if ! python3 -m forven.frontend_deps prepare; then
+				: >"$DIR/.tmp/restart.request.failed"
+				warn "Dashboard preparation failed. Leaving services running."
+				continue
+			fi
+			if is_supervised_child "$FRONTEND_PID"; then kill -TERM "$FRONTEND_PID" 2>/dev/null || true; fi
+			kill_port_listener "$FRONTEND_PORT"
+			if ! python3 -m forven.frontend_deps activate; then
+				: >"$DIR/.tmp/restart.request.failed"
+				warn "Dashboard activation failed. Restarting Vite with the previous packages."
+				start_frontend
+				continue
+			fi
+			start_frontend
+			if ! wait_for_http "$FRONTEND_ROOT_URL" "Frontend page"; then
+				: >"$DIR/.tmp/restart.request.failed"
+				warn "Dashboard did not recover. Backend restart deferred."
+				continue
+			fi
+		fi
+		info "Restarting backend with verified dependencies..."
+		kill_port_listener "$BACKEND_PORT"
 		move_log_aside "$BACKEND_LOG"
 		python3 -m uvicorn --app-dir "$UVICORN_APP_DIR" "$BACKEND_MODULE" --host "$BACKEND_HOST" --port "$BACKEND_PORT" --workers "$BACKEND_WORKERS" > "$BACKEND_LOG" 2>&1 &
 		BACKEND_PID=$!
@@ -482,17 +450,8 @@ while true; do
 		if wait_for_http "$BACKEND_HEALTH_URL" "Backend"; then
 			info "Backend restarted (self-update) as PID ${BACKEND_PID}"
 		else
+			: >"$DIR/.tmp/restart.request.failed"
 			warn "Backend did not pass health check after self-update restart; see ${BACKEND_LOG}"
-		fi
-		# Same for the dashboard's npm packages; Vite has to be stopped while
-		# they install, then started on the new ones.
-		if ! python3 -m forven.frontend_deps check >/dev/null; then
-			info "Dashboard packages changed - reinstalling and restarting the frontend..."
-			kill "$FRONTEND_PID" 2>/dev/null || true
-			kill_port_listener "$FRONTEND_PORT"
-			python3 -m forven.frontend_deps install || warn "npm install failed after the update; see the output above."
-			start_frontend
-			wait_for_http "$FRONTEND_ROOT_URL" "Frontend page" || warn "Frontend did not come back after the update; see ${FRONTEND_LOG}"
 		fi
 		sleep 2
 		continue
@@ -501,10 +460,13 @@ while true; do
 	if [[ -f "$DIR/.tmp/restart-frontend.request" ]]; then
 		info "Dashboard restart requested..."
 		rm -f "$DIR/.tmp/restart-frontend.request" 2>/dev/null || true
-		kill "$FRONTEND_PID" 2>/dev/null || true
+		if is_supervised_child "$FRONTEND_PID"; then kill -TERM "$FRONTEND_PID" 2>/dev/null || true; fi
 		kill_port_listener "$FRONTEND_PORT"
 		start_frontend
-		wait_for_http "$FRONTEND_ROOT_URL" "Frontend page" || warn "Frontend did not come back after the restart; see ${FRONTEND_LOG}"
+		if ! wait_for_http "$FRONTEND_ROOT_URL" "Frontend page"; then
+			: >"$DIR/.tmp/restart-frontend.request.failed"
+			warn "Frontend did not come back after the restart. Check $FRONTEND_LOG."
+		fi
 		continue
 	fi
 	if ! kill -0 "$BACKEND_PID" 2>/dev/null; then

@@ -1,5 +1,6 @@
 import { writable, readonly } from 'svelte/store';
-import { getForvenLiveWebSocketUrl, getForvenLiveWebSocketUrls } from '$lib/api';
+import { getForvenLiveWebSocketUrl } from '$lib/api';
+import { liveProtocols } from '$lib/api/browserAccess';
 
 export const forvenDaemonState = writable<Record<string, unknown> | null>(null);
 export const forvenLivePrices = writable<Record<string, number>>({});
@@ -14,108 +15,86 @@ export const forvenWsConnected = readonly(_wsConnected);
 const MAX_LOGS = 200;
 const RECONNECT_BASE_MS = 1_000;
 const RECONNECT_MAX_MS = 30_000;
-const HEARTBEAT_TIMEOUT_MS = 60_000; // Allow heavy backend operations without forced churn.
+const STABLE_CONNECTION_MS = 15_000;
+const START_TIMEOUT_MS = 15_000;
+const HEARTBEAT_TIMEOUT_MS = 60_000;
+const FRAME_MS = 16;
+type Packet = Record<string, unknown>;
 
 let ws: WebSocket | null = null;
+let detach: (() => void) | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-let heartbeatTimer: ReturnType<typeof setTimeout> | null = null;
-let intentionalClose = false;
-let removeSocketListeners: (() => void) | null = null;
 let reconnectAttempts = 0;
-let wsUrlCandidates: string[] = [];
-let wsUrlIndex = 0;
-let currentWsUrl: string | null = null;
-let lastStableWsUrl: string | null = null;
-let lastOpenTimestamp = 0;
+let frameTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingPrices: Record<string, number> | null = null;
+let pendingPnl: Packet[] | null = null;
 
-const STABLE_CONNECTION_MS = 15_000;
-const SHORT_LIVED_CLOSE_MS = 5_000;
-
-function resetHeartbeat() {
-	if (heartbeatTimer !== null) clearTimeout(heartbeatTimer);
-	heartbeatTimer = setTimeout(() => {
-		// No message received in HEARTBEAT_TIMEOUT_MS → connection is stale
-		if (ws && ws.readyState === WebSocket.OPEN) {
-			ws.close(4000, 'heartbeat timeout');
-		}
-	}, HEARTBEAT_TIMEOUT_MS);
+function isPacket(value: unknown): value is Packet {
+	return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function clearHeartbeat() {
-	if (heartbeatTimer !== null) {
-		clearTimeout(heartbeatTimer);
-		heartbeatTimer = null;
-	}
+function marks(prices: Packet): Record<string, number> {
+	return Object.fromEntries(
+		Object.entries(prices).filter((entry): entry is [string, number] =>
+			typeof entry[1] === 'number' && Number.isFinite(entry[1]) && entry[1] > 0)
+	);
 }
 
-function refreshWsUrlCandidates(): void {
-	const urls = getForvenLiveWebSocketUrls();
-	if (urls.length > 0) {
-		wsUrlCandidates = urls;
-		return;
-	}
-	wsUrlCandidates = [getForvenLiveWebSocketUrl()];
+function clearFrame(): void {
+	if (frameTimer !== null) clearTimeout(frameTimer);
+	frameTimer = null;
+	pendingPrices = null;
+	pendingPnl = null;
 }
 
-function pickWsUrl(): string {
-	if (lastStableWsUrl) {
-		return lastStableWsUrl;
-	}
-	refreshWsUrlCandidates();
-	if (wsUrlCandidates.length === 0) return getForvenLiveWebSocketUrl();
-	const idx = ((wsUrlIndex % wsUrlCandidates.length) + wsUrlCandidates.length) % wsUrlCandidates.length;
-	return wsUrlCandidates[idx] ?? wsUrlCandidates[0] ?? getForvenLiveWebSocketUrl();
+// Prices and position marks are complete snapshots. Only these two streams
+// may supersede earlier values. Deliver orders, risk and approvals immediately.
+function scheduleFrame(): void {
+	if (frameTimer !== null) return;
+	frameTimer = setTimeout(() => {
+		frameTimer = null;
+		const prices = pendingPrices;
+		const positions = pendingPnl;
+		pendingPrices = null;
+		pendingPnl = null;
+		if (prices) forvenLivePrices.set(prices);
+		if (positions) forvenPositionPnl.set(positions);
+	}, FRAME_MS);
 }
 
-function handlePayload(data: Record<string, unknown>) {
-	if (data.type === 'batch') {
-		const messages = Array.isArray(data.messages)
-			? data.messages
-			: [];
-		for (const message of messages) {
-			if (message && typeof message === 'object') {
-				handlePayload(message as Record<string, unknown>);
-			}
-		}
-		return;
-	}
+function clearSnapshot(): void {
+	clearFrame();
+	_wsConnected.set(false);
+	forvenLivePrices.set({});
+	forvenPositionPnl.set([]);
+	forvenDaemonState.set(null);
+	forvenLastTrade.set(null);
+}
 
+function handleEvent(data: Packet): void {
 	switch (data.type) {
-		case 'init':
-			// Backend wraps the daemon snapshot as {type:'init', data:{...}} — store the
-			// inner daemon dict, not the envelope, so consumers read top-level fields.
-			forvenDaemonState.set((data.data as Record<string, unknown>) ?? data);
-			break;
-
-		case 'ping':
-			// Application-level keepalive from backend.
-			// Reply so middleboxes also see client-to-server traffic.
-			if (ws && ws.readyState === WebSocket.OPEN) {
-				try {
-					ws.send(JSON.stringify({ type: 'pong', ts: data.ts ?? Date.now() }));
-				} catch {
-					// Let the close event drive reconnect if the socket is already degraded.
-				}
+		case 'prices':
+			if (isPacket(data.prices)) {
+				pendingPrices = marks(data.prices);
+				scheduleFrame();
 			}
 			break;
-
-		case 'prices':
-			forvenLivePrices.set((data.prices ?? data) as Record<string, number>);
-			break;
-
-		case 'position_pnl':
-			forvenPositionPnl.set((data.positions ?? data.data ?? []) as Array<Record<string, unknown>>);
-			break;
-
-		case 'logs': {
-			const entries = (data.entries ?? data.logs ?? []) as Array<Record<string, unknown>>;
-			forvenRealtimeLogs.update((current) => {
-				const merged = [...entries, ...current];
-				return merged.slice(0, MAX_LOGS);
-			});
+		case 'position_pnl': {
+			const rows = data.positions ?? data.data;
+			if (Array.isArray(rows) && rows.every(isPacket)) {
+				pendingPnl = rows;
+				scheduleFrame();
+			}
 			break;
 		}
-
+		case 'logs': {
+			const entries = data.entries ?? data.logs;
+			if (!Array.isArray(entries)) return;
+			// The wire sends oldest first. Keep the most recent lines on top.
+			const newest = entries.slice(-MAX_LOGS).filter(isPacket).reverse();
+			forvenRealtimeLogs.update(current => [...newest, ...current].slice(0, MAX_LOGS));
+			break;
+		}
 		case 'trade':
 			forvenLastTrade.set(data);
 			if (typeof window !== 'undefined') {
@@ -150,154 +129,140 @@ function handlePayload(data: Record<string, unknown>) {
 	}
 }
 
-function handleMessage(event: MessageEvent) {
-	let data: Record<string, unknown>;
-	try {
-		data = JSON.parse(event.data as string) as Record<string, unknown>;
-	} catch {
-		return;
-	}
-	handlePayload(data);
-}
-
-function scheduleReconnect(closeCode?: number) {
-	if (intentionalClose) return;
+function scheduleReconnect(): void {
 	if (reconnectTimer !== null) return;
-	const connectionLifetimeMs = lastOpenTimestamp > 0 ? Date.now() - lastOpenTimestamp : 0;
-	const shouldRotateEndpoint =
-		!lastStableWsUrl ||
-		(connectionLifetimeMs > 0 && connectionLifetimeMs < SHORT_LIVED_CLOSE_MS);
-	if (shouldRotateEndpoint) {
-		// Rotate endpoints only after failed/short-lived connections to avoid bouncing off a good route.
-		wsUrlIndex += 1;
-	} else {
-		wsUrlIndex = 0;
-	}
-	const baseDelay = Math.min(RECONNECT_BASE_MS * Math.pow(2, reconnectAttempts), RECONNECT_MAX_MS);
-	const delay = closeCode === 4000 ? Math.min(baseDelay, 3_000) : baseDelay;
-	const jitter = delay * (0.5 + Math.random() * 0.5);
+	const delay = Math.min(RECONNECT_BASE_MS * 2 ** reconnectAttempts, RECONNECT_MAX_MS);
 	reconnectAttempts++;
 	reconnectTimer = setTimeout(() => {
 		reconnectTimer = null;
 		connectForvenWs();
-	}, jitter);
+	}, delay * (0.5 + Math.random() * 0.5));
 }
 
-function detachSocketListeners(): void {
-	if (!removeSocketListeners) return;
-	removeSocketListeners();
-	removeSocketListeners = null;
-}
+function attachSocketListeners(socket: WebSocket): void {
+	let readyAt: number | null = null;
+	let lastMessageAt = Date.now();
+	let watchdog: ReturnType<typeof setTimeout> | null = null;
 
-function attachSocketListeners(socket: WebSocket, url: string): void {
-	const onOpen = () => {
+	function closeChannel(): void {
 		if (ws !== socket) return;
-		currentWsUrl = url;
-		lastOpenTimestamp = Date.now();
-		const wasReconnect = reconnectAttempts > 0;
-		reconnectAttempts = 0;
-		wsUrlIndex = 0;
-		_wsConnected.set(true);
-		resetHeartbeat();
-		if (typeof window !== 'undefined') {
-			window.dispatchEvent(new CustomEvent('forven:connected'));
-			if (wasReconnect) {
-				window.dispatchEvent(new CustomEvent('forven:reconnected'));
-			}
-		}
-	};
-	const onMessage = (event: MessageEvent) => {
-		if (ws !== socket) return;
-		resetHeartbeat();
-		handleMessage(event);
-	};
-	const onClose = (event: CloseEvent) => {
-		if (ws !== socket) return;
-		const lifetimeMs = lastOpenTimestamp > 0 ? Date.now() - lastOpenTimestamp : 0;
-		if (currentWsUrl && lifetimeMs >= STABLE_CONNECTION_MS) {
-			lastStableWsUrl = currentWsUrl;
-		} else if (currentWsUrl && lastStableWsUrl === currentWsUrl) {
-			lastStableWsUrl = null;
-		}
-		currentWsUrl = null;
-		lastOpenTimestamp = 0;
-		clearHeartbeat();
-		detachSocketListeners();
-		_wsConnected.set(false);
-		if (typeof window !== 'undefined') {
-			window.dispatchEvent(new CustomEvent('forven:disconnected'));
-		}
+		if (readyAt !== null && Date.now() - readyAt >= STABLE_CONNECTION_MS) reconnectAttempts = 0;
+		detach?.();
 		ws = null;
-		scheduleReconnect(event?.code);
-	};
-	const onError = () => {
-		// The close event will fire after error, triggering reconnect.
-		console.warn('[ForvenWS] websocket error', { url, readyState: socket.readyState });
-	};
-
-	socket.addEventListener('open', onOpen);
-	socket.addEventListener('message', onMessage);
-	socket.addEventListener('close', onClose);
-	socket.addEventListener('error', onError);
-
-	removeSocketListeners = () => {
-		socket.removeEventListener('open', onOpen);
-		socket.removeEventListener('message', onMessage);
-		socket.removeEventListener('close', onClose);
-		socket.removeEventListener('error', onError);
-	};
-}
-
-export function connectForvenWs() {
-	if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) {
-		return;
+		clearSnapshot();
+		scheduleReconnect();
+		window.dispatchEvent(new CustomEvent('forven:disconnected'));
 	}
 
-	if (ws) {
-		detachSocketListeners();
+	function abandon(): void {
+		if (ws !== socket) return;
+		closeChannel();
 		try {
-			ws.close();
+			socket.close();
 		} catch {
-			// Ignore socket close errors during reconnect.
+			// A failed handshake may leave no closable transport.
 		}
-		ws = null;
 	}
 
-	intentionalClose = false;
-	const url = pickWsUrl();
+	// One timer per socket. Bursts only update the timestamp, not the timer queue.
+	function checkDeadline(): void {
+		if (ws !== socket) return;
+		const limit = readyAt === null ? START_TIMEOUT_MS : HEARTBEAT_TIMEOUT_MS;
+		const remaining = lastMessageAt + limit - Date.now();
+		if (remaining <= 0) abandon();
+		else watchdog = setTimeout(checkDeadline, remaining);
+	}
 
-	try {
-		ws = new WebSocket(url);
-	} catch {
-		if (lastStableWsUrl === url) {
-			lastStableWsUrl = null;
+	function handlePayload(data: unknown, depth = 0): void {
+		if (ws !== socket || !isPacket(data) || depth > 8) return;
+		if (data.type === 'batch') {
+			if (Array.isArray(data.messages)) {
+				for (const message of data.messages) handlePayload(message, depth + 1);
+			}
+			return;
 		}
+		if (data.type === 'init') {
+			if (!isPacket(data.data)) return;
+			const daemon = data.data;
+			clearFrame();
+			forvenDaemonState.set(daemon);
+			forvenLivePrices.set(isPacket(daemon.last_prices) ? marks(daemon.last_prices) : {});
+			forvenPositionPnl.set(Array.isArray(data.positions) ? data.positions.filter(isPacket) : []);
+			lastMessageAt = Date.now();
+			if (readyAt === null) {
+				readyAt = lastMessageAt;
+				const reconnected = reconnectAttempts > 0;
+				_wsConnected.set(true);
+				window.dispatchEvent(new CustomEvent('forven:connected'));
+				if (reconnected) window.dispatchEvent(new CustomEvent('forven:reconnected'));
+			}
+			return;
+		}
+		if (typeof data.type !== 'string') return;
+		if (readyAt !== null) lastMessageAt = Date.now();
+		if (data.type === 'ping') {
+			try {
+				socket.send(JSON.stringify({ type: 'pong', ts: data.ts ?? Date.now() }));
+			} catch {
+				abandon();
+			}
+			return;
+		}
+		handleEvent(data);
+	}
+
+	function onMessage(event: MessageEvent): void {
+		if (ws !== socket || typeof event.data !== 'string') return;
+		let data: unknown;
+		try {
+			data = JSON.parse(event.data);
+		} catch {
+			return;
+		}
+		handlePayload(data);
+	}
+
+	watchdog = setTimeout(checkDeadline, START_TIMEOUT_MS);
+	socket.addEventListener('message', onMessage);
+	socket.addEventListener('close', closeChannel);
+	socket.addEventListener('error', abandon);
+	detach = () => {
+		if (watchdog !== null) clearTimeout(watchdog);
+		socket.removeEventListener('message', onMessage);
+		socket.removeEventListener('close', closeChannel);
+		socket.removeEventListener('error', abandon);
+		detach = null;
+	};
+}
+
+export function connectForvenWs(): void {
+	if (ws || reconnectTimer !== null || typeof window === 'undefined') return;
+	try {
+		// Resolve the current installation and credential afresh for every handshake.
+		ws = new WebSocket(getForvenLiveWebSocketUrl(), liveProtocols());
+	} catch {
 		scheduleReconnect();
 		return;
 	}
-
-	attachSocketListeners(ws, url);
+	attachSocketListeners(ws);
 }
 
-export function disconnectForvenWs() {
-	intentionalClose = true;
-	clearHeartbeat();
-	currentWsUrl = null;
-	lastOpenTimestamp = 0;
-
-	if (reconnectTimer !== null) {
-		clearTimeout(reconnectTimer);
-		reconnectTimer = null;
-	}
-
-	if (ws) {
-		detachSocketListeners();
-		ws.close();
-		ws = null;
-	}
-
-	_wsConnected.set(false);
-	if (typeof window !== 'undefined') {
+export function disconnectForvenWs(): void {
+	if (reconnectTimer !== null) clearTimeout(reconnectTimer);
+	reconnectTimer = null;
+	reconnectAttempts = 0;
+	const socket = ws;
+	ws = null;
+	detach?.();
+	clearSnapshot();
+	forvenRealtimeLogs.set([]);
+	forvenRealtimeEvents.set([]);
+	if (socket) {
+		try {
+			socket.close();
+		} catch {
+			// Teardown has already cancelled listeners, queued frames and timers.
+		}
 		window.dispatchEvent(new CustomEvent('forven:disconnected'));
 	}
 }

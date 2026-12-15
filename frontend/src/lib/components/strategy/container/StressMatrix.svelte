@@ -17,7 +17,7 @@
 	<div class="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
 		<div>
 			<h2 class="m-0 text-[14px] font-semibold text-sc-ink">Stress matrix</h2>
-			<div class="text-[12px] text-sc-ink3">Each test asks one question. The verdict is the configured gate; the evidence column says how much weight the verdict can carry.</div>
+			<div class="text-[12px] text-sc-ink3">Compare each result with its threshold. Advisory readings help with review but do not block paper trading.</div>
 		</div>
 		{#if composite !== null}
 			<span class="text-[11px] text-sc-ink2" data-testid="stress-composite">Gauntlet composite <b class="text-sc-ink">{composite.toFixed(1)}</b> / 100{floor !== null ? ` · floor ${floor.toFixed(0)}` : ''}</span>

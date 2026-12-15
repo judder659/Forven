@@ -187,3 +187,14 @@ def test_history_records_actor(fresh_home):
     bm.remove_memory_section("there", mutated_by="auditor")
     actors = [row["mutated_by"] for row in bm.list_history(limit=10)]
     assert actors[:3] == ["auditor", "operator", "brain"]
+
+
+def test_history_excerpt_centers_on_deep_edit(fresh_home):
+    prefix = "p" * 260
+    bm.set_memory(prefix + "OLD_TAIL", mutated_by="brain")
+    bm.set_memory(prefix + "NEW_TAIL", mutated_by="operator")
+    latest = bm.list_history(limit=1)[0]
+    assert "OLD_TAIL" in latest["before_excerpt"]
+    assert "NEW_TAIL" in latest["after_excerpt"]
+    assert len(latest["before_excerpt"]) <= 200
+    assert len(latest["after_excerpt"]) <= 200

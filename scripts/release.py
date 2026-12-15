@@ -17,6 +17,8 @@ in-app updater shows (see ``forven.self_update.parse_release_notes``)::
 Weekly releases bump the minor version and only tag a commit that passed both
 the normal CI and the nightly Windows full suite. Hotfixes bump the patch
 version and need only the normal CI.
+For a read-only major rehearsal, use --kind major --dry-run --candidate SHA
+with a full commit ID. This uses local tags and committed release notes.
 
 Notes come from, in order: a hand-written ``docs/release-notes/vX.Y.Z.md``;
 notes an AI model writes from the merged PRs when RELEASE_NOTES_API_KEY is set
@@ -35,6 +37,7 @@ import os
 import re
 import subprocess
 import sys
+import tomllib
 import urllib.error
 import urllib.request
 from typing import Any
@@ -56,7 +59,8 @@ SECTIONS = ("New", "Fixes", "Safety")
 
 CI_WORKFLOW = "ci.yml"
 WINDOWS_WORKFLOW = "windows-full.yml"
-DISCORD_DESCRIPTION_LIMIT = 4000
+DISCORD_DESCRIPTION_LIMIT = 4096
+DISCORD_SUMMARY_LIMIT = 4000
 
 NOTES_BASE_URL = "https://openrouter.ai/api/v1"
 NOTES_MODEL = "anthropic/claude-sonnet-4.5"
@@ -99,6 +103,8 @@ def parse_version(tag: str) -> tuple[int, int, int] | None:
 
 def next_version(last: tuple[int, int, int] | None, kind: str) -> str:
     """Weekly releases bump the minor version, hotfixes the patch."""
+    if kind == "major":
+        return f"{last[0] + 1 if last else 1}.0.0"
     if last is None:
         return "0.2.0"
     major, minor, patch = last
@@ -133,36 +139,67 @@ def tag_message(version: str, grouped: dict[str, list[str]], urgent: bool) -> st
     return "\n".join(lines).rstrip() + "\n"
 
 
-def release_markdown(version: str, grouped: dict[str, list[str]], urgent: bool) -> str:
+def release_markdown(
+    version: str, grouped: dict[str, list[str]], urgent: bool, *, announcement: str | None = None,
+) -> str:
     lines: list[str] = []
+    if version == "1.0.0":
+        lines.append("**Before upgrading**, follow the [maintenance and backup guide]"
+                     "(https://github.com/judder659/Forven/blob/v1.0.0/docs/UPGRADE.md). "
+                     "Use a fresh environment and verify the restore before restarting.\n")
     if urgent:
         lines += ["**Urgent update.** Install it as soon as you can.", ""]
+    if announcement is not None:
+        # The release page already supplies the version heading.
+        lines += [announcement.partition("\n")[2].strip(), "", "<details>", "<summary>Detailed changes</summary>", ""]
     for name in SECTIONS:
         if grouped.get(name):
             lines.append(f"### {name}")
             lines.extend(f"- {item}" for item in grouped[name])
             lines.append("")
-    lines.append("Update from the pill in Forven's top bar, or Settings > System > Updates.")
+    if announcement is not None:
+        lines.append("</details>")
+    if version != "1.0.0":
+        lines.append("Update from the pill in Forven's top bar, or Settings > System > Updates.")
     return "\n".join(lines)
 
 
-def discord_payload(version: str, grouped: dict[str, list[str]], urgent: bool, url: str) -> dict[str, Any]:
-    parts: list[str] = []
-    for name in SECTIONS:
-        if grouped.get(name):
-            parts.append(f"**{name}**\n" + "\n".join(f"• {item}" for item in grouped[name]))
-    description = "\n\n".join(parts) or "Maintenance release."
-    if len(description) > DISCORD_DESCRIPTION_LIMIT:
-        description = description[: DISCORD_DESCRIPTION_LIMIT - 30].rsplit("\n", 1)[0] + "\n… and more in the full notes"
+def discord_payload(
+    version: str, grouped: dict[str, list[str]], urgent: bool, url: str, *, announcement: str | None = None,
+) -> dict[str, Any]:
+    title = f"{'Urgent update: ' if urgent else ''}Forven {version}"
+    if announcement is not None:
+        heading, _, body = announcement.partition("\n")
+        if heading != f"# 🚀 Forven {version}" or not body.strip():
+            raise ValueError("Expected a versioned announcement heading and body")
+        title = heading.removeprefix("# ")
+        # Embed descriptions support bold text and literal bullets reliably.
+        description = re.sub(r"^#{2,3} (.+)$", r"**\1**", body.strip(), flags=re.MULTILINE)
+        description = re.sub(r"^- ", "• ", description, flags=re.MULTILINE)
+        if f"](https://github.com/judder659/Forven/blob/v{version}/docs/UPGRADE.md)" not in description:
+            raise ValueError("The announcement must link to the upgrade guide for this version")
+        # Count astral emoji conservatively. Never clip a reviewed announcement.
+        if len(description.encode("utf-16-le")) // 2 > DISCORD_DESCRIPTION_LIMIT:
+            raise ValueError("The announcement exceeds the Discord embed description limit")
+    else:
+        parts: list[str] = []
+        for name in SECTIONS:
+            if grouped.get(name):
+                parts.append(f"**{name}**\n" + "\n".join(f"• {item}" for item in grouped[name]))
+        description = "\n\n".join(parts) or "Maintenance release."
+        if len(description) > DISCORD_SUMMARY_LIMIT:
+            description = description[: DISCORD_SUMMARY_LIMIT - 30].rsplit("\n", 1)[0] + "\n… and more in the full notes"
     return {
         "username": "Forven releases",
+        "allowed_mentions": {"parse": []},
         "embeds": [
             {
-                "title": f"{'Urgent update: ' if urgent else ''}Forven {version}",
+                "title": title,
                 "url": url,
                 "description": description,
                 "color": 0xF59E0B if urgent else 0x34D399,
-                "footer": {"text": "Update from the pill in Forven's top bar"},
+                "footer": {"text": ("Read the 1.0.0 upgrade guide and back up before updating."
+                                    if version == "1.0.0" else "Update from the pill in Forven's top bar")},
             }
         ],
     }
@@ -227,7 +264,7 @@ def squash_title(subject: str) -> str:
 
 
 def git(*args: str) -> str:
-    return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout.strip()
+    return subprocess.run(["git", *args], check=True, capture_output=True, encoding="utf-8").stdout.strip()
 
 
 def is_ancestor(older: str, newer: str) -> bool:
@@ -372,12 +409,121 @@ def post_discord(webhook: str, payload: dict[str, Any]) -> None:
     urllib.request.urlopen(request, timeout=30).close()
 
 
+def _declared_version(sha: str) -> str:
+    return tomllib.loads(git("show", f"{sha}:pyproject.toml"))["project"]["version"]
+
+
+def _aligned_major(sha: str, version: str) -> bool:
+    package = json.loads(git("show", f"{sha}:frontend/package.json"))
+    lock = json.loads(git("show", f"{sha}:frontend/package-lock.json"))
+    backend = git("show", f"{sha}:forven/__init__.py")
+    return (
+        _declared_version(sha) == package["version"] == lock["version"]
+        == lock["packages"][""]["version"] == version
+        and re.search(r'^__version__ = "' + re.escape(version) + r'"$', backend, re.MULTILINE) is not None
+    )
+
+
+def major_release(sha: str, approval: str | None = None) -> int:
+    """Never fall back to a different green revision or infer publication consent."""
+    if git("rev-parse", "HEAD") != sha:
+        print("HOLD — check out the specified candidate first.")
+        return 1
+    previous = last_release()
+    if not previous:
+        print("HOLD — no previous release tag available.")
+        return 1
+    previous_sha = git("rev-parse", f"{previous[0]}^{{commit}}")
+    if previous_sha == sha or not is_ancestor(previous_sha, sha):
+        print("HOLD — candidate must follow the latest local release tag.")
+        return 1
+    version = next_version(previous[1], "major")
+    path = f"docs/release-notes/v{version}.md"
+    try:
+        notes = parse_notes_file(git("show", f"{sha}:{path}"))
+    except subprocess.CalledProcessError:
+        print(f"HOLD — missing {path} at the specified commit.")
+        return 1
+    if not all(notes.values()):
+        print(f"HOLD — complete all sections of {path}.")
+        return 1
+    if not _aligned_major(sha, version):
+        print("HOLD — package and release versions disagree.")
+        return 1
+    if approval is not None and not (
+        approval == f"v{version}@{sha}"
+        and os.getenv("GITHUB_EVENT_NAME") == "workflow_dispatch"
+        and os.getenv("GITHUB_REF") == "refs/heads/main"
+        and os.getenv("GITHUB_SHA") == sha
+    ):
+        print("HOLD — major publication requires explicit approval for this version and main revision.")
+        return 1
+    print(f"{'Preview only' if approval is None else 'Major candidate'} — {sha} after {previous[0]}")
+    print(tag_message(version, notes, False))
+    announcement = None
+    if version == "1.0.0":
+        # Verify the exact text from the tested commit before any publication writes.
+        announcement_path = f"docs/release-notes/announcements/v{version}.md"
+        try:
+            announcement = git("show", f"{sha}:{announcement_path}")
+            embed = discord_payload(version, notes, False, "", announcement=announcement)["embeds"][0]
+        except subprocess.CalledProcessError:
+            print(f"HOLD — missing {announcement_path} at the specified commit.")
+            return 1
+        except ValueError as exc:
+            print(f"HOLD — invalid {announcement_path}. {exc}")
+            return 1
+        print("Discord preview", embed["title"], embed["description"], embed["footer"]["text"], sep="\n")
+    if not all(os.getenv(key) for key in ("GITHUB_REPOSITORY", "GITHUB_TOKEN")):
+        print("HOLD — offline preview. CI and Windows results are unverified.")
+        return 1
+    try:
+        if github("/commits/main").get("sha") != sha:
+            print("HOLD — candidate differs from current main.")
+            return 1
+        for workflow, events in ((CI_WORKFLOW, ("push",)), (WINDOWS_WORKFLOW, ("schedule", "workflow_dispatch"))):
+            query = f"?branch=main&head_sha={sha}"
+            if workflow == CI_WORKFLOW:
+                query += "&event=push"
+            # Look at the newest run, including pending or failed reruns.
+            runs = github(f"/actions/workflows/{workflow}/runs{query}&per_page=1").get("workflow_runs") or []
+            latest = runs[0] if runs else {}
+            if not (latest.get("head_sha") == sha and latest.get("head_branch") == "main"
+                    and latest.get("event") in events and latest.get("status") == "completed"
+                    and latest.get("conclusion") == "success"):
+                print(f"HOLD — no current passing {workflow} result for this revision.")
+                return 1
+    except (OSError, ValueError, AttributeError, TypeError, KeyError):
+        print("HOLD — could not verify the release checks.")
+        return 1
+    if approval is None:
+        print("CI and Windows passed for this preview. No publication was attempted.")
+        return 0
+    # Check again at the write boundary. Both the branch and release history
+    # must still be the ones verified above.
+    git("fetch", "--quiet", "--tags", "origin", "main")
+    if last_release() != previous or github("/commits/main").get("sha") != sha:
+        print("HOLD — release history or main moved during verification.")
+        return 1
+    return _publish(sha, version, notes, False, announcement=announcement)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--kind", choices=("weekly", "hotfix"), default="weekly")
+    parser.add_argument("--kind", choices=("weekly", "hotfix", "major"), default="weekly")
     parser.add_argument("--urgent", action="store_true", help="Mark the release urgent (hotfixes)")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--candidate", help="Full commit ID for a major rehearsal")
+    parser.add_argument("--approve-major", help="Manual dispatch only, vX.Y.Z@<full SHA>")
     args = parser.parse_args(argv)
+    if args.kind == "major":
+        if args.urgent or not re.fullmatch(r"[0-9a-f]{40}", args.candidate or ""):
+            parser.error("major requires --candidate <full SHA> and disallows --urgent")
+        if args.dry_run == bool(args.approve_major):
+            parser.error("major requires exactly one of --dry-run or --approve-major")
+        return major_release(args.candidate, args.approve_major or None)
+    if args.candidate is not None or args.approve_major is not None:
+        parser.error("candidate and approval are only available for major releases")
 
     git("fetch", "--quiet", "--tags", "origin", "main")
     previous = last_release()
@@ -399,6 +545,13 @@ def main(argv: list[str] | None = None) -> int:
         print("Nothing merged since the last release; nothing to release.")
         return 0
 
+    # The weekly picker can select an older successful SHA. Guard both
+    # main and that target so neither can cross a major release boundary.
+    last_major = previous[1][0] if previous else 0
+    for ref in ("origin/main", sha):
+        if int(_declared_version(ref).split(".", 1)[0]) != last_major:
+            print("HOLD — weekly and hotfix releases cannot cross the major version boundary.")
+            return 1
     prs = merged_prs(previous_tag, sha)
     if not prs:
         print("Nothing merged since the last release; skipping.")
@@ -424,6 +577,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run:
         return 0
 
+    return _publish(sha, version, grouped, urgent)
+
+
+def _publish(
+    sha: str, version: str, grouped: dict[str, list[str]], urgent: bool, *, announcement: str | None = None,
+) -> int:
+    message = tag_message(version, grouped, urgent)
     git("tag", "-a", f"v{version}", sha, "-m", message)
     git("push", "origin", f"v{version}")
     release = github(
@@ -432,7 +592,7 @@ def main(argv: list[str] | None = None) -> int:
         body={
             "tag_name": f"v{version}",
             "name": f"Forven {version}{' (urgent)' if urgent else ''}",
-            "body": release_markdown(version, grouped, urgent),
+            "body": release_markdown(version, grouped, urgent, announcement=announcement),
         },
     )
     print(f"Published {release.get('html_url')}")
@@ -440,7 +600,8 @@ def main(argv: list[str] | None = None) -> int:
     webhook = os.environ.get("DISCORD_RELEASE_WEBHOOK", "").strip()
     if webhook:
         try:
-            post_discord(webhook, discord_payload(version, grouped, urgent, release.get("html_url", "")))
+            payload = discord_payload(version, grouped, urgent, release.get("html_url", ""), announcement=announcement)
+            post_discord(webhook, payload)
             print("Posted to Discord.")
         except urllib.error.URLError as exc:
             # The release is out; a missed Discord post shouldn't fail the run.

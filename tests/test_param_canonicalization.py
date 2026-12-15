@@ -35,6 +35,30 @@ def _ohlcv_from_close(close_values: list[float]) -> pd.DataFrame:
     )
 
 
+def test_gauntlet_execution_profile_is_preserved_without_hiding_unknown_controls() -> None:
+    from forven.strategies import sizing
+
+    profile = sizing.normalize_execution_controls(
+        {"sizing_mode": "atr", "risk_per_trade": .01, "atr_stop_multiplier": 2.5}
+    )
+    assert profile and profile["needs_atr"]
+    for value in (profile, {"time_stop_bars": 24}):
+        params = {"ema_fast": 5, "ema_slow": 12, "execution_profile": value}
+        canonical, meta = canonicalize_params_with_metadata("ema_cross", params)
+        assert canonical == params and not meta.unknown_params
+        controls = backtest_mod.execution_controls_from_params(canonical)
+        assert controls == sizing.extract_execution_profile(params)
+        assert sizing.normalize_execution_controls(controls) == sizing.normalize_execution_controls(value)
+
+    # A profile hidden inside an indicator must never change execution.
+    nested = {"indicators": [{"params": {"execution_profile": profile, "ema_fast": 5}}]}
+    assert extract_execution_params_from_rule_blobs("ema_cross", nested) == {"ema_fast": 5}
+    for malformed in ("atr", {**profile, "unsupported_order_control": 1}):
+        canonical, meta = canonicalize_params_with_metadata("ema_cross", {"execution_profile": malformed})
+        assert canonical["execution_profile"] == malformed
+        assert meta.unknown_params == ["execution_profile"]
+
+
 def test_canonicalize_params_maps_macd_aliases():
     canonical = canonicalize_params(
         "macd",

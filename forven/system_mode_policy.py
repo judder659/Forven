@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from typing import Any
 
-from forven.db import get_db
+from forven.db import get_db, get_db_immediate, kv_read_scope
 from forven.system_pause import MODE_MANUAL, MODE_SEMI_AUTO, get_system_mode
 
 log = logging.getLogger(__name__)
@@ -61,8 +63,8 @@ def task_source_is_claimable(source: object, *, mode: str | None = None) -> bool
     return is_operator_source(source)
 
 
-def get_paused_manual_counts() -> dict[str, int]:
-    with get_db() as conn:
+def get_paused_manual_counts(*, connection: sqlite3.Connection | None = None) -> dict[str, int]:
+    with (get_db() if connection is None else nullcontext(connection)) as conn:
         agent_tasks = int(
             conn.execute(
                 "SELECT COUNT(*) AS n FROM agent_tasks WHERE status = ?",
@@ -82,8 +84,8 @@ def get_paused_manual_counts() -> dict[str, int]:
     }
 
 
-def freeze_manual_mode_backlog() -> dict[str, int]:
-    with get_db() as conn:
+def freeze_manual_mode_backlog(*, connection: sqlite3.Connection | None = None) -> dict[str, int]:
+    with (get_db_immediate() if connection is None else nullcontext(connection)) as conn:
         agent_result = conn.execute(
             """
             UPDATE agent_tasks
@@ -109,8 +111,8 @@ def freeze_manual_mode_backlog() -> dict[str, int]:
     }
 
 
-def thaw_manual_mode_backlog() -> dict[str, int]:
-    with get_db() as conn:
+def thaw_manual_mode_backlog(*, connection: sqlite3.Connection | None = None) -> dict[str, int]:
+    with (get_db_immediate() if connection is None else nullcontext(connection)) as conn:
         now = datetime.now(timezone.utc).isoformat()
         active_rows = conn.execute(
             """
@@ -187,23 +189,25 @@ def thaw_manual_mode_backlog() -> dict[str, int]:
 
 
 def reconcile_manual_mode_backlog() -> dict[str, int]:
-    if is_manual_mode():
-        freeze_manual_mode_backlog()
-        return get_paused_manual_counts()
-    counts = get_paused_manual_counts()
-    if counts.get("total", 0) > 0:
-        thaw_manual_mode_backlog()
-        return get_paused_manual_counts()
-    return counts
+    with get_db_immediate() as conn, kv_read_scope(connection=conn):
+        if is_manual_mode():
+            freeze_manual_mode_backlog(connection=conn)
+        elif get_paused_manual_counts(connection=conn)["total"]:
+            thaw_manual_mode_backlog(connection=conn)
+        return get_paused_manual_counts(connection=conn)
 
 
-def sync_manual_mode_transition(*, previous_mode: str | None, current_mode: str | None) -> dict[str, int]:
+def sync_manual_mode_transition(
+    *, previous_mode: str | None, current_mode: str | None, connection: sqlite3.Connection | None = None,
+) -> dict[str, int]:
     previous_is_manual = is_manual_mode(previous_mode)
     current_is_manual = is_manual_mode(current_mode)
-    if not previous_is_manual and current_is_manual:
-        freeze_manual_mode_backlog()
+    # Explicit manual selection also freezes stale pending work on a new
+    # profile whose implicit default was already manual.
+    if current_is_manual:
+        freeze_manual_mode_backlog(connection=connection)
     elif previous_is_manual and not current_is_manual:
-        thaw_result = thaw_manual_mode_backlog()
+        thaw_result = thaw_manual_mode_backlog(connection=connection)
         skipped = int(thaw_result.get("skipped_duplicate_agent_tasks", 0) or 0)
         if skipped > 0:
             log.info(
@@ -213,7 +217,7 @@ def sync_manual_mode_transition(*, previous_mode: str | None, current_mode: str 
                 int(thaw_result.get("brain_tasks", 0) or 0),
                 skipped,
             )
-    return get_paused_manual_counts()
+    return get_paused_manual_counts(connection=connection)
 
 
 def manual_mode_counts_payload() -> dict[str, Any]:

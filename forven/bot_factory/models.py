@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
+
+from forven.position_caps import LivePositionCap
 
 BotType = Literal["ai", "grid", "dca", "signal"]
 
@@ -16,6 +18,8 @@ BotInput = Literal[
 
 class BotConfigCreate(BaseModel):
     """Request body for creating a bot."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
 
     name: str = "Untitled Bot"
     # None → resolved to the operator's configured primary provider/model at
@@ -32,7 +36,7 @@ class BotConfigCreate(BaseModel):
     stop_loss_pct: float | None = Field(default=None, gt=0, le=100)
     take_profit_pct: float | None = Field(default=None, gt=0)
     taker_fee_bps: float = Field(default=0.0, ge=0)
-    slippage_bps: float = Field(default=0.0, ge=0)
+    slippage_bps: float = Field(default=0.0, ge=0, lt=10_000)
     funding_rate_bps_per_day: float = 0.0
     cooldown_seconds: int = Field(default=60, ge=1)
     session_hours: dict | None = None
@@ -56,9 +60,18 @@ class BotConfigCreate(BaseModel):
     template_id: str | None = None
 
 
-class BotConfigUpdate(BaseModel):
-    """Request body for updating a bot."""
+BotClearField = Literal[
+    "soul", "context", "strategy", "guardrails", "stop_loss_pct", "take_profit_pct",
+    "session_hours", "locked_pairs", "rule_params", "model",
+]
 
+
+class BotConfigUpdate(BaseModel):
+    """Null fields keep the existing value. clear_fields opts into a reset."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    clear_fields: list[BotClearField] | None = Field(default=None, min_length=1)
     name: str | None = None
     model: str | None = None
     soul: str | None = None
@@ -72,7 +85,7 @@ class BotConfigUpdate(BaseModel):
     stop_loss_pct: float | None = Field(default=None, gt=0, le=100)
     take_profit_pct: float | None = Field(default=None, gt=0)
     taker_fee_bps: float | None = Field(default=None, ge=0)
-    slippage_bps: float | None = Field(default=None, ge=0)
+    slippage_bps: float | None = Field(default=None, ge=0, lt=10_000)
     funding_rate_bps_per_day: float | None = None
     cooldown_seconds: int | None = Field(default=None, ge=1)
     session_hours: dict | None = None
@@ -106,8 +119,10 @@ class BotGoLiveRequest(BaseModel):
     BotConfigUpdate — this endpoint is the only way to arm live.
     """
 
+    model_config = ConfigDict(allow_inf_nan=False)
+
     confirm: str
-    live_notional_ceiling_usd: float = Field(gt=0)
+    live_notional_ceiling_usd: LivePositionCap
     # Registered named-wallet label to route ALL live orders to (capital
     # isolation from the pipeline); None = legacy direction-books/master.
     wallet: str | None = None

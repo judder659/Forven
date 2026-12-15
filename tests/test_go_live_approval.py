@@ -137,7 +137,7 @@ def test_dethrone_apply_refuses_promotion_shaped_payload(forven_db):
             "INSERT INTO strategies (id, name, stage) VALUES ('S-DT', 'Dethrone test', 'paper')"
         )
 
-    for target in ("live_graduated", "paper"):
+    for target in ("live_graduated", "paper", "deployed", "live", "execution", "paper_running", "paper-trading"):
         approval = {
             "id": 2,
             "target_id": "S-DT",
@@ -292,3 +292,67 @@ def test_approval_rows_flag_when_approve_needs_go_live(forven_db):
     assert rows[payload_only]["requires_go_live"] is True
     assert rows[to_paper]["requires_go_live"] is False
     assert get_approval_context(payload_only)["approval"]["requires_go_live"] is True
+
+
+@pytest.mark.parametrize("alias", ["live_graduated", "deployed", "execution", "live", "promoted"])
+def test_legacy_live_approval_cannot_authorize_or_write_a_cap(forven_db, alias):
+    from fastapi import HTTPException
+
+    from forven.control_plane.approvals import post_approve_approval
+    from forven.control_plane.models import ApprovalDecisionBody
+    from forven.db import get_approval, get_db, insert_approval
+    from forven.exchange.risk import get_live_notional_ceilings
+
+    with get_db() as conn:
+        conn.execute("INSERT INTO strategies (id, name, stage, symbol) VALUES ('S-LEGACY', 'Legacy', 'paper', 'BTC')")
+    aid = insert_approval(
+        "strategy_promotion_approval", target_id="S-LEGACY", requested_status=alias,
+        payload={"strategy_id": "S-LEGACY", "recommended_target_stage": "live_graduated"},
+    )
+    with pytest.raises(HTTPException) as exc:
+        post_approve_approval(aid, ApprovalDecisionBody(actor="operator", confirm="GO LIVE", live_notional_ceiling_usd=890))
+    assert exc.value.status_code == 400 and "probation" in exc.value.detail
+    assert get_approval(aid)["status"] == "pending_approval"
+    assert "S-LEGACY" not in get_live_notional_ceilings()
+    with get_db() as conn:
+        assert conn.execute("SELECT stage FROM strategies WHERE id='S-LEGACY'").fetchone()[0] == "paper"
+        assert not conn.execute("SELECT 1 FROM strategy_probation WHERE strategy_id='S-LEGACY'").fetchone()
+
+
+@pytest.mark.parametrize("mismatch", ["strategy", "stage", "retired", "invalid"])
+def test_stale_dethrone_targets_never_demote_another_strategy(forven_db, mismatch):
+    from fastapi import HTTPException
+
+    from forven.control_plane.approvals import post_approve_approval
+    from forven.control_plane.models import ApprovalDecisionBody
+    from forven.db import get_approval, get_db, insert_approval
+
+    with get_db() as conn:
+        for sid in ("S1", "S2"):
+            conn.execute("INSERT INTO strategies (id, name, stage) VALUES (?, ?, 'paper')", (sid, sid))
+    payload = {"strategy_id": "S2" if mismatch == "strategy" else "S1",
+               "requested_status": {"stage": "archived", "retired": "ceo_review", "invalid": "typo"}.get(mismatch, "gauntlet")}
+    aid = insert_approval(
+        "strategy_dethrone_recommendation", target_id="S1", requested_status="gauntlet", payload=payload,
+    )
+    with pytest.raises(HTTPException) as exc:
+        post_approve_approval(aid, ApprovalDecisionBody(actor="operator"))
+    assert exc.value.status_code == (409 if mismatch == "retired" else 400)
+    assert get_approval(aid)["status"] == "pending_approval"
+    with get_db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM strategies WHERE id IN ('S1','S2') AND stage='paper'").fetchone()[0] == 2
+
+
+def test_stale_approval_at_the_destination_is_not_an_applied_decision(forven_db):
+    from fastapi import HTTPException
+
+    from forven.control_plane.approvals import post_approve_approval
+    from forven.control_plane.models import ApprovalDecisionBody
+    from forven.db import get_approval, get_db, insert_approval
+
+    with get_db() as conn:
+        conn.execute("INSERT INTO strategies (id, name, stage) VALUES ('S-LATE', 'Late', 'paper')")
+    aid = insert_approval("strategy_promotion_approval", target_id="S-LATE", requested_status="paper")
+    with pytest.raises(HTTPException, match="no longer matches"):
+        post_approve_approval(aid, ApprovalDecisionBody(actor="operator"))
+    assert get_approval(aid)["status"] == "pending_approval"

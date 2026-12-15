@@ -203,6 +203,15 @@
 								{coin.coin}: live trades add up to {num(coin.mismatch?.book_units)} but the exchange holds
 								{num(coin.mismatch?.exchange_units)}. New entries on {coin.coin} are paused.
 							</p>
+							{#if coin.mismatch?.note}
+								<p class="break-words text-[12px] leading-5 text-sc-ink2" data-testid={`netting-mismatch-note-${coin.coin}`}>
+									{coin.mismatch.note} Review fills on the exchange, then select <strong>Check now</strong>.
+									{#if coin.mismatch.exchange_units === 0}
+										Only if the original wallet holds no {coin.coin}, <strong>Close these trades in Forven</strong>
+										records the current price without sending an order.
+									{/if}
+								</p>
+							{/if}
 							<div class="flex flex-wrap gap-2">
 								<button
 									class="border border-sc-line2 px-3 py-1 text-[12px] text-sc-ink2 hover:text-sc-ink"

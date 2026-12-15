@@ -39,6 +39,44 @@ async function flush(): Promise<void> {
 }
 
 describe('SettingsHome', () => {
+	it('loads runtime state without waiting for the audit log and keeps paper wallets optional', async () => {
+		getSettingsAuditLogMock.mockReturnValue(new Promise(() => {}));
+		getForvenDashboardMock.mockResolvedValue({ daemon_running: false, paused: false });
+		target = document.createElement('div');
+		document.body.appendChild(target);
+		instance = mount(SettingsHome, {
+			target, props: { settings: { exchange: 'hyperliquid', trading_mode: 'paper', hyperliquid_testnet: true } },
+		});
+		await flush();
+		expect(target.textContent).toContain('Daemon off');
+		expect(target.textContent).toContain('Paper');
+		expect(target.textContent).toContain('Hyperliquid');
+		expect(target.textContent).toContain('0 issues');
+		expect(target.textContent).not.toContain('Orders go to');
+	});
+
+	it('distinguishes missing status and audit data from an empty audit and permits a retry', async () => {
+		getForvenDashboardMock.mockRejectedValueOnce(new Error('offline')).mockResolvedValue({ paused: true });
+		getSettingsAuditLogMock.mockRejectedValueOnce(new Error('offline'));
+		const event = { id: 'pipeline.drawdown', from: 12, to: 10, at: '2026-04-17T10:00:00Z', actor: 'ui' };
+		getSettingsAuditLogMock.mockResolvedValue([event, { ...event, from: 10, to: 8 }]);
+		target = document.createElement('div');
+		document.body.appendChild(target);
+		instance = mount(SettingsHome, { target, props: {
+			settings: { hyperliquid_testnet: false, mainnet_armed: 'false' }
+		} });
+		await flush();
+		expect(target.textContent).not.toContain('No recent setting changes');
+		expect(target.textContent).not.toContain('are armed');
+		const retries = [...target.querySelectorAll('button')].filter((btn) => btn.textContent?.includes('Retry'));
+		expect(retries).toHaveLength(2);
+		for (const button of retries) button.click();
+		await flush();
+		expect(target.textContent).toContain('Paused');
+		expect(target.textContent?.match(/pipeline\.drawdown/g)).toHaveLength(2);
+		expect(target.textContent).not.toContain('Retry');
+	});
+
 	it('renders the four daily-control tiles', async () => {
 		target = document.createElement('div');
 		document.body.appendChild(target);
@@ -54,8 +92,24 @@ describe('SettingsHome', () => {
 		const text = target.textContent || '';
 		expect(text).toContain('System');
 		expect(text).toContain('Real money');
+		expect(target.querySelector('[data-testid="home-network"]')?.textContent).toContain('Unknown');
 		expect(text).toContain('Kill Switch');
 		expect(text).toContain('Automation');
+	});
+
+	it.each([
+		[undefined, 'Unknown'],
+		[false, 'Not tripped'],
+		[true, 'TRIPPED'],
+	] as const)('reports a halt flag of %s without inferring auto-trigger enablement', async (flag, expected) => {
+		target = document.createElement('div');
+		document.body.appendChild(target);
+		instance = mount(SettingsHome, {
+			target,
+			props: { dashboard: {risk: {kill_switch_active: flag}} },
+		});
+		await flush();
+		expect(target.querySelector('a[href="/risk"]')?.textContent).toContain(expected);
 	});
 
 	it('renders a recently-changed entry after getSettingsAuditLog resolves', async () => {

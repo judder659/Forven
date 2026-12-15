@@ -1,10 +1,11 @@
 import os
-from typing import Any
+from typing import Any, Literal
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request, Response
 from fastapi.responses import FileResponse
 
 from forven import api_core as core
+from forven.api_security import browser_access
 from forven.control_plane import status as control_plane_status
 from forven.soak import collect_backend_soak_report
 
@@ -40,6 +41,12 @@ def health_check():
     return control_plane_status.health_check()
 
 
+@router.get("/api/health/access")
+async def dashboard_access(request: Request, response: Response) -> dict[str, bool]:
+    response.headers["Cache-Control"] = "no-store"
+    return browser_access(request)
+
+
 @router.get("/health")
 def health_check_compat():
     return control_plane_status.health_check_compat()
@@ -51,10 +58,11 @@ def get_system_status():
 
 
 @router.get("/api/system/heartbeat")
-def get_system_heartbeat() -> dict[str, Any]:
+def get_system_heartbeat(view: Literal["full", "shell"] = "full") -> dict[str, Any]:
     # Return type declared so the payload is serialized off the event loop's
     # slow path (see forven/routers/paper.py).
-    return core.json_safe_payload(control_plane_status.get_system_heartbeat())
+    snapshot = control_plane_status.get_shell_heartbeat if view == "shell" else control_plane_status.get_system_heartbeat
+    return core.json_safe_payload(snapshot())
 
 
 @router.get("/api/system/soak-report")

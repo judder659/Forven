@@ -295,7 +295,7 @@ def test_datahub_enrich_matches_legacy_data_manager(forven_db, tmp_path, monkeyp
     _save_stream_parquet(
         pd.DataFrame(
             {
-                "timestamp": pd.date_range("2026-05-01", periods=1, freq="1d", tz="UTC"),
+                "timestamp": pd.date_range("2026-05-01", periods=1, freq="1D", tz="UTC"),
                 "fear_greed": [44],
             }
         ),
@@ -306,7 +306,7 @@ def test_datahub_enrich_matches_legacy_data_manager(forven_db, tmp_path, monkeyp
     _save_stream_parquet(
         pd.DataFrame(
             {
-                "timestamp": pd.date_range("2026-05-01", periods=1, freq="1d", tz="UTC"),
+                "timestamp": pd.date_range("2026-05-01", periods=1, freq="1D", tz="UTC"),
                 "close": [19.5],
             }
         ),

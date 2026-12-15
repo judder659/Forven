@@ -49,35 +49,6 @@ def _pick_vectorized_type(df):
     return TYPE_NAME, _normalize(ATRVolumeBreakoutStrategy("probe", {}).generate_signals(df), df.index)
 
 
-@pytest.fixture
-def custom_parity_strategy():
-    """Fixed trusted fixture; a mismatch is a failure, never a selection filter."""
-    import importlib
-    import sys
-    import uuid
-    from pathlib import Path
-
-    from forven.strategies import custom, registry
-    from forven.sandbox import strategy_worker as sw
-
-    name = "parity_fixture_" + uuid.uuid4().hex[:12]
-    source = Path(__file__).parent / "fixtures" / "parity_strategy.py"
-    target = Path(custom.__file__).parent / f"{name}.py"
-    target.write_text(source.read_text().replace("parity_fixture_type", name), encoding="utf-8")
-    module_key = f"forven.strategies.custom.{name}"
-    importlib.invalidate_caches()
-    module = importlib.import_module(module_key)
-    registry.register_type(name, module.STRATEGY_CLASS)
-    sw._reset_worker()
-    try:
-        yield name, module.STRATEGY_CLASS
-    finally:
-        sw._reset_worker()
-        registry._TYPE_MAP.pop(name, None)
-        sys.modules.pop(module_key, None)
-        target.unlink(missing_ok=True)
-
-
 def _as_lists(sig):
     return {
         c: list(getattr(sig, c).astype(bool))

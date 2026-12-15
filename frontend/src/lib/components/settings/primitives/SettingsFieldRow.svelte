@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { dirtyFields, markField } from '$lib/settings/dirty';
+	import { dirtyFields, markField, originalValues } from '$lib/settings/dirty';
 	import { formatEffective } from '$lib/settings/effective';
 	import { differsFromDefault } from '$lib/settings/values';
 	import { describeRange, numberBounds, outOfRange } from '$lib/settings/bounds';
@@ -14,7 +14,7 @@
 	export let defaultValue: unknown;
 	export let value: unknown;
 	export let type: 'number' | 'text' | 'toggle' | 'select' | 'secret' | 'csv' = 'text';
-	export let options: Array<{ value: string; label: string }> = [];
+	export let options: Array<{ value: string; label: string; disabled?: boolean }> = [];
 	// For `secret` fields: backend never returns the raw value, so the input
 	// always reads empty after reload. `configured` is a sibling boolean from
 	// the settings blob (e.g. discord_bot_token_configured) used to render a
@@ -154,7 +154,7 @@
 <svelte:window on:click={closeHelpOutside} on:keydown={(e) => { if (e.key === 'Escape') helpOpen = false; }} />
 
 <div class="flex flex-col gap-1 py-3 border-b border-sc-line">
-	<div class="flex items-center justify-between gap-3">
+	<div class="flex flex-wrap items-center justify-between gap-3">
 		<span class="group/help relative flex min-w-0 items-center gap-1.5" bind:this={helpEl}>
 		<label for={id} title="Setting ID: {id}" class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3 flex flex-wrap items-center gap-2">
 			{label}
@@ -170,6 +170,9 @@
 					class="w-1.5 h-1.5 rounded-full bg-yellow-400"
 					aria-label="unsaved"
 				></span>
+				<span class="text-xs normal-case text-amber-300">
+					Pending{#if type !== 'secret' && $originalValues[id] !== undefined} · saved value {formatEffective($originalValues[id])}{/if}
+				</span>
 			{/if}
 		</label>
 		<button
@@ -194,7 +197,7 @@
 			</p>
 		</div>
 		</span>
-		<div class="flex items-center gap-2">
+		<div class="flex min-w-0 max-w-full flex-wrap items-center gap-2">
 			{#if inForce}
 				<span class="text-[10px] uppercase tracking-[0.08em] text-sc-ink3">Saved</span>
 			{/if}
@@ -205,10 +208,10 @@
 					{id}
 					value={value as string}
 					on:change={handleSelect}
-					class="bg-sc-panel2 border border-sc-line2 text-sc-ink px-2 py-1 rounded text-sm"
+					class="max-w-full bg-sc-panel2 border border-sc-line2 text-sc-ink px-2 py-1 rounded text-sm"
 				>
 					{#each options as opt}
-						<option value={opt.value}>{opt.label}</option>
+						<option value={opt.value} disabled={opt.disabled}>{opt.label}</option>
 					{/each}
 				</select>
 			{:else if type === 'secret'}
@@ -222,10 +225,12 @@
 				<input
 					{id}
 					type="password"
+					autocomplete="new-password"
+					spellcheck={false}
 					value={value as string}
 					placeholder={showSavedBadge ? '•••••••• (saved, type to replace)' : ''}
 					on:input={handleNumberOrTextInput}
-					class="bg-sc-panel2 border border-sc-line2 text-sc-ink px-2 py-1 rounded text-sm w-48 placeholder:text-sc-ink4"
+					class="bg-sc-panel2 border border-sc-line2 text-sc-ink px-2 py-1 rounded text-sm w-48 max-w-full placeholder:text-sc-ink4"
 				/>
 			{:else if type === 'number'}
 				<input
@@ -264,7 +269,7 @@
 						type="text"
 						value={csvDisplay(value)}
 						on:input={handleCsvInput}
-						class="terminal-input w-96"
+						class="terminal-input w-96 max-w-full"
 					/>
 				{/if}
 			{:else}

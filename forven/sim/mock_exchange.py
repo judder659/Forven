@@ -105,6 +105,8 @@ def sim_close_position(asset, size, side="sell") -> dict:
             }
         },
         "mid": mid,
+        "exit_price": close_price,
+        "filled_size": size,
         "close_price": close_price,
         "order_id": order_id,
     }

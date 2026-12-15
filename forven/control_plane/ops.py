@@ -6,10 +6,11 @@ from uuid import uuid4
 from fastapi import HTTPException
 
 from forven import api_core as core
-from forven.config import get_execution_mode, set_execution_mode
+from forven.config import get_execution_mode, is_beta_build, set_execution_mode
 from forven.db import _now, get_db, kv_get, kv_set, log_activity
 from forven.exchange.risk import close_all_positions, is_trading_allowed, reset_kill_switch, set_kill_switch_enabled
-from forven.runtime_health import normalize_daemon_state
+from forven.operational_privacy import log_view
+from forven.price_snapshot import finite_number
 from forven.scheduler import enable_job, ensure_monitoring_jobs, get_jobs, reconcile_forven_jobs
 from forven.system_pause import (
     VALID_MODES,
@@ -22,6 +23,7 @@ from forven.system_pause import (
 from forven.system_mode_policy import get_paused_manual_counts
 from forven.task_timeouts import coerce_stale_recovery_minutes
 
+from forven.control_plane.manual_reconcile import ReconcileScope
 from forven.control_plane.models import (
     ConfirmBody,
     ExecutionModeBody,
@@ -173,7 +175,7 @@ def update_system_mode(mode: str) -> dict[str, object]:
 def get_logs(limit: int = 50) -> list[dict[str, object]]:
     with get_db() as conn:
         rows = conn.execute("SELECT * FROM activity_log ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
-        return [dict(row) for row in rows]
+        return [log_view(dict(row)) for row in rows]
 
 
 def get_factory_reset_categories() -> dict[str, object]:
@@ -193,7 +195,7 @@ def get_factory_reset_categories() -> dict[str, object]:
 
 
 def post_factory_reset(body: dict) -> dict[str, object]:
-    from forven.db import factory_reset
+    from forven.db import FactoryResetBlocked, factory_reset
 
     # Preserve None (key absent -> use default_keep set) vs an explicit list
     # (honored verbatim, so [] = wipe everything). `or []` would have collapsed
@@ -207,6 +209,8 @@ def post_factory_reset(body: dict) -> dict[str, object]:
 
     try:
         return factory_reset(keep_categories=keep, allow_credentials_wipe=allow_credentials_wipe)
+    except FactoryResetBlocked as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as exc:
         log_activity("error", "system", f"Factory reset failed: {exc}")
         raise HTTPException(status_code=500, detail=str(exc)) from exc
@@ -214,7 +218,7 @@ def post_factory_reset(body: dict) -> dict[str, object]:
 
 def get_scheduler() -> list[dict[str, object]]:
     core._bootstrap_scheduler_jobs()
-    return get_jobs()
+    return log_view(get_jobs())
 
 
 def patch_scheduler_job(job_id: str, payload: SchedulerJobUpdate) -> dict[str, object]:
@@ -301,16 +305,21 @@ def _record_operator_action(
     summary: str,
     details: dict | None = None,
 ) -> None:
-    state = kv_get("ops_manual_action_state", {}) or {}
-    if not isinstance(state, dict):
-        state = {}
-    state[str(action_key).strip() or "unknown"] = {
-        "status": str(status or "unknown").strip().lower(),
-        "summary": str(summary or "").strip(),
-        "updated_at": _now(),
-        "details": details if isinstance(details, dict) else {},
-    }
-    kv_set("ops_manual_action_state", state)
+    from forven.db import kv_write_scope
+
+    # Share the daemon summary's writer discipline. A simultaneous operator
+    # action must not restore a stale copy of the recovery action.
+    with kv_write_scope():
+        state = kv_get("ops_manual_action_state", {}) or {}
+        if not isinstance(state, dict):
+            state = {}
+        state[str(action_key).strip() or "unknown"] = {
+            "status": str(status or "unknown").strip().lower(),
+            "summary": str(summary or "").strip(),
+            "updated_at": _now(),
+            "details": details if isinstance(details, dict) else {},
+        }
+        kv_set("ops_manual_action_state", state)
 
 
 def _record_operator_action_error(action_key: str, message: str, *, details: dict | None = None) -> None:
@@ -322,63 +331,69 @@ def _record_operator_action_error(action_key: str, message: str, *, details: dic
     )
 
 
-def _persist_daemon_state(state: dict[str, object]) -> dict[str, object]:
-    from forven import daemon as daemon_runtime
-
-    return daemon_runtime._persist_daemon_state(state)
-
-
 def _update_daemon_recovery_from_reconcile(
     reconcile_result: dict[str, object],
     *,
+    scope: ReconcileScope,
     source: str,
     recovery_batch_id: str | None = None,
 ) -> dict[str, object]:
     from forven import daemon as daemon_runtime
+    from forven.db import kv_write_scope
 
-    state = normalize_daemon_state(write_back=False)
-    if not isinstance(state, dict):
-        state = {}
-    if recovery_batch_id and int(reconcile_result.get("adopted_count", 0) or 0) > 0:
-        state["recovery_batch_id"] = str(recovery_batch_id)
-        state["recovery_started_at"] = str(state.get("recovery_started_at") or _now())
-    daemon_runtime._update_recovery_state_from_reconcile(state, reconcile_result, source=source)
-    state["last_reconcile"] = _now()
-    state["last_reconcile_status"] = str(state.get("recovery_status") or "unknown")
-    state["last_reconcile_error"] = str(reconcile_result.get("error") or "").strip() or None
-    state["reconciliation_issues"] = int(state.get("recovery_discrepancy_count", 0) or 0)
-    _persist_daemon_state(state)
+    # No network reads under the writer lock. Recheck the precise owner,
+    # wallet and recovery evidence before releasing any hold.
+    with kv_write_scope():
+        state = scope.current_state(kv_get("daemon_state", {}))
+        state["recovery_network"] = scope.network
+        if recovery_batch_id and int(reconcile_result.get("adopted_count", 0) or 0) > 0:
+            state["recovery_batch_id"] = str(recovery_batch_id)
+            state["recovery_started_at"] = str(state.get("recovery_started_at") or _now())
+        daemon_runtime._update_recovery_state_from_reconcile(state, reconcile_result, source=source)
+        if state.get("recovery_active"):
+            state["recovery_account_scope"] = scope.wallet.scope
+        else:
+            state.pop("recovery_account_scope", None)
+        state["last_reconcile"] = _now()
+        state["last_reconcile_status"] = str(state.get("recovery_status") or "unknown")
+        state["last_reconcile_error"] = str(reconcile_result.get("error") or "").strip() or None
+        state["reconciliation_issues"] = int(state.get("recovery_discrepancy_count", 0) or 0)
+        state["recovery_operator_revision"] = uuid4().hex
+        daemon_runtime.store_daemon_state(state)
     return state
 
 
 def _mark_recovery_batch_rolled_back(batch_id: str, rollback_result: dict[str, object]) -> dict[str, object]:
     from forven import daemon as daemon_runtime
+    from forven.db import kv_write_scope
 
-    state = normalize_daemon_state(write_back=False)
-    if not isinstance(state, dict):
-        state = {}
     rolled_back_count = int(rollback_result.get("rolled_back_count", 0) or 0)
     checked_at = _now()
     summary = (
         f"Recovery batch {batch_id} was rolled back. "
         f"Removed {rolled_back_count} recovered trade(s); rerun exchange recovery before resuming entries."
     )
-    daemon_runtime._set_recovery_state(
-        state,
-        recovery_active=True,
-        recovery_status="rolled_back",
-        recovery_started_at=str(state.get("recovery_started_at") or checked_at),
-        recovery_discrepancy_count=max(1, rolled_back_count),
-        recovery_requires_operator=True,
-        recovery_batch_id=None,
-        recovery_summary=summary,
-        recovery_last_checked_at=checked_at,
-    )
-    state["last_reconcile"] = checked_at
-    state["last_reconcile_status"] = "rolled_back"
-    state["last_reconcile_error"] = summary
-    state["reconciliation_issues"] = max(1, rolled_back_count)
-    _persist_daemon_state(state)
+    with kv_write_scope():
+        state = kv_get("daemon_state", {})
+        if not isinstance(state, dict):
+            raise RuntimeError("Invalid recovery state. Check database health and reconcile all accounts.")
+        daemon_runtime._set_recovery_state(
+            state,
+            recovery_active=True,
+            recovery_status="rolled_back",
+            recovery_started_at=str(state.get("recovery_started_at") or checked_at),
+            recovery_discrepancy_count=max(1, rolled_back_count),
+            recovery_requires_operator=True,
+            recovery_batch_id=None,
+            recovery_summary=summary,
+            recovery_last_checked_at=checked_at,
+        )
+        state["last_reconcile"] = checked_at
+        state["last_reconcile_status"] = "rolled_back"
+        state["last_reconcile_error"] = summary
+        state["reconciliation_issues"] = max(1, rolled_back_count)
+        state["recovery_operator_revision"] = uuid4().hex
+        daemon_runtime.store_daemon_state(state)
     return state
 
 
@@ -579,30 +594,44 @@ async def post_execution_scan_now() -> dict[str, object]:
 
 
 def _run_manual_exchange_reconcile() -> dict[str, object]:
-    from forven.db import init_db
+    from forven.api_domains.trading import manual_reconciliation
     from forven.exchange.risk import reconcile_all_books, sync_from_trades
 
-    init_db()
-    log_activity("info", "system", "Operator requested exchange reconciliation")
-    recovery_batch_id = f"manual-{uuid4().hex[:12]}"
-    sync_from_trades()
-    result = reconcile_all_books(
-        adopt_missing_in_sqlite=True,
-        recovery_batch_id=recovery_batch_id,
-    )
-    if not isinstance(result, dict):
-        raise HTTPException(status_code=500, detail="Exchange reconciliation returned an invalid payload")
-    if result.get("error"):
-        _update_daemon_recovery_from_reconcile({"error": str(result["error"])}, source="manual")
-        raise HTTPException(status_code=502, detail=str(result["error"]))
-    if int(result.get("adopted_count", 0) or 0) > 0:
+    with manual_reconciliation() as scope:
+        log_activity("info", "system", "Operator requested exchange reconciliation")
+        recovery_batch_id = f"manual-{uuid4().hex[:12]}"
         sync_from_trades()
-
-    daemon_state = _update_daemon_recovery_from_reconcile(
-        result,
-        source="manual",
-        recovery_batch_id=recovery_batch_id,
-    )
+        scope.current_state(kv_get("daemon_state", {}))
+        raw = None
+        try:
+            raw = reconcile_all_books(
+                testnet=scope.wallet.testnet,
+                adopt_missing_in_sqlite=True,
+                recovery_batch_id=recovery_batch_id,
+            )
+            result = scope.verify(raw)
+        except Exception as exc:
+            # Retain the existing operator hold and never store raw SDK
+            # errors, which can contain account identifiers or credentials.
+            message = "Reconciliation incomplete. Check the selected wallet in Live Trades and retry."
+            # A partial multi-book pass can adopt real rows before another
+            # book fails. Keep their batch available for deliberate rollback.
+            adopted_count = scope.adopted_count(raw) or 0
+            _update_daemon_recovery_from_reconcile(
+                {"error": message, "invalid": True, "adopted_count": adopted_count},
+                source="manual", scope=scope, recovery_batch_id=recovery_batch_id,
+            )
+            if adopted_count:
+                sync_from_trades()
+            raise HTTPException(502, message) from exc
+        if int(result.get("adopted_count", 0) or 0) > 0:
+            sync_from_trades()
+        daemon_state = _update_daemon_recovery_from_reconcile(
+            result,
+            source="manual",
+            scope=scope,
+            recovery_batch_id=recovery_batch_id,
+        )
 
     discrepancies = result.get("discrepancies")
     discrepancy_count = len(discrepancies) if isinstance(discrepancies, list) else 0
@@ -651,8 +680,9 @@ async def post_exchange_reconcile_now() -> dict[str, object]:
     except HTTPException:
         raise
     except Exception as exc:
-        _record_operator_action_error("exchange_reconcile", f"Exchange reconciliation failed: {exc}")
-        raise HTTPException(status_code=500, detail=f"Exchange reconciliation failed: {exc}") from exc
+        message = "Reconciliation is unavailable. Check Diagnostics and Live Trades before retrying."
+        _record_operator_action_error("exchange_reconcile", message)
+        raise HTTPException(status_code=503, detail=message) from exc
 
 
 def _run_recovery_batch_rollback(batch_id: str) -> dict[str, object]:
@@ -867,6 +897,9 @@ def post_execution_mode(body: ExecutionModeBody) -> dict[str, object]:
             "ok": False,
         }
 
+    from forven.control_plane.venue_settings import check_mode_override
+
+    check_mode_override(body.mode, beta=is_beta_build())
     old_mode = get_execution_mode()
     set_execution_mode(body.mode)
     log_activity("warning", "api", f"Execution mode changed: {old_mode} -> {body.mode}")
@@ -966,6 +999,24 @@ def post_kill_switch_reset(body: ConfirmBody) -> dict[str, object]:
     }
 
 
+def update_strategy_live_ceiling(strategy_id: str, ceiling_usd: float | None) -> dict[str, object]:
+    from forven.exchange.risk import set_live_notional_ceiling
+    from forven.position_caps import PositionCapsUnavailable
+
+    sid = strategy_id.strip()
+    with get_db() as conn:
+        row = conn.execute("SELECT id, symbol FROM strategies WHERE id = ?", (sid,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Strategy not found")
+    try:
+        entry = set_live_notional_ceiling(sid, ceiling_usd, asset=row["symbol"], actor="ui")
+    except PositionCapsUnavailable:
+        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "strategy_id": sid, "ceiling": entry or None}
+
+
 def post_equity_rebaseline(body: ConfirmBody) -> dict[str, object]:
     """EQ-BASIS-3: re-anchor HWM / daily start / last equity to a FRESH live read.
 
@@ -976,20 +1027,28 @@ def post_equity_rebaseline(body: ConfirmBody) -> dict[str, object]:
     if not body.confirm:
         return {"error": "Confirmation required", "ok": False}
 
-    from forven.api_domains.trading import _resolve_exchange_testnet
+    from forven.api_domains.trading import _resolve_exchange_testnet, current_account_scope
     from forven.daemon import _book_aware_account_value
     from forven.exchange.risk import rebaseline_equity_anchors
 
-    acct = _book_aware_account_value(testnet=_resolve_exchange_testnet())
-    equity = float((acct or {}).get("accountValue") or 0.0) if isinstance(acct, dict) else 0.0
-    if equity <= 0:
+    try:
+        network = _resolve_exchange_testnet()
+        scope = current_account_scope()
+        acct = _book_aware_account_value(testnet=network)
+        if not isinstance(acct, dict):
+            raise ValueError("No wallet reading")
+        equity = finite_number(acct.get("accountValue"))
+        if (equity is None or equity <= 0 or acct.get("degraded", False) is not False
+                or acct.get("source") not in ("exchange", "books_only", "books_aggregate")):
+            raise ValueError("Unverified equity")
+        changed = network != _resolve_exchange_testnet() or scope != current_account_scope() or scope != acct.get("account_scope")
+    except Exception:
         raise HTTPException(
             status_code=502,
-            detail=(
-                "Could not take a clean live equity reading (wallet reads degraded) — "
-                "refusing to re-baseline off unreliable data. Retry when the exchange reads recover."
-            ),
-        )
+            detail="A fresh wallet balance is unavailable. Check the exchange connection and retry.",
+        ) from None
+    if changed:
+        raise HTTPException(status_code=409, detail="The account changed. Refresh Risk and review the balance again.")
     try:
         result = rebaseline_equity_anchors(
             equity, source=str(acct.get("source") or "exchange"), actor="ui",
@@ -1011,25 +1070,72 @@ def post_equity_rebaseline(body: ConfirmBody) -> dict[str, object]:
 
 def post_kill_switch_toggle(body: dict) -> dict[str, object]:
     enabled = body.get("enabled")
-    if enabled is None:
-        return {"error": "Missing 'enabled' field", "ok": False}
-    set_kill_switch_enabled(bool(enabled))
-    return {"ok": True, "kill_switch_enabled": bool(enabled)}
+    if not isinstance(enabled, bool):
+        return {"error": "Choose true or false for enabled.", "ok": False}
+    set_kill_switch_enabled(enabled)
+    return {"ok": True, "kill_switch_enabled": enabled}
 
 
 def post_emergency_halt(body: ConfirmBody) -> dict[str, object]:
-    if not body.confirm:
+    if body.confirm is not True:
         return {"error": "Confirmation required", "ok": False}
 
-    log_activity("critical", "api", "EMERGENCY HALT triggered via dashboard")
+    from forven.emergency_ledger import summarize_exits
+
     # KS-2: a flatten alone does NOT stop trading — is_trading_allowed() ignores
     # an un-paused, un-tripped system, so the autonomous scanner re-opens within
     # minutes. Engage the system pause so new opens are actually blocked (the UI
     # promises "and stop trading"). Pause first so no entry slips in during the
     # flatten; it is reversible via the normal resume path.
-    pause_state = set_system_paused(True, paused_at=_now())
-    results = close_all_positions()
-    return {"ok": True, "closed": results, "system_paused": True, "pause_state": pause_state}
+    try:
+        set_system_paused(True, paused_at=_now())
+    except Exception as exc:
+        # Still attempt the explicitly confirmed reduce-only exit. The final
+        # pause read below is authoritative, even if another operator resumed.
+        log.critical("Emergency pause write failed (%s)", type(exc).__name__)
+    try:
+        results = close_all_positions()
+    except Exception as exc:
+        log.critical("Emergency close interrupted (%s)", type(exc).__name__)
+        results = None
+    closed, unconfirmed = summarize_exits(results)
+    try:
+        with get_db() as conn:
+            remaining = conn.execute(
+                "SELECT COUNT(*) FROM trades WHERE status='OPEN' AND LOWER(COALESCE(execution_type, 'live'))='live'"
+            ).fetchone()[0]
+    except Exception:
+        remaining = None
+    try:
+        state = get_system_pause_state()
+        paused = state["paused"]
+        pause_state = {"paused": paused, "paused_at": state.get("paused_at")}
+    except Exception:
+        paused = None
+        pause_state = None
+
+    requires_review = bool(unconfirmed or remaining != 0 or paused is not True)
+    response = {
+        "ok": not requires_review,
+        "system_paused": paused,
+        "pause_state": pause_state,
+        "closed": closed,
+        "unconfirmed_count": unconfirmed,
+        "open_live_rows": remaining,
+        "requires_reconciliation": requires_review,
+    }
+    if paused is not True:
+        response["error"] = "Trading pause is unconfirmed. Check the venue and pause new entries immediately."
+    elif requires_review:
+        response["error"] = "Trading paused. Verify every wallet at the venue and reconcile Live Trades before resuming."
+    try:
+        log_activity(
+            "critical", "api", f"Emergency halt requested. Confirmed {len(closed)} position close(s).",
+            {key: response[key] for key in ("system_paused", "unconfirmed_count", "open_live_rows")},
+        )
+    except Exception as exc:
+        log.critical("Emergency halt audit unavailable (%s)", type(exc).__name__)
+    return response
 
 
 __all__ = [

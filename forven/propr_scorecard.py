@@ -27,30 +27,128 @@ do not; the per-trade rows flag ``shared_position`` so the page can say so.
 from __future__ import annotations
 
 import logging
+import sqlite3
 import threading
 import time
 from collections import defaultdict
+from collections.abc import Iterator
+from concurrent.futures import Future
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
-from forven.db import get_db, kv_get, kv_set
+from forven.control_plane import propr_overview
+from forven.db import get_db_best_effort, kv_get, kv_read_scope, kv_set, kv_write_scope
 from forven.propr_mirror import (
     MIN_VERDICT_TRADES,
     _r_multiple,
+    _settled_signal,
+    _signal_data,
     _signal_stop,
     forward_records,
     track_record_verdicts,
 )
 from forven.propr_mirror import _record_num as _num
+from forven.redact import redact
+from forven.transition_evidence import PAPER_FORWARD_SQL
 
 log = logging.getLogger("forven.propr_scorecard")
 
 LEDGER_KEY = "forven:propr-mirror:venue-ledger"
 _VENUE_PAGE = 100
 _CACHE_TTL_S = 60.0
+_BUILD_TIMEOUT_S = 30.0
+_DB_TIMEOUT_S = 0.25
+_RETRY_S = 10.0
+_REFRESH_ERROR = "Propr scorecard unavailable. Check the account and retry in a few seconds."
+_TIMED_OUT = "Propr scorecard refresh took too long. Check the connection and retry shortly."
+_CHANGED = "The Propr account or roster changed. Refresh the scorecard."
 _ACTIVE_STAGES = frozenset({"paper", "live_graduated"})
 
 _cache: dict = {"at": 0.0, "value": None}
+_summary_cache: dict = {"at": 0.0, "value": None}
 _refresh_lock = threading.Lock()
+_worker = threading.local()
+_Scope = tuple[propr_overview.Identity | None, str, tuple[tuple[str, str], ...]]
+
+
+class ProprScorecardUnavailable(RuntimeError):
+    """The page should retry without replacing its last good scorecard."""
+
+
+@dataclass
+class _Build:
+    full: bool
+    scope: _Scope
+    deadline: float
+    future: Future[dict] = field(default_factory=Future)
+
+
+_active: dict[bool, _Build] = {}
+# An abandoned network request cannot be interrupted safely. Reserve room
+# for one replacement per view, even if the other view is still draining.
+_slots = {full: threading.BoundedSemaphore(2) for full in (True, False)}
+
+
+@contextmanager
+def _local_reads() -> Iterator[sqlite3.Connection]:
+    with get_db_best_effort(timeout_seconds=_DB_TIMEOUT_S) as conn, kv_read_scope(connection=conn):
+        job = getattr(_worker, "job", None)
+        if job is not None:
+            conn.set_progress_handler(
+                lambda: int(_active.get(job.full) is not job or time.monotonic() >= job.deadline), 20_000,
+            )
+        yield conn
+
+
+def _scope() -> _Scope:
+    from forven import propr_mirror
+    from forven.exchange import propr
+
+    settings = kv_get("forven:settings", {})
+    if not isinstance(settings, dict):
+        raise ProprScorecardUnavailable("Cannot read the Propr roster. Verify local settings.")
+    return (propr_overview.overview_identity(propr), propr_mirror.roster_mode(settings),
+            tuple(sorted(propr_mirror.mirror_roster(settings).items())))
+
+
+def _read_scope() -> _Scope:
+    try:
+        with _local_reads():
+            return _scope()
+    except Exception as exc:
+        raise ProprScorecardUnavailable("Cannot read local Propr settings. Retry shortly.") from exc
+
+
+def _same_scope(original: _Scope, current: _Scope) -> bool:
+    initial, resolved = original[0], current[0]
+    # A first read can resolve the previously unknown account. A different
+    # credential, endpoint, known account or roster always starts a new build.
+    return original == current or bool(
+        original[1:] == current[1:] and initial and resolved
+        and initial[0] == resolved[0] and initial[1:] == ("", "")
+    )
+
+
+def _check_current(*, check_scope: bool = False, in_transaction: bool = False) -> None:
+    job = getattr(_worker, "job", None)
+    if job is None:
+        return
+    if time.monotonic() >= job.deadline:
+        raise ProprScorecardUnavailable(_TIMED_OUT)
+    if _active.get(job.full) is not job:
+        raise ProprScorecardUnavailable(_CHANGED)
+    if check_scope:
+        # The ledger writer already owns a snapshot. Reuse it to avoid a
+        # second connection racing the credential/roster check at commit.
+        current = _scope() if in_transaction else _read_scope()
+        with _refresh_lock:
+            _check_current()
+            if not _same_scope(job.scope, current):
+                raise ProprScorecardUnavailable(_CHANGED)
+            # Only the first successful lookup can bind an initially unknown
+            # account. Subsequent pages must still belong to that same account.
+            job.scope = current
 
 
 def _parse_when(value) -> datetime | None:
@@ -75,39 +173,71 @@ def _row_id(row: dict, *keys: str) -> str | None:
     return None
 
 
-def refresh_venue_ledger(propr) -> dict:
-    """Merge the venue's newest fills/orders into the local ledger and return it.
+def _venue_error(exc: Exception) -> str:
+    # Adapter exceptions include arbitrary response payloads, URLs and headers.
+    from forven.exchange.propr import ProprApiError
 
-    A failed read leaves the stored ledger untouched (and is reported), so a
-    venue outage degrades the scorecard to its last known history instead of
-    blanking it."""
-    ledger = kv_get(LEDGER_KEY, {}) or {}
-    if not isinstance(ledger, dict):
-        ledger = {}
-    trades = dict(ledger.get("trades") or {})
-    orders = dict(ledger.get("orders") or {})
+    if isinstance(exc, ProprApiError):
+        if exc.status_code in (401, 403):
+            return "Check the Propr API key and account permissions, then retry."
+        if exc.status_code == 429:
+            return "Propr is limiting requests. Wait a moment and retry."
+        return "Venue read failed. Check the Propr connection and retry."
+    return redact(str(exc))[0][:300] or "Venue read failed. Check the Propr connection and retry."
+
+
+def _check_page_owner(rows: list[dict]) -> None:
+    job = getattr(_worker, "job", None)
+    if job is None:
+        return
+    _check_current(check_scope=True)
+    identity = job.scope[0]
+    account = identity[1] if identity else None
+    for row in rows:
+        owner = row.get("accountId") or row.get("account_id")
+        if owner and str(owner) != account:
+            raise ProprScorecardUnavailable("The venue returned another account. Verify the Propr connection.")
+
+
+def refresh_venue_ledger(propr: object) -> dict:
+    """Merge independent pages. An incomplete refresh keeps the last complete timestamp."""
+    pages: dict[str, dict] = {}
     errors: dict[str, str] = {}
-    try:
-        for row in propr.list_trades(limit=_VENUE_PAGE) or []:
-            tid = _row_id(row, "tradeId", "id")
-            if tid:
-                trades[tid] = row
-    except Exception as exc:  # noqa: BLE001 — degrade to stored history
-        errors["trades"] = str(exc)
-    try:
-        for row in propr.list_orders(limit=_VENUE_PAGE) or []:
-            oid = _row_id(row, "orderId", "id")
-            if oid:
-                orders[oid] = row
-    except Exception as exc:  # noqa: BLE001
-        errors["orders"] = str(exc)
-    ledger = {
-        "trades": trades,
-        "orders": orders,
-        "refreshed_at": datetime.now(timezone.utc).isoformat(),
-    }
-    if len(errors) < 2:
-        kv_set(LEDGER_KEY, ledger)
+    for name, field_id in (("trades", "tradeId"), ("orders", "orderId")):
+        _check_current(check_scope=True)
+        try:
+            page = getattr(propr, f"list_{name}")(limit=_VENUE_PAGE)
+            if not isinstance(page, list):
+                raise ValueError("Venue history unavailable. Check the Propr connection and retry.")
+            items = {}
+            for row in page:
+                key = _row_id(row, field_id, "id") if isinstance(row, dict) else None
+                if not key:
+                    raise ValueError("Incomplete venue history. Retry the scorecard refresh.")
+                items[key] = row
+            _check_page_owner(page)
+            pages[name] = items
+        except ProprScorecardUnavailable:
+            raise
+        except Exception as exc:  # Each page can degrade to prior history independently.
+            errors[name] = _venue_error(exc)
+    # Other API workers may have fetched a newer page while the network was
+    # slow. Merge against the current ledger under one short writer lock.
+    with (kv_write_scope(timeout_seconds=_DB_TIMEOUT_S) if pages else _local_reads()):
+        _check_current(check_scope=True, in_transaction=True)
+        stored = kv_get(LEDGER_KEY, {})
+        if not isinstance(stored, dict) or any(
+            not isinstance(stored.get(name, {}), dict) for name in ("trades", "orders")
+        ):
+            raise ProprScorecardUnavailable("The stored Propr ledger is unreadable. Check the local backup.")
+        ledger = dict(stored)
+        for name in ("trades", "orders"):
+            ledger[name] = {**(stored.get(name) or {}), **pages.get(name, {})}
+        if not errors:
+            ledger["refreshed_at"] = datetime.now(timezone.utc).isoformat()
+        if pages:
+            kv_set(LEDGER_KEY, ledger)
+            _check_current()  # Expiry while encoding the write must roll back.
     return {**ledger, "errors": errors}
 
 
@@ -116,22 +246,29 @@ def refresh_venue_ledger(propr) -> dict:
 # --------------------------------------------------------------------------
 
 def _source_trades(since: datetime) -> list[dict]:
-    with get_db() as conn:
+    with _local_reads() as conn:
         rows = conn.execute(
             "SELECT id, strategy_id, strategy, asset, direction, entry_price, exit_price, "
-            "status, execution_type, opened_at, closed_at, pnl_usd, signal_data "
+            f"status, execution_type, opened_at, closed_at, pnl_usd, signal_data, ({PAPER_FORWARD_SQL}) AS authentic "
             "FROM trades WHERE execution_type IN ('paper', 'live') AND opened_at >= ? "
             "ORDER BY opened_at",
             (since.isoformat(),),
         ).fetchall()
-    return [dict(r) for r in rows]
+    # Preserve venue attribution for legacy fills even if the underlying
+    # source is excluded from forward evidence and performance comparisons.
+    sources = [dict(r) for r in rows]
+    for i, source in enumerate(sources):
+        if i % 512 == 0:
+            _check_current()
+        source["forward_eligible"] = bool(source.pop("authentic") and _settled_signal(_signal_data(source)))
+    return sources
 
 
 def _strategy_rows(ids: set[str]) -> dict[str, dict]:
     if not ids:
         return {}
     placeholders = ",".join("?" for _ in ids)
-    with get_db() as conn:
+    with _local_reads() as conn:
         rows = conn.execute(
             f"SELECT id, COALESCE(display_name, name) AS name, stage, status_reason, timeframe "
             f"FROM strategies WHERE id IN ({placeholders})",
@@ -153,10 +290,18 @@ def _attribute(ledger: dict, sources: list[dict],
     Returns (mirrored_rows, unattributed_totals)."""
     from forven.exchange.propr import deterministic_ulid
 
-    by_intent = {
-        deterministic_ulid(f"propr-mirror:{s['id']}:entry"): s for s in sources
-    }
     orders = ledger.get("orders") or {}
+    wanted = {str(o["intentId"]) for o in orders.values() if o.get("intentId") and not o.get("reduceOnly")}
+    by_intent: dict[str, dict] = {}
+    for index, source in enumerate(sources):
+        if index % 512 == 0:
+            _check_current()
+        if not wanted:
+            break
+        intent = deterministic_ulid(f"propr-mirror:{source['id']}:entry")
+        if intent in wanted:
+            by_intent[intent] = source
+            wanted.remove(intent)
     fills = list((ledger.get("trades") or {}).values())
 
     fills_by_position: dict[str, list[dict]] = defaultdict(list)
@@ -178,6 +323,7 @@ def _attribute(ledger: dict, sources: list[dict],
     unattributed = {"realized_usd": 0.0, "fees_usd": 0.0, "positions": 0}
     positions = set(fills_by_position) | set(entries_by_position)
     for pid in positions:
+        _check_current()
         pfills = fills_by_position.get(pid, [])
         realized = sum(_num(f.get("realizedPnl")) or 0.0 for f in pfills)
         fees = sum(_num(f.get("fee")) or 0.0 for f in pfills)
@@ -207,7 +353,7 @@ def _attribute(ledger: dict, sources: list[dict],
             sign = 1.0 if direction.lower().startswith("l") else -1.0
             pnl = (realized - fees) * share
             risk_usd = abs(fill_entry - stop) * qty if (fill_entry and stop) else None
-            source_closed = str(source.get("status") or "").upper() != "OPEN"
+            source_closed = source.get("forward_eligible") and str(source.get("status") or "").upper() == "CLOSED"
             mirrored.append({
                 "trade_id": str(source["id"]),
                 "strategy_id": str(source.get("strategy_id") or source.get("strategy") or ""),
@@ -278,16 +424,23 @@ def _health(stage: str | None, forward_n: int, forward_mean_r: float | None) -> 
 
 def build_scorecard(propr, *, roster: dict[str, str], state: dict,
                     starting_balance: float | None, equity: float | None,
-                    mode: str = "manual") -> dict:
+                    mode: str = "manual", include_track_record: bool = True) -> dict:
     ledger = refresh_venue_ledger(propr)
     open_position_ids: set[str] | None
     try:
-        open_position_ids = {
-            str(p.get("positionId") or p.get("id") or "")
-            for p in (propr.raw_positions() or [])
-        }
-    except Exception:  # noqa: BLE001 — fall back to fill arithmetic
+        positions = propr.raw_positions()
+        if not isinstance(positions, list) or any(
+            not isinstance(row, dict) or not _row_id(row, "positionId", "id") for row in positions
+        ):
+            raise ValueError("Open positions unavailable. Check the account before relying on estimated status.")
+        _check_page_owner(positions)
+        open_position_ids = {str(p.get("positionId") or p.get("id")) for p in positions}
+    except ProprScorecardUnavailable:
+        raise
+    except Exception as exc:
+        ledger["errors"]["positions"] = _venue_error(exc)
         open_position_ids = None
+    _check_current(check_scope=True)
     order_times = [
         _parse_when(o.get("createdAt")) for o in (ledger.get("orders") or {}).values()
     ]
@@ -304,9 +457,16 @@ def build_scorecard(propr, *, roster: dict[str, str], state: dict,
 
     strategy_ids = set(roster) | set(by_strategy)
     meta = _strategy_rows(strategy_ids)
+    forward_by_strategy: dict[str, list[dict]] = defaultdict(list)
+    for source in sources:
+        sid = str(source.get("strategy_id") or source.get("strategy") or "")
+        if (sid in strategy_ids and source.get("forward_eligible")
+                and str(source.get("status") or "").upper() == "CLOSED"):
+            forward_by_strategy[sid].append(source)
 
     rows = []
     for sid in sorted(strategy_ids):
+        _check_current()
         joined = _parse_when(roster.get(sid))
         mine = by_strategy.get(sid, [])
         closed = [m for m in mine if not m.get("venue_open")]
@@ -316,10 +476,8 @@ def build_scorecard(propr, *, roster: dict[str, str], state: dict,
         # The strategy's own forward record since it joined (mirrored or not):
         # the mirror can only ever be as good as this.
         fwd = [
-            s for s in sources
-            if str(s.get("strategy_id") or s.get("strategy") or "") == sid
-            and str(s.get("status") or "").upper() == "CLOSED"
-            and (joined is None or (_parse_when(s.get("opened_at")) or horizon) >= joined)
+            s for s in forward_by_strategy.get(sid, ())
+            if joined is None or (_parse_when(s.get("opened_at")) or horizon) >= joined
         ]
         fwd_r = [
             r for r in (
@@ -376,8 +534,11 @@ def build_scorecard(propr, *, roster: dict[str, str], state: dict,
     all_r = [m["r"] for m in mirrored if m.get("r") is not None]
     all_src_r = [m["source_r"] for m in mirrored if m.get("r") is not None and m.get("source_r") is not None]
     inactive = [r["strategy_id"] for r in rows if r["on_roster"] and r["health"]["level"] == "bad"]
-    records = forward_records()
-    verdicts = track_record_verdicts(records)
+    _check_current()
+    records = forward_records() if include_track_record else {}
+    _check_current()
+    verdicts = (track_record_verdicts(records, display_only=True, check_current=_check_current)
+                if include_track_record else {})
     track = sorted(
         (
             {"strategy_id": sid, **rec, "verdict": verdicts.get(sid, "probation"),
@@ -414,55 +575,140 @@ def build_scorecard(propr, *, roster: dict[str, str], state: dict,
         "track_record": {
             "mode": mode,
             "min_trades": MIN_VERDICT_TRADES,
+            **({} if include_track_record else {"included": False}),
             "strategies": track,
         },
     }
 
 
 def invalidate_scorecard() -> None:
-    _cache.update(at=0.0, value=None)
+    """Retire in-flight generations too, including a post-key-change refresh."""
+    with _refresh_lock:
+        for job in _active.values():
+            job.future.set_exception(ProprScorecardUnavailable(_CHANGED))
+        _active.clear()
+        for entry in (_cache, _summary_cache):
+            entry.clear()
+            entry.update(at=0.0, value=None)
 
 
-def _build_now() -> dict:
+def _build_now(*, include_track_record: bool = True) -> dict:
     from forven import propr_mirror
     from forven.exchange import propr
 
-    halt = propr_mirror.get_halt_state() or {}
+    # Share cold account discovery with the overview. Never wait for venue
+    # I/O inside a DB scope or trust the previous key's adapter cache.
+    identity = propr_overview.ensure_overview_identity(propr)
+    if not identity or not identity[1]:
+        raise ProprScorecardUnavailable(_REFRESH_ERROR)
+    _check_current(check_scope=True)
+    job = getattr(_worker, "job", None)
+    if job is not None and job.scope[0] != identity:
+        raise ProprScorecardUnavailable(_CHANGED)
+    with _local_reads():
+        halt = propr_mirror.get_halt_state() or {}
+        state = propr_mirror.get_state()
+        roster = propr_mirror.mirror_roster()
+        mode = propr_mirror.roster_mode()
     return build_scorecard(
         propr,
-        roster=propr_mirror.mirror_roster(),
-        state=propr_mirror.get_state(),
+        roster=roster,
+        state=state,
         starting_balance=_num(halt.get("starting_balance")),
         equity=_num(halt.get("equity")),
-        mode=propr_mirror.roster_mode(),
+        mode=mode,
+        include_track_record=include_track_record,
     )
 
 
-def _refresh_in_background() -> None:
+def _retire(job: _Build, detail: str, entry: dict | None = None) -> None:
+    """Called under _refresh_lock. Keep any late worker out of subsequent generations."""
+    if _active.get(job.full) is not job:
+        return
+    _active.pop(job.full)
+    if entry is not None:
+        entry.update(failed_at=time.monotonic(), scope=job.scope, error=detail)
+    job.future.set_exception(ProprScorecardUnavailable(detail))
+
+
+def _refresh(job: _Build) -> None:
+    _worker.job = job
+    entry = _cache if job.full else _summary_cache
     try:
-        _cache.update(at=time.monotonic(), value=_build_now())
-    except Exception as exc:  # noqa: BLE001 — keep serving the last good copy
-        log.warning("Propr scorecard background refresh failed: %s", exc)
+        _check_current(check_scope=True)
+        value = _build_now() if job.full else _build_now(include_track_record=False)
+        _check_current()
+        scope = _read_scope()
+        with _refresh_lock:
+            _check_current()
+            if not _same_scope(job.scope, scope):
+                raise ProprScorecardUnavailable(_CHANGED)
+            entry.update(at=time.monotonic(), value=value, scope=scope, failed_at=None)
+            _active.pop(job.full)
+            job.future.set_result(value)
+    except Exception as exc:
+        with _refresh_lock:
+            _retire(job, _TIMED_OUT if time.monotonic() >= job.deadline else _REFRESH_ERROR, entry)
+        if not isinstance(exc, ProprScorecardUnavailable):
+            log.warning("Propr scorecard refresh failed (%s)", type(exc).__name__)
     finally:
-        _refresh_lock.release()
+        del _worker.job
+        _slots[job.full].release()
 
 
-def get_scorecard(force: bool = False) -> dict:
-    """Cached scorecard (one venue round-trip per minute at most).
+def _unavailable(cached: dict | None, detail: str) -> dict:
+    if cached is None:
+        raise ProprScorecardUnavailable(detail)
+    return {**cached, "ledger_errors": {**(cached.get("ledger_errors") or {}), "refresh": detail}}
 
-    PROPR-SCORE-2: a rebuild walks every paper/live trade since the roster's
-    earliest join plus two venue pages, which on a big install outlasts the
-    page's request timeout ("Scorecard unavailable: signal timed out"). Once a
-    copy exists, a stale read returns it at once and rebuilds in the
-    background; only the first build (or an explicit refresh) waits."""
-    now = time.monotonic()
-    cached = _cache["value"]
-    if not force and cached is not None:
-        if now - _cache["at"] >= _CACHE_TTL_S and _refresh_lock.acquire(blocking=False):
-            threading.Thread(
-                target=_refresh_in_background, name="propr-scorecard-refresh", daemon=True
-            ).start()
+
+def get_scorecard(
+    force: bool = False, *, include_track_record: bool = True, background: bool = False,
+) -> dict:
+    """Coalesce cold and stale reads without tying an API worker to venue I/O."""
+    scope = _read_scope()
+    entry = _cache if include_track_record else _summary_cache
+    with _refresh_lock:
+        if entry.get("scope", scope) != scope:
+            entry.clear()
+            entry.update(at=0.0, value=None)
+        cached = entry["value"]
+        now = time.monotonic()
+        job = _active.get(include_track_record)
+        if job is not None and not _same_scope(job.scope, scope):
+            _retire(job, _CHANGED)
+            job = None
+        if job is not None and now >= job.deadline:
+            _retire(job, _TIMED_OUT, entry)
+            job = None
+        if not force and job is None:
+            if entry.get("failed_at") is not None:
+                if now - entry["failed_at"] < _RETRY_S:
+                    return _unavailable(cached, entry["error"])
+            elif cached is not None and now - entry["at"] < _CACHE_TTL_S:
+                return cached
+        if job is None:
+            slots = _slots[include_track_record]
+            if not slots.acquire(blocking=False):
+                return _unavailable(cached, _TIMED_OUT)
+            job = _Build(include_track_record, scope, now + _BUILD_TIMEOUT_S)
+            _active[include_track_record] = job
+            entry["failed_at"] = None
+            try:
+                threading.Thread(
+                    target=_refresh, args=(job,), name="propr-scorecard-refresh", daemon=True,
+                ).start()
+            except (RuntimeError, OSError):
+                slots.release()
+                _retire(job, _REFRESH_ERROR, entry)
+                return _unavailable(cached, _REFRESH_ERROR)
+    if background:
+        return {"pending": True} if cached is None else {**cached, "refreshing": True}
+    if cached is not None and not force:
         return cached
-    value = _build_now()
-    _cache.update(at=time.monotonic(), value=value)
-    return value
+    try:
+        return job.future.result(timeout=max(0.0, job.deadline - time.monotonic()))
+    except TimeoutError as exc:
+        with _refresh_lock:
+            _retire(job, _TIMED_OUT, entry)
+        raise ProprScorecardUnavailable(_TIMED_OUT) from exc

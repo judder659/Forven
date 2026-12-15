@@ -72,3 +72,84 @@ def test_health_reports_only_enabled_overdue_jobs_without_a_running_owner() -> N
     detail = health_check()['details']
     assert detail['overdue_due_scheduler_jobs'] == 1
     assert detail['overdue_due_scheduler_job_ids'] == ['overdue']
+
+
+@pytest.mark.usefixtures("forven_db")
+@pytest.mark.asyncio
+async def test_health_degrades_only_while_execution_lock_has_a_current_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    from forven import scheduler
+    from forven.routers.status import router
+
+    monkeypatch.delenv("FORVEN_BOT_OWNS_RUNTIME", raising=False)
+    monkeypatch.setattr(runtime_worker, "get_api_task_worker_status", lambda: {"fresh": True})
+    monkeypatch.setattr("forven.control_plane.runtime_diagnostics.runtime_thread_health", lambda: [])
+    monkeypatch.setattr("forven.loop_watchdog.loop_lag_issues", lambda: [])
+    now = datetime.now(timezone.utc)
+    db.kv_set("scheduler:last_progress_at", now.isoformat())
+    job_id = "forven-scanner-hourly"
+    started = (now - timedelta(minutes=4)).replace(microsecond=500000)
+    due = (now + timedelta(minutes=1)).isoformat()
+    with db.get_db() as conn:
+        conn.execute("DELETE FROM scheduler_jobs")
+        conn.execute(
+            """INSERT INTO scheduler_jobs
+               (id, name, enabled, schedule_type, schedule_expr, command, next_run_at)
+               VALUES (?, 'private-name', 1, 'interval', '300000', 'scanner', ?)""",
+            (job_id, due),
+        )
+    assert scheduler._try_mark_job_running(job_id, started)
+    app = FastAPI()
+    app.include_router(router)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        assert (await client.get("/api/health")).json()["status"] == "ok"
+        scheduler._update_job_state(job_id, "error", "Job execution timed out: private-data", due, keep_lock=True)
+        for path in ("/api/health", "/health"):
+            response = await client.get(path)
+            assert response.status_code == 200
+            assert "private-" not in response.text
+            payload = response.json()
+            assert payload["status"] == "degraded"
+            assert payload["issues"] == ["Execution scanner lock still held after error"]
+            details = payload["details"]
+            assert details["overdue_due_scheduler_jobs"] == details["long_running_scheduler_jobs"] == 0
+            lock = details["execution_scanner_lock_after_failure"]
+            assert lock["running_since"] == started.isoformat()
+            assert lock["held_seconds"] >= 239
+        with db.get_db() as conn:
+            assert conn.execute("SELECT running_since FROM scheduler_jobs").fetchone()[0] == started.isoformat()
+            conn.execute("UPDATE scheduler_jobs SET running_since = NULL")
+        assert (await client.get("/api/health")).json()["status"] == "ok"
+
+
+@pytest.mark.usefixtures("forven_db")
+def test_execution_scanner_lock_matches_only_the_current_claim() -> None:
+    from forven.control_plane.status import health_check
+
+    start = (datetime.now(timezone.utc) - timedelta(minutes=4)).replace(microsecond=500000)
+    previous = (start - timedelta(microseconds=1)).isoformat()
+    reported = (start + timedelta(minutes=3)).astimezone(timezone(timedelta(hours=-3))).isoformat()
+    execution = "forven-scanner-hourly"
+    for job_id, status, last_run, expected in [
+        (execution, "error", previous, False),
+        (execution, "timeout", reported, True),
+        (execution, "ok", reported, False),
+        (execution, "error", "invalid", False),
+        (execution, "error", None, False),
+        (execution, "error", (start + timedelta(days=1)).isoformat(), False),
+        ("forven-scanner-signal", "error", reported, False),
+    ]:
+        with db.get_db() as conn:
+            conn.execute("DELETE FROM scheduler_jobs")
+            conn.execute(
+                """INSERT INTO scheduler_jobs
+                   (id, name, enabled, schedule_type, schedule_expr, command, running_since, last_run_at, last_status)
+                   VALUES (?, 'test', 1, 'interval', '300000', 'test', ?, ?, ?)""",
+                (job_id, start.isoformat(), last_run, status),
+            )
+        lock = health_check()["details"]["execution_scanner_lock_after_failure"]
+        assert bool(lock) is expected, (job_id, status, last_run)

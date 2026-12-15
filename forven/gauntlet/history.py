@@ -6,6 +6,8 @@ import math
 import importlib
 from typing import Any
 
+from forven.gauntlet.limits import minimum_fold_trades
+
 # Expected confirmation trades over the gate's floor: 1.5x keeps a
 # Poisson shortfall near 1% at a 30-trade floor.
 _BASELINE_HEADROOM = 1.5
@@ -24,7 +26,7 @@ def optimization_history_requirements(
     train_ratio = float(wf.get("in_sample_pct") or 0.7)
     if not 0 < train_ratio < 1:
         raise ValueError("Walk-forward training fraction must be between zero and one")
-    min_trades = max(1, int(robustness.get("wfa_min_fold_trades") or 5))
+    min_trades = minimum_fold_trades(robustness)
     # The paper gate rejects a Monte Carlo baseline below gauntlet.min_trades
     # (policy default 20).
     baseline_trades = max(1, int(gauntlet.get("min_trades") or 20))

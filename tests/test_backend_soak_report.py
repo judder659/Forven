@@ -693,7 +693,8 @@ def test_post_execution_scan_now_degrades_to_signal_only_when_policy_disabled(mo
     assert result["signals_count"] == 1
 
 
-def test_post_exchange_reconcile_now_wraps_result(monkeypatch):
+def test_post_exchange_reconcile_now_wraps_result(forven_db, monkeypatch):
+    kv_set("forven:settings", {"hyperliquid_wallet": "0x" + "1" * 40, "hyperliquid_testnet": True})
     monkeypatch.setattr("forven.db.init_db", lambda: None)
     monkeypatch.setattr(control_plane_ops, "log_activity", lambda *args, **kwargs: None)
     monkeypatch.setattr(
@@ -714,6 +715,7 @@ def test_post_exchange_reconcile_now_wraps_result(monkeypatch):
     monkeypatch.setattr(
         "forven.exchange.risk.reconcile_all_books",
         lambda *args, **kwargs: {
+            "testnet": True,
             "sqlite_open": 2,
             "exchange_open": 1,
             "synced": False,

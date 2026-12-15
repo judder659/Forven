@@ -5,6 +5,7 @@
 		updateStatus,
 		updateChecking,
 		updateBusy,
+		updateProgress,
 		updateError,
 		updatePanelOpen,
 		refreshUpdateStatus,
@@ -13,7 +14,7 @@
 	import ReleaseNotes from '$lib/components/updates/ReleaseNotes.svelte';
 
 	const CHANNELS: { value: UpdateChannel; label: string; hint: string }[] = [
-		{ value: 'stable', label: 'Stable', hint: 'A tested release once a week, with notes. Recommended.' },
+		{ value: 'stable', label: 'Stable', hint: 'Published releases with notes. Recommended.' },
 		{ value: 'latest', label: 'Latest', hint: 'Every change as soon as it lands. For testers.' },
 	];
 
@@ -45,23 +46,26 @@
 	onMount(() => {
 		// Show last-known state immediately without a network hit; the automatic
 		// daily check (or Check now) downloads.
-		if ($updateStatus == null) void refreshUpdateStatus(false, true);
+		if ($updateStatus == null && !$updateChecking) void refreshUpdateStatus(false, true);
 	});
 
 	$: status = $updateStatus;
 	$: channel = status?.channel ?? 'stable';
-	$: versionLabel = status?.current_version
-		? `${status.current_version}${status.commits_past_release ? ` + ${status.commits_past_release} change${status.commits_past_release === 1 ? '' : 's'}` : ''}`
-		: '—';
+	$: versionLabel = (status?.commits_past_release && status.package_version) || status?.current_version || '—';
 	$: statusLine = (() => {
+		if ($updateProgress?.failed) return $updateProgress.error;
+		if ($updateError) return 'Could not check for updates.';
+		if ($updateChecking) return 'Checking for updates…';
 		if (!status) return 'Not checked yet.';
 		if (!status.supported) return status.reason || "This install can't update itself.";
+		if (status.fetch_failed) return status.reason || 'Check your connection and retry.';
+		if (status.cached) return 'Showing cached information. Choose Check now to verify the latest release.';
 		if (status.update_available) {
 			return status.target_version
 				? `Forven ${status.target_version} is available.`
 				: `${status.behind ?? 0} new change${status.behind === 1 ? '' : 's'} available.`;
 		}
-		return status.reason ? `Up to date. ${status.reason}` : 'Up to date.';
+		return status.reason || 'Up to date.';
 	})();
 </script>
 
@@ -71,10 +75,15 @@
 		<div class="min-w-0">
 			<p class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Installed version</p>
 			<p class="mt-1 font-plex-mono text-[22px] font-medium leading-none text-sc-ink">{versionLabel}</p>
-			<p class="mt-2 text-[12px] {status?.update_available ? (status.urgent ? 'text-amber-300' : 'text-emerald-400') : 'text-sc-ink3'}" role="status">
+			{#if status?.commits_past_release}
+				<p class="mt-1 text-[12px] text-sc-ink3">
+					{status.commits_past_release} change{status.commits_past_release === 1 ? '' : 's'} since release {status.current_version}
+				</p>
+			{/if}
+			<p class="mt-2 text-[12px] {$updateProgress?.failed || $updateError || status?.fetch_failed ? 'text-red-400' : status?.update_available && !status.cached && !$updateChecking ? (status.urgent ? 'text-amber-300' : 'text-emerald-400') : 'text-sc-ink3'}" role="status">
 				{statusLine}
 			</p>
-			{#if status?.checked_at}
+			{#if status?.checked_at && !status.cached && !status.fetch_failed && !$updateError}
 				<p class="mt-0.5 text-[11px] text-sc-ink4">Last checked {new Date(status.checked_at).toLocaleString()}</p>
 			{/if}
 		</div>
@@ -82,15 +91,15 @@
 			<button type="button" class="terminal-button" on:click={handleCheck} disabled={$updateChecking || $updateBusy}>
 				{$updateChecking ? 'Checking…' : 'Check now'}
 			</button>
-			{#if status?.update_available}
+			{#if status?.update_available || $updateProgress?.failed}
 				<button type="button" class="terminal-button-primary" on:click={() => updatePanelOpen.set(true)}>
-					{$updateBusy ? 'Updating…' : "See what's new"}
+					{$updateProgress?.failed ? 'Review update' : $updateBusy ? 'Updating…' : "See what's new"}
 				</button>
 			{/if}
 		</div>
 	</div>
 
-	{#if status?.update_available && status?.blocked_reason}
+	{#if status?.update_available && status?.blocked_reason && status.blocked_reason !== statusLine}
 		<p class="px-4 py-2 text-[12px] text-yellow-300">{status.blocked_reason}</p>
 	{/if}
 	{#if $updateError}
@@ -98,6 +107,7 @@
 	{/if}
 
 	<!-- Channel -->
+	{#if status?.supported}
 	<div class="p-4">
 		<p class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Update channel</p>
 		<div class="mt-2 grid gap-2 sm:grid-cols-2" role="radiogroup" aria-label="Update channel">
@@ -110,7 +120,7 @@
 						? 'border-sc-ink bg-sc-raise'
 						: 'border-sc-line2 bg-sc-panel hover:border-sc-ink4'}"
 					on:click={() => pickChannel(option.value)}
-					disabled={switching || Boolean(status?.channel_locked)}
+					disabled={switching || $updateBusy || $updateChecking || Boolean(status?.channel_locked)}
 				>
 					<span class="flex items-center gap-2 text-[13px] font-medium text-sc-ink">
 						<span class="flex h-3.5 w-3.5 items-center justify-center rounded-full border {channel === option.value ? 'border-sc-ink' : 'border-sc-ink4'}">
@@ -133,7 +143,7 @@
 		{#if status?.releases?.length}
 			<ul class="mt-2 divide-y divide-sc-line rounded-md border border-sc-line">
 				{#each status.releases as release (release.tag)}
-					{@const isCurrent = release.version === status.current_version}
+					{@const isCurrent = release.version === status.current_version && !status.commits_past_release}
 					<li>
 						<button
 							type="button"
@@ -170,7 +180,8 @@
 				{/each}
 			</ul>
 		{:else}
-			<p class="mt-2 text-[12px] text-sc-ink3">No releases yet. The first one appears here once it's published.</p>
+			<p class="mt-2 text-[12px] text-sc-ink3">No verified release notes are available.</p>
 		{/if}
 	</div>
+	{/if}
 </div>

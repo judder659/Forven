@@ -31,6 +31,7 @@ except ImportError:  # pragma: no cover - non-Windows fallback
 import discord
 from discord.ext import commands, tasks
 
+from forven.service_lock import ServiceLock, read_service_pid
 from forven.config import FORVEN_HOME, ensure_dirs, load_config
 from forven.control_plane.queue_processing import (
     QUEUE_PROCESS_REQUEST_KEY,
@@ -278,25 +279,13 @@ def should_queue_bootstrap_brain_cycle(*, now: datetime | None = None) -> bool:
     return recent is None
 
 
-_bot_lock_fd: int | None = None
+_bot_service_lock: ServiceLock | None = None
 
 # Lock byte offset — must NOT overlap with PID data written at offset 0.
 # On Windows, msvcrt.locking places a mandatory lock that prevents reads of the
 # locked region.  Using offset 1024 keeps the PID readable by other processes
 # (e.g. start_all.ps1 / get_bot_lock_status) while the bot holds the lock.
 _LOCK_BYTE_OFFSET = 1024
-
-
-def _read_lock_pid(lock_path) -> int | None:
-    """Read PID from lock file if present and parseable."""
-    try:
-        raw = lock_path.read_text().strip()
-        if not raw:
-            return None
-        pid = int(raw)
-        return pid if pid > 0 else None
-    except Exception:
-        return None
 
 
 def _is_pid_running(pid: int | None) -> bool:
@@ -358,7 +347,7 @@ def get_bot_lock_status() -> dict:
         "singleton_enforced": supported,
         "lock_path": str(lock_path),
         "current_pid": current_pid,
-        "held_by_current_process": bool(_bot_lock_fd is not None),
+        "held_by_current_process": bool(_bot_service_lock is not None and _bot_service_lock.held),
         "lock_held": False,
         "active_pid": None,
         "active_pid_running": False,
@@ -371,14 +360,14 @@ def get_bot_lock_status() -> dict:
         return status
 
     ensure_dirs()
-    if _bot_lock_fd is not None:
+    if _bot_service_lock is not None and _bot_service_lock.held:
         status["lock_held"] = True
         status["active_pid"] = current_pid
         status["active_pid_running"] = True
         return status
 
     lock_held = _is_bot_lock_held(lock_path)
-    active_pid = _read_lock_pid(lock_path)
+    active_pid = read_service_pid(lock_path)
     active_pid_running = _is_pid_running(active_pid)
 
     status["lock_held"] = bool(lock_held)
@@ -393,67 +382,24 @@ def get_bot_lock_status() -> dict:
 
 
 def _acquire_bot_lock() -> bool:
-    """Acquire cross-process singleton lock for the Discord bot."""
-    global _bot_lock_fd
+    global _bot_service_lock
 
-    if _bot_lock_fd is not None:
-        return True
-
+    if _bot_service_lock is not None and _bot_service_lock.held:
+        return False
     ensure_dirs()
-    lock_path = FORVEN_HOME / "bot.lock"
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-
-    if fcntl is not None:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            os.close(fd)
-            return False
-    elif msvcrt is not None:
-        try:
-            os.lseek(fd, _LOCK_BYTE_OFFSET, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-        except (IOError, OSError):
-            os.close(fd)
-            return False
-    else:
-        os.close(fd)
-        raise RuntimeError("No file locking available (fcntl or msvcrt required); cannot safely acquire bot singleton lock.")
-
-    # Write PID at offset 0 (readable by other processes since lock is at offset 1024)
-    try:
-        os.ftruncate(fd, 0)
-    except OSError:
-        pass
-    os.lseek(fd, 0, os.SEEK_SET)
-    os.write(fd, str(os.getpid()).encode("utf-8"))
-    _bot_lock_fd = fd
+    lock = ServiceLock(FORVEN_HOME / "bot.lock", offset=_LOCK_BYTE_OFFSET)
+    if not lock.try_acquire():
+        return False
+    _bot_service_lock = lock
     return True
 
 
-def _release_bot_lock():
-    """Release singleton bot lock."""
-    global _bot_lock_fd
+def _release_bot_lock() -> None:
+    global _bot_service_lock
 
-    if _bot_lock_fd is None:
-        return
-    try:
-        os.ftruncate(_bot_lock_fd, 0)
-    except Exception:
-        pass
-    try:
-        if fcntl is not None:
-            fcntl.flock(_bot_lock_fd, fcntl.LOCK_UN)
-        elif msvcrt is not None:
-            os.lseek(_bot_lock_fd, _LOCK_BYTE_OFFSET, os.SEEK_SET)
-            msvcrt.locking(_bot_lock_fd, msvcrt.LK_UNLCK, 1)
-    except Exception:
-        pass
-    try:
-        os.close(_bot_lock_fd)
-    except Exception:
-        pass
-    _bot_lock_fd = None
+    lock, _bot_service_lock = _bot_service_lock, None
+    if lock is not None:
+        lock.release()
 
 
 def get_bot_token() -> str:
@@ -503,63 +449,26 @@ def seed_default_agents() -> dict:
     Runs independently of the Discord bot connection, so the UI has agent rows
     to operate on even when DISCORD_TOKEN is unset.
     """
-    from forven.db import get_db
-    from forven.agents.manager import (
-        create_agent,
-        delete_agent,
-        ensure_agent_identity_files,
-        update_agent,
-    )
+    from forven.agents.manager import ensure_agent_identity_files, seed_builtin_agent_rows
 
     default_agents = _build_default_agents()
-
-    with get_db() as conn:
-        existing = {r["id"] for r in conn.execute("SELECT id FROM agents").fetchall()}
-
-    removed_deprecated: list[str] = []
-    from forven.roster import DEPRECATED_AGENT_IDS as deprecated_agents
-
-    for deprecated_id in sorted(deprecated_agents & existing):
-        try:
-            delete_agent(deprecated_id)
-            existing.discard(deprecated_id)
-            removed_deprecated.append(deprecated_id)
-        except Exception as e:
-            log.warning("Deprecated agent removal failed for %s: %s", deprecated_id, e)
+    existing, removed_deprecated = seed_builtin_agent_rows(default_agents)
 
     created: list[str] = []
     updated: list[str] = []
     healed: list[str] = []
     for agent_def in default_agents:
         agent_id = agent_def["agent_id"]
-        if agent_id not in existing:
-            try:
-                create_agent(**agent_def)
-                created.append(agent_id)
-            except Exception as e:
-                log.warning("Agent creation failed for %s: %s", agent_id, e)
-        else:
-            try:
-                update_agent(
-                    agent_id,
-                    role=agent_def["role"],
-                    visibility=agent_def.get("visibility", "visible"),
-                    instructions=agent_def["instructions"],
-                )
-                updated.append(agent_id)
-            except Exception as e:
-                log.warning("Agent update failed for %s: %s", agent_id, e)
-        # Self-heal: (re)create any MISSING per-agent identity files
-        # (SOUL.md/AGENTS.md/ROLE.md) for every built-in agent — including
-        # ones that already existed in the DB (update_agent writes no files).
-        # ensure_agent_identity_files never overwrites non-empty content.
+        (updated if agent_id in existing else created).append(agent_id)
+        # Write missing documents after the DB transaction. Existing local
+        # identity files take precedence over the latest shipped guidance.
         try:
             if ensure_agent_identity_files(
                 agent_id,
                 agent_def["name"],
                 agent_def["role"],
                 agent_def.get("instructions"),
-            ):
+            ) and agent_id in existing:
                 healed.append(agent_id)
         except Exception as e:
             log.warning("Agent identity-file seeding failed for %s: %s", agent_id, e)
@@ -613,7 +522,7 @@ class ForvenBot(commands.Bot):
                 "(set FORVEN_BOT_OWNS_RUNTIME=1 to override)."
             )
 
-    async def on_ready(self):
+    async def on_ready(self) -> None:
         log.info("Bot connected as %s (ID: %s, Agent: %s)", self.user.name, self.user.id, self.agent_id)
         if not _owner_guard_enabled():
             log.warning(
@@ -623,17 +532,21 @@ class ForvenBot(commands.Bot):
             self._agent_data = self._load_agent_data()
             self._ready_event.set()
             return
-        self._ready_event.set()
 
         # Initialize database. Runtime recovery/bootstrap is intentionally
         # reserved for the runtime owner (normally the API process); a
         # gateway-only Discord bot must not clear scheduler locks or requeue
         # work that the API scheduler currently owns.
-        from forven.db import init_db
+        from forven.db import ensure_db_initialized
 
-        init_db()
+        ensure_db_initialized()
         self._publish_available_channels()
+        # Discord sends READY after reconnects. The current gateway can still
+        # have active jobs, so only the initial READY may recover tasks.
+        if self._ready_event.is_set():
+            return
         if not _bot_owns_runtime_loops():
+            self._ready_event.set()
             try:
                 seed_default_agents()
             except Exception as exc:
@@ -646,24 +559,34 @@ class ForvenBot(commands.Bot):
             recover_dangling_runtime_tasks,
             recover_stale_running_tasks,
         )
+        from forven.runtime_worker import acquire_runtime_worker_lock, release_runtime_worker_lock
         from forven.scheduler import reset_scheduler_job_locks
         from forven.system_mode_policy import reconcile_manual_mode_backlog
 
-        recovered_dangling = recover_dangling_runtime_tasks()
-        if any(recovered_dangling.values()):
-            log.info("Recovered dangling runtime tasks at startup: %s", recovered_dangling)
-        manual_counts = reconcile_manual_mode_backlog()
-        if manual_counts.get("total"):
-            log.info("Reconciled manual-mode backlog at startup: %s", manual_counts)
-        recovered_job_locks = reset_scheduler_job_locks()
-        if recovered_job_locks:
-            log.info("Cleared %d inherited scheduler job lock(s) at startup", recovered_job_locks)
-        recovered = recover_stale_running_tasks(
-            stale_minutes=_stale_recovery_minutes(),
-            fail_agents=STALE_RECOVERY_FAIL_AGENTS,
-        )
-        if any(recovered.values()):
-            log.info("Recovered stale tasks at startup: %s", recovered)
+        # An API fallback can already own the queues. A gateway reconnect
+        # must never clear that process's claims or interrupt its scheduler.
+        if acquire_runtime_worker_lock():
+            try:
+                recovered_dangling = recover_dangling_runtime_tasks()
+                if any(recovered_dangling.values()):
+                    log.info("Recovered dangling runtime tasks at startup: %s", recovered_dangling)
+                manual_counts = reconcile_manual_mode_backlog()
+                if manual_counts.get("total"):
+                    log.info("Reconciled manual-mode backlog at startup: %s", manual_counts)
+                recovered_job_locks = reset_scheduler_job_locks()
+                if recovered_job_locks:
+                    log.info("Cleared %d inherited scheduler job lock(s) at startup", recovered_job_locks)
+                recovered = recover_stale_running_tasks(
+                    stale_minutes=_stale_recovery_minutes(),
+                    fail_agents=STALE_RECOVERY_FAIL_AGENTS,
+                )
+                if any(recovered.values()):
+                    log.info("Recovered stale tasks at startup: %s", recovered)
+            finally:
+                release_runtime_worker_lock()
+        else:
+            log.info("The API owns the runtime. Preserving its active tasks and scheduler locks.")
+        self._ready_event.set()
         self._last_stale_recovery_at = time.time()
 
         # Bootstrap: seed agents, jobs, workspace, kick brain
@@ -809,7 +732,7 @@ class ForvenBot(commands.Bot):
         seed_result = seed_default_agents()
         if seed_result["removed_deprecated"]:
             boot_actions.append(
-                f"removed deprecated agents: {', '.join(seed_result['removed_deprecated'])}"
+                f"retired legacy agents: {', '.join(seed_result['removed_deprecated'])}"
             )
         if seed_result["created"]:
             boot_actions.append(
@@ -1442,8 +1365,9 @@ class ForvenBot(commands.Bot):
             self.scheduler_loop.restart()
 
     @scheduler_loop.before_loop
-    async def before_scheduler(self):
+    async def before_scheduler(self) -> None:
         await self.wait_until_ready()
+        await self._ready_event.wait()
 
     @tasks.loop(seconds=10)
     async def task_processor_loop(self):
@@ -1465,8 +1389,9 @@ class ForvenBot(commands.Bot):
             self.task_processor_loop.restart()
 
     @task_processor_loop.before_loop
-    async def before_task_processor(self):
+    async def before_task_processor(self) -> None:
         await self.wait_until_ready()
+        await self._ready_event.wait()
 
     @tasks.loop(seconds=20)
     async def agent_runner_loop(self):
@@ -1492,8 +1417,9 @@ class ForvenBot(commands.Bot):
             self.agent_runner_loop.restart()
 
     @agent_runner_loop.before_loop
-    async def before_agent_runner(self):
+    async def before_agent_runner(self) -> None:
         await self.wait_until_ready()
+        await self._ready_event.wait()
 
     @tasks.loop(seconds=5)
     async def ops_queue_recovery_loop(self):
@@ -1505,8 +1431,9 @@ class ForvenBot(commands.Bot):
             log.error("Ops queue recovery error: %s", e)
 
     @ops_queue_recovery_loop.before_loop
-    async def before_ops_queue_recovery(self):
+    async def before_ops_queue_recovery(self) -> None:
         await self.wait_until_ready()
+        await self._ready_event.wait()
 
     async def _consume_queue_processing_request(self) -> None:
         raw_request = kv_get(QUEUE_PROCESS_REQUEST_KEY, {}) or {}
@@ -2401,6 +2328,9 @@ async def start_bot():
         return
 
     try:
+        from forven.db import init_runtime_db
+
+        init_runtime_db(worker=True)
         # Symmetry with run_bot(): arm fail-closed spend enforcement before any
         # owns-runtime loop can start.
         from forven.model_selection import ensure_enforcement_armed
@@ -2447,6 +2377,9 @@ def run_bot():
         return
 
     try:
+        from forven.db import init_runtime_db
+
+        init_runtime_db(worker=True)
         log.info("Starting Forven gateway (bot + scheduler + task processor)")
         # Arm fail-closed spend enforcement BEFORE any task/scheduler loop starts,
         # so a bot-owns-runtime process never spends on an unconnected/unselected

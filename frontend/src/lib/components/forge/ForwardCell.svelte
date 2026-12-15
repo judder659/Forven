@@ -4,6 +4,7 @@
 	import { fmtUsd, signClass } from '$lib/utils/strategyContainer/format';
 
 	export let record: ForwardRecord | null = null;
+	export let compact = false;
 	export let stage = '';
 	export let loading = false;
 
@@ -28,7 +29,7 @@
 			<b class={`font-plex-mono text-[12px] font-medium ${signClass(record.pnlUsd) || 'text-sc-ink'}`}>{fmtUsd(record.pnlUsd, record.book === 'live' ? 2 : 0)}</b>
 			<span class="font-plex-cond text-[10px] uppercase tracking-[0.08em] text-sc-ink4">{record.book}</span>
 		</span>
-		<span class="text-[10.5px] text-sc-ink3">
+		<span class:hidden={compact} class="text-[10.5px] text-sc-ink3">
 			{record.closed} closed{#if record.winRate !== null} · {Math.round(record.winRate)}% win{/if}
 		</span>
 		<span class="inline-flex items-center gap-1 text-[10.5px] text-sc-ink2">

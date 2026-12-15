@@ -11,13 +11,19 @@ import secrets
 import subprocess
 import sys
 import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 import psutil
+from filelock import FileLock, Timeout
 
 from forven.bot_factory.broker_client import BOT_TOKEN_ENV, BROKER_HOST_ENV, NO_MASTER_KEY_ENV
 from forven.bot_factory.bot_writes import VIA_API_ENV
+from forven.bot_factory.performance import parse_time
 from forven.bot_factory.os_isolation import (
     SandboxStatus,
     database_lock_enabled,
@@ -29,7 +35,9 @@ from forven.bot_factory.os_isolation import (
 )
 from forven.config import FORVEN_DB, FORVEN_HOME
 from forven.db import (
+    bot_daily_pause,
     get_bot,
+    get_bot_status,
     get_running_bots,
     log_activity,
     reconcile_orphaned_bot_trades,
@@ -119,18 +127,24 @@ def revoke_bot_token(bot_id: str) -> None:
         logger.debug("Could not revoke credential token for bot %s", bot_id, exc_info=True)
 
 
-def bot_process_is_live(bot_id: str) -> bool:
-    """True only while the bot is recorded as running on a live PID.
+def bot_process_is_live(bot_id: str, *, maintenance: bool = False) -> bool:
+    """Require a live runner. Paused workers may perform risk maintenance only.
 
     The broker requires this on top of the token, so a token copied out of a
     bot that has since exited (on any path, including a runner-initiated
     shutdown that never reaches monitor_bots) stops working.
     """
-    from forven.db import get_bot_status
-
     status = get_bot_status(bot_id) or {}
     pid = status.get("pid")
-    return status.get("status") == "running" and bool(pid) and _is_pid_alive(int(pid))
+    paused = maintenance and status.get("status") == "paused" and status.get("run_id")
+    if not pid or (status.get("status") != "running" and not paused):
+        return False
+    if not status.get("run_id"):  # pre-run-ID workers
+        return _is_pid_alive(int(pid))
+    try:
+        return _verified_runner(bot_id, status) is not None
+    except ValueError:
+        return False
 
 
 def resolve_bot_provider(bot_config: dict) -> str:
@@ -257,9 +271,6 @@ def _is_pid_alive(pid: int) -> bool:
         return False
     try:
         process = psutil.Process(pid)
-    except (psutil.NoSuchProcess, psutil.ZombieProcess):
-        return False
-    try:
         if not process.is_running():
             return False
         if process.status() == psutil.STATUS_ZOMBIE:
@@ -303,12 +314,8 @@ def _build_isolated_env(bot_config: dict, bot_token: str | None = None) -> dict[
         "LOCALAPPDATA": os.environ.get("LOCALAPPDATA", ""),
     }
 
-    # ISO-4: the subprocess does NOT inherit the parent's os.environ, so it
-    # would miss the in-process ChromaDB segfault guard for BotMemory's own
-    # chroma store (FORVEN_HOME/chroma/bots — separate from the removed main
-    # vector layer). The API process no longer sets the guard globally, so
-    # default it ON for spawned bots on Windows, where the ONNX crash lives;
-    # an operator can export FORVEN_DISABLE_CHROMA_IN_PROCESS=0 to override.
+    # Preserve the historical Windows memory opt-out across upgrades.
+    # Enabling recall changes the observations sent to the model.
     if sys.platform.startswith("win"):
         env.setdefault("FORVEN_DISABLE_CHROMA_IN_PROCESS", "1")
     # #117: the bot never gets the master encryption key, whether it comes
@@ -540,6 +547,97 @@ def _rotate_log_if_large(log_path: Path) -> None:
         pass
 
 
+class _BotTransition:
+    """A reentrant lock for API threads and a process-wide lease for sibling workers."""
+
+    def __init__(self, path: Path) -> None:
+        self.guard = threading.RLock()
+        self.lease = FileLock(path, timeout=0, mode=0o600)
+
+
+_lifecycle_locks: WeakValueDictionary[Path, _BotTransition] = WeakValueDictionary()
+_lifecycle_guard = threading.Lock()
+
+
+@contextmanager
+def bot_transition_lock(bot_id: str) -> Iterator[None]:
+    """Serialize starts, stops, mode changes and removal across API workers."""
+    from forven import config
+
+    path = Path(config.FORVEN_HOME) / "bot-locks" / f"{_digest(bot_id)}.lock"
+    with _lifecycle_guard:
+        lock = _lifecycle_locks.setdefault(path, _BotTransition(path))
+    with lock.guard:
+        try:
+            if path.is_symlink() or path.parent.is_symlink() or (path.exists() and path.stat().st_nlink != 1):
+                raise ValueError("The bot lock file is not private. Check the bot-locks directory.")
+            lease = lock.lease.acquire()
+        except Timeout as exc:
+            raise ValueError("Another Forven process is updating this bot. Refresh Bot Factory and retry.") from exc
+        except OSError as exc:
+            raise ValueError("Could not lock the bot. Check permissions on the bot-locks directory.") from exc
+        with lease:
+            yield
+
+
+def _verified_runner(bot_id: str, status: dict, *, owned: bool = False) -> psutil.Process | None:
+    """Resolve a live runner without ever signaling an unverified or recycled PID."""
+    pid = int(status.get("pid") or 0)
+    if not pid or not _is_pid_alive(pid):
+        return None
+    message = "Cannot verify the bot process. Check its PID and run ID in Diagnostics before retrying."
+    if pid <= 1 or pid == os.getpid():
+        raise ValueError(message)
+    try:
+        process = psutil.Process(pid)
+        args = process.cmdline()[1:]
+        # Match the complete argv issued by _start_bot, not substrings.
+        # Windows launcher shims can have a different executable name.
+        if len(args) < 6 or not args[5].isdigit() or int(args[5]) <= 0:
+            raise ValueError(message)
+        expected = ["-m", "forven.bot_factory.runner", "--bot-id", bot_id, "--parent-pid", args[5]]
+        if status.get("run_id"):
+            expected.extend(["--run-id", status["run_id"]])
+        if args != expected or (owned and int(args[5]) != os.getpid()):
+            raise ValueError(message)
+        return process if process.is_running() else None
+    except psutil.NoSuchProcess:
+        return None
+    except (psutil.AccessDenied, OSError) as exc:
+        raise ValueError(message) from exc
+
+
+def _stop_runner(bot_id: str, status: dict, *, timeout: float, owned: bool, graceful: bool = False) -> None:
+    """Return only after the exact runner has exited. Leave ambiguous state intact."""
+    process = _verified_runner(bot_id, status, owned=owned)
+    if process is None:
+        return
+    current = get_bot_status(bot_id) or {}
+    if any(current.get(key) != status.get(key) for key in ("pid", "run_id")):
+        raise ValueError("The bot run changed. Refresh Bot Factory before stopping it.")
+    if owned and not graceful and current.get("last_heartbeat") != status.get("last_heartbeat"):
+        raise ValueError("The bot heartbeat recovered. Keeping its current run.")
+    try:
+        if graceful:
+            try:
+                if os.name == "nt":
+                    import signal
+
+                    process.send_signal(signal.CTRL_BREAK_EVENT)
+                else:
+                    process.terminate()
+                process.wait(timeout=timeout)
+                return
+            except psutil.TimeoutExpired:
+                pass
+        process.kill()
+        process.wait(timeout=timeout)
+    except psutil.NoSuchProcess:
+        return
+    except (psutil.TimeoutExpired, psutil.AccessDenied, OSError) as exc:
+        raise ValueError("The bot has not confirmed its exit. Check its process in Diagnostics and retry.") from exc
+
+
 class BotManager:
     """Manages bot subprocess lifecycles."""
 
@@ -550,11 +648,9 @@ class BotManager:
         self._processes = {}
         # Bots whose previous run was still alive when recovery ran (the old
         # backend hadn't finished stopping them). Recovery skipped them; the
-        # monitor restarts each one once that old run exits. bot_id -> old pid.
-        self._awaiting_exit: dict[str, int] = {}
+        # monitor restarts each one once that old run exits. bot_id -> old pid and run ID.
+        self._awaiting_exit: dict[str, tuple[int, str | None]] = {}
         self._monitor_task: asyncio.Task | None = None
-        self._start_locks: dict[str, threading.Lock] = {}
-        self._start_locks_guard = threading.Lock()
 
     @classmethod
     def get_instance(cls) -> BotManager:
@@ -569,12 +665,8 @@ class BotManager:
         click after a slow first start, say) must not both pass the
         "already running" check and spawn two copies.
         """
-        with self._start_lock(bot_id):
+        with bot_transition_lock(bot_id):
             return self._start_bot(bot_id)
-
-    def _start_lock(self, bot_id: str) -> threading.Lock:
-        with self._start_locks_guard:
-            return self._start_locks.setdefault(bot_id, threading.Lock())
 
     def _start_bot(self, bot_id: str) -> dict:
         bot = get_bot(bot_id)
@@ -585,14 +677,16 @@ class BotManager:
         # go-live: the protective stop config and the per-bot notional ceiling
         # are both load-bearing for live opens.
         if str(bot.get("execution_mode") or "paper").strip().lower() == "live":
-            if bot.get("stop_loss_pct") is None:
+            from forven.bot_factory.live_exec import live_ceiling
+            from forven.bot_factory.performance import finite_metric
+
+            stop = finite_metric(bot.get("stop_loss_pct"))
+            if not stop or not 0 < stop < 100:
                 raise ValueError(
-                    "Live bot has no stop_loss_pct — set one (or switch to paper) before starting."
+                    "Live bot needs stop_loss_pct above 0 and below 100. Review it in paper mode."
                 )
             try:
-                from forven.exchange.risk import get_live_notional_ceilings
-
-                if not get_live_notional_ceilings().get(f"bot:{bot_id}"):
+                if not live_ceiling(bot_id):
                     raise ValueError(
                         "Live bot has no go-live notional ceiling recorded — re-arm via go-live."
                     )
@@ -635,20 +729,19 @@ class BotManager:
             raise ValueError(f"Can't start: {model_check['reason']}{fix}")
 
         status = bot.get("runtime_status") or bot.get("status", "stopped")
+        existing_pid = bot.get("pid")
+        if existing_pid and _is_pid_alive(existing_pid):
+            raise ValueError(f"Bot {bot_id} is already running")
         if status == "running":
             # LIFE-7: a hard crash can leave a stale 'running' label. If the
             # recorded PID is not actually alive, treat it as stopped and respawn
             # rather than blocking the operator from restarting from the UI.
-            existing_pid = bot.get("pid")
-            if existing_pid and _is_pid_alive(existing_pid):
-                raise ValueError(f"Bot {bot_id} is already running")
             logger.warning(
                 "Bot %s marked running but PID %s is dead — clearing stale status and respawning",
                 bot_id, existing_pid,
             )
             set_bot_status(bot_id, "stopped")
 
-        env = _build_isolated_env(bot, issue_bot_token(bot_id, resolve_bot_provider(bot)))
         log_path = _bot_log_path(bot_id)
         _rotate_log_if_large(log_path)
         # Claim the bot for this run BEFORE spawning: any older process still
@@ -663,30 +756,47 @@ class BotManager:
             "--run-id", run_id,
         ]
 
-        # Windows: run the bot at low integrity so it can't read the master key
-        # or change Forven's code. Never blocks a start: if the sandbox is
-        # unusable here, the bot starts as before (and the activity log says why).
-        process = None
-        sandboxed = False
-        live_start = str(bot.get("execution_mode") or "paper").strip().lower() == "live"
-        if live_start and not _bots_use_api():
-            # This bot places and records its own live orders, so open the
-            # database first.
-            sync_database_lock(live_starting=True)
-        sandbox = bot_sandbox_status()
-        if sandbox is not None and sandbox.usable:
-            try:
-                process = spawn_sandboxed(
-                    argv, env=sandbox_env(env, FORVEN_HOME), cwd=_REPO_ROOT, log_path=log_path,
-                )
-                sandboxed = True
-            except Exception as exc:
-                logger.warning("Sandboxed start failed for bot %s; starting unsandboxed: %s", bot_id, exc)
-        if process is None:
-            process = self._spawn_unsandboxed(argv, env, log_path)
+        try:
+            env = _build_isolated_env(bot, issue_bot_token(bot_id, resolve_bot_provider(bot)))
+            # Windows: run the bot at low integrity so it can't read the master key
+            # or change Forven's code. Never blocks a start: if the sandbox is
+            # unusable here, the bot starts as before (and the activity log says why).
+            process = None
+            sandboxed = False
+            live_start = str(bot.get("execution_mode") or "paper").strip().lower() == "live"
+            if live_start and not _bots_use_api():
+                # This bot places and records its own live orders, so open the
+                # database first.
+                sync_database_lock(live_starting=True)
+            sandbox = bot_sandbox_status()
+            if sandbox is not None and sandbox.usable:
+                try:
+                    process = spawn_sandboxed(
+                        argv, env=sandbox_env(env, FORVEN_HOME), cwd=_REPO_ROOT, log_path=log_path,
+                    )
+                    sandboxed = True
+                except Exception as exc:
+                    logger.warning("Sandboxed start failed for bot %s; starting unsandboxed: %s", bot_id, exc)
+            if process is None:
+                process = self._spawn_unsandboxed(argv, env, log_path)
+
+        except Exception as exc:
+            if (get_bot_status(bot_id) or {}).get("run_id") == run_id:
+                set_bot_status(bot_id, "stopped", error_message="Could not start the worker. Check Bot Factory logs.")
+                revoke_bot_token(bot_id)
+            sync_database_lock()
+            if isinstance(exc, OSError):
+                # Local callers need the original OS failure (errno, filename).
+                # The API boundary translates it before returning a public error.
+                raise
+            raise ValueError("The bot worker could not start. Check its log and process permissions, then retry.") from exc
 
         self._processes[bot_id] = process
-        set_bot_status(bot_id, "running", pid=process.pid)
+        if (bot_daily_pause(bot.get("error_message"))
+                and bot.get("llm_calls_reset_date") == datetime.now(timezone.utc).date().isoformat()):
+            set_bot_status(bot_id, "paused", pid=process.pid, error_message=bot["error_message"])
+        else:
+            set_bot_status(bot_id, "running", pid=process.pid)
         log_activity(
             "info", "bot_factory",
             f"Bot '{bot.get('name', bot_id)}' started (PID {process.pid}, run {run_id})"
@@ -735,58 +845,21 @@ class BotManager:
                 pass
 
     def stop_bot(self, bot_id: str, timeout: float = 5.0) -> dict:
-        """Stop a bot subprocess.
+        """Stop only the recorded worker. Never flatten while a runner can still trade."""
+        with bot_transition_lock(bot_id):
+            return self._stop_bot(bot_id, timeout)
 
-        On Windows, uses kill() directly since terminate() with
-        CREATE_NEW_PROCESS_GROUP can be unreliable. Targets only the
-        specific PID to avoid killing the parent process.
-        """
-        self._awaiting_exit.pop(bot_id, None)  # an operator stop is final
-        process = self._processes.get(bot_id)
-        pid = None
-
-        if process and process.poll() is None:
-            pid = process.pid
-        else:
-            from forven.db import get_bot_status as _get_status
-            status = _get_status(bot_id)
-            if status and status.get("pid"):
-                pid = status["pid"]
-
-        if pid and _is_pid_alive(pid):
-            # Safety: never kill our own process
-            if pid == os.getpid():
-                logger.error("Refusing to kill own PID %d for bot %s", pid, bot_id)
-            else:
-                try:
-                    p = psutil.Process(pid)
-                    # Verify this is actually a Python/bot process, not something else
-                    try:
-                        cmdline = p.cmdline()
-                        # LIFE-4: require THIS bot's runner argv ("--bot-id <id>")
-                        # so a recycled PID that's merely some other forven process
-                        # is never killed.
-                        looks_like_this_bot = (
-                            any("bot_factory" in arg for arg in cmdline)
-                            and "--bot-id" in cmdline
-                            and bot_id in cmdline
-                        )
-                        if not looks_like_this_bot:
-                            logger.warning(
-                                "PID %d doesn't look like bot %s's process (cmdline mismatch), skipping kill",
-                                pid, bot_id,
-                            )
-                        else:
-                            p.kill()  # Direct kill — most reliable on Windows
-                            try:
-                                p.wait(timeout=3)
-                            except psutil.TimeoutExpired:
-                                pass
-                    except (psutil.AccessDenied, psutil.NoSuchProcess):
-                        p.kill()
-                except (psutil.NoSuchProcess, psutil.AccessDenied):
-                    pass
-
+    def _stop_bot(self, bot_id: str, timeout: float) -> dict:
+        self._awaiting_exit.pop(bot_id, None)
+        status = get_bot_status(bot_id)
+        if not status:
+            raise ValueError("This bot no longer exists. Refresh Bot Factory.")
+        _stop_runner(bot_id, status, timeout=timeout, owned=False)
+        current = get_bot_status(bot_id) or {}
+        if any(current.get(key) != status.get(key) for key in ("pid", "run_id")) and (
+            current.get("pid") or current.get("run_id") or current.get("status") != "stopped"
+        ):
+            raise ValueError("The bot run changed. Refresh Bot Factory before stopping it.")
         self._processes.pop(bot_id, None)
         set_bot_status(bot_id, "stopped")
         revoke_bot_token(bot_id)
@@ -841,25 +914,38 @@ class BotManager:
 
     def kill_all(self) -> dict:
         """Stop all running bots immediately."""
-        running = get_running_bots()
-        stopped = 0
+        running = get_running_bots(include_paused=True)
+        stopped = failed_stops = closed = pending = failed = 0
         for bot_info in running:
             try:
-                self.stop_bot(bot_info["bot_id"], timeout=5.0)
-                stopped += 1
-            except Exception as e:
-                logger.error("Failed to stop bot %s: %s", bot_info["bot_id"], e)
+                result = self.stop_bot(bot_info["bot_id"], timeout=5.0)
+            except Exception as exc:
+                failed_stops += 1
+                logger.error("Failed to stop bot %s (%s)", bot_info["bot_id"], type(exc).__name__)
+                continue
+            stopped += 1
+            for position in result.get("flattened") or []:
+                state = position.get("state") if isinstance(position, dict) else None
+                if state == "closed":
+                    closed += 1
+                elif state == "pending":
+                    pending += 1
+                else:
+                    failed += 1
+        outcomes = {
+            "failed_stops": failed_stops, "closed_positions": closed,
+            "pending_closes": pending, "failed_closes": failed,
+        }
         log_activity(
             "warning", "bot_factory",
-            f"Kill-all: stopped {stopped} bots",
-            {"stopped_count": stopped},
+            f"Kill-all stopped {stopped} bots. {failed_stops} stops failed. "
+            f"Live closes confirmed {closed}, pending {pending}, failed or unverified {failed}.",
+            {"stopped_count": stopped, **outcomes},
         )
-        return {"stopped": stopped}
+        return {"stopped": stopped, **outcomes}
 
-    async def monitor_bots(self) -> None:
+    async def monitor_bots(self, *, stopping: Callable[[], bool] | None = None) -> None:
         """Background loop that checks heartbeats and marks stale bots as error."""
-        from datetime import datetime, timezone
-
         from forven.bot_factory.alerts import BotAlertWatcher
         from forven.db import get_bot_trade_events_since, list_bots
         from forven.notifications import emit_notification
@@ -871,6 +957,12 @@ class BotManager:
         )
         cycle = 0
         while True:
+            if stopping is not None and stopping():
+                # No broker endpoint is accepting pulses during a graceful
+                # drain. Preserve owned runs for recovery, even if an HTTP
+                # request takes longer than the heartbeat cutoff to finish.
+                await asyncio.to_thread(self.shutdown_all)
+                return
             try:
                 self._respawn_exited_survivors()
             except Exception as e:
@@ -881,53 +973,10 @@ class BotManager:
                 now = datetime.now(timezone.utc)
 
                 for bot_info in running:
-                    bot_id = bot_info["bot_id"]
-                    pid = bot_info.get("pid")
-                    last_hb = bot_info.get("last_heartbeat")
-
-                    # Check if PID is alive
-                    if pid and not _is_pid_alive(pid):
-                        logger.warning("Bot %s PID %s is dead", bot_id, pid)
-                        set_bot_status(bot_id, "error", error_message="Process died unexpectedly")
-                        revoke_bot_token(bot_id)
-                        log_activity(
-                            "error", "bot_factory",
-                            f"Bot '{bot_info.get('name', bot_id)}' process died (PID {pid})",
-                            {"bot_id": bot_id, "pid": pid},
-                        )
-                        self._processes.pop(bot_id, None)
-                        continue
-
-                    # Check heartbeat staleness
-                    if last_hb:
-                        try:
-                            hb_time = datetime.fromisoformat(last_hb.replace("Z", "+00:00"))
-                            age = (now - hb_time).total_seconds()
-                            if age > _HEARTBEAT_STALE_SECONDS:
-                                logger.warning(
-                                    "Bot %s heartbeat stale (%.0fs old)", bot_id, age
-                                )
-                                # LIFE-3: the process may be alive but wedged —
-                                # kill it and drop our handle so recovery respawns
-                                # a clean process instead of an untracked zombie.
-                                if pid and pid != os.getpid() and _is_pid_alive(pid):
-                                    try:
-                                        psutil.Process(pid).kill()
-                                    except (psutil.NoSuchProcess, psutil.AccessDenied):
-                                        pass
-                                self._processes.pop(bot_id, None)
-                                set_bot_status(
-                                    bot_id, "error",
-                                    error_message=f"Heartbeat stale ({int(age)}s)",
-                                )
-                                revoke_bot_token(bot_id)
-                                log_activity(
-                                    "warning", "bot_factory",
-                                    f"Bot '{bot_info.get('name', bot_id)}' heartbeat stale ({int(age)}s)",
-                                    {"bot_id": bot_id, "stale_seconds": int(age)},
-                                )
-                        except (ValueError, TypeError):
-                            pass
+                    try:
+                        self._check_runner(bot_info, now)
+                    except ValueError as exc:
+                        logger.warning("Leaving bot %s unchanged: %s", bot_info["bot_id"], exc)
 
                 # PERSIST-2: periodically close orphaned bot trades (deleted or
                 # never-recovered bots) so phantom OPEN paper rows don't linger
@@ -947,6 +996,39 @@ class BotManager:
 
             await asyncio.sleep(_MONITOR_INTERVAL)
 
+    def _check_runner(self, snapshot: dict, now: datetime) -> None:
+        """Review stale or dead runners, leaving a replacement and its token untouched."""
+        bot_id = snapshot["bot_id"]
+        pid = snapshot.get("pid")
+        if not pid:
+            return
+        dead = not _is_pid_alive(pid)
+        if dead:
+            reason = "Process died unexpectedly"
+        else:
+            stamp = parse_time(snapshot.get("last_heartbeat"))
+            if not stamp or (age := (now - stamp).total_seconds()) <= _HEARTBEAT_STALE_SECONDS:
+                return
+            reason = f"Heartbeat stale ({int(age)}s)"
+        with bot_transition_lock(bot_id):
+            current = get_bot_status(bot_id) or {}
+            if current.get("status") != "running" or any(
+                current.get(key) != snapshot.get(key) for key in ("pid", "run_id", "last_heartbeat")
+            ):
+                return
+            if dead:
+                if _is_pid_alive(pid):
+                    return
+            else:
+                _stop_runner(bot_id, current, timeout=3.0, owned=True)
+            self._processes.pop(bot_id, None)
+            set_bot_status(bot_id, "error", error_message=reason)
+            revoke_bot_token(bot_id)
+            log_activity(
+                "error" if dead else "warning", "bot_factory",
+                f"Bot '{snapshot.get('name', bot_id)}': {reason} (PID {pid})", {"bot_id": bot_id, "pid": pid},
+            )
+
     def _respawn_exited_survivors(self) -> None:
         """Start bots whose pre-restart run outlived recovery and has now exited.
 
@@ -956,32 +1038,44 @@ class BotManager:
         pressed Start. A bot an operator stopped in the meantime is not in
         ``_awaiting_exit`` (``stop_bot`` drops it), and a paused bot stays paused.
         """
-        from forven.db import get_bot_status
-
-        for bot_id, old_pid in list(self._awaiting_exit.items()):
+        for bot_id, (old_pid, run_id) in list(self._awaiting_exit.items()):
             if _is_pid_alive(old_pid):
-                continue  # the old run is still trading; it may be adopted for good
-            self._awaiting_exit.pop(bot_id, None)
-            if bot_id in self._processes:
-                continue
-            status = get_bot_status(bot_id) or {}
-            current_pid = status.get("pid")
-            if current_pid and current_pid != old_pid and _is_pid_alive(current_pid):
-                continue  # something already started a new run
-            if status.get("status") not in ("running", "error", "stopped"):
                 continue
             try:
-                logger.info("Bot %s: run from before the restart (PID %s) exited, restarting it", bot_id, old_pid)
-                set_bot_status(bot_id, "stopped")
-                self.start_bot(bot_id)
-                log_activity(
-                    "info", "bot_factory",
-                    f"Bot '{(get_bot(bot_id) or {}).get('name', bot_id)}' restarted after its pre-restart run exited",
-                    {"bot_id": bot_id, "old_pid": old_pid},
-                )
-            except Exception as e:
-                logger.error("Failed to restart bot %s after restart: %s", bot_id, e)
-                set_bot_status(bot_id, "error", error_message=f"Recovery failed: {e}")
+                with bot_transition_lock(bot_id):
+                    if self._awaiting_exit.pop(bot_id, None) != (old_pid, run_id) or bot_id in self._processes:
+                        continue
+                    status = get_bot_status(bot_id) or {}
+                    if run_id and status.get("run_id") != run_id:
+                        continue  # a manager stopped or replaced this exact run
+                    if status.get("pid") not in (None, old_pid):
+                        continue
+                    daily = status.get("status") == "paused" and bot_daily_pause(status.get("error_message"))
+                    if not daily and status.get("status") not in ("running", "error", "stopped"):
+                        continue
+                    self._restart_bot(bot_id, old_pid)
+            except ValueError as exc:
+                logger.warning("Bot %s recovery deferred: %s", bot_id, exc)
+
+    def _restart_bot(self, bot_id: str, old_pid: int | None) -> bool:
+        """Restart under the caller's lifecycle lock after confirming owner exit."""
+        if old_pid and _is_pid_alive(old_pid):
+            self._awaiting_exit[bot_id] = (old_pid, (get_bot_status(bot_id) or {}).get("run_id"))
+            return False
+        set_bot_status(bot_id, "stopped")
+        try:
+            self.start_bot(bot_id)
+        except Exception as exc:
+            logger.error("Failed to restart bot %s: %s", bot_id, exc)
+            current = get_bot_status(bot_id) or {}
+            if current.get("status") == "stopped" and not current.get("pid") and not current.get("run_id"):
+                set_bot_status(bot_id, "error", error_message=f"Recovery failed: {exc}")
+            return False
+        log_activity(
+            "info", "bot_factory", f"Bot '{(get_bot(bot_id) or {}).get('name', bot_id)}' recovered after restart",
+            {"bot_id": bot_id, "old_pid": old_pid},
+        )
+        return True
 
     def _reconcile_orphans(self) -> None:
         """Close OPEN paper trades whose owning bot is neither tracked here nor
@@ -992,7 +1086,7 @@ class BotManager:
         try:
             with get_db() as conn:
                 alive_rows = conn.execute(
-                    "SELECT bot_id, pid FROM bot_status WHERE status = 'running' AND pid IS NOT NULL"
+                    "SELECT bot_id, pid FROM bot_status WHERE status IN ('running', 'paused') AND pid IS NOT NULL"
                 ).fetchall()
             still_alive = {
                 r["bot_id"] for r in alive_rows if r["pid"] and _is_pid_alive(r["pid"])
@@ -1010,7 +1104,7 @@ class BotManager:
     def recover_bots(self) -> dict:
         """On startup, recover bots that should be running.
 
-        Recovers bots with status 'running' (crash mid-run), 'error'
+        Recovers daily-capped workers and bots marked 'running' or 'error'
         (heartbeat stale / process died), or that were stopped by
         shutdown_all during a clean restart. Uses a separate flag
         to track which bots were intentionally running.
@@ -1020,14 +1114,17 @@ class BotManager:
         # Find all bots that were running or errored (not manually stopped)
         with get_db() as conn:
             rows = conn.execute(
-                """SELECT s.bot_id, s.pid, s.status, c.name
+                """SELECT s.bot_id, s.pid, s.status, s.run_id, s.error_message, c.name
                    FROM bot_status s
                    JOIN bot_configs c ON s.bot_id = c.id
                    WHERE s.status IN ('running', 'error')
+                      OR (s.status = 'paused' AND s.run_id IS NOT NULL)
                       OR (s.status = 'stopped' AND s.started_at IS NOT NULL
                           AND s.pid IS NOT NULL)"""
             ).fetchall()
-            candidates = [dict(r) for r in rows]
+            candidates = [
+                dict(r) for r in rows if r["status"] != "paused" or bot_daily_pause(r["error_message"])
+            ]
 
         recovered = 0
         cleaned = 0
@@ -1036,26 +1133,20 @@ class BotManager:
             bot_id = bot_info["bot_id"]
             pid = bot_info.get("pid")
 
-            if pid and _is_pid_alive(pid):
-                logger.info("Bot %s is still alive (PID %s), skipping recovery", bot_id, pid)
-                self._awaiting_exit[bot_id] = int(pid)
-                continue
-
-            # Bot was running but process is dead — re-spawn
             try:
-                logger.info("Recovering bot %s (status: %s, old PID %s)", bot_id, bot_info.get("status"), pid)
-                set_bot_status(bot_id, "stopped")
-                self.start_bot(bot_id)
-                recovered += 1
-                log_activity(
-                    "info", "bot_factory",
-                    f"Bot '{bot_info.get('name', bot_id)}' auto-recovered after restart",
-                    {"bot_id": bot_id},
-                )
-            except Exception as e:
-                logger.error("Failed to recover bot %s: %s", bot_id, e)
-                set_bot_status(bot_id, "error", error_message=f"Recovery failed: {e}")
-                cleaned += 1
+                with bot_transition_lock(bot_id):
+                    current = get_bot_status(bot_id) or {}
+                    if any(current.get(key) != bot_info.get(key) for key in ("pid", "run_id", "status", "error_message")):
+                        continue  # another worker or the operator already handled it
+                    if pid and _is_pid_alive(pid):
+                        self._awaiting_exit[bot_id] = (int(pid), current.get("run_id"))
+                        continue
+                    if self._restart_bot(bot_id, pid):
+                        recovered += 1
+                    else:
+                        cleaned += 1
+            except ValueError as exc:
+                logger.warning("Bot %s recovery deferred: %s", bot_id, exc)
 
         # Close OPEN trades whose bot we did not bring back. After
         # recovery, `self._processes` has every bot we expect to be live.
@@ -1065,7 +1156,7 @@ class BotManager:
             with get_db() as conn:
                 alive_rows = conn.execute(
                     """SELECT bot_id, pid FROM bot_status
-                        WHERE status = 'running' AND pid IS NOT NULL"""
+                        WHERE status IN ('running', 'paused') AND pid IS NOT NULL"""
                 ).fetchall()
             still_alive = {
                 r["bot_id"] for r in alive_rows
@@ -1099,28 +1190,11 @@ class BotManager:
         Kills processes but does NOT update DB status — so that
         recover_bots() on next startup sees them as needing restart.
         """
-        running = get_running_bots()
-        for bot_info in running:
-            bot_id = bot_info["bot_id"]
-            pid = bot_info.get("pid")
-            if pid and _is_pid_alive(pid):
-                try:
-                    p = psutil.Process(pid)
-                    # LIFE-8: give the bot a chance to drain gracefully. The
-                    # runner handles SIGBREAK (Windows) / SIGTERM (POSIX) by
-                    # setting its _shutdown flag; fall back to a hard kill.
-                    try:
-                        if os.name == "nt":
-                            import signal as _signal
-                            os.kill(pid, _signal.CTRL_BREAK_EVENT)
-                        else:
-                            p.terminate()
-                        p.wait(timeout=3.0)
-                    except (psutil.TimeoutExpired, ProcessLookupError, OSError):
-                        try:
-                            p.kill()
-                        except (psutil.NoSuchProcess, psutil.AccessDenied):
-                            pass
-                except (psutil.NoSuchProcess, psutil.AccessDenied):
-                    pass
-            self._processes.pop(bot_id, None)
+        for status in get_running_bots(include_paused=True):
+            bot_id = status["bot_id"]
+            try:
+                with bot_transition_lock(bot_id):
+                    _stop_runner(bot_id, status, timeout=3.0, owned=True, graceful=True)
+                    self._processes.pop(bot_id, None)
+            except ValueError as exc:
+                logger.warning("Leaving bot %s unchanged during shutdown: %s", bot_id, exc)

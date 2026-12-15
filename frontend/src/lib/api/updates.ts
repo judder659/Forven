@@ -34,12 +34,17 @@ export interface UpdateStatus {
 	/** True when FORVEN_UPDATE_CHANNEL decides the channel. */
 	channel_locked: boolean;
 	current_version: string;
+	/** The version reported by the running Python package, including untagged builds. */
+	package_version?: string;
+	cached?: boolean;
+	fetch_failed?: boolean;
 	/** Commits this install sits past its release (latest channel). */
 	commits_past_release?: number;
 	current_branch?: string;
 	target_branch?: string;
 	target_remote?: string;
 	on_target_branch?: boolean;
+	install_id?: string;
 	current_sha?: string;
 	current_sha_short?: string;
 	target_sha?: string | null;
@@ -77,9 +82,10 @@ export interface ApplyUpdateResult {
 	reason?: string;
 	from_version?: string;
 	to_version?: string | null;
+	from_sha?: string;
+	to_sha?: string;
 	from_sha_short?: string;
 	to_sha_short?: string;
-	pull_output?: string;
 }
 
 /**
@@ -89,17 +95,29 @@ export interface ApplyUpdateResult {
  */
 export function getUpdateStatus(fetchRemote = true): Promise<UpdateStatus> {
 	return fetchApi<UpdateStatus>(`/api/system/update/check?fetch=${fetchRemote ? 'true' : 'false'}`, {
+		cache: 'no-store',
 		timeoutMs: 90_000,
 	});
+}
+
+export interface UpdateReview {
+	install_id: string;
+	current_sha: string;
+	target_sha: string;
+	target_version: string | null;
+	channel: UpdateChannel;
+	target_remote: string;
+	target_branch: string;
 }
 
 /**
  * Fast-forward to the channel's target; restarts the backend if code changed.
  * `fetchRemote = false` installs what the last check downloaded.
  */
-export function applyUpdate(fetchRemote = true): Promise<ApplyUpdateResult> {
+export function applyUpdate(fetchRemote = true, expected?: UpdateReview): Promise<ApplyUpdateResult> {
 	return fetchApi<ApplyUpdateResult>(`/api/system/update/apply?fetch=${fetchRemote ? 'true' : 'false'}`, {
 		method: 'POST',
+		body: JSON.stringify(expected),
 		timeoutMs: 90_000,
 	});
 }
@@ -109,4 +127,16 @@ export function setUpdateChannel(channel: UpdateChannel): Promise<{ channel: Upd
 		method: 'POST',
 		body: JSON.stringify({ channel }),
 	});
+}
+
+export interface UpdateRuntime {
+	boot_id: string;
+	install_id: string;
+	boot_sha: string | null;
+	version: string | null;
+}
+
+/** This worker's startup identity, independent of the current checkout HEAD. */
+export function getUpdateRuntime(): Promise<UpdateRuntime> {
+	return fetchApi<UpdateRuntime>('/api/system/update/runtime', { cache: 'no-store', timeoutMs: 8000 });
 }

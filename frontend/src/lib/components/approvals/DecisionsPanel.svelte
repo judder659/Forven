@@ -3,7 +3,8 @@
 	// the decision buttons inline. Replaces the old Approvals page. Agents ask
 	// for things here (demote a live strategy, update a skill);
 	// paper strategies never appear, the paper pool's rules retire those.
-	import { createEventDispatcher, onMount } from 'svelte';
+	import { createEventDispatcher, onMount, tick } from 'svelte';
+	import { createRealtimeRefresh } from '$lib/utils/realtime';
 	import { approveApproval, denyApproval, getApprovals, type ApprovalRecord } from '$lib/api/forven';
 	import GoLiveApprovalDialog from './GoLiveApprovalDialog.svelte';
 	import DenyReasonPicker from './DenyReasonPicker.svelte';
@@ -14,6 +15,7 @@
 
 	/** Approval to open and scroll to, e.g. from a notification link. */
 	export let focusId: number | null = null;
+	export let showEmpty = false;
 
 	const dispatch = createEventDispatcher<{ count: number }>();
 
@@ -27,24 +29,79 @@
 	let goLive: ApprovalRecord | null = null;
 	let goLiveError: string | null = null;
 
+	let loadError: string | null = null;
+	let revision = 0;
+	let loading = false;
+	let checkedAt = Date.now();
+
+	function expired(a: ApprovalRecord, now: number) {
+		return Boolean(a.expires_at) && !(Date.parse(a.expires_at ?? '') > now);
+	}
+
+	function current(a: ApprovalRecord, rows = approvals) {
+		return rows.some((row) =>
+			row.id === a.id && row.status === 'pending_approval' && row.updated_at === a.updated_at
+			&& row.approval_type === a.approval_type && row.requested_status === a.requested_status
+			&& row.target_id === a.target_id && row.expires_at === a.expires_at && !expired(row, Date.now())
+		);
+	}
+
 	export async function refresh(): Promise<void> {
+		const request = ++revision;
+		loading = true;
 		try {
-			approvals = await getApprovals({ status: 'pending_approval', limit: 100 });
-			error = null;
+			// A deep link may land on an older request outside the first page.
+			const rows = new Map<number, ApprovalRecord>();
+			for (let offset = 0; ; offset += 100) {
+				const page = await getApprovals({ status: 'pending_approval', limit: 100, ...(offset ? { offset } : {}) });
+				if (request !== revision) return;
+				const before = rows.size;
+				for (const row of page) rows.set(row.id, row);
+				if (page.length < 100) break;
+				if (rows.size === before) throw new Error('Pending requests changed during loading. Refresh decisions.');
+			}
+			approvals = Array.from(rows.values());
+			checkedAt = Date.now();
+			loadError = null;
+			dispatch('count', approvals.filter((row) => !expired(row, checkedAt)).length);
 		} catch (e) {
-			error = e instanceof Error ? e.message : 'Could not load decisions.';
+			if (request !== revision) return;
+			loadError = e instanceof Error ? e.message : 'Could not load decisions.';
 		} finally {
-			loaded = true;
-			dispatch('count', approvals.length);
+			if (request === revision) {
+				if (busyId === null && goLive && (loadError || !current(goLive))) {
+					goLive = null;
+					error = 'This request changed or could not be verified. Review the updated list before confirming.';
+				}
+				if (denyPickerId !== null && (loadError || !approvals.some((row) => row.id === denyPickerId && !expired(row, checkedAt)))) {
+					denyPickerId = null;
+				}
+				loading = false;
+				loaded = true;
+			}
 		}
 	}
 
-	onMount(async () => {
-		await refresh();
-		if (focusId !== null && approvals.some((a) => a.id === focusId)) {
-			open = new Set([focusId]);
-			document.getElementById(`decision-${focusId}`)?.scrollIntoView({ block: 'center' });
+	let focused: number | null = null;
+	$: if (loaded && !loadError && focusId !== focused) {
+		focused = focusId;
+		if (focusId !== null) {
+			if (approvals.some((a) => a.id === focusId)) open = new Set([focusId]);
+			void tick().then(() => {
+				const element = document.getElementById(`decision-${focusId}`) ?? document.getElementById('decisions');
+				element?.scrollIntoView?.({ block: 'center' });
+			});
 		}
+	}
+
+	onMount(() => {
+		void refresh();
+		const updates = createRealtimeRefresh(refresh, {
+			seeded: true, fallbackMs: 45_000, pollWhenWsOfflineOnly: false,
+			wsEvents: ['approval_created', 'approval_resolved'],
+		});
+		updates.start();
+		return () => { revision++; updates.stop(); };
 	});
 
 	function isDethrone(a: ApprovalRecord): boolean {
@@ -58,6 +115,7 @@
 	}
 
 	function approveLabel(a: ApprovalRecord): string {
+		if (a.approval_type === 'strategy_live_graduation_recommendation') return 'Record agreement';
 		if (isDethrone(a)) return `Move to ${stageLabel(a.requested_status).toLowerCase()}`;
 		if (needsGoLive(a)) return 'Go live…';
 		return 'Approve';
@@ -69,6 +127,9 @@
 
 	function headline(a: ApprovalRecord): string {
 		const target = a.target_id ? ` · ${a.target_id}` : '';
+		if (a.approval_type === 'strategy_live_graduation_recommendation') {
+			return 'Probation recommendation only' + target;
+		}
 		const to = a.requested_status && a.target_type === 'strategy' ? ` → ${stageLabel(a.requested_status).toLowerCase()}` : '';
 		return `${friendlyTitle(a.approval_type)}${target}${to}`;
 	}
@@ -86,20 +147,35 @@
 		reason?: string,
 		extra: Record<string, unknown> = {},
 	): Promise<boolean> {
+		if (busyId !== null || loadError) return false;
+		if (!current(a)) {
+			goLive = null;
+			error = 'This request changed or expired. Review the updated list before confirming.';
+			await refresh();
+			return false;
+		}
 		busyId = a.id;
 		error = null;
 		message = null;
 		try {
 			const body = { actor: 'operator', reason: reason || `Operator ${action === 'approve' ? 'approved' : 'denied'} from Needs you`, ...extra };
-			if (action === 'approve') await approveApproval(a.id, body);
-			else await denyApproval(a.id, body);
-			message = `${friendlyTitle(a.approval_type)}${a.target_id ? ` for ${a.target_id}` : ''}: ${action === 'approve' ? approveLabel(a).replace('…', '').toLowerCase() : denyLabel(a).toLowerCase()}.`;
+			const result = action === 'approve' ? await approveApproval(a.id, body) : await denyApproval(a.id, body);
+			if (result.ok === false || (result.approval_id != null && result.approval_id !== a.id)) {
+				throw new Error('The server did not confirm this decision. Review the updated list before retrying.');
+			}
+			message = a.approval_type === 'strategy_live_graduation_recommendation' && action === 'approve'
+				? 'Agreement recorded. Trading permissions and position limits are unchanged.'
+				: `${friendlyTitle(a.approval_type)}${a.target_id ? ` for ${a.target_id}` : ''}: ${action === 'approve' ? approveLabel(a).replace('…', '').toLowerCase() : denyLabel(a).toLowerCase()}.`;
 			await refresh();
 			return true;
 		} catch (e) {
 			const text = e instanceof Error ? e.message : `Could not ${action} #${a.id}.`;
-			if (goLive) goLiveError = text;
-			else error = text;
+			await refresh();
+			if (goLive && !loadError && current(goLive)) goLiveError = text;
+			else {
+				goLive = null;
+				error = text;
+			}
 			return false;
 		} finally {
 			busyId = null;
@@ -131,7 +207,9 @@
 	}
 </script>
 
-{#if loaded && (approvals.length > 0 || error || message)}
+{#if !loaded && (showEmpty || focusId !== null)}
+	<p class="m-0 text-[13px] text-sc-ink2" role="status">Checking pending decisions…</p>
+{:else if loaded && (approvals.length > 0 || loadError || error || message || showEmpty || focusId !== null)}
 	<article id="decisions" class="overflow-hidden rounded-md border border-[#e7b24a]/40 bg-sc-panel" data-testid="decisions-panel">
 		<header class="flex flex-wrap items-center justify-between gap-2 border-b border-sc-line px-3.5 py-2.5">
 			<h2 class="flex items-center gap-2 text-[13px] font-semibold text-sc-ink">
@@ -140,28 +218,35 @@
 					<span class="rounded-full bg-[#e7b24a]/15 px-1.5 font-plex-mono text-[11px] font-medium text-[#e7b24a]">{approvals.length}</span>
 				{/if}
 			</h2>
-			<span class="text-[11px] text-sc-ink3">Requests from agents that only you can answer</span>
+			<button type="button" class="text-[12px] text-sc-ink2 hover:underline disabled:opacity-50" disabled={loading || busyId !== null} on:click={() => void refresh()} data-testid="decisions-refresh">
+				{loading ? 'Checking…' : loadError ? 'Retry decisions' : 'Refresh decisions'}
+			</button>
 		</header>
+		{#if loadError}
+			<p class="m-0 border-b border-sc-line px-3.5 py-2 text-[12px] text-[#f2956f]" role="alert">Decisions unavailable. {loadError} Retry before taking action.</p>
+		{:else if focusId !== null && !message && !approvals.some((a) => a.id === focusId)}
+			<p class="m-0 border-b border-sc-line px-3.5 py-2 text-[12px] text-sc-ink2" role="status">Request #{focusId} is no longer pending or could not be found.</p>
+		{/if}
 		{#if error}
-			<p class="m-0 border-b border-sc-line px-3.5 py-2 text-[12px] text-[#f2956f]" data-testid="decisions-error">{error}</p>
+			<p role="alert" class="m-0 border-b border-sc-line px-3.5 py-2 text-[12px] text-[#f2956f]" data-testid="decisions-error">{error}</p>
 		{/if}
 		{#if message}
 			<p class="m-0 border-b border-sc-line px-3.5 py-2 text-[12px] text-sc-ink2" data-testid="decisions-message">{message}</p>
 		{/if}
-		{#if approvals.length === 0}
-			<p class="m-0 px-3.5 py-3 text-[12px] text-sc-ink3">Nothing else is waiting.</p>
-		{:else}
+		{#if approvals.length === 0 && !loadError}
+			<p class="m-0 px-3.5 py-3 text-[12px] text-sc-ink3">No pending decisions. New requests from agents will appear here.</p>
+		{:else if approvals.length > 0}
 			<ul class="m-0 list-none divide-y divide-sc-line p-0">
 				{#each approvals as a (a.id)}
 					<li id="decision-{a.id}" class="px-3.5 py-2.5" data-testid="decision-item">
 						<div class="flex flex-wrap items-start justify-between gap-x-3 gap-y-1.5">
-							<div class="min-w-0 flex-1">
+							<div class="min-w-0 flex-auto break-words sm:flex-1">
 								<span class="block text-[12.5px] font-medium text-sc-ink">{headline(a)}</span>
 								{#if a.reason}
 									<p class="m-0 mt-0.5 line-clamp-2 text-[11.5px] text-sc-ink2" title={a.reason}>{a.reason}</p>
 								{/if}
 								<span class="block text-[11px] text-sc-ink3">
-									{a.actor ? `Asked by ${a.actor}` : 'Asked'} {ago(a.created_at, Date.now())}{a.expires_at ? ` · expires ${new Date(a.expires_at).toLocaleDateString()}` : ''}
+									{a.actor ? `Asked by ${a.actor}` : 'Asked'} {ago(a.created_at, Date.now())}{a.expires_at ? expired(a, checkedAt) ? ' · deadline passed or invalid' : ` · expires ${new Date(a.expires_at).toLocaleString()}` : ''}
 								</span>
 							</div>
 							<div class="flex flex-wrap gap-1.5">
@@ -174,14 +259,14 @@
 								<button
 									type="button"
 									class="rounded border border-[#7fb2ff]/45 px-2 py-0.5 text-[11px] text-[#a9cbff] hover:border-[#7fb2ff] hover:bg-[#7fb2ff]/10 disabled:opacity-50"
-									disabled={busyId !== null}
+									disabled={busyId !== null || Boolean(loadError) || expired(a, checkedAt)}
 									data-testid="decision-approve"
 									on:click={() => onApprove(a)}
 								>{busyId === a.id ? 'Working…' : approveLabel(a)}</button>
 								<button
 									type="button"
 									class="rounded border border-sc-line2 px-2 py-0.5 text-[11px] text-sc-ink2 hover:border-sc-ink hover:text-sc-ink disabled:opacity-50"
-									disabled={busyId !== null}
+									disabled={busyId !== null || Boolean(loadError) || expired(a, checkedAt)}
 									data-testid="decision-deny"
 									on:click={() => onDeny(a)}
 								>{denyLabel(a)}</button>

@@ -18,9 +18,9 @@ export interface DeskRow {
 	fleet: LiveFleetStrategy | null;
 	state: LiveStrategyState;
 	legs: Leg[];
-	legMath: LegMath[];
+	legMath: (LegMath | null)[];
 	mark: number | null;
-	openPnl: number;
+	openPnl: number | null;
 	stats: TradeStats;
 	/** Everything since inception: realized plus open, the return, the paper book and the curve. */
 	perf: StrategyPerformance;
@@ -101,9 +101,11 @@ export function buildRows(input: {
 				? livePrice(input.prices, leg.symbol) ?? leg.serverMark
 				: mark,
 		);
-		const maths = legMarks.every((legMark) => legMark !== null)
-			? legs.map((leg, index) => legMath(leg, legMarks[index] as number, leverage, session.timeframe, input.now))
-			: [];
+		const maths = legs.map((leg, index) => {
+			const quote = legMarks[index];
+			return quote === null || quote <= 0 || leg.entryUnconfirmed ? null
+				: legMath(leg, quote, leverage, session.timeframe, input.now);
+		});
 		const stats = input.stats.get(sid) ?? empty;
 		let state: LiveStrategyState = fleet?.state ?? (session.status === 'blocked' ? 'blocked' : 'watching');
 		// The session is fresher than the scorecard for positions.
@@ -132,7 +134,7 @@ export function buildRows(input: {
 			legs,
 			legMath: maths,
 			mark,
-			openPnl: maths.reduce((sum, math) => sum + math.pnl, 0),
+			openPnl: maths.every(math => math !== null) ? maths.reduce((sum, math) => sum + math.pnl, 0) : null,
 			stats,
 			perf,
 			expectation: expectation({

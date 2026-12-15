@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
+from unittest.mock import Mock
 
 from forven import self_update
 
@@ -10,6 +11,9 @@ _SPEC = importlib.util.spec_from_file_location(
 )
 release = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(release)
+
+_NOTES = Path(__file__).resolve().parents[1] / "docs" / "release-notes"
+_ANNOUNCEMENT = (_NOTES / "announcements" / "v1.0.0.md").read_text(encoding="utf-8").strip()
 
 
 def test_next_version_bumps_minor_weekly_and_patch_for_hotfixes():
@@ -178,3 +182,183 @@ def test_release_fails_when_merged_work_is_held_back_by_a_red_check(monkeypatch,
 def test_release_with_nothing_merged_or_a_dry_run_still_succeeds(monkeypatch):
     assert _main_with_no_green_commit(monkeypatch, 0, []) == 0
     assert _main_with_no_green_commit(monkeypatch, 22, ["--dry-run"]) == 0
+
+
+def test_major_requires_explicit_preview_and_full_candidate(monkeypatch):
+    import pytest
+
+    monkeypatch.setattr(release, "git", lambda *args: pytest.fail("unexpected git operation"))
+    for flags in (["--kind", "major"], ["--kind", "major", "--dry-run"],
+                  ["--candidate", "a" * 40], ["--kind", "major", "--candidate", "a" * 40],
+                  ["--kind", "major", "--candidate", "main", "--dry-run"],
+                  ["--kind", "major", "--candidate", "a" * 40, "--dry-run", "--urgent"]):
+        with pytest.raises(SystemExit) as err:
+            release.main(flags)
+        assert err.value.code == 2
+
+
+def test_major_preview_requires_current_evidence_and_never_publishes(monkeypatch, capsys):
+    import pytest
+
+    sha = "a" * 40
+    previous = "b" * 40
+    notes = "New:\n- History\nFixes:\n- Drafts\nSafety:\n- Permissions"
+    reads = {("rev-parse", "HEAD"): sha, ("tag", "--list", "v*"): "v0.6.0",
+             ("rev-parse", "v0.6.0^{commit}"): previous,
+             ("show", f"{sha}:docs/release-notes/v1.0.0.md"): notes,
+             ("show", f"{sha}:docs/release-notes/announcements/v1.0.0.md"): _ANNOUNCEMENT,
+             ("show", f"{sha}:pyproject.toml"): '[project]\nversion="1.0.0"',
+             ("show", f"{sha}:forven/__init__.py"): '__version__ = "1.0.0"',
+             ("show", f"{sha}:frontend/package.json"): '{"version":"1.0.0"}',
+             ("show", f"{sha}:frontend/package-lock.json"): '{"version":"1.0.0","packages":{"":{"version":"1.0.0"}}}'}
+    monkeypatch.setattr(release, "git", lambda *args: reads[args])
+    monkeypatch.setattr(release, "is_ancestor", lambda x, y: (x, y) == (previous, sha))
+    monkeypatch.setattr(release, "post_discord", lambda *args: pytest.fail("attempted announcement"))
+    monkeypatch.setattr(release, "ai_notes", lambda *args: pytest.fail("attempted AI call"))
+    monkeypatch.setattr(release, "github", lambda path: pytest.fail("offline preview called GitHub"))
+    monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    flags = ["--kind", "major", "--dry-run", "--candidate", sha]
+    assert release.main(flags) == 1
+    preview = capsys.readouterr().out
+    assert "Forven 1.0.0" in preview and sha in preview and "HOLD" in preview
+    assert "Discord preview" in preview and "🚀 Forven 1.0.0" in preview
+    assert "Happy researching, testing and building! 🚀" in preview
+    assert release.main([*flags[:-1], previous]) == 1
+
+    monkeypatch.setenv("GITHUB_TOKEN", "fixture")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "example/fixture")
+    good = {"head_sha": sha, "head_branch": "main", "status": "completed", "conclusion": "success"}
+    ci = {**good, "event": "push"}
+    windows = {**good, "event": "schedule"}
+    responses = {"/commits/main": {"sha": sha},
+                 f"/actions/workflows/ci.yml/runs?branch=main&head_sha={sha}&event=push&per_page=1":
+                     {"workflow_runs": [ci]},
+                 f"/actions/workflows/windows-full.yml/runs?branch=main&head_sha={sha}&per_page=1":
+                     {"workflow_runs": [windows]}}
+    monkeypatch.setattr(release, "github", lambda path: responses[path])
+    assert release.main(flags) == 0
+    for run in (ci, windows):
+        for field, invalid in (("head_sha", previous), ("head_branch", "other"), ("status", "in_progress"),
+                               ("conclusion", "failure"), ("event", "pull_request")):
+            with monkeypatch.context() as ctx:
+                ctx.setitem(run, field, invalid)
+                assert release.main(flags) == 1
+    publish = Mock(return_value=0)
+    monkeypatch.setattr(release, "_publish", publish)
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "workflow_dispatch")
+    monkeypatch.setenv("GITHUB_REF", "refs/heads/main")
+    monkeypatch.setenv("GITHUB_SHA", sha)
+    confirmed = ["--kind", "major", "--candidate", sha, "--approve-major", f"v1.0.0@{sha}"]
+    for field, wrong in (("GITHUB_EVENT_NAME", "schedule"), ("GITHUB_REF", "refs/heads/review"),
+                         ("GITHUB_SHA", previous)):
+        with monkeypatch.context() as ctx:
+            ctx.setenv(field, wrong)
+            assert release.main(confirmed) == 1
+    assert release.main([*confirmed[:-1], f"v1.0.0@{previous}"]) == 1
+    assert release.main([*confirmed[:-1], f"v0.8.0@{sha}"]) == 1
+    with pytest.raises(SystemExit):
+        release.main([*confirmed, "--dry-run"])
+    with monkeypatch.context() as ctx:
+        ctx.setitem(windows, "conclusion", "failure")
+        assert release.main(confirmed) == 1
+    with monkeypatch.context() as ctx:
+        ctx.setitem(reads, ("show", f"{sha}:frontend/package.json"), '{"version":"1.0.0-dev.1"}')
+        assert release.main(confirmed) == 1
+    reads[("fetch", "--quiet", "--tags", "origin", "main")] = ""
+    with monkeypatch.context() as ctx:
+        branches = iter([sha, previous])
+        ctx.setattr(release, "github", lambda path: {"sha": next(branches)} if path == "/commits/main" else responses[path])
+        assert release.main(confirmed) == 1
+    announcement_key = ("show", f"{sha}:docs/release-notes/announcements/v1.0.0.md")
+    # Reject incomplete or oversized copy before a release can create a tag.
+    for invalid in ("", _ANNOUNCEMENT.replace("1.0.0", "2.0.0"),
+                    _ANNOUNCEMENT.replace("UPGRADE.md", "missing.md"),
+                    _ANNOUNCEMENT + "🚀" * 100):
+        with monkeypatch.context() as ctx:
+            ctx.setitem(reads, announcement_key, invalid)
+            ctx.setattr(release, "github", lambda *a, **kw: pytest.fail("invalid announcement reached GitHub"))
+            assert release.main(confirmed) == 1
+    with monkeypatch.context() as ctx:
+        def missing_announcement(*args: str) -> str:
+            if args == announcement_key:
+                raise release.subprocess.CalledProcessError(128, "git show")
+            return reads[args]
+
+        ctx.setattr(release, "git", missing_announcement)
+        assert release.main(confirmed) == 1
+    publish.assert_not_called()
+    assert release.main(confirmed) == 0
+    publish.assert_called_once_with(sha, "1.0.0", release.parse_notes_file(notes), False, announcement=_ANNOUNCEMENT)
+    responses["/commits/main"]["sha"] = previous
+    assert release.main(flags) == 1
+    reads[("show", f"{sha}:docs/release-notes/v1.0.0.md")] = "New:\n- partial"
+    monkeypatch.setattr(release, "github", lambda path: pytest.fail("invalid notes reached GitHub"))
+    assert release.main(flags) == 1
+
+def test_automatic_release_cannot_cross_major_boundary(monkeypatch, capsys) -> None:
+    import pytest
+
+    monkeypatch.setattr(release, "git", lambda *args: "")
+    monkeypatch.setattr(release, "last_release", lambda: ("v0.7.0", (0, 7, 0)))
+    monkeypatch.setattr(release, "pick_commit", lambda *args: "older-green")
+    monkeypatch.setattr(release, "_publish", lambda *args: pytest.fail("unexpected publication"))
+    monkeypatch.setattr(release, "merged_prs", lambda *args: pytest.fail("unexpected notes generation"))
+    for kind in ("weekly", "hotfix"):
+        for different in ("origin/main", "older-green"):
+            monkeypatch.setattr(release, "_declared_version",
+                                lambda ref: "1.0.0" if ref == different else "0.7.0")
+            assert release.main(["--kind", kind]) == 1
+            assert "HOLD" in capsys.readouterr().out
+
+
+def test_major_announcement_routes_old_installations_to_maintenance() -> None:
+    body = release.release_markdown("1.0.0", {}, False)
+    assert "v1.0.0/docs/UPGRADE.md" in body
+    payload = release.discord_payload("1.0.0", {}, False, "https://example.invalid")
+    assert "upgrade guide" in payload["embeds"][0]["footer"]["text"]
+    assert "pill" not in body
+    assert "pill" in release.release_markdown("1.1.0", {}, False)
+
+
+def test_milestone_publisher_keeps_the_whole_announcement_and_detailed_update_notes(monkeypatch) -> None:
+    notes = release.parse_notes_file((_NOTES / "v1.0.0.md").read_text(encoding="utf-8"))
+    url = "https://example.invalid/release"
+    git = Mock()
+    github = Mock(return_value={"html_url": url})
+    send = Mock()
+    monkeypatch.setattr(release, "git", git)
+    monkeypatch.setattr(release, "github", github)
+    monkeypatch.setattr(release, "post_discord", send)
+    monkeypatch.setenv("DISCORD_RELEASE_WEBHOOK", "https://example.invalid/webhook")
+
+    assert release._publish("a" * 40, "1.0.0", notes, False, announcement=_ANNOUNCEMENT) == 0
+
+    # In-app updates still parse the detailed, structured tag.
+    tag = git.call_args_list[0].args[-1]
+    assert tag == release.tag_message("1.0.0", notes, False)
+    assert [s["title"] for s in self_update.parse_release_notes(tag)["sections"]] == list(release.SECTIONS)
+    body = github.call_args.kwargs["body"]["body"]
+    assert _ANNOUNCEMENT.partition("\n")[2].strip() in body
+    assert body.index("Before upgrading") < body.index("Our biggest release yet.") < body.index("<details>")
+    assert all(item in body for items in notes.values() for item in items)
+    send.assert_called_once()
+    webhook, payload = send.call_args.args
+    assert webhook == "https://example.invalid/webhook"
+    assert payload["allowed_mentions"] == {"parse": []}
+    embed, = payload["embeds"]
+    assert embed["title"] == "🚀 Forven 1.0.0" and embed["url"] == url
+    text = embed["description"]
+    assert text.startswith("**Our biggest release yet.**")
+    assert "**⚠️ Important Upgrade Information**" in text
+    assert "v1.0.0/docs/UPGRADE.md" in text and "Paper trading remains the default" in text
+    assert text.endswith("Happy researching, testing and building! 🚀")
+    assert "and more in the full notes" not in text
+    assert len(text.encode("utf-16-le")) // 2 <= 4096
+    assert len((embed["title"] + text + embed["footer"]["text"]).encode("utf-16-le")) // 2 <= 6000
+    for line in _ANNOUNCEMENT.splitlines()[1:]:
+        if line.startswith("- "):
+            assert f"• {line[2:]}" in text
+        elif line.startswith("#"):
+            assert f"**{line.lstrip('# ')}**" in text
+        else:
+            assert line in text

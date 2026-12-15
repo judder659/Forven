@@ -225,6 +225,102 @@ describe('/lab — the Forge', () => {
 		vi.clearAllMocks();
 	});
 
+	it('shows backtest performance next to realized results and sorts missing values last in both directions', async () => {
+		apiMocks.getForvenStrategiesQuery.mockImplementation(async ({ status }: { status: string }) =>
+			status === 'paper' ? [
+				strategyRow('S3', status, { metrics: {}, has_backtest_results: false }),
+				strategyRow('S2', status, { metrics: { total_return_pct: -0.023, win_rate: 0.38, total_trades: 42, max_drawdown_pct: 0.064, sharpe_ratio: -0.63, profit_factor: 0.86 } }),
+				strategyRow('S1', status, { metrics: { total_return_pct: 0.135, win_rate: 0.57, total_trades: 119, max_drawdown_pct: 0.105, sharpe_ratio: 1.68, profit_factor: 1.92 } }),
+			] : []);
+		app = mount(LabPage, { target });
+		await flush();
+		const cell = (id: string, field: string) => target.querySelector(
+			`[data-strategy-id="${id}"] [data-performance="${field}"]`,
+		)?.textContent?.trim();
+		expect(target.querySelector('thead')?.textContent).toContain('Realized P&L');
+		expect(cell('S1', 'return')).toBe('13.5%');
+		expect(cell('S1', 'sharpe')).toBe('1.68');
+		expect(cell('S1', 'drawdown')).toBe('10.5%');
+		expect(cell('S1', 'win_rate')).toBe('57%');
+		expect(cell('S1', 'trades')).toBe('119');
+		expect(cell('S1', 'profit_factor')).toBe('1.92');
+		expect(cell('S2', 'return')).toBe('−2.3%');
+		expect(cell('S3', 'return')).toBe('—');
+		const ids = () => Array.from(target.querySelectorAll('tbody tr[data-strategy-id]'), el => el.getAttribute('data-strategy-id'));
+		const sort = target.querySelector<HTMLButtonElement>('th [data-sort="return"]')!;
+		sort.click();
+		await flush();
+		expect(ids()).toEqual(['S1', 'S2', 'S3']);
+		sort.click();
+		await flush();
+		expect(ids()).toEqual(['S2', 'S1', 'S3']);
+		const more = Array.from(target.querySelectorAll('button')).find(el => el.textContent?.trim() === 'More metrics')!;
+		more.click();
+		await flush();
+		expect(target.querySelector('thead')?.textContent).toContain('CAGR');
+		expect(cell('S1', 'return')).toBe('13.5%');
+		expect(ids()).toEqual(['S2', 'S1', 'S3']);
+	});
+
+	it('compares compounding and trade pace over the measured period, separately from totals', async () => {
+		apiMocks.getForvenStrategiesQuery.mockImplementation(async ({ status }: { status: string }) =>
+			status === 'paper' ? [
+				strategyRow('LONG', status, { metrics: { total_return_pct: 0.21, total_trades: 48, backtest_months: 24, start_date: '2024-01-01', end_date: '2025-12-31' } }),
+				strategyRow('FAST', status, { metrics: { total_return_pct: 0.12, total_trades: 36, backtest_months: 12, start_date: '2025-01-01', end_date: '2025-12-31' } }),
+				strategyRow('BRIEF', status, { metrics: { total_return_pct: 0.44, total_trades: 3, backtest_months: 0.8, annualized_return_pct: 201 } }),
+			] : []);
+		app = mount(LabPage, { target });
+		await flush();
+		const cell = (id: string, field: string) => target.querySelector(
+			`[data-strategy-id="${id}"] [data-performance="${field}"]`,
+		)?.textContent?.trim();
+		expect(cell('LONG', 'cagr')).toBe('10.0%');
+		expect(cell('LONG', 'return')).toBe('21.0%');
+		expect(cell('LONG', 'trades_per_month')).toBe('2.0');
+		expect(cell('LONG', 'trades')).toBe('48');
+		expect(cell('LONG', 'months')).toContain('24.0 mo');
+		expect(cell('LONG', 'months')).toContain('2024-01-01');
+		expect(cell('LONG', 'months')).toContain('2025-12-31');
+		expect(cell('BRIEF', 'cagr')).toBe('—');
+		expect(cell('BRIEF', 'trades_per_month')).toBe('—');
+		expect(cell('BRIEF', 'months')).toContain('Short');
+		const ids = () => Array.from(target.querySelectorAll('tbody tr[data-strategy-id]'), el => el.getAttribute('data-strategy-id'));
+		for (const field of ['cagr', 'trades_per_month']) {
+			const sort = target.querySelector<HTMLButtonElement>(`th [data-sort="${field}"]`)!;
+			sort.click();
+			await flush();
+			expect(ids()).toEqual(['FAST', 'LONG', 'BRIEF']);
+			sort.click();
+			await flush();
+			expect(ids()).toEqual(['LONG', 'FAST', 'BRIEF']);
+		}
+	});
+
+	it('compares only the same UTC calendar dates and clears the filter without losing the sort', async () => {
+		apiMocks.getForvenStrategiesQuery.mockImplementation(async ({ status }: { status: string }) =>
+			status === 'paper' ? [
+				strategyRow('FIRST', status, { metrics: { total_return_pct: 0.2, total_trades: 45, start_date: '2024-01-01', end_date: '2024-12-31' } }),
+				strategyRow('SECOND', status, { metrics: { total_return_pct: 0.1, total_trades: 50, start_date: '2024-01-01', end_date: '2024-12-31' } }),
+				strategyRow('OTHER', status, { metrics: { total_return_pct: 0.3, total_trades: 90, start_date: '2025-01-01', end_date: '2025-12-31' } }),
+				strategyRow('UNKNOWN', status, { metrics: { total_return_pct: 0.4, total_trades: 40 } }),
+			] : []);
+		app = mount(LabPage, { target });
+		await flush();
+		const ids = () => Array.from(target.querySelectorAll('tbody tr[data-strategy-id]'), el => el.getAttribute('data-strategy-id'));
+		target.querySelector<HTMLButtonElement>('[data-sort="cagr"]')!.click();
+		await flush();
+		expect(ids()).toEqual(['OTHER', 'FIRST', 'SECOND', 'UNKNOWN']);
+		expect(target.querySelector('[data-strategy-id="UNKNOWN"] [data-compare-dates]')).toBeNull();
+		target.querySelector<HTMLButtonElement>('[data-strategy-id="FIRST"] [data-compare-dates]')!.click();
+		await flush();
+		expect(ids()).toEqual(['FIRST', 'SECOND']);
+		const clear = target.querySelector<HTMLButtonElement>('[aria-label="Clear backtest date filter"]')!;
+		expect(clear.textContent).toContain('2024-01-01 – 2024-12-31');
+		clear.click();
+		await flush();
+		expect(ids()).toEqual(['OTHER', 'FIRST', 'SECOND', 'UNKNOWN']);
+	});
+
 	it('shows the engine: now-working work and system health', async () => {
 		app = mount(LabPage, { target });
 		await flush();

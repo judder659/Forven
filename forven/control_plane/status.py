@@ -1,16 +1,19 @@
+import math
 import os
 import sqlite3
+from collections.abc import Callable
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import HTTPException
 
-from forven import api_core as core
+from forven import __version__, api_core as core
 from forven.config import get_execution_mode
-from forven.db import _now, get_db, kv_get, kv_read_scope, kv_set
+from forven.db import _now, get_db, kv_get, kv_read_scope
 from forven.circuit_breaker import hl_account_breaker, hl_price_breaker, hl_trade_breaker
 from forven.exchange.risk import get_risk_status, is_trading_allowed
+from forven.price_snapshot import finite_number, fresh_prices
 from forven.runtime_health import compute_runtime_code_fingerprint, normalize_daemon_state
 from forven.system_mode_policy import get_paused_manual_counts
 from forven.system_pause import get_system_pause_state
@@ -22,7 +25,7 @@ def root() -> dict[str, str]:
     """Root endpoint - returns service info."""
     return {
         "service": "Forven API",
-        "version": "1.0",
+        "version": __version__,
         "status": "running",
         "docs": "/docs",
     }
@@ -52,6 +55,33 @@ def _row_int(row: object, key: str) -> int:
         return int(value or 0)
     except (KeyError, IndexError, TypeError, ValueError):
         return 0
+
+
+def _failed_execution_lock(conn: sqlite3.Connection, now: datetime) -> dict[str, object] | None:
+    # A timed-out worker can outlive its scheduler await in a different process.
+    # The scheduler keeps its claim until exit. A fresh claim, however, still
+    # carries the previous result, so compare both timestamps at full precision.
+    row = conn.execute(
+        """
+        SELECT running_since, last_run_at, last_status
+        FROM scheduler_jobs
+        WHERE id = 'forven-scanner-hourly' AND running_since IS NOT NULL
+          AND last_status IN ('error', 'timeout')
+        """
+    ).fetchone()
+    if row is None:
+        return None
+    started = _parse_health_timestamp(row["running_since"])
+    reported = _parse_health_timestamp(row["last_run_at"])
+    if started is None or reported is None or not started <= reported <= now:
+        return None
+    # Public health probes must never include the raw exception or payload.
+    return {
+        "status": row["last_status"],
+        "running_since": started.isoformat(),
+        "reported_at": reported.isoformat(),
+        "held_seconds": int((now - started).total_seconds()),
+    }
 
 
 def _runtime_health_summary(connection: sqlite3.Connection | None = None) -> dict[str, object]:
@@ -122,6 +152,7 @@ def _runtime_health_summary(connection: sqlite3.Connection | None = None) -> dic
                   AND datetime(running_since) < datetime('now','-60 minutes')
                 """
             ).fetchone()
+            failed_lock = _failed_execution_lock(conn, now)
             schedule_rows = conn.execute(
                 """
                 SELECT id, next_run_at, running_since
@@ -134,7 +165,7 @@ def _runtime_health_summary(connection: sqlite3.Connection | None = None) -> dic
             ).fetchall()
     except Exception as exc:
         issues.append(f"runtime DB health check failed: {exc}")
-        queue_row = brain_row = job_row = None
+        queue_row = brain_row = job_row = failed_lock = None
         schedule_rows = []
 
     queue_details = {
@@ -156,6 +187,10 @@ def _runtime_health_summary(connection: sqlite3.Connection | None = None) -> dic
     details["long_running_scheduler_jobs"] = long_running_jobs
     if long_running_jobs:
         issues.append(f"long_running_scheduler_jobs={long_running_jobs}")
+
+    details["execution_scanner_lock_after_failure"] = failed_lock
+    if failed_lock:
+        issues.append(f"Execution scanner lock still held after {failed_lock['status']}")
 
     overdue_due_job_ids: list[str] = []
     overdue_cutoff = now - timedelta(minutes=5)
@@ -384,16 +419,38 @@ def _build_paper_trades_nav_indicator(open_trades: list[dict[str, Any]]) -> dict
     )
 
 
-def _build_approvals_nav_indicator(approvals: list[dict[str, Any]]) -> dict[str, object]:
-    if not approvals:
+def _approval_badge(count: int, item_ids: list[object]) -> dict[str, object]:
+    if not count:
         return _empty_nav_indicator()
     return _build_nav_indicator(
         "count",
         "warn",
-        str(len(approvals)),
-        f"{_pluralize(len(approvals), 'approval')} waiting",
-        count=len(approvals),
-        item_ids=[item.get("id") or item.get("approval_id") or item.get("strategy_id") for item in approvals],
+        str(count),
+        f"{_pluralize(count, 'approval')} waiting",
+        count=count,
+        item_ids=item_ids,
+    )
+
+
+def _pending_approval_badge(conn: sqlite3.Connection) -> dict[str, object]:
+    # Total and ids must come from one snapshot, independent of pagination.
+    # Use the same deadline semantics as the approval decision itself.
+    rows = conn.execute(
+        """SELECT id, COUNT(*) OVER () AS total FROM approvals
+           WHERE status = 'pending_approval'
+           AND (expires_at IS NULL OR expires_at = '' OR julianday(expires_at) > julianday('now'))
+           ORDER BY created_at DESC, id DESC LIMIT ?""",
+        (_NAV_ITEM_ID_LIMIT,),
+    ).fetchall()
+    return _approval_badge(rows[0]["total"] if rows else 0, [row["id"] for row in rows])
+
+
+def _build_approvals_nav_indicator(approvals: list[dict[str, Any]]) -> dict[str, object]:
+    if len(approvals) >= 100 or any(item.get("expires_at") for item in approvals):
+        with get_db() as conn:
+            return _pending_approval_badge(conn)
+    return _approval_badge(
+        len(approvals), [item.get("id") or item.get("approval_id") or item.get("strategy_id") for item in approvals],
     )
 
 
@@ -423,16 +480,10 @@ def _build_ops_nav_indicator(notification_summary: dict[str, Any]) -> dict[str, 
     )
 
 
-def _build_bot_factory_nav_indicator() -> dict[str, object]:
-    """Running Bot Factory bots. Own tiny query — the heartbeat doesn't
-    otherwise carry bot state."""
-    try:
-        with get_db() as conn:
-            rows = conn.execute(
-                "SELECT bot_id FROM bot_status WHERE LOWER(COALESCE(status, '')) = 'running'"
-            ).fetchall()
-    except Exception:
-        return _empty_nav_indicator()
+def _running_bot_badge(conn: sqlite3.Connection) -> dict[str, object]:
+    rows = conn.execute(
+        "SELECT bot_id FROM bot_status WHERE LOWER(COALESCE(status, '')) = 'running'"
+    ).fetchall()
     if not rows:
         return _empty_nav_indicator()
     bot_ids = [str(r["bot_id"]) for r in rows]
@@ -444,6 +495,14 @@ def _build_bot_factory_nav_indicator() -> dict[str, object]:
         count=len(bot_ids),
         item_ids=bot_ids,
     )
+
+
+def _build_bot_factory_nav_indicator() -> dict[str, object]:
+    try:
+        with get_db() as conn:
+            return _running_bot_badge(conn)
+    except sqlite3.Error:
+        return _empty_nav_indicator()
 
 
 def _build_nav_indicators(
@@ -465,14 +524,29 @@ def _build_nav_indicators(
     }
 
 
+def _reported_flag(value: object) -> bool | None:
+    """An absent or malformed status flag must not clear an operator check."""
+    return value if isinstance(value, bool) else None
+
+
+def _reported_balance(value: object) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        amount = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return amount if math.isfinite(amount) and amount >= 0 else None
+
+
 def _extract_recovery_payload(daemon: dict[str, Any]) -> dict[str, object]:
     return {
-        "active": bool(daemon.get("recovery_active", False)),
+        "active": _reported_flag(daemon.get("recovery_active")),
         "status": str(daemon.get("recovery_status") or "idle"),
         "started_at": daemon.get("recovery_started_at"),
         "position_count": int(daemon.get("recovery_position_count", 0) or 0),
         "discrepancy_count": int(daemon.get("recovery_discrepancy_count", 0) or 0),
-        "requires_operator": bool(daemon.get("recovery_requires_operator", False)),
+        "requires_operator": _reported_flag(daemon.get("recovery_requires_operator")),
         "batch_id": daemon.get("recovery_batch_id"),
         "summary": str(daemon.get("recovery_summary") or "").strip(),
         "open_order_count": int(daemon.get("recovery_open_order_count", 0) or 0),
@@ -501,6 +575,16 @@ def _extract_runtime_code_payload(daemon: dict[str, Any]) -> dict[str, object]:
     }
 
 
+# Read-only API keys can fetch status. Task input, error logs, instructions and
+# approval notes belong to the operator endpoints, even on the full heartbeat.
+_HEARTBEAT_TASK_FIELDS = (
+    "id", "agent_id", "type", "source", "status", "priority", "created_at",
+    "started_at", "completed_at", "retry_at", "retry_count",
+)
+_HEARTBEAT_APPROVAL_FIELDS = (
+    "id", "approval_type", "target_type", "target_id", "status", "created_at", "expires_at",
+)
+
 # What the heartbeat keeps of each paper session card: identity, state and the
 # headline numbers. Trades, positions, params and diagnostics stay on
 # /api/paper/sessions.
@@ -521,6 +605,68 @@ _HEARTBEAT_SESSION_FIELDS = (
 )
 
 
+def get_shell_heartbeat() -> dict[str, object]:
+    """Refresh shared state independently of task and research histories.
+
+    Return an explicit gap for an unavailable section. An empty list of
+    positions is a positive observation and must never mean a read failed.
+    """
+    try:
+        with kv_read_scope() as conn:
+            return _read_shell_heartbeat(conn)
+    except sqlite3.Error:
+        raise HTTPException(
+            status_code=503,
+            detail="Status storage is unavailable. Check Diagnostics and retry the refresh.",
+        ) from None
+
+
+def _read_shell_heartbeat(conn: sqlite3.Connection) -> dict[str, object]:
+    from forven.api_domains import trading as trading_domain
+    from forven.notifications import get_actionable_notification_summary
+
+    unavailable: list[str] = []
+    badges: dict[str, object] = {}
+    result: dict[str, object] = {"unavailable": unavailable, "nav_indicators": badges}
+
+    def read(section: str, fetch: Callable[[], Any]) -> Any:
+        try:
+            value = fetch()
+            if section == "open_trades":
+                if not isinstance(value, list) or not all(isinstance(row, dict) for row in value):
+                    raise ValueError("Invalid position list")
+            elif not isinstance(value, dict):
+                raise ValueError("Invalid status section")
+            return value
+        except Exception as exc:
+            core.log.warning("Heartbeat section %s unavailable (%s)", section, type(exc).__name__)
+            unavailable.append(section)
+            return None
+
+    for name, reader in (
+        ("dashboard", get_dashboard),
+        ("risk", get_risk),
+        ("sentiment", get_sentiment),
+        ("regime", get_regime),
+        ("scanner_state", get_scanner_state),
+    ):
+        result[name] = read(name, reader)
+    trades = read("open_trades", lambda: trading_domain.read_open_trades(verify_exchange=None))
+    result["open_trades"] = trades
+    if trades is not None:
+        badges["/paper-trades"] = _build_paper_trades_nav_indicator(trades)
+        badges["/live-trades"] = _build_live_trades_nav_indicator(trades)
+    for route, fetch in (
+        ("/agents", lambda: _pending_approval_badge(conn)),
+        ("/bot-factory", lambda: _running_bot_badge(conn)),
+        ("/diagnostics", lambda: _build_ops_nav_indicator(get_actionable_notification_summary())),
+    ):
+        badge = read(route, fetch)
+        if badge is not None:
+            badges[route] = badge
+    return result
+
+
 def get_system_heartbeat() -> dict[str, object]:
     """Aggregated control-plane data for the frontend refresh cycle."""
     from forven.api_domains import analytics as analytics_domain
@@ -537,7 +683,10 @@ def get_system_heartbeat() -> dict[str, object]:
     regime = get_regime()
     scanner_state = get_scanner_state()
     open_trades = trading_domain.read_open_trades(verify_exchange=None)
-    agent_tasks = tasks_domain.get_agent_tasks()
+    agent_tasks = [
+        {key: task[key] for key in _HEARTBEAT_TASK_FIELDS if key in task}
+        for task in tasks_domain.get_agent_tasks() if isinstance(task, dict)
+    ]
     datasets = data_domain.get_cached_datasets_stub()
     research_metrics = analytics_domain.get_research_feed_metrics_stub()
     scans = analytics_domain.list_scanner_scans_stub()
@@ -552,7 +701,10 @@ def get_system_heartbeat() -> dict[str, object]:
         if isinstance(session, dict)
     ]
     strategies: list[dict[str, object]] = []
-    approvals = get_approvals_list(status="pending_approval")
+    approvals = [
+        {key: approval[key] for key in _HEARTBEAT_APPROVAL_FIELDS if key in approval}
+        for approval in get_approvals_list(status="pending_approval") if isinstance(approval, dict)
+    ]
 
     try:
         notification_summary = get_actionable_notification_summary()
@@ -595,7 +747,7 @@ def get_dashboard(require_account_connection: bool = False) -> dict[str, object]
     sentiment = kv_get("sentiment", {})
     sim_state = kv_get("simulation_state", {})
     pause_state = get_system_pause_state()
-    paused = bool(pause_state.get("paused"))
+    paused = _reported_flag(pause_state.get("paused"))
     generation_paused = bool(pause_state.get("generation_paused"))
     recovery = _extract_recovery_payload(daemon)
 
@@ -622,21 +774,28 @@ def get_dashboard(require_account_connection: bool = False) -> dict[str, object]
     if not isinstance(daemon_account, dict):
         daemon_account = {}
 
-    account_value = core._coerce_float(daemon_account.get("accountValue"), 0.0) or 0.0
-    if account_value <= 0:
-        account_value = core._coerce_float(daemon.get("account_equity"), 0.0) or 0.0
-    if account_value <= 0:
-        account_value = core._coerce_float(daily_risk.get("current_equity"), 0.0) or 0.0
-    if account_value <= 0:
-        account_value = reconstructed_equity
-    if account_value <= 0:
-        account_value = core._coerce_float(daily_risk.get("start_equity"), 0.0) or 0.0
+    # An observed zero is a balance. Never turn it into a previous balance or
+    # the paper starting amount. Estimated values must lose the exchange stamp.
+    from forven.api_domains.trading import current_account_scope
 
-    total_margin_used = core._coerce_float(daemon_account.get("totalMarginUsed"), 0.0) or 0.0
-    withdrawable = core._coerce_float(daemon_account.get("withdrawable"), 0.0) or 0.0
-    account_network = str(daemon_account.get("network") or recovery.get("network") or "").strip() or None
+    scope = daemon_account.get("account_scope")
+    degraded = daemon_account.get("degraded", False) is not False
+    observed = _reported_balance(daemon_account.get("accountValue"))
+    account_value = observed
     account_source = str(daemon_account.get("source") or "").strip() or None
-    account_synced_at = daemon_account.get("synced_at") or daemon.get("account_equity_synced_at")
+    account_synced_at = daemon_account.get("synced_at")
+    if observed is None:
+        account_value = next((
+            value for raw in (daemon.get("account_equity"), daily_risk.get("current_equity"),
+                              reconstructed_equity, daily_risk.get("start_equity"))
+            if (value := _reported_balance(raw)) is not None and value > 0
+        ), 0.0)
+        account_source = "estimated" if account_value else None
+        account_synced_at = None
+
+    total_margin_used = _reported_balance(daemon_account.get("totalMarginUsed"))
+    withdrawable = _reported_balance(daemon_account.get("withdrawable"))
+    account_network = str(daemon_account.get("network") or "").strip() or None
     should_fetch_live_account = strict_hyperliquid_account or (
         not daemon_account and account_value <= 0
     )
@@ -651,71 +810,49 @@ def get_dashboard(require_account_connection: bool = False) -> dict[str, object]
             from forven.daemon import _book_aware_account_value
 
             resolved_testnet = _resolve_exchange_testnet()
+            requested_at = _now()
             live_account = _book_aware_account_value(testnet=resolved_testnet)
-            if live_account is None and strict_hyperliquid_account:
-                raise HTTPException(
-                    status_code=503,
-                    detail="HyperLiquid wallet balance unavailable (degraded reads)",
-                )
-            if (
-                strict_hyperliquid_account
-                and isinstance(live_account, dict)
-                and str(live_account.get("source") or "") == "paper"
-            ):
-                raise HTTPException(
-                    status_code=503,
-                    detail="HyperLiquid credentials unavailable — no live wallet balance",
-                )
-            if isinstance(live_account, dict):
-                live_equity_raw = live_account.get("accountValue")
-                try:
-                    live_equity = float(live_equity_raw)
-                except Exception:
-                    live_equity = None
-                if live_equity is not None and live_equity >= 0:
-                    account_value = live_equity
-                    daemon = dict(daemon)
-                    daemon["account_equity"] = live_equity
-                    daemon["account_equity_synced_at"] = _now()
-                    daemon["exchange_account"] = {
-                        "accountValue": live_equity,
-                        "totalMarginUsed": core._coerce_float(live_account.get("totalMarginUsed"), 0.0) or 0.0,
-                        "totalNtlPos": core._coerce_float(live_account.get("totalNtlPos"), 0.0) or 0.0,
-                        "withdrawable": core._coerce_float(
-                            live_account.get("withdrawable", live_account.get("totalRawUsd")),
-                            0.0,
-                        ) or 0.0,
-                        "source": str(live_account.get("source") or "exchange"),
-                        "network": "testnet" if resolved_testnet else "mainnet",
-                        "synced_at": daemon["account_equity_synced_at"],
-                    }
-                    kv_set("daemon_state", daemon)
-                    daemon_account = daemon["exchange_account"]
-                    account_network = daemon_account.get("network")
-                    account_source = str(daemon_account.get("source") or "").strip() or None
-                    account_synced_at = daemon_account.get("synced_at")
-                elif strict_hyperliquid_account:
-                    raise HTTPException(
-                        status_code=503,
-                        detail="HyperLiquid returned an invalid account balance payload",
-                    )
-                total_margin_used = core._coerce_float(live_account.get("totalMarginUsed"), 0.0) or 0.0
-                withdrawable = core._coerce_float(
-                    live_account.get("withdrawable", live_account.get("totalRawUsd")),
-                    0.0,
-                ) or 0.0
+            if (not isinstance(live_account, dict) or live_account.get("degraded", False) is not False
+                    or resolved_testnet != _resolve_exchange_testnet()):
+                raise ValueError("Missing account snapshot")
+            live_equity = _reported_balance(live_account.get("accountValue"))
+            if live_equity is None or (strict_hyperliquid_account and live_account.get("source") == "paper"):
+                raise ValueError("No verified account value")
+            # The daemon owns its state. Writing back the snapshot captured
+            # before this request can undo recovery and erase newer book data.
+            scope = live_account.get("account_scope")
+            if scope and scope != current_account_scope():
+                raise ValueError("Account changed during read")
+            observed = account_value = live_equity
+            account_network = "testnet" if resolved_testnet else "mainnet"
+            account_source = str(live_account.get("source") or "").strip() or None
+            degraded = False
+            account_synced_at = requested_at
+            total_margin_used = _reported_balance(live_account.get("totalMarginUsed"))
+            withdrawable = _reported_balance(live_account.get("withdrawable", live_account.get("totalRawUsd")))
         except Exception as exc:
             if strict_hyperliquid_account:
                 raise HTTPException(
                     status_code=503,
-                    detail=f"Unable to fetch HyperLiquid wallet balance: {exc}",
-                ) from exc
-            core.log.debug("Dashboard account fallback failed: %s", exc)
+                    detail="Unable to fetch HyperLiquid wallet balance. Check the account connection and try again.",
+                ) from None
+            core.log.debug("Dashboard account fallback failed (%s)", type(exc).__name__)
 
-    if account_value <= 0 and str(mode).strip().lower() == "paper" and not strict_hyperliquid_account:
+    if observed is None and account_value <= 0 and str(mode).strip().lower() == "paper" and not strict_hyperliquid_account:
         account_value = default_initial_capital
+        account_source = "paper"
+
+    if scope and scope != current_account_scope():
+        # A different wallet's balance is not even an estimate for this one.
+        degraded = True
+        scope = account_network = account_value = None
+    if degraded:
+        account_source = "estimated"
+        account_synced_at = total_margin_used = withdrawable = None
 
     account = {
+        **({"account_scope": scope} if scope else {}),
+        "degraded": degraded,
         "accountValue": account_value,
         "totalMarginUsed": total_margin_used,
         "withdrawable": withdrawable,
@@ -732,7 +869,7 @@ def get_dashboard(require_account_connection: bool = False) -> dict[str, object]
         live_armed = count_live_armed()
     except Exception as exc:
         core.log.debug("Dashboard live-armed count failed: %s", exc)
-        live_armed = {"strategies": 0, "bots": 0}
+        live_armed = {"strategies": None, "bots": None}
 
     return {
         "execution_mode": mode,
@@ -750,16 +887,17 @@ def get_dashboard(require_account_connection: bool = False) -> dict[str, object]
         "recovery": recovery,
         "account": account,
         "runtime_code": _extract_runtime_code_payload(daemon),
-        "prices": daemon.get("last_prices", {}),
+        "prices": fresh_prices(daemon),
+        "prices_as_of": finite_number(daemon.get("last_tick_ts")),
         "scan_count": daemon.get("scan_count", 0),
         "daemon_running": daemon.get("running", False),
         "started_at": daemon.get("started_at"),
         "last_scan": daemon.get("last_scan"),
         "risk": {
-            "kill_switch_active": risk_state.get("kill_switch_active", False),
-            "daily_loss_halt": risk_state.get("daily_loss_halt", False),
+            "kill_switch_active": _reported_flag(risk_state.get("kill_switch_active")),
+            "daily_loss_halt": _reported_flag(risk_state.get("daily_loss_halt")),
             "high_water_mark": hwm,
-            "drawdown_pct": drawdown,
+            "drawdown_pct": drawdown if has_drawdown_snapshot else None,
         },
         "circuit_breakers": {
             "hl_price": hl_price_breaker.state.value,
@@ -958,6 +1096,7 @@ __all__ = [
     "get_risk",
     "get_scanner_state",
     "get_sentiment",
+    "get_shell_heartbeat",
     "get_system_heartbeat",
     "get_system_status",
     "health_check",

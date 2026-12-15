@@ -32,6 +32,7 @@ import threading
 import time
 import urllib.request
 from collections import deque
+from decimal import Decimal, InvalidOperation
 
 from forven.db import kv_get
 
@@ -180,6 +181,26 @@ def _guard_enabled(settings: dict) -> bool:
         return True
 
 
+def day_volume_usd(ctx: object) -> float | None:
+    """Parse a measured notional without turning missing or underflowed data into zero."""
+    raw = ctx.get("dayNtlVlm") if isinstance(ctx, dict) else None
+    if type(raw) not in (str, int, float):
+        return None
+    try:
+        text = str(raw).strip()
+        if not text or "_" in text:
+            return None
+        amount = Decimal(text)
+        if not amount.is_finite() or amount < 0:
+            return None
+        value = float(amount)
+        if not math.isfinite(value) or (value == 0 and not amount.is_zero()):
+            return None
+        return value
+    except (ValueError, InvalidOperation, OverflowError):
+        return None
+
+
 def check_order_liquidity(asset: str, is_buy: bool, size: float, mid: float) -> tuple[bool, str]:
     """The pre-order liquidity admission check. Returns (allowed, reason).
 
@@ -209,10 +230,15 @@ def check_order_liquidity(asset: str, is_buy: bool, size: float, mid: float) -> 
         )
         _record(asset_u, is_buy, False, reason, detail)
         return False, reason
-    try:
-        day_volume = float(ctx.get("dayNtlVlm") or 0.0)
-    except (TypeError, ValueError):
-        day_volume = 0.0
+    day_volume = day_volume_usd(ctx)
+    if day_volume is None:
+        reason = (
+            f"liquidity guard: {asset_u} 24h volume unavailable — refusing the live open "
+            "until public market data can be verified"
+        )
+        detail["day_volume_usd"] = None
+        _record(asset_u, is_buy, False, reason, detail)
+        return False, reason
     detail["day_volume_usd"] = round(day_volume, 2)
     if day_volume < min_volume:
         reason = (

@@ -197,6 +197,7 @@ def test_api_core_has_no_unused_locals_left():
         "forven/api_core.py is clean under F841 — keep it that way, and drop its "
         "entry from the pyproject F841 baseline:\n" + "\n".join(hits)
     )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 # ---------------------------------------------------------------------------

@@ -222,11 +222,11 @@
 		{/if}
 	</section>
 
-	{#if census && census.total === 0}
+	{#if census && (census.total === 0 || storage.data?.lake.series === 0)}
 		<section class="rounded-md border border-sc-line2 bg-sc-panel px-5 py-6">
-			<h2 class="text-[13px] font-bold text-sc-ink">Your data lake is empty</h2>
+			<h2 class="text-[13px] font-bold text-sc-ink">Set up your first market</h2>
 			<p class="mt-1 max-w-xl text-[12px] leading-relaxed text-sc-ink2">
-				Backtests, the gauntlet and paper trading all read stored market data. Pick a starter set and Forven downloads it in
+				No market series are stored yet. Tracked series below may still be waiting for data. Pick a starter set and Forven downloads it in
 				the background; you can keep working while it runs.
 			</p>
 			<a href="{DM}/setup" class="terminal-button-primary mt-4 inline-block text-[10px]">Set up data →</a>

@@ -3,7 +3,7 @@
 
 """Forven — Algorithmic trading operations framework."""
 
-__version__ = "0.1.34"
+__version__ = "1.0.0"
 
 
 def _cap_math_library_threads() -> None:
@@ -54,7 +54,23 @@ def _archive_version(path=None) -> str | None:
     return raw[1:]
 
 
-__version__ = _archive_version() or __version__
+def _package_version(declared: str, archive: str | None) -> str:
+    """Respect exact release tags without downgrading a newer source snapshot."""
+    import re
+
+    stamp = re.fullmatch(r"(\d+\.\d+\.\d+)(-\d+-g[0-9a-f]+)?", archive or "")
+    if not stamp:
+        return declared
+    if stamp[2]:
+        # git archive can describe the candidate using an earlier release.
+        # Keep the distance suffix only for builds of that release or later.
+        base = tuple(map(int, stamp[1].split(".")))
+        if ".dev" in declared or base < tuple(map(int, declared.split("."))):
+            return declared
+    return stamp[0]
+
+
+__version__ = _package_version(__version__, _archive_version())
 
 
 def _install_ta_import_tripwire() -> None:

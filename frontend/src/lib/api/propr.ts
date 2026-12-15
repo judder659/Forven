@@ -8,6 +8,9 @@ export interface ProprStatus {
 	enabled: boolean;
 	allow_live?: boolean;
 	api_key_configured?: boolean;
+	background_scorecard?: boolean;
+	credential_revision?: string;
+	environment_key?: boolean;
 	base_url?: string;
 	connected?: boolean;
 	connection_error?: string;
@@ -31,6 +34,10 @@ export interface ProprMirrorCandidate {
 
 export interface ProprMirrorTradeState {
 	status: string;
+	submitted_at?: string;
+	entry_order_id?: string;
+	bracket_cancel_pending?: Record<string, unknown>;
+	bracket_resize_pending?: Record<string, unknown>;
 	reason?: string | null;
 	strategy?: string;
 	asset?: string;
@@ -134,12 +141,12 @@ export async function getProprEnabled(): Promise<boolean> {
 	}
 }
 
-export async function getProprStatus(remote = true): Promise<ProprStatus> {
-	return fetchApi(`/api/propr/status?remote=${remote}`);
+export async function getProprStatus(remote = true, signal?: AbortSignal): Promise<ProprStatus> {
+	return fetchApi(`/api/propr/status?remote=${remote}`, { signal, timeoutMs: remote ? 30_000 : 6_000 });
 }
 
-export async function getProprOverview(): Promise<ProprOverview> {
-	return fetchApi('/api/propr/overview');
+export async function getProprOverview(signal?: AbortSignal): Promise<ProprOverview> {
+	return fetchApi('/api/propr/overview', { signal, timeoutMs: 15_000 });
 }
 
 export async function setProprApiKey(apiKey: string): Promise<{ ok: boolean; status: ProprStatus }> {
@@ -153,8 +160,8 @@ export async function clearProprApiKey(): Promise<{ ok: boolean }> {
 	return fetchApi('/api/propr/api-key', { method: 'DELETE' });
 }
 
-export async function getProprMirror(): Promise<ProprMirror> {
-	return fetchApi('/api/propr/mirror');
+export async function getProprMirror(signal?: AbortSignal): Promise<ProprMirror> {
+	return fetchApi('/api/propr/mirror', { signal, timeoutMs: 10_000 });
 }
 
 export async function updateProprMirror(update: {
@@ -177,22 +184,30 @@ export async function tickProprMirror(): Promise<{ ok: boolean; result: Record<s
 	return fetchApi('/api/propr/mirror/tick', { method: 'POST' });
 }
 
+export interface ProprReview {
+	account_id: string;
+	credential_revision: string;
+	attempt_id: string | null;
+}
+
 export async function closeProprPosition(
 	asset: string,
 	positionSide: 'long' | 'short',
-	quantity: number
+	quantity: number,
+	review: ProprReview
 ): Promise<{ ok: boolean; result: Record<string, unknown> }> {
 	return fetchApi('/api/propr/positions/close', {
 		method: 'POST',
-		body: JSON.stringify({ asset, position_side: positionSide, quantity, confirm: true })
+		body: JSON.stringify({ asset, position_side: positionSide, quantity, confirm: true, review })
 	});
 }
 
 export async function cancelProprOrder(
-	orderId: string
+	orderId: string,
+	review: ProprReview
 ): Promise<{ ok: boolean; result: Record<string, unknown> }> {
 	return fetchApi(`/api/propr/orders/${encodeURIComponent(orderId)}/cancel`, {
-		method: 'POST'
+		method: 'POST', body: JSON.stringify(review)
 	});
 }
 
@@ -264,6 +279,7 @@ export interface ProprScorecardTrade {
 }
 
 export interface ProprScorecard {
+	refreshing?: boolean;
 	generated_at: string;
 	ledger_refreshed_at: string | null;
 	ledger_errors: Record<string, string>;
@@ -280,6 +296,7 @@ export interface ProprScorecard {
 	fidelity: { trades: number; mirror_sum_r: number | null; source_sum_r: number | null };
 	inactive_roster: string[];
 	track_record: {
+		included?: boolean;
 		mode: ProprRosterMode;
 		min_trades: number;
 		strategies: {
@@ -299,4 +316,12 @@ export async function getProprScorecard(refresh = false): Promise<ProprScorecard
 	// The first build walks every roster trade plus the venue ledger; on a big
 	// install that outlasts the default 30s wait (PROPR-SCORE-2).
 	return fetchApi(`/api/propr/scorecard?refresh=${refresh}`, { timeoutMs: LONG_TIMEOUT_MS });
+}
+
+/** Read the latest completed card or start a single background build. */
+export function getProprPerformance(
+	includeTrackRecord: boolean, signal?: AbortSignal
+): Promise<ProprScorecard | { pending: true }> {
+	const params = new URLSearchParams({ background: 'true', include_track_record: String(includeTrackRecord) });
+	return fetchApi(`/api/propr/scorecard?${params}`, { signal, timeoutMs: 10_000 });
 }

@@ -14,14 +14,17 @@ the local API). `command` must be the project's venv interpreter, and unless
 
 Configuration via environment:
     FORVEN_API_URL        default http://127.0.0.1:8003
-    FORVEN_API_KEY        sent as x-api-key (only needed if FORVEN_AUTH_REQUIRED)
-    FORVEN_OPERATOR_KEY   sent as x-operator-key (only needed if auth is on)
+    FORVEN_API_KEY        sent as x-api-key when configured
+    FORVEN_OPERATOR_KEY   sent as x-operator-key when configured
     FORVEN_MCP_TIMEOUT    HTTP timeout in seconds (default 60)
 
 Claude Desktop config snippet (~/Library/Application Support/Claude/
 claude_desktop_config.json or %APPDATA%/Claude/claude_desktop_config.json).
-Use the ABSOLUTE venv python path and set PYTHONPATH to the repo root; the API
-keys are optional (omit them unless auth is enabled):
+Use the absolute venv Python path and set PYTHONPATH to the repo root.
+For a protected backend, supply both keys to the MCP process through its
+private environment, including on localhost. Check access with
+forven_get_gate_report(). A healthy API alone does not confirm access.
+The following example assumes the keyless loopback default.
 
     {
       "mcpServers": {

@@ -1,6 +1,6 @@
 """Replay: run a bot over past candles to see how it would have traded.
 
-The loop is pure and imports nothing from Forven. Callers pass the candles,
+The loop is pure. Callers pass the candles,
 a ``decide`` coroutine (rules in code, or a model call with a cache and a
 call limit) and a ``check`` for the risk limits. Each bar:
 
@@ -11,13 +11,15 @@ call limit) and a ``check`` for the risk limits. Each bar:
 3. equity is marked at the close, and the drawdown limit is checked;
 4. the bot decides on candles up to and including this bar.
 
-Funding and AI cost are not modelled. Fees and slippage never go below a realistic floor,
+Funding uses the same daily rate as paper. AI cost is omitted. Fees and slippage have a floor,
 so a bot set to trade for free in paper still pays something here.
 """
 
 from __future__ import annotations
 
+import asyncio
 import math
+from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -67,16 +69,45 @@ def _iso(at: datetime) -> str:
     return at.astimezone(timezone.utc).replace(microsecond=0).isoformat()
 
 
+def _snapshot_candle(ts: pd.Timestamp, row: dict | pd.Series) -> dict:
+    return {
+        "timestamp": _iso(ts.to_pydatetime()),
+        "open": round(float(row["open"]), 8), "high": round(float(row["high"]), 8),
+        "low": round(float(row["low"]), 8), "close": round(float(row["close"]), 8),
+        "volume": round(float(row.get("volume", 0) or 0), 4),
+    }
+
+
 def _candles(frame: pd.DataFrame) -> list[dict]:
-    return [
-        {
-            "timestamp": _iso(ts.to_pydatetime()),
-            "open": round(float(row["open"]), 8), "high": round(float(row["high"]), 8),
-            "low": round(float(row["low"]), 8), "close": round(float(row["close"]), 8),
-            "volume": round(float(row.get("volume", 0) or 0), 4),
-        }
-        for ts, row in frame.tail(RECENT_CANDLES).iterrows()
-    ]
+    return [_snapshot_candle(ts, row) for ts, row in frame.tail(RECENT_CANDLES).iterrows()]
+
+
+class _PairWindow:
+    """Visit each candle once, keeping the last ten observations for decisions."""
+
+    def __init__(self, frame: pd.DataFrame, start: pd.Timestamp) -> None:
+        self.index = frame.index
+        self.next = int(self.index.searchsorted(start)) if len(self.index) else 0
+        self.columns = {key: frame[key].to_numpy(copy=False) for key in ("open", "high", "low", "close", "volume")
+                        if key in frame}
+        self.recent = deque(_candles(frame.iloc[:self.next]), maxlen=RECENT_CANDLES)
+        self.price = float(self.columns["close"][self.next - 1]) if self.next else None
+
+    def advance(self, ts: pd.Timestamp) -> dict | None:
+        # The timeline is the sorted union. No bar at this timestamp means
+        # no fill for this pair, while its earlier observations remain visible.
+        if self.next >= len(self.index) or self.index[self.next] != ts:
+            return None
+        bar = {key: float(values[self.next]) for key, values in self.columns.items()}
+        self.next += 1
+        self.price = bar["close"]
+        self.recent.append(_snapshot_candle(ts, bar))
+        return bar
+
+    def snapshot(self) -> dict:
+        # A model or indicator can annotate a snapshot. Those edits must
+        # never affect the next decision, a second pair or the source frame.
+        return {"current_price": self.price, "recent_candles": [row.copy() for row in self.recent]}
 
 
 def build_snapshot(frames: dict[str, pd.DataFrame], upto: pd.Timestamp) -> tuple[dict, dict[str, pd.DataFrame]]:
@@ -101,7 +132,15 @@ class _Book:
     positions: list[dict] = field(default_factory=list)
     closed: list[dict] = field(default_factory=list)
     realized: float = 0.0
+    funding_usd: float = 0.0
     counter: int = 0
+
+    def accrue(self, elapsed_seconds: float, rate: float) -> None:
+        for lot in self.positions:
+            cost = performance.funding_cost(lot, elapsed_seconds, rate)
+            lot["funding_usd"] += cost
+            self.funding_usd += cost
+            self.realized -= cost
 
     def equity(self, marks: dict[str, float]) -> float:
         value = self.capital + self.realized
@@ -124,7 +163,7 @@ class _Book:
         lot = {
             "trade_id": f"R{self.counter}", "ticker": trade["ticker"], "direction": direction,
             "qty": qty, "entry_price": fill, "opened_at": _iso(at),
-            "entry_fee_usd": fill * qty * self.fee_rate,
+            "entry_fee_usd": fill * qty * self.fee_rate, "funding_usd": 0.0,
             "stop_loss_price": fill * (1 - sign * _num(stop_pct) / 100) if _num(stop_pct) > 0 else None,
             "take_profit_price": fill * (1 + sign * _num(target_pct) / 100) if _num(target_pct) > 0 else None,
             "reasoning": trade.get("reasoning") or "",
@@ -138,14 +177,16 @@ class _Book:
         exit_fee = fill * lot["qty"] * self.fee_rate
         fees = lot["entry_fee_usd"] + exit_fee
         pnl = sign * (fill - lot["entry_price"]) * lot["qty"] - fees
+        # Accrual has already changed realized cash and the drawdown check.
         self.realized += pnl
+        pnl -= lot["funding_usd"]
         self.positions.remove(lot)
         record = {
             "trade_id": lot["trade_id"], "ticker": lot["ticker"], "direction": lot["direction"],
             "qty": round(lot["qty"], 8), "entry_price": round(lot["entry_price"], 8),
             "exit_price": round(fill, 8), "opened_at": lot["opened_at"], "closed_at": _iso(at),
             "pnl_usd": round(pnl, 4), "fees_usd": round(fees, 4), "status": "CLOSED",
-            "exit_reason": why, "reasoning": lot["reasoning"],
+            "funding_usd": round(lot["funding_usd"], 4), "exit_reason": why, "reasoning": lot["reasoning"],
         }
         self.closed.append(record)
         return record
@@ -153,15 +194,13 @@ class _Book:
     def find(self, trade: dict) -> dict | None:
         direction = "long" if trade["action"] == "SELL" else "short"
         for lot in self.positions:
-            if trade.get("trade_id") and lot["trade_id"] == trade["trade_id"]:
-                return lot
-        for lot in self.positions:
-            if lot["ticker"] == trade.get("ticker") and lot["direction"] == direction:
+            if (lot["ticker"] == trade.get("ticker") and lot["direction"] == direction
+                    and (not trade.get("trade_id") or lot["trade_id"] == trade["trade_id"])):
                 return lot
         return None
 
 
-def _exit_in_bar(lot: dict, bar: pd.Series) -> tuple[float, str] | None:
+def _exit_in_bar(lot: dict, bar: dict) -> tuple[float, str] | None:
     """Where a lot's stop or target filled inside the bar, if either did. A bar
     that opens past a level fills at the open (a gap), not at the level."""
     stop, target = lot.get("stop_loss_price"), lot.get("take_profit_price")
@@ -206,30 +245,52 @@ async def run_replay(
         slip_rate=max(_num(config.get("slippage_bps")), MIN_SLIPPAGE_BPS) / 10_000,
     )
     max_dd = _num(config.get("max_drawdown_pct"), 0.0)
+    funding_rate = performance.finite_metric(config.get("funding_rate_bps_per_day", 0.0))
+    if funding_rate is None:
+        raise ValueError("Choose a finite daily funding rate in Bot Factory and run the replay again.")
     state: dict = {}
     pending: list[dict] = []
     curve: list[dict] = []
     peak = capital
     decisions = calls = cached = refused = 0
     ended: str | None = None
-    timeline = [ts for ts in _timeline(frames) if ts >= start]
+    timeline = _timeline(frames)
+    windows = {pair: _PairWindow(frame, start) for pair, frame in frames.items()}
     last_at: datetime | None = None
+    marks: dict[str, float] = {}
 
-    for ts in timeline:
+    first = int(timeline.searchsorted(start)) if len(timeline) else 0
+    for index, ts in enumerate(timeline[first:]):
+        # Rule decisions are synchronous despite their coroutine interface.
+        # Yield periodically so a long replay cannot starve the API or shutdown.
+        if index and index % 16 == 0:
+            await asyncio.sleep(0)
         at = ts.to_pydatetime()
-        bars = {pair: frame.loc[ts] for pair, frame in frames.items() if ts in frame.index}
+        bars = {pair: bar for pair, window in windows.items() if (bar := window.advance(ts)) is not None}
 
+        # Accrue only the elapsed interval held, before filling orders
+        # submitted at the previous close. Do not charge the entry twice.
+        if last_at is not None and funding_rate:
+            book.accrue((at - last_at).total_seconds(), funding_rate)
         for trade in pending:
             bar = bars.get(trade.get("ticker"))
             if bar is None:
+                refused += 1
                 continue
             price = float(bar["open"])
             if trade["action"] in _OPEN:
-                book.open(trade, price, at, config)
+                # A gap or an earlier fill in this batch can exhaust the
+                # limit. The current bar's high, low and close are unknown.
+                quote = {"pairs": {trade["ticker"]: {"current_price": price}}}
+                allowed, _reason = check(trade, book.positions, quote, book.realized)
+                if allowed is None or book.open(allowed, price, at, config) is None:
+                    refused += 1
             else:
                 lot = book.find(trade)
                 if lot is not None:
                     book.close(lot, price, at, "bot")
+                else:
+                    refused += 1
         pending = []
 
         for lot in list(book.positions):
@@ -238,7 +299,7 @@ async def run_replay(
             if hit:
                 book.close(lot, hit[0], at, hit[1], slip=hit[1] == "stop")
 
-        marks = {pair: float(bar["close"]) for pair, bar in bars.items()}
+        marks.update({pair: float(bar["close"]) for pair, bar in bars.items()})
         equity = book.equity(marks)
         curve.append({"timestamp": _iso(at), "equity": round(equity, 4)})
         last_at = at
@@ -250,7 +311,10 @@ async def run_replay(
             ended = f"The bot hit its {max_dd:g}% drawdown limit and would have paused."
             break
 
-        snapshot, _seen = build_snapshot(frames, ts)
+        snapshot = {
+            "timestamp": curve[-1]["timestamp"],
+            "pairs": {pair: window.snapshot() for pair, window in windows.items() if window.price is not None},
+        }
         open_view = [dict(p) for p in book.positions]
         step = await decide(at, snapshot, open_view, book.realized, state)
         decisions += 1
@@ -271,8 +335,6 @@ async def run_replay(
             break
 
     if last_at is not None:
-        marks = {pair: float(frame.loc[:last_at]["close"].iloc[-1]) for pair, frame in frames.items()
-                 if not frame.loc[:last_at].empty}
         for lot in list(book.positions):
             book.close(lot, marks.get(lot["ticker"], lot["entry_price"]), last_at, "end of replay")
         if curve:
@@ -290,6 +352,7 @@ async def run_replay(
     summary.update({
         "decisions": decisions, "ai_calls": calls, "ai_cached": cached, "refused": refused,
         "fee_bps": round(book.fee_rate * 10_000, 4), "slippage_bps": round(book.slip_rate * 10_000, 4),
+        "funding_usd": round(book.funding_usd, 4), "funding_rate_bps_per_day": funding_rate,
         "ended_early": ended,
     })
     return {

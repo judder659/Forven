@@ -674,9 +674,11 @@ def test_live_open_db_failure_enters_recovery_and_pauses_path(forven_db, monkeyp
             "stop_order_id": "OID-PROTECTED",
         },
     )
+    # The reservation now exists before submission. Fail the first post-fill
+    # write so the test still exercises recovery of this exact venue response.
     monkeypatch.setattr(
         pc,
-        "_open_trade_db_safe",
+        "_update_open_trade_signal_data",
         lambda **kw: (_ for _ in ()).throw(HTTPException(status_code=502, detail="db locked")),
     )
     recovery: dict = {}
@@ -909,3 +911,60 @@ def test_route_partial_close(forven_db):
     resp = _client().post(f"/api/paper/sessions/{STRATEGY_ID}/partial-close", json={"pct": 25})
     assert resp.status_code == 200
     assert _get_trade("E201")["size"] == pytest.approx(3.0, abs=1e-6)
+
+
+@pytest.mark.parametrize("case", ["subaccount", "empty", "cached", "paper", "missing", "malformed", "timeout", "no_budget"])
+def test_manual_percentage_sizing_requires_current_routed_equity(
+    forven_db, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    from forven.exchange import hyperliquid as hl
+
+    _insert_paper_strategy()
+    _set_mid("BTC", 100.0)
+    _enable_books(short_addr="0xSHORT")
+    monkeypatch.setattr(pc, "_session_is_live", lambda session: True)
+    monkeypatch.setattr(pc, "_live_testnet", lambda: True)
+    monkeypatch.setattr(pc.risk_mod, "can_open", lambda *a, **kw: (True, 0 if case == "no_budget" else 0.005, "ok"))
+    monkeypatch.setattr(pc.risk_mod, "is_trading_allowed", lambda: (True, "ok"))
+    observed = {}
+    monkeypatch.setattr(pc.risk_mod, "register", lambda *a, **kw: observed.update(registered=a[4]))
+
+    def account(**kwargs: object) -> dict:
+        observed["request"] = kwargs
+        if case == "timeout":
+            raise TimeoutError("sensitive provider detail")
+        result = {"source": "exchange", "accountValue": 500}
+        result.update({"cached": {"degraded": True}, "paper": {"source": "paper"},
+                       "empty": {"accountValue": 0}, "malformed": {"accountValue": float("nan")},
+                       "missing": {"accountValue": None}}.get(case, {}))
+        return result
+
+    def calculate(**kwargs: object) -> tuple[float, dict]:
+        observed["sizing"] = kwargs
+        return 0.25, {}
+
+    def order(asset: str, side: str, size: float, **kwargs: object) -> dict:
+        observed["order"] = (size, kwargs.get("vault_address"))
+        return {"entry_price": 100.0, "filled_size": size, "entry_order_id": "fixture"}
+
+    monkeypatch.setattr(hl, "get_account_value", account)
+    monkeypatch.setattr(hl, "market_order", order)
+    monkeypatch.setattr(pc.risk_mod, "calculate_position_size", calculate)
+    if case == "subaccount":
+        pc.open_manual_position(STRATEGY_ID, direction="short", risk_pct=1.0, stop_loss_price=110.0)
+        assert observed["request"] == {"testnet": True, "account_address": "0xSHORT", "require_connection": True}
+        assert observed["sizing"]["account_equity"] == 500
+        assert observed["sizing"]["risk_pct"] == 0.005
+        assert observed["order"] == (0.25, "0xSHORT")
+        assert observed["registered"] == 0.005
+        from forven.db import get_db
+        with get_db() as conn:
+            row = conn.execute("SELECT risk_pct FROM trades WHERE strategy_id=?", (STRATEGY_ID,)).fetchone()
+            assert row["risk_pct"] == 0.005
+    else:
+        monkeypatch.setattr(hl, "set_leverage", lambda *a, **kw: pytest.fail("unexpected venue change"))
+        with pytest.raises(pc.HTTPException) as caught:
+            pc.open_manual_position(STRATEGY_ID, direction="short", risk_pct=1.0, stop_loss_price=110.0)
+        assert caught.value.status_code in (409, 502)
+        assert "sensitive provider detail" not in caught.value.detail
+        assert "sizing" not in observed and "order" not in observed

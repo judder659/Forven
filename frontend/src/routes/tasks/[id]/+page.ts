@@ -3,6 +3,7 @@ import { getTaskAudit } from '$lib/api';
 import type { TaskContainer, TaskAuditEvent, TaskTranscriptMessage } from '$lib/api';
 
 export const ssr = false;
+export const prerender = false;
 
 interface TaskDetailData {
 	taskId: string;
@@ -13,9 +14,10 @@ interface TaskDetailData {
 	loadError: string | null;
 }
 
-export const load: PageLoad = async ({ params }) => {
+export const load: PageLoad = async ({ params, parent }) => {
 	const taskId = params.id ?? '';
 	try {
+		if (parent && !(await parent()).access?.granted) throw new Error('Sign in to view this run.');
 		const details = await getTaskAudit(taskId);
 		return {
 			taskId,

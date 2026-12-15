@@ -121,6 +121,22 @@ def manual_live_env(forven_db, monkeypatch):
 
 
 class TestManualLiveOpenIsBounded:
+    def test_unreadable_position_cap_blocks_before_leverage_or_orders(
+        self, manual_live_env: tuple, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from fastapi import HTTPException
+
+        from forven.db import kv_set
+        from forven.position_caps import KEY
+
+        pc, calls = manual_live_env
+        monkeypatch.setattr(pc.risk_mod, "get_risk_status", lambda: {"limits": {"max_risk_per_trade": 0.9}})
+        kv_set(KEY, {STRATEGY_ID: {"ceiling_usd": 0}})
+        with pytest.raises(HTTPException) as err:
+            pc.open_manual_position(STRATEGY_ID, direction="long", size=5.0, stop_loss_price=98.0)
+        assert err.value.status_code == 409
+        assert "ceiling" in err.value.detail and calls == []
+
     def test_oversized_manual_open_is_refused_by_the_clamp(self, manual_live_env, monkeypatch):
         """The pre-fix hole: an explicit `size` leaves risk_fraction None, so
         can_open substituted per_strategy_max and never saw the submitted size,
@@ -596,6 +612,18 @@ def mirror(forven_db, monkeypatch):
     )
     monkeypatch.setattr(propr, "set_leverage", lambda *a, **k: {"leverage": 1.0})
     monkeypatch.setattr(propr, "raw_positions", lambda: calls["positions"])
+    monkeypatch.setattr(propr, "resolve_account", lambda: ("test-account", "test-attempt"))
+    monkeypatch.setattr(propr, "list_orders", lambda *a, **k: [])
+
+    def get_order(oid: str) -> dict | None:
+        if oid != "oid-e" or not calls["orders"]:
+            return None
+        order = calls["orders"][-1]
+        return {"orderId": oid, "accountId": "test-account", "base": order["asset"], "side": "buy",
+                "status": "filled", "cumulativeQuantity": order["size"], "averageFillPrice": 50_005.0,
+                "reduceOnly": False}
+
+    monkeypatch.setattr(propr, "get_order", get_order)
     monkeypatch.setattr(
         propr, "market_order",
         lambda asset, side, size, **kw: calls["orders"].append({"asset": asset, "size": size})
@@ -664,7 +692,7 @@ class TestMirrorUnprotectedLeg:
         pm, calls, propr = mirror
         monkeypatch.setattr(
             propr, "market_order",
-            lambda asset, side, size, **kw: calls["orders"].append({"asset": asset})
+            lambda asset, side, size, **kw: calls["orders"].append({"asset": asset, "size": size})
             or {"entry_order_id": "oid-e", "entry_price": 50_005.0, "filled_size": size,
                 "protective_leg_failed": ["stop"]},
         )
@@ -687,7 +715,7 @@ class TestMirrorUnprotectedLeg:
         pm, calls, propr = mirror
         monkeypatch.setattr(
             propr, "market_order",
-            lambda asset, side, size, **kw: calls["orders"].append({"asset": asset})
+            lambda asset, side, size, **kw: calls["orders"].append({"asset": asset, "size": size})
             or {"entry_order_id": "oid-e", "entry_price": 50_005.0, "filled_size": size,
                 "protective_leg_failed": ["stop"]},
         )

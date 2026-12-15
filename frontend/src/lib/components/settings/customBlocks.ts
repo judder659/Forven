@@ -5,9 +5,11 @@
 import type { Component } from 'svelte';
 import AgentsLinkBlock from './blocks/AgentsLinkBlock.svelte';
 import AssistantProfileBlock from './blocks/AssistantProfileBlock.svelte';
+import DataKeyBlock from './blocks/DataKeyBlock.svelte';
 import PipelineStanceBlock from './blocks/PipelineStanceBlock.svelte';
 import RealMoneyStatus from './blocks/RealMoneyStatus.svelte';
 import ResearchBlock from './blocks/ResearchBlock.svelte';
+import StorageArchiveBlock from './blocks/StorageArchiveBlock.svelte';
 import SystemModeCard from './blocks/SystemModeCard.svelte';
 import ThroughputDialBlock from './blocks/ThroughputDialBlock.svelte';
 import WalletsBlock from './blocks/WalletsBlock.svelte';
@@ -26,6 +28,8 @@ export interface CustomBlock {
 const withSettings = (settings: Record<string, unknown>) => ({ settings });
 
 export const CUSTOM_BLOCKS: Record<string, CustomBlock> = {
+  'data-archive': { component: StorageArchiveBlock },
+  'system-api-keys': { component: DataKeyBlock, props: withSettings },
   'automation-mode': { component: SystemModeCard },
   'automation-probation': { component: ProbationAutomation },
   'trading-real-money': { component: RealMoneyStatus, props: withSettings },

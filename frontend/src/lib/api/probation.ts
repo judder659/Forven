@@ -13,7 +13,12 @@ export interface ProbationCheck {
 	label: string;
 	ok: boolean | null;
 	detail: string;
+	/** Historical responses included this flag. All current checks are mandatory. */
 	bypassable?: boolean;
+	code?: string | null;
+	current?: number | null;
+	required?: number | null;
+	unavailable_reason?: string | null;
 }
 
 export interface ProbationTrigger {
@@ -77,7 +82,13 @@ export interface ProbationLiveRecord {
 	triggers: ProbationTrigger[];
 }
 
+export interface MarketVolumeEvidence {
+	current: number | null;
+	required: number | null;
+}
+
 export interface ProbationEntryReport {
+	coin_volume?: MarketVolumeEvidence | null;
 	home_coin?: string;
 	paper_return_pct?: number | null;
 	unresolved_trades?: number;
@@ -113,6 +124,8 @@ export interface ProbationStatus {
 	open_positions?: number;
 	next_step?: ProbationNextStep | null;
 	ladder_size_pct?: number;
+	max_size_pct?: number;
+	size_increase_block?: string | null;
 	graduation?: { eligible: boolean; checks: ProbationCheck[]; failing: ProbationCheck[] };
 	entry?: ProbationEntryReport;
 }
@@ -140,6 +153,7 @@ export interface ProbationOverviewRow {
 }
 
 export interface ProbationReadyRow {
+	coin_volume?: MarketVolumeEvidence | null;
 	home_coin?: string;
 	need_trades?: number;
 	need_days?: number;
@@ -150,7 +164,7 @@ export interface ProbationReadyRow {
 	symbol: string;
 	timeframe: string;
 	eligible: boolean;
-	failing: { key: string; label: string; detail: string }[];
+	failing: (Omit<ProbationCheck, 'ok'> & { ok?: boolean | null })[];
 	confirmation: { matched: number; mismatched: number; closed: number };
 }
 
@@ -188,22 +202,26 @@ export function probationRefusal(error: unknown): ProbationRefusal | null {
 const post = <T>(path: string, body: unknown) =>
 	fetchApi<T>(path, { method: 'POST', body: JSON.stringify(body) });
 
-const strategyPath = (id: string, action = '') =>
-	`/probation/strategies/${encodeURIComponent(id)}${action ? `/${action}` : ''}`;
+function strategyPath(id: string, action = '') {
+	if (!id || id !== id.trim() || id === '.' || id === '..' || /[\\/]/.test(id) || [...id].some(c => c.charCodeAt(0) < 32)) {
+		throw new Error('Select a valid strategy in the Lab and retry.');
+	}
+	return `/probation/strategies/${encodeURIComponent(id)}${action ? `/${action}` : ''}`;
+}
 
 export const getProbationOverview = () => fetchApi<ProbationOverview>('/probation');
 export const getProbationBadges = () => fetchApi<ProbationBadges>('/probation/badges');
 export const getProbationStatus = (id: string) => fetchApi<ProbationStatus>(strategyPath(id));
 
-export const startProbation = (id: string, body: { confirm: string; bypass?: boolean; reason?: string }) =>
-	post<ProbationStatus>(strategyPath(id, 'start'), body);
+export const startProbation = (id: string, body: { confirm: string; reason?: string }) =>
+	post<ProbationStatus>(strategyPath(id, 'start'), { confirm: body.confirm, reason: body.reason });
 
 /** null follows the ladder again; 100 graduates (needs GO LIVE). */
 export const setProbationSize = (id: string, sizePct: number | null, confirm?: string) =>
 	post<ProbationStatus>(strategyPath(id, 'size'), { size_pct: sizePct, confirm: confirm ?? null });
 
-export const graduateProbation = (id: string, body: { confirm: string; bypass?: boolean }) =>
-	post<ProbationStatus>(strategyPath(id, 'graduate'), body);
+export const graduateProbation = (id: string, body: { confirm: string }) =>
+	post<ProbationStatus>(strategyPath(id, 'graduate'), { confirm: body.confirm });
 
 export const pauseProbation = (id: string, paused: boolean) =>
 	post<ProbationStatus>(strategyPath(id, 'pause'), { paused });

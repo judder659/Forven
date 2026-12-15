@@ -1,5 +1,8 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
+	import { beforeNavigate } from '$app/navigation';
+	import McpCredentialFields from '$lib/components/integrations/McpCredentialFields.svelte';
+	import { credentials, privateUrl, type CredentialField } from '$lib/utils/mcpServerDraft';
 	import IntegrationTabs from '$lib/components/integrations/IntegrationTabs.svelte';
 	import {
 		listMCPServers,
@@ -21,8 +24,8 @@
 	let createArgs: string[] = [''];
 	let createUrl = '';
 	let createEnabled = true;
-	let createEnv: { key: string; value: string }[] = [{ key: '', value: '' }];
-	let createHeaders: { key: string; value: string }[] = [{ key: '', value: '' }];
+	let createEnv: CredentialField[] = [{ key: '', value: '' }];
+	let createHeaders: CredentialField[] = [{ key: '', value: '' }];
 	let createToolsInclude = '';
 	let createToolsExclude = '';
 	let createError = '';
@@ -39,8 +42,8 @@
 		try {
 			const r = await listMCPServers();
 			servers = r.servers || [];
-		} catch (e) {
-			loadError = e instanceof Error ? e.message : String(e);
+		} catch {
+			loadError = 'Check that Forven is running and you have access.';
 			servers = [];
 		} finally {
 			loading = false;
@@ -61,13 +64,17 @@
 		createError = '';
 	}
 
-	function pairsToObject(rows: { key: string; value: string }[]): Record<string, string> {
-		const out: Record<string, string> = {};
-		for (const r of rows) {
-			const k = r.key.trim();
-			if (k) out[k] = r.value;
-		}
-		return out;
+	$: dirty = showCreate && Boolean(createName || createCommand || createUrl || createArgs.some(Boolean)
+		|| [...createEnv, ...createHeaders].some((row) => row.key || row.value) || createToolsInclude || createToolsExclude);
+
+	beforeNavigate((nav) => {
+		if (dirty && (nav.willUnload || creating || !confirm('Discard unsaved server settings?'))) nav.cancel();
+	});
+
+	function toggleCreate() {
+		if (creating || (dirty && !confirm('Discard unsaved server settings?'))) return;
+		resetCreate();
+		showCreate = !showCreate;
 	}
 
 	function parseToolList(s: string): string[] {
@@ -78,6 +85,7 @@
 	}
 
 	async function handleCreate() {
+		if (creating) return;
 		createError = '';
 		if (!createName.trim()) {
 			createError = 'Name is required.';
@@ -91,18 +99,33 @@
 			createError = 'URL is required for http transport.';
 			return;
 		}
+		let url: string | null = null;
+		let env: Record<string, string> = {};
+		let headers: Record<string, string> = {};
+		try {
+			if (createTransport === 'http') {
+				url = privateUrl(createUrl);
+				headers = credentials(createHeaders, true) as Record<string, string>;
+			} else {
+				env = credentials(createEnv) as Record<string, string>;
+			}
+		} catch (e) {
+			createError = e instanceof Error ? e.message : 'Check the credential names.';
+			return;
+		}
+		if (createEnabled && !confirm(createTransport === 'stdio'
+			? 'Enabling this server runs its command on this computer now and at startup. Only continue if you trust it.'
+			: 'Connect to this server and send any configured authentication headers?')) return;
 		creating = true;
 		try {
-			const argsArr = createArgs.map((a) => a.trim()).filter((a) => a.length > 0);
+			const argsArr = createTransport === 'stdio' ? createArgs.filter((arg) => arg.length > 0) : [];
 			const include = parseToolList(createToolsInclude);
 			await createMCPServer({
 				name: createName.trim(),
 				transport: createTransport,
 				command: createTransport === 'stdio' ? createCommand.trim() : null,
 				args: argsArr,
-				env: pairsToObject(createEnv),
-				url: createTransport === 'http' ? createUrl.trim() : null,
-				headers: createTransport === 'http' ? pairsToObject(createHeaders) : {},
+				env, url, headers,
 				enabled: createEnabled,
 				tools_include: include.length ? include : null,
 				tools_exclude: parseToolList(createToolsExclude),
@@ -110,8 +133,8 @@
 			showCreate = false;
 			resetCreate();
 			await load();
-		} catch (e) {
-			createError = e instanceof Error ? e.message : String(e);
+		} catch {
+			createError = 'Could not add this server. Check the name, transport and connection details, then retry.';
 		} finally {
 			creating = false;
 		}
@@ -119,35 +142,40 @@
 
 	async function handleDelete() {
 		const name = confirmDeleteName;
-		if (!name) return;
+		if (!name || busyName || !servers.some((server) => server.name === name)) return;
 		confirmDeleteName = '';
 		actionError = '';
 		busyName = name;
 		try {
-			await deleteMCPServer(name);
+			await deleteMCPServer(name, servers.find((server) => server.name === name)?.updated_at);
 			await load();
-		} catch (e) {
-			actionError = `Delete '${name}' failed: ${e instanceof Error ? e.message : String(e)}`;
+		} catch {
+			actionError = `Could not delete “${name}”. Refresh and check its settings before deciding again.`;
 		} finally {
 			busyName = '';
 		}
 	}
 
 	async function handleTest(name: string) {
+		if (busyName) return;
+		const item = servers.find((s) => s.name === name);
+		if (!item || (!item.enabled && !confirm(item.transport === 'stdio'
+			? 'Testing starts this disabled server once and runs its command on this computer. Continue?'
+			: 'Connect once to this disabled server using the saved headers?'))) return;
 		actionError = '';
 		busyName = name;
 		try {
 			const r = await testMCPServer(name);
 			if (r.ok) {
-				testResult[name] = { ok: true, msg: `OK (proto ${r.protocol_version})` };
+				testResult[name] = { ok: true, msg: 'Connection verified' };
 			} else {
-				testResult[name] = { ok: false, msg: r.error || 'unknown error' };
+				testResult[name] = { ok: false, msg: 'Check the server settings and credentials.' };
 			}
 			testResult = { ...testResult };
 			// Refresh persisted status / tool count so the table reflects reality.
 			await load();
-		} catch (e) {
-			testResult[name] = { ok: false, msg: e instanceof Error ? e.message : String(e) };
+		} catch {
+			testResult[name] = { ok: false, msg: 'Check that Forven is running and try again.' };
 			testResult = { ...testResult };
 		} finally {
 			busyName = '';
@@ -175,23 +203,17 @@
 
 <IntegrationTabs active="tool-servers">
 <div class="p-4 text-sc-ink">
-	<div class="flex items-center justify-between mb-4">
+	<div class="mb-4 flex flex-wrap items-start justify-between gap-3">
 		<div>
 			<h1 class="text-xl font-semibold">Agent Tool Servers</h1>
 			<p class="text-xs text-sc-ink3 mt-0.5 max-w-2xl">
-				The <span class="text-sc-ink2">outbound</span> direction: register an external MCP server
-				(a filesystem server, web search, a ticker API, …) and its tools become callable by
-				<span class="text-sc-ink2">Forven's own internal agents</span> — scoped per agent via
-				grants on each agent's page. Connecting an outside assistant <em>into</em> Forven is the
-				other tab (AI Clients); most setups never need anything here.
+				Give Forven agents tools from an external MCP server. Only add servers you trust.
+				Enabling a local server runs its command on this computer. Grant access per agent.
 			</p>
 		</div>
 		<button
-			class="terminal-button-primary text-sm"
-			on:click={() => {
-				resetCreate();
-				showCreate = !showCreate;
-			}}
+			class="terminal-button-primary shrink-0 whitespace-nowrap text-sm" disabled={creating}
+			on:click={toggleCreate}
 		>
 			{showCreate ? 'Cancel' : '+ Add Server'}
 		</button>
@@ -233,8 +255,8 @@
 						{#each createArgs as _, i}
 							<div class="flex gap-2">
 								<input
-									class="flex-1 bg-sc-bg border border-sc-line2 px-2 py-1 rounded font-mono"
-									bind:value={createArgs[i]}
+									class="min-w-0 flex-1 bg-sc-bg border border-sc-line2 px-2 py-1 rounded font-mono"
+									type="password" autocomplete="off" aria-label={`Argument ${i + 1}`} bind:value={createArgs[i]}
 									placeholder={i === 0 ? '-y' : i === 1 ? '@modelcontextprotocol/server-filesystem' : '/tmp/my dir'}
 								/>
 								<button
@@ -260,75 +282,15 @@
 						<span class="text-sc-ink2">URL</span>
 						<input
 							class="bg-sc-bg border border-sc-line2 px-2 py-1 rounded font-mono"
-							bind:value={createUrl}
+							type="password" autocomplete="off" bind:value={createUrl}
 							placeholder="https://mcp.example.com/rpc"
 						/>
 					</label>
-					<div class="flex flex-col gap-1 md:col-span-2">
-						<span class="text-sc-ink2">Headers</span>
-						{#each createHeaders as _, i}
-							<div class="flex gap-2">
-								<input
-									class="flex-1 bg-sc-bg border border-sc-line2 px-2 py-1 rounded font-mono"
-									bind:value={createHeaders[i].key}
-									placeholder="Authorization"
-								/>
-								<input
-									class="flex-1 bg-sc-bg border border-sc-line2 px-2 py-1 rounded font-mono"
-									bind:value={createHeaders[i].value}
-									placeholder="Bearer …"
-								/>
-								<button
-									type="button"
-									class="px-2 text-sc-ink3 hover:text-red-300"
-									on:click={() => (createHeaders = createHeaders.filter((_, j) => j !== i))}
-									title="Remove header"
-								>
-									×
-								</button>
-							</div>
-						{/each}
-						<button
-							type="button"
-							class="self-start text-[11px] text-sc-ink2 hover:text-sc-ink"
-							on:click={() => (createHeaders = [...createHeaders, { key: '', value: '' }])}
-						>
-							+ Add header
-						</button>
-					</div>
+					<McpCredentialFields headers bind:rows={createHeaders} disabled={creating} />
 				{/if}
-				<div class="flex flex-col gap-1 md:col-span-2">
-					<span class="text-sc-ink2">Environment variables</span>
-					{#each createEnv as _, i}
-						<div class="flex gap-2">
-							<input
-								class="flex-1 bg-sc-bg border border-sc-line2 px-2 py-1 rounded font-mono"
-								bind:value={createEnv[i].key}
-								placeholder="API_KEY"
-							/>
-							<input
-								class="flex-1 bg-sc-bg border border-sc-line2 px-2 py-1 rounded font-mono"
-								bind:value={createEnv[i].value}
-								placeholder="value"
-							/>
-							<button
-								type="button"
-								class="px-2 text-sc-ink3 hover:text-red-300"
-								on:click={() => (createEnv = createEnv.filter((_, j) => j !== i))}
-								title="Remove env var"
-							>
-								×
-							</button>
-						</div>
-					{/each}
-					<button
-						type="button"
-						class="self-start text-[11px] text-sc-ink2 hover:text-sc-ink"
-						on:click={() => (createEnv = [...createEnv, { key: '', value: '' }])}
-					>
-						+ Add env var
-					</button>
-				</div>
+				{#if createTransport === 'stdio'}
+					<McpCredentialFields bind:rows={createEnv} disabled={creating} />
+				{/if}
 				<label class="flex flex-col gap-1">
 					<span class="text-sc-ink2">Tools include (comma-separated, blank = all)</span>
 					<input
@@ -356,7 +318,7 @@
 			<div class="mt-3 flex justify-end gap-2">
 				<button
 					class="px-3 py-1.5 text-[12px] text-sc-ink2 hover:text-sc-ink"
-					on:click={() => (showCreate = false)}
+					on:click={toggleCreate}
 					disabled={creating}
 				>
 					Cancel
@@ -376,7 +338,7 @@
 		<div
 			class="mb-4 flex items-start justify-between gap-2 bg-red-950 border border-red-800 text-red-300 text-xs rounded px-3 py-2"
 		>
-			<span>{actionError}</span>
+			<span>{actionError} <button type="button" class="underline" on:click={() => { actionError = ''; void load(); }}>Refresh</button></span>
 			<button
 				class="text-red-400 hover:text-red-200"
 				on:click={() => (actionError = '')}
@@ -390,18 +352,21 @@
 	{#if loading}
 		<div class="text-xs text-sc-ink3">Loading…</div>
 	{:else if loadError}
-		<div class="text-xs text-red-400">{loadError}</div>
+		<div class="text-xs text-red-400" role="alert">
+			Could not load servers. {loadError}
+			<button class="ml-1 underline" type="button" on:click={load}>Retry</button>
+		</div>
 	{:else if servers.length === 0}
 		<div class="bg-sc-panel2 border border-sc-line rounded p-6 text-center">
-			<p class="text-sm text-sc-ink2">No agent tool servers configured — that's the normal state.</p>
+			<p class="text-sm text-sc-ink2">No agent tool servers configured.</p>
 			<p class="text-xs text-sc-ink3 mt-1">
 				Add one only when a Forven agent needs an external tool (e.g. web search during research).
-				To connect Claude/Cursor/Codex into Forven, use the AI Clients tab instead.
+				To connect an external assistant to Forven, open <a class="underline" href="/integrations">AI Clients</a>.
 			</p>
 		</div>
 	{:else}
-		<div class="bg-sc-panel2 border border-sc-line rounded overflow-hidden">
-			<table class="w-full text-xs">
+		<div class="bg-sc-panel2 border border-sc-line rounded overflow-x-auto">
+			<table class="server-list w-full text-xs">
 				<thead class="bg-sc-bg border-b border-sc-line">
 					<tr class="text-left text-sc-ink3">
 						<th class="px-3 py-2 font-medium">Name</th>
@@ -415,7 +380,7 @@
 				<tbody>
 					{#each servers as s (s.name)}
 						<tr class="border-t border-sc-line hover:bg-sc-panel2">
-							<td class="px-3 py-2 font-mono">
+							<td data-label="Name" class="px-3 py-2 font-mono break-all">
 								<a
 									href={`/integrations/mcp/${encodeURIComponent(s.name)}`}
 									class="text-sc-ink hover:underline"
@@ -423,16 +388,16 @@
 									{s.name}
 								</a>
 							</td>
-							<td class="px-3 py-2 text-sc-ink2">{s.transport}</td>
-							<td class="px-3 py-2">
+							<td data-label="Transport" class="px-3 py-2 text-sc-ink2">{s.transport}</td>
+							<td data-label="Enabled" class="px-3 py-2">
 								{#if s.enabled}
 									<span class="text-green-400">on</span>
 								{:else}
 									<span class="text-sc-ink3">off</span>
 								{/if}
 							</td>
-							<td class="px-3 py-2 text-sc-ink2">{s.registered_tool_count ?? 0}</td>
-							<td class="px-3 py-2 {statusClass(s)}">
+							<td data-label="Tools" class="px-3 py-2 text-sc-ink2">{s.registered_tool_count ?? 0}</td>
+							<td data-label="Last status" class="px-3 py-2 {statusClass(s)}">
 								{formatStatus(s)}
 								{#if testResult[s.name]}
 									<div class="mt-0.5 text-[10px] {testResult[s.name].ok ? 'text-green-300' : 'text-red-300'}">
@@ -440,18 +405,18 @@
 									</div>
 								{/if}
 							</td>
-							<td class="px-3 py-2 text-right">
+							<td data-label="Actions" class="px-3 py-2 text-right">
 								<button
 									class="px-2 py-0.5 text-[11px] text-sc-ink2 hover:text-sc-ink disabled:opacity-50"
 									on:click={() => handleTest(s.name)}
-									disabled={busyName === s.name}
+									disabled={Boolean(busyName)}
 								>
 									{busyName === s.name ? '…' : 'Test'}
 								</button>
 								<button
 									class="px-2 py-0.5 text-[11px] text-red-400 hover:text-red-300 disabled:opacity-50"
 									on:click={() => (confirmDeleteName = s.name)}
-									disabled={busyName === s.name}
+									disabled={Boolean(busyName)}
 								>
 									Delete
 								</button>
@@ -494,3 +459,16 @@
 	{/if}
 </div>
 </IntegrationTabs>
+
+
+<style>
+	@media (max-width: 680px) {
+		.server-list thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+		.server-list, .server-list tbody, .server-list tr { display: block; }
+		.server-list td { display: grid; grid-template-columns: 6rem minmax(0, 1fr); text-align: left; }
+		.server-list td::before { content: attr(data-label); grid-row: 1 / span 2; color: var(--sc-ink3); font-family: inherit; }
+		.server-list td:last-child { display: flex; align-items: center; justify-content: flex-end; gap: 0.75rem; }
+		.server-list td:last-child::before { margin-right: auto; }
+		.server-list td:last-child button { min-height: 2rem; }
+	}
+</style>

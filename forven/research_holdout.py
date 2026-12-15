@@ -180,8 +180,22 @@ def is_contaminated(row: Mapping[str, Any], settings: Mapping[str, Any]) -> bool
 def verdict(split: Mapping[str, Any], hurdle: Mapping[str, Any], min_trades: int) -> tuple[str, list[str]]:
     """PASS needs enough trades, a net profit, and no failed baseline hurdle."""
     oos = split.get("out_of_sample") if isinstance(split.get("out_of_sample"), Mapping) else {}
-    trades = int(float(oos.get("total_trades", oos.get("trades", 0)) or 0))
-    net = float(oos.get("total_return_pct", oos.get("total_return", 0.0)) or 0.0)
+    raw_count = oos.get("total_trades", oos.get("trades"))
+    raw_return = oos.get("total_return_pct", oos.get("total_return"))
+    try:
+        count = float(raw_count)
+        net = float(raw_return)
+        valid = (
+            not isinstance(raw_count, bool) and not isinstance(raw_return, bool)
+            and count.is_integer() and count >= 0 and np.isfinite(net)
+        )
+    except (TypeError, ValueError, OverflowError):
+        valid = False
+    if not valid:
+        # The period has been unsealed. Do not grant a second draw, invent a
+        # zero, or let a NaN bypass the nonpositive-return test.
+        return "REVIEW", ["The held-back trade count or net return is missing or invalid."]
+    trades = int(count)
     reasons = []
     if trades < min_trades:
         reasons.append(f"{trades} trades on the held-back period (needs {min_trades})")
@@ -200,6 +214,12 @@ def gate_message(state: Mapping[str, Any], *, stage: str = "paper") -> tuple[str
     if kind == "fail":
         detail = "; ".join(state.get("reasons") or []) or "no edge on the held-back period"
         return f"Held-back test failed: {detail}", "holdout_reject"
+    if kind == "review":
+        return (
+            f"Held-back test needs operator review. {state.get('reason') or 'The original result cannot be verified.'} "
+            "Check the original record or restore its backup. Do not repeat the test for these parameters.",
+            "holdout_review",
+        )
     if kind == "budget_exhausted":
         return (
             f"Held-back test budget for the '{state.get('family')}' family is spent "

@@ -23,6 +23,14 @@ describe('assistantHelpers', () => {
 		expect(getToolDisplay('assistant_custom_lookup').label).toBe('Custom lookup');
 	});
 
+	it('shows the exact target sent by the promotion tool schema', () => {
+		const action = getActionMeta('promote_strategy', { strategy_id: 'S42', new_status: 'paper' });
+		expect(action.details).toEqual([
+			{ label: 'Strategy', value: 'S42' },
+			{ label: 'Target stage', value: 'paper' },
+		]);
+	});
+
 	it('builds structured action metadata with risk tone', () => {
 		const live = getActionMeta('promote_strategy', {
 			strategy_id: 'S00719',

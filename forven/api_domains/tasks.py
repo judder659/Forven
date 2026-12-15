@@ -6,6 +6,7 @@ from fastapi import HTTPException
 
 from forven import api_core as core
 from forven.db import get_db, get_task_tool_calls, log_activity
+from forven.operational_privacy import log_view
 from forven.util import sanitize_json_floats
 
 log = logging.getLogger("forven.api")
@@ -199,7 +200,7 @@ def get_agent_tasks() -> list[dict[str, object]]:
         ),
         reverse=True,
     )
-    return merged[:200]
+    return log_view(merged[:200])
 
 
 def dismiss_agent_task(task_id: int, source: str | None = "agent_tasks", note: str | None = None) -> dict[str, object]:
@@ -321,7 +322,7 @@ def get_task_containers(
     params.append(normalized_limit)
     with get_db() as conn:
         rows = [dict(row) for row in conn.execute(sql, tuple(params)).fetchall()]
-    return {"tasks": [_normalize_task_container_row(row) for row in rows]}
+    return {"tasks": [log_view(_normalize_task_container_row(row)) for row in rows]}
 
 
 def get_task_container_audit(task_display_id: str) -> dict[str, object]:
@@ -354,7 +355,7 @@ def get_task_container_audit(task_display_id: str) -> dict[str, object]:
         audit_log = []
     from forven.db import get_task_messages
 
-    return sanitize_json_floats({
+    return log_view(sanitize_json_floats({
         "task": task,
         "audit_log": audit_log,
         "tool_calls": tool_calls,
@@ -362,7 +363,7 @@ def get_task_container_audit(task_display_id: str) -> dict[str, object]:
         # tool calls w/ args+results → nudges/events) — the run's thought
         # process, streamed to agent_task_messages while the run executed.
         "transcript": get_task_messages(display_id),
-    })
+    }))
 
 
 def get_task_transcript(task_display_id: str) -> dict[str, object]:
@@ -376,11 +377,11 @@ def get_task_transcript(task_display_id: str) -> dict[str, object]:
         raise HTTPException(status_code=400, detail="task_display_id is required")
     from forven.db import get_task_messages
 
-    return sanitize_json_floats({
+    return log_view(sanitize_json_floats({
         "task_display_id": normalized,
         "messages": get_task_messages(normalized),
         "tool_calls": get_task_tool_calls(normalized),
-    })
+    }))
 
 
 def task_containers_stub() -> list[dict[str, object]]:
@@ -443,7 +444,7 @@ def get_pipeline_errors_stub(limit: int = 50) -> list[dict[str, object]]:
         current = dict(row)
         current["error_number"] = idx
         out.append(current)
-    return out
+    return log_view(out)
 
 
 def get_pipeline_activity_stub(limit: int = 50) -> list[dict[str, object]]:
@@ -469,7 +470,7 @@ def get_pipeline_activity_stub(limit: int = 50) -> list[dict[str, object]]:
                 "timestamp": row["created_at"],
             }
         )
-    return payload
+    return log_view(payload)
 
 
 def seed_pipeline() -> dict[str, object]:

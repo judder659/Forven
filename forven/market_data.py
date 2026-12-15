@@ -8,6 +8,9 @@ import re
 import threading
 import time
 import urllib.request
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import timezone
 
 import pandas as pd
@@ -45,22 +48,17 @@ def _interval_to_timedelta(interval: str | None) -> pd.Timedelta | None:
     return pd.Timedelta(milliseconds=ms) if ms else None
 
 
-def _resolve_clean_grid(index: pd.DatetimeIndex, interval: str | None):
+def _resolve_clean_grid(index: pd.DatetimeIndex, interval: str | None) -> pd.Timedelta | None:
     """Resolve the regularization grid for ``clean_ohlcv``.
 
-    Priority: the caller's explicit interval, then pandas' inferred frequency,
-    then the median bar spacing observed in the data. Never falls back to a
-    hardcoded 1h grid — re-gridding a 15m/4h/1d series at 1h fabricates bars.
-    Returns a freq usable by ``DataFrame.asfreq`` or None (skip re-gridding).
+    Use the caller's interval or the median observed spacing. Crypto trades
+    continuously, so calendar offsets such as business days are inappropriate.
     """
     freq = _interval_to_timedelta(interval)
     if freq is not None:
         return freq
     if len(index) < 3:
         return None
-    inferred = pd.infer_freq(index)
-    if inferred:
-        return inferred
     spacing = index.to_series().diff().median()
     if pd.notna(spacing) and spacing > pd.Timedelta(0):
         return spacing
@@ -81,12 +79,17 @@ def clean_ohlcv(df: pd.DataFrame, *, interval: str | None = None) -> pd.DataFram
     if df is None or df.empty:
         return df
 
-    out = df.copy()
-    out = out[~out.index.duplicated(keep="last")]
-    out = out.sort_index()
+    out = df.loc[df.index.notna() & ~df.index.duplicated(keep="last")].sort_index()
+    if out.empty:
+        return out
 
     freq = _resolve_clean_grid(out.index, interval)
-    if freq is not None:
+    # A corrupt timestamp or a small sample spanning a long outage must not
+    # allocate a dense frame for the entire gap. For a dense series this
+    # condition also skips an unnecessary copy and two index membership scans.
+    span = (out.index[-1] - out.index[0]) // freq if freq is not None else 0
+    sparse = span > max(4096, 4 * len(out))
+    if freq is not None and not sparse and span + 1 > len(out):
         real_index = out.index
         try:
             regridded = out.asfreq(freq)
@@ -96,14 +99,12 @@ def clean_ohlcv(df: pd.DataFrame, *, interval: str | None = None) -> pd.DataFram
         # off-grid (asfreq would silently drop it), skip re-gridding.
         if regridded is not None and real_index.isin(regridded.index).all():
             out = regridded
-            out = out.ffill(limit=3)
-            gap_mask = ~out.index.isin(real_index)
-            if gap_mask.any():
-                out.loc[gap_mask, "volume"] = 0.0
-        else:
-            out = out.ffill(limit=3)
-    else:
+    # Never let a forward fill invent traded volume, even for a timestamp
+    # that was present in the source. Don't carry prices across extreme gaps.
+    if not sparse:
+        volume = out["volume"].fillna(0.0)
         out = out.ffill(limit=3)
+        out["volume"] = volume
 
     tr = pd.concat(
         [
@@ -358,9 +359,11 @@ def _binance_exchange():
     """Lazy, process-wide ccxt Binance client (public market data, rate-limited)."""
     global _BINANCE_EXCHANGE
     if _BINANCE_EXCHANGE is None:
-        import ccxt
+        from forven.preflight import load_ccxt
 
-        _BINANCE_EXCHANGE = ccxt.binance({"enableRateLimit": True})
+        ccxt = load_ccxt()
+
+        _BINANCE_EXCHANGE = ccxt.binance({"enableRateLimit": True, "options": {"fetchMarkets": {"types": ["spot"]}}})
     return _BINANCE_EXCHANGE
 
 
@@ -459,27 +462,46 @@ def _binance_symbol(coin: str) -> str:
 
 _PERP_MARKETS_CACHE: dict[str, object] = {"loaded_at": 0.0, "symbols": frozenset()}
 _PERP_MARKETS_TTL_SECONDS = 3600.0
+_PERP_DISCOVERY_LOCK = threading.Lock()
+_PERP_RETRY_SECONDS = 30.0
 
 
-def _perp_symbols() -> frozenset:
-    """Unified symbols of listed Binance USD-M linear perps (cached ~1h)."""
-    now = time.time()
-    if now - float(_PERP_MARKETS_CACHE["loaded_at"]) < _PERP_MARKETS_TTL_SECONDS:
-        return _PERP_MARKETS_CACHE["symbols"]
-    if binance_cooldown_remaining() > 0:
-        return _PERP_MARKETS_CACHE["symbols"]
+def _perp_symbols() -> frozenset[str]:
+    """Share one USD-M market discovery across price and candle workers."""
+    cache = _PERP_MARKETS_CACHE
+    if time.time() - float(cache["loaded_at"]) < _PERP_MARKETS_TTL_SECONDS:
+        return cache["symbols"]
+    # A daemon deadline stops waiting for a result, not the underlying HTTP
+    # worker. A second request must not race load_markets on the same client.
+    if not _PERP_DISCOVERY_LOCK.acquire(timeout=5.0):
+        raise TimeoutError("Binance market discovery is still running")
     try:
-        markets = _binance_futures_exchange().load_markets()
-        symbols = frozenset(
-            sym for sym, m in markets.items()
-            if isinstance(m, dict) and m.get("swap") and m.get("linear") and m.get("active", True)
-        )
-        _PERP_MARKETS_CACHE["symbols"] = symbols
-        _PERP_MARKETS_CACHE["loaded_at"] = now
-    except Exception as exc:
-        _note_binance_rate_limit(exc, _binance_futures_exchange())
-        log.warning("Could not load Binance USD-M markets (perp resolution degraded to spot): %s", exc)
-    return _PERP_MARKETS_CACHE["symbols"]
+        if (time.time() - float(cache["loaded_at"]) < _PERP_MARKETS_TTL_SECONDS
+                or time.monotonic() < float(cache.get("retry_after", 0))
+                or binance_cooldown_remaining() > 0):
+            if not cache["symbols"]:
+                raise RuntimeError("Binance market discovery temporarily unavailable")
+            return cache["symbols"]
+        client = _binance_futures_exchange()
+        try:
+            markets = client.load_markets()
+            symbols = frozenset(
+                sym for sym, m in markets.items()
+                if isinstance(m, dict) and m.get("swap") and m.get("linear") and m.get("active", True)
+            )
+            if not symbols:
+                raise ValueError("No active linear swaps in USD-M response")
+        except Exception as exc:
+            _note_binance_rate_limit(exc, client)
+            cache["retry_after"] = time.monotonic() + _PERP_RETRY_SECONDS
+            if not cache["symbols"]:
+                raise RuntimeError("Binance market discovery failed") from exc
+            log.warning("Binance USD-M discovery failed, retaining prior listings: %s", exc)
+        else:
+            cache.update(symbols=symbols, loaded_at=time.time(), retry_after=0.0)
+        return cache["symbols"]
+    finally:
+        _PERP_DISCOVERY_LOCK.release()
 
 
 def resolve_binance_market(coin: str) -> tuple[object, str, str]:
@@ -789,10 +811,15 @@ def _binance_futures_exchange():
     """Lazy ccxt Binance USDⓈ-M FUTURES client (funding/OI live on the perp venue)."""
     global _FUTURES_BINANCE_EXCHANGE
     if _FUTURES_BINANCE_EXCHANGE is None:
-        import ccxt
+        from forven.preflight import load_ccxt
+
+        ccxt = load_ccxt()
 
         _FUTURES_BINANCE_EXCHANGE = ccxt.binance(
-            {"options": {"defaultType": "future"}, "enableRateLimit": True}
+            # The default also downloads spot and inverse catalogs. Both can
+            # delay the first USD-M price past the daemon's 8-second deadline.
+            {"options": {"defaultType": "future", "fetchMarkets": {"types": ["linear"]}},
+             "enableRateLimit": True}
         )
     return _FUTURES_BINANCE_EXCHANGE
 
@@ -872,6 +899,19 @@ def _read_binance_funding_parquet_series(symbol: str, start_ms: int, end_ms: int
         return []
 
 
+_LOCAL_REPLAY: ContextVar[bool] = ContextVar("forven_local_market_replay", default=False)
+
+
+@contextmanager
+def local_market_replay() -> Iterator[None]:
+    """Read collected history only, with no venue client or live cache access."""
+    token = _LOCAL_REPLAY.set(True)
+    try:
+        yield
+    finally:
+        _LOCAL_REPLAY.reset(token)
+
+
 def fetch_binance_funding_series(coin: str, start_ms: int | None = None, end_ms: int | None = None) -> list[tuple[int, float]]:
     """Binance funding as (timestamp_ms, PER-HOUR rate) pairs over a window — a
     drop-in for ``market_data_collector.get_funding_rate_series`` (which is HL).
@@ -883,6 +923,9 @@ def fetch_binance_funding_series(coin: str, start_ms: int | None = None, end_ms:
     now = time.time()
     end_ms = int(end_ms) if end_ms else int(now * 1000)
     start_ms = int(start_ms) if start_ms else end_ms - 730 * 24 * 3600 * 1000
+    if _LOCAL_REPLAY.get():
+        return [(ts, value) for ts, value in _read_binance_funding_parquet_series(symbol, start_ms, end_ms)
+                if start_ms <= ts <= end_ms]
     cached = _FUNDING_SERIES_CACHE.get(symbol)
     if cached and (now - cached[0]) < _SERIES_CACHE_TTL and cached[1] <= start_ms and end_ms <= cached[2]:
         rows, per_hour = cached[3], cached[4]
@@ -922,6 +965,9 @@ def fetch_binance_oi_series(coin: str, start_ms: int | None = None, end_ms: int 
     now = time.time()
     end_ms = int(end_ms) if end_ms else int(now * 1000)
     start_ms = int(start_ms) if start_ms else end_ms - 30 * 24 * 3600 * 1000
+    if _LOCAL_REPLAY.get():
+        # Local open interest is merged by data_manager.enrich.
+        return []
     cached = _OI_SERIES_CACHE.get(symbol)
     # Only the identical request: a fetch returns at most 500 points from its own
     # ``since``, so a cached wider window cannot answer another one the way a fresh

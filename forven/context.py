@@ -1,12 +1,11 @@
 """Brain context builder — assembles workspace files + SQLite state into system prompts."""
 
-import json
 import logging
 from datetime import date, datetime, timedelta, timezone
 
 log = logging.getLogger("forven.context")
 
-from forven.db import get_open_trades, get_recent_trades, get_strategies, list_approvals
+from forven.db import get_db, get_open_trades, get_recent_trades, list_approvals
 from forven.strategy_diversity import render_failure_taxonomy, render_strategy_diversity_guard
 from forven.workspace import (
     read_operator_profile,
@@ -296,7 +295,6 @@ def _format_pending_approvals_compact(limit: int = 8) -> str:
 def _get_recent_task_context(agent_id: str, limit: int = 10) -> str:
     """Return recent task summaries from conversation_state when available."""
     try:
-        from forven.db import get_db
         import json as _json
 
         with get_db() as conn:
@@ -532,40 +530,27 @@ def _format_market_regime() -> str:
 
 
 def _format_evolution_status() -> str:
-    """Format strategy evolution pipeline for Brain context."""
-    strategies = get_strategies()
-    if not strategies:
-        return ""
-
-    def _normalize_status(raw: str | None) -> str:
-        normalized = str(raw or "").strip().lower()
-        aliases = {
-            "researching": "quick_screen",
-            "developing": "quick_screen",
-            "backtesting": "gauntlet",
-            "paper_trading": "paper",
-            "deployed": "live_graduated",
-            "review": "live_graduated",
-            "ceo_review": "live_graduated",
-            "retired": "archived",
-            "trash": "archived",
-            "killed": "archived",
-        }
-        return aliases.get(normalized, normalized or "unknown")
-
-    by_status = {}
-    for s in strategies:
-        status = _normalize_status(s.get("stage") or s.get("status"))
-        by_status.setdefault(status, []).append(s)
+    """Ground the Brain in the same active funnel and queue as the Pipeline page."""
+    from forven.pipeline_activity import pipeline_activity
 
     lines = ["# EVOLUTION PIPELINE"]
-    for status in ["live_graduated", "paper", "gauntlet", "quick_screen", "archived", "rejected"]:
-        count = len(by_status.get(status, []))
-        if count > 0:
-            names = ", ".join(s.get("name", s["id"]) for s in by_status[status][:5])
-            lines.append(f"- {status}: {count} ({names})")
-
-    return "\n".join(lines) if len(lines) > 1 else ""
+    try:
+        snapshot = pipeline_activity(get_db)
+    except Exception:
+        log.warning("Could not read the pipeline for the Brain", exc_info=True)
+        return "\n".join([*lines, "Pipeline data unavailable. Check Diagnostics before queueing work."])
+    stages = snapshot["by_pipeline_stage"]
+    lines.append("Active by stage: " + (", ".join(f"{key}: {value}" for key, value in stages.items()) or "none"))
+    lines.append("Pre-paper workflows: " + ", ".join(
+        f"{key}: {value}" for key, value in snapshot["workflows"].items()
+    ))
+    wait = snapshot["largest_wait"]
+    if wait:
+        lines.append(f"Largest wait: {wait['count']} {wait['status']} at {wait['stage']} / {wait['step'] or 'no step'}")
+    sample = snapshot["workers"]
+    active = sample["active"] if sample["state"] == "recent" else "unknown"
+    lines.append(f"Active Gauntlet workers: {active} (scheduler sample {sample['state']})")
+    return "\n".join(lines)
 
 
 def _format_recent_approval_feedback(limit: int = 20) -> str:
@@ -616,59 +601,31 @@ def _format_recent_approval_feedback(limit: int = 20) -> str:
     return "\n".join(lines)
 
 
-_REGISTRY_TERMINAL_STATUSES = {"archived", "rejected"}
-_REGISTRY_MAX_ROWS = 150
-
-
 def _format_strategy_registry() -> str:
-    """Format the ACTIVE strategy registry for context.
+    """Summarize the visible active strategy IDs without loading the archive."""
+    from forven.pipeline_activity import active_strategy_preview
 
-    Excludes terminal strategies (archived / rejected). They accumulate without
-    bound — once the table held ~4K rows, dumping every one ballooned the Brain
-    prompt to ~79K tokens, burying the model (near-empty outputs) and burning
-    provider quota. Only live/in-flight strategies inform Brain decisions, and a
-    hard cap keeps the block bounded even as the active set grows. get_strategies()
-    returns rows ordered by ``updated_at DESC``, so the cap retains the most
-    recently-touched strategies and notes how many were elided.
-    """
-    strategies = [
-        s for s in get_strategies()
-        if str(s.get("status") or "").strip().lower() not in _REGISTRY_TERMINAL_STATUSES
-    ]
-    if not strategies:
+    try:
+        total, rows = active_strategy_preview(get_db)
+    except Exception:
+        log.warning("Could not read the active strategy registry", exc_info=True)
+        return "# STRATEGIES\nRegistry unavailable. Check Diagnostics before changing candidates."
+    if not rows:
         return ""
 
-    total = len(strategies)
     lines = ["# STRATEGIES"]
-    for s in strategies[:_REGISTRY_MAX_ROWS]:
-        metrics = _coerce_metrics(s.get("metrics"))
-
-        fitness = metrics.get("fitness_score", "?")
-        sharpe = metrics.get("sharpe_ratio", "?")
+    for row in rows:
+        name = " ".join(str(row.get("name") or "").split())[:100]
+        fitness = row["fitness"] if type(row["fitness"]) in (float, int) else "?"
+        sharpe = row["sharpe"] if type(row["sharpe"]) in (float, int) else "?"
         lines.append(
-            f"- [{s.get('status', '?')}] {s.get('name', s['id'])} "
+            f"- [{row['pipeline_stage']}] {row['id']} {name} "
             f"| Fitness: {fitness} | Sharpe: {sharpe} "
-            f"| {s.get('symbol', '')} {s.get('timeframe', '')}"
+            f"| {row['symbol'] or ''} {row['timeframe'] or ''}"
         )
-    if total > _REGISTRY_MAX_ROWS:
+    if total > len(rows):
         lines.append(
-            f"- … and {total - _REGISTRY_MAX_ROWS} more active strategies "
-            f"(showing the {_REGISTRY_MAX_ROWS} most recently updated)"
+            f"- … and {total - len(rows)} more active strategies "
+            f"(showing the {len(rows)} most recently updated)"
         )
     return "\n".join(lines)
-
-
-def _coerce_metrics(raw_metrics) -> dict:
-    """Safely coerce strategy metrics into a dict."""
-    if isinstance(raw_metrics, dict):
-        return raw_metrics
-    if isinstance(raw_metrics, str):
-        text = raw_metrics.strip()
-        if not text:
-            return {}
-        try:
-            parsed = json.loads(text)
-        except Exception:
-            return {}
-        return parsed if isinstance(parsed, dict) else {}
-    return {}

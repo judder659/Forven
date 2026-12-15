@@ -22,7 +22,7 @@ from __future__ import annotations
 import asyncio
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel
 
 from forven import self_update
@@ -30,10 +30,18 @@ from forven.api_security import require_operator_access
 
 router = APIRouter(tags=["system"], dependencies=[Depends(require_operator_access)])
 log = logging.getLogger("forven.updates")
+_BOOT_RUNTIME = self_update.capture_update_runtime()
+
+
+@router.get("/api/system/update/runtime")
+def get_update_runtime(response: Response) -> dict[str, str | None]:
+    """Identify this API worker without reading the post-update checkout."""
+    response.headers["Cache-Control"] = "no-store"
+    return dict(_BOOT_RUNTIME)
 
 
 @router.get("/api/system/update/check")
-def get_update_check(fetch: bool = True):
+def get_update_check(fetch: bool = True) -> dict:
     return self_update.check_for_update(fetch=fetch)
 
 
@@ -42,12 +50,12 @@ class UpdateChannelBody(BaseModel):
 
 
 @router.get("/api/system/update/channel")
-def get_update_channel():
+def get_update_channel() -> dict:
     return self_update.get_channel()
 
 
 @router.post("/api/system/update/channel")
-def post_update_channel(body: UpdateChannelBody):
+def post_update_channel(body: UpdateChannelBody) -> dict:
     if self_update.get_channel()["locked"]:
         raise HTTPException(
             status_code=409,
@@ -57,12 +65,33 @@ def post_update_channel(body: UpdateChannelBody):
         return self_update.set_channel(body.channel)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Could not save the update channel. Check free space and write permissions for FORVEN_HOME.",
+        ) from exc
+
+
+class UpdateReview(BaseModel):
+    install_id: str
+    current_sha: str
+    target_sha: str
+    target_version: str | None
+    channel: str
+    target_remote: str
+    target_branch: str
 
 
 @router.post("/api/system/update/apply", status_code=202)
-async def post_update_apply(fetch: bool = True):
+async def post_update_apply(fetch: bool = True, expected: UpdateReview | None = None) -> dict:
+    if expected is not None and (
+        expected.install_id != _BOOT_RUNTIME["install_id"] or expected.current_sha != _BOOT_RUNTIME["boot_sha"]
+    ):
+        return {"status": "blocked", "restart_pending": False, "reason": "The running installation changed. Check again."}
     try:
-        result = await asyncio.to_thread(self_update.apply_update, fetch=fetch)
+        result = await asyncio.to_thread(
+            self_update.apply_update, fetch=fetch, expected=expected.model_dump() if expected else None,
+        )
     except RuntimeError as exc:
         # An unexpected git failure (a local file in the way, a broken index):
         # report it so the UI can show it next to a Retry button.

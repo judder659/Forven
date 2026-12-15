@@ -60,7 +60,7 @@ export function getActionMeta(name?: string, input?: Record<string, unknown>): A
 
 	if (name === 'promote_strategy') {
 		const sid = String(data.strategy_id ?? data.id ?? '').trim();
-		const stage = String(data.target_stage ?? data.stage ?? '').trim();
+		const stage = String(data.new_status ?? data.target_stage ?? data.to_status ?? data.stage ?? '').trim();
 		const reason = String(data.reason ?? '').trim();
 		if (sid) details.push({ label: 'Strategy', value: sid });
 		if (stage) details.push({ label: 'Target stage', value: stage });

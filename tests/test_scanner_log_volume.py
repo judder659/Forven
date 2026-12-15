@@ -23,7 +23,7 @@ def _row(strategy_id: str, *, entry: bool = False, exit_: bool = False) -> dict:
 def test_no_signal_evaluations_log_at_debug(monkeypatch, caplog):
     rows = [_row("S-quiet"), _row("S-entry", entry=True), _row("S-exit", exit_=True)]
     monkeypatch.setattr(scanner, "_scan_asset_group", lambda *args, **kwargs: rows)
-    monkeypatch.setattr("forven.db.record_signal_result", lambda *args, **kwargs: 1)
+    monkeypatch.setattr("forven.db.record_signal_results", lambda records: [1] * len(records))
 
     strategies = {row["strategy_id"]: {"asset": "BTC"} for row in rows}
     with caplog.at_level(logging.DEBUG, logger=scanner.log.name):

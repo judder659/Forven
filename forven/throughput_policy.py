@@ -2,8 +2,8 @@
 
 One dial — trickle / conserve / balanced / max — trading discovery speed
 against AI-call volume and machine load. Applying a preset writes the REAL
-knob values (the settings UI fills the fields and saves through the normal
-per-section endpoints); nothing named is persisted. The active preset is
+knob values. The Wizard submits one preset name for an atomic write while
+Settings can also edit the individual fields. No preset name is persisted. The active preset is
 therefore DERIVED: current post-coercion values are compared against each
 bundle, and anything that matches no bundle is "custom". This module is the
 single owner of the bundles and the derivation so the Settings UI, the API
@@ -99,6 +99,17 @@ THROUGHPUT_PRESETS: dict[str, dict[str, int]] = {
         _CREATION_BUDGET_KEY: 120,
     },
 }
+
+
+def apply_throughput_preset(settings: dict, name: object) -> None:
+    """Apply exactly the eight reviewed fields to one in-memory settings snapshot."""
+    if not isinstance(name, str) or name not in THROUGHPUT_PRESETS:
+        raise ValueError(f"Supply only a throughput preset of {', '.join(THROUGHPUT_PRESETS)}.")
+    bundle = THROUGHPUT_PRESETS[name]
+    settings.update({key: bundle[key] for key in THROUGHPUT_DEFAULTS})
+    settings["research_settings"] = {
+        **(settings.get("research_settings") or {}), _CREATION_BUDGET_KEY: bundle[_CREATION_BUDGET_KEY],
+    }
 
 
 def _clamp(key: str, value: Any) -> int:

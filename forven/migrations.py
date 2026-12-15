@@ -28,8 +28,12 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable
+
+from forven.strategy_references import saved_reference_id
 
 log = logging.getLogger("forven.migrations")
 
@@ -47,6 +51,80 @@ class Migration:
 
     name: str
     up: Callable[[sqlite3.Connection], None]
+
+
+def _linked_ids(conn: sqlite3.Connection, keys: set[str], *, lab: bool = False) -> set[str]:
+    """Find references outside the two report tables that may move with a template.
+
+    Operational tables also use plain-text owners (notably probation and
+    approvals). Include declared foreign keys under any name so a newer
+    extension cannot lose rows to a cascading delete or key update.
+    """
+    if not keys:
+        return set()
+    refs = conn.execute(
+        """SELECT m.name, fk."from" FROM sqlite_master m, pragma_foreign_key_list(m.name) fk
+           WHERE m.type='table' AND lower(fk."table")='strategies'
+           UNION
+           SELECT m.name, c.name FROM sqlite_master m, pragma_table_info(m.name) c
+           WHERE m.type='table' AND (
+               lower(c.name) GLOB '*strategy_id' OR lower(c.name)='strategy'
+               OR (m.name='approvals' AND c.name='target_id')
+           )"""
+    ).fetchall()
+    protected: set[str] = set()
+    values = sorted(keys)
+    for table, column in refs:
+        if not lab and table in {"backtest_results", "backtest_runs"} and column == "strategy_id":
+            continue
+        # Bind values and quote schema-owned identifiers, including extension tables.
+        name = '"' + table.replace('"', '""') + '"'
+        field = '"' + column.replace('"', '""') + '"'
+        for offset in range(0, len(values), 500):
+            batch = values[offset:offset + 500]
+            slots = ",".join("?" for _ in batch)
+            protected.update(row[0] for row in conn.execute(
+                f"SELECT DISTINCT {field} FROM {name} WHERE {field} IN ({slots})", batch,
+            ))
+    return protected
+
+
+def normalize_report_references(conn: sqlite3.Connection, candidates: dict[str, str], lab_path: Path) -> None:
+    """Normalize only unambiguous system template aliases, never an operational owner."""
+    if not candidates:
+        return
+    # The alias must still resolve to this exact system owner after restart.
+    candidates = {key: target for key, target in candidates.items() if saved_reference_id(conn, key) == key}
+    if not candidates:
+        return
+    keys = set(candidates) | set(candidates.values())
+    try:
+        protected = _linked_ids(conn, keys)
+        if lab_path.exists():
+            with closing(sqlite3.connect(lab_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as lab:
+                lab.execute("PRAGMA query_only=ON")
+                protected.update(_linked_ids(lab, keys, lab=True))
+    except (OSError, sqlite3.Error):
+        # Normalizing a template name is optional. Never guess about another
+        # database's ownership or initialize it from the primary DB migration.
+        logging.getLogger(__name__).warning(
+            "Kept existing strategy IDs. Check the database files and their permissions before normalizing references."
+        )
+        return
+    reports = ["backtest_results"]
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='backtest_runs'").fetchone():
+        reports.append("backtest_runs")
+    for key, target in candidates.items():
+        if key in protected or target in protected or any(conn.execute(
+            f"SELECT 1 FROM {table} WHERE strategy_id=? LIMIT 1", (target,),
+        ).fetchone() for table in reports):
+            continue
+        # Keep all rowids, report payloads and references intact. Defer the
+        # report FK only until the enclosing startup transaction commits.
+        conn.execute("PRAGMA defer_foreign_keys=ON")
+        conn.execute("UPDATE strategies SET id=?,display_id=? WHERE id=?", (target, target, key))
+        for table in reports:
+            conn.execute(f"UPDATE {table} SET strategy_id=? WHERE strategy_id=?", (target, key))
 
 
 def _m_2026_04_ai_dropzone_sessions(conn: sqlite3.Connection) -> None:
@@ -276,97 +354,35 @@ def _m_2026_06_direction_book_columns(conn: sqlite3.Connection) -> None:
 
 
 def _m_2026_06_live_max_concurrent_default_bump(conn: sqlite3.Connection) -> None:
-    """Raise a STALE persisted live concurrency cap from the old default (1) to 5.
+    """Record the retired default change without rewriting a saved risk limit.
 
-    The live max_concurrent_positions default was raised 1 -> 5 (bounded-N
-    diversification on the one shared wallet, still bounded by margin +
-    portfolio-budget). Changing the CODE default does not touch an already-
-    persisted forven:settings blob — on existing installs that blob pins the
-    OLD default of 1, so live would silently stay capped at 1.
-
-    This one-shot rewrites a persisted value of EXACTLY 1 (the legacy default)
-    to 5. It runs once (recorded in schema_migrations), so a LATER deliberate
-    operator choice of 1 is preserved. It never touches paper
-    (paper_max_concurrent_positions) and never seeds a blob that doesn't exist
-    (fresh installs already get 5 from the code default).
-
-    Idempotent: re-running is a no-op because the value is no longer 1 (and the
-    migration is recorded after first apply).
+    The historical migration raised an explicit one-position limit to five.
+    There is no provenance distinguishing an old default from an intentional
+    limit. Keep its immutable name in the migration ledger for both old and
+    new profiles. A change in default applies only to unset fields.
     """
-    row = conn.execute("SELECT value FROM kv WHERE key = 'forven:settings'").fetchone()
-    if row is None:
-        return
-    raw = row[0]
-    try:
-        settings = json.loads(raw) if isinstance(raw, (str, bytes, bytearray)) else raw
-    except Exception:
-        return
-    if not isinstance(settings, dict):
-        return
-    # Only bump the exact legacy default; leave any deliberate non-1 value alone.
-    if settings.get("max_concurrent_positions") != 1:
-        return
-    settings["max_concurrent_positions"] = 5
-    conn.execute(
-        "UPDATE kv SET value = ? WHERE key = 'forven:settings'",
-        (json.dumps(settings),),
-    )
-    log.info("Bumped stale persisted live max_concurrent_positions 1 -> 5")
+    return None
 
 
 def _m_2026_06_unique_open_trade(conn: sqlite3.Connection) -> None:
-    """M1: a partial UNIQUE index preventing two OPEN trades on the same
-    (strategy, asset, direction) — the durable guard against the duplicate-open
-    race where two overlapping execution scans both pass can_open() and both
-    insert.
+    """Prevent duplicate opens without inferring that an exchange position closed.
 
-    Keyed on COALESCE(NULLIF(strategy_id,''), strategy) to match the engine's
-    own strategy-id resolution, and on `direction` so a legitimate same-strategy
-    long+short (paper) or per-book long/short isolation is NOT rejected — the
-    index is strictly looser than can_open Rule 2, so it only ever catches the
-    true race (two identical opens).
-
-    Pre-existing duplicate OPEN rows would make CREATE UNIQUE INDEX fail, so we
-    FIRST collapse any duplicates (keep the earliest by opened_at/created_at,
-    demote the rest to CLOSED + drop their portfolio_positions rows). Idempotent:
-    the dedupe is a no-op once there are no dups, and the index uses IF NOT EXISTS.
+    SQLite validates the old rows when building the partial unique index.
+    Ambiguous rows and their reservations must survive a rejected upgrade.
+    After reconciliation, retrying the same migration installs the index.
     """
-    key_expr = "COALESCE(NULLIF(strategy_id, ''), strategy)"
-    dup_rows = conn.execute(
-        f"""
-        SELECT id, {key_expr} AS k, asset, direction,
-               COALESCE(NULLIF(opened_at, ''), NULLIF(created_at, ''), '') AS ts
-        FROM trades
-        WHERE status = 'OPEN'
-        ORDER BY k, asset, direction, ts ASC, id ASC
-        """
-    ).fetchall()
-    seen: set[tuple] = set()
-    demoted = 0
-    for row in dup_rows:
-        tid, k, asset, direction, _ts = row[0], row[1], row[2], row[3], row[4]
-        group = (k, asset, direction)
-        if group in seen:
-            # A later (non-earliest) duplicate OPEN row — demote it.
-            conn.execute(
-                "UPDATE trades SET status = 'CLOSED', "
-                "closed_at = COALESCE(NULLIF(closed_at, ''), strftime('%Y-%m-%dT%H:%M:%S+00:00','now')) "
-                "WHERE id = ?",
-                (tid,),
-            )
-            try:
-                conn.execute("DELETE FROM portfolio_positions WHERE trade_id = ?", (tid,))
-            except Exception:
-                pass
-            demoted += 1
-        else:
-            seen.add(group)
-    if demoted:
-        log.warning("M1 migration: demoted %d duplicate OPEN trade(s) before unique index", demoted)
-    conn.execute(
-        f"CREATE UNIQUE INDEX IF NOT EXISTS idx_trades_unique_open "
-        f"ON trades ({key_expr}, asset, direction) WHERE status = 'OPEN'"
-    )
+    try:
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_trades_unique_open "
+            "ON trades (COALESCE(NULLIF(strategy_id, ''), strategy), asset, direction) WHERE status = 'OPEN'"
+        )
+    except sqlite3.IntegrityError as exc:
+        if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_CONSTRAINT_UNIQUE:
+            raise
+        raise RuntimeError(
+            "Reconcile duplicate open trades with the original account before retrying the upgrade. "
+            "Keep the pre-migration backup. No position or reservation was closed by this check."
+        ) from exc
 
 
 def _m_2026_06_user_strategy_library(conn: sqlite3.Connection) -> None:

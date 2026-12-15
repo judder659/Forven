@@ -822,16 +822,16 @@ def _notify_execution_quality(
             source="watchdog",
             title=f"Paper fills drift past the cost budget on {len(paper)} strategies",
             summary=(
-                f"{len(new_paper)} newly over budget. Mean decision lag {mean_lag:.0f} bps. "
+                f"Last {lookback_days} days. {len(new_paper)} newly over budget. Mean decision lag {mean_lag:.0f} bps. "
                 f"Worst round trips (bps): {worst}."
             ),
             body=(
-                "Paper fills at the price when the execution scan reaches each strategy, so a long "
-                "scan adds decision lag to every fill. On these strategies the mean round-trip gap to "
-                f"the backtest's expected price, over the last {lookback_days}d, is larger than the whole "
-                "modeled cost budget, so their paper results understate or overstate the backtest. "
-                "Most of it is lag (scan time), not venue slippage. Probation does not use this check. "
-                "This notice is replaced when more strategies cross the line and clears once none do."
+                "Each flagged strategy averaged a larger round-trip gap between expected and recorded "
+                "paper fills than its modeled cost budget. Decision lag measures price movement in "
+                "basis points between the expected fill and the execution decision. Slow scans can "
+                "increase that gap. Check scanner timing and data freshness before comparing results. "
+                "This summary includes historical fills. It updates on new breaches and clears when "
+                "none remain. Probation does not use this check."
             ),
             metadata={"flagged": [f["strategy_id"] for f in paper], "new": [f["strategy_id"] for f in new_paper]},
             dedupe_key=summary_key,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -456,6 +457,53 @@ class TestLiveRoute:
         assert config["id"] == bot_id and config["stop_loss_pct"] == 2.0
         assert open_.call_args.kwargs["qty"] == 0.01 and "stop_loss_pct" not in open_.call_args.kwargs
 
+    @pytest.mark.parametrize("marker", [
+        {"forced_test_signal": True}, {"paper_test_simulation": True},
+        {"execution_type": "paper_challenger"}, {"execution_mode": "paper"},
+        {"signal_data": {"paper_test_simulation": True}},
+    ])
+    def test_simulated_requests_do_not_become_live_when_a_timer_expires(self, forven_db: Path, marker: dict) -> None:
+        bot_id, token = self._bot()
+        with patch("forven.bot_factory.live_exec.open_live", return_value=(None, "wrong lane")) as opened:
+            with pytest.raises(ValueError, match="(?i)(simulation|paper)"):
+                self._live(bot_id, token, "open_live", {
+                    "ticker": "BTC", "direction": "long", "qty": .01, "ref_price": 60000, **marker,
+                })
+        opened.assert_not_called()
+
+    @pytest.mark.parametrize("kind", ["grid", "signal", "dca", "unknown"])
+    def test_stale_live_flag_on_a_paper_bot_cannot_authorize_entries(self, forven_db: Path, kind: str) -> None:
+        from forven import db
+
+        bot_id, token = self._bot()
+        with db.get_db() as conn:
+            conn.execute("UPDATE bot_configs SET bot_type=? WHERE id=?", (kind, bot_id))
+        with patch("forven.bot_factory.live_exec.open_live", return_value=(None, "wrong lane")) as opened:
+            with pytest.raises(ValueError, match="(?i)(simulation|paper)"):
+                self._live(bot_id, token, "open_live", {
+                    "ticker": "BTC", "direction": "long", "qty": .01, "ref_price": 60000,
+                })
+        opened.assert_not_called()
+
+    def test_paper_tests_still_allow_real_reductions_and_emergency_flatten(self, forven_db: Path) -> None:
+        from forven import db
+
+        bot_id, token = self._bot()
+        db.kv_set("forven:settings", {"paper_test_mode_enabled": True})
+        with db.get_db() as conn:
+            conn.execute("UPDATE bot_configs SET bot_type='signal' WHERE id=?", (bot_id,))
+        with (
+            patch("forven.api_domains.bot_factory.get_open_bot_positions",
+                  return_value=[{"trade_id": "T1", "execution_type": "live", "current_price": 123}]),
+            patch("forven.bot_factory.live_exec.close_live", return_value={"state": "closed"}) as closed,
+            patch("forven.bot_factory.live_exec.flatten_live_positions", return_value=[]) as flattened,
+        ):
+            self._live(bot_id, token, "close_live", {"trade_id": "T1", "current_price": "inf"})
+            self._live(bot_id, token, "flatten_live_positions", {"reason": "kill_switch"})
+        closed.assert_called_once()
+        assert closed.call_args.kwargs["position"]["current_price"] == 123
+        flattened.assert_called_once()
+
     def test_a_close_reaches_only_the_bots_own_live_positions(self, forven_db):
         bot_id, token = self._bot()
         positions = [
@@ -513,3 +561,28 @@ class TestLiveRoute:
         assert ok.json() == {"result": []}
         assert flatten.call_args.kwargs["reason"] == "bot_max_drawdown"
         assert far.status_code == 403 and bad.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_independent_of_queued_bookkeeping(in_bot_process: None) -> None:
+    import asyncio
+    import threading
+
+    from forven.bot_factory.runner import BotRunner
+
+    with patch.object(bw, "_post", side_effect=ConnectionError("down")):
+        bw.routed(FakeDb(), "increment_bot_llm_calls")("B1")
+    assert bw.queued() == 1
+    runner = BotRunner("B1", 1, run_id="original")
+    loop_thread = threading.get_ident()
+
+    def replaced(op: str, args: dict) -> bool:
+        assert threading.get_ident() != loop_thread
+        assert op == "heartbeat_bot" and args == {"bot_id": "B1", "run_id": "original"}
+        return False
+
+    with patch.object(bw, "_post", side_effect=replaced) as post:
+        await asyncio.wait_for(runner._heartbeat_loop(), timeout=5)
+    post.assert_called_once()
+    assert runner._shutdown and runner._superseded
+    assert bw.queued() == 1

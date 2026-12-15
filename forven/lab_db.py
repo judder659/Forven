@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sqlite3
-from contextlib import contextmanager
+import threading
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
 from uuid import uuid4
 
 import forven.config as config
+from forven.db import _assert_db_access_allowed
 from forven.lab_models import (
     DEFAULT_EXECUTION_TIMEFRAME,
     DEFAULT_REGIME_TIMEFRAME,
@@ -33,6 +37,8 @@ from forven.lab_models import (
 log = logging.getLogger(__name__)
 
 LAB_SCHEMA_VERSION = 7
+_LAB_INIT_LOCK = threading.RLock()
+_INITIALIZED_LAB_DATABASE: tuple[str, int, int, int] | None = None
 
 
 def _now_iso() -> str:
@@ -64,6 +70,14 @@ def _normalize_timeframe(value: str | None, *, default: str) -> str:
     return normalized or default
 
 
+def _assert_lab_path_is_isolated(path: Path) -> None:
+    production = Path(config.FORVEN_DB)
+    if path == production.resolve() or (path.exists() and production.exists() and path.samefile(production)):
+        raise RuntimeError(
+            "Lab write guard blocked the trading database. Configure a separate file for the Lab."
+        )
+
+
 def assert_lab_write_connection(conn: sqlite3.Connection) -> None:
     """Runtime safety wall: ensure writes go only to the lab DB file."""
     rows = conn.execute("PRAGMA database_list").fetchall()
@@ -78,6 +92,7 @@ def assert_lab_write_connection(conn: sqlite3.Connection) -> None:
         raise RuntimeError(
             f"Lab write guard blocked connection to '{actual}' (expected '{expected}')"
         )
+    _assert_lab_path_is_isolated(actual)
 
 
 def _execute_lab_write(conn: sqlite3.Connection, sql: str, params: Iterable[Any] = ()) -> sqlite3.Cursor:
@@ -86,23 +101,20 @@ def _execute_lab_write(conn: sqlite3.Connection, sql: str, params: Iterable[Any]
 
 
 @contextmanager
-def get_lab_db():
-    """Get isolated lab DB connection (never touches production forven.db)."""
-    config.ensure_dirs()
-    conn = sqlite3.connect(str(config.FORVEN_LAB_DB), timeout=5)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=15000")
-    conn.execute("PRAGMA foreign_keys=ON")
-    assert_lab_write_connection(conn)
-    try:
+def get_lab_db() -> Iterator[sqlite3.Connection]:
+    """Get an isolated Lab connection and validate it before changing journal mode."""
+    _assert_db_access_allowed()
+    path = _expected_lab_db_path()
+    _assert_lab_path_is_isolated(path)
+    if not path.parent.is_dir():
+        config.ensure_dirs()
+    with closing(sqlite3.connect(str(path), timeout=5)) as conn, conn:
+        conn.row_factory = sqlite3.Row
+        assert_lab_write_connection(conn)
+        conn.execute("PRAGMA busy_timeout=15000")
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA foreign_keys=ON")
         yield conn
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
 
 
 LAB_SCHEMA_SQL = """
@@ -496,26 +508,60 @@ def _apply_lab_migrations(conn: sqlite3.Connection) -> None:
         )
 
 
+def _lab_database_identity() -> tuple[str, int, int, int] | None:
+    try:
+        path = _expected_lab_db_path()
+        info = path.stat()
+    except OSError:
+        return None
+    return str(path), os.getpid(), info.st_dev, info.st_ino
+
+
 def init_lab_db() -> None:
-    """Initialize the isolated lab DB schema."""
-    with get_lab_db() as conn:
-        conn.executescript(LAB_SCHEMA_SQL)
-        _apply_lab_migrations(conn)
-        conn.executescript(LAB_INDEXES_SQL)
-        now_iso = _now_iso()
-        _execute_lab_write(
-            conn,
-            """
-            INSERT INTO lab_meta(key, value, updated_at)
-            VALUES('schema_version', ?, ?)
-            ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
-            """,
-            (str(LAB_SCHEMA_VERSION), now_iso),
-        )
+    """Explicit startup and repair always validate and migrate the isolated file."""
+    global _INITIALIZED_LAB_DATABASE
+    with _LAB_INIT_LOCK:
+        _INITIALIZED_LAB_DATABASE = None
+        with get_lab_db() as conn:
+            identity = _lab_database_identity()
+            # Serialize migrations across processes as well as runtime threads.
+            conn.executescript("BEGIN IMMEDIATE;\n" + LAB_SCHEMA_SQL)
+            version = conn.execute("SELECT value FROM lab_meta WHERE key='schema_version'").fetchone()
+            if version and int(version[0]) > LAB_SCHEMA_VERSION:
+                raise RuntimeError(
+                    "Lab database uses a newer schema. Upgrade Forven or restore a matching backup."
+                )
+            _apply_lab_migrations(conn)
+            # A second executescript() would commit schema changes before indexing.
+            for statement in LAB_INDEXES_SQL.split(";"):
+                if statement.strip():
+                    conn.execute(statement)
+            _execute_lab_write(
+                conn,
+                """
+                INSERT INTO lab_meta(key, value, updated_at)
+                VALUES('schema_version', ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+                """,
+                (str(LAB_SCHEMA_VERSION), _now_iso()),
+            )
+        _INITIALIZED_LAB_DATABASE = identity
+
+
+def _ensure_lab_db_initialized() -> None:
+    """Keep routine readers out of the writer queue after a successful startup."""
+    _assert_db_access_allowed()
+    identity = _lab_database_identity()
+    if identity is not None and identity == _INITIALIZED_LAB_DATABASE:
+        return
+    with _LAB_INIT_LOCK:
+        identity = _lab_database_identity()
+        if identity is None or identity != _INITIALIZED_LAB_DATABASE:
+            init_lab_db()
 
 
 def get_lab_meta(key: str, default: Any = None) -> Any:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     with get_lab_db() as conn:
         row = conn.execute("SELECT value FROM lab_meta WHERE key = ?", (key,)).fetchone()
     if row is None:
@@ -527,7 +573,7 @@ def get_lab_meta(key: str, default: Any = None) -> Any:
 
 
 def set_lab_meta(key: str, value: Any) -> None:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     now_iso = _now_iso()
     payload = value if isinstance(value, str) else json.dumps(value)
     with get_lab_db() as conn:
@@ -807,7 +853,7 @@ def upsert_regime_program(
     active_model_version_id: str | None = None,
     current_cycle_id: str | None = None,
 ) -> LabRegimeProgram:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     now_iso = _now_iso()
     resolved_regime_timeframe = _normalize_timeframe(regime_timeframe, default=DEFAULT_REGIME_TIMEFRAME)
     resolved_execution_timeframe = _normalize_timeframe(
@@ -876,14 +922,14 @@ def upsert_regime_program(
 
 
 def get_regime_program(program_id: str) -> LabRegimeProgram | None:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     with get_lab_db() as conn:
         row = conn.execute("SELECT * FROM lab_regime_program WHERE id = ?", (program_id,)).fetchone()
     return _row_to_program_model(row)
 
 
 def get_active_regime_program() -> LabRegimeProgram | None:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     with get_lab_db() as conn:
         row = conn.execute(
             """
@@ -897,7 +943,7 @@ def get_active_regime_program() -> LabRegimeProgram | None:
 
 
 def list_regime_programs(limit: int = 50) -> list[LabRegimeProgram]:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     safe_limit = max(1, min(int(limit), 500))
     with get_lab_db() as conn:
         rows = conn.execute(
@@ -921,7 +967,7 @@ def update_regime_program(
     notes: str | None = None,
     config_json: dict[str, Any] | None = None,
 ) -> LabRegimeProgram | None:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     existing = get_regime_program(program_id)
     if existing is None:
         return None
@@ -969,7 +1015,7 @@ def create_discovery_cycle(
     model_version_id: str | None = None,
     summary_json: dict[str, Any] | None = None,
 ) -> LabDiscoveryCycle:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     now_iso = _now_iso()
     with get_lab_db() as conn:
         _execute_lab_write(
@@ -1012,7 +1058,7 @@ def update_discovery_cycle(
     summary_json: dict[str, Any] | None = None,
     completed_at: str | None = None,
 ) -> LabDiscoveryCycle | None:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     existing = get_discovery_cycle(cycle_id)
     if existing is None:
         return None
@@ -1049,14 +1095,14 @@ def update_discovery_cycle(
 
 
 def get_discovery_cycle(cycle_id: str) -> LabDiscoveryCycle | None:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     with get_lab_db() as conn:
         row = conn.execute("SELECT * FROM lab_discovery_cycle WHERE id = ?", (cycle_id,)).fetchone()
     return _row_to_discovery_cycle_model(row)
 
 
 def get_latest_discovery_cycle(program_id: str) -> LabDiscoveryCycle | None:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     with get_lab_db() as conn:
         row = conn.execute(
             """
@@ -1079,7 +1125,7 @@ def append_strategy_regime_observations(
     rows: list[dict[str, Any]],
     cycle_id: str | None = None,
 ) -> int:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     now_iso = _now_iso()
     if not rows:
         return 0
@@ -1118,7 +1164,7 @@ def list_strategy_observation_stats(
     program_id: str,
     model_version_id: str | None = None,
 ) -> dict[str, dict[str, Any]]:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     with get_lab_db() as conn:
         if model_version_id:
             rows = conn.execute(
@@ -1154,7 +1200,7 @@ def list_latest_strategy_regime_observations(
     program_id: str,
     model_version_id: str | None = None,
 ) -> list[LabStrategyRegimeObservation]:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     with get_lab_db() as conn:
         if model_version_id:
             rows = conn.execute(
@@ -1190,7 +1236,7 @@ def list_latest_strategy_regime_observations(
 
 
 def get_program_cycle_stats(program_id: str) -> dict[str, Any]:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     with get_lab_db() as conn:
         cycle_row = conn.execute(
             """
@@ -1237,7 +1283,7 @@ def create_lab_experiment(
     notes: str | None = None,
     status: str = "queued",
 ) -> LabExperiment:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     now_iso = _now_iso()
     resolved_regime_timeframe = _normalize_timeframe(regime_timeframe or timeframe, default=DEFAULT_REGIME_TIMEFRAME)
     resolved_execution_timeframe = _normalize_timeframe(
@@ -1293,7 +1339,7 @@ def upsert_lab_experiment(
     notes: str | None = None,
     status: str = "queued",
 ) -> LabExperiment:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     existing = get_lab_experiment(experiment_id)
     if existing is None:
         return create_lab_experiment(
@@ -1352,14 +1398,14 @@ def upsert_lab_experiment(
 
 
 def get_lab_experiment(experiment_id: str) -> LabExperiment | None:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     with get_lab_db() as conn:
         row = conn.execute("SELECT * FROM lab_experiment WHERE id = ?", (experiment_id,)).fetchone()
     return _row_to_experiment_model(row)
 
 
 def update_lab_experiment_status(experiment_id: str, status: str) -> None:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     now_iso = _now_iso()
     with get_lab_db() as conn:
         _execute_lab_write(
@@ -1381,7 +1427,7 @@ def upsert_snapshot_manifest(
     coverage_end: str | None,
     manifest_json: dict[str, Any] | None = None,
 ) -> LabSnapshotManifest:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     now_iso = _now_iso()
     with get_lab_db() as conn:
         existing = conn.execute(
@@ -1434,7 +1480,7 @@ def upsert_snapshot_manifest(
 
 
 def get_snapshot_manifest(experiment_id: str) -> LabSnapshotManifest | None:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     with get_lab_db() as conn:
         row = conn.execute(
             "SELECT * FROM lab_snapshot_manifest WHERE experiment_id = ?",
@@ -1452,7 +1498,7 @@ def create_or_update_model_version(
     config_json: dict[str, Any] | None = None,
     notes: str | None = None,
 ) -> LabRegimeModelVersion:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     now_iso = _now_iso()
     with get_lab_db() as conn:
         existing = conn.execute(
@@ -1498,7 +1544,7 @@ def create_or_update_model_version(
 
 
 def get_model_version(model_version_id: str) -> LabRegimeModelVersion | None:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     with get_lab_db() as conn:
         row = conn.execute(
             "SELECT * FROM lab_regime_model_version WHERE id = ?",
@@ -1508,7 +1554,7 @@ def get_model_version(model_version_id: str) -> LabRegimeModelVersion | None:
 
 
 def get_latest_model_version(*, experiment_id: str | None = None, program_id: str | None = None) -> LabRegimeModelVersion | None:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     with get_lab_db() as conn:
         if program_id:
             row = conn.execute(
@@ -1542,7 +1588,7 @@ def get_latest_model_version(*, experiment_id: str | None = None, program_id: st
 
 
 def list_model_versions(limit: int = 50, *, program_id: str | None = None) -> list[LabRegimeModelVersion]:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     safe_limit = max(1, min(int(limit), 500))
     with get_lab_db() as conn:
         if program_id:
@@ -1579,7 +1625,7 @@ def replace_regime_labels(
     timeframe: str,
     labels: list[dict[str, Any]],
 ) -> int:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     now_iso = _now_iso()
     with get_lab_db() as conn:
         _execute_lab_write(
@@ -1621,7 +1667,7 @@ def get_regime_labels(
     symbol: str | None = None,
     timeframe: str | None = None,
 ) -> list[LabRegimeLabel]:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     with get_lab_db() as conn:
         conditions = ["model_version_id = ?"]
         params: list[Any] = [model_version_id]
@@ -1652,7 +1698,7 @@ def replace_regime_segments(
     timeframe: str,
     segments: list[dict[str, Any]],
 ) -> int:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     now_iso = _now_iso()
     with get_lab_db() as conn:
         _execute_lab_write(
@@ -1697,7 +1743,7 @@ def get_regime_segments(
     symbol: str | None = None,
     timeframe: str | None = None,
 ) -> list[LabRegimeSegment]:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     with get_lab_db() as conn:
         conditions = ["model_version_id = ?"]
         params: list[Any] = [model_version_id]
@@ -1728,7 +1774,7 @@ def replace_strategy_regime_scores(
     timeframe: str,
     rows: list[dict[str, Any]],
 ) -> int:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     now_iso = _now_iso()
     with get_lab_db() as conn:
         _execute_lab_write(
@@ -1775,7 +1821,7 @@ def replace_regime_containers(
     regimes: list[dict[str, Any]],
 ) -> int:
     """Replace container/member/champion rows for one model version."""
-    init_lab_db()
+    _ensure_lab_db_initialized()
     now_iso = _now_iso()
     with get_lab_db() as conn:
         container_rows = conn.execute(
@@ -1869,7 +1915,7 @@ def replace_regime_containers(
 
 
 def get_regime_container_snapshot(model_version_id: str, regime: str) -> dict[str, Any] | None:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     with get_lab_db() as conn:
         container = conn.execute(
             """
@@ -1936,7 +1982,7 @@ def get_regime_container_snapshot(model_version_id: str, regime: str) -> dict[st
 
 
 def list_regime_container_snapshots(model_version_id: str) -> list[dict[str, Any]]:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     with get_lab_db() as conn:
         container_rows = conn.execute(
             """
@@ -1965,7 +2011,7 @@ def get_previous_regime_container_snapshot(
     regime: str,
     exclude_model_version_id: str | None = None,
 ) -> dict[str, Any] | None:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     with get_lab_db() as conn:
         if exclude_model_version_id:
             row = conn.execute(
@@ -1997,7 +2043,7 @@ def get_previous_regime_container_snapshot(
 
 
 def list_strategy_regime_scores(model_version_id: str) -> list[dict[str, Any]]:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     with get_lab_db() as conn:
         rows = conn.execute(
             """
@@ -2035,7 +2081,7 @@ def create_selection_event(
     blocked_reason: str | None = None,
     decision_json: dict[str, Any] | None = None,
 ) -> LabSelectionEvent:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     now_iso = _now_iso()
     event_id = f"lse_{uuid4().hex[:12]}"
     with get_lab_db() as conn:
@@ -2072,7 +2118,7 @@ def existing_quarantine_event_keys() -> set[tuple[str, str]]:
     quarantine every discovery cycle (keeps lab_selection_event bounded and the
     audit query meaningful). Uses index access to be row_factory-agnostic.
     """
-    init_lab_db()
+    _ensure_lab_db_initialized()
     try:
         with get_lab_db() as conn:
             rows = conn.execute(
@@ -2085,7 +2131,7 @@ def existing_quarantine_event_keys() -> set[tuple[str, str]]:
 
 
 def get_selection_event(selection_event_id: str) -> LabSelectionEvent | None:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     with get_lab_db() as conn:
         row = conn.execute(
             "SELECT * FROM lab_selection_event WHERE id = ?",
@@ -2106,7 +2152,7 @@ def create_signal_intent(
     status: str = "queued",
     intent_json: dict[str, Any] | None = None,
 ) -> LabSignalIntent:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     now_iso = _now_iso()
     intent_id = f"lsi_{uuid4().hex[:12]}"
     with get_lab_db() as conn:
@@ -2140,7 +2186,7 @@ def create_signal_intent(
 
 
 def update_signal_intent_status(intent_id: str, *, status: str, intent_json: dict[str, Any] | None = None) -> None:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     with get_lab_db() as conn:
         if intent_json is None:
             _execute_lab_write(
@@ -2171,7 +2217,7 @@ def create_execution_feedback(
     slippage_bps: float | None = None,
     feedback_json: dict[str, Any] | None = None,
 ) -> LabExecutionFeedback:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     now_iso = _now_iso()
     feedback_id = f"lef_{uuid4().hex[:12]}"
     with get_lab_db() as conn:
@@ -2228,7 +2274,7 @@ def append_lab_job_event(job_id: str, event_type: str, payload: dict[str, Any] |
 
 
 def list_lab_job_events(job_id: str, limit: int = 100) -> list[dict[str, Any]]:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     safe_limit = max(1, min(int(limit), 500))
     with get_lab_db() as conn:
         rows = conn.execute(
@@ -2266,7 +2312,7 @@ def enqueue_lab_job(
     max_attempts: int = 3,
 ) -> LabJobQueueRow:
     """Insert a queued lab job."""
-    init_lab_db()
+    _ensure_lab_db_initialized()
     now_iso = _now_iso()
     job_id = f"ljq_{uuid4().hex[:12]}"
     safe_max_attempts = max(1, int(max_attempts))
@@ -2313,14 +2359,14 @@ def enqueue_lab_job(
 
 
 def get_lab_job(job_id: str) -> LabJobQueueRow | None:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     with get_lab_db() as conn:
         row = conn.execute("SELECT * FROM lab_job_queue WHERE id = ?", (job_id,)).fetchone()
     return _row_to_job_model(row)
 
 
 def list_lab_jobs(states: list[LabJobState] | None = None, limit: int = 100) -> list[LabJobQueueRow]:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     safe_limit = max(1, min(int(limit), 500))
     with get_lab_db() as conn:
         if states:
@@ -2345,7 +2391,7 @@ def list_lab_jobs(states: list[LabJobState] | None = None, limit: int = 100) -> 
 
 
 def get_latest_job_for_experiment(experiment_id: str) -> LabJobQueueRow | None:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     with get_lab_db() as conn:
         row = conn.execute(
             """
@@ -2360,7 +2406,7 @@ def get_latest_job_for_experiment(experiment_id: str) -> LabJobQueueRow | None:
 
 
 def recover_stale_lab_jobs(*, worker_timeout_seconds: int = 90) -> int:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     now_iso = _now_iso()
     heartbeat_cutoff = (
         datetime.now(timezone.utc) - timedelta(seconds=max(5, int(worker_timeout_seconds)))
@@ -2454,7 +2500,7 @@ def _claim_next_lab_job_inner(
     job_type: str | None = None,
     lease_seconds: int = 90,
 ) -> LabJobQueueRow | None:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     now_iso = _now_iso()
     lease_expires_at = _lease_expires_iso(lease_seconds)
     with get_lab_db() as conn:
@@ -2514,7 +2560,7 @@ def heartbeat_lab_job(
     lease_seconds: int = 90,
     progress_json: dict[str, Any] | None = None,
 ) -> LabJobQueueRow | None:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     now_iso = _now_iso()
     lease_expires_at = _lease_expires_iso(lease_seconds)
     with get_lab_db() as conn:
@@ -2555,7 +2601,7 @@ def set_lab_job_state(
     deadletter_reason: str | None = None,
     progress_json: dict[str, Any] | None = None,
 ) -> LabJobQueueRow | None:
-    init_lab_db()
+    _ensure_lab_db_initialized()
     now_iso = _now_iso()
     completed_at = now_iso if state in {LabJobState.SUCCEEDED, LabJobState.FAILED, LabJobState.DEADLETTER} else None
     with get_lab_db() as conn:
@@ -2603,7 +2649,7 @@ def record_strategy_timeout(
     expiry_days: int = 7,
 ) -> dict:
     """Increment timeout count for a strategy; auto-blacklist if threshold exceeded."""
-    init_lab_db()
+    _ensure_lab_db_initialized()
     now_iso = _now_iso()
     with get_lab_db() as conn:
         row = conn.execute(
@@ -2638,7 +2684,7 @@ def record_strategy_timeout(
 
 def get_blacklisted_strategy_ids() -> set[str]:
     """Return set of currently blacklisted strategy IDs (not expired)."""
-    init_lab_db()
+    _ensure_lab_db_initialized()
     now_iso = _now_iso()
     with get_lab_db() as conn:
         rows = conn.execute(
@@ -2650,7 +2696,7 @@ def get_blacklisted_strategy_ids() -> set[str]:
 
 def get_blacklist_summary() -> dict:
     """Summary stats for overnight report."""
-    init_lab_db()
+    _ensure_lab_db_initialized()
     now_iso = _now_iso()
     with get_lab_db() as conn:
         total = conn.execute("SELECT COUNT(*) as c FROM lab_strategy_blacklist WHERE blacklisted_at IS NOT NULL AND (expires_at IS NULL OR expires_at > ?)", (now_iso,)).fetchone()["c"]

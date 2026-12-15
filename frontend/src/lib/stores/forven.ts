@@ -18,3 +18,5 @@ export const forvenSentiment = writable<ForvenSentimentSnapshot | null>(null);
 export const forvenRegime = writable<ForvenRegimeSnapshot | null>(null);
 export const forvenOpenTrades = writable<ForvenTrade[]>([]);
 export const forvenScannerState = writable<ForvenScannerState | null>(null);
+/** HTTP status is independent of the event stream and the last known values. */
+export const shellHealth = writable<'checking' | 'ready' | 'stale'>('checking');

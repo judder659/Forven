@@ -1,17 +1,30 @@
 name: Windows full suite
 
-# The whole backend suite on Windows. It takes ~1h40m on a hosted Windows
-# runner, so it runs nightly (and on demand from the Actions tab) instead of
-# on every PR; ci.yml's `windows` job covers the Windows-specific tests per PR.
+# Full coverage on candidate pushes and nightly or on-demand runs. The
+# separate windows job in ci.yml provides quick feedback on ordinary PRs.
 on:
+  # Verify the exact candidate before any merge. Main still requires its own
+  # scheduled or manually dispatched result before a major release.
+  push:
+    branches: ['review/forven-*-*']
   schedule:
     - cron: '0 6 * * *'
   workflow_dispatch:
+
+# Replace stale candidate runs only. Manual and nightly runs each need their
+# own result, even when they happen to target the same branch.
+concurrency:
+  group: windows-full-${{ github.event_name == 'push' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 jobs:
   backend-windows:
     runs-on: windows-latest
     timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
 
     steps:
       - name: Check out repository
@@ -30,23 +43,18 @@ jobs:
           python -m pip install -r requirements-ci.txt
           python -m pip install -e . --no-deps
 
-      # Same split as ci.yml's Linux job: parallel lane, then the
-      # subprocess-heavy sandbox suites one at a time.
+      # Each file belongs to one runner and one xdist worker on that runner.
       - name: Run full backend test suite (parallel lane)
         shell: bash
         run: |
-          SERIAL_LANE=(
-            tests/test_strategy_worker_parity.py
-            tests/test_strategy_portability.py
-          )
-          IGNORE=()
-          for f in "${SERIAL_LANE[@]}"; do
-            IGNORE+=(--ignore "$f")
-          done
-          python -m pytest -q -n auto --dist loadfile -rfE --durations=40 "${IGNORE[@]}"
+          python -m pytest -q -n auto --dist loadfile -rfE --durations=40 \
+            -p tests.ci_shards --ci-shard=${{ matrix.shard }}/${{ strategy.job-total }} \
+            --ignore tests/test_strategy_worker_parity.py \
+            --ignore tests/test_strategy_portability.py
 
+      # Run these once, after this runner's xdist workers have exited.
       - name: Run subprocess-heavy suites (serial lane)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.shard == 1 }}
         shell: bash
         run: |
           python -m pytest -q -rfE \

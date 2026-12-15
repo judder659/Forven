@@ -20,6 +20,8 @@ from __future__ import annotations
 import json
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 import forven.exchange.hyperliquid as hl_mod
 import forven.scanner as scanner_mod
 
@@ -498,3 +500,41 @@ def test_non_pending_trades_are_ignored(monkeypatch, forven_db):
 
     assert summary["resolved_count"] == 0
     assert _get_trade("T-PLAIN")["status"] == "OPEN"
+
+
+@pytest.mark.parametrize("payload", [
+    _positions_payload({"coin": "BTC", "szi": "unknown"}),
+    _positions_payload({"coin": "BTC", "szi": "NaN"}),
+    _positions_payload({"coin": "BTC", "szi": False}),
+    _positions_payload({"coin": "ETH", "szi": "1"}, {"coin": "BTC"}),
+    _positions_payload({"szi": "0.5"}),
+    {"positions": [None]},
+    {"positions": [], "error": "unavailable"},
+    {"positions": None},
+])
+def test_incomplete_wallet_retains_pending_live_exit(
+    forven_db, monkeypatch: pytest.MonkeyPatch, payload: dict,
+) -> None:
+    _set_books_kv()
+    _insert_trade("T-VERIFY", asset="BTC", direction="short", signal_data=_aged_pending())
+    _set_book("T-VERIFY", "short")
+    monkeypatch.setattr(scanner_mod, "_resolve_hyperliquid_testnet", lambda: False)
+    reads = []
+    writes = []
+
+    def positions(**kwargs: object) -> dict:
+        reads.append(kwargs)
+        return payload
+
+    monkeypatch.setattr(hl_mod, "get_positions", positions)
+    monkeypatch.setattr(hl_mod, "close_position", lambda *args, **kwargs: writes.append(args))
+
+    summary = scanner_mod.sweep_pending_close_reconcile()
+
+    assert reads == [{"testnet": False, "account_address": "0xshortbook"}]
+    trade = _get_trade("T-VERIFY")
+    assert trade["status"] == "OPEN"
+    assert json.loads(trade["signal_data"])["pending_close_reconcile"] is True
+    assert trade["exit_price"] is None
+    assert not writes
+    assert summary["results"][0]["outcome"] == "skipped_exchange_unreachable"

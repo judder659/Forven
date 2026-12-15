@@ -210,13 +210,14 @@ class TestRunnerRuleBot:
 
         bot_id = create_bot({"name": "Follow", "bot_type": "signal", "rule_params": {"strategy_id": "S7"}})
         with get_db() as conn:
-            conn.execute(
-                "INSERT INTO trades (id, strategy, strategy_id, asset, direction, status, opened_at, source)"
-                " VALUES ('X1', 's7', 'S7', 'SOL', 'long', 'OPEN', '2026-10-20T13:00:00', 'scanner')"
-            )
-            conn.execute(
-                "INSERT INTO trades (id, strategy, strategy_id, asset, direction, status, opened_at, source)"
-                " VALUES ('X2', 's7', 'S7', 'AVAX', 'long', 'OPEN', '2026-10-20T13:00:00', 'bot:other')"
+            # Both fills are real paper lots. An unfilled scanner intent and
+            # another bot's filled trade are each ineligible for following.
+            conn.executemany(
+                """INSERT INTO trades (id, strategy, strategy_id, asset, direction, status, opened_at,
+                                       source, size, execution_type, fill_entry_price)
+                   VALUES (?, 's7', 'S7', ?, 'long', 'OPEN', '2026-10-20T13:00:00', ?, 1.0, 'paper_challenger', ?)""",
+                [("X1", "SOL", "scanner", 100.0), ("X2", "AVAX", "bot:other", 100.0),
+                 ("X3", "ETH", "scanner", None)],
             )
         runner = BotRunner(bot_id, parent_pid=0)
         runner._config = runner._load_config()

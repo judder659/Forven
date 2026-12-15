@@ -18,18 +18,27 @@ import math
 import os
 import threading
 import time
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 
 from croniter import croniter
 
 from forven.model_routing import get_default_model_for_provider
-from forven.db import create_pending_task, get_db, init_db, is_user_active, kv_get, kv_set, kv_set_best_effort, log_activity, reap_long_running_agent_tasks, recover_stale_running_tasks
+from forven.db import create_pending_task, get_db, init_runtime_db, is_user_active, kv_get, kv_set, kv_set_many_best_effort, log_activity, reap_long_running_agent_tasks, recover_stale_running_tasks
 from forven.system_pause import is_autonomy_paused, is_generation_paused
 from forven.throughput_policy import THROUGHPUT_DEFAULTS
 from forven.task_timeouts import coerce_stale_recovery_minutes, recommended_agent_reaper_timeout_minutes, recommended_stale_recovery_minutes
 
 
 log = logging.getLogger("forven.scheduler")
+
+_after_backup: Callable[[], None] | None = None
+
+
+def on_scheduled_backup(callback: Callable[[], None] | None) -> None:
+    """Runtime owners may submit optional work after a durable local snapshot."""
+    global _after_backup
+    _after_backup = callback
 
 
 _PROBATION_WATCHDOG_JOB_ID = "forven-probation-watchdog"
@@ -450,6 +459,8 @@ def _load_runtime_scheduler_tuning() -> dict[str, int | bool]:
 
 
 def _load_runtime_task_timeout_settings() -> dict[str, int]:
+    from forven.gauntlet.settings import step_stale_minutes
+
     raw_settings = kv_get("forven:settings", {})
     settings = raw_settings if isinstance(raw_settings, dict) else {}
     raw_stale_minutes = (
@@ -459,6 +470,7 @@ def _load_runtime_task_timeout_settings() -> dict[str, int]:
     )
     return {
         "agent_task_timeout_minutes": recommended_agent_reaper_timeout_minutes(settings),
+        "gauntlet_stale_minutes": step_stale_minutes(kv_get("forven:pipeline:settings", {}), settings),
         "stale_recovery_minutes": coerce_stale_recovery_minutes(
             raw_stale_minutes,
             settings=settings,
@@ -890,7 +902,9 @@ def _get_due_jobs(jobs: list[dict], now: datetime) -> list[tuple[datetime, dict]
         if next_dt is None or now < next_dt:
             continue
         due_jobs.append((next_dt, job))
-    due_jobs.sort(key=lambda item: item[0])
+    # At the same bar boundary the execution pass evaluates signals too.
+    # Start it first so the signal-only job can share that work.
+    due_jobs.sort(key=lambda item: (item[0], item[1].get("id") != "forven-scanner-hourly"))
     return due_jobs
 
 
@@ -997,8 +1011,16 @@ def enable_job(job_id: str, enabled: bool = True):
 # multiples makes every scan land at :00/:05/:10…, and the :00 scan catches every bar
 # close on every timeframe (all crypto bars are UTC-aligned). The small offset gives the
 # venue time to publish the just-closed candle before we fetch.
-_BAR_ALIGNED_JOB_IDS = frozenset({"forven-scanner-hourly", "forven-scanner-signal"})
+_BAR_ALIGNED_JOB_KINDS = {
+    "forven-scanner-hourly": "scanner_run",
+    "forven-scanner-signal": "scanner_signal_run",
+}
+_BAR_ALIGNED_JOB_IDS = frozenset(_BAR_ALIGNED_JOB_KINDS)
 _BAR_ALIGN_OFFSET_SECONDS = 20.0
+
+# These background jobs must keep their cadence during long foreground work.
+# The collector retains its configured interval without scanner bar alignment.
+_POLL_DURING_DRAIN = {**_BAR_ALIGNED_JOB_KINDS, _DATA_SLA_COLLECTOR_JOB_ID: "data_sla_collect"}
 
 
 def _compute_next_run(schedule_type: str, schedule_expr: str, tz: str = "UTC", *, job_id: str | None = None) -> str:
@@ -1501,6 +1523,20 @@ async def run_job(job: dict) -> tuple[str, str | None]:
         if kind == "scanner_signal_run":
             from forven.scanner import run_signal_scan
             timeout_seconds = _scanner_job_timeout_seconds(job, payload)
+            execution = job.get("_same_bar_execution")
+            if execution is not None:
+                # The execution pass publishes scanner_state (including the
+                # full signal matrix) before returning. Never cancel it when
+                # the signal job is cancelled. Keep the original time budget
+                # for an independent signal pass if execution fails early.
+                started = time.monotonic()
+                done, _ = await asyncio.wait({execution}, timeout=timeout_seconds)
+                if done and not execution.cancelled() and execution.exception() is None and execution.result():
+                    log.info("Signal scan served by the execution scan for the same bar")
+                    return "ok", None
+                timeout_seconds -= time.monotonic() - started
+                if timeout_seconds < 1:
+                    raise asyncio.TimeoutError
             await _run_sync_job(
                 run_signal_scan,
                 timeout_seconds=timeout_seconds,
@@ -1741,7 +1777,7 @@ async def run_job(job: dict) -> tuple[str, str | None]:
             settings = raw_settings if isinstance(raw_settings, dict) else {}
             vacuum = bool(payload.get("vacuum")) or bool(settings.get("maintenance_vacuum_enabled"))
             await _run_sync_job(
-                run_db_maintenance, settings, vacuum=vacuum, timeout_seconds=600.0
+                run_db_maintenance, settings, vacuum=vacuum, scheduled=True, timeout_seconds=600.0
             )
             return "ok", None
 
@@ -1767,6 +1803,8 @@ async def run_job(job: dict) -> tuple[str, str | None]:
                 log.error("Scheduled DB backup skipped — %s", exc)
                 return "error", str(exc)
             log.info("Scheduled DB backup written: %s", target)
+            if _after_backup is not None:
+                _after_backup()
             return "ok", None
 
         # The capital-slot dedupe sweep was removed with slot competition
@@ -2244,7 +2282,24 @@ async def run_job(job: dict) -> tuple[str, str | None]:
         # promotion sit in `pending` forever because the only other caller
         # of `resume_workflow` is the manual HTTP router.
         if kind == "gauntlet_step_loop":
+            from forven.data import DATA_DIR
+            from forven.db import get_db_best_effort
             from forven.gauntlet.engine import tick_active_gauntlet_workflows
+            from forven.paper_revalidation import start_pass
+            from forven.policy import required_paper_tests
+            from forven.source_reconciliation import divergence_key
+            from forven.strategies.concurrency import try_replay_slot
+            from forven.strategies.registry import discover as register_strategies
+
+            # Recheck only existing paper allocations. Discovery, SQLite waits
+            # and compute stay off the scanner and scheduler event loop.
+            # A dropped completion leaves a claimed replay behind. Allow this
+            # background thread to wait out short writes on busy upgrades.
+            start_pass(
+                functools.partial(get_db_best_effort, timeout_seconds=5.0),
+                DATA_DIR, divergence_key, required_paper_tests, register_strategies,
+                replay_slot=try_replay_slot,
+            )
             # max_workflows: cover the full 50-slot gauntlet WIP cap so every active
             # workflow is eligible each tick (FIFO), not just the oldest 20.
             max_workflows = (
@@ -2348,6 +2403,7 @@ def _expire_old_pending_tasks():
     """Cancel stale pending tasks and prune excess brain callbacks."""
     cutoff = (datetime.now(timezone.utc) - timedelta(minutes=_PENDING_EXPIRY_MINUTES)).isoformat()
     try:
+        soft_cap = _brain_queue_soft_cap()
         with get_db() as conn:
             # Expire old pending agent tasks. A task with retry_at set is under
             # MANAGED retry/backoff (rate-limit, transient, or missing-creds wait)
@@ -2376,7 +2432,6 @@ def _expire_old_pending_tasks():
             #   2. Prefer GENERIC pings (no routine_id) over routine dispatches.
             #   3. An absolute HARD ceiling still prunes oldest-regardless so
             #      excluding routines can never grow the queue without bound.
-            soft_cap = _brain_queue_soft_cap()
             grace_cutoff = (
                 datetime.now(timezone.utc) - timedelta(minutes=_BRAIN_QUEUE_PRUNE_GRACE_MINUTES)
             ).isoformat()
@@ -2418,10 +2473,13 @@ def _expire_old_pending_tasks():
                     "Brain queue prune: cancelled %d brain_invoke task(s) (pending was %d, soft cap %d)",
                     pruned_brain, pending_count, soft_cap,
                 )
-                try:
-                    kv_set("brain_queue_pruned_total", int(kv_get("brain_queue_pruned_total", 0) or 0) + pruned_brain)
-                except Exception:
-                    pass
+                # A separate kv_set would wait on our own uncommitted UPDATE.
+                conn.execute(
+                    "INSERT INTO kv(key, value, updated_at) VALUES ('brain_queue_pruned_total', ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = CAST(kv.value AS INTEGER) + excluded.value, "
+                    "updated_at = excluded.updated_at",
+                    (pruned_brain, datetime.now(timezone.utc).isoformat()),
+                )
             expired_brain += pruned_brain
 
             if expired_agents or expired_brain:
@@ -2430,7 +2488,7 @@ def _expire_old_pending_tasks():
         log.error("Task expiration error: %s", e)
 
 
-async def _execute_claimed_scheduler_job(job: dict) -> None:
+async def _execute_claimed_scheduler_job(job: dict) -> bool:
     """Run a job after its DB lock has been acquired and persist completion."""
     from forven.async_utils import contain_process_exit
     job_id = str(job.get("id"))
@@ -2480,28 +2538,29 @@ async def _execute_claimed_scheduler_job(job: dict) -> None:
         except Exception:
             next_run_str = (datetime.now(timezone.utc) + timedelta(seconds=3600)).isoformat()
         _update_job_state(job_id, "error", f"scheduler next-run error: {e}", next_run_str, keep_lock=zombie_held)
-        return
+        return False
 
     _update_job_state(job_id, status, error, next_run_str, keep_lock=zombie_held)
     _record_scheduler_tick_progress()
     if job_id in _DEFERRABLE_JOBS:
         _clear_user_priority_defer(job_id)
+    return status == "ok"
 
 
-async def _execute_background_scheduler_job(job: dict) -> None:
+async def _execute_background_scheduler_job(job: dict) -> bool:
     job_id = str(job.get("id"))
     try:
-        await _execute_claimed_scheduler_job(job)
+        return await _execute_claimed_scheduler_job(job)
     finally:
         _SCHEDULER_BACKGROUND_JOB_IDS.discard(job_id)
 
 
-def _start_background_scheduler_job(job: dict) -> bool:
+def _start_background_scheduler_job(job: dict) -> asyncio.Task[bool] | None:
     job_id = str(job.get("id"))
     if not job_id:
-        return False
+        return None
     if job_id in _SCHEDULER_BACKGROUND_JOB_IDS:
-        return False
+        return None
     _SCHEDULER_BACKGROUND_JOB_IDS.add(job_id)
     task = asyncio.create_task(
         _execute_background_scheduler_job(dict(job)),
@@ -2519,10 +2578,10 @@ def _start_background_scheduler_job(job: dict) -> bool:
             log.error("Background scheduler job %s crashed: %s", job_id, exc)
 
     task.add_done_callback(_discard_background_task)
-    return True
+    return task
 
 
-async def tick():
+async def tick(*, scanner_poll_seconds: float = 30.0) -> None:
     """Check all enabled jobs and run any that are due."""
     _record_scheduler_tick_progress(started=True)
     _apply_runtime_scheduler_overrides()
@@ -2570,10 +2629,50 @@ async def tick():
     except Exception as exc:
         log.warning("Approval-expiry sweep failed: %s", exc)
     jobs = get_enabled_jobs()
+    # Keep foreground mutations (probation, paper pool, mirror, etc.) in order.
+    # While awaiting one, recheck the scanners and SLA collector. Fresh polls
+    # supersede the original snapshot, even for disabled or completed jobs.
+    refreshed = asyncio.Event()
+    poller = asyncio.create_task(
+        _poll_during_drain(scanner_poll_seconds, refreshed), name="forven-scheduler-scan-poll",
+    )
+    try:
+        await _dispatch_due_jobs(jobs, now, refreshed)
+    finally:
+        poller.cancel()
+        await asyncio.gather(poller, return_exceptions=True)
+
+
+async def _poll_during_drain(interval_seconds: float, refreshed: asyncio.Event) -> None:
+    while True:
+        await asyncio.sleep(interval_seconds)
+        refreshed.set()
+        try:
+            due_candidates = [
+                job for job in get_enabled_jobs()
+                if job["id"] in _POLL_DURING_DRAIN
+                and _scheduler_job_kind(job) == _POLL_DURING_DRAIN[job["id"]]
+            ]
+            await _dispatch_due_jobs(due_candidates, datetime.now(timezone.utc))
+        except Exception:
+            log.exception("Background job poll failed during scheduler drain; retrying next interval")
+
+
+async def _dispatch_due_jobs(
+    jobs: list[dict], now: datetime, refreshed: asyncio.Event | None = None,
+) -> None:
     user_active = is_user_active()
     autonomy_paused = is_autonomy_paused()
+    # Local to one dispatch. Never join a prior bar, a different cadence,
+    # a manual scan or an execution job claimed by another scheduler.
+    scans: dict[tuple[datetime, str], asyncio.Task[bool]] = {}
     for next_dt, job in _get_due_jobs(jobs, now):
+        if refreshed is not None and refreshed.is_set() and job["id"] in _POLL_DURING_DRAIN:
+            continue
         _record_scheduler_tick_progress()
+        # A pause must not release an active background job's DB claim.
+        if str(job.get("id")) in _SCHEDULER_BACKGROUND_JOB_IDS:
+            continue
         if autonomy_paused:
             try:
                 next_run_str = _compute_next_run(
@@ -2694,8 +2793,6 @@ async def tick():
                 continue
         elif job.get("id") in _DEFERRABLE_JOBS:
             _clear_user_priority_defer(job["id"])
-        if str(job.get("id")) in _SCHEDULER_BACKGROUND_JOB_IDS:
-            continue
         if _job_has_live_zombie_threads(str(job.get("id"))):
             # B-30: a previous run's worker thread is still alive — claiming
             # (even via the stale takeover in _try_mark_job_running) would
@@ -2713,7 +2810,15 @@ async def tick():
             continue
 
         if _should_run_scheduler_job_in_background(job):
-            if _start_background_scheduler_job(job):
+            aligned = (job.get("schedule_type") == "interval" and job["id"] in _BAR_ALIGNED_JOB_IDS
+                       and _scheduler_job_kind(job) == _BAR_ALIGNED_JOB_KINDS[job["id"]])
+            slot = (next_dt, str(job.get("schedule_expr")))
+            if aligned and job["id"] == "forven-scanner-signal" and slot in scans:
+                job = {**job, "_same_bar_execution": scans[slot]}
+            task = _start_background_scheduler_job(job)
+            if task:
+                if aligned and job["id"] == "forven-scanner-hourly":
+                    scans[slot] = task
                 log.info("Started long scheduler job %s in background", job.get("id"))
                 _record_scheduler_tick_progress()
             continue
@@ -2800,6 +2905,19 @@ def get_last_tick_at() -> datetime | None:
     return _LAST_TICK_AT
 
 
+def _gauntlet_worker_sample(checked_at: str) -> dict[str, object]:
+    """Sample in the scheduler process. API workers have independent pools."""
+    try:
+        from forven.gauntlet.worker import runtime_status
+
+        active = runtime_status()["active_steps"]
+    except Exception:
+        # A missing measurement must not prevent the heartbeat from landing.
+        log.debug("Gauntlet worker count unavailable", exc_info=True)
+        active = None
+    return {"active": active, "checked_at": checked_at}
+
+
 def _record_scheduler_tick_success() -> None:
     """Write scheduler progress heartbeat for watchdog consumption."""
     global _LAST_TICK_AT
@@ -2807,9 +2925,12 @@ def _record_scheduler_tick_success() -> None:
     _LAST_TICK_AT = now
     try:
         now_iso = now.isoformat()
-        kv_set_best_effort("scheduler:last_successful_tick", now_iso)
-        kv_set_best_effort("scheduler:last_progress_at", now_iso)
-        kv_set_best_effort("scheduler:consecutive_errors", "0")
+        kv_set_many_best_effort({
+            "scheduler:last_successful_tick": now_iso,
+            "scheduler:gauntlet_workers": _gauntlet_worker_sample(now_iso),
+            "scheduler:last_progress_at": now_iso,
+            "scheduler:consecutive_errors": "0",
+        })
     except Exception as exc:
         log.warning("Failed to record scheduler tick success: %s", exc)
 
@@ -2821,9 +2942,13 @@ def _record_scheduler_tick_progress(*, started: bool = False) -> None:
     _LAST_TICK_AT = now
     try:
         now_iso = now.isoformat()
-        kv_set_best_effort("scheduler:last_progress_at", now_iso)
+        sample = {
+            "scheduler:last_progress_at": now_iso,
+            "scheduler:gauntlet_workers": _gauntlet_worker_sample(now_iso),
+        }
         if started:
-            kv_set_best_effort("scheduler:last_tick_started", now_iso)
+            sample["scheduler:last_tick_started"] = now_iso
+        kv_set_many_best_effort(sample)
     except Exception as exc:
         log.warning("Failed to record scheduler tick progress: %s", exc)
 
@@ -2833,10 +2958,13 @@ def _record_scheduler_tick_failure(error: Exception) -> int:
     try:
         raw = kv_get("scheduler:consecutive_errors", "0")
         count = int(raw if raw is not None else 0) + 1
-        kv_set_best_effort("scheduler:consecutive_errors", str(count))
-        kv_set_best_effort("scheduler:last_error", str(error)[:500])
-        kv_set_best_effort("scheduler:last_error_at", datetime.now(timezone.utc).isoformat())
-        kv_set_best_effort("scheduler:last_progress_at", datetime.now(timezone.utc).isoformat())
+        now_iso = datetime.now(timezone.utc).isoformat()
+        kv_set_many_best_effort({
+            "scheduler:consecutive_errors": str(count),
+            "scheduler:last_error": str(error)[:500],
+            "scheduler:last_error_at": now_iso,
+            "scheduler:last_progress_at": now_iso,
+        })
         return count
     except Exception as exc:
         log.warning("Failed to record scheduler tick failure: %s", exc)
@@ -2845,7 +2973,7 @@ def _record_scheduler_tick_failure(error: Exception) -> int:
 
 async def run_scheduler_loop(interval_seconds: int = 30):
     """Main scheduler loop — checks jobs every interval."""
-    init_db()
+    await asyncio.to_thread(init_runtime_db, worker=True)
     _log_resolved_config_snapshot()
     _verify_signal_execution_cadence()
     # App-open catch-up: collapse missed cycles into a single run. Forven
@@ -2865,7 +2993,7 @@ async def run_scheduler_loop(interval_seconds: int = 30):
             # Watchdog-bounded: a wedged tick raises asyncio.TimeoutError (an
             # Exception subclass) which flows into the circuit-breaker handler
             # below, so the loop self-recovers instead of hanging forever.
-            await asyncio.wait_for(tick(), timeout=_SCHEDULER_TICK_WATCHDOG_SECONDS)
+            await asyncio.wait_for(tick(scanner_poll_seconds=interval_seconds), timeout=_SCHEDULER_TICK_WATCHDOG_SECONDS)
             consecutive_errors = 0
             _record_scheduler_tick_success()
         except Exception as e:
@@ -2916,9 +3044,10 @@ async def run_scheduler_loop(interval_seconds: int = 30):
                     # off, and keep ticking. The 900s tick watchdog still bounds any
                     # single wedged tick, so this cannot hot-spin.
                     try:
-                        init_db()
+                        init_runtime_db()
                     except Exception as reinit_err:
                         log.error("DB reinit during circuit-breaker recovery failed: %s", reinit_err)
+                        raise
                     consecutive_errors = 0
                     await asyncio.sleep(min(interval_seconds * 4, 120))
                     continue
@@ -2942,9 +3071,10 @@ async def run_scheduler_loop(interval_seconds: int = 30):
             elif consecutive_errors >= _SCHEDULER_CIRCUIT_BREAKER_REINIT:
                 log.error("Scheduler circuit breaker: %d failures — reinitializing DB", consecutive_errors)
                 try:
-                    init_db()
+                    init_runtime_db()
                 except Exception as reinit_err:
                     log.error("DB reinit failed: %s", reinit_err)
+                    raise
 
             elif consecutive_errors >= _SCHEDULER_CIRCUIT_BREAKER_ALERT:
                 log.error("Scheduler circuit breaker: %d consecutive failures — alerting", consecutive_errors)
@@ -2967,7 +3097,7 @@ async def run_scheduler_loop(interval_seconds: int = 30):
 
 def seed_forven_jobs():
     """Create the default Forven 2.0 Continuous Learning scheduler jobs."""
-    init_db()
+    init_runtime_db(worker=True)
     default_openai_model = get_default_model_for_provider("openai")
     tuning = _load_runtime_scheduler_tuning()
     auto_cadence = bool(tuning.get("throughput_auto_scheduler_control"))
@@ -3672,7 +3802,7 @@ def reconcile_forven_jobs() -> dict[str, int]:
 
 def ensure_monitoring_jobs() -> int:
     """Ensure critical monitoring jobs exist on older installs."""
-    init_db()
+    init_runtime_db(worker=True)
     existing_ids = {j["id"] for j in get_jobs()}
     added = 0
 
@@ -3801,7 +3931,7 @@ def migrate_from_openclaw():
     from rich.console import Console
     console = Console()
 
-    init_db()
+    init_runtime_db()
 
     # Delete any old OpenClaw jobs
     with get_db() as conn:

@@ -24,7 +24,7 @@ log = logging.getLogger("forven.dataeng.quality_gate")
 # A series is scoreable when it holds at least this fraction of the bars its
 # eval window implies (matches the catch-up planner's completeness threshold).
 MIN_COMPLETENESS = 0.98
-# Any single interior gap of at least this many bars inside the eval window
+# Any single gap of at least this many bars inside the eval window
 # fails the gate even when overall completeness passes — a contiguous hole
 # distorts indicators/exits far more than scattered missing bars.
 MAX_GAP_BARS = 12
@@ -68,7 +68,7 @@ def check_series_quality(
     - listing: the symbol was listed across the window (symbol registry;
       unknown symbols pass — unknown != inactive);
     - completeness: bars present / bars expected inside the window;
-    - max_gap: no single interior gap of ``max_gap_bars``+ inside the window;
+    - max_gap: no single gap of ``max_gap_bars``+ inside the window;
     - freshness: last bar within the SLA's pipeline-tier allowance of a
       now-ish ``window_end`` (skipped for historical windows).
 
@@ -103,11 +103,22 @@ def check_series_quality(
             }
         )
 
+        if pd.isna(start) or pd.isna(end) or start > end:
+            return QualityVerdict(False, ["window: invalid or reversed dates"], verdict.details)
+
         # Warmup history before the window.
+        # Both lake readers return sorted, unique, UTC-normalized rows with
+        # invalid OHLCV removed. Slice that index without re-sorting the lake.
+        ts_utc = pd.DatetimeIndex(ts)
+        if ts_utc.tz is None:
+            ts_utc = ts_utc.tz_localize("UTC")
+        lo = int(ts_utc.searchsorted(start, side="left"))
+        hi = int(ts_utc.searchsorted(end, side="right"))
+        step = pd.Timedelta(milliseconds=tf_ms)
         if warmup_bars > 0:
-            required_first = start - pd.Timedelta(milliseconds=tf_ms * int(warmup_bars))
-            if first_ts > required_first:
-                have = max(0, int((start - first_ts).total_seconds() * 1000 // tf_ms))
+            required_first = start - step * int(warmup_bars)
+            have = lo - int(ts_utc.searchsorted(required_first, side="left"))
+            if have < int(warmup_bars):
                 verdict.ok = False
                 verdict.reasons.append(
                     f"warmup: {have} bars of pre-window history, {int(warmup_bars)} required"
@@ -125,33 +136,41 @@ def check_series_quality(
         except Exception:
             pass
 
-        # Window slice for completeness/gap checks.
-        ts_utc = pd.to_datetime(ts, utc=True)
-        in_window = ts_utc[(ts_utc >= start) & (ts_utc <= end)]
-        expected = int((min(end, last_ts) - max(start, first_ts)).total_seconds() * 1000 // tf_ms) + 1
-        if expected > 1:
-            completeness = min(1.0, len(in_window) / expected)
-            verdict.details["completeness"] = round(completeness, 5)
-            if completeness < float(min_completeness):
-                verdict.ok = False
-                verdict.reasons.append(
-                    f"completeness: {completeness:.3f} < {float(min_completeness):.3f} "
-                    f"({len(in_window)}/{expected} bars in window)"
-                )
-
-            if len(in_window) >= 2:
-                deltas = in_window.sort_values().diff().dropna()
-                worst = deltas.max()
-                worst_bars = int(worst.total_seconds() * 1000 // tf_ms) - 1
-                verdict.details["worst_gap_bars"] = max(0, worst_bars)
-                if worst_bars >= int(max_gap_bars):
-                    verdict.ok = False
-                    verdict.reasons.append(
-                        f"max_gap: {worst_bars}-bar hole inside the window (limit {int(max_gap_bars)})"
-                    )
+        # A historical request has two fixed edges. Clipping them to the file
+        # would mark a short or even disjoint series complete. Rolling windows
+        # have separate listing, minimum-history and live freshness checks.
+        rolling = end >= now - step
+        left, right = (max(start, first_ts), min(end, last_ts)) if rolling else (start, end)
+        first_open = first_ts - ((first_ts - left) // step) * step
+        last_open = first_ts + ((right - first_ts) // step) * step
+        expected = max(0, int((last_open - first_open) // step) + 1)
+        in_window = ts_utc[lo:hi]
+        observed = len(in_window)
+        completeness = min(1.0, observed / expected) if expected else 0.0
+        worst_bars = expected if not observed else max(
+            0,
+            int((in_window[0] - first_open) // step),
+            int((last_open - in_window[-1]) // step),
+            int((in_window[1:] - in_window[:-1]).max() // step) - 1 if observed >= 2 else 0,
+        )
+        verdict.details.update(
+            expected_bars=expected, observed_bars=observed,
+            completeness=round(completeness, 5), worst_gap_bars=worst_bars,
+        )
+        if not observed or not expected or completeness < float(min_completeness):
+            verdict.ok = False
+            verdict.reasons.append(
+                f"completeness: {completeness:.3f} < {float(min_completeness):.3f} "
+                f"({observed}/{expected} bars in window)"
+            )
+        if worst_bars >= int(max_gap_bars):
+            verdict.ok = False
+            verdict.reasons.append(
+                f"max_gap: {worst_bars}-bar hole inside the window (limit {int(max_gap_bars)})"
+            )
 
         # Freshness only matters when the window ends around "now".
-        if end >= now - pd.Timedelta(milliseconds=tf_ms):
+        if rolling:
             from forven.dataeng.sla import gate_allowed_staleness_hours
 
             staleness_hours = (now - last_ts).total_seconds() / 3600.0

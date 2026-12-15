@@ -1,4 +1,10 @@
 <script lang="ts">
+	export let topInset = 0;
+	function openProviderSetup() {
+		closeAssistant();
+		const back = location.pathname + location.search + location.hash;
+		void goto('/agents?tab=providers&from=' + encodeURIComponent(back));
+	}
 	import { tick } from 'svelte';
 	import { fly } from 'svelte/transition';
 	import { goto } from '$app/navigation';
@@ -625,7 +631,7 @@
 	<!-- Panel: no backdrop — the layout pushes the page content over (padding-right
 	     in +layout.svelte) so the app stays fully usable alongside the chat. -->
 	<div
-		class="fixed top-0 right-0 h-full max-w-[92vw] bg-sc-panel border-l border-sc-line z-[9999] flex flex-col"
+		style:top={`${topInset}px`} class="fixed bottom-0 right-0 max-w-[92vw] bg-sc-panel border-l border-sc-line z-[9999] flex flex-col"
 		style:width={`${panelWidth}px`}
 		transition:fly={{ x: panelWidth, duration: 220 }}
 	>
@@ -658,7 +664,7 @@
 				{#if modelLabel}
 					<button
 						type="button"
-						on:click={() => void goto('/agents')}
+						on:click={openProviderSetup}
 						class="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-mono bg-sc-panel2 border border-sc-line text-sc-ink3 hover:text-sc-ink truncate max-w-[125px] transition-colors"
 						title={`Active model: ${status?.provider}/${status?.model} — click to change in Agents`}
 					>
@@ -775,9 +781,9 @@
 				<button
 					type="button"
 					class="rounded px-2 py-0.5 border border-amber-700 text-amber-200 hover:bg-amber-500/20 shrink-0 transition-colors"
-					on:click={() => void goto('/agents')}
+					on:click={openProviderSetup}
 				>
-					Open Agents
+					Connect provider
 				</button>
 			</div>
 		{/if}

@@ -78,6 +78,36 @@ def check_database() -> CheckResult:
         return CheckResult("database", FAIL, f"unreachable: {exc}", {"error": str(exc)})
 
 
+def check_legacy_deployments() -> CheckResult:
+    """Report precise historical auto-approval evidence without changing live permissions."""
+    from forven.db import get_db_best_effort
+
+    try:
+        with get_db_best_effort(timeout_seconds=1.0) as conn:
+            rows = conn.execute("""
+                SELECT s.id, max(a.id) AS approval_id FROM approvals a
+                JOIN strategies s ON s.id = a.target_id
+                WHERE a.approval_type='deploy_strategy' AND a.status='approved' AND a.decision='approved'
+                  AND a.feedback='Auto-approved: CEO review removed'
+                  AND LOWER(TRIM(COALESCE(NULLIF(TRIM(s.stage), ''),s.status))) IN ('live','deployed','live_graduated')
+                GROUP BY s.id ORDER BY approval_id DESC
+            """).fetchall()
+    except Exception as exc:
+        return CheckResult("legacy_deployments", WARN, "Could not check old deployment decisions. Retry diagnostics.",
+                           {"error": type(exc).__name__})
+    if not rows:
+        return CheckResult("legacy_deployments", PASS, "No legacy automatic deployment approvals found.")
+    # This record can predate a valid admission. Report the historical marker
+    # for review, without assuming authorization or invalidating a position.
+    sample = ", ".join(str(row["id"]) for row in rows[:5])
+    return CheckResult(
+        "legacy_deployments", WARN,
+        f"Found historical automatic approvals for {len(rows)} live strategies ({sample}). "
+        "Review their deployment history, probation and current wallet positions.",
+        {"count": len(rows), "approvals": [dict(row) for row in rows[:50]]},
+    )
+
+
 def check_auth_providers() -> CheckResult:
     """At least one provider has a usable token."""
     try:
@@ -164,7 +194,7 @@ def check_resumable_tasks() -> CheckResult:
     """Surface any tasks waiting to be resumed from a previous app session."""
     try:
         from forven.task_progress import list_resumable_tasks
-        resumable = list_resumable_tasks()
+        resumable = list_resumable_tasks(include_payload=False)
         if not resumable:
             return CheckResult("resumable_tasks", PASS, "no interrupted tasks", {"count": 0})
         return CheckResult(
@@ -341,6 +371,7 @@ def check_forven_home() -> CheckResult:
 ALL_CHECKS = (
     check_forven_home,
     check_database,
+    check_legacy_deployments,
     check_auth_providers,
     check_scheduler_freshness,
     check_resumable_tasks,
@@ -383,14 +414,15 @@ def _mcp_servers_section() -> list[dict]:
     """
     rows: list[dict] = []
     try:
+        from forven.api_domains.mcp_servers import safe_last_error
         from forven.db import get_db_best_effort
         with get_db_best_effort(timeout_seconds=1.0) as conn:
             db_rows = conn.execute(
-                "SELECT name, transport, enabled, last_status, "
+                "SELECT name, transport, enabled, last_status, url, args_json, env_json, headers_json, "
                 "last_status_at, last_error FROM mcp_servers ORDER BY name"
             ).fetchall()
         for row in db_rows:
-            err = row["last_error"]
+            err = safe_last_error(row)
             short = (err[:120] + "…") if (err and len(err) > 120) else err
             rows.append({
                 "name": row["name"],
@@ -446,6 +478,34 @@ def snapshot() -> dict:
     }
 
 
+def api_snapshot() -> dict:
+    """Keep the existing API-key health view separate from local doctor details."""
+    report = snapshot()
+    for check in report["checks"]:
+        detail = check["detail"]
+        if check["name"] == "forven_home":
+            check["summary"] = (
+                "Profile folder is writable" if check["status"] == PASS
+                else "Check that the Forven profile folder exists and is writable."
+            )
+            check["detail"] = {"writable": check["status"] == PASS}
+        elif "error" in detail or check["summary"].startswith("unhandled exception:"):
+            check["summary"] = "Check failed. Run forven doctor locally for details."
+            check["detail"] = {}
+        elif check["name"] == "resumable_tasks":
+            check["detail"] = {"count": detail["count"]}
+        elif check["name"] == "auth_providers":
+            # Provider status tables can contain full URLs in the expiry column.
+            detail.pop("rows", None)
+        elif check["name"] == "scheduler" and check["summary"].startswith("unparseable"):
+            check["summary"] = "Could not read the last scheduler tick. Check the scheduler logs."
+            check["detail"] = {"last_run_at": None}
+    for server in report["mcp_servers"]:
+        if server.get("last_error_short"):
+            server["last_error_short"] = "Check the saved settings and test the connection."
+    return report
+
+
 __all__ = [
     "CheckResult",
     "PASS",
@@ -462,4 +522,5 @@ __all__ = [
     "check_brain_fence_strips",
     "run_all_checks",
     "snapshot",
+    "api_snapshot",
 ]

@@ -35,7 +35,7 @@ def get_default_limit() -> str:
 
 
 def is_exempt_path(path: str) -> bool:
-    if not path:
+    if not path or path == "/api/health/access":
         return False
     return any(path.startswith(prefix) for prefix in _EXEMPT_PATH_PREFIXES)
 

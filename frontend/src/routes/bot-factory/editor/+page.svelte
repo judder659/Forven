@@ -1,5 +1,21 @@
 <script lang="ts">
-	import { onDestroy, onMount } from 'svelte';
+	import { botEdits, disarmBot, requirePaper, savedBotIdentity } from '$lib/api/botExecution';
+	import BotArmReview from '$lib/components/BotArmReview.svelte';
+	import { forvenDashboard } from '$lib/stores/forven';
+	import { exchangeLabel, liveNetwork } from '$lib/utils/liveDashboard';
+	$: network = liveNetwork($forvenDashboard);
+	$: exchange = exchangeLabel(network);
+
+	import LeaveDraft from '$lib/components/ui/LeaveDraft.svelte';
+	let guard: LeaveDraft;
+	let baseline = '';
+	function snapshot() {
+		return JSON.stringify([buildConfig(), execMode, liveWallet]);
+	}
+	function changed() {
+		return !!baseline && baseline !== snapshot();
+	}
+	import { onDestroy, onMount, tick } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/stores';
 	import {
@@ -10,8 +26,6 @@
 		listTemplates,
 		listWallets,
 		setBotWallet,
-		goLiveBot,
-		goPaperBot,
 		getSettings,
 		createBotFromStrategy,
 		createTemplate,
@@ -50,7 +64,13 @@
 	let editId: string | null = null;
 	let templates: BotTemplate[] = [];
 	let showTemplateSelector = false;
-	let editExecutionMode: 'paper' | 'live' = 'paper';
+	let savedBot: BotConfig | null = null;
+	let savedForm: Record<string, unknown> = {};
+	let disposed = false;
+	let loadFailed = false;
+	let sourceUrl = '';
+	$: editExecutionMode = savedBot?.execution_mode ?? 'paper';
+	$: staleLink = !!sourceUrl && sourceUrl !== $page.url.href;
 
 	// Form state
 	let name = 'Untitled Bot';
@@ -67,6 +87,7 @@
 	let takeProfitPct: number | null = null;
 	let takerFeeBps = 0;
 	let slippageBps = 0;
+	let fundingBps = 0;
 	let cooldownSeconds = 60;
 	let reasoningVerbosity = 'standard';
 	let assetMode: 'free_roam' | 'locked' = 'free_roam';
@@ -104,12 +125,17 @@
 	let signalAiApproval = false;
 	let followable: BotFollowableStrategy[] = [];
 	$: aiNeeded = botType === 'ai' || (botType === 'signal' && signalAiApproval);
-	$: if (botType === 'signal' && followable.length === 0) loadFollowable();
+	let followableLoaded = false;
+	let followableError = '';
+	$: if (botType === 'signal' && !followableLoaded) loadFollowable();
 	async function loadFollowable() {
+		followableLoaded = true;
+		followableError = '';
 		try {
 			followable = await listFollowableStrategies();
 		} catch {
 			followable = [];
+			followableError = 'Could not load strategies.';
 		}
 	}
 	$: gridStepPct =
@@ -189,19 +215,40 @@
 	let walletOptions: string[] = [];
 	let walletOptionsError: string | null = null;
 
-	// Execution-mode selection. `editExecutionMode` is the bot's CURRENT armed
-	// state; `execMode` is what the operator wants after save. Going live still
-	// requires the typed "GO LIVE" + per-order notional ceiling (server-enforced
-	// GO-LIVE-1) — the arming fields render inline when Live is picked.
+	// Arming reviews an already-saved configuration. Paper edits cannot be
+	// silently included in that review, even if made while checks are pending.
 	let execMode: 'paper' | 'live' = 'paper';
-	let armCeiling: number | null = null;
-	let armConfirm = '';
+	let armBusy = false;
+	let reviewError = '';
 	$: needsArming = execMode === 'live' && editExecutionMode !== 'live';
-	$: armReady =
-		!needsArming ||
-		(armConfirm.trim().toUpperCase() === 'GO LIVE' && !!armCeiling && armCeiling > 0);
+	$: disarming = execMode === 'paper' && editExecutionMode === 'live';
+	$: cannotSave = loading || staleLink || loadFailed || saving || savingTemplate || !name.trim()
+		|| needsArming || (editExecutionMode === 'live' && !disarming);
+
+	function canReview() {
+		return !disposed && !staleLink && !!savedBot && savedBot.id === editId && savedBot.bot_type === 'ai'
+			&& botType === 'ai' && JSON.stringify(buildConfig()) === JSON.stringify(savedForm);
+	}
+
+	function reviewArm() {
+		reviewError = '';
+		if (editExecutionMode === 'paper' && !canReview()) {
+			reviewError = 'Save these settings on paper, then replay the saved bot before arming.';
+			return;
+		}
+		execMode = 'live';
+	}
+
+	function armed(bot: BotConfig) {
+		savedBot = bot;
+		liveWallet = savedLiveWallet = bot.live_wallet ?? '';
+		baseline = snapshot();
+		addToast('Bot armed · ' + exchange, 'success');
+		void goto('/bot-factory/' + encodeURIComponent(bot.id));
+	}
 
 	async function loadWalletOptions() {
+		walletOptionsError = null;
 		try {
 			const snapshot = await listWallets(true);
 			walletOptions = snapshot.registered.map((w) => w.label);
@@ -258,13 +305,15 @@
 	let costEstimateTimer: ReturnType<typeof setTimeout> | null = null;
 	let costEstimateSeq = 0;
 	$: scheduleCostEstimate(
-		model, decisionCadence, timeframe, cooldownSeconds, assetMode, lockedPairsText,
+		aiNeeded, loading, editId, model, decisionCadence, timeframe, cooldownSeconds, assetMode, lockedPairsText,
 		reasoningVerbosity, maxLlmCallsPerDay, maxLlmCostPerDay, dataSources,
 	);
 	function scheduleCostEstimate(..._deps: unknown[]) {
 		if (costEstimateTimer) clearTimeout(costEstimateTimer);
+		const seq = ++costEstimateSeq;
+		costEstimate = null;
+		if (loading || disposed || !aiNeeded) return;
 		costEstimateTimer = setTimeout(async () => {
-			const seq = ++costEstimateSeq;
 			try {
 				const estimate = await getBotCostEstimate({
 					model: model.trim(),
@@ -317,6 +366,7 @@
 		takeProfitPct = (config.take_profit_pct as number | null) ?? null;
 		takerFeeBps = (config.taker_fee_bps as number) ?? takerFeeBps;
 		slippageBps = (config.slippage_bps as number) ?? slippageBps;
+		fundingBps = (config.funding_rate_bps_per_day as number) ?? 0;
 		cooldownSeconds = (config.cooldown_seconds as number) ?? cooldownSeconds;
 		reasoningVerbosity = (config.reasoning_verbosity as string) || 'standard';
 		assetMode = ((config.asset_mode as string) || 'free_roam') as 'free_roam' | 'locked';
@@ -337,15 +387,6 @@
 		const tf = config.timeframe as string | undefined;
 		if (tf === '15m' || tf === '1h' || tf === '4h' || tf === '1d') timeframe = tf;
 		else if ('id' in config && config.id) decisionCadence = 'interval';
-		if (config.execution_mode === 'live' || config.execution_mode === 'paper') {
-			editExecutionMode = config.execution_mode;
-			execMode = config.execution_mode;
-		}
-		if ('live_wallet' in config) {
-			liveWallet = (config.live_wallet as string | null) ?? '';
-			savedLiveWallet = liveWallet;
-		}
-
 		const sh = config.session_hours as Partial<BotSessionHours> | null | undefined;
 		if (sh && typeof sh === 'object') {
 			sessionHoursEnabled = true;
@@ -359,13 +400,10 @@
 	}
 
 	async function loadTemplateById(templateId: string) {
-		try {
-			const template = await getTemplate(templateId);
-			if (template?.config_snapshot) {
-				populateFromConfig(template.config_snapshot);
-				name = template.name;
-			}
-		} catch {}
+		const template = await getTemplate(templateId);
+		if (!template?.config_snapshot) throw new Error('Template unavailable. Choose another template from Bot Factory.');
+		populateFromConfig(template.config_snapshot);
+		name = template.name;
 	}
 
 	function buildConfig(): Record<string, unknown> {
@@ -385,6 +423,7 @@
 			take_profit_pct: takeProfitPct,
 			taker_fee_bps: takerFeeBps,
 			slippage_bps: slippageBps,
+			funding_rate_bps_per_day: fundingBps,
 			cooldown_seconds: cooldownSeconds,
 			session_hours: sessionHoursEnabled
 				? {
@@ -403,7 +442,7 @@
 			max_llm_calls_per_day: maxLlmCallsPerDay,
 			max_consecutive_errors: maxConsecutiveErrors,
 			// 0 clears a saved dollar cap (null would mean "unchanged" on update).
-			max_llm_cost_per_day: maxLlmCostPerDay && maxLlmCostPerDay > 0 ? maxLlmCostPerDay : editId ? 0 : null,
+			max_llm_cost_per_day: maxLlmCostPerDay ?? (editId ? 0 : null),
 			decision_cadence: decisionCadence,
 			timeframe,
 			data_sources: dataSources,
@@ -413,35 +452,50 @@
 	}
 
 	async function handleSave() {
+		if (cannotSave || armBusy) return;
+		const config = buildConfig();
+		const wallet = liveWallet;
+		const isNew = !editId;
+		let disarmed = false;
 		saving = true;
 		error = null;
 		try {
-			const config = buildConfig();
-			let savedId = editId;
 			if (editId) {
-				await updateBot(editId, config as Partial<BotConfig>);
+				const id = editId;
+				const fresh = await getBot(id);
+				if (disposed || staleLink) return;
+				if (!savedBot || savedBotIdentity(fresh) !== savedBotIdentity(savedBot)) {
+					throw new Error('This bot changed in another session. Reload before saving.');
+				}
+				if (disarming) {
+					savedBot = await disarmBot(id);
+					disarmed = true;
+				}
+				requirePaper(savedBot, id);
+				const changes = botEdits(savedForm, config);
+				if (Object.keys(changes).length && !disposed && !staleLink) {
+					savedBot = requirePaper(await updateBot(id, changes), id);
+				}
 			} else {
 				const created = await createBot(config as Partial<BotConfig>);
-				savedId = created.id;
+				savedBot = requirePaper(created, created.id);
+				// If wallet selection fails, retry against this saved bot.
+				editId = created.id;
 			}
-			// Execution mode + wallet are armed separately (never through the
-			// generic config PUT). Config saves FIRST so a stop-loss entered in
-			// this same save satisfies the go-live requirement.
-			if (savedId && needsArming) {
-				await goLiveBot(savedId, armConfirm.trim(), armCeiling ?? 0, liveWallet || null);
-				addToast('Bot saved and armed for LIVE execution', 'success');
-			} else if (savedId && execMode === 'paper' && editExecutionMode === 'live') {
-				await goPaperBot(savedId);
-				addToast('Bot saved and returned to paper mode', 'success');
-			} else {
-				if (savedId && editExecutionMode !== 'live' && liveWallet !== savedLiveWallet) {
-					await setBotWallet(savedId, liveWallet || null);
-				}
-				addToast(editId ? 'Bot saved' : 'Bot created', 'success');
+			if (disposed || staleLink) return;
+			savedForm = { ...config, max_llm_cost_per_day: config.max_llm_cost_per_day ?? 0 };
+			if (wallet !== savedLiveWallet) {
+				savedBot = requirePaper(await setBotWallet(editId, wallet || null), editId);
+				savedLiveWallet = savedBot.live_wallet ?? '';
+				if (savedLiveWallet !== wallet) throw new Error('Wallet selection could not be verified. Review the saved bot.');
 			}
-			goto('/bot-factory');
-		} catch (e: any) {
-			error = e.message || 'Failed to save';
+			if (disposed || staleLink) return;
+			addToast(disarmed ? 'Bot returned to paper mode' : isNew ? 'Bot created' : 'Bot saved', 'success');
+			baseline = snapshot();
+			await goto('/bot-factory');
+		} catch (e) {
+			error = (disarmed ? 'Paper mode confirmed. ' : isNew && editId ? 'Bot created on paper. ' : '')
+				+ (e instanceof Error ? e.message : 'Could not save the bot. Reload its settings and try again.');
 		} finally {
 			saving = false;
 		}
@@ -483,11 +537,15 @@
 	// Latest replay per template: rule templates replay for free on load, so
 	// the gallery shows how each would have done before you pick it.
 	let templateReplays: Record<string, BotReplay | null> = {};
+	let templateRequest = 0;
 	let templateReplayPoll: ReturnType<typeof setTimeout> | null = null;
 
 	async function loadTemplateReplays(refreshFree: boolean) {
 		try {
-			templateReplays = await getTemplateReplays(refreshFree);
+			const request = ++templateRequest;
+			const result = await getTemplateReplays(refreshFree);
+			if (disposed || request !== templateRequest) return;
+			templateReplays = result;
 		} catch {
 			return;
 		}
@@ -503,16 +561,19 @@
 		if (r.status === 'failed' || !r.summary) return null;
 		const s = r.summary;
 		const pct = (v: number | null | undefined) => (v == null ? '—' : `${v >= 0 ? '+' : ''}${v.toFixed(1)}%`);
-		const coin = s.benchmark_symbol.split('/')[0];
+		if (s.ended_early || s.coverage_complete === false || s.missing_pairs?.length || s.inputs_not_replayed?.length) {
+			return { text: s.coverage_warning || s.ended_early || s.note || 'Incomplete replay. Review data coverage.', tone: 'text-amber-400' };
+		}
+		const coin = s.benchmark_symbol?.split('/')[0] ?? 'Benchmark';
 		return {
-			text: `Replay ${r.window_start.slice(0, 10)} to ${r.window_end.slice(0, 10)}: ${pct(s.return_pct)} (${coin} ${pct(s.benchmark_return_pct)}), ${s.closed_trades} trades, max drawdown ${s.max_drawdown_pct.toFixed(1)}%`,
+			text: `Replay ${r.window_start.slice(0, 10)} to ${r.window_end.slice(0, 10)}: ${pct(s.return_pct)} (${coin} ${pct(s.benchmark_return_pct)}), ${s.closed_trades} trades, max drawdown ${s.max_drawdown_pct?.toFixed(1) ?? '—'}%`,
 			tone: (s.return_pct ?? 0) >= 0 ? 'text-emerald-400' : 'text-red-400'
 		};
 	}
 
 	async function loadTemplates() {
 		templates = await listTemplates();
-		loadTemplateReplays(true);
+		if (showTemplateSelector && !disposed) void loadTemplateReplays(true);
 	}
 
 	async function handleSaveAsTemplate() {
@@ -521,7 +582,9 @@
 		savingTemplate = true;
 		error = null;
 		try {
+			const draft = snapshot();
 			await createTemplate(trimmed, templateDesc.trim() || null, buildConfig());
+			if (!editId && execMode === 'paper' && !liveWallet) baseline = draft;
 			await loadTemplates();
 			addToast(`Template "${trimmed}" saved`, 'success');
 			templateFormOpen = false;
@@ -551,41 +614,53 @@
 	}
 
 	onDestroy(() => {
+		disposed = true;
+		costEstimateSeq++;
+		if (costEstimateTimer) clearTimeout(costEstimateTimer);
 		if (templateReplayPoll) clearTimeout(templateReplayPoll);
 	});
 
-	onMount(async () => {
+	async function initialize() {
+		sourceUrl = $page.url.href;
+		loading = true;
+		loadFailed = false;
+		error = null;
 		void loadWalletOptions();
 		void loadModelOptions();
 		try {
-			await loadTemplates();
 			const params = $page.url.searchParams;
 			editId = params.get('id');
 			const templateId = params.get('template');
-
 			const strategyId = params.get('strategy');
-
 			if (editId) {
 				const bot = await getBot(editId);
-				if (bot) populateFromConfig(bot);
-			} else if (strategyId) {
-				try {
-					const result = await createBotFromStrategy(strategyId);
-					if (result?.config) populateFromConfig(result.config);
-				} catch (e: any) {
-					error = `Failed to load strategy: ${e.message}`;
+				if (!bot || bot.id !== editId || !['live', 'paper'].includes(bot.execution_mode)) {
+					throw new Error('The saved bot or its execution mode could not be verified.');
 				}
+				savedBot = bot;
+				populateFromConfig(bot);
+				execMode = bot.execution_mode;
+				liveWallet = savedLiveWallet = bot.live_wallet ?? '';
+			} else if (strategyId) {
+				const result = await createBotFromStrategy(strategyId);
+				if (!result?.config) throw new Error('The source strategy is unavailable.');
+				populateFromConfig(result.config);
 			} else if (templateId) {
 				await loadTemplateById(templateId);
 			} else {
 				showTemplateSelector = true;
+				await loadTemplates();
 			}
-		} catch (e: any) {
-			error = e.message;
+			savedForm = buildConfig();
+			baseline = snapshot();
+		} catch (e) {
+			loadFailed = true;
+			error = e instanceof Error ? e.message : 'Could not load your bot.';
 		} finally {
 			loading = false;
 		}
-	});
+	}
+	onMount(() => { void initialize(); });
 </script>
 
 <svelte:head>
@@ -593,8 +668,9 @@
 </svelte:head>
 
 <div class="mx-auto max-w-6xl px-4 py-6">
+	<LeaveDraft bind:this={guard} {changed} save={() => { templateFormOpen = true; templateName = name; void tick().then(() => document.getElementById('tpl-name')?.focus()); }} />
 	<!-- Header -->
-	<div class="mb-6 flex items-end justify-between border-b border-sc-line pb-4">
+	<div class="mb-6 flex flex-wrap items-end justify-between gap-3 border-b border-sc-line pb-4">
 		<div>
 			<button on:click={() => goto('/bot-factory')} class="mb-1 text-[11px] text-sc-ink3 hover:text-sc-ink">&larr; Bot Factory</button>
 			<h1 class="text-[22px] font-semibold tracking-[-0.01em] text-sc-ink">{editId ? 'Edit Bot' : 'New Bot'}</h1>
@@ -602,23 +678,23 @@
 		<div class="flex items-center gap-2">
 			<button
 				on:click={() => (templateFormOpen = !templateFormOpen)}
-				disabled={saving || savingTemplate || !name.trim()}
+				disabled={loading || staleLink || loadFailed || saving || savingTemplate || armBusy || !name.trim()}
 				class="terminal-button text-[12px]"
 			>
 				Save as Template
 			</button>
 			<button
 				on:click={handleSave}
-				disabled={saving || savingTemplate || !name.trim() || !armReady}
+				disabled={cannotSave}
 				class="terminal-button-primary text-[12px]"
 			>
-				{saving ? 'Saving…' : needsArming ? 'Save + Arm Live' : editId ? 'Save Changes' : 'Create Bot'}
+				{saving ? 'Saving…' : disarming ? 'Disarm and save' : editId ? 'Save Changes' : 'Create Bot'}
 			</button>
 		</div>
 	</div>
 
 	{#if error}
-		<div class="mb-4 border border-red-900 bg-red-500/5 p-3 text-sm text-red-400">{error}</div>
+		<div role="alert" class="mb-4 border border-red-900 bg-red-500/5 p-3 text-sm text-red-400">{error}</div>
 	{/if}
 
 	{#if templateFormOpen}
@@ -643,7 +719,10 @@
 
 	{#if loading}
 		<div class="py-20 text-center font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Loading…</div>
+	{:else if staleLink || loadFailed}
+		<button class="terminal-button" on:click={() => location.reload()}>Reload bot editor</button>
 	{:else}
+		<fieldset disabled={saving || armBusy} class="min-w-0">
 		<!-- Template gallery (only on create, initially) -->
 		{#if showTemplateSelector && !editId && templates.length > 0}
 			<div class="rounded-md mb-6 border border-sc-line bg-sc-panel p-4">
@@ -652,7 +731,7 @@
 					{#each templates as template}
 						<div class="relative">
 							<button
-								on:click={() => { populateFromConfig(template.config_snapshot); name = template.name; showTemplateSelector = false; }}
+								on:click={() => guard.replaceDraft(() => { populateFromConfig(template.config_snapshot); name = template.name; showTemplateSelector = false; })}
 								class="rounded-md w-full border border-sc-line bg-sc-bg p-3 text-left transition-colors hover:border-sc-line2"
 							>
 								<div class="pr-8 text-sm font-bold text-sc-ink">{template.name}</div>
@@ -702,7 +781,7 @@
 						{#each BOT_TYPES as option}
 							<button
 								type="button"
-								on:click={() => (botType = option.value)}
+								on:click={() => { botType = option.value; if (needsArming) execMode = 'paper'; }}
 								class="rounded-md border p-3 text-left transition-colors {botType === option.value
 									? 'border-sc-ink2 bg-sc-bg'
 									: 'border-sc-line hover:border-sc-line2'}"
@@ -773,6 +852,9 @@
 									No order is ever larger than your max position size. Set max concurrent positions to at least {dcaSafetyOrders + 1} so every safety order can fill.
 								</p>
 							{:else if botType === 'signal'}
+								{#if followableError}
+									<p role="alert">{followableError} <button class="underline" on:click={loadFollowable}>Retry</button></p>
+								{/if}
 								<div class="col-span-full">
 									<label for="sigStrategy" class="mb-1 block font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Strategy to follow</label>
 									<select id="sigStrategy" bind:value={signalStrategyId} class="terminal-select">
@@ -897,15 +979,20 @@
 
 				<!-- Execution -->
 				<section class="terminal-card">
-					<div class="border-b border-sc-line px-4 py-2 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink2">Execution</div>
+					<div class="border-b border-sc-line px-4 py-2 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink2">Costs and timing</div>
 					<div class="grid grid-cols-1 gap-4 p-4 sm:grid-cols-2">
 						<div>
-							<label for="takerFee" class="mb-1 block font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Taker Fee (bps) <span class="normal-case text-sc-ink3">— paper cost model</span></label>
+							<label for="takerFee" class="mb-1 block font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Taker Fee (bps) <span class="normal-case text-sc-ink3">· paper and replay</span></label>
 							<input id="takerFee" type="number" bind:value={takerFeeBps} min="0" step="0.1" class="terminal-input" />
 						</div>
 						<div>
-							<label for="slippage" class="mb-1 block font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Slippage (bps) <span class="normal-case text-sc-ink3">— paper cost model</span></label>
+							<label for="slippage" class="mb-1 block font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Slippage (bps) <span class="normal-case text-sc-ink3">· paper and replay</span></label>
 							<input id="slippage" type="number" bind:value={slippageBps} min="0" step="0.1" class="terminal-input" />
+						</div>
+						<div>
+							<label for="funding" class="mb-1 block text-[11px] text-sc-ink3">Daily funding (bps) · paper and replay</label>
+							<input id="funding" type="number" bind:value={fundingBps} step="0.1" class="terminal-input" />
+							<p class="mt-1 text-[11px] text-sc-ink3">A fixed daily rate. Positive values charge longs and credit shorts.</p>
 						</div>
 						<div>
 							<label for="timeframe" class="mb-1 block font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Candles</label>
@@ -914,7 +1001,7 @@
 									<option value={tf.value}>{tf.label}</option>
 								{/each}
 							</select>
-							<p class="mt-1 text-[11px] text-sc-ink3">The bot is shown the last 10 candles of this size for each coin.</p>
+							<p class="mt-1 text-[11px] text-sc-ink3">{botType === 'ai' ? 'The AI sees the last 10 candles for each coin.' : 'The bot checks each completed candle.'}</p>
 						</div>
 						{#if aiNeeded}
 						<fieldset class="col-span-full">
@@ -1003,53 +1090,35 @@
 							<span class="mb-1 block font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Mode</span>
 							<div class="flex gap-2">
 								<button
-									on:click={() => (execMode = 'paper')}
+									on:click={() => { execMode = 'paper'; reviewError = ''; }}
 									class="{execMode === 'paper' ? 'terminal-button-primary' : 'terminal-button'} text-[12px]"
 								>Paper</button>
 								<button
-									on:click={() => (execMode = 'live')}
-									disabled={botType !== 'ai'}
+									on:click={reviewArm}
+									disabled={!savedBot || (editExecutionMode !== 'live' && (botType !== 'ai' || savedBot.bot_type !== 'ai'))}
 									title={botType !== 'ai' ? 'Grid, DCA and Signal-follower bots run on paper only for now' : ''}
 									class="rounded-md text-[12px] disabled:opacity-40 {execMode === 'live' ? 'border border-red-500 bg-red-500 px-3 py-1.5 font-medium text-sc-ink' : 'terminal-button-danger'}"
-								>Live</button>
+								>{network === 'testnet' ? 'Testnet' : network === 'mainnet' ? 'Mainnet' : 'Live review'}</button>
 							</div>
-							{#if botType !== 'ai'}
-								<p class="mt-1.5 text-[11px] text-sc-ink3">Rule bots run on paper only for now.</p>
+							{#if editExecutionMode === 'live'}
+								<p class="mt-1.5 text-[12px] text-amber-400">Armed · {exchange}. Stop the bot and close its exchange positions before switching to paper. Saving edits requires disarming first.</p>
+							{:else if botType !== 'ai'}
+								<p class="mt-1.5 text-[11px] text-sc-ink3">Rule bots run on paper only.</p>
+							{:else if !savedBot}
+								<p class="mt-1.5 text-[11px] text-sc-ink3">New bots start on paper. Save the bot and review its replay and paper history before arming.</p>
 							{:else if execMode === 'paper'}
-								<p class="mt-1.5 text-[11px] text-sc-ink3">Simulated fills against live market data — no real orders. {editExecutionMode === 'live' ? 'Saving will DISARM live execution (refused while real positions are open).' : ''}</p>
-							{:else if editExecutionMode === 'live'}
-								<p class="mt-1.5 text-[11px] text-red-400">Armed LIVE — real Hyperliquid orders through the full risk gate stack.</p>
+								<p class="mt-1.5 text-[11px] text-sc-ink3">Simulated fills against market data. No exchange orders.</p>
 							{/if}
+							{#if reviewError}<p role="alert" class="mt-2 text-[12px] text-amber-400">{reviewError}</p>{/if}
 						</div>
 
-						{#if needsArming}
-							<div class="border border-red-900 bg-red-500/5 p-3">
-								<p class="text-[11px] leading-relaxed text-sc-ink2">
-									Going live places <span class="font-bold text-red-400">real Hyperliquid orders</span>, admission-checked against the
-									account's live risk budget on every open. A stop-loss % is required (set it under Risk &amp; Sizing — this save can include it).
-								</p>
-								<div class="mt-3 flex flex-wrap items-end gap-3">
-									<div class="flex flex-col gap-1">
-										<label for="arm-ceiling" class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Per-order notional ceiling (USD)</label>
-										<input id="arm-ceiling" type="number" min="1" bind:value={armCeiling} placeholder="e.g. 250" class="terminal-input w-44 focus:border-red-500" />
-									</div>
-									<div class="flex flex-col gap-1">
-										<label for="arm-confirm" class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Type <span class="font-bold text-red-400">GO LIVE</span> to confirm</label>
-										<input id="arm-confirm" type="text" bind:value={armConfirm} placeholder="GO LIVE" class="terminal-input w-44 focus:border-red-500" />
-									</div>
-								</div>
-								{#if stopLossPct == null}
-									<p class="mt-2 text-[11px] text-yellow-500">No stop-loss set yet — going live will be refused until one is entered under Risk &amp; Sizing.</p>
-								{/if}
-								{#if !armReady}
-									<p class="mt-2 text-[11px] text-sc-ink3">Save unlocks once the ceiling and typed confirmation are filled.</p>
-								{/if}
-							</div>
-						{/if}
-
+						{#if needsArming && savedBot}
+							<BotArmReview bot={savedBot} initialWallet={liveWallet} bind:busy={armBusy}
+								current={canReview} cancel={() => execMode = 'paper'} {armed} />
+						{:else if botType === 'ai' || editExecutionMode === 'live'}
 						<div>
 							<label for="live-wallet" class="mb-1 block font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Live orders route to</label>
-							<select id="live-wallet" bind:value={liveWallet} disabled={editExecutionMode === 'live'} class="terminal-select w-72">
+							<select id="live-wallet" bind:value={liveWallet} disabled={editExecutionMode === 'live'} class="terminal-select w-full max-w-72">
 								<option value="">Master / shared (default)</option>
 								{#each walletOptions as label}
 									<option value={label}>{label} (isolated sub-account)</option>
@@ -1060,7 +1129,7 @@
 							</select>
 						</div>
 						{#if editExecutionMode === 'live'}
-							<p class="text-[11px] text-yellow-500">Bot is LIVE-armed — its wallet is locked. Switch to Paper (or re-arm via GO LIVE) to change it.</p>
+							<p class="text-[11px] text-yellow-500">Switch to paper before changing the wallet.</p>
 						{:else if liveWallet}
 							<p class="text-[11px] text-sc-ink3">Once armed live, ALL of this bot's orders trade on the <span class="font-bold text-sc-ink">{liveWallet}</span> sub-account — sized and budgeted against its own balance, fully isolated from the pipeline. Paper trading is unaffected.</p>
 						{:else}
@@ -1070,7 +1139,8 @@
 							</p>
 						{/if}
 						{#if walletOptionsError}
-							<p class="text-[11px] text-red-400">Wallet list failed: {walletOptionsError}</p>
+							<p class="text-[11px] text-red-400">{walletOptionsError} <button class="underline" on:click={loadWalletOptions}>Retry wallets</button></p>
+						{/if}
 						{/if}
 					</div>
 				</section>
@@ -1152,7 +1222,7 @@
 							<span class="text-sc-ink3">Mode</span>
 							{#if execMode === 'live'}
 								<span class="border border-red-900 bg-red-500/10 px-1.5 py-px font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-red-400">
-									Live{#if needsArming}<span class="text-sc-ink2"> — arms on save</span>{/if}
+									{needsArming ? 'Paper · review open' : exchange}
 								</span>
 							{:else}
 								<span class="border border-sc-line2 px-1.5 py-px font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink2">
@@ -1210,6 +1280,9 @@
 								{#if !aiNeeded}
 									None (decides in code)
 								{:else if botType === 'signal'}
+								{#if followableError}
+									<p role="alert">{followableError} <button class="underline" on:click={loadFollowable}>Retry</button></p>
+								{/if}
 									One call per entry
 								{:else if costEstimate}
 									{Math.round(costEstimate.calls_per_day)} calls · {fmtUsdSmall(costEstimate.usd_per_day)}/day
@@ -1301,14 +1374,15 @@
 						{/if}
 						<button
 							on:click={handleSave}
-							disabled={saving || savingTemplate || !name.trim() || !armReady}
+							disabled={cannotSave}
 							class="terminal-button-primary w-full text-[12px]"
 						>
-							{saving ? 'Saving…' : needsArming ? 'Save + Arm Live' : editId ? 'Save Changes' : 'Create Bot'}
+							{saving ? 'Saving…' : disarming ? 'Disarm and save' : editId ? 'Save Changes' : 'Create Bot'}
 						</button>
 					</div>
 				</div>
 			</div>
 		</div>
+		</fieldset>
 	{/if}
 </div>

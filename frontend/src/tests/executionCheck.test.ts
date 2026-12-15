@@ -129,4 +129,119 @@ describe('ExecutionCheckPanel', () => {
 		expect(screen.queryByTestId('execution-check-restore')).toBeNull();
 		expect(screen.getByText('Open the Forge to move it back to Gauntlet').getAttribute('href')).toBe('/lab/strategy/S05665');
 	});
+
+	function reviewed() {
+		const original = check();
+		return check({
+			kind: 'engine_changed', engine_version: 13, restore_review_id: 'b'.repeat(64),
+			accepted: { ...original.accepted!, engine_version: 10 },
+			candidates: [{
+				...original.candidates[0], engine_version: 13, review_id: 'a'.repeat(64),
+				evaluation_start: '2025-08-05T12:00:00Z', evaluation_end: '2025-12-31T20:00:00Z', scored_window: 'split',
+				include_funding: true, funding_complete: true, funding_coverage_pct: 100, fee_bps: 4.5, slippage_bps: 1,
+				initial_capital: 10000, trade_mode: 'long_only', total_return_pct: -0.00059,
+			}],
+		});
+	}
+
+	it('binds acceptance to the measured slice and the exact report the operator confirms', async () => {
+		api.getExecutionCheck.mockResolvedValue(reviewed());
+		api.acceptExecutionBacktest.mockResolvedValue(check({ executable: true }));
+		render(ExecutionCheckPanel, { props: { strategyId: 'S05665' } });
+		await flush();
+		await fireEvent.click(screen.getByTestId('execution-check-accept'));
+		const body = screen.getByTestId('execution-check-accept-confirm').textContent;
+		for (const text of ['Held-out', '2025-08-05', '2025-12-31', '2024-12-23', '-0.059%', '4.5 bps', '1 bps', '100%', '10,000', 'Long only']) {
+			expect(body).toContain(text);
+		}
+		await fireEvent.click(screen.getByRole('radio'));
+		const submit = screen.getByRole('button', { name: 'Accept as live baseline' }) as HTMLButtonElement;
+		expect(submit.disabled).toBe(true);
+		await fireEvent.click(screen.getByRole('checkbox'));
+		await fireEvent.click(submit);
+		expect(api.acceptExecutionBacktest).toHaveBeenCalledWith('S05665', 'S05665-manual-a5cf', 'Accept the new settings for live trading', 'a'.repeat(64));
+	});
+
+	it('requires a fresh selection when a report with the same ID has changed', async () => {
+		const changed = reviewed();
+		changed.candidates[0].review_id = 'c'.repeat(64);
+		api.getExecutionCheck.mockResolvedValueOnce(reviewed()).mockResolvedValueOnce(changed);
+		const view = render(ExecutionCheckPanel, { props: { strategyId: 'S05665', refreshKey: 0 } });
+		await flush();
+		await fireEvent.click(screen.getByTestId('execution-check-accept'));
+		await fireEvent.click(screen.getByRole('radio'));
+		await view.rerender({ strategyId: 'S05665', refreshKey: 1 });
+		await flush();
+		expect(screen.queryByTestId('execution-check-accept-confirm')).toBeNull();
+		await fireEvent.click(screen.getByTestId('execution-check-accept'));
+		expect((screen.getByRole('radio') as HTMLInputElement).checked).toBe(false);
+	});
+
+	it('never offers unbound, old-engine, or server-blocked actions with the current API', async () => {
+		const current = reviewed();
+		current.candidates[0].engine_version = 12;
+		current.restore_review_id = null;
+		api.getExecutionCheck.mockResolvedValueOnce(current).mockResolvedValueOnce({
+			...reviewed(), restore_block: 'Reconcile the open position.', candidate_block: 'Backfill the funding history.',
+		});
+		const view = render(ExecutionCheckPanel, { props: { strategyId: 'S05665', refreshKey: 0 } });
+		await flush();
+		expect(screen.queryByTestId('execution-check-restore')).toBeNull();
+		expect(screen.queryByTestId('execution-check-accept')).toBeNull();
+		await view.rerender({ strategyId: 'S05665', refreshKey: 1 });
+		await flush();
+		expect(screen.getByTestId('execution-check').textContent).toContain('Reconcile the open position.');
+		expect(screen.getByTestId('execution-check').textContent).toContain('Backfill the funding history.');
+		expect(screen.queryByTestId('execution-check-restore')).toBeNull();
+		expect(screen.queryByTestId('execution-check-accept')).toBeNull();
+	});
+
+	it('clears stale controls on a failed refresh and lets the operator retry', async () => {
+		api.getExecutionCheck.mockResolvedValueOnce(reviewed()).mockRejectedValueOnce(new Error('Offline')).mockResolvedValueOnce(reviewed());
+		const view = render(ExecutionCheckPanel, { props: { strategyId: 'S05665', refreshKey: 1 } });
+		await flush();
+		await fireEvent.click(screen.getByTestId('execution-check-restore'));
+		await view.rerender({ strategyId: 'S05665', refreshKey: 2 });
+		await flush();
+		expect(screen.queryByTestId('execution-check-restore-confirm')).toBeNull();
+		expect(screen.getByTestId('execution-check-error').textContent).toContain('Offline');
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry check' }));
+		await flush();
+		expect(screen.getByTestId('execution-check-restore')).toBeTruthy();
+	});
+
+	it('ignores a late restore for another strategy and submits its original review', async () => {
+		let complete!: (value: ExecutionCheck) => void;
+		api.getExecutionCheck.mockResolvedValueOnce(reviewed()).mockResolvedValueOnce(check({ strategy_id: 'S09999', kind: 'source_changed' }));
+		api.restoreValidatedParams.mockReturnValue(new Promise<ExecutionCheck>((resolve) => { complete = resolve; }));
+		const changed = vi.fn();
+		const view = render(ExecutionCheckPanel, { props: { strategyId: 'S05665' }, events: { changed } });
+		await flush();
+		await fireEvent.click(screen.getByTestId('execution-check-restore'));
+		await fireEvent.click(screen.getByRole('checkbox'));
+		await fireEvent.click(screen.getByRole('button', { name: 'Restore' }));
+		expect(api.restoreValidatedParams).toHaveBeenCalledWith('S05665', 'Undo a settings change', 'b'.repeat(64));
+		await view.rerender({ strategyId: 'S09999' });
+		await flush();
+		complete(check({ executable: true, kind: 'ok' }));
+		await flush();
+		expect(changed).not.toHaveBeenCalled();
+		expect(screen.getByTestId('execution-check').textContent).toContain('code changed');
+	});
+
+	it('explains an automatic paper recheck, including the next action, without prescribing a demotion', async () => {
+		api.getExecutionCheck.mockResolvedValue(check({
+			stage: 'paper', kind: 'engine_changed', actions: { gauntlet: true, restore: false, accept_backtest: false },
+			paper_revalidation: { status: 'retry', strategy_id: 'S05665', action: 'Keep paper enabled.', message: 'Waiting for hourly candles.',
+				attempts: 2, next_attempt_at: '2026-12-30T02:00:00Z', reason_code: 'data', updated_at: '2026-12-29T00:00:00Z', result_id: null },
+		}));
+		render(ExecutionCheckPanel, { props: { strategyId: 'S05665', forgeHref: '/lab/strategy/S05665' } });
+		await flush();
+		const text = screen.getByTestId('execution-check').textContent;
+		expect(text).toContain('Waiting for hourly candles.');
+		expect(text).toContain('Keep paper enabled.');
+		expect(text).toContain('2026-12-30');
+		expect(text).not.toMatch(/move it back/i);
+		expect(screen.getByRole('button', { name: 'Refresh check' })).toBeTruthy();
+	});
 });

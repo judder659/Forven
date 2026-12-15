@@ -14,6 +14,7 @@
 	import SettingsFieldRow from '$lib/components/settings/primitives/SettingsFieldRow.svelte';
 	import { markField, originalValues, pendingValues } from '$lib/settings/dirty';
 	import { effectiveValueFor } from '$lib/settings/effective';
+	import { focusSettingsSection } from '$lib/settings/navigation';
 	import { differsFromDefault, entryValue, isEntryVisible, seedOriginals } from '$lib/settings/values';
 	import { CUSTOM_BLOCKS } from './customBlocks';
 
@@ -27,6 +28,7 @@
 
 	// Secrets never round-trip, so each maps to the sibling flag that says one is saved.
 	const CONFIGURED_FLAGS: Record<string, string> = {
+		'api-keys.polygon': 'polygon_has_key',
 		'hyperliquid.api_secret_key': 'hyperliquid_has_key',
 		'notifications.discord_bot_token': 'discord_bot_token_configured',
 		'notifications.discord_webhook_url': 'discord_webhook_configured',
@@ -94,7 +96,28 @@
 				changed,
 			};
 		})
-		.filter((g) => g.block || g.main.length > 0 || g.advanced.length > 0);
+		.filter((g) => g.block || g.main.length > 0 || g.advanced.length > 0)
+		.sort((a,b) => area === 'hyperliquid' && !settings.hyperliquid_has_key
+			? Number(b.sub.id === 'hl-credentials') - Number(a.sub.id === 'hl-credentials') : 0);
+
+	let currentSection = '';
+	function trackScroll(bar: HTMLDivElement) {
+		const scroller = bar.closest('.overflow-auto');
+		function updateSection() {
+			const top = bar.getBoundingClientRect().bottom + 24;
+			const sections = bar.parentElement?.querySelectorAll<HTMLElement>('section[id^="group-"]');
+			const active = Array.from(sections ?? []).filter(section => section.getBoundingClientRect().top <= top).pop();
+			currentSection = active?.id.slice(6) ?? '';
+		}
+		scroller?.addEventListener('scroll', updateSection, { passive: true });
+		updateSection();
+		return { destroy() { scroller?.removeEventListener('scroll', updateSection); } };
+	}
+	function jump(id: string) {
+		const section = document.getElementById('group-' + id);
+		if (section) focusSettingsSection(section);
+		currentSection = id;
+	}
 
 	function resetGroup(group: Group): void {
 		for (const entry of group.changed) markField(entry.id, entry.default);
@@ -102,6 +125,17 @@
 </script>
 
 <div class="space-y-6">
+	{#if !onlyChanged && variant === 'default' && groups.length}
+		<div use:trackScroll class="sticky top-0 z-20 flex flex-wrap items-center gap-2 bg-sc-bg py-2 text-sm text-sc-ink2">
+			{#if groups.length > 1}
+				<select class="terminal-select max-w-full sm:max-w-xs" aria-label="Jump to section" bind:value={currentSection} on:change={(e) => jump(e.currentTarget.value)}>
+					<option value="">Jump to section…</option>
+					{#each groups as group}<option value={group.sub.id}>{group.sub.label}</option>{/each}
+				</select>
+			{/if}
+			<span>Pending edits wait for Save. Immediate actions take effect when used.</span>
+		</div>
+	{/if}
 	{#each groups as group (group.sub.id)}
 		<SettingsSubsection
 			id={group.sub.id}
@@ -113,6 +147,9 @@
 			onReset={group.changed.length > 0 ? () => resetGroup(group) : undefined}
 		>
 			{#if group.block}
+				{#if group.sub.id === 'automation-mode' || group.sub.id === 'automation-probation'}
+					<p class="mb-2 text-xs font-semibold text-amber-300">Immediate · changes apply as you make them</p>
+				{/if}
 				<svelte:component this={group.block.component} {...group.block.props?.(settings) ?? {}} />
 			{/if}
 			{#each group.main as entry (entry.id)}
@@ -157,3 +194,7 @@
 		</SettingsSubsection>
 	{/each}
 </div>
+
+<style>
+	:global(section[id^="group-"]) { scroll-margin-top: 7rem; }
+</style>

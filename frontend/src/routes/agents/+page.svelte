@@ -76,6 +76,7 @@
 
 	$: activeTab = normalizeTab($page.url.searchParams.get('tab'));
 	$: inSetup = SETUP_IDS.has(activeTab);
+	$: returnPath = $page.url.searchParams.get('from');
 	let lastSetup: SetupTab = 'routing';
 	$: if (inSetup) lastSetup = activeTab as SetupTab;
 
@@ -106,7 +107,7 @@
 		}
 		if (!setupDirty) return;
 		const to = navigation.to?.url ?? null;
-		if (to && to.pathname === $page.url.pathname) return;
+		if (to && to.pathname === $page.url.pathname && normalizeTab(to.searchParams.get('tab')) === activeTab) return;
 		navigation.cancel();
 		leaveUrl = to;
 	});
@@ -137,6 +138,12 @@
 		} catch {
 			// Private windows and blocked storage: the choice lasts this visit.
 		}
+		// Avoid labelling the last 24 hours as seven days while a request settles.
+		fleet = null;
+		yieldData = null;
+		lastLoadedAt = null;
+		fleetError = null;
+		yieldError = null;
 		fleetLoading = true;
 		yieldLoading = true;
 		void loadFleet();
@@ -156,20 +163,25 @@
 	let yieldError: string | null = null;
 	let providers: ProviderHealthResponse | null = null;
 	let providersLoaded = false;
+	let providersError: string | null = null;
+	let providerRequest = 0;
+	let fleetRequest = 0;
+	let yieldRequest = 0;
 	let jobs: ForvenSchedulerJob[] = [];
 	let jobsLoading = true;
 	let jobsError: string | null = null;
 	let now = Date.now();
 
 	async function loadFleet() {
-		const requested = windowKey;
+		const request = ++fleetRequest;
 		try {
-			const next = await getAgentFleet(requested);
-			if (requested !== windowKey) return;
+			const next = await getAgentFleet(windowKey);
+			if (request !== fleetRequest) return;
 			fleet = next;
 			fleetError = null;
 			lastLoadedAt = next.generated_at;
 		} catch (error) {
+			if (request !== fleetRequest) return;
 			fleetError =
 				error instanceof Error && /404|Not Found/i.test(error.message)
 					? 'The agent summary is not available from the server. Restart Forven after an update to load it.'
@@ -177,7 +189,7 @@
 						? error.message
 						: 'Could not load the agents.';
 		} finally {
-			fleetLoading = false;
+			if (request === fleetRequest) fleetLoading = false;
 		}
 	}
 
@@ -193,26 +205,33 @@
 	}
 
 	async function loadYield() {
-		const requested = windowKey;
+		const request = ++yieldRequest;
 		try {
-			const next = await getAgentYield(requested === '7d' ? 7 : 1);
-			if (requested !== windowKey) return;
+			const next = await getAgentYield(windowKey === '7d' ? 7 : 1);
+			if (request !== yieldRequest) return;
 			yieldData = next;
 			yieldError = null;
 		} catch (error) {
+			if (request !== yieldRequest) return;
 			yieldError = error instanceof Error ? error.message : 'Could not load what the agents produced.';
 		} finally {
-			yieldLoading = false;
+			if (request === yieldRequest) yieldLoading = false;
 		}
 	}
 
 	async function loadProviders() {
+		const request = ++providerRequest;
 		try {
-			providers = await getProviderHealth();
-		} catch {
-			// Provider health only adds items to "Needs you"; the page works without it.
-		} finally {
+			const next = await getProviderHealth();
+			if (request !== providerRequest) return;
+			providers = next;
 			providersLoaded = true;
+			providersError = null;
+		} catch (error) {
+			if (request !== providerRequest) return;
+			providers = null;
+			providersLoaded = false;
+			providersError = error instanceof Error ? error.message : 'Check the server connection.';
 		}
 	}
 
@@ -247,6 +266,7 @@
 		// Task events refresh at once; the slow poll also runs while the stream is
 		// up, because a pause, a job failure or a stuck run sends no task event.
 		realtime = createRealtimeRefresh(refreshLive, {
+			seeded: true,
 			fallbackMs: 45_000,
 			wsDebounceMs: 1500,
 			wsEvents: ['task_queued', 'task_status_changed', 'task_completed', 'task_failed', 'strategy_transition'],
@@ -273,7 +293,9 @@
 	$: attention = fleet ? buildAttention(fleet, providers, now) : [];
 	// Pending approvals (DecisionsPanel) count toward "Needs you".
 	let decisionCount = 0;
-	$: decisionFocus = Number($page.url.searchParams.get('decision')) || null;
+	let decisions: DecisionsPanel | undefined;
+	$: decisionParam = $page.url.searchParams.get('decision');
+	$: decisionFocus = decisionParam && /^[1-9][0-9]*$/.test(decisionParam) && Number.isSafeInteger(Number(decisionParam)) ? Number(decisionParam) : null;
 	$: yieldSummaries = yieldData ? summarizeYield(yieldData) : [];
 	$: headline = fleet
 		? fleetHeadline({
@@ -414,7 +436,8 @@
 
 	let needsYouSection: HTMLElement;
 	function showNeedsYou() {
-		needsYouSection?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+		const target = decisionCount ? document.getElementById('decisions') : needsYouSection;
+		target?.scrollIntoView({ behavior: 'smooth', block: 'center' });
 	}
 </script>
 
@@ -426,7 +449,7 @@
 <div class="min-h-full bg-sc-bg">
 	<header class="border-b border-sc-line bg-sc-panel">
 		<div class="flex flex-wrap items-start justify-between gap-x-6 gap-y-3 px-5 pb-3 pt-4">
-			<div class="min-w-0 max-w-[980px] flex-1">
+			<div class="min-w-0 max-w-[980px] basis-full lg:flex-1">
 				<div class="flex flex-wrap items-center gap-x-3 gap-y-1">
 					<h1 class="text-[22px] font-semibold tracking-[-0.01em] text-sc-ink">Agents</h1>
 					<span
@@ -469,11 +492,14 @@
 						>{key}</button>
 					{/each}
 				</div>
-				<button type="button" class="rounded-md border border-sc-line2 px-3 py-1.5 text-[12px] text-sc-ink2 transition-colors hover:border-sc-ink hover:text-sc-ink" on:click={() => void refreshAll()}>Refresh</button>
+				<button type="button" class="rounded-md border border-sc-line2 px-3 py-1.5 text-[12px] text-sc-ink2 transition-colors hover:border-sc-ink hover:text-sc-ink" on:click={() => { void refreshAll(); void decisions?.refresh(); }}>Refresh</button>
+				{#if returnPath && /^\/(?![\\/])/.test(returnPath) && !/[\x00-\x1f]/.test(returnPath)}
+					<a class="terminal-button text-xs" href={returnPath}>Return to task</a>
+				{/if}
 				<a href="/settings" class="rounded-md border border-sc-line2 px-3 py-1.5 text-[12px] text-sc-ink2 transition-colors hover:border-sc-ink hover:text-sc-ink" title="App-wide settings: trading, notifications, data">App settings</a>
 			</div>
 		</div>
-		<nav class="flex gap-1 px-5" aria-label="Agents sections">
+		<nav class="flex flex-wrap gap-1 px-5" aria-label="Agents sections">
 			{#each NAV as item (item.id)}
 				{@const current = item.id === 'setup' ? inSetup : activeTab === item.id}
 				<button
@@ -495,6 +521,12 @@
 	</header>
 
 	<div class="px-5 pb-10 pt-4">
+		{#if providersError && (activeTab === 'overview' || inSetup)}
+			<div class="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-md border border-[#e7b24a]/40 px-3.5 py-2 text-[12px] text-[#e7b24a]" role="alert">
+				<span>Provider health unavailable. {providersError}</span>
+				<button type="button" class="underline" on:click={() => void loadProviders()}>Retry provider check</button>
+			</div>
+		{/if}
 		{#if activeTab === 'overview'}
 			<div class="grid gap-3">
 				{#if fleetError && fleet}
@@ -504,17 +536,17 @@
 					<div class="bg-sc-panel px-3.5 py-2.5">
 						<p class="m-0 text-[11px] text-sc-ink3">Working now</p>
 						<p class="m-0 mt-0.5 font-plex-mono text-[18px] text-sc-ink">{fleet ? fleet.totals.running : '—'}</p>
-						<p class="m-0 truncate text-[11px] text-sc-ink3" title={workingNames.join(', ')}>{workingNames.length ? workingNames.join(', ') : 'nobody'}</p>
+						<p class="m-0 truncate text-[11px] text-sc-ink3" title={workingNames.join(', ')}>{!fleet ? '' : workingNames.length ? workingNames.join(', ') : 'nobody'}</p>
 					</div>
 					<div class="bg-sc-panel px-3.5 py-2.5">
 						<p class="m-0 text-[11px] text-sc-ink3">Queued</p>
 						<p class="m-0 mt-0.5 font-plex-mono text-[18px] text-sc-ink">{fleet ? fleet.totals.pending : '—'}</p>
-						<p class="m-0 text-[11px] text-sc-ink3">{fleet && fleet.totals.paused > 0 ? `${plural(fleet.totals.paused, 'agent')} paused` : 'no agent paused'}</p>
+						<p class="m-0 text-[11px] text-sc-ink3">{!fleet ? '' : fleet.totals.paused > 0 ? `${plural(fleet.totals.paused, 'agent')} paused` : 'no agent paused'}</p>
 					</div>
 					<div class="bg-sc-panel px-3.5 py-2.5">
 						<p class="m-0 text-[11px] text-sc-ink3">Runs · {windowKey}</p>
 						<p class="m-0 mt-0.5 font-plex-mono text-[18px] text-sc-ink">{fleet ? fleet.totals.runs.toLocaleString('en-US') : '—'}</p>
-						<p class="m-0 text-[11px] text-sc-ink3">{fleet && judged > 0 ? `${fmtRate(fleet.totals.ok / judged)} succeeded · ${fleet.totals.failed} failed` : 'none finished'}</p>
+						<p class="m-0 text-[11px] text-sc-ink3">{!fleet ? '' : judged > 0 ? `${fmtRate(fleet.totals.ok / judged)} succeeded · ${fleet.totals.failed} failed` : 'none finished'}</p>
 					</div>
 					<div class="bg-sc-panel px-3.5 py-2.5">
 						<p class="m-0 text-[11px] text-sc-ink3">Spend · {windowKey === '7d' ? '7 days' : 'today (UTC)'}</p>
@@ -523,10 +555,12 @@
 					</div>
 					<button type="button" class="bg-sc-panel px-3.5 py-2.5 text-left transition-colors hover:bg-sc-hover" on:click={showNeedsYou}>
 						<span class="block text-[11px] text-sc-ink3">Needs you</span>
-						<span class={`mt-0.5 block font-plex-mono text-[18px] ${attention.length + decisionCount > 0 ? 'text-[#e7b24a]' : 'text-sc-ink'}`}>{fleet ? attention.length + decisionCount : '—'}</span>
+						<span class={`mt-0.5 block font-plex-mono text-[18px] ${attention.length + decisionCount > 0 ? 'text-[#e7b24a]' : 'text-sc-ink'}`}>{fleet && providersLoaded ? attention.length + decisionCount : '—'}</span>
 						<span class="block text-[11px] text-sc-ink3">{fleet ? `${plural(fleet.totals.blocked, 'blocked run')} · ${fleet.totals.failed_open} failed` : ''}</span>
 					</button>
 				</div>
+
+				<DecisionsPanel bind:this={decisions} focusId={decisionFocus} showEmpty={$page.url.hash === '#decisions' || decisionParam !== null} on:count={(event) => (decisionCount = event.detail)} />
 
 				<AgentRoster
 					{agents}
@@ -540,8 +574,6 @@
 					on:toggle={(event) => askToggle(event.detail)}
 				/>
 
-				<DecisionsPanel focusId={decisionFocus} on:count={(event) => (decisionCount = event.detail)} />
-
 				<div class="grid gap-3 lg:h-[420px] lg:grid-cols-3" bind:this={needsYouSection}>
 					<NeedsYouPanel items={attention} loading={fleetLoading} error={fleetError} busy={attentionBusy} on:action={onAttention} />
 					<YieldPanel summaries={yieldSummaries} {names} loading={yieldLoading} error={yieldError} windowLabel={windowKey === '7d' ? '7 days' : '24 hours'} />
@@ -554,7 +586,7 @@
 			<SchedulesView {jobs} {now} loading={jobsLoading} error={jobsError} onSave={saveJob} />
 		{:else}
 			<div class="grid gap-4 lg:grid-cols-[200px_minmax(0,1fr)]">
-				<nav class="flex gap-1 overflow-x-auto lg:flex-col" aria-label="Setup sections">
+				<nav class="flex flex-wrap gap-1 lg:flex-col" aria-label="Setup sections">
 					{#each SETUP as item (item.id)}
 						<button
 							type="button"
@@ -585,20 +617,22 @@
 </div>
 
 {#if drawerAgent}
-	<AgentDrawer
-		agent={drawerAgent}
-		attention={drawerAttention}
-		{attentionBusy}
-		toggleBusy={toggleBusy === drawerAgent.id}
-		window={windowKey}
-		{now}
-		{autonomy}
-		failover={$failoverContext}
-		on:close={closeAgent}
-		on:toggle={(event) => askToggle(event.detail)}
-		on:action={onAttention}
-		on:changed={() => void refreshLive()}
-	/>
+	{#key drawerAgent.id}
+		<AgentDrawer
+			agent={drawerAgent}
+			attention={drawerAttention}
+			{attentionBusy}
+			toggleBusy={toggleBusy === drawerAgent.id}
+			window={windowKey}
+			{now}
+			{autonomy}
+			failover={$failoverContext}
+			on:close={closeAgent}
+			on:toggle={(event) => askToggle(event.detail)}
+			on:action={onAttention}
+			on:changed={() => void refreshLive()}
+		/>
+	{/key}
 {/if}
 
 {#if confirmSpec}

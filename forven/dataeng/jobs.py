@@ -14,14 +14,18 @@ concurrency is bounded. Cancellation is cooperative: runners call
 it starts. A job whose kind has a registered runner factory can be retried
 with the same parameters.
 
-Only the API process may call :func:`recover_interrupted` (from its startup):
-it marks every queued/running row interrupted, which would be wrong from any
-other process that shares the database.
+Only the API process recovers interrupted work. New jobs record their owner
+in the same transaction as the queue row so a sibling startup can identify
+live imports and preserve them.
 """
 
 from __future__ import annotations
 
 import errno
+import hashlib
+import math
+import os
+import socket
 import json
 import logging
 import threading
@@ -30,6 +34,8 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
+
+import psutil
 
 log = logging.getLogger("forven.dataeng.jobs")
 
@@ -146,15 +152,50 @@ def _row_to_job(row: Any) -> dict[str, Any]:
     }
 
 
-def _update(job_id: str, **fields: Any) -> None:
+_OWNER_PREFIX = "internal:data-job-owner:"
+
+
+def _host_identity() -> str:
+    return hashlib.sha256(socket.gethostname().encode()).hexdigest()
+
+
+def _owner_gone(raw: str) -> bool:
+    """An inaccessible or foreign process is not evidence of a crash."""
+    owner = _loads(raw, None)
+    if not isinstance(owner, dict) or owner.get("host") != _host_identity():
+        return False
+    pid, born = owner.get("pid"), owner.get("born")
+    if type(pid) is not int or pid <= 0 or type(born) not in (float, int):
+        return False
+    try:
+        if not math.isfinite(born) or born <= 0:
+            return False
+        process = psutil.Process(pid)
+        return process.status() == psutil.STATUS_ZOMBIE or process.create_time() > born + 1.0
+    except psutil.NoSuchProcess:
+        return True
+    except (psutil.Error, ValueError, OSError, OverflowError):
+        return False
+
+
+def _update(job_id: str, *, expected: str | None = None, **fields: Any) -> bool:
+    """Compare-and-set a transition and retire its owner atomically."""
     if not fields:
-        return
+        return False
     fields["updated_at"] = _now_iso()
     columns = ", ".join(f"{name} = ?" for name in fields)
     from forven.db import get_db
 
+    states = (expected,) if expected else ACTIVE_STATUSES
+    placeholders = ",".join("?" for _ in states)
     with get_db() as conn:
-        conn.execute(f"UPDATE data_jobs SET {columns} WHERE id = ?", (*fields.values(), job_id))
+        changed = conn.execute(
+            f"UPDATE data_jobs SET {columns} WHERE id = ? AND status IN ({placeholders})",
+            (*fields.values(), job_id, *states),
+        ).rowcount
+        if changed and fields.get("status") in TERMINAL_STATUSES:
+            conn.execute("DELETE FROM kv WHERE key=?", (_OWNER_PREFIX + job_id,))
+    return bool(changed)
 
 
 def get_job(job_id: str) -> dict[str, Any] | None:
@@ -327,7 +368,8 @@ def _run(job_id: str, runner: Runner) -> None:
         job = get_job(job_id)
         if job is None or job["status"] != "queued":
             return  # cancelled (or recovered) before it started
-        _update(job_id, status="running", started_at=_now_iso(), attempts=int(job["attempts"]) + 1)
+        if not _update(job_id, expected="queued", status="running", started_at=_now_iso(), attempts=int(job["attempts"]) + 1):
+            return
         ctx = JobContext(job_id, job.get("params") or {})
         outcome: dict[str, Any]
         try:
@@ -345,7 +387,8 @@ def _run(job_id: str, runner: Runner) -> None:
         # sees the job land also sees what it wrote (even a failed job may have
         # written part of its work).
         _run_finish_hooks({**job, "status": outcome["status"]})
-        _update(job_id, finished_at=_now_iso(), **outcome)
+        if not _update(job_id, expected="running", finished_at=_now_iso(), **outcome):
+            return
         final = get_job(job_id)
         if final is not None:
             _log_finish(final)
@@ -376,12 +419,13 @@ def submit(
     or running job with the same key is returned instead of a new one."""
     if kind not in JOB_KINDS:
         raise ValueError(f"unknown data job kind: {kind!r}")
-    from forven.db import get_db
+    from forven.db import get_db_immediate
 
+    owner = {"pid": os.getpid(), "born": psutil.Process().create_time(), "host": _host_identity()}
     now = _now_iso()
     job_id = f"dj-{uuid.uuid4().hex[:12]}"
     with _lock:
-        with get_db() as conn:
+        with get_db_immediate() as conn:
             if dedupe_key:
                 existing = conn.execute(
                     "SELECT * FROM data_jobs WHERE dedupe_key = ? AND status IN ('queued', 'running') "
@@ -412,8 +456,24 @@ def submit(
                     now,
                 ),
             )
+            conn.execute(
+                "INSERT INTO kv (key, value, updated_at) VALUES (?,?,?)",
+                (_OWNER_PREFIX + job_id, json.dumps(owner), now),
+            )
         _done_events[job_id] = threading.Event()
-    _executor(str(lane or "local")).submit(_run, job_id, runner)
+    try:
+        _executor(str(lane or "local")).submit(_run, job_id, runner)
+    except Exception:
+        try:
+            _update(
+                job_id, expected="queued", status="failed", finished_at=_now_iso(),
+                error_code="dispatch_failed", error_message="The data worker could not start. Restart Forven and retry the job.",
+            )
+        finally:
+            with _lock:
+                event = _done_events.pop(job_id, None)
+            if event is not None:
+                event.set()
     job = get_job(job_id)
     assert job is not None
     return job
@@ -463,14 +523,18 @@ def cancel_job(job_id: str) -> dict[str, Any]:
     if job is None:
         raise KeyError(job_id)
     if job["status"] == "queued":
-        _update(job_id, status="cancelled", cancel_requested=1, finished_at=_now_iso(), message="cancelled before start")
-        final = get_job(job_id)
-        if final is not None:
-            _log_finish(final)
-    elif job["status"] == "running":
-        with _lock:
-            _cancel_flags.add(job_id)
-        _update(job_id, cancel_requested=1, message="cancel requested")
+        cancelled = _update(
+            job_id, expected="queued", status="cancelled", cancel_requested=1,
+            finished_at=_now_iso(), message="cancelled before start",
+        )
+        job = get_job(job_id) or job
+        if cancelled:
+            _log_finish(job)
+    if job["status"] == "running":
+        if _update(job_id, expected="running", cancel_requested=1, message="cancel requested"):
+            with _lock:
+                if job_id in _done_events:
+                    _cancel_flags.add(job_id)
     return get_job(job_id) or job
 
 
@@ -628,19 +692,25 @@ def jobs_summary() -> dict[str, Any]:
 
 
 def recover_interrupted() -> int:
-    """Mark jobs left queued/running by a previous process as interrupted.
-    Call ONLY from the API process's startup."""
+    """Recover legacy jobs or jobs whose recorded owner demonstrably exited."""
     from forven.db import get_db
 
-    now = _now_iso()
     with get_db() as conn:
-        cursor = conn.execute(
-            "UPDATE data_jobs SET status = 'interrupted', error_code = 'backend_restarted', "
-            "error_message = 'The backend restarted while this job was queued or running.', "
-            "finished_at = ?, updated_at = ? WHERE status IN ('queued', 'running')",
-            (now, now),
+        rows = conn.execute(
+            "SELECT j.id, j.status, k.key, k.value FROM data_jobs j LEFT JOIN kv k ON k.key=? || j.id "
+            "WHERE j.status IN ('queued', 'running')", (_OWNER_PREFIX,),
+        ).fetchall()
+    # Process probes can be slow. Do them outside any SQLite writer scope.
+    interrupted = 0
+    for row in rows:
+        if row["key"] is not None and not _owner_gone(row["value"]):
+            continue
+        interrupted += _update(
+            row["id"], expected=row["status"], status="interrupted", error_code="backend_restarted",
+            error_message="The backend restarted while this job was queued or running.",
+            finished_at=_now_iso(),
         )
-        return int(cursor.rowcount or 0)
+    return interrupted
 
 
 def prune_jobs(*, keep_days: int = 90, keep_routine: int = 2000) -> int:
@@ -655,7 +725,7 @@ def prune_jobs(*, keep_days: int = 90, keep_routine: int = 2000) -> int:
             (cutoff,),
         ).rowcount or 0
         deleted += conn.execute(
-            "DELETE FROM data_jobs WHERE routine = 1 AND id NOT IN "
+            "DELETE FROM data_jobs WHERE routine = 1 AND status NOT IN ('queued', 'running') AND id NOT IN "
             "(SELECT id FROM data_jobs WHERE routine = 1 ORDER BY created_at DESC LIMIT ?)",
             (max(0, int(keep_routine)),),
         ).rowcount or 0

@@ -113,6 +113,26 @@ class StrategyWorkerError(RuntimeError):
     """Raised when the isolated worker fails to produce valid signals."""
 
 
+class StrategySignalIndexError(StrategyWorkerError):
+    """A vectorized strategy tried to read or write outside an array."""
+
+    reason_code = "signal_index_out_of_range"
+    message = "Strategy index out of range. Check array bounds on the first and last bars, then revalidate."
+
+    def __init__(self) -> None:
+        super().__init__(self.message)
+
+
+def _signal_failure(exc: BaseException) -> dict:
+    if isinstance(exc, StrategySignalIndexError):
+        return {
+            "ok": False,
+            "reason_code": StrategySignalIndexError.reason_code,
+            "error": StrategySignalIndexError.message,
+        }
+    return {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:2000]}
+
+
 # ---------------------------------------------------------------------------
 # Worker side (runs in the locked-down subprocess)
 # ---------------------------------------------------------------------------
@@ -164,13 +184,15 @@ def _compute_signals(workdir: Path) -> bool:
     df = pd.read_parquet(workdir / "in.parquet")
 
     strategy_type = str(request["strategy_type"])
-    cls = registry._TYPE_MAP.get(strategy_type)
-    if cls is None and strategy_type.startswith(registry.IMPORTED_TYPE_PREFIX):
+    imported = strategy_type.startswith(registry.IMPORTED_TYPE_PREFIX)
+    if imported:
         # Imported types load on demand: resolve that exact namespaced module under
         # the same AST guard without scanning the library, importing it in the
         # parent, or substituting another family.
         cls = registry.load_imported_runtime_type(strategy_type)
-    if cls is None:
+    else:
+        cls = registry._TYPE_MAP.get(strategy_type)
+    if cls is None and not imported:
         # A custom/ TYPE_NAME maps to its module only through the full scan. Only
         # the global isolation flag routes those here; pay the scan on first need.
         registry.discover()
@@ -199,7 +221,12 @@ def _compute_signals(workdir: Path) -> bool:
         if signals is None:
             return False
     else:
-        payload = strat.generate_signals(df)
+        try:
+            payload = strat.generate_signals(df)
+        except IndexError:
+            # Classify only the strategy call, never constructors, transport,
+            # or our own output normalization. Exception text is untrusted.
+            raise StrategySignalIndexError() from None
         if payload is None:
             return False
         signals = _normalize_directional_signal_payload(
@@ -237,46 +264,34 @@ def _validate_custom_module(workdir: Path) -> dict:
     module_name = str(request["module_name"])
     package = str(request.get("package") or "custom")
 
-    import importlib
-
     from forven.strategies import registry
     from forven.strategies.certification import certify_execution_strategy
     from forven.strategies.lookahead_probe import detect_execution_crash, probe_lookahead, probe_signal_sides
 
-    # Belt-and-suspenders re-scan in the child (the parent already scanned before
-    # write; re-checking here means the worker never imports an unscanned module).
-    registry.assert_custom_module_safe(module_name, package=package)
-    # Certification looks the type up in the registry; a cold registry would run
-    # a full discover() and import the whole strategy library, which outlasts
-    # the validation timeout on a large library. Register only this module.
+    # Drop-zone files are validated as custom before moving to imported/.
+    # Enforce the same guarded source and module origin in both namespaces.
+    registry.discover(include_custom=False)
+    try:
+        module, strategy_cls = registry.load_worker_strategy_module(module_name, package=package)
+    except registry.RegistryTypeError as exc:
+        return {"ok": False, "error": str(exc)}
+    # Mark discovery complete so certification never scans the whole library.
     registry.discover_for_single_module(module_name, package=package)
 
-    module = importlib.import_module(f"forven.strategies.{package}.{module_name}")
-
-    strategy_cls = getattr(module, "STRATEGY_CLASS", None)
-    if isinstance(strategy_cls, str):
-        strategy_cls = getattr(module, strategy_cls, None)
-    if not isinstance(strategy_cls, type):
-        subclasses = [
-            obj
-            for obj in vars(module).values()
-            if isinstance(obj, type)
-            and issubclass(obj, registry.BaseStrategy)
-            and obj is not registry.BaseStrategy
-            and getattr(obj, "__module__", None) == module.__name__
-        ]
-        if len(subclasses) == 1:
-            strategy_cls = subclasses[0]
-
     type_name = getattr(module, "TYPE_NAME", None)
-    if not type_name and strategy_cls is not None:
+    if not type_name:
         type_name = getattr(strategy_cls, "TYPE_NAME", None)
 
-    if not strategy_cls:
-        return {"ok": False, "error": "missing STRATEGY_CLASS"}
     if not type_name:
         return {"ok": False, "error": "missing TYPE_NAME"}
 
+    # Preserve rejection of an explicit non-strategy class even when the module
+    # also has a single local subclass available to runtime discovery.
+    declared = getattr(module, "STRATEGY_CLASS", None)
+    if isinstance(declared, str):
+        declared = getattr(module, declared, None)
+    if isinstance(declared, type) and declared is not strategy_cls:
+        return {"ok": False, "error": "invalid STRATEGY_CLASS"}
     validation_errors = registry._registry_type_validation_errors(strategy_cls)
     if validation_errors:
         return {"ok": False, "error": "class validation: " + "; ".join(validation_errors)}
@@ -391,7 +406,7 @@ def _run_worker(workdir: Path) -> int:
     except BaseException as exc:  # noqa: BLE001 — report ANY failure as structured status
         try:
             status_path.write_text(
-                json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"[:2000]}),
+                json.dumps(_signal_failure(exc)),
                 encoding="utf-8",
             )
         except Exception:
@@ -434,7 +449,7 @@ def _serve() -> int:
             (workdir / "status.json").write_text(json.dumps({"ok": True, "produced": produced}), encoding="utf-8")
             ack = {"ok": True, "produced": produced}
         except BaseException as exc:  # noqa: BLE001 — a bad request must not kill the worker
-            ack = {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:2000]}
+            ack = _signal_failure(exc)
         sys.stdout.write(json.dumps(ack) + "\n")
         sys.stdout.flush()
     return 0
@@ -673,6 +688,11 @@ def _request_signals(
             _worker_lock.release()
 
         if not ack.get("ok"):
+            if (
+                request.get("mode") == "vectorized"
+                and ack.get("reason_code") == StrategySignalIndexError.reason_code
+            ):
+                raise StrategySignalIndexError()
             detail = ack.get("error") or _read_status_error(workdir) or "unknown error"
             raise StrategyWorkerError(f"isolated signal generation for {strategy_type!r} failed: {detail}")
         if not ack.get("produced", True):

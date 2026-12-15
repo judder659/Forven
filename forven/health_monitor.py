@@ -178,6 +178,10 @@ class HealthState:
         """Record that a Discord notification was sent for dedup tracking."""
         self._last_alerted[key] = datetime.now(timezone.utc)
 
+    def clear_component_cooldowns(self, component: str) -> None:
+        for level in ("critical", "warning"):
+            self._last_alerted.pop(f"health_{component}:{level}", None)
+
     def get_alerts(self, severity: Severity | None = None, limit: int = 100) -> list[HealthAlert]:
         alerts = list(self._alerts)
         if severity is not None:
@@ -831,7 +835,11 @@ def check_data_freshness() -> ComponentStatus:
                 continue
             cf = int(entry.get("consecutive_failures", 0) or 0)
             if cf >= DATA_STREAM_FAILURE_RED:
-                err = str(entry.get("last_error") or "")[:60]
+                # Requests appends the URL to HTTP errors. Keep the status
+                # and currency visible without forwarding query parameters.
+                err = str(entry.get("last_error") or "").partition(" for url:")[0][:60]
+                if stream == "dvol":
+                    err = f"Deribit {err}".strip()
                 red.append(f"{stream} ({cf} fails: {err})")
                 continue
             if entry.get("last_success_ts") is None and int(entry.get("total_calls", 0) or 0) > 0:
@@ -963,10 +971,10 @@ def _dispatch_alerts(
         old_state = old.state if old else State.GREEN
         new_state = new.state
 
-        if old_state == new_state:
-            # No state change — but still track consecutive warnings
-            if new_state == State.AMBER:
-                state.increment_warn(name)
+        # A sustained warning reaches its threshold on a steady AMBER
+        # sample, without needing a second transition from GREEN.
+        count = state.increment_warn(name) if new_state == State.AMBER else 0
+        if old_state == new_state and count != HEALTH_WARN_CONSECUTIVE:
             continue
 
         # B-33: dedupe keys are SEVERITY-SCOPED so a recent lower-severity alert
@@ -978,6 +986,7 @@ def _dispatch_alerts(
         # State improved — recovery
         if new_state == State.GREEN and old_state in (State.AMBER, State.RED):
             state.clear_warn(name)
+            state.clear_component_cooldowns(name)
             warned = state.pop_warned(name)
             if old_state == State.AMBER and not warned:
                 # A short AMBER blip below the warning threshold never told the
@@ -1011,6 +1020,8 @@ def _dispatch_alerts(
         # Use longer cooldown (10 min) to avoid spam but never suppress entirely
         if new_state == State.RED:
             state.clear_warn(name)
+            # A RED incident may pass through AMBER on its way to GREEN.
+            state.mark_warned(name)
             dedupe_key = f"{base_key}:critical"
             should_notify = not state.was_recently_alerted(dedupe_key, cooldown_seconds=600)
             alert = HealthAlert(
@@ -1042,7 +1053,6 @@ def _dispatch_alerts(
 
         # State degraded to AMBER — WARNING, only after 2 consecutive checks
         if new_state == State.AMBER:
-            count = state.increment_warn(name)
             dedupe_key = f"{base_key}:warning"
             should_notify = (
                 count >= HEALTH_WARN_CONSECUTIVE

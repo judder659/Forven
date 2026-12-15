@@ -347,9 +347,55 @@ class TestTimeframes:
         with patch("forven.data.load_parquet", return_value=frame) as load, \
              patch("forven.data.fetch_ohlcv_chunked") as fetch:
             snapshot = runner._fetch_market_snapshot()
-        load.assert_called_with("BTC/USDT", "15m")
+        load.assert_called_once_with(
+            "BTC/USDT", "15m", start=last_closed - timedelta(minutes=15 * 249), end=last_closed,
+        )
         fetch.assert_not_called()
         pair = snapshot["pairs"]["BTC/USDT"]
         assert pair["timeframe"] == "15m"
         # 24h of 15m bars: 96 candles of volume 1.0.
         assert pair["volume_24h"] == pytest.approx(96.0)
+
+
+def test_bot_snapshot_excludes_forming_bars_in_both_timeframes(tmp_path, monkeypatch):
+    from forven import data
+    from forven.bot_factory.runner import BotRunner, _closed_candle_open_expected
+
+    # Read actual parquet through the normal store. The final bar of each
+    # series is still forming and would materially change its trend.
+    monkeypatch.setattr(data, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(data, "_data_engine_read_enabled", lambda: False)
+    now = datetime(2026, 10, 19, 11, 32, tzinfo=timezone.utc)
+
+    class FrozenTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr("forven.bot_factory.runner.datetime", FrozenTime)
+    pair = "BTC/USDT"
+    expected = {}
+    for tf, minutes in (("15m", 15), ("1h", 60)):
+        expected[tf] = _closed_candle_open_expected(now, minutes)
+        last_open = expected[tf] + timedelta(minutes=minutes)
+        frame = pd.DataFrame({
+            "timestamp": pd.date_range(end=last_open, periods=300, freq=f"{minutes}min", tz="UTC"),
+            "open": 100.0, "high": 102.0, "low": 99.0, "close": 101.0, "volume": 10.0,
+        })
+        frame.loc[frame.index[-1], ["close", "high"]] = [999.0, 1000.0]
+        data._write_lake_parquet(
+            frame, data.parquet_path(pair, tf), symbol=pair, timeframe=tf, source="binanceusdm",
+        )
+
+    bot = BotRunner("B", parent_pid=1)
+    bot._config = {"asset_mode": "locked", "locked_pairs": [pair], "timeframe": "15m", "data_sources": ["higher_timeframe"]}
+    bot._fetch_live_price = lambda _: None
+    with patch("forven.data.fetch_ohlcv_chunked") as refresh:
+        snapshot = bot._fetch_market_snapshot()
+    refresh.assert_not_called()
+    actual = snapshot["pairs"][pair]
+    assert actual["current_price"] == 101.0
+    assert actual["last_candle_at"] == expected["15m"].isoformat()
+    higher = actual["higher_timeframe"]["recent_candles"]
+    assert higher[-1]["close"] == 101.0
+    assert higher[-1]["t"] == expected["1h"].isoformat()

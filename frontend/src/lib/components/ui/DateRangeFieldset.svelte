@@ -17,14 +17,14 @@
 	export let description = 'Use a preset to move quickly, or switch to custom dates.';
 	export let minDate = '';
 	export let maxDate = '';
+	export let presetEnd = '';
 	export let accent: 'cyan' | 'blue' | 'violet' | 'amber' | 'rose' = 'cyan';
 
-	// Today in UTC (YYYY-MM-DD). When no explicit maxDate is provided we cap the
-	// date inputs at today so the End date can't be pushed into the future. This
-	// guard only affects the <input max> ceiling — preset resolution still uses
-	// the raw `maxDate` prop, so existing preset behavior is unchanged.
+	// Historical examples end at their last available candle. Manual dates
+	// remain editable up to the research cutoff or today, whichever comes first.
 	const todayUtc = new Date().toISOString().slice(0, 10);
-	$: maxCeiling = maxDate || todayUtc;
+	$: maxCeiling = maxDate && maxDate < todayUtc ? maxDate : todayUtc;
+	$: anchor = presetEnd && presetEnd < maxCeiling ? presetEnd : maxCeiling;
 
 	// Terminal design language: accents collapse to the white/neutral scale.
 	const accentStyles = {
@@ -58,7 +58,7 @@
 	function applyPreset(presetId: Exclude<DateRangePresetId, 'custom'>): void {
 		const resolved = resolveDateRangePreset(presetId, {
 			minDate: minDate || undefined,
-			maxDate: maxDate || undefined,
+			maxDate: anchor,
 		});
 		startDate = resolved.startDate;
 		endDate = resolved.endDate;
@@ -66,7 +66,7 @@
 
 	$: activePreset = inferDateRangePreset(startDate, endDate, {
 		minDate: minDate || undefined,
-		maxDate: maxDate || undefined,
+		maxDate: anchor,
 	});
 	$: barEstimate = estimateBarCount(startDate, endDate, timeframe);
 	$: barEstimateLabel = formatBarEstimate(barEstimate);
@@ -96,6 +96,7 @@
 				type="button"
 				class={`rounded-md border px-2.5 py-1 text-[11px] transition-colors ${activePreset === preset.id ? styles.active : styles.idle}`}
 				on:click={() => applyPreset(preset.id)}
+				aria-pressed={activePreset === preset.id}
 			>
 				{preset.label}
 			</button>
@@ -105,6 +106,7 @@
 				type="button"
 				class={`rounded-md border px-2.5 py-1 text-[11px] transition-colors ${activePreset === 'max' ? styles.active : styles.idle}`}
 				on:click={() => applyPreset('max')}
+				aria-pressed={activePreset === 'max'}
 			>
 				Max
 			</button>
@@ -122,7 +124,7 @@
 				type="date"
 				bind:value={startDate}
 				min={minDate || undefined}
-				max={endDate || maxCeiling}
+				max={endDate && endDate < maxCeiling ? endDate : maxCeiling}
 				class="terminal-input mt-1.5"
 			/>
 		</label>

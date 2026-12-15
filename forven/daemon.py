@@ -13,13 +13,17 @@ Non-responsibilities:
 """
 
 import asyncio
+import hashlib
+import json
 import logging
+import math
 import os
 import signal
 import sys
 import threading
 import time
 import traceback
+from collections.abc import Callable
 from datetime import datetime, timezone
 from uuid import uuid4
 
@@ -35,8 +39,9 @@ try:
 except ImportError:  # pragma: no cover - non-Windows fallback
     msvcrt = None
 
+from forven.service_lock import ServiceLock, read_service_pid
 from forven.config import FORVEN_HOME, ensure_dirs, get_execution_mode
-from forven.db import get_db, init_db, kv_get, kv_set_best_effort, log_activity
+from forven.db import get_db, init_runtime_db, kv_get, kv_set_best_effort, log_activity
 from forven.exchange.hyperliquid import (
     HyperLiquidFeed,
     _get_creds,
@@ -237,6 +242,9 @@ _LAST_KILL_REFLATTEN = [0.0]
 # read that returns 0/fails so the books-aggregate can't fake a drawdown and
 # trip the kill-switch on a glitch (keyed by lowercased address; master="__master__").
 _BOOK_EQUITY_CACHE: dict[str, float] = {}
+_BOOK_CACHE_LOCK = threading.Lock()
+_BOOK_CACHE_GENERATION = 0
+_BOOK_CACHE_SCOPE: str | None = None
 # PNL-2: guard the books-disabled fast path against a transient books_enabled()
 # flip. Once books are confirmed ON, a single False read (e.g. a kv glitch) must
 # not crater the aggregate to a master-only value and fake a drawdown; require
@@ -266,9 +274,13 @@ def clear_book_equity_cache() -> int:
     the operator intentionally drained keeps getting its old balance substituted
     from cache, re-inflating the aggregate the operator just re-baselined away.
     Returns the number of cached account entries cleared."""
-    n = len(_BOOK_EQUITY_CACHE)
-    _BOOK_EQUITY_CACHE.clear()
-    _BOOK_CLEAN_ZERO_STREAK.clear()
+    global _BOOK_CACHE_GENERATION, _BOOK_CACHE_SCOPE
+    with _BOOK_CACHE_LOCK:
+        n = len(_BOOK_EQUITY_CACHE)
+        _BOOK_EQUITY_CACHE.clear()
+        _BOOK_CLEAN_ZERO_STREAK.clear()
+        _BOOK_CACHE_SCOPE = None
+        _BOOK_CACHE_GENERATION += 1
     if n:
         log.info("book equity: cleared %d cached last-known-good account entr%s (operator re-baseline)",
                  n, "y" if n == 1 else "ies")
@@ -351,7 +363,7 @@ CANDLE_FETCH_TIMEOUT_SECONDS = _env_float("FORVEN_DAEMON_CANDLE_TIMEOUT_SECONDS"
 SHUTDOWN_GRACE_SECONDS = _env_float("FORVEN_DAEMON_SHUTDOWN_GRACE_SECONDS", 5)
 
 shutdown = asyncio.Event()
-daemon_lock_fd: int | None = None
+_daemon_service_lock: ServiceLock | None = None
 
 # Lock byte offset — must NOT overlap with PID data at offset 0.
 # On Windows, msvcrt.locking places a mandatory lock that prevents reads of the
@@ -392,22 +404,75 @@ def _set_recovery_state(state: dict, **updates) -> dict[str, object]:
     return payload
 
 
-def mark_boot_recovery_pending() -> None:
-    """BOOT-1: force the startup-recovery gate CLOSED at process start, BEFORE the
-    scheduler/scanner thread can run a live execution scan.
+def _recovery_hold(state: dict) -> bool:
+    """A transient read error can change the status label without lifting a hold."""
+    return bool(
+        state.get("recovery_requires_operator")
+        or state.get("recovery_discrepancy_count")
+        or str(state.get("recovery_status") or "").strip().lower() in {"blocked", "error"}
+    )
 
-    A cleanly-exited prior run persists recovery_active=False; without this stamp the
-    scanner (a separate thread that starts with the same delay) could open a live
-    position in the boot window BEFORE the daemon's boot reconcile re-verifies the
-    exchange. The daemon's reconcile clears/re-sets it on the real outcome; a
-    daemon-spawn failure clears it via clear_boot_recovery_pending. Best-effort.
-    """
+
+def _checked_reconciliation(recon: object, network: str) -> dict:
+    """Require positive evidence of alignment before resolving a recovery gate."""
+    if not isinstance(recon, dict):
+        return {"error": "Reconciliation timed out or returned no data."}
+    issues = recon.get("discrepancies")
+    if isinstance(issues, list) and issues:
+        # A confirmed discrepancy takes precedence over a simultaneous fetch
+        # error. Do not let the transient retry path defer a real hold.
+        return {**recon, "error": None, "synced": False}
+    if recon.get("error"):
+        return recon
+    if "testnet" in recon and recon["testnet"] is not (network == "testnet"):
+        return {"error": f"Reconciliation did not verify the selected {network} network.", "invalid": True}
+    if recon.get("degraded") or recon.get("unreachable_books"):
+        books = recon.get("unreachable_books")
+        missing = ", ".join(map(str, books)) if isinstance(books, (list, tuple)) else ""
+        return {
+            "error": f"Partial reconciliation could not read {missing or 'all accounts'}.",
+            "error_kind": "fetch_unavailable",
+        }
+    count = recon.get("exchange_open")
+    if recon.get("synced") is not True or not isinstance(issues, list) or type(count) is not int or count < 0:
+        return {"error": "Incomplete position reconciliation. Verify all accounts and retry.", "invalid": True}
+    return recon
+
+
+def _running_recovery_owner(state: dict) -> bool:
+    """A sibling API or an external daemon may already own the risk loop."""
+    from forven.runtime_health import read_daemon_lock_pid
+
+    pid, started = state.get("pid"), state.get("start_ts")
+    if (
+        state.get("running") is not True or type(pid) is not int or pid <= 0
+        or type(started) not in (int, float) or not math.isfinite(started) or started <= 0
+    ):
+        return False
+    path = FORVEN_HOME / "daemon.lock"
+    if read_daemon_lock_pid(path) != pid:
+        return False
+    # A saved PID can belong to the next process after a crash. Require the
+    # original process generation as well as the OS lock, never a PID alone.
+    import psutil
+
     try:
-        raw = kv_get("daemon_state", {}) or {}
-        state = dict(raw) if isinstance(raw, dict) else {}
-        # Leave an already-active genuine operator block (blocked/error) intact.
-        if bool(state.get("recovery_active")) and str(state.get("recovery_status") or "").strip().lower() in {"blocked", "error"}:
-            return
+        process = psutil.Process(pid)
+        return (
+            process.create_time() <= started + 1.0 and process.is_running()
+            and _is_daemon_lock_held(path) and read_daemon_lock_pid(path) == pid
+        )
+    except (OSError, psutil.Error, OverflowError, ValueError):
+        return False
+
+
+def _hold_until_reconciled(state: dict) -> bool:
+    """Preserve the original reason, evidence and start time across handoffs."""
+    if _recovery_hold(state) or state.get("recovery_status") == "checking":
+        if state.get("recovery_active") is True:
+            return False
+        state["recovery_active"] = True
+    else:
         _set_recovery_state(
             state,
             recovery_active=True,
@@ -415,36 +480,75 @@ def mark_boot_recovery_pending() -> None:
             recovery_started_at=_iso_now(),
             recovery_summary="Startup exchange reconcile pending — new entries blocked until the boot reconcile verifies the exchange.",
         )
-        kv_set_best_effort("daemon_state", state)
-        log.info("BOOT-1: stamped startup-recovery gate (checking) before runtime threads start.")
-    except Exception as exc:
-        log.warning("Could not stamp boot recovery gate: %s", exc)
+    return True
+
+
+def mark_boot_recovery_pending() -> None:
+    """Close entry admission before bot recovery, API traffic or runtime dispatch.
+
+    Multiple API workers and the runtime owner can arrive in either order.
+    Serialize the decision with daemon writes. A healthy external daemon does
+    not run a new boot reconcile just because another HTTP worker started.
+    """
+    from forven.db import kv_set, kv_write_scope
+
+    with kv_write_scope():
+        state = kv_get("daemon_state", {})
+        if not isinstance(state, dict):
+            raise RuntimeError("Invalid daemon recovery state. Review the database before restarting.")
+        if not _recovery_hold(state) and state.get("recovery_status") != "checking" and _running_recovery_owner(state):
+            return
+        if not _hold_until_reconciled(state):
+            return
+        kv_set("daemon_state", state)
+    log.info("BOOT-1: new entries blocked until startup recovery verifies the exchange.")
 
 
 def clear_boot_recovery_pending(reason: str = "daemon_unavailable") -> None:
-    """Release the BOOT-1 startup-recovery gate when the daemon will NOT run in this
-    process (its boot reconcile would otherwise never clear the 'checking' stamp,
-    wedging paper trading). Only clears a 'checking' stamp — never an operator
-    'blocked'/'error' state."""
+    """Release a simple checking stamp only in paper mode, never an operator hold."""
+    from forven.db import kv_set, kv_write_scope
+
+    # The mode label alone does not identify the exchange route. A graduated
+    # strategy or an armed bot can still have a real wallet in global paper mode.
+    if get_execution_mode() != "paper":
+        log.error("Daemon unavailable. Live entries remain blocked until recovery is verified.")
+        return
     try:
-        raw = kv_get("daemon_state", {}) or {}
-        state = dict(raw) if isinstance(raw, dict) else {}
-        if str(state.get("recovery_status") or "").strip().lower() != "checking":
+        credentials = _get_creds()
+    except FileNotFoundError:
+        pass
+    except Exception:
+        log.error("Unable to read exchange credentials. Check permissions and restart the daemon.")
+        return
+    else:
+        if not _only_default_paper_network(credentials):
+            log.error("Daemon unavailable. Exchange entries remain blocked until recovery is verified.")
+            return
+    with kv_write_scope():
+        state = kv_get("daemon_state", {})
+        if not isinstance(state, dict) or _recovery_hold(state):
+            return
+        if (
+            str(state.get("recovery_status") or "").strip().lower() != "checking"
+            or state.get("recovery_position_count") or state.get("recovery_open_order_count")
+            or _running_recovery_owner(state)
+        ):
             return
         _set_recovery_state(
             state,
             recovery_active=False,
             recovery_status=str(reason or "daemon_unavailable"),
             recovery_last_checked_at=_iso_now(),
-            recovery_summary="Startup recovery gate released (daemon not running this process).",
+            recovery_summary="Paper simulation available. Restart the daemon before using exchange entries.",
         )
-        kv_set_best_effort("daemon_state", state)
-        log.info("BOOT-1: released startup-recovery gate (%s).", reason)
-    except Exception as exc:
-        log.warning("Could not clear boot recovery gate: %s", exc)
+        kv_set("daemon_state", state)
+    log.info("BOOT-1: released paper startup-recovery gate (%s).", reason)
 
 
-def publish_recovery_operator_state(state: dict, *, action_key: str = "exchange_recovery") -> dict[str, object]:
+def publish_recovery_operator_state(
+    state: dict, *, action_key: str = "exchange_recovery",
+    write: Callable[[str, object], object] = kv_set_best_effort,
+) -> dict[str, object]:
     recovery = _default_recovery_state()
     for key in recovery:
         recovery[key] = state.get(key, recovery[key])
@@ -483,13 +587,55 @@ def publish_recovery_operator_state(state: dict, *, action_key: str = "exchange_
         "updated_at": _iso_now(),
         "details": details,
     }
-    kv_set_best_effort("ops_manual_action_state", operator_state)
+    write("ops_manual_action_state", operator_state)
     return details
 
 
-def _persist_daemon_state(state: dict) -> dict[str, object]:
-    kv_set_best_effort("daemon_state", state)
-    publish_recovery_operator_state(state)
+def store_daemon_state(state: dict) -> None:
+    """Save recovery and its operator view inside the caller's KV writer."""
+    from forven.db import kv_set
+
+    kv_set("daemon_state", state)
+    try:
+        publish_recovery_operator_state(state, write=kv_set)
+    except Exception:
+        # The entry gate must still commit when only the summary is unavailable.
+        log.warning("Could not refresh the operator recovery summary. Check Diagnostics.", exc_info=True)
+
+
+def _replace_recovery(target: dict, source: dict) -> None:
+    """Replace only recovery evidence. Keep live prices and worker health fresh."""
+    for key in target.keys() | source.keys():
+        if key.startswith(("recovery_", "last_reconcile")) or key == "reconciliation_issues":
+            if key in source:
+                target[key] = source[key]
+            else:
+                target.pop(key, None)
+
+
+def _persist_daemon_state(state: dict) -> dict[str, object] | None:
+    from forven.db import _is_sqlite_lock_error, kv_write_scope
+
+    try:
+        with kv_write_scope(timeout_seconds=0.25):
+            stored = kv_get("daemon_state", {})
+            if not isinstance(stored, dict):
+                raise RuntimeError("Invalid recovery record. Check database health before resuming entries.")
+            if stored.get("start_ts") and any(
+                stored.get(key) != state.get(key) for key in ("pid", "start_ts", "running")
+            ):
+                # A late write from the outgoing worker must not resurrect it.
+                return None
+            if stored.get("recovery_operator_revision") != state.get("recovery_operator_revision"):
+                # Manual decisions can arrive during a price tick, a slow venue
+                # read, or even while the daemon waits for this writer lock.
+                _replace_recovery(state, stored)
+            store_daemon_state(state)
+    except Exception as exc:
+        if not _is_sqlite_lock_error(exc):
+            raise
+        log.warning("Skipping daemon status update due to SQLite lock contention")
+        return None
     return state
 
 
@@ -597,10 +743,15 @@ def _normalize_exchange_account_snapshot(
         ),
         "source": str(account_snapshot.get("source") or "exchange"),
         "network": _network_label(testnet),
+        # A cached sub-account can stabilize risk monitoring, but cannot
+        # establish current wallet room for an operator action.
+        "degraded": account_snapshot.get("degraded", False) is not False,
         # BOOK-BUDGET-1: per-wallet equity breakdown ({label: usd}), when known.
         "books": dict(account_snapshot.get("books") or {}) if isinstance(account_snapshot.get("books"), dict) else {},
         "synced_at": synced,
     }
+    if account_snapshot.get("account_scope"):
+        snapshot["account_scope"] = account_snapshot["account_scope"]
     return snapshot
 
 
@@ -626,24 +777,63 @@ def _persist_exchange_account_snapshot(
     return normalized
 
 
+def _only_default_paper_network(credentials: object) -> bool:
+    """The API seeds the Testnet preference before the first daemon starts.
+
+    A network flag is not an account. Only a local paper profile with no
+    evidence of credential configuration, live deployment or exposure may
+    skip the venue read. Never select a different source of credentials.
+    """
+    if credentials != {"USE_TESTNET": "true"} or get_execution_mode() != "paper":
+        return False
+    from pathlib import Path
+    from forven.exchange.hyperliquid import _get_creds_path
+
+    try:
+        settings = kv_get("forven:settings", {})
+        if settings.get("hyperliquid_testnet") is not True or any(settings.get(field) for field in (
+            "hyperliquid_wallet", "hyperliquid_api_address", "hyperliquid_has_key",
+            "live_books_enabled", "hyperliquid_long_book_address", "hyperliquid_short_book_address",
+        )):
+            return False
+        if any(os.environ.get(field) for field in (
+            "FORVEN_HL_WALLET_ADDRESS", "FORVEN_HL_API_KEY", "FORVEN_HL_API_SECRET", "FORVEN_HL_CREDS_PATH",
+            "HL_WALLET_ADDRESS", "HL_API_KEY", "HL_API_SECRET",
+        )):
+            return False
+        if os.environ.get("FORVEN_ALLOW_MAINNET", "").strip().lower() in {"1", "true", "yes", "on", "y"}:
+            return False
+        try:
+            (Path(_get_creds_path()) / "settings.json").lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            return False
+        with get_db() as conn:
+            exposure = conn.execute(
+                """SELECT 1 FROM trades
+                    WHERE status IN ('OPEN','PENDING','PENDING_OPEN','OPENING','SUBMITTED','CLOSING')
+                      AND LOWER(TRIM(COALESCE(execution_type,''))) NOT IN ('paper','paper_challenger','replay')
+                   UNION ALL SELECT 1 FROM portfolio_positions
+                    WHERE LOWER(TRIM(COALESCE(execution_type,''))) NOT IN ('paper','paper_challenger','replay')
+                   UNION ALL SELECT 1 FROM strategies WHERE stage='live_graduated' OR status='live_graduated'
+                   UNION ALL SELECT 1 FROM bot_configs WHERE LOWER(TRIM(execution_mode))='live'
+                   LIMIT 1"""
+            ).fetchone()
+        return exposure is None
+    except Exception:
+        # Unreadable local metadata cannot establish an unconfigured profile.
+        return False
+
+
 def _exchange_credentials_status() -> tuple[bool, str | None]:
     try:
-        _get_creds()
-        return True, None
+        credentials = _get_creds()
     except Exception as exc:
         return False, str(exc)
-
-
-def _read_lock_pid(lock_path) -> int | None:
-    """Read PID from daemon lock file if present and parseable."""
-    try:
-        raw = lock_path.read_text().strip()
-        if not raw:
-            return None
-        pid = int(raw)
-        return pid if pid > 0 else None
-    except Exception:
-        return None
+    if _only_default_paper_network(credentials):
+        return False, "No Hyperliquid account configured."
+    return True, None
 
 
 def _is_pid_running(pid: int | None) -> bool:
@@ -664,18 +854,26 @@ def _sweep_orphan_multiprocessing_workers() -> int:
     SQLite connections with pinned WAL reader snapshots, which blocks WAL checkpoint. The
     WAL file grows unbounded and writers eventually fail with "database is locked".
 
-    How to apply: call once at daemon startup, before init_db(), so we clear any readers
-    pinning old snapshots from a prior crashed run.
+    Only an unambiguously dead parent, this checkout and an open handle
+    on this profile's exact SQLite files establish ownership. An unavailable
+    process snapshot or a generic Python worker is never sufficient.
     """
     try:
         import psutil  # type: ignore
     except ImportError:
         return 0
 
+    from pathlib import Path
+
+    from forven.config import FORVEN_DB
+
     killed = 0
     own_pid = os.getpid()
+    checkout = Path(__file__).resolve().parent.parent
+    db_path = FORVEN_DB.resolve()
+    profile_files = {db_path, Path(str(db_path) + "-wal"), Path(str(db_path) + "-shm")}
     try:
-        for proc in psutil.process_iter(["pid", "name", "cmdline", "ppid"]):
+        for proc in psutil.process_iter(["pid", "name", "ppid"]):
             try:
                 info = proc.info
                 pid = info.get("pid")
@@ -684,11 +882,19 @@ def _sweep_orphan_multiprocessing_workers() -> int:
                 name = (info.get("name") or "").lower()
                 if not name.startswith("python"):
                     continue
-                cmdline = " ".join(info.get("cmdline") or [])
-                if "multiprocessing.spawn" not in cmdline and "multiprocessing-fork" not in cmdline:
-                    continue
                 ppid = info.get("ppid")
-                if _is_pid_running(ppid):
+                if not isinstance(ppid, int) or ppid <= 1 or psutil.pid_exists(ppid):
+                    continue
+                arguments = proc.cmdline()
+                if "--multiprocessing-fork" not in arguments or not any(
+                    "from multiprocessing.spawn import spawn_main" in arg for arg in arguments
+                ):
+                    continue
+                if Path(proc.cwd()) != checkout:
+                    continue
+                if not any(Path(handle.path) in profile_files for handle in proc.open_files()):
+                    continue
+                if proc.ppid() != ppid or psutil.pid_exists(ppid):
                     continue
                 proc.kill()
                 killed += 1
@@ -753,7 +959,7 @@ def get_daemon_lock_status() -> dict[str, object]:
         "singleton_enforced": supported,
         "lock_path": str(lock_path),
         "current_pid": current_pid,
-        "held_by_current_process": bool(daemon_lock_fd is not None),
+        "held_by_current_process": bool(_daemon_service_lock is not None and _daemon_service_lock.held),
         "lock_held": False,
         "active_pid": None,
         "active_pid_running": False,
@@ -766,14 +972,14 @@ def get_daemon_lock_status() -> dict[str, object]:
         return status
 
     ensure_dirs()
-    if daemon_lock_fd is not None:
+    if _daemon_service_lock is not None and _daemon_service_lock.held:
         status["lock_held"] = True
         status["active_pid"] = current_pid
         status["active_pid_running"] = True
         return status
 
     lock_held = _is_daemon_lock_held(lock_path)
-    active_pid = _read_lock_pid(lock_path)
+    active_pid = read_service_pid(lock_path)
     active_pid_running = _is_pid_running(active_pid)
 
     status["lock_held"] = bool(lock_held)
@@ -883,69 +1089,24 @@ async def _to_thread_with_timeout(task_name: str, timeout_seconds: float, fn, *a
 
 
 def _acquire_daemon_lock() -> bool:
-    """Acquire a cross-process singleton lock for the daemon loop."""
-    global daemon_lock_fd
+    global _daemon_service_lock
 
-    if daemon_lock_fd is not None:
-        return True
-
+    if _daemon_service_lock is not None and _daemon_service_lock.held:
+        return False
     ensure_dirs()
-    lock_path = FORVEN_HOME / "daemon.lock"
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-
-    if fcntl is not None:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            os.close(fd)
-            return False
-    elif msvcrt is not None:
-        try:
-            os.lseek(fd, _DAEMON_LOCK_BYTE_OFFSET, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-        except (IOError, OSError):
-            os.close(fd)
-            return False
-    else:
-        log.warning("No file locking available; daemon singleton lock disabled.")
-        os.close(fd)
-        return True
-
-    # Write PID at offset 0 (readable by other processes since lock is at offset 1024)
-    try:
-        os.ftruncate(fd, 0)
-    except OSError:
-        pass
-    os.lseek(fd, 0, os.SEEK_SET)
-    os.write(fd, str(os.getpid()).encode("utf-8"))
-    daemon_lock_fd = fd
+    lock = ServiceLock(FORVEN_HOME / "daemon.lock", offset=_DAEMON_LOCK_BYTE_OFFSET)
+    if not lock.try_acquire():
+        return False
+    _daemon_service_lock = lock
     return True
 
 
 def _release_daemon_lock() -> None:
-    global daemon_lock_fd
+    global _daemon_service_lock
 
-    if daemon_lock_fd is None:
-        return
-    try:
-        if fcntl is not None:
-            fcntl.flock(daemon_lock_fd, fcntl.LOCK_UN)
-        elif msvcrt is not None:
-            os.lseek(daemon_lock_fd, _DAEMON_LOCK_BYTE_OFFSET, os.SEEK_SET)
-            msvcrt.locking(daemon_lock_fd, msvcrt.LK_UNLCK, 1)
-    except Exception:
-        pass
-    try:
-        os.close(daemon_lock_fd)
-    except Exception:
-        pass
-    daemon_lock_fd = None
-    try:
-        lock_path = FORVEN_HOME / "daemon.lock"
-        if lock_path.exists():
-            lock_path.unlink()
-    except Exception:
-        pass
+    lock, _daemon_service_lock = _daemon_service_lock, None
+    if lock is not None:
+        lock.release()
 
 
 # --- Discord heartbeat ---
@@ -989,6 +1150,16 @@ def send_heartbeat(state: dict, prices: dict):
     log_activity("info", "daemon", f"Heartbeat | ticks={state.get('tick_count', 0)} | open={open_c}", {"message": msg})
 
 
+_WRONG_RECOVERY_WALLET = (
+    "Cannot verify the wallet for this hold. Check the original account in Live Trades and reconcile again."
+)
+
+
+def _recovery_wallet_matches(state: dict, testnet: bool) -> bool:
+    expected = state.get("recovery_account_scope")
+    return expected is None or (bool(expected) and expected == account_scope(testnet))
+
+
 def run_startup_recovery_preflight(state: dict) -> dict[str, object]:
     """Verify exchange state before the daemon loop starts accepting new entries."""
     mode = str(get_execution_mode() or "paper").strip().lower()
@@ -1003,10 +1174,20 @@ def run_startup_recovery_preflight(state: dict) -> dict[str, object]:
     # before the "checking" overwrite below so the connectivity branches can
     # preserve it. ('exchange_unreachable'/'checking'/'ok'/'resolved' are NOT
     # genuine blocks.)
-    prior_genuine_block = bool(state.get("recovery_active")) and (
-        str(state.get("recovery_status") or "").strip().lower() in {"blocked", "error"}
-        or int(state.get("recovery_discrepancy_count", 0) or 0) > 0
-    )
+    prior_genuine_block = _recovery_hold(state)
+    prior_network = state.get("recovery_network")
+    if prior_genuine_block and prior_network and prior_network != network:
+        return _set_recovery_state(
+            state, recovery_active=True, recovery_status="blocked", recovery_requires_operator=True,
+            recovery_summary=f"Reconcile the outstanding {prior_network} hold before switching to {network}.",
+            recovery_last_checked_at=started_at,
+        )
+
+    if not _recovery_wallet_matches(state, testnet):
+        return _set_recovery_state(
+            state, recovery_active=True, recovery_status="blocked", recovery_requires_operator=True,
+            recovery_summary=_WRONG_RECOVERY_WALLET, recovery_last_checked_at=started_at,
+        )
 
     _set_recovery_state(
         state,
@@ -1014,8 +1195,8 @@ def run_startup_recovery_preflight(state: dict) -> dict[str, object]:
         recovery_status="checking",
         recovery_started_at=started_at,
         recovery_position_count=0,
-        recovery_discrepancy_count=0,
-        recovery_requires_operator=False,
+        recovery_discrepancy_count=state.get("recovery_discrepancy_count", 0),
+        recovery_requires_operator=prior_genuine_block,
         recovery_batch_id=batch_id,
         recovery_summary=f"Startup recovery check running against Hyperliquid {network}.",
         recovery_open_order_count=0,
@@ -1025,7 +1206,7 @@ def run_startup_recovery_preflight(state: dict) -> dict[str, object]:
 
     creds_available, creds_error = _exchange_credentials_status()
     if not creds_available:
-        if mode == "paper":
+        if mode == "paper" and not prior_genuine_block:
             return _set_recovery_state(
                 state,
                 recovery_active=False,
@@ -1056,6 +1237,11 @@ def run_startup_recovery_preflight(state: dict) -> dict[str, object]:
             testnet=testnet,
             require_connection=mode in {"live", "mainnet"},
         )
+        if not _recovery_wallet_matches(state, testnet):
+            return _set_recovery_state(
+                state, recovery_active=True, recovery_status="error", recovery_requires_operator=True,
+                recovery_summary=_WRONG_RECOVERY_WALLET, recovery_last_checked_at=_iso_now(),
+            )
         sync_from_trades()
         recon = reconcile_all_books(
             testnet=testnet,
@@ -1063,6 +1249,18 @@ def run_startup_recovery_preflight(state: dict) -> dict[str, object]:
             open_orders=open_orders_payload,
             recovery_batch_id=batch_id,
         )
+        if testnet != _get_testnet():
+            return _set_recovery_state(
+                state, recovery_active=True, recovery_status="error", recovery_requires_operator=True,
+                recovery_summary="Network changed during startup. Check the exchange network and reconcile again.",
+                recovery_last_checked_at=_iso_now(),
+            )
+        if not _recovery_wallet_matches(state, testnet):
+            return _set_recovery_state(
+                state, recovery_active=True, recovery_status="error", recovery_requires_operator=True,
+                recovery_summary=_WRONG_RECOVERY_WALLET, recovery_last_checked_at=_iso_now(),
+            )
+        recon = _checked_reconciliation(recon, network)
         if isinstance(recon, dict) and int(recon.get("adopted_count", 0) or 0) > 0:
             sync_from_trades()
     except Exception as exc:
@@ -1147,14 +1345,16 @@ def run_startup_recovery_preflight(state: dict) -> dict[str, object]:
             recovery_active=True,
             recovery_status="error",
             recovery_position_count=position_count,
-            recovery_discrepancy_count=max(discrepancy_count, 1),
+            recovery_discrepancy_count=max(discrepancy_count, int(state.get("recovery_discrepancy_count") or 0)),
             recovery_requires_operator=True,
-            recovery_summary=f"{summary} Reconciliation failed; new entries remain blocked.",
+            recovery_summary=f"Reconciliation failed on {network}. New entries remain blocked. Check all accounts and retry.",
             recovery_open_order_count=open_order_count,
             recovery_last_checked_at=_iso_now(),
         )
 
     active = discrepancy_count > 0
+    if not active:
+        state.pop("recovery_account_scope", None)
     return _set_recovery_state(
         state,
         recovery_active=active,
@@ -1173,11 +1373,15 @@ def run_startup_recovery_preflight(state: dict) -> dict[str, object]:
 
 
 def _update_recovery_state_from_reconcile(state: dict, recon: dict | None, *, source: str) -> None:
-    if not isinstance(recon, dict):
-        return
-
     network = str(state.get("recovery_network") or _network_label(_get_testnet()))
     checked_at = _iso_now()
+    recon = _checked_reconciliation(recon, network)
+    if recon.get("invalid"):
+        _set_recovery_state(
+            state, recovery_active=True, recovery_requires_operator=True, recovery_status="error",
+            recovery_summary=f"{recon['error']} New entries remain blocked.", recovery_last_checked_at=checked_at,
+        )
+        return
     if recon.get("error"):
         # CR-2: distinguish a transient reconcile error from a real divergence.
         # Count consecutive errors; below the escalation threshold record a SOFT
@@ -1256,34 +1460,14 @@ def _update_recovery_state_from_reconcile(state: dict, recon: dict | None, *, so
         )
         return
 
-    # PARTIAL reconcile: at least one account/book could not be read (degraded),
-    # but the reachable passes returned. If the reachable passes found real
-    # discrepancies, fall through to the hard halt below. Otherwise we have NOT
-    # confirmed the unreachable book(s) are aligned, so do NOT declare "all clear"
-    # (which would clear a prior block and reset the outage timer) — hold a soft
-    # 'exchange_unreachable' state and keep verifying. Dormant while direction
-    # books are disabled (a single master pass either fully succeeds or errors).
-    if recon.get("degraded") and not (recon.get("discrepancies") or []):
-        first_unreachable_at = state.get("recovery_first_unreachable_at") or checked_at
-        state["recovery_first_unreachable_at"] = first_unreachable_at
-        unreachable = ", ".join(str(b) for b in (recon.get("unreachable_books") or [])) or "some accounts"
-        _set_recovery_state(
-            state,
-            recovery_status="exchange_unreachable",
-            recovery_summary=(
-                f"{source.capitalize()} reconciliation could not read {unreachable} on "
-                f"Hyperliquid {network} (partial; auto-retrying — no action needed)."
-            ),
-            recovery_last_checked_at=checked_at,
-        )
-        return
-
     # A clean reconcile (or a real discrepancy) clears the transient-error streak
     # and the sustained-outage timer.
     state["recovery_error_streak"] = 0
     state["recovery_first_unreachable_at"] = None
     discrepancy_count = len(recon.get("discrepancies", []) or [])
-    position_count = int(recon.get("exchange_open", 0) or 0)
+    position_count = recon.get("exchange_open", 0)
+    if type(position_count) is not int or position_count < 0:
+        position_count = 0
     if discrepancy_count > 0:
         _set_recovery_state(
             state,
@@ -1300,6 +1484,7 @@ def _update_recovery_state_from_reconcile(state: dict, recon: dict | None, *, so
         )
         return
 
+    state.pop("recovery_account_scope", None)
     next_status = "resolved" if state.get("recovery_active") else "ok"
     summary = (
         f"{source.capitalize()} reconciliation resolved exchange recovery on Hyperliquid {network}."
@@ -1332,6 +1517,36 @@ def _equity_includes_master() -> bool:
     return False
 
 
+def account_scope(testnet: bool) -> str | None:
+    """Fingerprint the effective public wallet routing, never the signing credentials."""
+    from forven.exchange import books, hyperliquid
+    from forven.sim.clock import is_sim_active
+
+    if is_sim_active():
+        return None
+    try:
+        master = hyperliquid._configured_main_wallet().strip().lower()
+        if not master:
+            return None
+        enabled = books.books_enabled()
+        routes = sorted((str(label).strip().lower(), str(addr or master).strip().lower())
+                        for label, addr in books.active_book_addresses())
+        identity = [testnet, master, enabled, enabled and _equity_includes_master(), routes]
+        return hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
+    except Exception:
+        return None
+
+
+def _wallet_amount(value: object) -> float:
+    """Only a finite explicit zero can advance the wallet drain counter."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise ValueError("Missing wallet amount")
+    amount = float(value)
+    if not math.isfinite(amount) or amount < 0:
+        raise ValueError("Invalid wallet amount")
+    return amount
+
+
 def _book_aware_account_value(testnet: bool = True) -> dict | None:
     """Account value for the GLOBAL risk cycle, aggregated across direction books.
 
@@ -1353,11 +1568,12 @@ def _book_aware_account_value(testnet: bool = True) -> dict | None:
     non-positive, the aggregate is UNRELIABLE → return None so the risk cycle
     skips this tick rather than acting on incomplete data.
     """
-    global _LAST_BOOKS_ENABLED, _BOOKS_DISABLED_STREAK
+    global _LAST_BOOKS_ENABLED, _BOOKS_DISABLED_STREAK, _BOOK_CACHE_GENERATION, _BOOK_CACHE_SCOPE
     drain_accepted = False  # DRAIN-1: a clean-zero streak purged an inflated cache this tick
     try:
         from forven.exchange import books
 
+        scope = account_scope(testnet)
         if not books.books_enabled():
             # PNL-2: distinguish a transient books_enabled() flip from a genuine
             # operator disable. If books were recently confirmed ON, a brief
@@ -1375,7 +1591,12 @@ def _book_aware_account_value(testnet: bool = True) -> dict | None:
                 )
                 return None
             _LAST_BOOKS_ENABLED = False
-            return get_account_value(testnet=testnet)
+            result = get_account_value(testnet=testnet)
+            if scope != account_scope(testnet):
+                return None
+            if scope and isinstance(result, dict) and result.get("source") != "paper":
+                return {**result, "account_scope": scope}
+            return result
 
         _LAST_BOOKS_ENABLED = True
         _BOOKS_DISABLED_STREAK = 0
@@ -1389,6 +1610,13 @@ def _book_aware_account_value(testnet: bool = True) -> dict | None:
         # in. The source label changes with the composition ("books_only" vs
         # "books_aggregate") so the risk engine's basis-change re-baseline
         # re-anchors the HWM / daily start instead of comparing across bases.
+        # Stage changes locally. A reset or another completed read invalidates
+        # this attempt without holding a lock across exchange calls.
+        with _BOOK_CACHE_LOCK:
+            generation = _BOOK_CACHE_GENERATION
+            reuse = scope is not None and scope == _BOOK_CACHE_SCOPE
+            balances = _BOOK_EQUITY_CACHE.copy() if reuse else {}
+            streaks = _BOOK_CLEAN_ZERO_STREAK.copy() if reuse else {}
         include_master = _equity_includes_master()
         wallet_entries = ([("master", None)] if include_master else []) + list(books.active_book_addresses())
         wallets: list[tuple[str, str | None]] = []
@@ -1418,6 +1646,7 @@ def _book_aware_account_value(testnet: bool = True) -> dict | None:
         books_equity: dict[str, float] = {}
         for label, addr in wallets:
             key = (str(addr).strip().lower() if addr else "__master__")
+            slot = label if addr else "__master__"
             kwargs = {"account_address": addr} if addr else {}
             raised = False
             err_reason = ""
@@ -1432,33 +1661,36 @@ def _book_aware_account_value(testnet: bool = True) -> dict | None:
                 # and can compound without bound. A failed read must RAISE and
                 # ride the last-known-good / unreliable paths below instead.
                 acc = get_account_value(testnet=testnet, require_connection=True, **kwargs)
-                val = float(acc.get("accountValue", 0) or 0) if isinstance(acc, dict) else 0.0
+                if not isinstance(acc, dict) or acc.get("degraded", False) is not False or acc.get("source") == "paper":
+                    raise ValueError("Unverified wallet response")
+                val = _wallet_amount(acc.get("accountValue"))
+                margin = _wallet_amount(acc.get("totalMarginUsed", 0))
+                notional = _wallet_amount(acc.get("totalNtlPos", 0))
             except Exception as exc:
                 acc, val, raised = None, 0.0, True
-                err_reason = f"{type(exc).__name__}: {exc}"
+                err_reason = type(exc).__name__
             if val > 0:
-                _BOOK_EQUITY_CACHE[key] = val  # last-known-good
-                _BOOK_CLEAN_ZERO_STREAK.pop(key, None)  # DRAIN-1: real funds -> reset streak
+                balances[key] = val  # last-known-good
+                streaks.pop(key, None)  # DRAIN-1: real funds -> reset streak
                 total_val += val
                 books_equity[label] = round(val, 2)
-                breakdown.append(f"{key}=${val:,.2f}(live)")
-                if isinstance(acc, dict):
-                    total_margin += float(acc.get("totalMarginUsed", 0) or 0)
-                    total_ntl += float(acc.get("totalNtlPos", 0) or 0)
+                breakdown.append(f"{slot}=${val:,.2f}(live)")
+                total_margin += margin
+                total_ntl += notional
             else:
                 if raised:
                     read_failed = True
-                cached = _BOOK_EQUITY_CACHE.get(key)
+                cached = balances.get(key)
                 # DRAIN-1: a read that SUCCEEDED and reports ~0 is a CLEAN zero
                 # (truth), not a transient glitch. Track a consecutive-clean-zero
                 # streak per account; a raised/errored read is NOT clean and never
                 # advances (or resets) it — that path keeps riding last-known-good.
                 clean_zero = (not raised)
                 if clean_zero:
-                    zstreak = _BOOK_CLEAN_ZERO_STREAK.get(key, 0) + 1
-                    _BOOK_CLEAN_ZERO_STREAK[key] = zstreak
+                    zstreak = streaks.get(key, 0) + 1
+                    streaks[key] = zstreak
                 else:
-                    zstreak = _BOOK_CLEAN_ZERO_STREAK.get(key, 0)
+                    zstreak = streaks.get(key, 0)
                 if (
                     cached is not None and cached > 0
                     and clean_zero
@@ -1470,16 +1702,16 @@ def _book_aware_account_value(testnet: bool = True) -> dict | None:
                     # the tick so the risk engine re-baselines the step-down instead
                     # of counting an operator drain as a drawdown (see update_equity's
                     # rebaseline hook). A raised read never reaches here.
-                    _BOOK_EQUITY_CACHE.pop(key, None)
-                    _BOOK_CLEAN_ZERO_STREAK.pop(key, None)
+                    balances.pop(key, None)
+                    streaks.pop(key, None)
                     drain_accepted = True
                     books_equity[label] = 0.0
-                    breakdown.append(f"{key}=$0(DRAINED,{zstreak} clean reads)")
+                    breakdown.append(f"{slot}=$0(DRAINED,{zstreak} clean reads)")
                     log.warning(
                         "book equity: ACCEPTED clean-zero DRAIN for %s after %d "
                         "consecutive clean reads — purged cached $%.2f; re-baselining "
                         "the equity step-down (operator drain, not a drawdown)",
-                        key, zstreak, cached,
+                        slot, zstreak, cached,
                     )
                 elif cached is not None and cached > 0:
                     # Had funds before, now reads 0/failed but not yet a confirmed
@@ -1489,29 +1721,41 @@ def _book_aware_account_value(testnet: bool = True) -> dict | None:
                     books_equity[label] = round(float(cached), 2)
                     substituted = True
                     _zsuffix = f", clean-zero streak {zstreak}/{_BOOK_CLEAN_ZERO_CONFIRM_TICKS}" if clean_zero else ""
-                    breakdown.append(f"{key}=${cached:,.2f}(CACHED{_zsuffix})")
+                    breakdown.append(f"{slot}=${cached:,.2f}(CACHED{_zsuffix})")
                     log.warning(
                         "book equity: SUBSTITUTED cached $%.2f for %s (live read %s%s) — "
                         "stale cache can poison the aggregate",
-                        cached, key, err_reason or "returned 0/non-positive", _zsuffix,
+                        cached, slot, err_reason or "returned 0/non-positive", _zsuffix,
                     )
                 elif raised:
                     # Read ERRORED with no history => genuinely unknown; skip tick.
                     unreliable = True
-                    breakdown.append(f"{key}=ERR({err_reason})")
+                    breakdown.append(f"{slot}=ERR({err_reason})")
                 else:
                     # else: read returned 0 with no history => a legitimately EMPTY
                     # account (e.g. master drained, all capital in the sub-accounts).
                     # Count it as $0 — do NOT mark unreliable, or the daemon could
                     # never compute equity for a valid empty-master config. No cache
                     # to purge, so the clean-zero streak just harmlessly accrues.
-                    breakdown.append(f"{key}=$0(empty)")
-        if unreliable or total_val <= 0:
+                    breakdown.append(f"{slot}=$0(empty)")
+        if unreliable or total_val <= 0 or not all(map(math.isfinite, (total_val, total_margin, total_ntl))):
             log.warning(
                 "book-aware equity read incomplete/unreliable this tick; skipping risk update [%s]",
                 ", ".join(breakdown) or "no accounts",
             )
             return None
+        if scope != account_scope(testnet):
+            return None
+        if scope is not None:
+            with _BOOK_CACHE_LOCK:
+                if generation != _BOOK_CACHE_GENERATION:
+                    return None
+                _BOOK_CACHE_SCOPE = scope
+                _BOOK_EQUITY_CACHE.clear()
+                _BOOK_EQUITY_CACHE.update(balances)
+                _BOOK_CLEAN_ZERO_STREAK.clear()
+                _BOOK_CLEAN_ZERO_STREAK.update(streaks)
+                _BOOK_CACHE_GENERATION += 1
         if substituted or read_failed:
             log.warning(
                 "book-aware equity used DEGRADED reads: total=$%.2f source=%s [%s]",
@@ -1519,6 +1763,7 @@ def _book_aware_account_value(testnet: bool = True) -> dict | None:
             )
         return {
             "accountValue": total_val,
+            "account_scope": scope,
             "totalMarginUsed": total_margin,
             "totalNtlPos": total_ntl,
             "totalRawUsd": total_val,
@@ -1655,20 +1900,29 @@ async def _run_risk_cycle() -> dict:
     """Run hard risk checks each tick; handle kill-switch and daily-loss halts."""
     snapshot = {"equity": None, "risk_check": None, "account": None}
     try:
+        testnet = _get_testnet()
+        requested_at = _iso_now()
         acct = await _to_thread_with_timeout(
             "daemon.get_account_value",
             RISK_ACCOUNT_TIMEOUT_SECONDS,
             _book_aware_account_value,
-            testnet=_get_testnet(),
+            testnet=testnet,
         )
-        if not isinstance(acct, dict):
+        if not isinstance(acct, dict) or testnet != _get_testnet():
             return snapshot
-        snapshot["account"] = dict(acct)
-
-        equity = float(acct.get("accountValue", 0) or 0)
-        if equity <= 0:
+        if acct.get("account_scope") and acct["account_scope"] != account_scope(testnet):
             return snapshot
-        snapshot["equity"] = equity
+        snapshot["testnet"] = testnet
+        snapshot["requested_at"] = requested_at
+        raw_equity = acct.get("accountValue")
+        if raw_equity is None or isinstance(raw_equity, bool):
+            return snapshot
+        equity = float(raw_equity)
+        if not math.isfinite(equity) or equity < 0:
+            return snapshot
+        if equity == 0:
+            snapshot["account"] = dict(acct)
+            return snapshot
         equity_source = acct.get("source", "exchange")
         # DRAIN-1: an accepted clean-zero drain is a genuine step-down in at-risk
         # capital, not a loss — re-baseline the HWM/daily start to it so the drop
@@ -1697,8 +1951,11 @@ async def _run_risk_cycle() -> dict:
                 "risk cycle: equity sample $%.2f REJECTED (%s) — not persisting to daemon_state",
                 equity, risk_check.get("reject_reason"),
             )
-            snapshot["equity"] = None
-            snapshot["account"] = None
+        else:
+            # Publish a positive balance only after validation completed.
+            # A timeout or exception above must leave the mirrors untouched.
+            snapshot["equity"] = equity
+            snapshot["account"] = dict(acct)
         # KS-1: drive the flatten off the PERSISTED kill_switch flag, not only the
         # one-shot transition action. The first trip flattens immediately; while
         # the switch stays active, re-sweep on a throttled cadence so a residual
@@ -1966,17 +2223,22 @@ async def _run_tick(state: dict, prices: dict[str, float], source: str, last_rec
     state["last_scan"] = _iso_now()
 
     if isinstance(risk_snapshot, dict):
-        equity = risk_snapshot.get("equity")
-        if isinstance(equity, (int, float)) and float(equity) > 0:
-            state["account_equity"] = float(equity)
+        # Never re-label a read with the network or time *after* other
+        # asynchronous work. Keep a failed read visible as stale until recovery.
         account_snapshot = risk_snapshot.get("account")
-        if isinstance(account_snapshot, dict):
+        read_testnet = risk_snapshot.get("testnet")
+        if (isinstance(account_snapshot, dict) and isinstance(read_testnet, bool)
+                and read_testnet == _get_testnet()
+                and (not account_snapshot.get("account_scope")
+                     or account_snapshot["account_scope"] == account_scope(read_testnet))):
             _persist_exchange_account_snapshot(
                 state,
                 account_snapshot,
-                testnet=_get_testnet(),
-                synced_at=_iso_now(),
+                testnet=read_testnet,
+                synced_at=risk_snapshot["requested_at"],
             )
+        elif isinstance(state.get("exchange_account"), dict):
+            state["exchange_account"] = {**state["exchange_account"], "degraded": True, "network": None}
         risk_check = risk_snapshot.get("risk_check")
         if isinstance(risk_check, dict):
             state["risk"] = {
@@ -1988,11 +2250,19 @@ async def _run_tick(state: dict, prices: dict[str, float], source: str, last_rec
             }
 
     if now - last_reconcile[0] > 600:
+        # Publish the latest tick and take up any operator decision made
+        # before this read. A skipped write leaves the check due next tick.
+        if await asyncio.to_thread(_persist_daemon_state, state) is None:
+            return
+        # A candle refresh can observe a new operator decision while the
+        # exchange read is underway. Keep the revision this read started with.
+        owner = state
+        state = dict(owner)
         state["last_reconcile_attempt"] = _iso_now()
         try:
             mode = str(get_execution_mode() or "paper").strip().lower()
             creds_available, creds_error = _exchange_credentials_status()
-            if not creds_available and mode == "paper":
+            if not creds_available and mode == "paper" and not _recovery_hold(state):
                 state["last_reconcile"] = _iso_now()
                 state["last_reconcile_status"] = "skipped_no_credentials"
                 state["last_reconcile_error"] = None
@@ -2015,14 +2285,26 @@ async def _run_tick(state: dict, prices: dict[str, float], source: str, last_rec
                 state["last_reconcile_error"] = str(recon["error"])
                 _update_recovery_state_from_reconcile(state, recon, source="periodic")
             else:
-                recon = await _to_thread_with_timeout(
-                    "daemon.reconcile_all_books",
-                    _reconcile_timeout_seconds(),
-                    reconcile_all_books,
-                    _get_testnet(),
-                )
-                if not isinstance(recon, dict):
-                    recon = {"error": "Reconciliation timed out or returned no data"}
+                checked_testnet = _get_testnet()
+                checked_network = _network_label(checked_testnet)
+                prior_network = state.get("recovery_network")
+                if _recovery_hold(state) and prior_network and prior_network != checked_network:
+                    recon = {"error": f"Reconcile the outstanding {prior_network} hold before switching networks.", "invalid": True}
+                elif not _recovery_wallet_matches(state, checked_testnet):
+                    recon = {"error": _WRONG_RECOVERY_WALLET, "invalid": True}
+                else:
+                    state["recovery_network"] = checked_network
+                    recon = await _to_thread_with_timeout(
+                        "daemon.reconcile_all_books",
+                        _reconcile_timeout_seconds(),
+                        reconcile_all_books,
+                        checked_testnet,
+                    )
+                    if checked_testnet != _get_testnet():
+                        recon = {"error": "Network changed during reconciliation. Verify the original network.", "invalid": True}
+                    elif not _recovery_wallet_matches(state, checked_testnet):
+                        recon = {"error": _WRONG_RECOVERY_WALLET, "invalid": True}
+                recon = _checked_reconciliation(recon, checked_network)
                 _update_recovery_state_from_reconcile(state, recon, source="periodic")
 
                 if isinstance(recon, dict) and recon.get("discrepancies"):
@@ -2069,6 +2351,9 @@ async def _run_tick(state: dict, prices: dict[str, float], source: str, last_rec
             last_reconcile[0] = now - 600 + _RECONCILE_ERROR_RETRY_SECONDS
         else:
             last_reconcile[0] = now
+        if owner.get("recovery_operator_revision") == state.get("recovery_operator_revision"):
+            _replace_recovery(owner, state)
+        state = owner
 
     await asyncio.to_thread(_persist_daemon_state, state)
 
@@ -2347,6 +2632,30 @@ async def async_market_loop(state: dict):
                 log.warning("Liquidation capture shutdown timed out")
 
 
+def _begin_owner_recovery(state: dict) -> bool:
+    """Install the new daemon generation and its hold in the same transaction."""
+    from forven.db import kv_write_scope
+
+    with kv_write_scope(timeout_seconds=2.0):
+        prior = kv_get("daemon_state", {})
+        if not isinstance(prior, dict):
+            raise RuntimeError("Cannot verify prior recovery. Check database health before starting the daemon.")
+        held = _recovery_hold(prior)
+        if prior.get("recovery_active") or held or prior.get("recovery_status") == "checking":
+            _replace_recovery(state, prior)
+        elif "recovery_operator_revision" in prior:
+            state["recovery_operator_revision"] = prior["recovery_operator_revision"]
+        _set_recovery_state(
+            state,
+            recovery_active=True,
+            recovery_status="checking",
+            recovery_requires_operator=held,
+            recovery_summary="Startup exchange recovery check in progress; new entries blocked until reconciled.",
+        )
+        store_daemon_state(state)
+    return held
+
+
 def _daemon_startup_bookkeeping(install_signal_handlers: bool) -> dict | None:
     """Shared prelude for both the sync `run()` entry point and the async
     in-process variant used by `forven.api`. Returns the initial state dict
@@ -2359,6 +2668,14 @@ def _daemon_startup_bookkeeping(install_signal_handlers: bool) -> dict | None:
             pass
         return None
 
+    try:
+        return _start_locked_daemon(install_signal_handlers)
+    except BaseException:
+        _release_daemon_lock()
+        raise
+
+
+def _start_locked_daemon(install_signal_handlers: bool) -> dict:
     swept = _sweep_orphan_multiprocessing_workers()
     if swept:
         log.warning("Reaped %d orphan multiprocessing worker(s) from prior runs", swept)
@@ -2367,7 +2684,7 @@ def _daemon_startup_bookkeeping(install_signal_handlers: bool) -> dict | None:
         except Exception:
             pass
 
-    init_db()
+    init_runtime_db(worker=True)
     shutdown.clear()
 
     # MAINNET-GUARD-2 caller side: the exchange guard PERMITS an unarmed mainnet
@@ -2405,7 +2722,7 @@ def _daemon_startup_bookkeeping(install_signal_handlers: bool) -> dict | None:
                 pass
 
     log.info("=" * 50)
-    log.info("FORVEN DAEMON v2.0 — DATA/RISK LOOP STARTING")
+    log.info("Forven daemon starting the data and risk loop")
     log.info("=" * 50)
 
     state = {
@@ -2429,34 +2746,7 @@ def _daemon_startup_bookkeeping(install_signal_handlers: bool) -> dict | None:
     # when a prior crash may have left a genuine orphaned position that should
     # keep entries blocked. Carry a prior persisted block forward and fail CLOSED
     # ('checking') until the preflight confirms the exchange is aligned.
-    startup_prior_genuine_block = False
-    try:
-        prior = kv_get("daemon_state", {}) or {}
-        if isinstance(prior, dict) and (
-            bool(prior.get("recovery_active"))
-            or str(prior.get("recovery_status") or "").strip().lower() in {"blocked", "error", "checking"}
-        ):
-            for key in _default_recovery_state():
-                if key in prior:
-                    state[key] = prior[key]
-        # A carried-forward GENUINE block (real divergence / sustained outage) must
-        # survive even if the boot preflight then throws a transient connectivity
-        # error — see Finding A. 'checking' alone is not a genuine block.
-        if isinstance(prior, dict):
-            startup_prior_genuine_block = bool(prior.get("recovery_active")) and (
-                str(prior.get("recovery_status") or "").strip().lower() in {"blocked", "error"}
-                or int(prior.get("recovery_discrepancy_count", 0) or 0) > 0
-            )
-    except Exception:
-        pass
-    _set_recovery_state(
-        state,
-        recovery_active=True,
-        recovery_status="checking",
-        recovery_requires_operator=bool(state.get("recovery_requires_operator", False)),
-        recovery_summary="Startup exchange recovery check in progress; new entries blocked until reconciled.",
-    )
-    _persist_daemon_state(state)
+    startup_prior_genuine_block = _begin_owner_recovery(state)
 
     # KS-1: if a prior run left the kill-switch tripped, re-flatten on boot before
     # resuming. The in-loop flatten is one-shot and may have been interrupted by
@@ -2534,12 +2824,30 @@ def _daemon_startup_bookkeeping(install_signal_handlers: bool) -> dict | None:
 
 def _daemon_shutdown_bookkeeping(state: dict | None) -> None:
     if state is not None:
+        from forven.db import kv_write_scope
+
         try:
-            state["running"] = False
-            state["stopped_at"] = _iso_now()
-            _persist_daemon_state(state)
+            # HTTP workers can still accept requests during handoff. Preserve
+            # a newer operator hold from a concurrent reconciliation, and
+            # commit the entry gate and stopped flag together before unlock.
+            # Leave most of the host's 15s grace for the remaining workers.
+            with kv_write_scope(timeout_seconds=2.0):
+                stored = kv_get("daemon_state", {})
+                if not isinstance(stored, dict):
+                    raise RuntimeError("Invalid recovery state during daemon shutdown")
+                if _recovery_hold(stored) or (
+                    stored.get("recovery_operator_revision") != state.get("recovery_operator_revision")
+                ):
+                    _replace_recovery(state, stored)
+                state["running"] = False
+                state["stopped_at"] = _iso_now()
+                _hold_until_reconciled(state)
+                store_daemon_state(state)
         except Exception:
-            pass
+            log.exception(
+                "Could not persist daemon shutdown. Check database access and confirm a fresh "
+                "exchange recovery before resuming entries. Retained the previous recovery record."
+            )
         log.info("Daemon shutdown complete.")
     try:
         _release_daemon_lock()
@@ -2601,9 +2909,10 @@ def run():
     if state is None:
         return
     # Arm fail-closed spend enforcement in this standalone process too.
-    from forven.model_selection import ensure_enforcement_armed
-    ensure_enforcement_armed()
     try:
+        from forven.model_selection import ensure_enforcement_armed
+
+        ensure_enforcement_armed()
         asyncio.run(async_market_loop(state))
     finally:
         _daemon_shutdown_bookkeeping(state)

@@ -1,5 +1,6 @@
 import json
 import logging
+import sqlite3
 
 from datetime import datetime, timezone
 from fastapi import HTTPException
@@ -24,27 +25,55 @@ def _normalize_job_status(raw: object) -> str:
     return "pending"
 
 
-def _maybe_expire_stale_job(conn, result_id: str, cfg: dict, created_at: str) -> tuple[str, dict]:
-    """If a 'running' job has exceeded the stale timeout, mark it failed in the DB."""
+def _maybe_expire_stale_job(
+    conn: sqlite3.Connection, result_id: str, cfg: dict, created_at: str,
+) -> tuple[str, dict]:
+    """Do not let a stale polling snapshot overwrite a heartbeat or a real result."""
     try:
         submitted = cfg.get("heartbeat_at") or cfg.get("submitted_at") or created_at or ""
         ts = datetime.fromisoformat(str(submitted).replace("Z", "+00:00"))
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
         age_minutes = (datetime.now(timezone.utc) - ts).total_seconds() / 60.0
         if age_minutes < _STALE_JOB_TIMEOUT_MINUTES:
             return "running", cfg
 
-        log.warning(
-            "Auto-failing stale robustness job %s (age=%.1f min, timeout=%d min)",
-            result_id, age_minutes, _STALE_JOB_TIMEOUT_MINUTES,
+        row = conn.execute(
+            "SELECT config_json, result_type FROM backtest_results WHERE result_id=?", (result_id,)
+        ).fetchone()
+        if not row:
+            return "cancelled", cfg
+        current = json.loads(row["config_json"] or "{}")
+        if current != cfg:
+            return _normalize_job_status(current.get("status", "succeeded")), current
+
+        # An optimizer has its own (usually longer) deadline. Merely opening
+        # the job status page must not cancel an otherwise healthy worker.
+        if row["result_type"] == "optimization":
+            from forven.gauntlet.tasks import _async_result_max_age_minutes
+            from forven.gauntlet.worker import owner_is_alive
+
+            if age_minutes < _async_result_max_age_minutes() and owner_is_alive(cfg):
+                return "running", cfg
+
+        failed = {
+            **cfg, "status": "failed", "completed_at": _now(),
+            "error": f"No job progress for {int(age_minutes)} minutes. Check the worker before retrying.",
+        }
+        changed = conn.execute(
+            """UPDATE backtest_results SET config_json=? WHERE result_id=? AND config_json IS ?
+               AND NULLIF(TRIM(deleted_at), '') IS NULL
+               AND NOT EXISTS (SELECT 1 FROM backtest_result_trash t WHERE t.result_id=backtest_results.result_id)""",
+            (json.dumps(failed), result_id, row["config_json"]),
         )
-        cfg["status"] = "failed"
-        cfg["error"] = f"Timed out: job was running for {int(age_minutes)} minutes without completing"
-        cfg["completed_at"] = _now()
-        conn.execute(
-            "UPDATE backtest_results SET config_json = ?, metrics_json = ? WHERE result_id = ?",
-            (json.dumps(cfg), json.dumps({"error": cfg["error"]}), result_id),
-        )
-        return "failed", cfg
+        if changed.rowcount:
+            log.warning("Retired stale job %s after %.1f minutes without progress", result_id, age_minutes)
+            return "failed", failed
+        latest = conn.execute("SELECT config_json FROM backtest_results WHERE result_id=?", (result_id,)).fetchone()
+        if not latest:
+            return "cancelled", cfg
+        current = json.loads(latest["config_json"] or "{}")
+        return _normalize_job_status(current.get("status", "succeeded")), current
     except Exception as exc:
         log.debug("Stale job check failed for %s: %s", result_id, exc)
         return "running", cfg
@@ -102,12 +131,11 @@ def _get_job_from_sqlite(job_id: str) -> dict | None:
 
                 # Auto-fail stale "running" jobs that have exceeded the timeout.
                 if bt_status == "running" or (bt_status == "queued" and cfg.get("background_submit")):
-                    previous_status = bt_status
                     bt_status, cfg = _maybe_expire_stale_job(
                         conn, brow["result_id"], cfg, brow["created_at"],
                     )
-                    if bt_status == "running":
-                        bt_status = previous_status
+                    if bt_status == "running" and cfg.get("status") == "queued":
+                        bt_status = "queued"
 
                 return {
                     "id": job_id,

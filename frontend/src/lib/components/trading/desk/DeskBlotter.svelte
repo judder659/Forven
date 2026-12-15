@@ -18,6 +18,7 @@
 	import DeskRiskPanel from './DeskRiskPanel.svelte';
 
 	export let mode: DeskMode;
+	export let network: 'mainnet' | 'testnet' | null = null;
 	export let rows: DeskRow[] = [];
 	export let fills: DeskFill[] = [];
 	export let journal: JournalEvent[] = [];
@@ -38,7 +39,7 @@
 	$: scopedFills = scope === 'strategy' ? fills.filter((fill) => fill.strategy_id === selectedSid) : fills;
 	$: scopedJournal = scope === 'strategy' ? journal.filter((event) => event.strategy_id === selectedSid) : journal;
 	$: positions = scopedRows.flatMap((row) => row.legs.map((leg, index) => ({ row, leg, math: row.legMath[index] })));
-	$: orders = positions.flatMap(({ row, leg, math }) => [
+	$: orders = positions.flatMap(({ row, leg, math }) => leg.entryUnconfirmed || leg.pendingOpen || leg.pendingClose ? [] : [
 		...(leg.stop !== null ? [{ row, leg, type: 'Stop', trigger: leg.stop, dist: math?.stopDistPct ?? null }] : []),
 		...(leg.takeProfit !== null ? [{ row, leg, type: 'Take profit', trigger: leg.takeProfit, dist: math?.targetDistPct ?? null }] : []),
 	]);
@@ -94,19 +95,19 @@
 									<td class={`${td} text-left font-sans`}>{row.sid}</td>
 									<td class={`${td} text-left font-sans`}>{leg.symbol ? assetOf(leg.symbol) : row.asset}</td>
 									<td class={`${td} text-left`}><span class={`rounded-full border px-2 font-sans text-[11.5px] ${leg.side === 'long' ? 'border-[#139a9f]/55 text-[#5ccac4]' : 'border-[#e0663f]/55 text-[#f2956f]'}`}>{cap1(leg.side)}</span></td>
-									<td class={`${td} text-right`}>{fmtQty(leg.size)}</td>
-									<td class={`${td} text-right`}>{fmtPx(leg.entry)}</td>
+									<td class={`${td} text-right`}>{leg.entryUnconfirmed ? 'Requested ' : ''}{fmtQty(leg.size)}</td>
+									<td class={`${td} text-right`}>{leg.entryUnconfirmed ? 'Pending' : fmtPx(leg.entry)}</td>
 									<td class={`${td} text-right`}>{fmtPx(math?.mark)}</td>
 									<td class={`${td} text-right`}>{fmtUsd(math?.notional)}</td>
 									<td class={`${td} text-right ${toneClass(math?.pnl)}`}>{fmtUsd(math?.pnl, { signed: true })}</td>
 									<td class={`${td} text-right ${toneClass(math?.r)}`}>{math?.r !== null && math?.r !== undefined ? math.r.toFixed(2) : '—'}</td>
-									<td class={`${td} text-right`}>{fmtPx(leg.stop)}</td>
+									<td class={`${td} text-right`}>{leg.pendingOpen ? 'Verify' : fmtPx(leg.stop)}</td>
 									<td class={`${td} text-right`}>{leg.takeProfit !== null ? fmtPx(leg.takeProfit) : '—'}</td>
 									<td class={`${td} text-left font-sans`}>{mode === 'live' ? leg.book ?? 'main' : 'paper'}</td>
 									<td class={`${td} text-right`}>{math?.heldMs !== null && math?.heldMs !== undefined ? dur(math.heldMs) : '—'}</td>
 									<td class={`${td} text-right`}>
-										{#if leg.primary}
-											<button type="button" class="rounded border border-[#e5574f]/50 px-2 py-0.5 font-sans text-[12px] text-[#f3a39d] hover:bg-[#e5574f]/10 disabled:opacity-45" disabled={busy} on:click|stopPropagation={() => dispatch('close', row.session.id)}>Close</button>
+										{#if leg.primary && !leg.pendingClose && !row.session.pending_close_reconcile}
+											<button type="button" class="rounded border border-[#e5574f]/50 px-2 py-0.5 font-sans text-[12px] text-[#f3a39d] hover:bg-[#e5574f]/10 disabled:opacity-45" disabled={busy || (mode === 'live' && !!row.session.account_network && row.session.account_network !== network)} on:click|stopPropagation={() => dispatch('close', row.session.id)}>Close</button>
 										{/if}
 									</td>
 								</tr>
@@ -118,8 +119,8 @@
 		{:else if tab === 'orders'}
 			{#if orders.length === 0}
 				<div class="grid gap-1 px-4 py-7 text-center text-[12.5px] text-sc-ink3">
-					<b class="font-medium text-sc-ink2">{mode === 'live' ? 'No resting orders' : 'No levels watched'}</b>
-					{mode === 'live' ? 'Stops and targets for open positions rest on Hyperliquid and show here.' : 'Paper stops and targets are watched on the live mark and show here.'}
+					<b class="font-medium text-sc-ink2">{mode === 'live' ? 'No confirmed levels to show' : 'No levels watched'}</b>
+					{mode === 'live' ? 'Check open orders at the venue. This view only shows locally recorded stops and targets.' : 'Paper stops and targets are watched on the live mark and show here.'}
 				</div>
 			{:else}
 				<div class="max-h-[460px] overflow-auto">
@@ -134,10 +135,10 @@
 									<td class={`${td} text-left font-sans`}>{order.row.sid}</td>
 									<td class={`${td} text-left font-sans`}>{order.type}</td>
 									<td class={`${td} text-left font-sans`}>{order.leg.side === 'long' ? 'Sell' : 'Buy'}, reduce-only</td>
-									<td class={`${td} text-right`}>{fmtQty(order.leg.size)} {order.row.asset}</td>
+									<td class={`${td} text-right`}>{fmtQty(order.leg.size)} {order.leg.symbol ? assetOf(order.leg.symbol) : order.row.asset}</td>
 									<td class={`${td} text-right`}>{fmtPx(order.trigger)}</td>
 									<td class={`${td} text-right`}>{fmtPct(order.dist, 2)}</td>
-									<td class={`${td} text-left font-sans text-sc-ink2`}>{mode === 'live' ? 'Resting on Hyperliquid' : 'Filled at the level when the live mark touches it'}</td>
+									<td class={`${td} text-left font-sans text-sc-ink2`}>{mode === 'live' ? 'Recorded level · verify at venue' : 'Filled at the level when the live mark touches it'}</td>
 								</tr>
 							{/each}
 						</tbody>

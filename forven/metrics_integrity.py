@@ -39,7 +39,7 @@ _MIN_ACTIVE_IS_TRADES = 30
 def _to_int(value: object) -> int | None:
     try:
         parsed = int(float(str(value).strip()))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return parsed
 
@@ -47,7 +47,7 @@ def _to_int(value: object) -> int | None:
 def _to_float(value: object) -> float | None:
     try:
         return float(str(value).strip())
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -105,9 +105,10 @@ def check_metrics_integrity(metrics: object) -> list[str]:
     if not isinstance(metrics, dict):
         return []
 
-    is_block = metrics.get("in_sample")
-    oos_block = metrics.get("out_of_sample")
-    if not isinstance(is_block, dict) or not isinstance(oos_block, dict):
+    from forven.quick_screen_rule import explicit_slices
+
+    is_block, oos_block = explicit_slices(metrics)
+    if not is_block or not oos_block:
         return []
 
     anomalies: list[str] = []

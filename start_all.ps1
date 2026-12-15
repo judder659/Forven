@@ -166,7 +166,7 @@ function Get-NpmCommand {
         Add-DirectoryToPath -Directory (Split-Path $npmPath -Parent)
         return $npmPath
     }
-    Throw-StartAllError "npm was not found in PATH. Install Node.js 18+."
+    Throw-StartAllError "npm was not found in PATH. Install Node.js 20.19+ (20.x), 22.12+ (22.x) or 24+."
 }
 
 function Test-ModuleAvailable {
@@ -211,21 +211,13 @@ function Wait-ForLabWorker {
 function Stop-PortListeners {
     param([int]$Port)
     $listenerPids = @(Get-ListeningProcessIds -Port $Port)
-    foreach ($procId in $listenerPids) {
-        if (-not $procId -or $procId -eq $PID) { continue }
-        try {
-            Write-WarnMessage "Stopping PID $procId listening on port $Port"
-            Stop-Process -Id $procId -Force -ErrorAction Stop
-        } catch {
-            Write-WarnMessage "PID $procId could not be stopped directly: $($_.Exception.Message)"
-        }
+    if (-not $listenerPids.Count) { return $true }
+    $role = if ($Port -eq $backendPort) { 'backend' } elseif ($Port -eq $frontendPort) { 'frontend' } else { throw "Unexpected service port $Port." }
+    Stop-LauncherOwnedProcesses -Root $script:RepoRoot -Roles @($role) -RequiredIds $listenerPids
+    if (@(Get-ListeningProcessIds -Port $Port).Count) {
+        throw "Port $Port is still busy. Confirm the service has stopped before retrying."
     }
-
-    $remainingPids = @(Get-ListeningProcessIds -Port $Port)
-    if ($remainingPids.Count -eq 0) { return $true }
-
-    Write-WarnMessage "Port $Port still in use by PID(s): $($remainingPids -join ', ') - will attempt to reuse if healthy."
-    return $false
+    return $true
 }
 
 function Get-ListeningProcessIds {
@@ -249,221 +241,33 @@ function Get-ListeningProcessIds {
 
 function Get-ListeningProcess {
     param([int]$Port)
-    foreach ($procId in @(Get-ListeningProcessIds -Port $Port)) {
-        try {
-            return Get-Process -Id $procId -ErrorAction Stop
-        } catch {
-            continue
-        }
+    $listeners = @(Get-ListeningProcessIds -Port $Port)
+    Assert-LauncherProcessIds -Root $script:RepoRoot -Roles @('frontend') -ProcessIds $listeners
+    foreach ($procId in $listeners) {
+        $process = Get-Process -Id $procId -ErrorAction SilentlyContinue
+        if ($process) { return $process }
     }
     return $null
 }
 
 function Get-BotProcessIds {
-    $escapedRepoRoot = [Regex]::Escape($script:RepoRoot)
-    try {
-        return @(
-            Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" -ErrorAction Stop |
-                Where-Object {
-                    $cmd = [string]$_.CommandLine
-                    $cmd -match $escapedRepoRoot -and (
-                        $cmd -match 'from forven\.bot import run_bot' -or
-                        $cmd -match '-m\s+forven(\.cli)?\s+bot' -or
-                        $cmd -match '-m\s+forven\s+bot'
-                    )
-                } |
-                Select-Object -ExpandProperty ProcessId -Unique
-        )
-    } catch {
-        Write-WarnMessage "Bot process discovery fallback failed: $($_.Exception.Message)"
-        return @()
-    }
-}
-
-function Get-DescendantProcessIds {
-    param([int[]]$RootProcessIds)
-    $roots = @($RootProcessIds | Where-Object { $_ -and $_ -gt 0 } | Select-Object -Unique)
-    if ($roots.Count -eq 0) { return @() }
-
-    try {
-        $all = @(Get-CimInstance Win32_Process -ErrorAction Stop | Select-Object ProcessId,ParentProcessId)
-    } catch {
-        Write-WarnMessage "Descendant process discovery fallback failed: $($_.Exception.Message)"
-        return @()
-    }
-
-    $remaining = New-Object System.Collections.Generic.Queue[int]
-    foreach ($rootPid in $roots) { $remaining.Enqueue([int]$rootPid) }
-    $seen = New-Object System.Collections.Generic.HashSet[int]
-    $descendants = New-Object System.Collections.Generic.List[int]
-
-    while ($remaining.Count -gt 0) {
-        $current = $remaining.Dequeue()
-        foreach ($proc in $all) {
-            $parentPid = [int]$proc.ParentProcessId
-            $childPid = [int]$proc.ProcessId
-            if ($parentPid -ne $current -or $roots -contains $childPid) { continue }
-            if ($seen.Add($childPid)) {
-                $descendants.Add($childPid)
-                $remaining.Enqueue($childPid)
-            }
-        }
-    }
-
-    return @($descendants | Select-Object -Unique)
-}
-
-function Stop-ProcessTree {
-    param(
-        [int[]]$RootProcessIds,
-        [string]$Label
-    )
-
-    $roots = @($RootProcessIds | Where-Object { $_ -and $_ -gt 0 } | Select-Object -Unique)
-    if ($roots.Count -eq 0) { return }
-
-    $descendants = @(Get-DescendantProcessIds -RootProcessIds $roots)
-    $allPids = @($descendants + $roots | Select-Object -Unique)
-    $orderedPids = @($allPids | Sort-Object -Descending)
-
-    foreach ($procId in $orderedPids) {
-        try {
-            Write-WarnMessage "Stopping existing $Label PID $procId"
-            Stop-Process -Id $procId -Force -ErrorAction Stop
-        } catch {
-            try {
-                $stillRunning = Get-Process -Id $procId -ErrorAction SilentlyContinue
-            } catch {
-                $stillRunning = $null
-            }
-            if ($null -ne $stillRunning) {
-                Throw-StartAllError "Existing $Label PID $procId could not be stopped: $($_.Exception.Message)"
-            }
-        }
-    }
-
-    foreach ($procId in $orderedPids) {
-        try { Wait-Process -Id $procId -Timeout 10 -ErrorAction SilentlyContinue } catch {}
-    }
-}
-
-function Get-OrphanPythonMultiprocessingProcessIds {
-    try {
-        $allProcesses = @(Get-CimInstance Win32_Process -ErrorAction Stop)
-    } catch {
-        Write-WarnMessage "Orphan Python worker discovery failed: $($_.Exception.Message)"
-        return @()
-    }
-
-    $liveProcessIds = New-Object System.Collections.Generic.HashSet[int]
-    foreach ($proc in $allProcesses) {
-        [void]$liveProcessIds.Add([int]$proc.ProcessId)
-    }
-
-    return @(
-        $allProcesses |
-            Where-Object {
-                $cmd = [string]$_.CommandLine
-                $cmd -match 'multiprocessing\.spawn' -and
-                    $cmd -match 'spawn_main' -and
-                    -not $liveProcessIds.Contains([int]$_.ParentProcessId)
-            } |
-            Select-Object -ExpandProperty ProcessId -Unique
-    )
-}
-
-function Stop-OrphanPythonMultiprocessingProcesses {
-    $orphanPids = @(Get-OrphanPythonMultiprocessingProcessIds)
-    if ($orphanPids.Count -eq 0) { return }
-
-    Write-WarnMessage "Stopping orphan Python multiprocessing worker PID(s): $($orphanPids -join ', ')"
-    foreach ($procId in $orphanPids) {
-        try {
-            Stop-Process -Id ([int]$procId) -Force -ErrorAction Stop
-        } catch {
-            Write-WarnMessage "Orphan Python worker PID $procId could not be stopped: $($_.Exception.Message)"
-        }
-    }
+    return @(Get-LauncherOwnedProcesses -Root $script:RepoRoot | Where-Object { $_.Role -eq 'bot' -and $_.ServiceProcess } | ForEach-Object { $_.Id })
 }
 
 function Stop-ExistingBotProcesses {
     param([int[]]$AdditionalProcessIds = @())
-
-    $botPids = @((@(Get-BotProcessIds) + @($AdditionalProcessIds)) | Where-Object { $_ -and $_ -gt 0 } | Select-Object -Unique)
-    if ($botPids.Count -eq 0) { return }
-    Stop-ProcessTree -RootProcessIds $botPids -Label "bot"
-
-    $remaining = @(Get-BotProcessIds)
-    if ($remaining.Count -gt 0) {
-        Throw-StartAllError "Bot restart guard failed; existing bot PID(s) still running: $($remaining -join ', ')."
-    }
-}
-
-function Get-BackendProcessIds {
-    return @(Get-LauncherOwnedProcesses -Root $script:RepoRoot | Where-Object { $_.Role -eq 'backend' -and $_.ServiceProcess } | ForEach-Object { $_.Id })
-}
-
-
-function Stop-ZombieBackendProcesses {
-    param([int[]]$KeepProcessIds = @())
-
-    $keep = @($KeepProcessIds | Where-Object { $_ -and $_ -gt 0 })
-    # Keep the interpreter wrapper owning the live listener as well. Killing it
-    # loses installation provenance and can interrupt supervised descendants.
-    $processSnapshot = @(Get-CimInstance Win32_Process -ErrorAction Stop)
-    do {
-        $oldKeepCount = $keep.Count
-        foreach ($proc in $processSnapshot) {
-            if ([int]$proc.ProcessId -in $keep -and [int]$proc.ParentProcessId -notin $keep) {
-                $keep += [int]$proc.ParentProcessId
-            }
-        }
-    } while ($keep.Count -gt $oldKeepCount)
-    $zombiePids = @(Get-BackendProcessIds | Where-Object { $keep -notcontains $_ })
-    if ($zombiePids.Count -eq 0) { return }
-    Write-WarnMessage "Reaping non-listening backend process(es): $($zombiePids -join ', ')"
-    foreach ($procId in $zombiePids) {
-        try {
-            Stop-Process -Id ([int]$procId) -Force -ErrorAction Stop
-        } catch {
-            if (Get-Process -Id ([int]$procId) -ErrorAction SilentlyContinue) {
-                Write-WarnMessage "Backend zombie PID $procId could not be stopped: $($_.Exception.Message)"
-            }
-        }
-    }
+    Stop-LauncherOwnedProcesses -Root $script:RepoRoot -Roles @('bot') -RequiredIds $AdditionalProcessIds
+    if (@(Get-BotProcessIds).Count) { Throw-StartAllError "Bot restart blocked. The previous process is still active." }
 }
 
 function Get-DaemonProcessIds {
-    $escapedRepoRoot = [Regex]::Escape($script:RepoRoot)
-    try {
-        return @(
-            Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" -ErrorAction Stop |
-                Where-Object {
-                    $cmd = [string]$_.CommandLine
-                    $cmd -match $escapedRepoRoot -and (
-                        $cmd -match '-m\s+forven\s+daemon\s+start' -or
-                        $cmd -match '-m\s+forven(\.cli)?\s+daemon\s+start'
-                    )
-                } |
-                Select-Object -ExpandProperty ProcessId -Unique
-        )
-    } catch {
-        Write-WarnMessage "Daemon process discovery fallback failed: $($_.Exception.Message)"
-        return @()
-    }
+    return @(Get-LauncherOwnedProcesses -Root $script:RepoRoot | Where-Object { $_.Role -eq 'daemon' -and $_.ServiceProcess } | ForEach-Object { $_.Id })
 }
 
 function Stop-ExistingDaemonProcesses {
     param([int[]]$AdditionalProcessIds = @())
-
-    $daemonPids = @((@(Get-DaemonProcessIds) + @($AdditionalProcessIds)) | Where-Object { $_ -and $_ -gt 0 } | Select-Object -Unique)
-    if ($daemonPids.Count -eq 0) { return }
-    Stop-ProcessTree -RootProcessIds $daemonPids -Label "daemon"
-
-    $remaining = @(Get-DaemonProcessIds)
-    if ($remaining.Count -gt 0) {
-        Throw-StartAllError "Daemon restart guard failed; existing daemon PID(s) still running: $($remaining -join ', ')."
-    }
+    Stop-LauncherOwnedProcesses -Root $script:RepoRoot -Roles @('daemon') -RequiredIds $AdditionalProcessIds
+    if (@(Get-DaemonProcessIds).Count) { Throw-StartAllError "Daemon restart blocked. The previous process is still active." }
 }
 
 function Ensure-Venv {
@@ -499,7 +303,7 @@ function Ensure-Venv {
         if ($LASTEXITCODE -eq 0) { $created = $true }
     }
     if (-not $created) {
-        Throw-StartAllError "Python not found. Install Python 3.11+."
+        Throw-StartAllError "Python not found. Install Python 3.11.5+."
     }
 
     if (-not (Test-Path $venvPython)) {
@@ -571,7 +375,15 @@ function Test-BotTokenConfigured {
 
 function Stop-StartedProcessIfRunning { param([System.Diagnostics.Process]$Process)
     if ($null -eq $Process) { return }
-    try { if (-not $Process.HasExited) { Stop-Process -Id $Process.Id -Force -ErrorAction SilentlyContinue } } catch {}
+    try {
+        if ($Process.HasExited) { return }
+        # Stop the verified descendants before losing the virtualenv wrapper
+        # that identifies them. A prior handle never authorizes a recycled PID.
+        $roles = @('backend','frontend','daemon','bot','lab')
+        Stop-LauncherOwnedProcesses -Root $script:RepoRoot -Roles $roles -TreeRoots @($Process.Id)
+    } catch {
+        Write-WarnMessage "Could not confirm shutdown of PID $($Process.Id). Verify the service owner and logs before restarting."
+    }
 }
 
 function Get-PythonLockStatus {
@@ -700,9 +512,6 @@ function Acquire-WatchdogOwnerLock {
     if ([bool]$status.other_process_active) {
         return [pscustomobject]@{ claimed = $false; status = $status }
     }
-    if ([bool]$status.stale_pid -and (Test-Path $lockPath)) {
-        try { Remove-Item -Path $lockPath -Force -ErrorAction Stop } catch {}
-    }
 
     try {
         $stream = [System.IO.File]::Open($lockPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::Read)
@@ -749,18 +558,6 @@ function Get-LabWorkerStatus {
         return (($json -join "") | ConvertFrom-Json)
     } catch {
         return $null
-    }
-}
-
-function Clear-StaleLockFile {
-    param([string]$Path, [string]$Label)
-
-    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path $Path)) { return }
-    try {
-        Remove-Item -Path $Path -Force -ErrorAction Stop
-        Write-Info "Cleared stale $Label lock file: $Path"
-    } catch {
-        Write-WarnMessage "Could not clear stale $Label lock file ${Path}: $($_.Exception.Message)"
     }
 }
 
@@ -839,18 +636,7 @@ function Write-StartupSummary {
 }
 
 function Start-BackendService {
-    $portFreed = Stop-PortListeners -Port $backendPort
-    if (-not $portFreed) {
-        if (Test-HttpHealthy -Url $backendHealth) {
-            Write-Info "Port $backendPort still occupied but backend is healthy - reusing existing service."
-            Stop-ZombieBackendProcesses -KeepProcessIds @(Get-ListeningProcessIds -Port $backendPort)
-            return $null
-        }
-        Throw-StartAllError "Port $backendPort occupied by unkillable process and service is not healthy."
-    }
-    # Port is free; any backend process still alive is a zombie holding the
-    # runtime-worker/daemon locks the fresh backend needs.
-    Stop-ZombieBackendProcesses
+    Stop-PortListeners -Port $backendPort | Out-Null
     Write-Info "Starting backend on ${backendHost}:$backendPort ..."
     # LOOP-1: launch via the module entry so the serve loop is a SelectorEventLoop
     # (see forven/api.py __main__) — `-m uvicorn` hard-codes Proactor on Windows.
@@ -859,49 +645,40 @@ function Start-BackendService {
     $proc = Start-LoggedProcess -FilePath $python -CommandArgs @("-m","forven.api","--port",$backendPort.ToString()) `
         -WorkingDirectory $script:RepoRoot -StdOutPath $backendLog -StdErrPath $backendErr
     if (-not (Wait-ForHttp -Url $backendHealth -Label "Backend")) {
-        if (Test-Path $backendErr) { Get-Content $backendErr -Tail 120 }
         Stop-StartedProcessIfRunning -Process $proc
-        Throw-StartAllError "Backend failed health check."
+        Throw-StartAllError "Backend failed health check. See $backendErr."
     }
+    $listeners = @(Get-ListeningProcessIds -Port $backendPort)
+    if (-not $listeners.Count) { Throw-StartAllError "The backend listener disappeared during startup. Check the service log." }
+    Assert-LauncherProcessIds -Root $script:RepoRoot -Roles @('backend') -ProcessIds $listeners
     return $proc
 }
 
 function Start-FrontendService {
-    $portFreed = Stop-PortListeners -Port $frontendPort
-    if (-not $portFreed) {
-        if (Test-HttpHealthy -Url $frontendRoot) {
-            Write-Info "Port $frontendPort still occupied but frontend is healthy - reusing existing service."
-            return $null
-        }
-        # Port stuck and unhealthy - try alternate ports
-        for ($altPort = $frontendPort + 1; $altPort -le $frontendPort + 5; $altPort++) {
-            $altUrl = "http://127.0.0.1:$altPort/"
-            $altFree = @(Get-ListeningProcessIds -Port $altPort).Count -eq 0
-            if ($altFree) {
-                Write-WarnMessage "Port $frontendPort occupied and unhealthy - using alternate port $altPort."
-                $frontendPort = $altPort
-                $frontendRoot = $altUrl
-                break
-            }
-        }
-    }
+    Stop-PortListeners -Port $frontendPort | Out-Null
     Write-Info "Starting frontend on port $frontendPort ..."
     # Preserve optimized chunks across ordinary restarts so existing browser tabs
     # can still load them. Vite invalidates this cache when dependencies or config
     # change; deleting it on every launch races the browser's cached module graph.
-    # Bind Vite on the IPv6 unspecified address so both localhost (::1) and 127.0.0.1 work on Windows.
-    $proc = Start-LoggedProcess -FilePath $npm -CommandArgs @("run","dev","--","--host","::","--port",$frontendPort.ToString()) `
+    # Keep the actual Vite process handle. Stopping npm.cmd leaves its child
+    # server behind and loses the checkout provenance used by the launcher.
+    $node = (Get-Command node.exe -ErrorAction Stop).Source
+    $vite = Join-Path $script:RepoRoot 'frontend/node_modules/vite/bin/vite.js'
+    $proc = Start-LoggedProcess -FilePath $node -CommandArgs @(('"'+$vite+'"'),"dev","--config","vite.config.ts","--host",$frontendHost,"--port",$frontendPort.ToString(),"--strictPort") `
         -WorkingDirectory (Join-Path $script:RepoRoot "frontend") -StdOutPath $frontendLog -StdErrPath $frontendErr
     if (-not (Wait-ForHttp -Url $frontendRoot -Label "Frontend")) {
-        if (Test-Path $frontendErr) { Get-Content $frontendErr -Tail 120 }
         Stop-StartedProcessIfRunning -Process $proc
-        Throw-StartAllError "Frontend failed health check."
+        Throw-StartAllError "Frontend failed health check. See $frontendErr."
     }
+    $listeners = @(Get-ListeningProcessIds -Port $frontendPort)
+    if (-not $listeners.Count) { Throw-StartAllError "The frontend listener disappeared during startup. Check the service log." }
+    Assert-LauncherProcessIds -Root $script:RepoRoot -Roles @('frontend') -ProcessIds $listeners
     return $proc
 }
 
 function Ensure-BackendService {
     $listenerPids = @(Get-ListeningProcessIds -Port $backendPort)
+    Assert-LauncherProcessIds -Root $script:RepoRoot -Roles @('backend') -ProcessIds $listenerPids
     $healthy = Test-HttpHealthy -Url $backendHealth
     if ($forceRestart -eq "0" -and $listenerPids.Count -gt 0) {
         Write-Info "Reusing existing backend on port $backendPort (health probe=$healthy); the watchdog will assess recovery."
@@ -911,16 +688,13 @@ function Ensure-BackendService {
 
     $action = if ($listenerPids.Count -gt 0) { "restarted" } else { "started" }
     $proc = Start-BackendService
-    if ($null -eq $proc) {
-        Add-StartupSummary -Service "backend" -Action "reused" -Details "port occupied, service healthy"
-        return $null
-    }
     Add-StartupSummary -Service "backend" -Action $action -Details "pid=$($proc.Id)"
     return $proc
 }
 
 function Ensure-FrontendService {
     $listenerPids = @(Get-ListeningProcessIds -Port $frontendPort)
+    Assert-LauncherProcessIds -Root $script:RepoRoot -Roles @('frontend') -ProcessIds $listenerPids
     $healthy = Test-HttpHealthy -Url $frontendRoot
     if ($forceRestart -eq "0" -and $listenerPids.Count -gt 0) {
         Write-Info "Reusing existing frontend on port $frontendPort (health probe=$healthy)."
@@ -930,10 +704,6 @@ function Ensure-FrontendService {
 
     $action = if ($listenerPids.Count -gt 0) { "restarted" } else { "started" }
     $proc = Start-FrontendService
-    if ($null -eq $proc) {
-        Add-StartupSummary -Service "frontend" -Action "reused" -Details "port occupied, service healthy"
-        return $null
-    }
     Add-StartupSummary -Service "frontend" -Action $action -Details "pid=$($proc.Id)"
     return $proc
 }
@@ -952,14 +722,9 @@ function Ensure-BotService {
     }
 
     $lockStatus = @(Get-BotLockStatus)[0]
-    $lockPath = [string]($lockStatus["lock_path"])
     $lockPid = if ($lockStatus.ContainsKey("active_pid") -and $lockStatus["active_pid"]) { [int]$lockStatus["active_pid"] } else { 0 }
     $rootPids = @((@(Get-BotProcessIds) + @($lockPid)) | Where-Object { $_ -and $_ -gt 0 } | Select-Object -Unique)
     $lockHealthy = [bool]$lockStatus["lock_held"] -and [bool]$lockStatus["active_pid_running"]
-
-    if (-not [string]::IsNullOrWhiteSpace($lockPath) -and -not [bool]$lockStatus["lock_held"] -and (Test-Path $lockPath) -and $rootPids.Count -eq 0) {
-        Clear-StaleLockFile -Path $lockPath -Label "bot"
-    }
 
     if ($forceRestart -eq "0" -and $lockHealthy) {
         Write-Info "Reusing healthy Forven bot."
@@ -970,9 +735,6 @@ function Ensure-BotService {
     if ($rootPids.Count -gt 0) {
         try {
             Stop-ExistingBotProcesses -AdditionalProcessIds $rootPids
-            if (-not [string]::IsNullOrWhiteSpace($lockPath) -and -not [bool]$lockStatus["lock_held"] -and (Test-Path $lockPath)) {
-                Clear-StaleLockFile -Path $lockPath -Label "bot"
-            }
             $action = "restarted"
         } catch {
             Write-WarnMessage "Could not stop existing Forven bot; leaving it alone so the app can still start. $($_.Exception.Message)"
@@ -998,14 +760,9 @@ function Ensure-DaemonService {
     }
 
     $lockStatus = @(Get-DaemonLockStatus)[0]
-    $lockPath = [string]($lockStatus["lock_path"])
     $lockPid = if ($lockStatus.ContainsKey("active_pid") -and $lockStatus["active_pid"]) { [int]$lockStatus["active_pid"] } else { 0 }
     $rootPids = @((@(Get-DaemonProcessIds) + @($lockPid)) | Where-Object { $_ -and $_ -gt 0 } | Select-Object -Unique)
     $lockHealthy = [bool]$lockStatus["lock_held"] -and [bool]$lockStatus["active_pid_running"]
-
-    if (-not [string]::IsNullOrWhiteSpace($lockPath) -and -not [bool]$lockStatus["lock_held"] -and (Test-Path $lockPath) -and $rootPids.Count -eq 0) {
-        Clear-StaleLockFile -Path $lockPath -Label "daemon"
-    }
 
     if ($forceRestart -eq "0" -and $lockHealthy) {
         Write-Info "Reusing healthy Forven daemon."
@@ -1016,9 +773,6 @@ function Ensure-DaemonService {
     if ($rootPids.Count -gt 0) {
         try {
             Stop-ExistingDaemonProcesses -AdditionalProcessIds $rootPids
-            if (-not [string]::IsNullOrWhiteSpace($lockPath) -and -not [bool]$lockStatus["lock_held"] -and (Test-Path $lockPath)) {
-                Clear-StaleLockFile -Path $lockPath -Label "daemon"
-            }
             $action = "restarted"
         } catch {
             Write-WarnMessage "Could not stop existing Forven daemon; leaving it alone so the app can still start. $($_.Exception.Message)"
@@ -1063,7 +817,7 @@ function Ensure-LabWorkerService {
     if ($workerPid -gt 0 -and $workerPid -ne $PID) {
         try {
             Write-WarnMessage "Stopping existing Regime Lab worker PID $workerPid"
-            Stop-Process -Id $workerPid -Force -ErrorAction Stop
+            Stop-LauncherOwnedProcesses -Root $script:RepoRoot -Roles @('lab') -RequiredIds @($workerPid)
         } catch {
             try {
                 $stillRunning = Get-Process -Id $workerPid -ErrorAction SilentlyContinue
@@ -1097,73 +851,23 @@ function Ensure-LabWorkerService {
     return $proc
 }
 
+function Assert-ForvenServicePorts {
+    # Validate both listeners before any takeover. Never replace a service
+    # because an unrelated process happened to bind the configured port.
+    Assert-LauncherProcessIds -Root $script:RepoRoot -Roles @('backend') -ProcessIds @(Get-ListeningProcessIds -Port $backendPort)
+    Assert-LauncherProcessIds -Root $script:RepoRoot -Roles @('frontend') -ProcessIds @(Get-ListeningProcessIds -Port $frontendPort)
+}
+
 function Stop-AllForvenProcesses {
-    # Kill live Forven services tied to this repo before clearing stale lock files.
-    Stop-PortListeners -Port $backendPort
-    Stop-PortListeners -Port $frontendPort
-
-    $botStatus = @(Get-BotLockStatus)[0]
-    $botPid = if ($botStatus.ContainsKey("active_pid") -and $botStatus["active_pid"]) { [int]$botStatus["active_pid"] } else { 0 }
-    $botProcessIds = @((@(Get-BotProcessIds) + @($botPid)) | Where-Object { $_ -and $_ -gt 0 -and $_ -ne $PID } | Select-Object -Unique)
-    if ($botProcessIds.Count -gt 0) {
-        try {
-            Stop-ExistingBotProcesses -AdditionalProcessIds $botProcessIds
-        } catch {
-            Write-WarnMessage "Existing bot cleanup could not complete: $($_.Exception.Message)"
-        }
-    }
-
-    $daemonStatus = @(Get-DaemonLockStatus)[0]
-    $daemonPid = if ($daemonStatus.ContainsKey("active_pid") -and $daemonStatus["active_pid"]) { [int]$daemonStatus["active_pid"] } else { 0 }
-    $daemonProcessIds = @((@(Get-DaemonProcessIds) + @($daemonPid)) | Where-Object { $_ -and $_ -gt 0 -and $_ -ne $PID } | Select-Object -Unique)
-    if ($daemonProcessIds.Count -gt 0) {
-        try {
-            Stop-ExistingDaemonProcesses -AdditionalProcessIds $daemonProcessIds
-        } catch {
-            Write-WarnMessage "Existing daemon cleanup could not complete: $($_.Exception.Message)"
-        }
-    }
-
-    $labWorkerStatus = Get-LabWorkerStatus
-    $labWorkerStatusWorker = Get-OptionalProperty -Object $labWorkerStatus -Name 'worker'
-    $labWorkerStatusPid = Get-OptionalProperty -Object $labWorkerStatusWorker -Name 'pid'
-    $labWorkerPid = if ($null -ne $labWorkerStatusPid) { [int]$labWorkerStatusPid } else { 0 }
-    if ($labWorkerPid -gt 0 -and $labWorkerPid -ne $PID) {
-        try {
-            Write-WarnMessage "Stopping existing Regime Lab worker PID $labWorkerPid"
-            Stop-Process -Id $labWorkerPid -Force -ErrorAction Stop
-        } catch {
-            Write-WarnMessage "Regime Lab worker PID $labWorkerPid could not be stopped: $($_.Exception.Message)"
-        }
-    }
-
-    Stop-OrphanPythonMultiprocessingProcesses
-
-    # Clear stale lock files
-    $forvenHome = if ($env:FORVEN_HOME) { $env:FORVEN_HOME } else { Join-Path $env:USERPROFILE ".forven" }
-    foreach ($lockName in @("bot.lock", "daemon.lock")) {
-        $lockPath = Join-Path $forvenHome $lockName
-        if (Test-Path $lockPath) {
-            try {
-                Remove-Item -Path $lockPath -Force -ErrorAction Stop
-                Write-Info "Cleared lock file: $lockPath"
-            } catch {
-                Write-WarnMessage "Could not clear lock file ${lockPath}: $($_.Exception.Message)"
-            }
-        }
-    }
+    Assert-ForvenServicePorts
+    # Python service locks use a stable file across restarts. Its contents
+    # are diagnostic and cannot identify a safe target for termination.
+    Stop-LauncherOwnedProcesses -Root $script:RepoRoot -Roles @('backend','frontend','bot','daemon','lab')
 }
 
 $backendPort = if ([string]::IsNullOrWhiteSpace($env:FORVEN_PORT)) { 8003 } else { [int]$env:FORVEN_PORT }
-$backendHost = if (-not [string]::IsNullOrWhiteSpace($env:FORVEN_BIND_HOST)) {
-    $env:FORVEN_BIND_HOST.Trim()
-} elseif (-not [string]::IsNullOrWhiteSpace($env:FORVEN_HOST)) {
-    $env:FORVEN_HOST.Trim()
-} else {
-    "127.0.0.1"
-}
 $backendWorkers = if ([string]::IsNullOrWhiteSpace($env:BACKEND_WORKERS)) { 1 } else { [int]$env:BACKEND_WORKERS }
-$frontendPort = 5173
+$frontendPort = if ($env:VITE_PORT) { [int]$env:VITE_PORT } elseif ($env:FRONTEND_PORT) { [int]$env:FRONTEND_PORT } else { 5173 }
 $startBot = if ($env:START_BOT) { $env:START_BOT.Trim() } else { "0" }
 $regimeLabEnabledRaw = if ($env:FORVEN_ENABLE_REGIME_LAB) { $env:FORVEN_ENABLE_REGIME_LAB.Trim() } else { "0" }
 $regimeLabEnabled = @("1", "true", "yes", "on") -contains $regimeLabEnabledRaw.ToLowerInvariant()
@@ -1186,18 +890,8 @@ if ([string]::IsNullOrWhiteSpace($env:FORVEN_HOME)) {
     $env:FORVEN_HOME = Join-Path $env:USERPROFILE ".forven"
     Write-Info "FORVEN_HOME not set. Defaulting to $($env:FORVEN_HOME)"
 }
-try {
-    New-Item -Path $env:FORVEN_HOME -ItemType Directory -Force -ErrorAction Stop | Out-Null
-    $homeProbe = Join-Path $env:FORVEN_HOME ".forven_write_probe"
-    Set-Content -Path $homeProbe -Value "ok" -Encoding UTF8 -ErrorAction Stop
-    Remove-Item -Path $homeProbe -Force -ErrorAction SilentlyContinue
-} catch {
-    $fallbackHome = Join-Path $script:RepoRoot ".forven_home"
-    Write-WarnMessage "Could not use FORVEN_HOME '$($env:FORVEN_HOME)': $($_.Exception.Message)"
-    Write-WarnMessage "Falling back to $fallbackHome"
-    $env:FORVEN_HOME = $fallbackHome
-    New-Item -Path $env:FORVEN_HOME -ItemType Directory -Force -ErrorAction Stop | Out-Null
-}
+Assert-LauncherHome -HomePath $env:FORVEN_HOME
+Assert-LauncherPorts -Backend $backendPort -Frontend $frontendPort
 
 $startDaemon = if ($env:START_DAEMON) { $env:START_DAEMON.Trim() } else { "0" }
 if ($startDaemon -notin @("0","1")) { Throw-StartAllError "START_DAEMON must be 0 or 1." }
@@ -1220,9 +914,6 @@ $labWorkerErr = Join-Path $logRoot "forven_lab_worker.err.log"
 $daemonLog = Join-Path $logRoot "forven_daemon.log"
 $daemonErr = Join-Path $logRoot "forven_daemon.err.log"
 
-$backendHealth = "http://127.0.0.1:$backendPort/api/health"
-$frontendRoot = "http://127.0.0.1:$frontendPort/"
-if ([string]::IsNullOrWhiteSpace($env:FORVEN_CLIENT_BASE)) { $env:FORVEN_CLIENT_BASE = "http://127.0.0.1:$backendPort" }
 $env:PYTHONPATH = if ([string]::IsNullOrWhiteSpace($env:PYTHONPATH)) { $script:RepoRoot } else { "$script:RepoRoot;$($env:PYTHONPATH)" }
 
 $npm = Get-NpmCommand
@@ -1241,14 +932,13 @@ if ($LASTEXITCODE -ne 0) {
         Throw-StartAllError "Backend dependencies still unsatisfied after install (see preflight output above)."
     }
 }
+$probeHost = Set-LauncherBind -Python $python -BackendPort $backendPort
+$backendHost = $env:FORVEN_BIND_HOST
+$frontendHost = $backendHost
+$backendHealth = "http://${probeHost}:$backendPort/api/health"
+$frontendRoot = "http://${probeHost}:$frontendPort/"
+Assert-LauncherApiConfiguration -Python $python
 Ensure-FrontendDeps -Npm $npm
-
-# Bootstrap DB schema before API import path that reads kv.
-Invoke-Checked -FilePath $python -CommandArgs @("-c","from forven.db import init_db; init_db(); print('db_initialized')")
-
-# Seed core agents so the UI works even if the Discord bot can't connect.
-# Idempotent; updates existing rows with latest role/instructions.
-Invoke-Checked -FilePath $python -CommandArgs @("-c","from forven.bot import seed_default_agents; r = seed_default_agents(); print('agents_seeded created=' + str(len(r['created'])) + ' updated=' + str(len(r['updated'])) + ' total=' + str(r['total']))")
 
 $backendProc = $null
 $frontendProc = $null
@@ -1266,6 +956,7 @@ $script:WatchdogOwnerLockHeld = $false
 $script:WatchdogSentinel = Join-Path $localTemp "watchdog.pid"
 
 try {
+    Assert-ForvenServicePorts
     $watchdogClaim = Acquire-WatchdogOwnerLock -OwnerName "start_all"
     $watchdogStatus = $watchdogClaim.status
 
@@ -1282,7 +973,7 @@ try {
         if ($takeoverPid -gt 0 -and $takeoverPid -ne $PID) {
             Write-Info "FORCE_RESTART=1: taking over watchdog ownership from $takeoverName (PID $takeoverPid)..."
             try {
-                Stop-Process -Id $takeoverPid -Force -ErrorAction Stop
+                Stop-LauncherOwnedProcesses -Root $script:RepoRoot -Roles @('supervisor','watchdog') -OnlyIds @($takeoverPid)
             } catch {
                 Write-WarnMessage "Could not stop watchdog owner PID ${takeoverPid}: $($_.Exception.Message) (it may already be exiting)"
             }
@@ -1331,6 +1022,11 @@ try {
         Stop-AllForvenProcesses
     }
 
+    # Claim the supervisor first. A second launcher that only reports an
+    # existing owner must not migrate the database underneath that service.
+    Initialize-LauncherDatabase -Python $python
+    Invoke-Checked -FilePath $python -CommandArgs @("-c","from forven.bot import seed_default_agents; seed_default_agents()")
+
     Write-Info "Starting Forven services..."
 
     $backendProc = if (Test-LauncherServiceEnabled -Root $script:RepoRoot -Service backend) { Ensure-BackendService } else { $null }
@@ -1340,8 +1036,8 @@ try {
     $frontendProc = if (Test-LauncherServiceEnabled -Root $script:RepoRoot -Service frontend) { Ensure-FrontendService } else { $null }
 
     Write-Info "Ready:"
-    Write-Info "  Frontend: http://127.0.0.1:$frontendPort"
-    Write-Info "  Backend:  http://127.0.0.1:$backendPort"
+    Write-Info "  Frontend: http://${probeHost}:$frontendPort"
+    Write-Info "  Backend:  http://${probeHost}:$backendPort"
     if ($startLabWorker -eq "1") { Write-Info "  Lab Worker: running (Regime Lab queue processor)" }
     if ($startDaemon -eq "1") { Write-Info "  Daemon:   running (data/risk loop)" }
     Write-StartupSummary
@@ -1481,15 +1177,37 @@ try {
         # which hot-reloads source changes on its own.)
         $restartSentinel = Join-Path $script:RepoRoot ".tmp\restart.request"
         if ((Test-Path $restartSentinel) -and (Test-LauncherServiceEnabled -Root $script:RepoRoot -Service backend)) {
-            Write-Info "Self-update restart requested - bouncing backend to load new code..."
-            try { Remove-Item -Force $restartSentinel -ErrorAction Stop } catch { Write-WarnMessage "Could not remove restart sentinel: $($_.Exception.Message)" }
             try {
+                Remove-Item -Force $restartSentinel -ErrorAction Stop
+                & $python -m forven.preflight
+                if ($LASTEXITCODE -ne 0) {
+                    Write-WarnMessage "Restart blocked by Python dependencies. Keep the existing backend running and follow docs/UPGRADE.md."
+                    continue
+                }
+                Assert-LauncherApiConfiguration -Python $python
+                if (Test-LauncherServiceEnabled -Root $script:RepoRoot -Service frontend) {
+                    & $python -m forven.frontend_deps check | Out-Null
+                    if ($LASTEXITCODE -ne 0) {
+                        & $python -m forven.frontend_deps prepare
+                        if ($LASTEXITCODE -ne 0) {
+                            Write-WarnMessage "Dashboard preparation failed. Leaving services running."
+                            continue
+                        }
+                        Stop-StartedProcessIfRunning -Process $frontendProc
+                        Stop-PortListeners -Port $frontendPort | Out-Null
+                        & $python -m forven.frontend_deps activate
+                        $activated = $LASTEXITCODE -eq 0
+                        $frontendProc = Start-FrontendService
+                        if (-not $activated) {
+                            Write-WarnMessage "Dashboard activation failed. Backend restart deferred."
+                            continue
+                        }
+                    }
+                }
+                Write-Info "Restarting backend with verified dependencies..."
                 Stop-StartedProcessIfRunning -Process $backendProc
-                Stop-PortListeners -Port $backendPort
-                # The update may declare new or bumped Python packages: install
-                # them before the backend imports anything.
-                & $python -m forven.preflight --install
-                if ($LASTEXITCODE -ne 0) { Write-WarnMessage "Python dependencies still unsatisfied after the update; see the output above." }
+                Stop-PortListeners -Port $backendPort | Out-Null
+                Initialize-LauncherDatabase -Python $python
                 $backendProc = Start-BackendService
                 $script:ServiceState["backend"].lastRestart = [DateTime]::Now
                 $script:ServiceState["backend"].unhealthyChecks = 0
@@ -1500,23 +1218,6 @@ try {
                 }
             } catch {
                 Write-WarnMessage "Self-update restart failed: $($_.Exception.Message)"
-            }
-            # Same for the dashboard's npm packages. Vite holds files in
-            # node_modules open, so stop it while they install, then restart it.
-            if (Test-LauncherServiceEnabled -Root $script:RepoRoot -Service frontend) {
-                & $python -m forven.frontend_deps check | Out-Null
-                if ($LASTEXITCODE -ne 0) {
-                    Write-Info "Dashboard packages changed - reinstalling and restarting the frontend..."
-                    try {
-                        Stop-StartedProcessIfRunning -Process $frontendProc
-                        Stop-PortListeners -Port $frontendPort | Out-Null
-                        & $python -m forven.frontend_deps install
-                        if ($LASTEXITCODE -ne 0) { Write-WarnMessage "npm install failed after the update; see the output above." }
-                        $frontendProc = Start-FrontendService
-                    } catch {
-                        Write-WarnMessage "Frontend restart after the update failed: $($_.Exception.Message)"
-                    }
-                }
             }
             continue
         }

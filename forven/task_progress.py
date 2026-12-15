@@ -26,7 +26,7 @@ import logging
 from datetime import datetime, timezone
 from typing import Any
 
-from forven.db import get_db
+from forven.db import agent_task_is_retired, get_db, get_db_immediate, task_approval_blocks_resume
 
 log = logging.getLogger("forven.task_progress")
 
@@ -142,20 +142,45 @@ def mark_interrupted(task_ids: list[int] | None = None) -> int:
     return count
 
 
-def list_resumable_tasks() -> list[dict]:
-    """Return interrupted tasks with their most-recent checkpoint, if any."""
+def list_resumable_tasks(*, include_payload: bool = True) -> list[dict]:
+    """Read task counts and the newest checkpoint together.
+
+    The UI needs the checkpoint name and time only. Omit the payload at the
+    SQL boundary so a task's working context never enters the HTTP response.
+    Existing local callers still receive the saved payload by default.
+    """
+    payload = "c.payload_json" if include_payload else "NULL"
     with get_db() as conn:
         rows = conn.execute(
-            """SELECT id, display_id, agent_id, type, title, started_at, completed_at
-               FROM agent_tasks
-               WHERE status = ?
-               ORDER BY completed_at DESC""",
+            f"""SELECT t.id, t.display_id, t.agent_id, t.type, t.title, t.started_at,
+                       t.completed_at AS interrupted_at, c.checkpoint_key, c.created_at, c.updated_at,
+                       {payload} AS payload,
+                       (SELECT COUNT(*) FROM task_checkpoints WHERE task_id = t.id) AS checkpoint_count
+                  FROM agent_tasks t
+                  LEFT JOIN task_checkpoints c ON c.id = (
+                      SELECT cp.id FROM task_checkpoints cp WHERE cp.task_id = t.id
+                      ORDER BY cp.updated_at DESC, cp.id DESC LIMIT 1
+                  )
+                 WHERE t.status = ?
+                 ORDER BY t.completed_at DESC, t.id DESC""",
             (INTERRUPTED_STATUS,),
         ).fetchall()
     out: list[dict] = []
     for row in rows:
-        checkpoints = list_checkpoints(int(row["id"]))
-        latest = checkpoints[0] if checkpoints else None
+        latest = None
+        if row["checkpoint_key"] is not None:
+            saved = None
+            if row["payload"] is not None:
+                try:
+                    saved = json.loads(row["payload"])
+                except (TypeError, ValueError, RecursionError):
+                    pass
+            latest = {
+                "key": row["checkpoint_key"],
+                "payload": saved,
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+            }
         out.append({
             "id": int(row["id"]),
             "display_id": row["display_id"],
@@ -163,9 +188,9 @@ def list_resumable_tasks() -> list[dict]:
             "type": row["type"],
             "title": row["title"],
             "started_at": row["started_at"],
-            "interrupted_at": row["completed_at"],
+            "interrupted_at": row["interrupted_at"],
             "latest_checkpoint": latest,
-            "checkpoint_count": len(checkpoints),
+            "checkpoint_count": row["checkpoint_count"],
         })
     return out
 
@@ -176,7 +201,14 @@ def resume_task(task_id: int) -> bool:
     Returns True if a row was updated. Does NOT touch checkpoints — the
     agent reads them on resume.
     """
-    with get_db() as conn:
+    with get_db_immediate() as conn:
+        task = conn.execute(
+            "SELECT agent_id,type,display_id FROM agent_tasks WHERE id=? AND status=?", (task_id, INTERRUPTED_STATUS),
+        ).fetchone()
+        if not task or agent_task_is_retired(conn, task["agent_id"], task["type"]):
+            return False
+        if task_approval_blocks_resume(conn, task_id, task["display_id"]):
+            return False
         cursor = conn.execute(
             "UPDATE agent_tasks SET status = 'pending', started_at = NULL, completed_at = NULL, error = NULL "
             "WHERE id = ? AND status = ?",

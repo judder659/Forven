@@ -9,6 +9,21 @@ import {
 } from '../lib/utils/dateRange';
 
 describe('experiment control configuration', () => {
+	it.each([
+		['1m', '2025-03-31', '2025-02-28'],
+		['1m', '2024-03-31', '2024-02-29'],
+		['3m', '2026-05-31', '2026-02-28'],
+		['6m', '2026-08-31', '2026-02-28'],
+		['1y', '2024-02-29', '2023-02-28'],
+	] as const)('clamps %s ending %s to the last day of a shorter month', (preset, maxDate, startDate) => {
+		expect(resolveDateRangePreset(preset, { maxDate })).toEqual({ startDate, endDate: maxDate });
+		expect(inferDateRangePreset(startDate, maxDate, { maxDate })).toBe(preset);
+	});
+
+	it('does not silently roll an invalid calendar date into the next month', () => {
+		expect(estimateBarCount('2026-02-29', '2026-03-02', '1d')).toBeNull();
+	});
+
 	it('keeps timeframe options ordered from fastest to slowest', () => {
 		expect(ORDERED_TIMEFRAME_OPTIONS.map((option) => option.value)).toEqual([
 			'1m',

@@ -59,6 +59,7 @@ class _FakeExchange:
 
 
 def test_fetch_binance_prices_keyed_by_bare_coin(monkeypatch):
+    monkeypatch.setattr(md, "_perp_symbols", frozenset)
     monkeypatch.setattr(md, "_binance_exchange", lambda: _FakeExchange())
     prices = md.fetch_binance_prices(["BTC", "ETH/USDT", "SOL"])
     assert set(prices.keys()) == {"BTC", "ETH", "SOL"}

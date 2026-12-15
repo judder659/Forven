@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "forven"
-version = "0.1.34"
+version = "1.0.0"
 description = "Algorithmic trading operations framework"
 authors = [
     { name = "Judder", email = "judder@forven.app" },
 ]
-requires-python = ">=3.11"
+requires-python = ">=3.11.5"
 license = { file = "LICENSE" }
 classifiers = [
     "License :: OSI Approved :: GNU Affero General Public License v3 or later (AGPLv3+)",
@@ -25,10 +25,9 @@ dependencies = [
     "rich>=13.0",
     "httpx>=0.25",
     "PyJWT>=2.8",
-    "cryptography>=41.0",
+    "cryptography>=50.0.2",
     "croniter>=2.0",
-    "filelock>=3.13",
-    "chromadb>=0.5",
+    "filelock>=4.3.0,<5",
     "ruff>=0.4",
     # API surface + request/response validation. A FastAPI or pydantic major
     # rewrites validation semantics, which is how a malformed order payload
@@ -37,7 +36,6 @@ dependencies = [
     # pydantic was an UNDECLARED direct dependency (imported by 26 forven
     # modules) — so `forven.preflight` could not catch it missing. Declared now.
     "pydantic>=2.7,<3",
-    "orjson>=3.9,<4",
     "packaging>=23.0",
     "python-multipart>=0.0.9,<1",
     "uvicorn>=0.30.0,<1",
@@ -58,7 +56,8 @@ dependencies = [
     # Live-execution path: a ccxt / hyperliquid-sdk / eth-account major can
     # change order params, response shapes or signing, i.e. change what the
     # venue actually receives. Never let that arrive unannounced.
-    "ccxt>=4.5.0,<5",
+    # Keep the reviewed stdlib-JSON build until a newer wheel passes the dependency gate.
+    "ccxt>=4.5.42,<4.5.43",
     "hyperliquid-python-sdk>=0.22.0,<1",
     "eth-account>=0.13.0,<1",
     "scikit-learn>=1.5,<1.10",
@@ -70,6 +69,11 @@ dependencies = [
     # dateparser (pulled in by trafilatura) fails at import time on tzlocal 5.4.2.
     "tzlocal>=5.2,!=5.4.2",
     "beautifulsoup4>=4.12",
+    # Explicit floors keep vulnerable transitive versions out of existing
+    # installs as well as fresh environments. Preflight checks direct specs.
+    "soupsieve>=4.0,<5",
+    "lxml-html-clean>=0.4.7,<1",
+    "opentelemetry-api>=1.45.2,<2",
     "yfinance>=0.2",
     "yt-dlp>=2025.1.0",
     # Forven uses mcp.server.fastmcp, which was removed in MCP 2.x.
@@ -80,7 +84,8 @@ dependencies = [
 [project.optional-dependencies]
 discord = ["discord.py>=2.3"]
 # TEST-3: xdist is required, not optional — CI runs the whole suite with `-n auto`.
-test = ["pytest>=8.0", "pytest-asyncio>=1.3,<2", "pytest-xdist>=3.6,<4"]
+# Starlette TestClient uses httpx2. Application clients continue to use httpx.
+test = ["pytest>=8.0", "pytest-asyncio>=1.3,<2", "pytest-xdist>=3.6,<4", "httpx2>=2.18.1,<2.19"]
 
 [project.scripts]
 forven = "forven.cli:cli"
@@ -100,7 +105,11 @@ exclude = [
 ]
 
 [tool.setuptools.package-data]
+forven = ["param_allow_list.json", "strategies/STRATEGY_TEMPLATE.md", "agent/README.md", "docs/pine/*.pine"]
 "*" = ["../templates/workspace/*.md"]
+
+[tool.setuptools.data-files]
+"share/forven/examples" = ["packaging/config/seed_data/ohlcv/BTC-USDT/1h.parquet"]
 
 [tool.ruff]
 # Ruff configuration for forven. Scoped minimally for now — the intent is to

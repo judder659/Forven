@@ -1,6 +1,8 @@
 """Bot Factory API router."""
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
 from forven.api_domains import bot_factory as bf_domain
@@ -309,6 +311,8 @@ def apply_recommended(bot_id: str):
         return bf_domain.api_apply_recommended(bot_id)
     except LookupError as e:
         raise HTTPException(status_code=404, detail=str(e))
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 class BotTestDecisionRequest(BaseModel):
@@ -420,8 +424,15 @@ def get_bot_versions(bot_id: str):
 
 
 @router.get("/api/bot-factory/bots/{bot_id}/memory")
-def get_bot_memory(bot_id: str, limit: int = 50):
-    return bf_domain.api_get_memory(bot_id, limit=limit)
+def get_bot_memory(
+    bot_id: str,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    q: Annotated[str | None, Query(max_length=256)] = None,
+) -> list[dict]:
+    try:
+        return bf_domain.api_get_memory(bot_id, limit=limit, query=q)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="Bot memory unavailable. Check storage and migration.") from exc
 
 
 @router.get("/api/bot-factory/bots/{bot_id}/versions/{v1}/diff/{v2}")

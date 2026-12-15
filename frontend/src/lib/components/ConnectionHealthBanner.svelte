@@ -13,6 +13,8 @@
 	import { getProviderHealth, type ProviderRuntimeHealth } from '$lib/api';
 
 	let runtime: ProviderRuntimeHealth[] = [];
+	export let showWarning = false;
+	export let expanded = true;
 	let dismissed = false;
 	let pollTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -89,9 +91,9 @@
 	});
 </script>
 
-{#if showCritical || showWarning}
+{#if showCritical || (expanded && showWarning)}
 	<div
-		class="border-b px-4 py-2 flex items-center justify-between gap-3 {showCritical
+		class="border-b px-3 py-1 flex items-center justify-between gap-3 {showCritical
 			? 'border-red-900 bg-red-500/5 text-red-400'
 			: 'border-yellow-900 bg-yellow-500/5 text-yellow-400'}"
 		role={showCritical ? 'alert' : 'status'}
@@ -105,9 +107,9 @@
 			>
 				<path d="M12 2L1 21h22L12 2zm0 4.83L19.53 19H4.47L12 6.83zM11 10v4h2v-4h-2zm0 6v2h2v-2h-2z" />
 			</svg>
-			<div class="text-[11px] leading-snug min-w-0">
+			<div class="text-xs leading-snug min-w-0">
 				{#if active.length === 1}
-					<span class="font-bold uppercase mr-1">{showCritical ? 'Action required' : 'Degraded'}:</span>
+					<span class="font-bold uppercase mr-1">{showCritical ? 'Action required' : 'AI provider degraded'}:</span>
 					{describe(active[0])}
 				{:else}
 					<span class="font-bold">{active.length} providers</span>
@@ -124,7 +126,7 @@
 					: 'border-yellow-900 text-yellow-400 hover:bg-yellow-500/10'}"
 				on:click={openHealth}
 			>
-				Open Health
+				Providers
 			</button>
 			{#if showWarning}
 				<button

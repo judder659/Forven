@@ -2,11 +2,8 @@
 new candidates must have feed history across the window they are screened on."""
 from __future__ import annotations
 
-import sys
-
 import numpy as np
 import pandas as pd
-import pytest
 
 from forven.strategies.synthetic_frame import ENRICHMENT_COLUMNS, add_enrichment_columns
 
@@ -65,7 +62,6 @@ TYPE_NAME = "feed_reader"
 '''
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="sandbox run_code cannot import pandas on Linux (known defect)")
 def test_registration_harness_offers_every_feed_column():
     from forven.selfheal import validate_strategy_code
 

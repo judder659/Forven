@@ -71,6 +71,8 @@ export function buildAttention(input: AttentionInput): AttentionItem[] {
 			continue;
 		}
 		if (entry.status === 'ready' && entry.stage === 'paper') {
+			const checks = entry.evidence?.probation;
+			if (checks?.eligible === false || checks?.failing?.length) continue;
 			// With automatic probation off, a paper strategy that passes every
 			// probation check waits for the operator: that is a decision to surface.
 			items.push({

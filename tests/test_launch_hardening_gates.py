@@ -78,6 +78,8 @@ def test_quick_screen_rejects_low_trade_count(forven_db):
     passed, msg = _evaluate_quick_screen_gate("qs-few", load_pipeline_config())
     assert not passed
     assert "statistically meaningless" in msg
+    assert msg.reason_code == "insufficient_trades"
+    assert "5 trades" in msg and "Check data coverage" in msg
     assert "20 minimum" in msg  # Default preset quick_screen.min_trades relaxed 30 -> 20
 
 

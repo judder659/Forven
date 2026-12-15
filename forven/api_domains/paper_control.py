@@ -39,13 +39,15 @@ Safety rules (operator decisions):
 
 import json
 import logging
+import math
+from contextvars import ContextVar
 
 from fastapi import HTTPException
 
 from forven.api_domains import paper as paper_domain
 from forven.api_domains import trading as trading_domain
-from forven.db import get_db, kv_get, next_container_id
-from forven.execution_results import parse_close_receipt
+from forven.db import get_db, get_db_immediate, kv_get, next_container_id
+from forven.execution_results import definitive_open_refusal, parse_close_receipt, parse_open_receipt
 from forven.exchange import books as books_mod
 from forven.exchange import risk as risk_mod
 from forven.sim.clock import get_now
@@ -53,15 +55,29 @@ from forven.trade_state import (
     _coerce_optional_float,
     _normalize_trade_direction,
     close_trade_record,
+    confirm_live_entry,
     is_local_only_paper_trade,
     mark_trade_pending_close_reconcile,
     parse_trade_signal_data,
+    trade_reached_exchange,
 )
 
 log = logging.getLogger("forven.api")
 
 _INITIAL_PAPER_CAPITAL = 10_000.0
 _PAPER_EXECUTION_TYPES = {"paper", "paper_challenger", "simulation"}
+
+
+# Set by the desk HTTP dependency and propagated into FastAPI's worker.
+reviewed_account: ContextVar[str | None] = ContextVar("desk_review", default=None)
+reviewed_session: ContextVar[tuple[str, ...] | None] = ContextVar("desk_session", default=None)
+reviewed_position: ContextVar[str | None] = ContextVar("desk_position", default=None)
+
+
+def verify_review_target(*, live: bool) -> None:
+    expected = reviewed_account.get()
+    if expected is not None and expected != (trading_domain.current_account_scope() if live else "paper"):
+        raise HTTPException(status_code=409, detail="The account changed. Refresh and review the action again.")
 
 
 def _iso_now() -> str:
@@ -78,6 +94,33 @@ def _session_is_deployed(session: dict) -> bool:
 def _resolve_session(session_id: str) -> dict:
     """Resolve a compat session (paper or deployed/live), or raise 404."""
     return paper_domain.get_paper_session(session_id)
+
+
+def session_identity(session: dict) -> tuple[str, ...]:
+    return tuple(str(session.get(key) or "") for key in ("id", "strategy_id", "symbol", "compat_kind", "timeframe"))
+
+
+def _resolve_action_session(session_id: str) -> dict:
+    """Historical links may resolve by strategy for reads. A stamped write must match exactly."""
+    session = _resolve_session(session_id)
+    expected = reviewed_session.get()
+    stamped = session_id.startswith(paper_domain._COMPAT_SESSION_PREFIX) and session_id.count(":") >= 3
+    if (stamped and session_id != session.get("id")) or (expected is not None and session_identity(session) != expected):
+        raise HTTPException(status_code=409, detail="The strategy was replaced. Refresh and review the action again.")
+    return session
+
+
+def _recheck_open_target(session_id: str, strategy_id: str, asset: str, *, live: bool, flipping: bool = False) -> None:
+    """Re-read the desk after pricing and risk checks, before changing exposure."""
+    if reviewed_account.get() is None:
+        return
+    session = _resolve_action_session(session_id)
+    symbol = str(session.get("symbol") or "").strip().upper()
+    current_asset = trading_domain._normalize_asset_key(symbol) or symbol.split("/", 1)[0]
+    if (session.get("strategy_id") != strategy_id or _session_is_live(session) != live
+            or (not flipping and (current_asset != asset or _session_open_position(session) is not None))):
+        raise HTTPException(status_code=409, detail="The strategy or position changed. Refresh and review the action again.")
+    verify_review_target(live=live)
 
 
 def _trade_is_live(trade: dict) -> bool:
@@ -115,14 +158,30 @@ def _load_open_trade_row(trade_id: str) -> dict | None:
     return dict(row) if row else None
 
 
+def _check_position_review(trade: dict | None) -> None:
+    expected = reviewed_position.get()
+    if expected is not None and (not trade or paper_domain.position_review(trade) != expected):
+        raise HTTPException(status_code=409, detail="The position changed. Refresh and review the action again.")
+
+
+def _recheck_before_action(trade: dict) -> None:
+    """Slow pricing, risk and routing calls can outlive a desk confirmation."""
+    if reviewed_position.get() is not None:
+        _check_position_review(_load_open_trade_row(str(trade["id"])))
+    if reviewed_account.get() is not None:
+        verify_review_target(live=_trade_is_live(trade))
+
+
 def _resolve_open_trade(session_id: str) -> tuple[dict, dict]:
     """Return ``(session, open_trade_row)`` or raise 400 if the session is flat."""
-    session = _resolve_session(session_id)
+    session = _resolve_action_session(session_id)
     position = _session_open_position(session)
     trade_id = str((position or {}).get("id") or "").strip()
     trade = _load_open_trade_row(trade_id) if trade_id else None
+    _check_position_review(trade)
     if trade is None:
         raise HTTPException(status_code=400, detail="No open position for this session.")
+    verify_review_target(live=_trade_is_live(trade))
     leg_symbol = str((position or {}).get("symbol") or "").strip()
     if leg_symbol and leg_symbol != str(session.get("symbol") or "").strip():
         # Another coin of a multi-coin container (forven.multi_coin): every manual
@@ -206,7 +265,7 @@ def _refresh(session_id: str) -> dict:
 def _update_open_trade_signal_data(
     trade_id: str, updates: dict, removals: tuple[str, ...] = ()
 ) -> dict:
-    with get_db() as conn:
+    with get_db_immediate() as conn:
         row = conn.execute(
             "SELECT signal_data FROM trades WHERE id = ? AND status = 'OPEN'",
             (trade_id,),
@@ -326,10 +385,12 @@ def close_paper_position(session_id: str, reason: str | None = None) -> dict:
     session, trade = _resolve_open_trade(session_id)
     note = (str(reason).strip() or None) if reason else None
     if _trade_is_live(trade):
-        _live_close_trade(trade, close_reason="manual_close", note=note)
+        pending = _live_close_trade(trade, close_reason="manual_close", note=note)
+        return {**_refresh(session_id), **(pending or {})}
     else:
         mid = _fresh_manual_mark(session, trade)
         pnl_override, cost_signal_data = _manual_paper_close_pnl_override(trade, mid)
+        _recheck_before_action(trade)
         closed = close_trade_record(
             str(trade["id"]),
             signal_exit_price=mid,
@@ -351,12 +412,36 @@ def close_paper_position(session_id: str, reason: str | None = None) -> dict:
     return _refresh(session_id)
 
 
-def _live_close_trade(trade: dict, *, close_reason: str, note: str | None = None) -> None:
+def _pending_close_status(trade_id: str) -> dict:
+    return {"pending_close_reconcile": True, "warning": paper_domain.close_reconciliation_warning(trade_id)}
+
+
+def _check_exit_pending(trade: dict) -> None:
+    # An unknown exit can still fill after the original request completed.
+    # Pending *entry* alone must never prevent a protective reduce-only close.
+    if trading_domain._trade_pending_close_reconcile(trade):
+        raise HTTPException(
+            status_code=409,
+            detail="An exit is already pending. Verify the position and orders at the venue and wait for reconciliation.",
+        )
+
+
+def _uncertain_close(trade_id: str, reason: str, size: float) -> HTTPException:
+    warning = paper_domain.close_reconciliation_warning(trade_id)
+    mark_trade_pending_close_reconcile(
+        trade_id, close_reason=reason, close_price_source="manual_live_close_requested",
+        extra_signal_data={"close_execution_outcome": "unknown", "close_requested_size": size},
+    )
+    return HTTPException(status_code=502, detail=warning)
+
+
+def _live_close_trade(trade: dict, *, close_reason: str, note: str | None = None) -> dict | None:
     """Close a live position with a reduce-only market order, then persist + release."""
+    _check_exit_pending(trade)
     asset = str(trade.get("asset") or "").strip().upper()
     direction = _normalize_trade_direction(trade.get("direction"))
     size = abs(_coerce_optional_float(trade.get("size")) or 0.0)
-    if not asset or size <= 0:
+    if not asset or not math.isfinite(size) or size <= 0:
         raise HTTPException(status_code=400, detail="Trade is missing asset/size.")
     close_side = "sell" if direction == "long" else "buy"
     testnet = _live_testnet()
@@ -365,6 +450,7 @@ def _live_close_trade(trade: dict, *, close_reason: str, note: str | None = None
     from forven import live_netting
     from forven.exchange.hyperliquid import close_position
 
+    _recheck_before_action(trade)
     try:
         if live_netting.active_for(vault):
             # NETTING-1: the coin's position is shared; the engine sends the order
@@ -375,9 +461,11 @@ def _live_close_trade(trade: dict, *, close_reason: str, note: str | None = None
         else:
             result = close_position(asset, size, close_side, testnet=testnet, vault_address=vault)
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"Exchange close failed: {exc}") from exc
-    if isinstance(result, dict) and result.get("error"):
-        raise HTTPException(status_code=502, detail=str(result["error"]))
+        raise _uncertain_close(str(trade["id"]), close_reason, size) from exc
+    if not isinstance(result, dict):
+        result = {}
+    if result.get("error"):
+        raise _uncertain_close(str(trade["id"]), close_reason, size)
 
     order_id = result.get("order_id") or result.get("oid")
     receipt = parse_close_receipt(result, size)
@@ -404,11 +492,6 @@ def _live_close_trade(trade: dict, *, close_reason: str, note: str | None = None
         return
 
     if receipt.outcome == "partial":
-        with get_db() as conn:
-            conn.execute(
-                "UPDATE trades SET size = ? WHERE id = ? AND status = 'OPEN'",
-                (round(receipt.residual_size, 8), str(trade["id"])),
-            )
         extra.update(
             {
                 "partial_close": True,
@@ -438,14 +521,29 @@ def _live_close_trade(trade: dict, *, close_reason: str, note: str | None = None
     )
     if not pending or not pending.get("updated"):
         raise HTTPException(status_code=502, detail="Failed to mark live close pending reconciliation.")
+    if receipt.outcome == "partial" and receipt.filled_size and fill is not None:
+        _record_manual_reduction(trade, size, receipt.filled_size, fill)
+    return _pending_close_status(str(trade["id"]))
 
 
 # --------------------------------------------------------------------------- #
 # Partial close
 # --------------------------------------------------------------------------- #
-def _resolve_close_qty(qty, pct, size: float) -> float:
-    parsed_qty = _coerce_optional_float(qty)
-    parsed_pct = _coerce_optional_float(pct)
+def _manual_number(value: object, field: str, *, maximum: float | None = None) -> float | None:
+    """Only an explicit null represents an omitted amount or a cleared level."""
+    if value is None:
+        return None
+    parsed = _coerce_optional_float(value)
+    if isinstance(value, bool) or parsed is None or not math.isfinite(parsed) or parsed <= 0:
+        raise HTTPException(status_code=400, detail=f"{field} must be a positive, finite number.")
+    if maximum is not None and parsed > maximum:
+        raise HTTPException(status_code=400, detail=f"{field} must be at most {maximum:g}.")
+    return parsed
+
+
+def _resolve_close_qty(qty: object, pct: object, size: float) -> float:
+    parsed_qty = _manual_number(qty, "Quantity")
+    parsed_pct = _manual_number(pct, "Percentage", maximum=100)
     if parsed_qty is not None and parsed_qty > 0:
         return min(parsed_qty, size)
     if parsed_pct is not None and parsed_pct > 0:
@@ -457,7 +555,7 @@ def partial_close_paper_position(session_id: str, qty=None, pct=None) -> dict:
     """Close part of the open position; the residual stays OPEN and strategy-managed."""
     session, trade = _resolve_open_trade(session_id)
     size = abs(_coerce_optional_float(trade.get("size")) or 0.0)
-    if size <= 0:
+    if not math.isfinite(size) or size <= 0:
         raise HTTPException(status_code=400, detail="Position has no size to close.")
     # A kernel-managed position is modeled by the execution kernel at its FULL original
     # size; the reconciler has no knowledge of a manual partial, so it would later
@@ -481,11 +579,26 @@ def partial_close_paper_position(session_id: str, qty=None, pct=None) -> dict:
     if _trade_is_live(trade):
         live_fill = _live_reduce(trade, close_qty)
         if live_fill is None:
-            return _refresh(session_id)
+            return {**_refresh(session_id), **_pending_close_status(str(trade["id"]))}
         fill, booked_close_qty = live_fill
     else:
         fill = _fresh_manual_mark(session, trade)
+        _recheck_before_action(trade)
 
+    _record_manual_reduction(trade, close_qty, booked_close_qty, fill)
+    result = {**_refresh(session_id), "requested_close_size": close_qty, "closed_size": booked_close_qty}
+    if booked_close_qty < close_qty:
+        warning = (
+            f"Only {booked_close_qty:g} of {close_qty:g} requested units closed. "
+            "Verify the remaining position at the venue before trading again."
+        )
+        result["warning"] = " ".join(part for part in (warning, result.get("warning")) if part)
+    return result
+
+
+def _record_manual_reduction(trade: dict, close_qty: float, booked_close_qty: float, fill: float) -> None:
+    """Book the confirmed slice and shrink its parent together, retaining pending state."""
+    size = abs(float(trade["size"]))
     entry = (
         _coerce_optional_float(trade.get("fill_entry_price"))
         or _coerce_optional_float(trade.get("entry_price"))
@@ -509,15 +622,25 @@ def partial_close_paper_position(session_id: str, qty=None, pct=None) -> dict:
         "manually_closed_at": closed_at,
     }
 
-    with get_db() as conn:
+    with get_db_immediate() as conn:
+        parent = conn.execute(
+            "SELECT size, signal_data FROM trades WHERE id=? AND status='OPEN'", (parent_id,),
+        ).fetchone()
+        if not parent or parent["size"] != trade.get("size"):
+            raise HTTPException(
+                status_code=409, detail="The position changed during the close. Check reconciliation before retrying.",
+            )
         child_id = next_container_id(conn, "E")
+        # Exchange-adopted trade IDs can be ahead of the local counter.
+        while conn.execute("SELECT 1 FROM trades WHERE id=?", (child_id,)).fetchone():
+            child_id = next_container_id(conn, "E")
         conn.execute(
             """INSERT INTO trades
             (id, strategy, strategy_id, asset, symbol, direction, entry_price,
              signal_entry_price, exit_price, signal_exit_price, size, risk_pct, leverage,
              pnl, pnl_pct, pnl_usd, status, execution_type, source, signal_data,
-             opened_at, closed_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CLOSED', ?, 'manual', ?, ?, ?)""",
+             opened_at, closed_at, fill_entry_price, fill_exit_price, book)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CLOSED', ?, 'manual', ?, ?, ?, ?, ?, ?)""",
             (
                 child_id,
                 trade.get("strategy"),
@@ -539,6 +662,9 @@ def partial_close_paper_position(session_id: str, qty=None, pct=None) -> dict:
                 json.dumps(child_signal_data),
                 trade.get("opened_at"),
                 closed_at,
+                trade.get("fill_entry_price"),
+                fill,
+                trade.get("book"),
             ),
         )
 
@@ -548,7 +674,7 @@ def partial_close_paper_position(session_id: str, qty=None, pct=None) -> dict:
         # Pause for that) — the strategy keeps managing what's left. A live position's
         # resting reduce-only stop is sized at-or-above the residual, so it still
         # protects the smaller position (reduce-only can't exceed it).
-        parent_sd = parse_trade_signal_data(trade.get("signal_data"))
+        parent_sd = parse_trade_signal_data(parent["signal_data"])
         audit = parent_sd.get("partial_closes")
         audit = list(audit) if isinstance(audit, list) else []
         audit.append(
@@ -567,8 +693,6 @@ def partial_close_paper_position(session_id: str, qty=None, pct=None) -> dict:
             (residual_size, json.dumps(parent_sd), parent_id),
         )
 
-    return _refresh(session_id)
-
 
 def _live_reduce(trade: dict, close_qty: float) -> tuple[float, float] | None:
     """Reduce a live position and return confirmed ``(price, filled_size)``.
@@ -576,6 +700,7 @@ def _live_reduce(trade: dict, close_qty: float) -> tuple[float, float] | None:
     Ambiguous and unfilled responses are left for reconciliation so an operator
     retry cannot double-book an exchange outcome that was never confirmed.
     """
+    _check_exit_pending(trade)
     asset = str(trade.get("asset") or "").strip().upper()
     direction = _normalize_trade_direction(trade.get("direction"))
     close_side = "sell" if direction == "long" else "buy"
@@ -584,15 +709,18 @@ def _live_reduce(trade: dict, close_qty: float) -> tuple[float, float] | None:
     from forven import live_netting
     from forven.exchange.hyperliquid import close_position
 
+    _recheck_before_action(trade)
     try:
         if live_netting.active_for(vault):
             result = live_netting.close_position(asset, close_qty, close_side, testnet=testnet)  # NETTING-1
         else:
             result = close_position(asset, close_qty, close_side, testnet=testnet, vault_address=vault)
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"Exchange partial close failed: {exc}") from exc
-    if isinstance(result, dict) and result.get("error"):
-        raise HTTPException(status_code=502, detail=str(result["error"]))
+        raise _uncertain_close(str(trade["id"]), "manual_partial_close", close_qty) from exc
+    if not isinstance(result, dict):
+        result = {}
+    if result.get("error"):
+        raise _uncertain_close(str(trade["id"]), "manual_partial_close", close_qty)
     receipt = parse_close_receipt(result, close_qty)
     if receipt.outcome in {"unknown", "unfilled"} or receipt.fill_price is None or not receipt.filled_size:
         mark_trade_pending_close_reconcile(
@@ -617,18 +745,20 @@ def _live_reduce(trade: dict, close_qty: float) -> tuple[float, float] | None:
 def open_manual_position(
     session_id: str,
     direction: str,
-    size=None,
-    risk_pct=None,
+    size: float | None = None,
+    risk_pct: float | None = None,
     leverage: float = 1.0,
-    stop_loss_price=None,
-    take_profit_price=None,
+    stop_loss_price: float | None = None,
+    take_profit_price: float | None = None,
     idempotency_key: str | None = None,
 ) -> dict:
     """Open a brand-new position by hand (paper: local; live: real market order)."""
-    session = _resolve_session(session_id)
+    session = _resolve_action_session(session_id)
     if _session_open_position(session) is not None:
         raise HTTPException(status_code=409, detail="A position is already open for this session.")
 
+    if str(direction).strip().lower() not in {"long", "short", "buy", "sell", "b", "s"}:
+        raise HTTPException(status_code=400, detail="Choose a long or short position.")
     norm_dir = _normalize_trade_direction(direction)
     strategy_id = str(session.get("strategy_id") or "").strip()
     if not strategy_id:
@@ -636,25 +766,26 @@ def open_manual_position(
     symbol = str(session.get("symbol") or "").strip().upper()
     asset = trading_domain._normalize_asset_key(symbol) or symbol.split("/", 1)[0]
 
+    size = _manual_number(size, "Size")
+    risk_pct = _manual_number(risk_pct, "Risk percentage", maximum=100)
+    lev = _manual_number(leverage, "Leverage", maximum=50) or 1.0
+    sl = _manual_number(stop_loss_price, "Stop loss")
+    tp = _manual_number(take_profit_price, "Take profit")
     mid = _fresh_manual_mark(session)
-    lev = _coerce_optional_float(leverage) or 1.0
-    if lev <= 0:
-        lev = 1.0
-    sl = _coerce_optional_float(stop_loss_price)
-    tp = _coerce_optional_float(take_profit_price)
     if sl is not None and sl > 0:
         _validate_protective_level("stop_loss", sl, mid, norm_dir)
     if tp is not None and tp > 0:
         _validate_protective_level("take_profit", tp, mid, norm_dir)
 
+    verify_review_target(live=_session_is_live(session))
     if _session_is_live(session):
-        _live_open(
-            session_id, strategy_id, asset, norm_dir,
+        pending = _live_open(
+            session_id, strategy_id, asset, norm_dir, reference_price=mid,
             size=size, risk_pct=risk_pct, leverage=lev,
             stop_loss_price=sl, take_profit_price=tp,
             idempotency_key=idempotency_key,
         )
-        return _refresh(session_id)
+        return {**_refresh(session_id), **(pending or {})}
 
     # ── Paper open ──
     resolved_size = _coerce_optional_float(size)
@@ -680,8 +811,8 @@ def open_manual_position(
             "leverage": lev, "stop_distance_pct": (round(float(stop_dist_pct), 8) if stop_dist_pct else None),
             "risk_pct": resolved_risk_pct, "mirror_sized": True,
         }
-    if resolved_size is None or resolved_size <= 0:
-        raise HTTPException(status_code=400, detail="Computed position size is zero.")
+    if resolved_size is None or not math.isfinite(resolved_size) or resolved_size <= 0:
+        raise HTTPException(status_code=400, detail="Position size must be finite and positive.")
 
     signal_data: dict = {"source": "manual", "opened_manually_at": _iso_now()}
     if sl is not None and sl > 0:
@@ -693,6 +824,7 @@ def open_manual_position(
     if sizing_meta:
         signal_data["manual_sizing"] = sizing_meta
 
+    _recheck_open_target(session_id, strategy_id, asset, live=False)
     trade_id = _open_trade_db_safe(
         strategy_id=strategy_id, asset=asset, direction=norm_dir, entry=mid,
         size=float(resolved_size), risk_pct=float((resolved_risk_pct or 0.0) / 100.0),
@@ -755,11 +887,12 @@ def _assert_live_open_bounds(
 
 
 def _live_open(
-    session_id, strategy_id, asset, direction, *, size, risk_pct, leverage,
-    stop_loss_price, take_profit_price, idempotency_key=None,
-    exclude_trade_ids=None,
-) -> None:
-    """Open a real Hyperliquid position (gated), persist it, and register the slot."""
+    session_id: str, strategy_id: str, asset: str, direction: str, *, size: float | None,
+    risk_pct: float | None, leverage: float, stop_loss_price: float | None,
+    take_profit_price: float | None, reference_price: float, idempotency_key: str | None = None,
+    exclude_trade_ids: set[str] | None = None,
+) -> dict | None:
+    """Reserve a manual live order and its risk before submitting to the routed account."""
     risk_fraction = None
     parsed_risk = _coerce_optional_float(risk_pct)
     if parsed_risk is not None and parsed_risk > 0:
@@ -788,8 +921,12 @@ def _live_open(
     # market_order with stop_loss_price=None. (Checked after the risk gate so the
     # kill-switch / long-only / halt blocks still take precedence.)
     _parsed_stop = _coerce_optional_float(stop_loss_price)
-    if _parsed_stop is None or _parsed_stop <= 0:
+    if _parsed_stop is None or not math.isfinite(_parsed_stop) or _parsed_stop <= 0:
         raise HTTPException(status_code=400, detail="A live position requires a protective stop_loss_price.")
+    allocation = _coerce_optional_float(allocated_risk)
+    if (isinstance(allocated_risk, bool) or allocation is None
+            or not math.isfinite(allocation) or allocation <= 0):
+        raise HTTPException(status_code=409, detail="No risk budget is available for this position.")
 
     testnet = _live_testnet()
     from forven.exchange.hyperliquid import get_account_value, market_order, set_leverage
@@ -798,20 +935,27 @@ def _live_open(
     if resolved_size is None or resolved_size <= 0:
         if risk_fraction is None:
             raise HTTPException(status_code=400, detail="Provide size>0 or risk_pct in (0,100].")
+        # can_open can reduce the requested risk. A zero allocation cannot
+        # authorize a fallback to the larger value entered on the ticket.
         try:
-            equity = float(get_account_value(testnet=testnet) or 0.0)
-        except Exception as exc:  # noqa: BLE001
-            raise HTTPException(status_code=502, detail=f"Could not read live equity for sizing: {exc}") from exc
-        if equity <= 0:
-            raise HTTPException(status_code=502, detail="Live account equity is zero; cannot size by risk %.")
-        mid = _fresh_manual_mark(_resolve_session(session_id))
+            account = get_account_value(testnet=testnet, require_connection=True, account_address=vault)
+        except Exception:
+            raise HTTPException(status_code=502, detail="Unable to verify the selected wallet balance.") from None
+        raw = account.get("accountValue") if isinstance(account, dict) else None
+        equity = _coerce_optional_float(raw)
+        if (isinstance(raw, bool) or equity is None or not math.isfinite(equity) or equity <= 0
+                or account.get("source") != "exchange" or account.get("degraded", False) is not False):
+            raise HTTPException(status_code=502, detail="Percentage sizing needs a current, positive wallet balance.")
+        verify_review_target(live=True)
+        risk_fraction = min(allocation, risk_fraction)
+        reference_price = _fresh_manual_mark(_resolve_session(session_id))
         resolved_size, _ = risk_mod.calculate_position_size(
-            asset=asset, direction=direction, entry_price=mid,
+            asset=asset, direction=direction, entry_price=reference_price,
             stop_loss_price=stop_loss_price, account_equity=equity,
-            risk_pct=allocated_risk or risk_fraction, leverage=leverage,
+            risk_pct=risk_fraction, leverage=leverage,
         )
-    if resolved_size is None or resolved_size <= 0:
-        raise HTTPException(status_code=400, detail="Computed position size is zero.")
+    if resolved_size is None or not math.isfinite(resolved_size) or resolved_size <= 0:
+        raise HTTPException(status_code=400, detail="Position size must be finite and positive.")
 
     # H8 (RISK-3): re-assert the trading halt at EXECUTION time. can_open checked it
     # above, but the kill-switch / daily-loss halt may have fired in the window
@@ -834,14 +978,20 @@ def _live_open(
     from forven.sim.clock import is_sim_active as _is_sim_active
 
     if not testnet and not _is_sim_active():
+        reference_price = _fresh_manual_mark(_resolve_session(session_id))
         _assert_live_open_bounds(
             strategy_id, asset, direction,
-            size=float(resolved_size),
-            ref_price=_fresh_manual_mark(_resolve_session(session_id)),
+            size=float(resolved_size), ref_price=reference_price,
             stop_price=float(_parsed_stop), book=book, testnet=testnet,
             exclude_trade_ids=exclude_trade_ids, leverage=leverage,
         )
 
+    if not math.isfinite(reference_price) or reference_price <= 0:
+        raise HTTPException(status_code=409, detail="Check the current market price before opening a live position.")
+    _validate_protective_level("stop_loss", _parsed_stop, reference_price, direction)
+    if take_profit_price is not None:
+        _validate_protective_level("take_profit", take_profit_price, reference_price, direction)
+    _recheck_open_target(session_id, strategy_id, asset, live=True, flipping=bool(exclude_trade_ids))
     try:
         leverage_result = set_leverage(
             asset, float(leverage), testnet=testnet, vault_address=vault
@@ -861,6 +1011,50 @@ def _live_open(
     from forven import live_netting
 
     netted = live_netting.active_for(vault)
+    _recheck_open_target(session_id, strategy_id, asset, live=True, flipping=bool(exclude_trade_ids))
+    from forven.scanner import (
+        _fail_unfilled_open_trade, _pause_after_live_fill_persistence_failure, _persist_live_entry_fill,
+    )
+
+    signal = {
+        "source": "manual", "opened_manually_at": _iso_now(),
+        "entry_finalization_state": "order_pending", "requested_size": float(resolved_size),
+        "stop_loss_price": _parsed_stop, "stop_loss_source": "manual",
+        "exchange_stop_requested": not netted,
+    }
+    if normalized_idempotency_key:
+        signal["manual_open_idempotency_key"] = normalized_idempotency_key
+    if netted:
+        signal["netting"] = True
+    if take_profit_price is not None:
+        signal.update(take_profit_price=take_profit_price, take_profit_source="manual")
+    reserved_risk = min(allocation, risk_fraction) if risk_fraction else allocation
+    trade_id = _open_trade_db_safe(
+        strategy_id=strategy_id, asset=asset, direction=direction, entry=reference_price,
+        size=float(resolved_size), risk_pct=reserved_risk,
+        leverage=leverage, signal_data=signal, execution_type="live", book=book,
+    )
+    try:
+        risk_mod.register(
+            trade_id, asset, direction, strategy_id, reserved_risk,
+            reference_price, execution_type="live", book=book,
+        )
+        # An operator can halt trading or switch the account while the local
+        # reservation is being written. Recheck before the first order attempt.
+        verify_review_target(live=True)
+        if reviewed_session.get() is not None:
+            _resolve_action_session(session_id)
+        allowed, reason = risk_mod.is_trading_allowed()
+        if not allowed:
+            raise HTTPException(status_code=409, detail=f"Trading halted — {reason}")
+    except Exception as exc:
+        reason = "Live risk registration failed. Check Diagnostics before retrying."
+        _fail_unfilled_open_trade(trade_id, str(exc.detail) if isinstance(exc, HTTPException) else reason)
+        if isinstance(exc, HTTPException):
+            raise
+        raise HTTPException(status_code=502, detail=reason) from exc
+
+    warning = f"Entry {trade_id} is unconfirmed. Wait for reconciliation before retrying."
     try:
         if netted:
             result = live_netting.market_order(
@@ -882,121 +1076,81 @@ def _live_open(
                     else None
                 ),
             )
-    except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"Exchange open failed: {exc}") from exc
-    if isinstance(result, dict) and result.get("error"):
-        raise HTTPException(status_code=502, detail=str(result["error"]))
+    except Exception as exc:
+        result = exc
+    refusal = definitive_open_refusal(result)
+    if refusal:
+        _fail_unfilled_open_trade(trade_id, refusal)
+        raise HTTPException(status_code=502, detail=refusal)
+    if not isinstance(result, dict) or result.get("error"):
+        confirm_live_entry(trade_id, error=warning)
+        raise HTTPException(status_code=502, detail=warning)
 
-    fill_unknown = bool(result.get("fill_price_unknown"))
-    reported_entry = _coerce_optional_float(result.get("entry_price"))
-    fill = (
-        _fresh_manual_mark(_resolve_session(session_id))
-        if fill_unknown
-        else reported_entry or _fresh_manual_mark(_resolve_session(session_id))
-    )
-    filled_size = _coerce_optional_float(result.get("filled_size")) or float(resolved_size)
+    receipt = parse_open_receipt(result, float(resolved_size), netting=netted)
     entry_oid = result.get("entry_order_id") or result.get("order_id")
     stop_oid = result.get("stop_order_id")
     tp_oid = result.get("take_profit_order_id")
-
-    signal_data: dict = {
-        "source": "manual",
-        "opened_manually_at": _iso_now(),
-        "entry_exchange_order_id": str(entry_oid) if entry_oid is not None else None,
-        "exchange_order_id": str(entry_oid) if entry_oid is not None else None,
-    }
-    if fill_unknown:
-        signal_data.update(
-            {
-                "pending_open_reconcile": True,
-                "pending_open_reconcile_at": _iso_now(),
-                "entry_finalization_state": "reconcile_required",
-                "open_fill_unconfirmed_price": reported_entry,
-                "requested_size": float(resolved_size),
-            }
-        )
-    if normalized_idempotency_key:
-        signal_data["manual_open_idempotency_key"] = normalized_idempotency_key
-    if netted:
-        signal_data["netting"] = True
-    if stop_loss_price:
-        signal_data["stop_loss_price"] = float(stop_loss_price)
-        signal_data["stop_loss_source"] = "manual"
-        signal_data["exchange_stop_requested"] = not netted
-        if stop_oid is not None:
-            signal_data["exchange_stop_order_id"] = str(stop_oid)
-    if take_profit_price:
-        signal_data["take_profit_price"] = float(take_profit_price)
-        signal_data["take_profit_source"] = "manual"
-        if tp_oid is not None:
-            signal_data["exchange_take_profit_order_id"] = str(tp_oid)
-
+    updates = {}
+    if entry_oid is not None:
+        updates.update(entry_exchange_order_id=str(entry_oid), exchange_order_id=str(entry_oid))
+    if stop_oid is not None:
+        updates["exchange_stop_order_id"] = str(stop_oid)
+    if tp_oid is not None:
+        updates["exchange_take_profit_order_id"] = str(tp_oid)
+    if netted and result.get("netting_fill_price_estimated"):
+        updates["netting_fill_price_estimated"] = True
+    if receipt is None:
+        estimate = _coerce_optional_float(result.get("entry_price"))
+        if estimate is not None and math.isfinite(estimate):
+            updates["open_fill_unconfirmed_price"] = estimate
     try:
-        trade_id = _open_trade_db_safe(
-            strategy_id=strategy_id, asset=asset, direction=direction, entry=fill,
-            size=float(filled_size), risk_pct=float(risk_fraction or 0.0),
-            leverage=leverage, signal_data=signal_data, execution_type="live", book=book,
-        )
-    except HTTPException as exc:
-        _recover_unpersisted_manual_entry(
-            asset=asset,
-            direction=direction,
-            size=float(filled_size),
-            stop_loss_price=float(_parsed_stop),
-            entry_oid=entry_oid,
-            stop_oid=stop_oid,
-            testnet=testnet,
-            vault=vault,
-            reason=str(exc.detail),
-        )
-        raise
+        if updates:
+            _update_open_trade_signal_data(trade_id=trade_id, updates=updates)
+    except Exception as exc:
+        if receipt and not netted:
+            _recover_unpersisted_manual_entry(
+                asset=asset, direction=direction, size=receipt[1], stop_loss_price=_parsed_stop,
+                entry_oid=entry_oid, stop_oid=stop_oid, testnet=testnet, vault=vault, reason=str(exc),
+            )
+        else:
+            _pause_after_live_fill_persistence_failure(
+                trade_id=trade_id, asset=asset, direction=direction, error="manual receipt could not be saved",
+            )
+        if isinstance(exc, HTTPException):
+            raise
+        raise HTTPException(status_code=502, detail=warning) from exc
 
-    if not fill_unknown:
-        from forven.scanner import _pause_after_live_fill_persistence_failure, _persist_live_entry_fill
-
+    if receipt:
+        fill, filled_size = receipt
         if not _persist_live_entry_fill(
-            trade_id=trade_id,
-            fill_price=fill,
-            signal_price=fill,
+            trade_id=trade_id, fill_price=fill, signal_price=reference_price,
             exchange_order_id=str(entry_oid) if entry_oid is not None else None,
-            filled_size=filled_size,
-            mark_price=None,
+            filled_size=filled_size, mark_price=result.get("mid"),
         ):
             _pause_after_live_fill_persistence_failure(
-                trade_id=trade_id,
-                asset=asset,
-                direction=direction,
+                trade_id=trade_id, asset=asset, direction=direction,
                 error="manual live entry fill metadata could not be committed",
             )
-    try:
-        risk_mod.register(
-            trade_id, asset, direction, strategy_id, float(risk_fraction or 0.0),
-            float(fill), execution_type="live", book=book,
-        )
-    except Exception as exc:  # noqa: BLE001
-        from forven.scanner import _pause_after_live_fill_persistence_failure
+            _update_open_trade_signal_data(trade_id, {"fill_persistence_failed": True})
 
-        _pause_after_live_fill_persistence_failure(
-            trade_id=trade_id,
-            asset=asset,
-            direction=direction,
-            error=f"manual live risk registration failed: {exc}",
-        )
-    # #4: a protective leg the exchange REJECTED on the bracket entry (entry filled, stop
-    # bounced) must not be recorded as a normally-protected position. Re-arm it immediately
-    # (and alert if the stop still can't be armed) — mirroring the scanner's open path.
-    from forven.sim.clock import is_sim_active
-
-    _failed_legs = result.get("protective_leg_failed") or []
-    if _failed_legs and not is_sim_active():
+    confirmed = confirm_live_entry(trade_id)
+    failed_legs = result.get("protective_leg_failed") or []
+    if receipt and failed_legs and not netted and not _is_sim_active():
         _arm_failed_protective_legs(
-            trade_id, asset, direction, float(filled_size), _failed_legs,
+            trade_id, asset, direction, receipt[1], failed_legs,
             stop_loss_price=stop_loss_price, take_profit_price=take_profit_price,
             testnet=testnet, vault=vault,
         )
+        state = parse_trade_signal_data((_load_open_trade_row(trade_id) or {}).get("signal_data"))
+        if state.get("protective_stop_unarmed"):
+            warning = f"Entry {trade_id} has no confirmed stop. Check the venue now and wait for reconciliation."
+            confirmed = None
     if netted:
         live_netting.after_fill(asset, testnet=testnet)
-    log.info("Manual LIVE open %s %s %s size=%s @ %s", trade_id, direction, asset, filled_size, fill)
+    if confirmed is None:
+        return {"pending_open_reconcile": True, "warning": warning}
+    log.info("Manual LIVE open %s %s %s size=%s @ %s", trade_id, direction, asset, confirmed[1], confirmed[0])
+    return None
 
 
 def _recover_unpersisted_manual_entry(
@@ -1039,7 +1193,7 @@ def _recover_unpersisted_manual_entry(
         log.critical("Could not pause after unpersisted manual entry", exc_info=True)
 
     log.critical(
-        "Manual live entry %s %s may have filled but local trade creation failed; "
+        "Manual live entry %s %s may have filled but local entry metadata could not be saved; "
         "new opens paused. %s. reason=%s",
         asset,
         direction,
@@ -1055,7 +1209,7 @@ def _recover_unpersisted_manual_entry(
             source="manual",
             title=f"Manual live entry requires recovery ({asset})",
             summary=(
-                f"{asset} {direction} may have filled but no local trade row was created; "
+                f"{asset} {direction} may have filled but the local entry record is incomplete; "
                 "new opens were paused."
             ),
             body=f"entry_order={entry_oid}; {stop_detail}; reason={reason}",
@@ -1115,7 +1269,7 @@ _PROTECTIVE_FIELDS = {
 
 def _adjust_protective(session_id: str, session: dict, trade: dict, kind: str, price) -> dict:
     price_key, source_key, ts_key, oid_key = _PROTECTIVE_FIELDS[kind]
-    parsed = _coerce_optional_float(price)
+    parsed = _manual_number(price, kind.replace("_", " ").capitalize())
     trade_id = str(trade["id"])
     direction = _normalize_trade_direction(trade.get("direction"))
     live = _trade_is_live(trade)
@@ -1126,6 +1280,7 @@ def _adjust_protective(session_id: str, session: dict, trade: dict, kind: str, p
         live = False
     existing_oid = sd.get(oid_key)
     vault = _live_vault_for_trade(trade) if live else None
+    _recheck_before_action(trade)
 
     if parsed is None:
         # Clear the level (and cancel the resting exchange order, if live).
@@ -1139,8 +1294,6 @@ def _adjust_protective(session_id: str, session: dict, trade: dict, kind: str, p
         )
         return _refresh(session_id)
 
-    if parsed <= 0:
-        raise HTTPException(status_code=400, detail=f"{kind.replace('_', ' ')} must be > 0 (or null to clear).")
     mid = _paper_mid(session, trade)
     _validate_protective_level(kind, parsed, mid, direction)
 
@@ -1267,7 +1420,7 @@ def flip_position(session_id: str) -> dict:
     direction = _normalize_trade_direction(trade.get("direction"))
     opposite = "short" if direction == "long" else "long"
     size = abs(_coerce_optional_float(trade.get("size")) or 0.0)
-    if size <= 0:
+    if not math.isfinite(size) or size <= 0:
         raise HTTPException(status_code=400, detail="Position has no size to flip.")
     leverage = _coerce_optional_float(trade.get("leverage")) or 1.0
     risk_pct = _coerce_optional_float(trade.get("risk_pct")) or 0.0
@@ -1276,17 +1429,23 @@ def flip_position(session_id: str) -> dict:
     live = _trade_is_live(trade)
 
     if live:
+        if (trading_domain._trade_pending_open_reconcile(trade)
+                or trading_domain._trade_pending_close_reconcile(trade)):
+            raise HTTPException(status_code=409, detail="Wait for reconciliation before reversing this position.")
         # Pre-flight BOTH the routing (long-only short-skip) and the open-side gate
         # BEFORE closing, so neither leaves the position flat (gates/skip block opens,
         # never closes).
         open_book, skip_reason = books_mod.resolve_open_book(opposite)
         if skip_reason:
             raise HTTPException(status_code=409, detail=f"Flip blocked: {skip_reason}")
-        allowed, _, reason = risk_mod.can_open(
+        allowed, allocation, reason = risk_mod.can_open(
             asset, opposite, strategy_id, None, execution_type="live", book=open_book
         )
         if not allowed:
             raise HTTPException(status_code=409, detail=f"Flip blocked by risk gate: {reason}")
+        budget = _coerce_optional_float(allocation)
+        if isinstance(allocation, bool) or budget is None or not math.isfinite(budget) or budget <= 0:
+            raise HTTPException(status_code=409, detail="Flip blocked. No risk budget is available for the reversal.")
         # _live_open REQUIRES a protective stop (RISK-3): a bare None stop 400s AFTER the
         # close and strands the account FLAT instead of reversing. Derive a re-anchored
         # stop/target for the REVERSED side from the strategy's execution profile at the
@@ -1299,12 +1458,18 @@ def flip_position(session_id: str) -> dict:
             _strategy_execution_controls(strategy_id), _strategy_timeframe(strategy_id),
         )
         rev_stop = _coerce_optional_float(rev_levels.get("stop_loss"))
-        if rev_stop is None or rev_stop <= 0:
+        if rev_stop is None or not math.isfinite(rev_stop) or rev_stop <= 0:
             raise HTTPException(
                 status_code=409,
                 detail="Flip blocked: could not derive a protective stop for the reversed "
                        "position; not closing (a live position must carry a stop).",
             )
+        if not math.isfinite(rev_mark) or rev_mark <= 0:
+            raise HTTPException(status_code=409, detail="Flip blocked. Verify the current market price.")
+        _validate_protective_level("stop_loss", rev_stop, rev_mark, opposite)
+        rev_target = _manual_number(rev_levels.get("take_profit"), "Reversal target")
+        if rev_target is not None:
+            _validate_protective_level("take_profit", rev_target, rev_mark, opposite)
         # ORDER-BOUND-1 (same invariant as the stop derivation above): _live_open now
         # also enforces the loss-at-stop clamp, the go-live ceiling and the portfolio
         # budget. Those run AFTER the close on this path, so a refusal there would
@@ -1319,18 +1484,21 @@ def flip_position(session_id: str) -> dict:
             book=open_book, testnet=_live_testnet(),
             exclude_trade_ids={old_id}, context="Flip blocked — ", leverage=leverage,
         )
-        _live_close_trade(trade, close_reason="manual_flip_close")
-        _live_open(
-            session_id, strategy_id, asset, opposite,
+        pending_close = _live_close_trade(trade, close_reason="manual_flip_close")
+        if pending_close:
+            return {**_refresh(session_id), **pending_close}
+        pending = _live_open(
+            session_id, strategy_id, asset, opposite, reference_price=rev_mark,
             size=size, risk_pct=None, leverage=leverage,
             stop_loss_price=rev_stop,
-            take_profit_price=_coerce_optional_float(rev_levels.get("take_profit")),
+            take_profit_price=rev_target,
             exclude_trade_ids={old_id},
         )
-        return _refresh(session_id)
+        return {**_refresh(session_id), **(pending or {})}
 
     # ── Paper flip ──
     mid = _fresh_manual_mark(session, trade)
+    _recheck_before_action(trade)
     closed = close_trade_record(
         old_id, signal_exit_price=mid, exit_price=mid,
         close_reason="manual_flip_close", close_price_source="manual_market", closed_at=_iso_now(),
@@ -1557,15 +1725,24 @@ def open_position_summary(strategy_id: str) -> dict:
     return {"has_open_position": bool(positions), "count": len(positions), "positions": positions}
 
 
-def apply_execution_profile_to_open_position(strategy_id: str, params: dict, *, actor: str = "ui") -> dict | None:
+def apply_execution_profile_to_open_position(
+    strategy_id: str, params: dict, *, actor: str = "ui", paper_only: bool = False,
+) -> dict | None:
     """Push the new execution_profile's SL/TP/trailing onto the strategy's OPEN
     position(s). Returns an impact summary, or None if nothing is open. Best-effort:
     a per-trade failure is recorded, never raised, so the param save never fails on a
-    downstream exchange hiccup."""
+    downstream exchange hiccup. A paper execution review only authorizes local
+    rows, even if a new trade appeared between saving and this follow-up."""
     from forven.scanner import _get_open_trades
     from forven.strategies import sizing as _sizing
 
     open_trades = [t for t in _get_open_trades(strategy_id) if str(t.get("status") or "").upper() == "OPEN"]
+    if paper_only:
+        open_trades = [
+            trade for trade in open_trades
+            if str(trade.get("execution_type") or "").strip().lower() in _PAPER_EXECUTION_TYPES
+            and not trade_reached_exchange(trade)
+        ]
     if not open_trades:
         return None
 

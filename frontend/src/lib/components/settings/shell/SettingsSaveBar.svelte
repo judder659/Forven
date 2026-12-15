@@ -2,39 +2,48 @@
 	import {
 		dirtyFields,
 		originalValues,
+		pendingValues,
+		savingSettings,
+		acceptSavedSection,
 		clearDirty,
 		groupDirtyByBackendSection,
 		listEmptyNumericDirtyFields,
 	} from '$lib/settings/dirty';
 	import { updateSettingsSection } from '$lib/api';
+	import { SETTINGS_MANIFEST } from '$lib/settings/manifest';
+	import { refreshSettings } from '$lib/settings/read';
 	import { addToast } from '$lib/stores/processTracker';
 	import ConfirmDialog, { type ConfirmDialogSpec } from '$lib/components/ConfirmDialog.svelte';
 	import { REAL_MONEY_PHRASE, changeSummary, realMoneyWarnings } from '$lib/settings/realMoney';
 
 	export let currentValues: Record<string, unknown>;
 
-	let saving = false;
 	let error: string | null = null;
 	let confirmSpec: ConfirmDialogSpec | null = null;
+	let reviewed: string | null = null;
 
 	$: count = $dirtyFields.size;
-	$: hidden = count === 0;
+	$: saving = $savingSettings;
+	$: hidden = count === 0 && !saving;
+
+	function changes(): Record<string, unknown> {
+		const values = { ...currentValues, ...$pendingValues };
+		return Object.fromEntries([...$dirtyFields].map((id) => [id, values[id]]));
+	}
+
+	function reviewKey(): string {
+		const snapshot = changes();
+		return JSON.stringify(Object.keys(snapshot).sort().map((id) => [id, $originalValues[id], snapshot[id]]));
+	}
 
 	async function saveAll() {
-		saving = true;
+		if ($savingSettings || !$dirtyFields.size) return;
 		error = null;
-		const savingIds = new Set($dirtyFields);
-		if (savingIds.size === 0) {
-			saving = false;
-			return;
-		}
-		const snapshot: Record<string, unknown> = {};
-		for (const id of savingIds) snapshot[id] = currentValues[id];
+		const snapshot = changes();
 		// Refuse to submit empty numeric fields — a persisted null silently
 		// poisons backend configs. Mirror of the backend's 400 on null leaves.
 		const emptyNumeric = listEmptyNumericDirtyFields(snapshot);
 		if (emptyNumeric.length > 0) {
-			saving = false;
 			error = `${emptyNumeric.map((f) => `'${f.label}'`).join(', ')} ${
 				emptyNumeric.length === 1 ? 'is' : 'are'
 			} empty — enter a number or revert`;
@@ -42,70 +51,69 @@
 		}
 		const grouped = groupDirtyByBackendSection(snapshot);
 		if (Object.keys(grouped).length === 0) {
-			saving = false;
 			error = 'No saveable fields';
 			return;
 		}
-		const sections = Object.entries(grouped);
-		// Save sections SEQUENTIALLY: every section handler read-modify-writes the
-		// same forven:settings KV blob, so concurrent PUTs are a lost-update race
-		// (a multi-section save — e.g. a throughput preset touching bot-operations
-		// AND research — would silently drop one section's values).
-		const results: PromiseSettledResult<unknown>[] = [];
-		for (const [section, payload] of sections) {
-			try {
-				results.push({ status: 'fulfilled', value: await updateSettingsSection(section, payload) });
-			} catch (reason) {
-				results.push({ status: 'rejected', reason });
-			}
-		}
-		const failed = results
-			.map((r, i) => ({ result: r, section: sections[i][0] }))
-			.filter((f) => f.result.status === 'rejected');
-		saving = false;
-		if (failed.length === 0) {
-			originalValues.update((o) => ({ ...o, ...snapshot }));
-			dirtyFields.update((set) => {
-				const next = new Set(set);
-				for (const id of savingIds) next.delete(id);
-				return next;
-			});
-			addToast('Settings saved', 'success');
-		} else {
-			// Surface the ACTUAL backend refusal, not just a count — the inline
-			// text is easy to miss and "can't save" is undebuggable without it.
-			const detail = failed
-				.map((f) => {
-					const reason = (f.result as PromiseRejectedResult).reason;
+		// Each section is its own transaction. Apply limits first and stop on
+		// the first refusal, before a later switch can expose real funds.
+		const sensitive = new Set(SETTINGS_MANIFEST.filter((entry) =>
+			entry.id in snapshot && realMoneyWarnings([entry.id], snapshot).length > 0
+		).map((entry) => entry.backendSection));
+		const sections = Object.entries(grouped).sort(([a], [b]) => Number(sensitive.has(a)) - Number(sensitive.has(b)));
+		let written = 0;
+		$savingSettings = true;
+		try {
+			for (const [section, payload] of sections) {
+				try {
+					await updateSettingsSection(section, payload);
+				} catch (reason) {
 					const message = reason instanceof Error ? reason.message : String(reason);
-					return `${f.section}: ${message}`;
-				})
-				.join(' · ');
-			error = detail;
-			addToast(`Save failed — ${detail}`, 'error', undefined, 12_000);
+					error = `${written ? 'Some settings were saved. ' : ''}Could not save ${section}. ${message} Review the remaining changes and retry.`;
+					addToast(error, 'error', undefined, 12_000);
+					return;
+				}
+				acceptSavedSection(section, snapshot);
+				written++;
+			}
+			addToast($dirtyFields.size ? 'Saved. Newer edits are still pending.' : 'Settings saved', 'success');
+		} finally {
+			$savingSettings = false;
+			if (written) refreshSettings();
 		}
 	}
 
 	// Real-money switches (live mode, testnet off, automatic go-live) never save
 	// on a bare click: the operator sees every pending change and types LIVE.
 	function requestSave() {
-		const warnings = realMoneyWarnings($dirtyFields, currentValues);
+		const snapshot = changes();
+		const warnings = realMoneyWarnings($dirtyFields, snapshot);
 		if (warnings.length === 0) {
 			void saveAll();
 			return;
 		}
+		reviewed = reviewKey();
 		confirmSpec = {
 			title: 'Save changes that affect real money?',
 			warn: warnings.join(' '),
-			rows: changeSummary($dirtyFields, $originalValues, currentValues),
+			rows: changeSummary($dirtyFields, $originalValues, snapshot),
 			cta: 'Save changes',
 			danger: true,
 			phrase: REAL_MONEY_PHRASE,
 		};
 	}
 
-	async function confirmSave() {
+	function cancelReview(): void {
 		confirmSpec = null;
+		reviewed = null;
+	}
+
+	async function confirmSave() {
+		const matches = reviewed === reviewKey();
+		cancelReview();
+		if (!matches) {
+			error = 'The draft changed. Review it and select Save all again.';
+			return;
+		}
 		await saveAll();
 	}
 
@@ -116,13 +124,13 @@
 
 {#if !hidden}
 	<div
-		class="fixed bottom-0 inset-x-0 z-40 bg-sc-panel border-t border-sc-line py-3 px-6 flex items-center justify-between"
+		class="fixed bottom-0 inset-x-0 z-40 bg-sc-panel border-t border-sc-line py-3 px-3 sm:px-6 flex flex-wrap items-center justify-between gap-2 max-h-[45dvh] overflow-auto"
 	>
 		<span class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-yellow-400"
 			>{count} unsaved change{count === 1 ? '' : 's'}</span
 		>
-		<div class="flex items-center gap-2">
-			{#if error}<span class="text-xs text-red-400">{error}</span>{/if}
+		<div class="flex min-w-0 flex-wrap items-center gap-2">
+			{#if error}<span role="alert" class="text-xs text-red-400 [overflow-wrap:anywhere]">{error}</span>{/if}
 			<button
 				type="button"
 				on:click={revertAll}
@@ -144,5 +152,5 @@
 {/if}
 
 {#if confirmSpec}
-	<ConfirmDialog spec={confirmSpec} busy={saving} on:cancel={() => (confirmSpec = null)} on:confirm={confirmSave} />
+	<ConfirmDialog spec={confirmSpec} busy={saving} on:cancel={cancelReview} on:confirm={confirmSave} />
 {/if}

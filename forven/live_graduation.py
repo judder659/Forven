@@ -17,27 +17,32 @@ closes the detection/decision half of that loop:
   bundle and a proposed arm size: graduation_base_arm_usd, capped at
   graduation_max_arm_usd.
 
-NOTHING here executes. Approving the recommendation records operator intent
-and hands off to the existing typed-GO-LIVE arming flow — this module never
-touches an exchange, a wallet, or a stage transition. Ships dark
-(live_graduation_recommender_enabled, default False), like every
-capital-adjacent engine in this codebase.
+This legacy scan is disabled by default. Approval only records agreement.
+The operator must review the current evidence and start probation separately.
+This module never executes orders, arms a wallet or changes lifecycle stages.
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import math
 from datetime import datetime, timedelta, timezone
 from statistics import mean
 from typing import Any
 
 from forven.db import get_db, kv_get, kv_set_best_effort
+from forven.trade_accounting import net_pnl_sql
+from forven.transition_evidence import PAPER_FORWARD_SQL
 
 log = logging.getLogger("forven.live_graduation")
 
 GRADUATION_APPROVAL_TYPE = "strategy_live_graduation_recommendation"
 GRADUATION_STATE_KV_KEY = "forven:live_graduation:last_scan"
+RECOMMENDATION_NEXT_STEP = (
+    "Approval records your agreement only. Open the strategy and review its current checks "
+    "before choosing Start probation with real funds."
+)
 
 _PAPER_STAGES = ("paper", "paper_trading")
 _DENIED_STATUSES = ("denied", "rejected")
@@ -79,17 +84,30 @@ def recommender_enabled(settings: dict | None = None) -> bool:
 
 
 def measured_execution_skew(
-    strategy_id: str, *, bucket: str = "paper", lookback_days: int = 30
+    strategy_id: str, *, bucket: str = "paper", lookback_days: float = 30
 ) -> dict[str, Any]:
     """Mean realized round-trip fill skew (bps) for one strategy vs its
     modeled cost budget — the execution-quality watchdog's measurement,
     computed on demand for one strategy."""
     from forven.scanner import _resolve_trade_assumptions
 
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=int(lookback_days))).isoformat()
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=lookback_days)).isoformat()
     execution_types = ("live",) if bucket == "live" else ("paper", "paper_challenger")
     placeholders = ",".join("?" * len(execution_types))
     with get_db() as conn:
+        params_row = conn.execute(
+            "SELECT params, stage_changed_at, created_at FROM strategies WHERE id = ?", (strategy_id,)
+        ).fetchone()
+        paper_filter = ""
+        args = [strategy_id, cutoff, *execution_types]
+        if bucket == "paper":
+            from forven.policy import _paper_trade_window_since
+
+            paper_filter = f"AND {PAPER_FORWARD_SQL}"
+            since = _paper_trade_window_since(params_row)
+            if since:
+                paper_filter += " AND datetime(closed_at) >= datetime(?)"
+                args.append(since)
         rows = conn.execute(
             f"""SELECT entry_slippage_bps, exit_slippage_bps
                  FROM trades
@@ -97,12 +115,11 @@ def measured_execution_skew(
                   AND status = 'CLOSED'
                   AND datetime(COALESCE(closed_at, opened_at)) >= datetime(?)
                   AND execution_type IN ({placeholders})
-                  AND (entry_slippage_bps IS NOT NULL OR exit_slippage_bps IS NOT NULL)""",
-            (strategy_id, cutoff, *execution_types),
+                  AND typeof(entry_slippage_bps) IN ('integer', 'real')
+                  AND typeof(exit_slippage_bps) IN ('integer', 'real')
+                  {paper_filter}""",
+            args,
         ).fetchall()
-        params_row = conn.execute(
-            "SELECT params FROM strategies WHERE id = ?", (strategy_id,)
-        ).fetchone()
 
     params: dict = {}
     if params_row and params_row["params"]:
@@ -112,10 +129,10 @@ def measured_execution_skew(
         except Exception:
             params = {}
 
-    round_trips = [
-        float(r["entry_slippage_bps"] or 0.0) + float(r["exit_slippage_bps"] or 0.0)
-        for r in rows
-    ]
+    # A missing leg is unknown. Treating it as a zero-cost fill would make
+    # incomplete or simulated paper orders look like measured evidence.
+    measured = (float(r["entry_slippage_bps"]) + float(r["exit_slippage_bps"]) for r in rows)
+    round_trips = [skew for skew in measured if math.isfinite(skew)]
     _, fee_bps, slip_bps = _resolve_trade_assumptions(params)
     budget_bps = 2.0 * (float(fee_bps) + float(slip_bps))
     mean_skew = mean(round_trips) if round_trips else 0.0
@@ -139,13 +156,13 @@ def check_measured_cost_gate(
     and one without enough measured fills has not proven its costs at all.
     """
     min_trades = int(_setting("graduation_min_measured_trades", settings))
-    lookback = int(_setting("graduation_skew_lookback_days", settings))
+    lookback = float(_setting("graduation_skew_lookback_days", settings))
     stats = measured_execution_skew(strategy_id, bucket="paper", lookback_days=lookback)
     if stats["trades"] < min_trades:
         return (
             False,
             f"insufficient measured fills: {stats['trades']}/{min_trades} closed paper trades "
-            f"with skew telemetry in {lookback}d — costs are unproven",
+            f"with skew telemetry in {lookback:g}d — costs are unproven",
             stats,
         )
     if stats["over_budget"]:
@@ -171,7 +188,8 @@ def _paper_rows() -> list[dict]:
     placeholders = ",".join("?" * len(_PAPER_STAGES))
     with get_db() as conn:
         rows = conn.execute(
-            f"""SELECT id, display_id, name, type, symbol, timeframe, stage_changed_at
+            f"""SELECT id, display_id, name, type, symbol, timeframe,
+                       COALESCE(NULLIF(TRIM(stage_changed_at), ''), created_at) AS stage_changed_at
                  FROM strategies
                 WHERE LOWER(TRIM(COALESCE(stage, status, ''))) IN ({placeholders})""",
             _PAPER_STAGES,
@@ -179,15 +197,17 @@ def _paper_rows() -> list[dict]:
     return [dict(r) for r in rows]
 
 
-def _paper_forward_stats(strategy_id: str) -> dict[str, Any]:
+def _paper_forward_stats(strategy_id: str, since: str | None = None) -> dict[str, Any]:
     with get_db() as conn:
         row = conn.execute(
-            """SELECT COUNT(*) AS n, COALESCE(SUM(pnl), 0.0) AS pnl_sum
+            f"""SELECT COUNT(*) AS n, COALESCE(SUM({net_pnl_sql()}), 0.0) AS pnl_sum
                  FROM trades
                 WHERE COALESCE(strategy_id, strategy) = ?
                   AND status = 'CLOSED'
-                  AND execution_type IN ('paper', 'paper_challenger')""",
-            (strategy_id,),
+                  AND execution_type IN ('paper', 'paper_challenger')
+                  AND {PAPER_FORWARD_SQL}
+                  AND (? IS NULL OR datetime(closed_at) >= datetime(?))""",
+            (strategy_id, since or None, since or None),
         ).fetchone()
     return {"closed_paper_trades": int(row["n"] or 0), "paper_pnl_sum": float(row["pnl_sum"] or 0.0)}
 
@@ -217,7 +237,7 @@ def evaluate_graduation_candidate(strategy: dict, settings: dict | None = None) 
     if soak < min_soak:
         reasons.append(f"soak {soak:.1f}d < {min_soak:.0f}d minimum")
 
-    forward = _paper_forward_stats(sid)
+    forward = _paper_forward_stats(sid, strategy.get("stage_changed_at"))
     evidence.update(forward)
     min_trades = int(_setting("graduation_min_paper_trades", settings))
     if forward["closed_paper_trades"] < min_trades:
@@ -340,7 +360,7 @@ def _recently_denied(conn, strategy_id: str, cooldown_days: float) -> bool:
                AND LOWER(TRIM(COALESCE(status, ''))) IN ({placeholders})
                AND datetime(COALESCE(updated_at, created_at)) >= datetime('now', ?)
              LIMIT 1""",
-        (GRADUATION_APPROVAL_TYPE, strategy_id, *_DENIED_STATUSES, f"-{int(cooldown_days)} days"),
+        (GRADUATION_APPROVAL_TYPE, strategy_id, *_DENIED_STATUSES, f"-{cooldown_days:g} days"),
     ).fetchone()
     return row is not None
 
@@ -429,16 +449,14 @@ def queue_graduation_recommendations(settings: dict | None = None) -> dict[str, 
             status="pending_approval",
             actor="live_graduation_recommender",
             reason=(
-                f"Live-graduation recommendation: {candidate['display_id']} passed soak "
-                f"({candidate['evidence']['soak_days']}d), forward-positive paper PnL, the strict "
-                f"paper->live checklist, and the measured-cost gate. Proposed arm: "
-                f"${candidate['proposed_arm_usd']:.0f}. Every probation entry check passes. Approving "
-                "records intent ONLY — start it with Start probation (or the typed GO-LIVE flow)."
+                f"{candidate['display_id']} met the probation and measured cost requirements "
+                f"after {candidate['evidence']['soak_days']} days in paper with positive net returns. "
+                f"Suggested size is ${candidate['proposed_arm_usd']:.2f}. {RECOMMENDATION_NEXT_STEP}"
             ),
             payload={
                 "recommendation": candidate,
                 "executes_nothing": True,
-                "next_step": "operator starts probation (or the typed GO-LIVE flow) with the proposed cap",
+                "next_step": RECOMMENDATION_NEXT_STEP,
             },
         )
         budget -= 1

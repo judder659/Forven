@@ -422,14 +422,15 @@ def test_check_free_disk(jobs, tmp_path):
 
 
 def _write(path: Path, start: str, periods: int, freq: str, columns: dict[str, float], meta: dict[bytes, bytes] | None = None) -> None:
-    import pyarrow as pa
     import pyarrow.parquet as pq
+
+    from forven.columnar import frame_to_arrow
 
     path.parent.mkdir(parents=True, exist_ok=True)
     frame = pd.DataFrame({"timestamp": pd.date_range(start, periods=periods, freq=freq, tz="UTC")})
     for name, value in columns.items():
         frame[name] = value
-    table = pa.Table.from_pandas(frame, preserve_index=False)
+    table = frame_to_arrow(frame)
     if meta:
         table = table.replace_schema_metadata({**(table.schema.metadata or {}), **meta})
     pq.write_table(table, path)

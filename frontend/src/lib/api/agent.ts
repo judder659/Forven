@@ -8,10 +8,18 @@
  * Tauri desktop app, the browser, and tests with no extra config.
  *
  * MCP is not involved: the MCP server is just a stdio wrapper over this same
- * API. Anything the MCP can do, this can do, from inside the app.
+ * API. This client covers the research workflow and reads current gate decisions.
  */
 
 import { fetchApi } from './core';
+import { getAiDropzoneSession, listAiDropzoneSessions, getRobustnessResult } from './backtesting';
+import { getStrategyReadiness, checkReadiness, type ReadinessQuery } from './dataReadiness';
+import { getProbationStatus, getProbationOverview } from './probation';
+import type { PaperRevalidation } from './paper';
+import type {
+	PipelineExplainBlocker, PipelineActivity, PipelineComparison, PipelineDataReadiness, PipelineExplainAction,
+	PipelineExplainEvidence, PipelineExplainStrategy,
+} from './lifecycle';
 
 export const STAGE_QUICK_SCREEN = 'quick_screen';
 export const STAGE_GAUNTLET = 'gauntlet';
@@ -27,6 +35,11 @@ export interface SideMetrics {
 }
 
 export interface CompactBacktest {
+	ok?: boolean;
+	error?: string;
+	reason_code?: string;
+	retryable?: boolean;
+	next_actions?: string[];
 	result_id?: string;
 	asset?: string;
 	trade_mode?: string;
@@ -34,14 +47,90 @@ export interface CompactBacktest {
 	out_of_sample: SideMetrics;
 }
 
-export interface StrategyStatus {
+interface AgentGateBlocker {
 	id: string;
+	reason_code: string;
+	message: string;
+	kind: string;
+	source: string;
+	actionable: string | null;
+	action: string | null;
+	validation_steps: string[];
+	validation_reruns?: PipelineExplainBlocker['validation_reruns'];
+	retryable?: boolean;
+	severity: 'hold' | 'block';
+}
+
+interface GateFeedback {
+	gate_reason_code?: string | null;
+	manual_action_required?: boolean;
+	execution?: {
+		kind: string;
+		engine_version: number;
+		accepted_engine_version: number | null;
+		paper_revalidation: PaperRevalidation | null;
+		next_action: PipelineExplainAction | null;
+	} | null;
+	testing_notice?: string;
+	profitability_deferred?: boolean;
+}
+
+export type AgentGateReport = {
+	strategy_id: string;
+	next_actions: string[];
+} & (GateFeedback & {
+	ok: true;
+	lifecycle_status?: string | null;
+	workflow?: PipelineExplainStrategy['workflow'];
+	generated_at: string;
+	stage: string;
+	pipeline_stage: string;
+	target_stage: string | null;
+	status: string;
+	strategy: Pick<PipelineExplainStrategy, 'id' | 'display_id' | 'name' | 'type' | 'symbol' | 'timeframe' | 'stage'>;
+	promotion_ready: boolean | null;
+	agent_may_promote: boolean;
+	gate_reason: string | null;
+	untestable_code: string | null;
+	blockers: AgentGateBlocker[];
+	failed_gates: AgentGateBlocker[];
+	latest_gate_failure: AgentGateBlocker | null;
+	comparisons: PipelineComparison[];
+	next_action: PipelineExplainAction | null;
+	pending_approval: PipelineExplainStrategy['pending_approval'];
+	last_rejection: PipelineExplainStrategy['last_rejection'];
+	gauntlet: PipelineExplainStrategy['gauntlet'];
+	readiness: { ready: boolean | null; steps: PipelineExplainStrategy['readiness_steps']; strategy_id: string };
+	evidence: PipelineExplainEvidence;
+	data_readiness: PipelineDataReadiness | null;
+	latest_result: { result_id: string; created_at: string | null } | null;
+} | {
+	ok: false;
+	error: string;
+	detail?: string;
+	promotion_ready: null;
+	agent_may_promote: false;
+});
+
+export interface StrategyStatus extends GateFeedback {
+	id: string;
+	pipeline_stage?: string;
+	blockers?: AgentGateBlocker[];
+	next_action?: PipelineExplainAction | null;
+	untestable_code?: string | null;
+	wait_outcome?: 'timed_out' | 'error' | 'manual_action_required' | 'paper' | 'live' | 'decision';
+	gate_status?: string | null;
+	gate_reason?: string | null;
+	workflow?: PipelineExplainStrategy['workflow'];
+	next_actions?: string[];
+	timed_out?: true;
+	error?: string;
 	stage: string | null;
 	status: string | null;
 }
 
 export interface QuickScreenResult {
-	pass: boolean;
+	pass: boolean | null;
 	reasons: string[];
 }
 
@@ -53,14 +142,17 @@ export interface EnqueueVerdict {
 	metrics?: CompactBacktest;
 	quick_screen?: QuickScreenResult;
 	promotion?: unknown;
+	gate_report?: AgentGateReport;
+	status?: string;
+	workflow_id?: string | null;
+	message?: string;
 	enqueued: boolean;
 	error?: string;
 }
 
 /**
- * Quick-screen gate thresholds (mirrors forven/agent/client.py). The default
- * fair-sample rule judges the whole window (in-sample plus out-of-sample); the
- * gauntlet widens a thin window to up to 1,460 days before judging.
+ * Optional offline estimates shared with the Python helper. Active presets and
+ * full-precision measurements come from getGateReport on the server.
  */
 export const QUICK_SCREEN_THRESHOLDS = {
 	min_profit_factor: 1.0,
@@ -90,57 +182,76 @@ function get<T>(endpoint: string, timeoutMs = 60_000): Promise<T> {
 	return fetchApi<T>(endpoint, { method: 'GET', timeoutMs });
 }
 
+function objectId(value: string): string {
+	const id = value.trim();
+	if (!id || id === '.' || id === '..' || /[\\/]/.test(id) || [...id].some((c) => c.charCodeAt(0) < 32)) {
+		throw new Error('Supply a single ID from the corresponding Forven list, without a path.');
+	}
+	return id;
+}
+
 export const ForvenAgent = {
 	// ── read ─────────────────────────────────────────────────────────
 	health: () => get<Record<string, unknown>>('/health', 15_000),
 	getContext: () => get<Record<string, unknown>>('/ai-dropzone/context'),
 	getQuantSkills: (regime?: string) =>
 		get<unknown>(`/quant-skills${regime ? `?regime=${encodeURIComponent(regime)}` : ''}`),
+	listSessions: listAiDropzoneSessions,
+	getSession: (id: string) => getAiDropzoneSession(objectId(id)),
+	getRobustnessResult: (id: string) => getRobustnessResult(objectId(id)),
+	getProbation: (id?: string) => id === undefined ? getProbationOverview() : getProbationStatus(objectId(id)),
+	getDataReadiness: (input: string | ReadinessQuery) =>
+		typeof input === 'string' ? getStrategyReadiness(objectId(input)) : checkReadiness(input),
 	listStrategies: (status?: string) =>
 		get<unknown>(`/strategies${status ? `?status=${encodeURIComponent(status)}` : ''}`),
-	getStrategy: (id: string) => get<Record<string, unknown>>(`/strategies/${id}/container`),
+	getStrategy: (id: string) => get<Record<string, unknown>>(`/strategies/${encodeURIComponent(objectId(id))}/container`),
 	getRecentRuns: (limit = 20) => get<unknown>(`/backtesting/runs?limit=${limit}`),
-	getResult: (id: string) => get<unknown>(`/results/${id}`),
+	getResult: (id: string) => get<unknown>(`/results/${encodeURIComponent(objectId(id))}`),
 
-	async getStatus(id: string): Promise<StrategyStatus> {
-		const c = (await this.getStrategy(id)) as Record<string, any>;
-		let stage: string | null = null;
-		let status: string | null = null;
-		for (const key of ['configuration', 'strategy']) {
-			const obj = c?.[key];
-			if (obj && (obj.stage || obj.status)) {
-				stage = obj.stage ?? null;
-				status = obj.status ?? null;
-				break;
+	async getStatus(id: string, timeoutMs?: number): Promise<StrategyStatus> {
+		const sid = id.trim();
+		try {
+			const report = await this.getGateReport(sid, timeoutMs);
+			if (!report.ok) {
+				return { id: sid, stage: null, status: null, error: report.error, next_actions: report.next_actions };
 			}
+			return {
+				id: sid, stage: report.stage, status: report.lifecycle_status || report.stage,
+				gate_status: report.status, gate_reason: report.gate_reason, workflow: report.workflow,
+				gate_reason_code: report.gate_reason_code, manual_action_required: report.manual_action_required,
+				pipeline_stage: report.pipeline_stage, blockers: report.blockers, execution: report.execution,
+				next_action: report.next_action, next_actions: report.next_actions, untestable_code: report.untestable_code,
+				profitability_deferred: report.profitability_deferred, testing_notice: report.testing_notice,
+			};
+		} catch (error) {
+			// Older backends have only the lifecycle container. Never hide an outage or auth error.
+			if (![404, 405].includes(Number((error as { status?: number })?.status))) throw error;
+			type StageRow = Partial<StrategyStatus>;
+			const c = await get<StageRow & { configuration?: StageRow; strategy?: StageRow }>(
+				`/strategies/${encodeURIComponent(objectId(sid))}/container?result_limit=1&trade_limit=1`, timeoutMs,
+			);
+			const stage = c?.configuration?.stage || c?.strategy?.stage || c?.stage || null;
+			const status = c?.configuration?.status || c?.strategy?.status || c?.status || null;
+			return { id: sid, stage, status };
 		}
-		if (stage === null && status === null) {
-			stage = c?.stage ?? null;
-			status = c?.status ?? null;
-		}
-		return { id, stage, status };
 	},
 
-	async getGateReport(id: string): Promise<Record<string, unknown>> {
-		const report: Record<string, unknown> = { strategy_id: id };
-		let stage = '';
-		try {
-			const container = (await this.getStrategy(id)) as { strategy?: { stage?: unknown } } | null;
-			report.container = container;
-			stage = String(container?.strategy?.stage ?? '').trim().toLowerCase();
-		} catch (e) { report.container_error = String(e); }
-		// A paper strategy's next hop is live: its checklist ends in the real paper->live gate.
-		const isPaper = stage.startsWith('paper');
-		report.target_stage = isPaper ? 'live_graduated' : 'paper';
-		const path = isPaper ? 'paper-live-readiness' : 'readiness';
-		try { report.readiness = await get(`/lifecycle/strategies/${id}/${path}`); } catch { report.readiness = null; }
+	getPipelineActivity: () => get<PipelineActivity>('/lifecycle/pipeline/activity'),
+
+	async getGateReport(id: string, timeoutMs?: number): Promise<AgentGateReport> {
+		const sid = id.trim();
+		if (!sid) throw new Error('A strategy ID is required.');
+		const report = await get<AgentGateReport>(`/lifecycle/strategies/${encodeURIComponent(objectId(sid))}/gate-report`, timeoutMs);
+		if (report?.strategy_id !== sid || typeof report.ok !== 'boolean' || typeof report.agent_may_promote !== 'boolean') {
+			throw new Error('The gate report did not match the requested strategy. Refresh Forven and retry.');
+		}
 		return report;
 	},
 
 	// ── write / lifecycle ────────────────────────────────────────────
 	createSession: (label = '', actor = 'in-app-agent', objective = '') =>
 		post<{ id: string }>('/ai-dropzone/sessions', { label, actor, objective }),
-	closeSession: (id: string) => post<unknown>(`/ai-dropzone/sessions/${id}/close`, {}),
+	closeSession: (id: string) => post<unknown>(`/ai-dropzone/sessions/${encodeURIComponent(objectId(id))}/close`, {}),
 	registerFile: (filePath: string, sessionId?: string) =>
 		post<Record<string, unknown>>('/strategies/intake/register-file',
 			{ file_path: filePath, source: 'in_app_agent', ...(sessionId ? { session_id: sessionId } : {}) }),
@@ -168,11 +279,17 @@ export const ForvenAgent = {
 		}),
 	runVerdict: (strategyId: string, datasetId: string, tests?: string[]) =>
 		post('/backtesting/verdict/run', { strategy_id: strategyId, dataset_id: datasetId, ...(tests ? { tests } : {}) }),
-	promote: (strategyId: string, toStatus: string, opts: { fromStatus?: string; reason?: string; force?: boolean } = {}) =>
-		post<Record<string, unknown>>(`/strategies/${strategyId}/promote`, {
-			to_status: toStatus, reason: opts.reason ?? 'in_app_agent', force: opts.force ?? false,
+	async promote(strategyId: string, toStatus: string, opts: { fromStatus?: string; reason?: string; force?: boolean } = {}) {
+		if (opts.force) throw new Error('Agent promotions must pass the active gates. Read the gate report first.');
+		const target = toStatus.trim().toLowerCase();
+		if (!['quick_screen', 'gauntlet', 'paper', 'archived', 'rejected'].includes(target)) {
+			throw new Error('Choose a non-live stage. Use the operator controls for live probation or graduation.');
+		}
+		return post<Record<string, unknown>>(`/strategies/${encodeURIComponent(objectId(strategyId))}/promote`, {
+			to_status: target, reason: opts.reason ?? 'in_app_agent', force: false, agent_request: true,
 			...(opts.fromStatus ? { from_status: opts.fromStatus } : {}),
-		}),
+		});
+	},
 
 	// ── helpers (mirror the Python client) ───────────────────────────
 	compactResult(result: Record<string, any>): CompactBacktest {
@@ -182,10 +299,21 @@ export const ForvenAgent = {
 			const s = (m?.[name] && typeof m[name] === 'object') ? m[name] : {};
 			return Object.fromEntries(keys.map((k) => [k, s[k] ?? null])) as unknown as SideMetrics;
 		};
-		return { result_id: result?.result_id, asset: result?.asset, trade_mode: result?.trade_mode, in_sample: side('in_sample'), out_of_sample: side('out_of_sample') };
+		const error = !result || typeof result !== 'object' || Array.isArray(result)
+			? 'Missing backtest response. Check Diagnostics and existing runs.'
+			: result.error || (result.ok === false ? result.detail || 'Backtest failed. Check Diagnostics.' : null);
+		return {
+			result_id: result?.result_id, asset: result?.asset, trade_mode: result?.trade_mode,
+			in_sample: side('in_sample'), out_of_sample: side('out_of_sample'),
+			...(error ? {
+				ok: false, error: String(error), reason_code: result?.reason_code,
+				retryable: result?.retryable, next_actions: result?.next_actions,
+			} : {}),
+		};
 	},
 
 	quickScreen(c: CompactBacktest, thresholds = QUICK_SCREEN_THRESHOLDS): QuickScreenResult {
+		if (c?.error) return { pass: null, reasons: [c.error] };
 		const t = { ...QUICK_SCREEN_THRESHOLDS, ...thresholds };
 		const reasons: string[] = [];
 		const num = (x: unknown) => (typeof x === 'number' ? x : null);
@@ -225,38 +353,83 @@ export const ForvenAgent = {
 		return { pass: reasons.length === 0, reasons };
 	},
 
-	/** register -> 365d backtest -> quick-screen -> promote to gauntlet (force=false). */
+	/** Queue a canonical screen. The workflow owns admission and all later checks. */
 	async enqueueCandidate(filePath: string, datasetId: string, opts: { sessionId?: string; tradeMode?: string; parameters?: Record<string, unknown> } = {}): Promise<EnqueueVerdict> {
 		const verdict: EnqueueVerdict = { file: filePath, dataset_id: datasetId, enqueued: false };
 		const reg = await this.registerFile(filePath, opts.sessionId);
-		const sid = (reg as any)?.strategy_id as string | undefined;
-		verdict.strategy_id = sid ?? null;
-		verdict.lookahead_blocked = (reg as any)?.lookahead_blocked ?? null;
-		if (!sid) { verdict.error = 'registration returned no strategy_id'; return verdict; }
-		const res = (await this.runBacktest(sid, datasetId, { tradeMode: opts.tradeMode, parameters: opts.parameters, sessionId: opts.sessionId, compact: true })) as CompactBacktest;
-		verdict.metrics = res;
-		const screen = this.quickScreen(res);
-		verdict.quick_screen = screen;
-		if (!screen.pass) return verdict;
-		const promo = await this.promote(sid, STAGE_GAUNTLET, { fromStatus: STAGE_QUICK_SCREEN, reason: 'in_app_agent enqueue', force: false });
-		verdict.promotion = promo;
-		const msg = JSON.stringify(promo);
-		verdict.enqueued = Boolean((promo as any)?.ok) || msg.includes('found gauntlet');
-		return verdict;
+		const sid = typeof reg?.strategy_id === 'string' ? reg.strategy_id : null;
+		verdict.strategy_id = sid;
+		verdict.lookahead_blocked = typeof reg?.lookahead_blocked === 'boolean' ? reg.lookahead_blocked : null;
+		if (!sid) return { ...verdict, error: String(reg?.error || 'Registration returned no strategy ID. Check the file and retry.') };
+		if (reg.lookahead_blocked || reg.untestable_reason || reg.stage === 'archived' || reg.stage === 'rejected') {
+			return { ...verdict, error: String(reg.untestable_reason || 'Registration blocked. Review the gate report.') };
+		}
+		const response = await post<EnqueueVerdict>(`/lifecycle/strategies/${encodeURIComponent(objectId(sid))}/enqueue`, {
+			dataset_id: datasetId, trade_mode: opts.tradeMode, parameters: opts.parameters, session_id: opts.sessionId,
+		});
+		if (response?.strategy_id !== sid || typeof response.enqueued !== 'boolean') {
+			return { ...verdict, error: 'Unexpected queue response. Read the gate report before submitting again.' };
+		}
+		return { ...verdict, ...response };
 	},
 
-	/** Poll until each strategy reaches paper or a terminal state. */
+	/** Poll until paper, a terminal result or an explicit manual hold. */
 	async waitForPaper(strategyIds: string[], opts: { timeoutMs?: number; intervalMs?: number } = {}): Promise<Record<string, StrategyStatus>> {
-		const deadline = Date.now() + (opts.timeoutMs ?? 3_600_000);
+		const timeout = opts.timeoutMs ?? 3_600_000;
 		const interval = opts.intervalMs ?? 90_000;
-		let snap: Record<string, StrategyStatus> = {};
-		while (Date.now() < deadline) {
-			snap = {};
-			for (const id of strategyIds) {
-				try { snap[id] = await this.getStatus(id); } catch { snap[id] = { id, stage: null, status: '?' }; }
+		if (!Number.isFinite(timeout) || timeout < 0 || !Number.isFinite(interval) || interval <= 0) {
+			throw new Error('Use a positive polling interval and a non-negative timeout.');
+		}
+		const deadline = Date.now() + timeout;
+		const pending = new Set(strategyIds.map((id) => id.trim()).filter(Boolean));
+		if (!pending.size) throw new Error('Pass at least one strategy ID.');
+		const stopped = new Set(['blocked_merit', 'awaiting_operator', 'untestable', 'reference']);
+		const paper = new Set(['paper', 'paper_trading']);
+		const live = new Set(['probation', 'live_graduated', 'deployed', 'live']);
+		const terminal = new Set([...paper, ...live, 'archived', 'rejected', 'failed', 'backtest_failed']);
+		const snap: Record<string, StrategyStatus> = Object.create(null);
+		while (pending.size && Date.now() < deadline) {
+			for (const id of pending) {
+				const budget = deadline - Date.now();
+				if (budget <= 0) break;
+				try {
+					const row = await this.getStatus(id, Math.min(60_000, budget));
+					if (row.error && row.error !== 'strategy_not_found' && !row.stage && snap[id]) {
+						row.stage = snap[id].stage;
+						row.status = snap[id].status;
+					}
+					snap[id] = row;
+					if (row.manual_action_required === true || terminal.has((row.stage || row.status || '').trim().toLowerCase())
+						|| stopped.has(row.gate_status || '') || row.error === 'strategy_not_found') pending.delete(id);
+				} catch (error) {
+					const failure = error as { status?: number; payload?: { detail?: unknown } };
+					const status = Number(failure?.status);
+					const detail = failure?.payload?.detail;
+					if (status === 503 && typeof detail === 'string' && /^(api|operator) key not configured$/i.test(detail.trim())) throw error;
+					if (status >= 400 && status < 500 && ![408, 429].includes(status)) throw error;
+					snap[id] = {
+						id, stage: snap[id]?.stage ?? null, status: snap[id]?.status ?? null,
+						error: 'Gate check unavailable. Check the API in Diagnostics.',
+					};
+				}
 			}
-			if (Object.values(snap).every((s) => s.status === 'paper' || s.status === 'archived')) break;
-			await new Promise((r) => setTimeout(r, interval));
+			if (pending.size) await new Promise((r) => setTimeout(r, Math.max(0, Math.min(interval, deadline - Date.now()))));
+		}
+		for (const id of pending) {
+			const row = snap[id] ?? { id, stage: null, status: null };
+			snap[id] = {
+				...row, timed_out: true,
+				next_actions: row.next_actions?.length ? row.next_actions : ['Check the gate report before retrying the wait.'],
+			};
+		}
+		for (const row of Object.values(snap)) {
+			const stage = (row.stage || row.status || '').trim().toLowerCase();
+			if (row.timed_out) row.wait_outcome = 'timed_out';
+			else if (row.error) row.wait_outcome = 'error';
+			else if (row.manual_action_required === true || row.gate_status === 'awaiting_operator') row.wait_outcome = 'manual_action_required';
+			else if (paper.has(stage)) row.wait_outcome = 'paper';
+			else if (live.has(stage)) row.wait_outcome = 'live';
+			else row.wait_outcome = 'decision';
 		}
 		return snap;
 	},

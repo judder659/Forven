@@ -4,12 +4,36 @@ import json
 from datetime import datetime, timezone
 
 import pandas as pd
+import pytest
 
 import forven.strategies.registry as registry_mod
 from forven.db import get_db
 from forven.strategies.base import BaseStrategy, Signal
 from forven.strategies.catalog import get_prebuilt_catalog
 from forven.strategies.custom_catalog import custom_strategy_status
+
+
+@pytest.mark.parametrize("variant_first", [True, False])
+@pytest.mark.parametrize(("family", "variant", "strategy_id"), [
+    ("bollinger", "bollinger_s00120", "S00120-BNB-BOLLINGER"),
+    ("rsi_momentum", "rsi_momentum_s00139", "S00139-BTC-RSI_MOMENTUM"),
+])
+def test_named_variants_never_claim_their_parent_type(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    variant_first: bool, family: str, variant: str, strategy_id: str,
+) -> None:
+    monkeypatch.setattr(registry_mod, "_registry", {})
+    monkeypatch.setattr(registry_mod, "_TYPE_MAP", {})
+    for name in ((variant, family) if variant_first else (family, variant)):
+        registry_mod._load_builtin_strategy_module(name)
+
+    assert registry_mod._TYPE_MAP[family].__module__ == f"forven.strategies.builtin.{family}"
+    named = registry_mod._registry[strategy_id]
+    assert type(named).__module__ == f"forven.strategies.builtin.{variant}"
+    assert named.strategy_type == family
+    assert "Skipping strategy type registration" not in caplog.text
+    with pytest.raises(registry_mod.RegistryTypeError, match="reserved by builtin"):
+        registry_mod.register_type(family, DummyStrategy, raise_on_skip=True)
 
 
 class DummyStrategy(BaseStrategy):
@@ -515,3 +539,79 @@ def test_get_active_completes_discovery_before_hydrating(forven_db):
 
     assert "S-RACE" in active
     assert active["S-RACE"].strategy_type == "donchian"
+
+
+def test_hydration_rebuilds_param_accessor_without_mutating_registered_instance(forven_db) -> None:
+    registry_mod.reset()
+    registry_mod.discover()
+    registry_mod.register_type("zz_accessor", DummyStrategy)
+    template = DummyStrategy("S-ACCESSOR", {"fast": 1})
+    registry_mod.register(template)
+    _insert_strategy_row(
+        "S-ACCESSOR", strategy_type="zz_accessor", params=json.dumps({"fast": "9"}),
+    )
+
+    active = registry_mod.get_active()["S-ACCESSOR"]
+
+    assert active.p.fast == active.params["fast"] == 9
+    assert template.params["fast"] == template.p.fast == 1
+
+
+def test_sandbox_only_row_cannot_reuse_a_registered_strategy(forven_db) -> None:
+    from forven.strategies.sandbox_proxy import SandboxOnlyStrategy
+
+    registry_mod.reset()
+    registry_mod.discover()
+    registry_mod.register_type("zz_native", DummyStrategy)
+    registry_mod.register(DummyStrategy("S-PROXY", {}))
+    _insert_strategy_row("S-PROXY", strategy_type="zz_native", params="{}")
+    with get_db() as conn:
+        conn.execute("UPDATE strategies SET sandbox_only=1 WHERE id='S-PROXY'")
+
+    assert isinstance(registry_mod.get_active()["S-PROXY"], SandboxOnlyStrategy)
+
+
+def test_bad_row_never_leaves_a_template_active(forven_db) -> None:
+    registry_mod.reset()
+    registry_mod.discover()
+    registry_mod.register(DummyStrategy("S-BROKEN", {}))
+    _insert_strategy_row("S-BROKEN", strategy_type="zz_missing", params="{broken")
+    assert "S-BROKEN" not in registry_mod.get_active()
+
+
+def test_runtime_backfill_never_holds_writer_during_construction(forven_db) -> None:
+    from forven.db import kv_get, kv_set_best_effort
+
+    class Probe(DummyStrategy):
+        def __init__(self, sid: str, params: dict) -> None:
+            super().__init__(sid, params)
+            kv_set_best_effort("probe", sid, timeout_seconds=0.01)
+
+    registry_mod.reset()
+    registry_mod.discover()
+    registry_mod.register_type("probe", Probe)
+    _insert_strategy_row("S-PROBE", strategy_type="probe", params="{}")
+    assert "S-PROBE" in registry_mod.get_active()
+    assert kv_get("probe") == "S-PROBE"
+
+
+def test_runtime_backfill_does_not_overwrite_concurrent_edit(forven_db) -> None:
+    from forven.db import get_db_best_effort
+
+    class ChangeRuntime(DummyStrategy):
+        def __init__(self, sid: str, params: dict) -> None:
+            super().__init__(sid, params)
+            with get_db_best_effort(timeout_seconds=0.01) as conn:
+                conn.execute("UPDATE strategies SET runtime_type='other_type' WHERE id=?", (sid,))
+
+    registry_mod.reset()
+    registry_mod.discover()
+    registry_mod.register_type("first_type", ChangeRuntime)
+    registry_mod.register_type("other_type", DummyStrategy)
+    _insert_strategy_row("S-RACED", strategy_type="first_type", params="{}")
+    assert "S-RACED" not in registry_mod.get_active()
+    with get_db() as conn:
+        assert conn.execute("SELECT runtime_type FROM strategies WHERE id='S-RACED'").fetchone()[0] == "other_type"
+    refreshed = registry_mod.get_active()["S-RACED"]
+    assert refreshed.runtime_type == "other_type"
+    assert isinstance(refreshed, DummyStrategy) and not isinstance(refreshed, ChangeRuntime)

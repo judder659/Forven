@@ -1,6 +1,7 @@
 <script lang="ts">
 	/** Identity, the go-live ceiling (live), decision parameters and the execution profile. */
 	import { createEventDispatcher } from 'svelte';
+	import { readPositionCap } from '$lib/stores/operatorReview';
 	import type { DeskMode } from '$lib/api/desk';
 	import { tradeModeLabel } from '$lib/utils/tradingDesk/describe';
 	import { fmtDateTime, fmtUsd, num } from '$lib/utils/tradingDesk/format';
@@ -13,14 +14,14 @@
 
 	const dispatch = createEventDispatcher<{ saveCeiling: number }>();
 
-	let ceilingInput: string | number | null = '';
+	let ceilingInput = '';
 	let seededFor = '';
 	$: if (row.sid !== seededFor) {
 		seededFor = row.sid;
 		const current = num(row.session.live_notional_ceiling_usd);
-		ceilingInput = current !== null ? current : '';
+		ceilingInput = current !== null ? String(current) : '';
 	}
-	$: ceilingValue = num(ceilingInput);
+	$: ceilingValue = readPositionCap(ceilingInput) ?? null;
 	$: current = num(row.session.live_notional_ceiling_usd);
 	$: params = Object.entries(row.session.decision_params ?? row.session.params ?? {}).filter(([key]) => !key.startsWith('_') && key !== 'execution_profile');
 	$: profileRaw = (row.session.decision_params ?? row.session.params ?? {}).execution_profile;
@@ -55,10 +56,10 @@
 		<div class="grid gap-1.5">
 			<h3 class="text-[13px] font-semibold text-sc-ink">Go-live ceiling</h3>
 			<div class="grid grid-cols-[minmax(0,1fr)_auto] gap-1.5">
-				<input class="w-full min-w-0 rounded border border-sc-line2 bg-sc-bg px-2 py-1 font-plex-mono text-[12.5px] text-sc-ink focus:border-sc-ink4 focus:outline-none" type="number" min="1" step="50" placeholder="Not set" aria-label="Go-live ceiling in USD" bind:value={ceilingInput} disabled={busy} />
-				<button type="button" class="whitespace-nowrap rounded-md border border-sc-line2 bg-sc-panel2 px-2.5 py-1 text-[12px] font-medium text-sc-ink hover:border-sc-ink4 disabled:cursor-not-allowed disabled:opacity-45" disabled={busy || ceilingValue === null || ceilingValue <= 0 || ceilingValue === current} on:click={() => ceilingValue !== null && dispatch('saveCeiling', ceilingValue)}>Save ceiling</button>
+				<input class="w-full min-w-0 rounded border border-sc-line2 bg-sc-bg px-2 py-1 font-plex-mono text-[12.5px] text-sc-ink focus:border-sc-ink4 focus:outline-none" type="text" inputmode="decimal" placeholder="Not set" aria-label="Go-live ceiling in USD" bind:value={ceilingInput} disabled={busy || !!row.session.ceiling_error} />
+				<button type="button" class="whitespace-nowrap rounded-md border border-sc-line2 bg-sc-panel2 px-2.5 py-1 text-[12px] font-medium text-sc-ink hover:border-sc-ink4 disabled:cursor-not-allowed disabled:opacity-45" disabled={busy || !!row.session.ceiling_error || ceilingValue === null || ceilingValue <= 0 || ceilingValue === current} on:click={() => ceilingValue !== null && dispatch('saveCeiling', ceilingValue)}>Save ceiling</button>
 			</div>
-			<p class="text-[12px] text-sc-ink3">The largest order value this strategy may open live. Opens above it are refused, not downsized.{sliceUsd ? ` Its slice today is ${fmtUsd(sliceUsd)}.` : ''}</p>
+			<p class="text-[12px] text-sc-ink3">Enter at least $0.01 with up to two decimal places. Automatic sizing uses the lower of this cap and the system allocation.{sliceUsd ? ` Its slice today is ${fmtUsd(sliceUsd)}.` : ''}</p>
 		</div>
 	{/if}
 	<div class="grid gap-1.5">

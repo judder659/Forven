@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import copy
+import json
 import logging
 import os
-from collections.abc import Iterable
+import sqlite3
+from collections.abc import Callable, Iterable
 
-from forven.db import kv_get, kv_set
+from forven.db import _bump_kv_write_generation, _now, get_db, kv_get, kv_set
 
 log = logging.getLogger("forven.model_routing")
 
@@ -426,6 +428,67 @@ def get_model_routing() -> dict:
 def update_model_routing(raw_policy: object) -> dict:
     policy = _coerce_model_routing(raw_policy)
     kv_set(_MODEL_ROUTING_STORAGE_KEY, policy)
+    return policy
+
+
+def _read_policy_row(conn: sqlite3.Connection) -> tuple[dict, str]:
+    row = conn.execute(
+        "SELECT value, updated_at FROM kv WHERE key=?", (_MODEL_ROUTING_STORAGE_KEY,)
+    ).fetchone()
+    raw = json.loads(row["value"]) if row else None
+    policy = _coerce_model_routing(raw)
+    if _should_migrate_legacy_zai_priority(raw, policy):
+        policy["provider_priority"] = list(_ZAI_PRIMARY_PROVIDER_PRIORITY)
+    # Never derive a public revision from an API key or private endpoint.
+    return policy, str(row["updated_at"]) if row else "initial"
+
+
+def read_versioned_routing() -> tuple[dict, str]:
+    """Read both the private policy and its revision from the same SQLite row."""
+    with get_db() as conn:
+        return _read_policy_row(conn)
+
+
+def edit_model_routing(edit: Callable[[dict, str], None]) -> tuple[dict, str]:
+    """Serialize partial operator edits across processes sharing the one policy row."""
+    with get_db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        policy, revision = _read_policy_row(conn)
+        edit(policy, revision)
+        policy = _coerce_model_routing(policy)
+        updated_at = _now()
+        conn.execute(
+            "INSERT OR REPLACE INTO kv (key,value,updated_at) VALUES (?,?,?)",
+            (_MODEL_ROUTING_STORAGE_KEY, json.dumps(policy), updated_at),
+        )
+    _bump_kv_write_generation()
+    return policy, updated_at
+
+
+def patch_model_policy(updates: dict) -> dict:
+    """Apply public fields without replacing unrelated defaults or private slots."""
+    def apply(policy: dict, _revision: str) -> None:
+        priority = updates.get("provider_priority")
+        defaults = updates.get("default_models") or {}
+        if "primary_provider" in updates or "primary_model" in updates:
+            provider = _coerce_provider(updates.get("primary_provider"))
+            model = _coerce_model_for_provider(provider, updates.get("primary_model"))
+            if not provider or not model:
+                raise ValueError("Choose a supported primary provider and a model together.")
+            if priority is not None and (not priority or _coerce_provider(priority[0]) != provider):
+                raise ValueError("Put the selected primary provider first in provider priority.")
+            for name, value in defaults.items():
+                if _coerce_provider(name) == provider and _coerce_model_for_provider(provider, value) != model:
+                    raise ValueError("The primary model must match its provider default.")
+            if priority is None:
+                priority = [provider, *[p for p in policy["provider_priority"] if p != provider]]
+            policy["default_models"][provider] = model
+        if priority is not None:
+            policy["provider_priority"] = priority
+        policy["default_models"].update(defaults)
+        policy["fallback_chains"].update(updates.get("fallback_chains") or {})
+
+    policy, _ = edit_model_routing(apply)
     return policy
 
 

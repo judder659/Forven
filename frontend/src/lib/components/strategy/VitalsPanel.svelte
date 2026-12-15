@@ -28,11 +28,11 @@
 		]
 		: [];
 	$: dsr = vitals?.deflated_sharpe ?? null;
-	$: dsrTone = !dsr ? 'text-sc-ink3' : dsr.probability >= 0.95 ? 'text-emerald-400' : dsr.probability >= 0.5 ? 'text-amber-400' : 'text-red-400';
 </script>
 
 {#if vitals}
 	<div class="rounded-md border border-sc-line bg-sc-panel" data-testid="vitals">
+		<div class="overflow-x-auto">
 		<table class="w-full text-[11px]">
 			<thead>
 				<tr class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">
@@ -54,13 +54,14 @@
 				{/each}
 			</tbody>
 		</table>
+		</div>
 		<div class="flex flex-wrap items-baseline gap-x-2 border-t border-sc-line px-3 py-1.5 text-[11px]" data-testid="deflated-sharpe">
 			<span class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Deflated Sharpe</span>
-			{#if dsr}
-				<span class="font-mono {dsrTone}">{(dsr.probability * 100).toFixed(0)}%</span>
-				<span class="text-sc-ink3">chance the out-of-sample edge is real, allowing for the {dsr.trials} result{dsr.trials === 1 ? '' : 's'} seen this session</span>
+			{#if dsr && Number.isFinite(dsr.probability) && dsr.probability >= 0 && dsr.probability <= 1}
+				<span class="font-mono text-sc-ink">{Number(dsr.probability.toFixed(3))}</span>
+				<span class="text-sc-ink2">Preview confidence adjusted for {dsr.trials} trial{dsr.trials === 1 ? '' : 's'} this session. The Gauntlet evaluates promotion separately.</span>
 			{:else}
-				<span class="text-sc-ink3">needs at least 5 out-of-sample trades</span>
+				<span class="text-sc-ink2">{vitals.out_of_sample.trades < 5 ? 'Preview needs at least 5 out-of-sample trades.' : 'Preview confidence unavailable. Check the variation in out-of-sample returns.'}</span>
 			{/if}
 		</div>
 		{#if vitals.traps.length}

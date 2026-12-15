@@ -386,8 +386,15 @@ def _e303_hits(*targets: str) -> dict[str, int]:
         "ruff could not run the E303 gate — a lint rule that cannot execute is "
         f"not a gate.\nexit={result.returncode}\n{result.stdout}\n{result.stderr}"
     )
+    # The Python launcher also exits 1 when its binary is missing. Require
+    # the rule's JSON report before interpreting an empty result as clean.
+    assert result.stdout.strip(), f"Ruff produced no E303 report: {result.stderr}"
+    records = json.loads(result.stdout)
+    assert isinstance(records, list) and bool(records) == bool(result.returncode), (
+        f"Unexpected E303 report for exit {result.returncode}: {result.stdout} {result.stderr}"
+    )
     hits: dict[str, int] = {}
-    for record in json.loads(result.stdout or "[]"):
+    for record in records:
         assert record["code"] == "E303", record
         rel = Path(record["filename"]).resolve().relative_to(REPO_ROOT).as_posix()
         hits[rel] = hits.get(rel, 0) + 1

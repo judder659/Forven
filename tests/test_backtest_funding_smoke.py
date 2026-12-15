@@ -4,8 +4,7 @@ Verifies that when funding/OI parquet files are present, data_manager.enrich()
 correctly adds funding_rate and open_interest columns, and a funding_direction
 signal check can run against the enriched DataFrame without raising an exception.
 
-Does NOT call backtest_strategy() (too heavy) — tests the enrichment + signal
-layer directly.
+Uses local feed fixtures and stops at the worker boundary for backtest checks.
 """
 from __future__ import annotations
 
@@ -107,27 +106,48 @@ def test_enrich_with_no_parquet_files_does_not_raise(tmp_path):
     assert "open_interest" not in result.columns
 
 
-def test_backtest_strategy_accepts_datetime_index_for_funding(forven_db, monkeypatch):
+@pytest.mark.parametrize("supplied", ["bare", "enriched", "missing"])
+def test_backtest_strategy_accepts_datetime_index_for_funding(forven_db, monkeypatch, tmp_path, supplied):
     """Funding backtests should accept normalized candle frames indexed by timestamp."""
+    # Exercise the actual feed preflight without downloading market data or
+    # inheriting feed discovery from a previous test in the same worker.
+    monkeypatch.setattr("forven.data_manager.FUNDING_DIR", tmp_path / "funding")
+    monkeypatch.setattr("forven.strategies.data_availability._AVAIL_CACHE", {})
+    path = tmp_path / "funding" / "BTC-USDT" / "history.parquet"
+    feed = _make_funding(240).iloc[::8].copy()
+    feed["funding_rate"] = 0.0008
+    if supplied == "missing":
+        feed["timestamp"] -= pd.Timedelta(days=365)
+    _save_stream_parquet(feed, path, "funding", "BTC-USDT")
+    monkeypatch.setattr("forven.strategies.data_availability._fetch_stream",
+                        lambda *_: pytest.fail("unexpected feed download"))
     candles = _make_ohlcv(240).set_index("timestamp")
+    if supplied == "enriched":
+        candles["funding_rate"] = 0.0002
+        candles.iloc[-2, candles.columns.get_loc("funding_rate")] = float("nan")
     observed: dict[str, object] = {}
 
     monkeypatch.setattr(backtest_mod, "_should_use_process_isolation", lambda: False)
-    monkeypatch.setattr(
-        "forven.strategies.sentiment.get_funding_for_backtest",
-        lambda *_args, **_kwargs: 0.0001,
-    )
+    monkeypatch.setattr("forven.market_data.resolve_market_data_source", lambda: "binance")
+    monkeypatch.setattr("forven.market_data._FUNDING_SERIES_CACHE", {})
+    monkeypatch.setattr("forven.market_data._FUNDING_LIVE_EMPTY_AT", {})
+    monkeypatch.setattr("forven.market_data._fetch_binance_funding_series_raw", lambda *_: [])
+    monkeypatch.setattr("forven.market_data.fetch_binance_oi_series", lambda *_: [])
+    monkeypatch.setattr("forven.strategies.sentiment.get_funding_for_backtest",
+                        lambda *_: pytest.fail("unexpected legacy cache lookup"))
 
     def _fake_worker(*args, **kwargs):
         df = args[4]
         observed["has_funding_rate"] = "funding_rate" in df.columns
-        observed["funding_values"] = sorted(set(round(float(v), 6) for v in df["funding_rate"].tail(3)))
+        observed["funding_values"] = [
+            None if pd.isna(v) else round(float(v), 6) for v in df["funding_rate"].tail(3)
+        ]
         raise RuntimeError("sentinel worker stop")
 
     monkeypatch.setattr(backtest_mod, "_isolated_backtest_worker", _fake_worker)
 
-    with pytest.raises(RuntimeError, match="sentinel worker stop"):
-        backtest_mod.backtest_strategy(
+    def run():
+        return backtest_mod.backtest_strategy(
             strategy_id="S-TEST-FUND",
             asset="BTC/USDT",
             strategy_type="funding",
@@ -139,5 +159,14 @@ def test_backtest_strategy_accepts_datetime_index_for_funding(forven_db, monkeyp
             regime_gate=False,
         )
 
+    if supplied == "missing":
+        result = run()
+        assert "No funding observations" in result["error"]
+        assert not result["trades"] and not result["metrics"]
+        assert observed == {}
+        return
+
+    with pytest.raises(RuntimeError, match="sentinel worker stop"):
+        run()
     assert observed["has_funding_rate"] is True
-    assert observed["funding_values"] == [0.0001]
+    assert observed["funding_values"] == ([0.0002, None, 0.0002] if supplied == "enriched" else [0.0001] * 3)

@@ -2,7 +2,11 @@
 
 import asyncio
 import os
+import sys
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
 from unittest.mock import patch
 
 # Enable feature-flagged modules for testing (must be set before forven.api import)
@@ -13,10 +17,20 @@ os.environ.setdefault("FORVEN_ENABLE_REGIME_LAB", "1")
 # module first — and module-level imports (e.g. forven.ai's model-routing
 # snapshot) open the DB at import time. Without this, collecting the suite on
 # an operator machine connects to (and can create) the LIVE ~/.forven/forven.db
-# while the app is trading. Point FORVEN_HOME at a throwaway dir before any
-# forven import; an explicit operator-provided FORVEN_HOME is respected.
-if not os.environ.get("FORVEN_HOME"):
-    os.environ["FORVEN_HOME"] = tempfile.mkdtemp(prefix="forven_pytest_home_")
+# while the app is trading. An explicit FORVEN_HOME can itself be a live
+# profile. Keep collection, key discovery and legacy-home migration disposable.
+_collection_dir = tempfile.TemporaryDirectory(prefix="forven_pytest_home_", ignore_cleanup_errors=True)
+_collection_home = Path(_collection_dir.name)
+os.environ.update(
+    HOME=str(_collection_home),
+    USERPROFILE=str(_collection_home),
+    FORVEN_HOME=str(_collection_home / ".forven"),
+    FORVEN_REPO_RESULTS_DIR=str(_collection_home / "results"),
+    XDG_CONFIG_HOME=str(_collection_home / ".config"),
+)
+if os.name == "nt":
+    os.environ["LOCALAPPDATA"] = str(_collection_home / "local")
+os.environ.pop("FORVEN_ENCRYPTION_KEY", None)
 
 # Captured before any forven.api import: importing that module on Windows swaps
 # the global asyncio policy to the Selector loop (for API socket stability),
@@ -46,8 +60,7 @@ def pytest_configure(config):
     )
 
 
-# Every DEFAULT_PIPELINE_CONFIG dict seen so far: one test reloads forven.policy,
-# and modules that imported the name earlier keep the pre-reload dict.
+# Isolated module-import tests can leave references to earlier policy defaults.
 _SEEN_PIPELINE_DEFAULTS: dict[int, dict] = {}
 
 
@@ -150,6 +163,9 @@ def _reset_market_fetch_memos():
     import sys
 
     def _clear() -> None:
+        volume = sys.modules.get("forven.live_liquidity")
+        if volume is not None:
+            volume._retry_after = 0.0
         scanner = sys.modules.get("forven.scanner")
         if scanner is not None:
             scanner._FETCH_MEMO.clear()
@@ -160,6 +176,12 @@ def _reset_market_fetch_memos():
     _clear()
     yield
     _clear()
+
+
+@pytest.fixture
+def liquid_market(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Explicit, measured volume for tests of subsequent live checks."""
+    monkeypatch.setattr("forven.live_liquidity._fetch_ctx", lambda asset: {"dayNtlVlm": "250000000"})
 
 
 @pytest.fixture(autouse=True)
@@ -227,7 +249,13 @@ def _preserve_native_duckdb_modules():
 
 
 @pytest.fixture(autouse=True)
-def _isolate_forven_home(tmp_path):
+def _isolate_forven_home(tmp_path: Path) -> Iterator[Path]:
+    with _isolated_profile(tmp_path) as home:
+        yield home
+
+
+@contextmanager
+def _isolated_profile(tmp_path: Path) -> Iterator[Path]:
     """Point FORVEN_HOME to a temp dir so tests don't touch ~/.forven.
 
     Patches both config module AND db module references so get_db()
@@ -245,56 +273,98 @@ def _isolate_forven_home(tmp_path):
 
     import forven.config as cfg
     import forven.db as db_mod
+    import forven.workspace as workspace
 
-    orig_home = cfg.FORVEN_HOME
-    orig_cfg_db = cfg.FORVEN_DB
-    orig_lab_db = cfg.FORVEN_LAB_DB
-    orig_config = cfg.CONFIG_FILE
-    orig_data = getattr(cfg, "DATA_DIR", None)
-    orig_workspace = getattr(cfg, "WORKSPACE_DIR", None)
-    orig_db_ref = db_mod.FORVEN_DB
+    from forven import secret_storage
+    from forven.auth import store as auth_store
 
-    # The checkout's data/results is real data (saved backtest trade lists).
-    # Point it at the temp home too, so no test can write to or empty it.
-    repo_results = home / "repo-data-results"
-    with patch.dict(
-        os.environ,
-        {"FORVEN_HOME": str(home), "FORVEN_REPO_RESULTS_DIR": str(repo_results)},
+    # Imported path aliases are independent of cfg. A shared AUTH_FILE or key
+    # cache lets one test's encrypted profile affect the next test or reset.
+    legacy = tmp_path / "legacy" / "workspace"
+    auth_file = home / "auth.json"
+    env = {
+        "FORVEN_HOME": str(home),
+        "FORVEN_REPO_RESULTS_DIR": str(home / "repo-data-results"),
+        "XDG_CONFIG_HOME": str(tmp_path / ".config"),
+    }
+    if os.name == "nt":
+        env["LOCALAPPDATA"] = str(tmp_path / "local")
+    secret_storage._reset_cache_for_tests()
+    with (
+        patch.dict(os.environ, env),
+        patch.multiple(
+            cfg, FORVEN_HOME=home, FORVEN_DB=db_path, FORVEN_LAB_DB=lab_db_path, AUTH_FILE=auth_file,
+            CONFIG_FILE=home / "config.json", WORKSPACE_DIR=home / "workspace", LEGACY_WORKSPACE_DIR=legacy,
+        ),
+        patch.object(cfg, "DATA_DIR", home / "data", create=True),
+        patch.multiple(
+            db_mod, FORVEN_DB=db_path, FORVEN_HOME=home, AUTH_FILE=auth_file,
+            WORKSPACE_DIR=cfg.WORKSPACE_DIR, LEGACY_WORKSPACE_DIR=legacy,
+        ),
+        patch.multiple(workspace, WORKSPACE_DIR=cfg.WORKSPACE_DIR, LEGACY_WORKSPACE_DIR=legacy),
+        patch.multiple(auth_store, AUTH_FILE=auth_file, LOCK_PATH=auth_file.with_suffix(".lock")),
+        pytest.MonkeyPatch.context() as paths,
     ):
-        cfg.FORVEN_HOME = home
-        cfg.FORVEN_DB = db_path
-        cfg.FORVEN_LAB_DB = lab_db_path
-        cfg.CONFIG_FILE = home / "config.json"
-        cfg.DATA_DIR = home / "data"
-        cfg.WORKSPACE_DIR = home / "workspace"
-        # Critical: patch the db module's own reference too
-        db_mod.FORVEN_DB = db_path
+        api_core = sys.modules.get("forven.api_core")
+        if api_core is not None:
+            paths.setattr(api_core, "AUTH_FILE", auth_file)
+            paths.setattr(api_core, "FORVEN_HOME", home)
+        try:
+            yield home
+        finally:
+            secret_storage._reset_cache_for_tests()
 
-        yield home
 
-        cfg.FORVEN_HOME = orig_home
-        cfg.FORVEN_DB = orig_cfg_db
-        cfg.FORVEN_LAB_DB = orig_lab_db
-        cfg.CONFIG_FILE = orig_config
-        if orig_data is not None:
-            cfg.DATA_DIR = orig_data
-        if orig_workspace is not None:
-            cfg.WORKSPACE_DIR = orig_workspace
-        db_mod.FORVEN_DB = orig_db_ref
+@pytest.fixture(scope="session")
+def _empty_db_image(tmp_path_factory: pytest.TempPathFactory) -> bytes:
+    """Build a verified, immutable starting database once per pytest worker."""
+    from forven import db
+
+    with _isolated_profile(tmp_path_factory.mktemp("schema")) as home:
+        db.init_runtime_db()
+        # Include every committed page before reading the private main file.
+        with db.get_db() as conn:
+            if conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+                pytest.fail("Could not checkpoint the test database template")
+        return (home / "forven.db").read_bytes()
+
+
+def _install_db_image(path: Path, image: bytes) -> bool:
+    """Publish a private, complete SQLite file without replacing a racing writer."""
+    if any(path.with_name(path.name + suffix).exists() for suffix in ("", "-wal", "-shm", "-journal")):
+        return False
+    # SQLite can initialize the WAL header as soon as it sees an empty file.
+    # Stage a new copy per test, then expose it atomically and exclusively.
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as staged:
+        staged.write(image)
+    try:
+        os.link(staged.name, path)
+    except OSError:
+        # A concurrent connection created the DB, or this filesystem cannot
+        # create hard links. Let SQLite initialize the profile in either case.
+        return False
+    finally:
+        Path(staged.name).unlink()
+    return True
 
 
 @pytest.fixture
-def forven_db(tmp_path):
-    """Initialize the isolated Forven SQLite DB with schema."""
+def forven_db(_isolate_forven_home: Path, _empty_db_image: bytes) -> Path:
+    """Give each test its own writable file, WAL, locks and runtime identity."""
     import forven.config as cfg
     import forven.db as db_mod
 
-    db_path = cfg.FORVEN_DB
-    # Ensure db module also points here (should already via _isolate_forven_home)
-    db_mod.FORVEN_DB = db_path
-
-    from forven.db import init_db
-    init_db()
+    db_path = _isolate_forven_home / "forven.db"
+    assert db_path == cfg.FORVEN_DB == db_mod.FORVEN_DB
+    if not _install_db_image(db_path, _empty_db_image):
+        # Earlier fixtures can seed an existing database. Preserve it and run
+        # the normal upgrade path, including backups and failure checks.
+        db_mod.init_runtime_db()
+    else:
+        # Match init_runtime_db's per-file cache only for this verified copy.
+        identity = db_mod._database_identity()
+        assert identity is not None
+        db_mod._INITIALIZED_DATABASES.add(identity)
 
     # Reset the once-per-process scheduler-bootstrap guard so each test's fresh DB
     # is re-seeded by get_scheduler()/_bootstrap_scheduler_jobs(); the module-level
@@ -335,3 +405,38 @@ def probation_context(forven_db):
         return {"version": probation.admission_version(row), "size": probation.knobs()["start_size_pct"], "bypassed": []}
 
     return snapshot
+
+
+@pytest.fixture
+def custom_parity_strategy() -> Iterator[tuple[str, type]]:
+    """Exercise the real custom-module boundary using trusted, disposable code."""
+    import importlib
+    import sys
+    import uuid
+    from pathlib import Path
+
+    from forven.sandbox import strategy_worker
+    from forven.strategies import custom, registry
+
+    name = "parity_fixture_" + uuid.uuid4().hex
+    source = Path(__file__).parent / "fixtures" / "parity_strategy.py"
+    target = Path(custom.__file__).parent / f"{name}.py"
+    module_key = f"forven.strategies.custom.{name}"
+    text = source.read_text(encoding="utf-8").replace("parity_fixture_type", name)
+    with target.open("x", encoding="utf-8") as handle:
+        handle.write(text)
+    try:
+        importlib.invalidate_caches()
+        module = importlib.import_module(module_key)
+        registry.register_type(name, module.STRATEGY_CLASS)
+        strategy_worker._reset_worker()
+        yield name, module.STRATEGY_CLASS
+    finally:
+        strategy_worker._reset_worker()
+        registry._TYPE_MAP.pop(name, None)
+        sys.modules.pop(module_key, None)
+        if hasattr(custom, name):
+            delattr(custom, name)
+        target.unlink(missing_ok=True)
+        Path(importlib.util.cache_from_source(str(target))).unlink(missing_ok=True)
+        importlib.invalidate_caches()

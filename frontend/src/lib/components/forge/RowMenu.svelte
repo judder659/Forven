@@ -4,13 +4,13 @@
 		{ value: 'researching', label: 'Quick screen', stage: 'quick_screen' },
 		{ value: 'backtesting', label: 'Gauntlet', stage: 'gauntlet' },
 		{ value: 'paper_trading', label: 'Paper', stage: 'paper' },
-		{ value: 'deployed', label: 'Live', stage: 'live_graduated' },
 		{ value: 'rejected', label: 'Rejected', stage: 'rejected' },
 	];
 </script>
 
 <script lang="ts">
 	import { createEventDispatcher, onDestroy } from 'svelte';
+	import { canMoveStage } from '$lib/utils/lifecyclePresentation';
 
 	export let bucket: 'active' | 'trash' = 'active';
 	/** Current stage, so the menu doesn't offer a move to where it already is. */
@@ -76,7 +76,7 @@
 			<button type="button" role="menuitem" class="block w-full px-3 py-1.5 text-left text-sc-ink2 hover:bg-sc-raise hover:text-sc-ink" on:click|stopPropagation={() => exportAs('clipboard')}>Copy export to clipboard</button>
 			{#if bucket === 'active'}
 				<div class="mt-1 border-t border-sc-line px-3 pb-0.5 pt-1.5 font-plex-cond text-[10.5px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Move to</div>
-				{#each MOVE_TARGETS.filter((t) => t.stage !== stage) as target (target.value)}
+				{#each MOVE_TARGETS.filter((t) => canMoveStage(stage, t.stage)) as target (target.value)}
 					<button type="button" role="menuitem" class="block w-full px-3 py-1.5 text-left text-sc-ink2 hover:bg-sc-raise hover:text-sc-ink" on:click|stopPropagation={() => move(target.value)}>{target.label}</button>
 				{/each}
 				<div class="mt-1 border-t border-sc-line pt-1"></div>

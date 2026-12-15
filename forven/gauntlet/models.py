@@ -47,6 +47,10 @@ ROBUSTNESS_STEP_KEYS = (
     "regime_split",
 )
 
+# Only repeat measurements on a frozen setup. Selection, optimization,
+# promotion and operator approval are never schedulable from a gate reason.
+REPAIRABLE_VALIDATION_STEPS = (*ROBUSTNESS_STEP_KEYS, "timeframe_sweep")
+
 STEP_KEY_ALIASES = {
     "param_jitter": "parameter_jitter",
     "parameter_generator": "parameter_jitter",

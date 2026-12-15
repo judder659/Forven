@@ -65,6 +65,7 @@ describe('multi-coin containers', () => {
 		} as unknown as PaperTradingSession;
 		const [row] = buildRows({ mode: 'paper', sessions: [session], fleet: null, stats: new Map(), prices: { ETH: 2600, UNI: 6.5 }, now: Date.parse('2026-10-20T12:00:00Z') });
 		expect(row.legs[0].symbol).toBe('UNI/USDT');
+		if (!row.legMath[0]) throw new Error('A confirmed UNI position with a fresh quote must have a mark.');
 		expect(row.legMath[0].mark).toBe(6.5);
 		expect(row.legMath[0].pnl).toBeCloseTo(15); // 10 + (6.5 - 6) * 10, never ETH's 2600
 	});

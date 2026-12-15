@@ -12,6 +12,8 @@ log = logging.getLogger("forven.strategy_lifecycle")
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
+from forven.agent.promotions import agent_target
+from forven.position_caps import LivePositionCap
 from forven.db import (
     _now,
     append_audit_summary,
@@ -33,7 +35,7 @@ from forven.strategies.certification import (
 )
 from forven.strategies.params import canonicalize_params
 from forven.quick_screen_rule import combine_is_oos_metrics
-from forven.util import normalize_stage, sanitize_json_floats
+from forven.util import normalize_stage, requested_stage, sanitize_json_floats
 
 _TERMINAL_DISPLAY_STAGES = {"archived", "rejected", "backtest_failed"}
 _STRATEGY_LIST_DETAIL_METRIC_KEYS = {
@@ -51,19 +53,14 @@ class StrategyPromoteBody(BaseModel):
     from_status: str | None = Field(default=None, max_length=64)
     reason: str | None = Field(default=None, max_length=512)
     force: bool | None = Field(default=False)
-    # Explicit operator override of the capital-bearing promotion gates
-    # (gauntlet->paper, paper->live_graduated). Unlike `force` — which is
-    # deliberately neutered for those stages so automated/agent callers can
-    # never skip them — `override` is honoured for capital stages too. It is
-    # only ever sent by the operator UI after an informed confirmation that
-    # surfaces the gate's reject reason. The mainnet hard-gate
-    # (FORVEN_ALLOW_MAINNET) is separate and unaffected.
+    # A shared operator key identifies no individual caller. The agent harness
+    # can opt into stricter limits, never add permissions or choose its actor.
+    agent_request: bool = False
+    # Kept for older clients. An override never opens a promotion path.
     override: bool | None = Field(default=False)
-    # GO-LIVE-1: a transition into live_graduated additionally requires the
-    # typed confirmation phrase ("GO LIVE") and an initial per-asset notional
-    # ceiling in USD, enforced per order by forven.exchange.risk.
+    # Validate legacy typed submissions without applying a live ceiling.
     confirm: str | None = Field(default=None, max_length=32)
-    live_notional_ceiling_usd: float | None = Field(default=None, gt=0)
+    live_notional_ceiling_usd: LivePositionCap | None = None
 
 
 class LifecycleTransitionBody(BaseModel):
@@ -76,7 +73,7 @@ class LifecycleTransitionBody(BaseModel):
     override: bool | None = Field(default=False)
     # See StrategyPromoteBody: GO-LIVE-1 confirmation fields.
     confirm: str | None = Field(default=None, max_length=32)
-    live_notional_ceiling_usd: float | None = Field(default=None, gt=0)
+    live_notional_ceiling_usd: LivePositionCap | None = None
 
 
 class LifecycleCreateBody(BaseModel):
@@ -429,7 +426,10 @@ def _normalize_best_backtest_metrics(raw_metrics: object) -> dict:
         "in_sample_sharpe",
         "out_of_sample_sharpe",
         "backtest_months",
+        "start_date",
+        "end_date",
         "annualized_return_pct",
+        "annualized_return_reliable",
         "monthly_return_pct",
     ):
         if passthrough in metrics and metrics.get(passthrough) is not None:
@@ -485,9 +485,6 @@ def _apply_full_window_overlay(normalized: dict, raw: dict) -> None:
         "win_rate",
         "profit_factor",
         "total_return_pct",
-        "backtest_months",
-        "monthly_return_pct",
-        "annualized_return_pct",
         "avg_trade_pct",
         "avg_bars_held",
         "sharpe",
@@ -496,13 +493,20 @@ def _apply_full_window_overlay(normalized: dict, raw: dict) -> None:
     ):
         if combined.get(key) is not None:
             normalized[key] = combined[key]
+    # The old flat dates and reliability flag usually refer only to the held-out
+    # slice. Override even with None when the entire span cannot be established.
+    for key in ("start_date", "end_date", "monthly_return_pct", "annualized_return_pct", "annualized_return_reliable"):
+        normalized[key] = combined[key]
+    normalized["backtest_months"] = combined["backtest_months"] if combined["duration_known"] else None
+    if not combined["returns_known"]:
+        normalized["total_return_pct"] = None
     normalized["sharpe_ratio"] = combined["sharpe"]
     normalized["max_drawdown"] = combined["max_drawdown_pct"]
     normalized["winRate"] = combined["win_rate"]
     normalized["trades"] = combined["total_trades"]
     normalized["profitFactor"] = combined["profit_factor"]
     normalized["pf"] = combined["profit_factor"]
-    normalized["total_return"] = combined["total_return_pct"]
+    normalized["total_return"] = normalized["total_return_pct"]
     normalized["sharpe_is_approximation"] = True
     normalized["max_drawdown_is_approximation"] = True
 
@@ -1102,7 +1106,76 @@ def _is_stage_demotion(current_status: str, target_status: str) -> bool:
     return current_rank is not None and target_rank is not None and target_rank < current_rank
 
 
-def promote_strategy(strategy_id: str, body: StrategyPromoteBody):
+def _administrative_move(current: str, target: str, actor: str) -> bool:
+    """A deliberate operator exit, demotion or restart needs no extra approval."""
+    return actor.lower() in {"api", "manual", "user", "ui"} and (
+        target in _TERMINAL_DISPLAY_STAGES or target == "quick_screen"
+        or _is_stage_demotion(normalize_stage(current), target)
+    )
+
+
+def _blocked_transition(result: dict, target: str, current: str) -> tuple[str, str | None, dict]:
+    """A pending decision is never a successful stage write."""
+    details = {key: result[key] for key in ("reason_code", "gate_reason_code", "validation_steps", "approval_id")
+               if result.get(key) is not None}
+    actual = requested_stage(result.get("to"))
+    pending = result.get("approval_id") is not None
+    reason = str(result.get("blocked_reason") or "").strip()
+    if not reason and not pending and actual == target:
+        return actual, None, details
+    if pending:
+        reason = reason or f"Review approval #{result['approval_id']} before moving this strategy."
+    if not actual or (actual == target and (reason or pending)):
+        actual = requested_stage(result.get("from")) or current
+    return actual, reason or f"Transition blocked. Strategy remains in {actual or 'its previous stage'}.", details
+
+
+def _transition_options(current: str, target: str, actor: str, override: bool) -> dict:
+    # Pass the observed stage for a second comparison in the lifecycle writer.
+    # A stale operator click must never turn a demotion into a promotion.
+    options = {"expected_stage": normalize_stage(current)} if current else {}
+    if override:
+        options["requested_override"] = True
+    return {"force": _administrative_move(current, target, actor), "evidence": options}
+
+
+def batch_transition_strategies(ids: list[str], stage: str, reason: str) -> dict:
+    """Submit each move independently. Check the direction against current stages."""
+    from forven.brain import transition_stage
+
+    target = requested_stage(stage)
+    if target is None:
+        return {"ok": False, "transitioned": [], "failed": [
+            {"id": sid, "error": "Select an active lifecycle stage.", "reason_code": "invalid_stage"} for sid in ids
+        ]}
+    current = {}
+    if ids and target in {"gauntlet", "paper"}:
+        # A batch may contain both upward and downward moves. Force is only
+        # eligible for the latter and the writer checks direction again.
+        placeholders = ",".join("?" for _ in ids)
+        with get_db() as conn:
+            current = {row["id"]: row["stage"] for row in conn.execute(
+                f"SELECT id, COALESCE(stage, status) AS stage FROM strategies WHERE id IN ({placeholders})", ids,
+            )}
+    succeeded, failed = [], []
+    for sid in ids:
+        try:
+            source = current.get(sid) or ""
+            result = transition_stage(
+                strategy_id=sid, target_stage=stage, reason=reason, actor="ui",
+                force=_administrative_move(source, target, "ui"),
+            )
+            _, error, details = _blocked_transition(result or {}, target, source)
+            if error:
+                failed.append({"id": sid, "error": error, **details})
+            else:
+                succeeded.append(sid)
+        except Exception as exc:
+            failed.append({"id": sid, "error": str(exc)})
+    return {"ok": not failed, "transitioned": succeeded, "failed": failed}
+
+
+def promote_strategy(strategy_id: str, body: StrategyPromoteBody) -> dict:
     try:
         from forven.brain import transition_stage
     except Exception as exc:
@@ -1110,7 +1183,17 @@ def promote_strategy(strategy_id: str, body: StrategyPromoteBody):
 
     strategy_id = strategy_id.strip()
     target_status = body.to_status.strip().lower()
-    resolved_target = _to_core_status(target_status) or target_status
+    actor = "research_agent" if body.agent_request else "api"
+    if body.agent_request:
+        if body.override or body.force or body.confirm is not None or body.live_notional_ceiling_usd is not None:
+            return {"ok": False, "error": "Agent requests cannot override gates or configure live trading."}
+        try:
+            agent_target(target_status)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+    resolved_target = requested_stage(target_status)
+    if resolved_target is None:
+        return {"ok": False, "error": "Select an active lifecycle stage.", "reason_code": "invalid_stage"}
     if not strategy_id:
         return {"ok": False, "error": "strategy_id is required"}
     if not target_status:
@@ -1124,11 +1207,11 @@ def promote_strategy(strategy_id: str, body: StrategyPromoteBody):
         if not row:
             return {"ok": False, "error": "Strategy not found"}
 
-        current_status = str(row["stage"] or row["status"] or "quick_screen").strip().lower()
+        current_status = normalize_stage(row["stage"] or row["status"])
         strategy_source = str(row["source"] or "").strip().lower()
-        expected_status = _to_core_status(body.from_status) if body.from_status else None
-        if expected_status is None:
-            expected_status = (body.from_status or "").strip().lower() or None
+        expected_status = requested_stage(body.from_status) if body.from_status else None
+        if body.from_status and not expected_status:
+            return {"ok": False, "error": "Refresh to see the current stage.", "reason_code": "invalid_stage"}
         if expected_status and current_status != expected_status:
             return {
                 "ok": False,
@@ -1160,79 +1243,41 @@ def promote_strategy(strategy_id: str, body: StrategyPromoteBody):
             }
 
     try:
-        override = bool(body.override)
-        # `force` is neutered for capital stages; an explicit operator `override`
-        # re-enables the bypass for those stages (the endpoint is operator-only
-        # and actor="api" is a recognised user actor, so this can only originate
-        # from a human at the UI after an informed confirmation).
-        # Exception: a DEMOTION into paper (live_graduated -> paper) keeps force —
-        # the operator's click IS the dethrone approval, and it only ever reduces
-        # capital exposure. live_graduated as a target can never be a demotion
-        # (top rank), so every go-live guard below stays fully intact.
-        demotion = _is_stage_demotion(current_status, resolved_target)
-        force = (
-            bool(body.force)
-            and (
-                resolved_target not in {"paper", "live_graduated"}
-                or (demotion and resolved_target == "paper")
-            )
-        ) or override
-        if force and demotion and not override and resolved_target == "paper":
-            log_activity(
-                "warning",
-                "api",
-                f"Operator forced demotion: {strategy_id} from {current_status} to {resolved_target}",
-                {"strategy_id": strategy_id, "to_status": resolved_target, "reason": body.reason or ""},
-            )
-        # GO-LIVE-1: a request that can actually LAND in live_graduated (an
-        # operator override past the approval gate, or auto-live explicitly
-        # enabled) must carry the typed confirmation + initial per-asset
-        # notional ceiling. The non-override path only queues an approval; the
-        # approval endpoint collects the confirmation there instead. A valid
-        # ceiling is persisted whenever provided, before the transition.
         if resolved_target == "live_graduated":
             from forven.brain import _allow_auto_live_promotion
-            from forven.exchange.risk import set_live_notional_ceiling, validate_go_live_confirmation
+            from forven.exchange.risk import validate_go_live_confirmation
 
-            _go_live_error = validate_go_live_confirmation(body.confirm, body.live_notional_ceiling_usd)
-            if (override or _allow_auto_live_promotion()) and _go_live_error:
-                return {"ok": False, "error": _go_live_error}
-            if not _go_live_error:
-                set_live_notional_ceiling(
-                    strategy_id, float(body.live_notional_ceiling_usd), actor="api"
-                )
-        if override and resolved_target in {"paper", "live_graduated"}:
-            log_activity(
-                "warning",
-                "api",
-                f"Operator gate override: promoting {strategy_id} to {resolved_target} despite the promotion gate",
-                {"strategy_id": strategy_id, "to_status": resolved_target, "reason": body.reason or ""},
-            )
+            error = validate_go_live_confirmation(body.confirm, body.live_notional_ceiling_usd)
+            if (body.override or _allow_auto_live_promotion()) and error:
+                return {"ok": False, "error": error, "reason_code": "probation_required"}
         transition = transition_stage(
             strategy_id=strategy_id,
             target_stage=resolved_target,
-            reason=body.reason or ("Operator gate override" if override else "Manual pipeline override"),
-            actor="api",
-            force=force,
+            reason=body.reason or ("Agent lifecycle request" if body.agent_request else "Manual pipeline request"),
+            actor=actor,
+            **_transition_options(current_status, resolved_target, actor, bool(body.override)),
         )
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
 
-    actual_to = str(transition.get("to") or "").strip().lower()
-    if actual_to != resolved_target:
+    transition = transition or {}
+    actual_to, error, details = _blocked_transition(transition, resolved_target, current_status)
+    if error:
         return {
             "ok": False,
-            "error": str(transition.get("blocked_reason") or f"Transition blocked; strategy remains in {actual_to or current_status}"),
+            "error": error,
             "strategy_id": strategy_id,
-            "from_status": transition.get("from"),
+            "from_status": transition.get("from") or current_status,
             "to_status": actual_to or current_status,
+            **details,
             "updated_at": _now(),
         }
 
     log_activity(
-        "warning",
-        "api",
-        f"Manual pipeline override for {strategy_id}: {transition.get('from')} -> {transition.get('to')}",
+        "info" if body.agent_request else "warning",
+        actor,
+        f"{'Agent lifecycle request' if body.agent_request else 'Manual pipeline request'} "
+        f"for {strategy_id}: {transition.get('from')} -> {transition.get('to')}",
         {
             "strategy_id": strategy_id,
             "from_status": transition.get("from"),
@@ -1361,24 +1406,17 @@ def get_strategy_container(
     strategy_id: str,
     result_limit: int = 200,
     trade_limit: int = 500,
-):
+    *,
+    result_id: str | None = None,
+) -> dict:
+    from forven.strategy_references import container_owner
+
     target = str(strategy_id or "").strip()
     if not target:
         raise HTTPException(status_code=400, detail="strategy_id is required")
 
     with get_db() as conn:
-        strategy_row = conn.execute(
-            """
-            SELECT s.*, h.display_id AS hypothesis_display_id
-            FROM strategies s
-            LEFT JOIN hypotheses h ON h.id = s.hypothesis_id
-            WHERE LOWER(TRIM(s.id)) = LOWER(TRIM(?))
-               OR LOWER(TRIM(COALESCE(s.display_id, ''))) = LOWER(TRIM(?))
-            ORDER BY CASE WHEN LOWER(TRIM(s.id)) = LOWER(TRIM(?)) THEN 0 ELSE 1 END
-            LIMIT 1
-            """,
-            (target, target, target),
-        ).fetchone()
+        strategy_row = container_owner(conn, target, result_id)
         if not strategy_row:
             raise HTTPException(status_code=404, detail=f"strategy not found: {target}")
 
@@ -2074,82 +2112,34 @@ def _import_code_strategy(source_code: dict, source_id: str, warnings: list[str]
     }
 
 
-def transition_lifecycle_strategy(body: LifecycleTransitionBody):
+def transition_lifecycle_strategy(body: LifecycleTransitionBody) -> dict:
     from forven.brain import transition_stage
 
-    target_status = _to_core_status(body.to_state)
+    target_status = requested_stage(body.to_state)
     if not target_status:
-        raise HTTPException(status_code=400, detail=f"invalid lifecycle state: {body.to_state}")
-
+        raise HTTPException(status_code=400, detail="Select an active lifecycle stage.")
     strategy_id = body.strategy_id.strip()
     if not strategy_id:
         raise HTTPException(status_code=400, detail="strategy_id is required")
 
-    # GO-LIVE-1: same contract as promote_strategy — see the comment there.
-    # (Validated outside the try below so the 400 reaches the client verbatim.)
     if target_status == "live_graduated":
         from forven.brain import _allow_auto_live_promotion
-        from forven.exchange.risk import set_live_notional_ceiling, validate_go_live_confirmation
+        from forven.exchange.risk import validate_go_live_confirmation
 
-        _go_live_error = validate_go_live_confirmation(body.confirm, body.live_notional_ceiling_usd)
-        if (bool(body.override) or _allow_auto_live_promotion()) and _go_live_error:
-            raise HTTPException(status_code=400, detail=_go_live_error)
-        if not _go_live_error:
-            set_live_notional_ceiling(
-                strategy_id, float(body.live_notional_ceiling_usd), actor=body.actor or "api"
-            )
+        error = validate_go_live_confirmation(body.confirm, body.live_notional_ceiling_usd)
+        if (body.override or _allow_auto_live_promotion()) and error:
+            raise HTTPException(status_code=400, detail=error)
 
     try:
-        from forven.brain import _USER_ACTORS
-
-        override = bool(body.override)
-        # Same demotion exception as promote_strategy: an operator forcing a
-        # move DOWN into paper is a dethrone-by-click, not a gate bypass.
-        # Fail-soft: if the current stage can't be read, treat as non-demotion.
-        current_status = ""
-        try:
-            with get_db() as conn:
-                row = conn.execute(
-                    "SELECT COALESCE(stage, status, '') AS stage FROM strategies WHERE id = ?",
-                    (strategy_id,),
-                ).fetchone()
-            current_status = str(row["stage"] if row else "").strip().lower()
-        except Exception:
-            current_status = ""
-        demotion = _is_stage_demotion(current_status, target_status)
-        force = (
-            bool(body.force)
-            and (
-                target_status not in {"paper", "live_graduated"}
-                or (demotion and target_status == "paper")
-            )
-        ) or override
-        if force and demotion and not override and target_status == "paper":
-            log_activity(
-                "warning",
-                "api",
-                f"Operator forced demotion: {strategy_id} from {current_status} to {target_status}",
-                {"strategy_id": strategy_id, "to_state": target_status, "actor": body.actor or "api"},
-            )
+        with get_db() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(stage, status) AS stage FROM strategies WHERE id=?", (strategy_id,),
+            ).fetchone()
+        current = normalize_stage(row["stage"]) if row else ""
         actor = body.actor or "api"
-        # transition_stage only honours a force-bypass for recognised user actors,
-        # so an operator override must run under one (the lifecycle router is
-        # operator-access gated).
-        if override and actor.lower() not in _USER_ACTORS:
-            actor = "ui"
-        if override and target_status in {"paper", "live_graduated"}:
-            log_activity(
-                "warning",
-                "api",
-                f"Operator gate override: transitioning {strategy_id} to {target_status} despite the promotion gate",
-                {"strategy_id": strategy_id, "to_state": target_status, "actor": actor},
-            )
         transition = transition_stage(
-            strategy_id=strategy_id,
-            target_stage=target_status,
-            reason=body.reason or "",
-            actor=actor,
-            force=force,
+            strategy_id=strategy_id, target_stage=target_status, reason=body.reason or "", actor=actor,
+            **_transition_options(current, target_status, actor, bool(body.override)),
         )
     except Exception as exc:
         message = str(exc)
@@ -2157,15 +2147,18 @@ def transition_lifecycle_strategy(body: LifecycleTransitionBody):
             raise HTTPException(status_code=404, detail=message)
         raise HTTPException(status_code=400, detail=message)
 
-    actual_to = str(transition.get("to") or "").strip().lower()
-    if actual_to != target_status:
+    transition = transition or {}
+    actual_to, error, details = _blocked_transition(transition, target_status, current)
+    if error:
         return {
             "ok": False,
             "strategy_id": strategy_id,
-            "from_state": _to_lifecycle_state(str(transition.get("from"))),
+            "from_state": _to_lifecycle_state(transition.get("from") or current),
             "to_state": _to_lifecycle_state(actual_to),
             "actor": body.actor,
-            "reason": transition.get("blocked_reason") or body.reason or None,
+            "reason": error,
+            "error": error,
+            **details,
         }
 
     log_activity(
@@ -2178,7 +2171,7 @@ def transition_lifecycle_strategy(body: LifecycleTransitionBody):
             "to_state": _to_lifecycle_state(str(transition.get("to"))),
             "actor": body.actor,
             "reason": body.reason,
-            "force": bool(body.force),
+            "force": _administrative_move(current, target_status, actor),
         },
     )
 
@@ -2201,6 +2194,7 @@ __all__ = [
     "LifecycleCreateBody",
     "LifecycleTransitionBody",
     "StrategyPromoteBody",
+    "batch_transition_strategies",
     "create_lifecycle_strategy",
     "get_strategy_container",
     "promote_strategy",

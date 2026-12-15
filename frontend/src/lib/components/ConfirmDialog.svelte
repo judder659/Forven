@@ -13,24 +13,42 @@
 </script>
 
 <script lang="ts">
-	import { createEventDispatcher, onMount, tick } from 'svelte';
+	import { createEventDispatcher, onMount } from 'svelte';
 
 	export let spec: ConfirmDialogSpec;
 	export let busy = false;
 
 	const dispatch = createEventDispatcher<{ cancel: void; confirm: void }>();
 	let cancelButton: HTMLButtonElement;
+	let dialog: HTMLDivElement;
 	let typed = '';
 
 	$: phraseOk = !spec.phrase || typed.trim().toUpperCase() === spec.phrase.toUpperCase();
 
-	onMount(async () => {
-		await tick();
+	onMount(() => {
+		const previous = document.activeElement;
 		cancelButton?.focus();
+		return () => {
+			if (previous instanceof HTMLElement && previous.isConnected) previous.focus({ preventScroll: true });
+		};
 	});
 
 	function onKey(event: KeyboardEvent) {
-		if (event.key === 'Escape' && !busy) dispatch('cancel');
+		if (event.key === 'Escape' && !busy) {
+			event.preventDefault();
+			dispatch('cancel');
+		}
+		if (event.key !== 'Tab' || !dialog) return;
+		const focusable = [...dialog.querySelectorAll<HTMLElement>(
+			'button:enabled, input:enabled, select:enabled, textarea:enabled, a[href], [tabindex="0"]'
+		)];
+		const first = focusable[0] ?? dialog;
+		const last = focusable.at(-1) ?? dialog;
+		if (!dialog.contains(document.activeElement) ||
+			document.activeElement === (event.shiftKey ? first : last)) {
+			event.preventDefault();
+			(event.shiftKey ? last : first).focus();
+		}
 	}
 
 	function confirm() {
@@ -46,7 +64,7 @@
 	role="presentation"
 	on:click={(event) => { if (event.target === event.currentTarget && !busy) dispatch('cancel'); }}
 >
-	<div class="grid w-full max-w-md gap-3 rounded-lg border border-sc-line2 bg-sc-panel p-4 shadow-2xl" role="dialog" aria-modal="true" aria-labelledby="confirm-dialog-title" data-testid="confirm-dialog">
+	<div bind:this={dialog} tabindex="-1" class="grid w-full min-w-0 max-w-md max-h-[calc(100dvh-2rem)] overflow-auto gap-3 rounded-lg border border-sc-line2 bg-sc-panel p-4 shadow-2xl [overflow-wrap:anywhere]" role="dialog" aria-modal="true" aria-labelledby="confirm-dialog-title" data-testid="confirm-dialog">
 		<h2 id="confirm-dialog-title" class="text-[15px] font-semibold text-sc-ink">{spec.title}</h2>
 		{#if spec.warn}
 			<div class={`rounded border px-2.5 py-2 text-[12px] ${spec.danger ? 'border-[#e5574f]/45 bg-[#e5574f]/10 text-[#f3b1ab]' : 'border-sc-line2 bg-sc-panel2 text-sc-ink2'}`}>{spec.warn}</div>
@@ -54,7 +72,7 @@
 		{#if spec.rows && spec.rows.length > 0}
 			<div class="grid gap-1" data-testid="confirm-dialog-rows">
 				{#each spec.rows as [key, value]}
-					<div class="grid grid-cols-[minmax(0,1fr)_auto] gap-3 text-[12px]">
+					<div class="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-3 text-[12px]">
 						<span class="text-sc-ink3">{key}</span>
 						<span class="text-right font-plex-mono text-sc-ink">{value}</span>
 					</div>

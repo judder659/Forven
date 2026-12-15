@@ -67,3 +67,39 @@ def test_connection_directory_recovery_and_guard(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(db, "_assert_db_access_allowed", Mock(side_effect=PermissionError("denied")))
     with pytest.raises(PermissionError):
         db._connect_db(1)
+
+
+@pytest.mark.usefixtures("forven_db")
+def test_intrabar_lookup_reads_current_pipeline_override_with_one_reader(monkeypatch: pytest.MonkeyPatch) -> None:
+    from forven import api_core
+    from forven.strategies.backtest import _intrabar_resolution_enabled
+
+    key = "kernel_intrabar_resolution"
+    db.kv_set(api_core._SETTINGS_STORAGE_KEY, {key: True})
+    db.kv_set(api_core._SETTINGS_PIPELINE_STORAGE_KEY, {key: False})
+    assert api_core.get_settings()[key] is False
+    connect = Mock(wraps=db._connect_db)
+    monkeypatch.setattr(db, "_connect_db", connect)
+    assert _intrabar_resolution_enabled() is False
+    assert connect.call_count == 1
+    assert getattr(db._KV_READ_LOCAL, "connection", None) is None
+
+    db.kv_delete(api_core._SETTINGS_PIPELINE_STORAGE_KEY)
+    assert _intrabar_resolution_enabled() is True
+    db.kv_set(api_core._SETTINGS_STORAGE_KEY, {key: False})
+    assert _intrabar_resolution_enabled() is False
+    db.kv_set(api_core._SETTINGS_PIPELINE_STORAGE_KEY, {key: True})
+    assert _intrabar_resolution_enabled() is True
+
+
+@pytest.mark.usefixtures("forven_db")
+def test_intrabar_lookup_failure_still_defaults_off_and_releases_reader(monkeypatch: pytest.MonkeyPatch) -> None:
+    from forven import api_core
+    from forven.strategies.backtest import _intrabar_resolution_enabled
+
+    db.kv_set(api_core._SETTINGS_STORAGE_KEY, {"kernel_intrabar_resolution": True})
+    with monkeypatch.context() as blocked:
+        blocked.setenv("FORVEN_IN_STRATEGY_WORKER", "1")
+        assert _intrabar_resolution_enabled() is False
+    assert getattr(db._KV_READ_LOCAL, "connection", None) is None
+    assert _intrabar_resolution_enabled() is True

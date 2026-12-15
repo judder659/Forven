@@ -98,12 +98,14 @@ def test_h_r3_lock_fd_never_leaked_on_failure(monkeypatch):
     def _boom(*a, **kw):
         raise OSError("simulated post-lock failure")
 
-    monkeypatch.setattr(rw.os, "open", _tracking_open)
-    monkeypatch.setattr(rw.os, "close", _tracking_close)
-    monkeypatch.setattr(rw.os, "write", _boom)
+    # Restore Python's shared os module before pytest removes its temp dirs.
+    with monkeypatch.context() as scoped:
+        scoped.setattr(rw.os, "open", _tracking_open)
+        scoped.setattr(rw.os, "close", _tracking_close)
+        scoped.setattr(rw.os, "write", _boom)
 
-    with pytest.raises(OSError):
-        rw.acquire_runtime_worker_lock(lock_name=f"test-hr3-{os.getpid()}.lock")
+        with pytest.raises(OSError, match="simulated post-lock failure"):
+            rw.acquire_runtime_worker_lock(lock_name=f"test-hr3-{os.getpid()}.lock")
 
     assert opened_fds, "FD should have been opened"
     # Every opened FD must have been closed by the try/finally cleanup.

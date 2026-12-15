@@ -215,3 +215,36 @@ def test_supported_trade_modes_follow_the_spec_sides(sides, modes):
     assert strat.supported_trade_modes == modes
     for mode in modes:
         assert resolve_backtest_trade_mode(mode, strategy_type="rule_engine", params=strat.params, strategy_obj=strat) == (mode, None)
+
+
+def test_real_zero_feed_is_distinct_from_missing_in_creator_trace() -> None:
+    rule = {"conditions": [{"left": "funding_rate", "op": "==", "right": 0}]}
+    spec = {"entry_long": rule}
+    frame = _df([100] * 32)
+    strategy = re.RuleEngineStrategy("creator", {"spec": spec})
+    for current, expected in ((frame, False), (frame.assign(funding_rate=0.0), True)):
+        table = re.build_series_table(current, spec)
+        trace = re.RuleTrace(rule, table, {}, current.index)
+        assert bool(trace.result[-1]) is expected
+        assert bool(strategy.generate_signals(current).long_entries.iloc[-1]) is expected
+        assert strategy.generate_signal(current).entry_signal is expected
+
+
+def test_invalid_prior_bar_cannot_trigger_a_cross() -> None:
+    frame = _df([100] * 4).assign(open_interest=[-np.inf, 5.0, 2.0, 5.0])
+    spec = {"entry_short": {"conditions": [
+        {"left": "open_interest", "op": "crosses_above", "right": 3},
+    ]}}
+    strategy = re.RuleEngineStrategy("creator", {"spec": spec})
+    assert list(strategy.generate_signals(frame).short_entries) == [False, False, False, True]
+
+
+def test_indicator_derived_from_an_unavailable_feed_cannot_pass_a_permissive_threshold() -> None:
+    frame = _df([100] * 32)
+    spec = {
+        "indicators": [{"id": "funding_z", "kind": "funding_zscore", "params": {"length": 5}}],
+        "entry_long": {"conditions": [{"left": "funding_z", "op": ">=", "right": -100}]},
+    }
+    strategy = re.RuleEngineStrategy("creator", {"spec": spec})
+    assert not strategy.generate_signals(frame).long_entries.any()
+    assert not strategy.generate_signals(frame.assign(funding_rate=np.inf)).long_entries.any()

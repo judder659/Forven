@@ -46,7 +46,7 @@ import json
 # data-substrate rebuild that invalidates comparisons against prior verdicts
 # (verdicts are only evidence relative to the data they were scored on) — and
 # add a matching ENGINE_VERSION_LOG entry (test-enforced).
-BACKTEST_ENGINE_VERSION = 10
+BACKTEST_ENGINE_VERSION = 13
 
 # Append-only changelog: one entry per version, newest last. The unit test
 # asserts the newest entry matches BACKTEST_ENGINE_VERSION so a bump can never
@@ -159,6 +159,39 @@ ENGINE_VERSION_LOG += ({
     "version": 10,
     "date": "2026-09-08",
     "summary": "Size overlapping entries from reserved dollar margin and entry-equity snapshots; retain full-precision realized sizing capital and share pro-rata allocation with forward execution.",
+},)
+
+
+ENGINE_VERSION_LOG += ({
+    "version": 11,
+    "date": "2026-12-13",
+    "summary": (
+        "Funding-family backtests preserve the configured venue's hourly rates and gaps. "
+        "Bare frames use the same normalized series. Empty funding windows block the run."
+    ),
+},)
+
+
+ENGINE_VERSION_LOG += ({
+    "version": 12,
+    "date": "2026-12-13",
+    "summary": (
+        "Partial funding windows and non-finite rates no longer count as complete coverage. "
+        "Both execution paths apply only observed finite rates."
+    ),
+},)
+
+
+ENGINE_VERSION_LOG += ({
+    "version": 13,
+    "date": "2026-12-14",
+    "summary": (
+        "Require reproducible per-bar signals and pinned history. Charge both legacy fill notionals, "
+        "preserve full-precision net returns, and apply funding once at the measured size. "
+        "Only a continuous minute path can establish target-before-stop ordering. "
+        "Split and score requested date windows without counting the pre-window indicator history. "
+        "Keep price exits active when Strategy Creator entry feeds are unavailable."
+    ),
 },)
 
 

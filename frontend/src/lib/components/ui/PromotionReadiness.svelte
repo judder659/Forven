@@ -6,6 +6,7 @@
 		runTimeframeSweep,
 		type PromotionReadiness,
 		type ReadinessStep,
+		type TimeframeSweepResult,
 	} from '$lib/api/lifecycle';
 	import { addToast } from '$lib/stores/processTracker';
 	import type { QuickScreenEvidenceRow } from '$lib/utils/quickScreenReadiness';
@@ -20,6 +21,9 @@
 	let loading = true;
 	let error: string | null = null;
 	let actionRunning: string | null = null;
+	let requestId = 0;
+	type SweepNote = { message: string; tone: 'success' | 'info' | 'error' };
+	let sweepNote: SweepNote | null = null;
 
 	$: isPaperStage = stage === 'paper' || stage === 'paper_trading';
 	$: isGauntletStage = stage === 'gauntlet';
@@ -28,20 +32,38 @@
 	$: hasChecklist = isQuickScreen || isGauntletStage || isPaperStage;
 
 	const stageTitle: Record<string, string> = {
-		quick_screen: 'Quick Screen -> Gauntlet',
-		gauntlet: 'Gauntlet -> Paper Trading',
-		paper: 'Paper Trading -> Live',
-		paper_trading: 'Paper Trading -> Live',
+		quick_screen: 'Quick Screen → Gauntlet',
+		gauntlet: 'Gauntlet → Paper Trading',
+		paper: 'Paper Trading → Probation',
+		paper_trading: 'Paper Trading → Probation',
 		live_graduated: 'Live Graduated',
 	};
 
-	const liveGraduatedInfo = [
-		{ name: 'Allocation Schedule', desc: 'Weeks 1-2: 25%, Weeks 3-4: 50%, Week 5+: 100%' },
-		{ name: 'Kill Switch', desc: '30% drawdown triggers automatic position closure' },
-		{ name: 'Weekly Review', desc: 'Bottom 20% retired, top performers logged' },
-	];
+	function sweepOutcome(result: TimeframeSweepResult): SweepNote {
+		if (!result.ok) {
+			return { message: result.error || 'Sweep declined. Refresh the strategy and retry.', tone: 'error' };
+		}
+		if (!Array.isArray(result.submitted) || !Array.isArray(result.skipped)) {
+			return { message: 'Sweep results are incomplete. Refresh the strategy before retrying.', tone: 'error' };
+		}
+		const pending = new Set(result.pending ?? []);
+		const measured = result.skipped.filter((tf) => !pending.has(tf));
+		const errors = result.errors ?? [];
+		let message = `${result.submitted.length} submitted, ${measured.length} already measured`;
+		if (pending.size) message += `, ${pending.size} in progress`;
+		if (errors.length) {
+			const labels = errors.map((item) => item.timeframe).filter((tf) => /^\d{1,5}[mhdw]$/i.test(tf));
+			const detail = labels.length ? ` (${labels.join(', ')})` : '';
+			return {
+				message: `${message}, ${errors.length} failed${detail}. Check timeframe settings and market history, then retry.`,
+				tone: 'error',
+			};
+		}
+		return { message, tone: pending.size ? 'info' : 'success' };
+	}
 
 	async function loadReadiness() {
+		const active = ++requestId;
 		if (!hasChecklist) {
 			loading = false;
 			return;
@@ -56,13 +78,14 @@
 		error = null;
 		try {
 			const paper = stage === 'paper' || stage === 'paper_trading';
-			readiness = paper
+			const report = paper
 				? await getPaperLiveReadiness(strategyId)
 				: await getPromotionReadiness(strategyId);
+			if (active === requestId) readiness = report;
 		} catch (err) {
-			error = err instanceof Error ? err.message : 'Failed to load readiness';
+			if (active === requestId) error = err instanceof Error ? err.message : 'Failed to load readiness';
 		} finally {
-			loading = false;
+			if (active === requestId) loading = false;
 		}
 	}
 
@@ -74,6 +97,8 @@
 	$: if (readinessKey !== prevReadinessKey) {
 		prevReadinessKey = readinessKey;
 		readiness = null;
+		sweepNote = null;
+		actionRunning = null;
 		loadReadiness();
 	}
 
@@ -82,7 +107,7 @@
 		multi_tf_sweep: 'Multi-Timeframe Gauntlet Sweep',
 		validation_artifacts: 'Validation Suite (WFA, MC, Jitter, Cost, Regime)',
 		promotion_gate: 'Gauntlet -> Paper Promotion Gate',
-		live_gate: 'Paper -> Live Promotion Gate',
+		live_gate: 'Paper evidence for probation',
 		paper_duration: 'Paper Trading Duration',
 		paper_trades: 'Paper Trade Count',
 		paper_return: 'Paper Return',
@@ -97,7 +122,7 @@
 		multi_tf_sweep: 'Multi-Timeframe Sweep',
 		validation_artifacts: 'Validation Suite',
 		promotion_gate: 'Promotion Gate',
-		live_gate: 'Live Promotion Gate',
+		live_gate: 'Paper evidence for probation',
 		paper_duration: 'Paper Trading Duration',
 		paper_trades: 'Paper Trade Count',
 		paper_return: 'Paper Return',
@@ -108,7 +133,7 @@
 	};
 
 	const actionLabels: Record<string, string> = {
-		run_timeframe_sweep: 'Run TF Sweep',
+		run_timeframe_sweep: 'Run timeframe sweep',
 		run_optimization: 'Run Optimization',
 		apply_best_params: 'Apply Best Params',
 		run_confirmation_backtest: 'Run the Gauntlet',
@@ -204,19 +229,17 @@
 
 	async function handleAction(step: ReadinessStep) {
 		if (!step.actionable || actionRunning) return;
+		const activeKey = readinessKey;
 		actionRunning = step.actionable;
 
 		try {
 			switch (step.actionable) {
 				case 'run_timeframe_sweep': {
+					sweepNote = null;
 					const result = await runTimeframeSweep(strategyId);
-					if (result.ok) {
-						const failedCount = result.errors?.length ?? 0;
-						addToast(
-							`TF sweep: ${result.submitted?.length ?? 0} submitted, ${result.skipped?.length ?? 0} already done${failedCount ? `, ${failedCount} failed` : ''}`,
-							failedCount ? 'error' : 'success'
-						);
-					}
+					if (activeKey !== readinessKey) return;
+					sweepNote = sweepOutcome(result);
+					addToast(sweepNote.message, sweepNote.tone);
 					break;
 				}
 				case 'run_optimization':
@@ -228,29 +251,47 @@
 					break;
 			}
 		} catch (err) {
-			addToast(err instanceof Error ? err.message : 'Action failed', 'error');
+			if (activeKey !== readinessKey) return;
+			if (step.actionable === 'run_timeframe_sweep') {
+				sweepNote = { message: 'Sweep unavailable. Check the connection, then retry.', tone: 'error' };
+				addToast(sweepNote.message, sweepNote.tone);
+			} else {
+				addToast(err instanceof Error ? err.message : 'Action failed', 'error');
+			}
 		} finally {
-			actionRunning = null;
-			await loadReadiness();
+			if (activeKey === readinessKey) {
+				actionRunning = null;
+				await loadReadiness();
+			}
 		}
 	}
 </script>
 
-<div class="rounded-md space-y-2 border border-sc-line bg-sc-panel p-2.5">
-	<div class="flex items-center justify-between">
+<div class="min-w-0 space-y-2 rounded-md border border-sc-line bg-sc-panel p-2.5">
+	<div class="flex flex-wrap items-center justify-between gap-2">
 		<h3 class="text-[13px] font-semibold text-sc-ink2">
 			{stageTitle[stage] || 'Promotion Requirements'}
 		</h3>
 		{#if hasChecklist && !isQuickScreen}
 			<button
 				on:click={loadReadiness}
-				disabled={loading}
+				disabled={loading || Boolean(actionRunning)}
 				class="text-[12px] text-sc-ink3 transition-colors hover:text-sc-ink"
 			>
 				{loading ? 'Loading...' : 'Refresh'}
 			</button>
 		{/if}
 	</div>
+
+	{#if sweepNote}
+		<div
+			data-testid="sweep-outcome"
+			role={sweepNote.tone === 'error' ? 'alert' : 'status'}
+			class="min-w-0 break-words rounded-md border border-sc-line px-2 py-1.5 text-xs leading-relaxed {sweepNote.tone === 'error' ? 'text-red-400' : 'text-sc-ink2'}"
+		>
+			{sweepNote.message}
+		</div>
+	{/if}
 
 	{#if isQuickScreen}
 		<div class="space-y-1.5">
@@ -266,7 +307,7 @@
 							</div>
 							<div
 								data-testid={`readiness-detail-qs-${step.key}`}
-								class="text-[11px] leading-relaxed text-sc-ink2"
+								class="break-words text-xs leading-relaxed text-sc-ink2"
 							>
 								{step.detail}
 							</div>
@@ -282,16 +323,9 @@
 			{/each}
 		</div>
 	{:else if isLiveGraduated}
-		<div class="space-y-1">
-			{#each liveGraduatedInfo as info}
-				<div class="rounded-md flex items-center gap-2 border border-sc-line bg-sc-bg/30 px-2 py-1.5">
-					<span class="text-xs text-sc-ink3">-</span>
-					<div class="min-w-0 flex-1">
-						<div class="text-xs font-medium text-sc-ink">{info.name}</div>
-						<div class="text-[11px] text-sc-ink3">{info.desc}</div>
-					</div>
-				</div>
-			{/each}
+		<div class="space-y-1.5 text-xs leading-relaxed text-sc-ink2">
+			<p>Review current exposure and order status on <a class="underline" href="/live-trades">Live Trades</a>.</p>
+			<p>Open <a class="underline" href="/risk">Risk</a> to check the active position limits and drawdown controls.</p>
 		</div>
 	{:else if error}
 		<div class="border border-red-900 bg-red-500/5 px-2 py-1.5 text-xs text-red-400">
@@ -306,10 +340,16 @@
 			</span>
 			<span class="font-medium {readiness.ready ? 'text-emerald-300' : 'text-red-300'}">
 				{readiness.ready
-					? isPaperStage ? 'Ready for live graduation' : 'Ready for promotion'
-					: isPaperStage ? 'Not ready for live - complete steps below' : 'Not ready - complete steps below'}
+					? isPaperStage ? 'Paper evidence checks passed' : 'Ready for promotion'
+					: 'Complete the checks below to continue.'}
 			</span>
 		</div>
+
+		{#if isPaperStage}
+			<p class="text-xs leading-relaxed text-sc-ink2">
+				Review <a href="#probation" class="underline">probation eligibility and size limits</a> before confirming any live trading.
+			</p>
+		{/if}
 
 		<div class="space-y-1.5">
 			{#each readiness.steps as step}
@@ -318,14 +358,14 @@
 					data-testid={`readiness-row-${step.name}`}
 					class={`border px-2.5 py-2 ${statusTone(step.status)}`}
 				>
-					<div class="flex items-start justify-between gap-3">
-						<div class="min-w-0 flex-1 space-y-1">
+					<div class="flex flex-wrap items-start justify-between gap-2">
+						<div class="min-w-0 flex-1 basis-48 space-y-1">
 							<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink">
 								{compactStepLabels[step.name] || stepLabels[step.name] || step.name}
 							</div>
 							<div
 								data-testid={`readiness-detail-${step.name}`}
-								class="text-[11px] leading-relaxed text-sc-ink2"
+								class="break-words text-xs leading-relaxed text-sc-ink2"
 							>
 								{step.detail}
 							</div>
@@ -345,7 +385,7 @@
 							{/if}
 						</div>
 
-						<div class="flex shrink-0 items-center gap-2">
+						<div class="flex min-w-0 flex-wrap items-center gap-2">
 							<span
 								data-testid={`readiness-status-${step.name}`}
 								class={`px-2 py-0.5 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] ${statusBadgeClass(step.status)}`}
@@ -358,7 +398,7 @@
 									data-testid={`readiness-action-${step.name}`}
 									on:click={() => handleAction(step)}
 									disabled={Boolean(actionRunning)}
-									class="rounded-md shrink-0 border border-sc-line2 bg-sc-raise px-2 py-0.5 text-[12px] font-medium text-sc-ink transition-colors hover:border-sc-ink4 disabled:cursor-not-allowed disabled:opacity-50"
+									class="max-w-full break-words rounded-md border border-sc-line2 bg-sc-raise px-2 py-1.5 text-[12px] font-medium text-sc-ink transition-colors hover:border-sc-ink4 disabled:cursor-not-allowed disabled:opacity-50"
 								>
 									{actionRunning === step.actionable
 										? 'Running...'

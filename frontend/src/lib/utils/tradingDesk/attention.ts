@@ -1,5 +1,6 @@
 /** "Needs attention" items for the trading desk, built from data already on the page. */
 import type { ForvenDashboardResponse, ForvenRiskStatus } from '$lib/api';
+import type { PaperRevalidation } from '$lib/api/paper';
 import type { LiveFleet } from '$lib/api/dashboard';
 import type { DeskMode, JournalEvent } from '$lib/api/desk';
 import { describeRefusal } from './describe';
@@ -9,7 +10,14 @@ import type { Expectation, Severity } from './stats';
 
 export type SideTab = 'position' | 'why' | 'expect' | 'details';
 
+export interface AffectedStrategy {
+	strategyId: string;
+	label: string;
+	recheck?: PaperRevalidation;
+}
+
 export interface AttentionItem {
+	affected?: AffectedStrategy[];
 	id: string;
 	severity: Severity;
 	title: string;
@@ -30,6 +38,7 @@ export function buildAttention(input: {
 	expectations: Record<string, Expectation | null>;
 	/** Strategy id -> the reason the scanner refuses its new entries right now. */
 	sessionBlocks?: Record<string, string>;
+	rechecks?: Record<string, PaperRevalidation>;
 	now: number;
 }): AttentionItem[] {
 	const { mode, dashboard, risk, fleet, now } = input;
@@ -42,6 +51,7 @@ export function buildAttention(input: {
 			items.push({ id: 'trading', severity: 'fail', title: 'Trading is blocked', body: dashboard.trading_reason || 'A trading gate is closed.' });
 		}
 		for (const gate of blockingGates(dashboard)) {
+			if (gate.clear === null) continue;
 			items.push({ id: `gate-${gate.key}`, severity: 'fail', title: `${gate.name}: ${gate.value}`, body: 'New live entries are refused until this clears.' });
 		}
 		const stopsMissing = risk?.portfolio_budget_live?.stops_missing ?? 0;
@@ -58,6 +68,15 @@ export function buildAttention(input: {
 		const list = flatExitRefusals.get(event.strategy_id) ?? [];
 		list.push(event);
 		flatExitRefusals.set(event.strategy_id, list);
+	}
+
+	// The sessions endpoint is authoritative even while the slower fleet read is
+	// pending. Only coalesce the current engine hold, never stale scans or exits.
+	const engineHolds = new Map<string, AffectedStrategy>();
+	for (const [strategyId, reason] of Object.entries(input.sessionBlocks ?? {})) {
+		if (describeRefusal(reason).code !== 'engine_changed') continue;
+		const check = mode === 'paper' ? input.rechecks?.[strategyId] : undefined;
+		engineHolds.set(strategyId, { strategyId, label: '', recheck: check?.strategy_id === strategyId ? check : undefined });
 	}
 
 	for (const strategy of fleet?.strategies ?? []) {
@@ -96,7 +115,10 @@ export function buildAttention(input: {
 			});
 		}
 		const currentBlock = input.sessionBlocks?.[sid];
-		if (currentBlock) {
+		const affected = engineHolds.get(sid);
+		if (affected) {
+			affected.label = [strategy.display_name || strategy.name, strategy.symbol, strategy.timeframe].filter(Boolean).join(' · ');
+		} else if (currentBlock) {
 			// A block in force now outranks the refusal history; its Why tab carries the fix.
 			items.push({
 				id: `blocked-${sid}`,
@@ -121,6 +143,18 @@ export function buildAttention(input: {
 		if (exp?.flag) {
 			items.push({ id: `expect-${sid}`, severity: exp.flag, strategyId: sid, tab: 'expect', title: `${sid}: ${exp.headline}`, body: exp.verdict });
 		}
+	}
+
+	if (engineHolds.size > 0) {
+		const affected = [...engineHolds.values()].sort((a, b) => a.strategyId.localeCompare(b.strategyId));
+		const count = affected.length;
+		items.push({
+			id: 'engine-change', severity: 'caution', affected,
+			title: `Backtest engine changed · ${count} ${noun} ${count === 1 ? 'strategy' : 'strategies'}`,
+			body: mode === 'live'
+				? 'New live entries are blocked. An operator must review current backtest evidence for each strategy. Exit checks stay active.'
+				: 'New paper entries are blocked until the strategies pass validation on the current engine. Exit checks stay active.',
+		});
 	}
 
 	if (mode === 'live') {

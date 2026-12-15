@@ -33,8 +33,11 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+
+from forven.service_lock import ServiceLock
 
 log = logging.getLogger("forven.runtime_host")
 
@@ -47,15 +50,6 @@ STABLE_RUN_SECONDS = 300.0
 STOP_GRACE_SECONDS = 25.0
 CHILD_SHUTDOWN_DAEMON_WAIT_SECONDS = 15.0
 PROCESS_NAME = "forven-runtime-process"
-
-try:  # POSIX
-    import fcntl  # type: ignore[import-not-found]
-except ImportError:  # pragma: no cover - Windows
-    fcntl = None  # type: ignore[assignment]
-try:  # Windows
-    import msvcrt  # type: ignore[import-not-found]
-except ImportError:  # pragma: no cover - POSIX
-    msvcrt = None  # type: ignore[assignment]
 
 
 def runtime_process_enabled() -> bool:
@@ -75,62 +69,9 @@ def runtime_process_enabled() -> bool:
 # --- file lock (same mechanism as forven.runtime_worker's runtime lock) ------
 
 
-class _FileLock:
+class _FileLock(ServiceLock):
     def __init__(self, path: Path) -> None:
-        self.path = path
-        self._fd: int | None = None
-
-    @property
-    def held(self) -> bool:
-        return self._fd is not None
-
-    def try_acquire(self) -> bool:
-        if self._fd is not None:
-            return True
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(self.path), os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            try:
-                if fcntl is not None:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                elif msvcrt is not None:
-                    os.lseek(fd, _LOCK_BYTE_OFFSET, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                else:  # pragma: no cover
-                    return False
-            except (BlockingIOError, OSError):
-                return False
-            try:
-                os.ftruncate(fd, 0)
-                os.lseek(fd, 0, os.SEEK_SET)
-                os.write(fd, str(os.getpid()).encode("utf-8"))
-            except OSError:
-                pass
-            self._fd, fd = fd, -1
-            return True
-        finally:
-            if fd >= 0:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-
-    def release(self) -> None:
-        fd, self._fd = self._fd, None
-        if fd is None:
-            return
-        try:
-            if fcntl is not None:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            elif msvcrt is not None:
-                os.lseek(fd, _LOCK_BYTE_OFFSET, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-        except OSError:
-            pass
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        super().__init__(path, offset=_LOCK_BYTE_OFFSET)
 
 
 def _forven_home() -> Path:
@@ -179,12 +120,14 @@ class RuntimeProcessSupervisor:
         *,
         lock_path: Path | None = None,
         command: list[str] | None = None,
+        hold_entries: Callable[[], None] | None = None,
         lock_retry_seconds: float = LOCK_RETRY_SECONDS,
         restart_min_seconds: float = RESTART_MIN_SECONDS,
         stop_grace_seconds: float = STOP_GRACE_SECONDS,
     ) -> None:
         self._lock = _FileLock(lock_path or (_forven_home() / SUPERVISOR_LOCK_NAME))
         self._command = command
+        self._hold_entries = hold_entries
         self._lock_retry_seconds = float(lock_retry_seconds)
         self._restart_min_seconds = float(restart_min_seconds)
         self._stop_grace_seconds = float(stop_grace_seconds)
@@ -230,14 +173,20 @@ class RuntimeProcessSupervisor:
                 )
                 announced = True
             self._stop.wait(self._lock_retry_seconds)
-        if self._stop.is_set():
-            return
-        self._track()
-        backoff = self._restart_min_seconds
         try:
+            if self._stop.is_set():
+                return
+            self._track()
+            backoff = self._restart_min_seconds
             while not self._stop.is_set():
                 started = time.monotonic()
-                code = self._spawn_and_wait()
+                # A standby API can take over well after its own startup.
+                # Recheck before spawning and immediately on child exit,
+                # including the restart backoff and a failed first launch.
+                code = None
+                if self._guard_entries() and not self._stop.is_set():
+                    code = self._spawn_and_wait()
+                    self._guard_entries()
                 if self._stop.is_set():
                     break
                 ran = time.monotonic() - started
@@ -251,6 +200,15 @@ class RuntimeProcessSupervisor:
                 backoff = min(RESTART_MAX_SECONDS, backoff * 2)
         finally:
             self._lock.release()
+
+    def _guard_entries(self) -> bool:
+        try:
+            if self._hold_entries is not None:
+                self._hold_entries()
+        except Exception:
+            log.exception("Could not secure startup recovery. Check database access. Retrying before runtime start.")
+            return False
+        return True
 
     def _track(self) -> None:
         if self._tracked:
@@ -314,7 +272,9 @@ class RuntimeProcessSupervisor:
 
 
 def start_runtime_process_supervisor() -> RuntimeProcessSupervisor:
-    return RuntimeProcessSupervisor().start()
+    from forven.daemon import mark_boot_recovery_pending
+
+    return RuntimeProcessSupervisor(hold_entries=mark_boot_recovery_pending).start()
 
 
 # --- runtime process side -----------------------------------------------------
@@ -352,32 +312,14 @@ def _watch_parent(stop: threading.Event) -> None:
     stop.set()
 
 
-def _shutdown(threads: list[threading.Thread]) -> None:
-    from forven import runtime_stack
+def _shutdown(threads: list[threading.Thread], *, started: bool = True) -> None:
+    from forven.runtime_stack import finish_runtime_shutdown
+    from forven.runtime_worker import release_runtime_worker_lock
 
-    runtime_stack.STOPPING.set()  # no loop restarts from here on
-    try:
-        from forven.daemon import shutdown as daemon_shutdown
-
-        daemon_shutdown.set()
-    except Exception:  # noqa: BLE001
-        pass
-    deadline = time.monotonic() + CHILD_SHUTDOWN_DAEMON_WAIT_SECONDS
-    for thread in threads:
-        if thread.name == "forven-daemon-loop":
-            thread.join(timeout=max(0.0, deadline - time.monotonic()))
-    try:
-        from forven.lifecycle import mark_in_flight_tasks_interrupted
-
-        mark_in_flight_tasks_interrupted()
-    except Exception:  # noqa: BLE001
-        log.exception("mark_in_flight_tasks_interrupted failed in the runtime process")
-    try:
-        from forven.runtime_worker import release_runtime_worker_lock
-
-        release_runtime_worker_lock()
-    except Exception:  # noqa: BLE001
-        pass
+    finish_runtime_shutdown(
+        threads, release_runtime_worker_lock, timeout_seconds=CHILD_SHUTDOWN_DAEMON_WAIT_SECONDS,
+        interrupt_tasks=started,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -401,31 +343,51 @@ def main(argv: list[str] | None = None) -> int:
 
     log.info("Runtime process %s starting", os.getpid())
     try:
-        from forven.db import init_db
+        from forven.db import init_runtime_db
 
-        init_db()
+        init_runtime_db(worker=True)
     except Exception:  # noqa: BLE001
-        log.exception("Database init failed in the runtime process")
+        log.exception("Database init failed. Check the migration log before restarting the runtime.")
+        stop.set()
+        return 1
     try:
         from forven.model_selection import ensure_enforcement_armed
 
         ensure_enforcement_armed()
     except Exception:  # noqa: BLE001
-        log.exception("Model-selection enforcement could not be armed in the runtime process")
+        log.exception("Cannot enforce model selection. Check local storage and restart the runtime.")
+        stop.set()
+        return 1
 
-    from forven.runtime_worker import acquire_runtime_worker_lock
+    from forven.runtime_worker import acquire_runtime_worker_lock, release_runtime_worker_lock
 
     waited = 0.0
+    acquired = False
     while not stop.is_set():
         if acquire_runtime_worker_lock():
+            acquired = True
             break
         if waited == 0.0 or int(waited) % 60 == 0:
             log.info("Runtime process waiting for the runtime lock (an earlier runtime is still stopping)")
         stop.wait(2.0)
         waited += 2.0
     if stop.is_set():
+        if acquired:
+            release_runtime_worker_lock()
         logging.shutdown()
         return 0
+
+    # A dying predecessor can hold the worker lock beyond API startup.
+    # Secure this ownership handoff before any slow or fallible initialization.
+    try:
+        from forven.daemon import mark_boot_recovery_pending
+
+        mark_boot_recovery_pending()
+    except Exception:
+        log.exception("Cannot secure startup recovery. Check local storage and restart the runtime.")
+        release_runtime_worker_lock()
+        stop.set()
+        return 1
 
     # Agents use MCP tools; their registry is per process.
     try:
@@ -440,14 +402,17 @@ def main(argv: list[str] | None = None) -> int:
         log.exception("MCP server tool registration failed in the runtime process (continuing)")
 
     threads: list[threading.Thread] = []
+    started = False
     try:
         from forven.runtime_stack import start_runtime_threads
 
-        threads = start_runtime_threads(where="Runtime process")
-        stop.wait()
+        if not stop.is_set():
+            threads = start_runtime_threads(where="Runtime process")
+            started = True
+            stop.wait()
     finally:
         log.info("Runtime process %s stopping", os.getpid())
-        _shutdown(threads)
+        _shutdown(threads, started=started)
         logging.shutdown()
     return 0
 

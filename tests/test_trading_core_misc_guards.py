@@ -53,8 +53,8 @@ def test_collect_compat_paper_sessions_ignores_trades_from_prior_strategy_incarn
     new_trade_close = (created_ts + timedelta(hours=2)).isoformat()
 
     monkeypatch.setattr(
-        paper_domain.trading_domain,
-        "read_recent_trades",
+        paper_domain,
+        "get_session_trades",
         lambda limit=5000: [
             {
                 "id": "T-OLD",
@@ -109,8 +109,8 @@ def test_collect_compat_paper_sessions_surfaces_hedged_positions(forven_db, monk
     open_time = (created_ts + timedelta(hours=1)).isoformat()
 
     monkeypatch.setattr(
-        paper_domain.trading_domain,
-        "read_recent_trades",
+        paper_domain,
+        "get_session_trades",
         lambda limit=5000: [
             {
                 "id": "T-LONG",
@@ -193,6 +193,8 @@ def test_get_cached_candles_prefers_numeric_timestamp_column(tmp_path, monkeypat
 
 
 def test_force_transition_records_audit_and_warning_activity(forven_db, monkeypatch):
+    from forven.strategy_lifecycle import batch_transition_strategies
+
     _insert_strategy("S-FORCE-AUDIT", stage="rejected")
     activity_events: list[tuple[str, str, str]] = []
     monkeypatch.setattr(
@@ -221,7 +223,28 @@ def test_force_transition_records_audit_and_warning_activity(forven_db, monkeypa
     audit_summary = json.loads(row["audit_summary"] or "[]")
     event_details = json.loads(event["details_json"] or "{}")
 
-    assert result["to"] == "paper"
+    # A legacy force request must record the attempt without admitting a
+    # rejected strategy directly to paper, even for the owner.
+    assert result["to"] == "rejected" and result["reason_code"] == "quick_screen_required"
+    assert audit_summary[-1]["event"] == "stage_transition_blocked"
+    assert audit_summary[-1]["from"] == audit_summary[-1]["to"] == "rejected"
+    assert audit_summary[-1]["requested_to"] == "paper" and audit_summary[-1]["force_requested"] is True
+    assert event_details["motion"] == "quick_screen_required"
+    assert event_details["force_requested"] is True and event_details["requested_stage"] == "paper"
+
+    # The same owner can legitimately restore it to Quick Screen for a fresh
+    # assessment. The ordinary operator path still audits that authority.
+    recovery = batch_transition_strategies(["S-FORCE-AUDIT"], "quick_screen", "Revalidate after correction")
+    assert recovery == {"ok": True, "transitioned": ["S-FORCE-AUDIT"], "failed": []}
+    with get_db() as conn:
+        row = conn.execute("SELECT stage, audit_summary FROM strategies WHERE id='S-FORCE-AUDIT'").fetchone()
+        event = conn.execute(
+            "SELECT details_json FROM strategy_events WHERE strategy_id='S-FORCE-AUDIT' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    assert row["stage"] == "quick_screen"
+    audit_summary = json.loads(row["audit_summary"])
+    event_details = json.loads(event["details_json"])
+    assert audit_summary[-1]["event"] == "stage_transition"
     assert audit_summary[-1]["force"] is True
     assert event_details["force"] is True
     assert any(level == "warning" and source == "brain" for level, source, _message in activity_events)

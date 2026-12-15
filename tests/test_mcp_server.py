@@ -70,7 +70,7 @@ class StubClient:
         self.calls.append(("GET", path, params))
         return self._lookup(path)
 
-    def post(self, path: str, json_body: dict | None = None) -> Any:
+    def post(self, path: str, json_body: dict | None = None, *, timeout: float | None = None) -> Any:
         self.calls.append(("POST", path, json_body))
         if path == "/api/ai-dropzone/sessions":
             self._session_counter += 1
@@ -275,3 +275,156 @@ def test_cost_stress_without_a_backtest_still_submits():
     body = _cost_stress_body([])
 
     assert body == {"strategy_id": "S00001", "symbol": "BTC/USDT", "timeframe": "1h"}
+
+
+def test_tool_reference_and_workflow_match_the_published_schema() -> None:
+    import re
+    from pathlib import Path
+
+    tools = {t.name: t for t in asyncio.run(build_server(client=StubClient()).list_tools())}
+    manual = (Path(__file__).resolve().parents[1] / "docs" / "mcp-server.md").read_text(encoding="utf-8")
+    assert set(re.findall(r"^\| `(forven_[a-z_]+)` \|", manual, re.MULTILINE)) == set(tools)
+    assert "STEP 5" in tools["forven_run_gauntlet_candidate"].description
+    assert "STEP 6" in tools["forven_get_gate_report"].description
+    for name in ("forven_run_backtest", "forven_run_optimization", "forven_run_robustness"):
+        assert "Optional" in tools[name].description
+        assert "STEP" not in tools[name].description
+    assert "forven serve" not in manual
+
+
+def _manual_probe(client: StubClient, **options: Any) -> dict[str, Any]:
+    _, response = asyncio.run(build_server(client=client).call_tool(
+        "forven_run_robustness", {"strategy_id": "S1", "dataset_id": "BTC/USDT-1h", "tests": ["jitter"], **options},
+    ))
+    return response
+
+
+def test_manual_validation_takes_the_reports_current_baseline_without_searching_names() -> None:
+    report = {"ok": True, "strategy_id": "S1", "agent_may_promote": False, "latest_result": {"result_id": "canonical"}}
+    stub = StubClient(responses={
+        "/api/lifecycle/strategies/S1/gate-report": report,
+        "/api/results": [{"result_id": "experiment"}, {"strategy_id": "S11", "result_id": "other"}],
+        "/api/robustness/param-jitter/submit": {"result_id": "r1", "status": "running"},
+    })
+    response = _manual_probe(stub)
+    assert response["ok"] and response["baseline_result_id"] == "canonical"
+    assert stub.calls == [
+        ("GET", "/api/lifecycle/strategies/S1/gate-report", None),
+        ("POST", "/api/robustness/param-jitter/submit", {"strategy_id": "S1", "result_id": "canonical"}),
+    ]
+    report["latest_result"] = None
+    stub.calls.clear()
+    response = _manual_probe(stub)
+    assert not response["ok"] and "baseline" in response["errors"]["param_jitter"]
+    assert stub.calls == [("GET", "/api/lifecycle/strategies/S1/gate-report", None)]
+
+
+def test_manual_validation_preserves_a_running_or_waiting_workflow() -> None:
+    for status in ("pending", "running"):
+        stub = StubClient(responses={
+            "/api/lifecycle/strategies/S1/gate-report": {
+                "ok": True, "strategy_id": "S1", "agent_may_promote": False, "workflow": {"status": status},
+            },
+        })
+        response = _manual_probe(stub, baseline_result_id="explicit")
+        assert response["status"] == "workflow_managed"
+        assert response["submitted"] == {}
+        assert stub.calls == [("GET", "/api/lifecycle/strategies/S1/gate-report", None)]
+
+
+def test_manual_validation_checks_the_selected_baseline_before_submitting() -> None:
+    good = {"strategy_id": "S1", "result_type": "backtest", "result_id": "explicit"}
+    for override in (
+        {"strategy_id": "S11"}, {"result_id": "other"}, {"strategy_id": None}, {"deleted_at": "yesterday"},
+        {"config": {"what_if": True}}, {"config": {"offline_example": True}}, {"metrics": {"error": "failed"}},
+        {"result_type": "holdout"}, {"config": {"status": "pending"}}, {"metrics": {"status": "invalid"}},
+    ):
+        client = StubClient(responses={
+            "/api/lifecycle/strategies/S1/gate-report": {"ok": True, "strategy_id": "S1", "agent_may_promote": False},
+            "/api/results/explicit": {**good, **override},
+        })
+        report = _manual_probe(client, baseline_result_id="explicit")
+        assert not report["ok"] and not report["submitted"]
+        assert all(method == "GET" for method, *_ in client.calls)
+    client = StubClient(responses={
+        "/api/lifecycle/strategies/S1/gate-report": {"ok": True, "strategy_id": "S1", "agent_may_promote": False},
+        "/api/results/explicit": good,
+        "/api/robustness/param-jitter/submit": {"result_id": "r1", "status": "running"},
+    })
+    assert _manual_probe(client, baseline_result_id="explicit")["ok"]
+    assert client.calls[-1] == ("POST", "/api/robustness/param-jitter/submit", {"strategy_id": "S1", "result_id": "explicit"})
+
+
+def test_blocked_workflow_defers_only_its_scheduled_tests_and_new_evidence() -> None:
+    report = {
+        "ok": True, "strategy_id": "S1", "agent_may_promote": False, "workflow": {"status": "blocked_runtime"},
+        "latest_result": {"result_id": "confirmation"},
+        "blockers": [{"validation_reruns": {
+            "parameter_jitter": "scheduled", "walk_forward": "changed",
+            "cost_stress": "exhausted", "regime_split": "held", "timeframe_sweep": "scheduled",
+        }}],
+    }
+    path = "/api/lifecycle/strategies/S1/gate-report"
+    cost = "/api/robustness/cost-stress/submit"
+    regime = "/api/robustness/regime-split/submit"
+    monte = "/api/robustness/monte-carlo/submit"
+    stub = StubClient(responses={
+        path: report, cost: {"result_id": "cost"}, regime: {"result_id": "regime"}, monte: {"result_id": "monte"},
+    })
+    managed = _manual_probe(stub, tests=["jitter", "parameter-jitter", "wfa"])
+    assert managed["status"] == "workflow_managed" and managed["submitted"] == {}
+    assert managed["deferred"] == {"param_jitter": "scheduled", "walk_forward": "changed"}
+    assert stub.calls == [("GET", path, None)]
+
+    stub.calls.clear()
+    # A manual repair or an independent validation still runs in a mixed request.
+    partial = _manual_probe(stub, tests=["cost", "jitter", "walkforward", "regime_split", "montecarlo"])
+    assert partial["ok"] and not partial["errors"]
+    assert partial["deferred"] == managed["deferred"]
+    assert set(partial["submitted"]) == {"cost_stress", "regime_split", "monte_carlo"}
+    assert "forven_get_gate_report" in partial["next"]
+    assert stub.calls == [
+        ("GET", path, None),
+        ("POST", cost, {"strategy_id": "S1", "symbol": "BTC/USDT", "timeframe": "1h", "baseline_result_id": "confirmation"}),
+        ("POST", regime, {"result_id": "confirmation"}), ("POST", monte, {"result_id": "confirmation"}),
+    ]
+
+
+def test_paper_rechecks_own_pending_validation_only_until_pass_or_operator_hold() -> None:
+    path = "/api/lifecycle/strategies/S1/gate-report"
+    jitter = "/api/robustness/param-jitter/submit"
+    for state in ("queued", "running", "retry", "held", "passed"):
+        queue = {"status": state, "strategy_id": "S1", "reason_code": "validation_pending"}
+        stub = StubClient(responses={
+            path: {
+                "ok": True, "strategy_id": "S1", "stage": "paper", "agent_may_promote": False,
+                "latest_result": {"result_id": "confirmation"}, "execution": {"paper_revalidation": queue},
+                "next_action": {"key": "wait"},
+            },
+            jitter: {"result_id": "manual"},
+        })
+        result = _manual_probe(stub)
+        if state in {"held", "passed"}:
+            assert result["submitted"]["param_jitter"]["result_id"] == "manual"
+            assert stub.calls[-1] == ("POST", jitter, {"strategy_id": "S1", "result_id": "confirmation"})
+        else:
+            assert result["status"] == "workflow_managed" and not result["submitted"]
+            assert result["paper_revalidation"] == queue and result["deferred"] == {"param_jitter": state}
+            assert "paper" in result["next"] and "forven_get_gate_report" in result["next"]
+            assert stub.calls == [("GET", path, None)]
+
+
+def test_workflow_repair_requests_survive_a_wait_on_a_different_test() -> None:
+    for state in ("held", "removed", "exhausted", "unavailable"):
+        stub = StubClient(responses={
+            "/api/lifecycle/strategies/S1/gate-report": {
+                "ok": True, "strategy_id": "S1", "agent_may_promote": False,
+                "latest_result": {"result_id": "confirmation"}, "workflow": {"status": "blocked_runtime"},
+                "blockers": [{"validation_reruns": {"parameter_jitter": state, "cost_stress": "scheduled"}}],
+                "next_action": {"key": "wait"},
+            },
+            "/api/robustness/param-jitter/submit": {"result_id": "requested"},
+        })
+        result = _manual_probe(stub)
+        assert result["ok"] and result["submitted"]["param_jitter"]["result_id"] == "requested"
+        assert not result.get("deferred")

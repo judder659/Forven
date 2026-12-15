@@ -128,6 +128,33 @@ def test_install_adds_menu_entry(checkout, tmp_path):
     assert not (tmp_path / "share" / "applications" / "forven.desktop").exists()
 
 
+def test_installed_shortcut_requires_both_a_display_and_the_gtk_launcher(checkout, tmp_path: Path) -> None:
+    root, run = checkout
+    python = tmp_path / "Desktop Python"
+    python.write_text("#!/bin/sh\n[ \"$1\" = -c ]\n", encoding="utf-8")
+    python.chmod(0o755)
+    desktop = {"FORVEN_GUI_PYTHON": str(python), "DISPLAY": ":1", "WAYLAND_DISPLAY": ""}
+    entry = tmp_path / "share" / "applications" / "forven.desktop"
+    assert run("install", extra_env=desktop).returncode == 0
+    assert f'Exec="{root}/launcher.sh" menu' in entry.read_text()
+    (root / "scripts").mkdir()
+    shutil.copy(ROOT / "scripts" / "launcher_gtk.py", root / "scripts")
+    assert run("install", extra_env=desktop).returncode == 0
+    assert f'Exec="{root}/launcher.sh" gui' in entry.read_text()
+    assert "Terminal=false" in entry.read_text()
+    assert run("install", extra_env={**desktop, "DISPLAY": ""}).returncode == 0
+    assert "Terminal=true" in entry.read_text()
+
+
+def test_install_reports_an_unwritable_desktop_directory(checkout, tmp_path: Path) -> None:
+    _root, run = checkout
+    blocked = tmp_path / "not-a-directory"
+    blocked.write_text("preserved")
+    result = run("install", extra_env={"XDG_DATA_HOME": str(blocked)})
+    assert result.returncode != 0 and "Added Forven" not in result.stdout
+    assert blocked.read_text() == "preserved"
+
+
 def test_autostart_without_systemd_uses_desktop_login(checkout, tmp_path):
     root, run = checkout
     xdg = {"FORVEN_AUTOSTART_MODE": "xdg"}
@@ -209,3 +236,19 @@ def test_gtk_window_builds():
         timeout=60,
     )
     assert "constructed successfully" in result.stdout, result.stdout + result.stderr
+
+
+def test_gtk_without_a_display_reports_the_terminal_alternative(tmp_path):
+    py = _gtk_python()
+    if py is None:
+        pytest.skip("GTK 3 for Python is not installed")
+    result = subprocess.run(
+        [py, str(ROOT / "scripts" / "launcher_gtk.py"), "--smoke-test"],
+        env={"HOME": str(tmp_path), "PATH": os.environ["PATH"], "GDK_BACKEND": "x11"},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert result.returncode != 0
+    assert "launcher.sh menu" in result.stderr
+    assert "Traceback" not in result.stderr

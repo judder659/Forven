@@ -2,7 +2,7 @@
 // linked to the tab that holds its proof, and a headline composed from the findings.
 
 import type { Baseline, HeldBack, StressRow, WalkForwardEvidence } from './evidence';
-import { ALPHA_T_BAR, DSR_BAR } from './evidence';
+import { ALPHA_T_BAR } from './evidence';
 import type { BookStats } from './ladder';
 import { fmtEtaRates, fmtEtaWindow, type GateEta } from './lifecycle';
 import type { Concentration, ExitGroup, Slice } from './metrics';
@@ -57,6 +57,13 @@ export function buildFindings(input: FindingsInput): Finding[] {
 	const heldBaseline: Baseline | null = held?.baseline ?? null;
 	const wfBaseline: Baseline | null = input.walkForward?.baseline ?? null;
 
+	if (held?.state === 'review') {
+		out.push({
+			key: 'held-review', tone: 'caution', title: 'Held-back result needs review.',
+			body: held.guidance, short: 'review the sealed result', rule: 'verified held-back evidence',
+			target: { tab: 'robustness', anchor: 'rb-holdout' },
+		});
+	}
 	// 1. Unseen data: out-of-sample and the held-back test.
 	if (oos && isNum(oos.totalReturn)) {
 		if (oos.totalReturn <= 0) {
@@ -105,15 +112,18 @@ export function buildFindings(input: FindingsInput): Finding[] {
 	// 3. Statistical confidence.
 	const wfT = wfBaseline?.alphaT ?? null;
 	const heldT = heldBaseline?.alphaT ?? null;
-	if ((isNum(input.dsr) && input.dsr < DSR_BAR) || (isNum(wfT) && wfT < ALPHA_T_BAR)) {
+	const confidence = input.stressRows.find(row => row.key === 'deflated_sharpe');
+	const weakAlpha = isNum(wfT) && wfT < ALPHA_T_BAR;
+	if (confidence?.weak || weakAlpha) {
 		const parts = [
-			isNum(input.dsr) ? `Deflated Sharpe ${fmtNum(input.dsr)}: a ${fmtPct(input.dsr * 100, 0, false)} chance the edge is real after selection bias (${DSR_BAR} is the usual bar).` : null,
-			isNum(wfT) ? `Alpha over buy & hold and trend has t = ${fmtNum(wfT)} walk-forward${isNum(heldT) ? ` and ${fmtNum(heldT)} held-back` : ''} (about ${ALPHA_T_BAR} is significant).` : null,
+			confidence?.weak ? `Backtest Deflated Sharpe was ${confidence.value}. Threshold ${confidence.thresholdText}.` : null,
+			weakAlpha ? `Alpha over buy & hold and trend has t = ${fmtNum(wfT)} walk-forward${isNum(heldT) ? ` and ${fmtNum(heldT)} held-back` : ''} (about ${ALPHA_T_BAR} is significant).` : null,
 		].filter(Boolean);
 		out.push({
-			key: 'confidence', tone: 'caution', title: 'The edge is not statistically confirmed.',
+			key: 'confidence', tone: confidence?.verdict === 'FAIL' ? 'fail' : 'caution', title: 'The edge is not statistically confirmed.',
 			body: parts.join(' '), short: 'the edge is not statistically confirmed',
-			rule: `deflated Sharpe < ${DSR_BAR} or alpha t < ${ALPHA_T_BAR}`, target: { tab: 'robustness', anchor: 'rb-dsr' },
+			rule: [confidence?.weak ? `Deflated Sharpe < ${confidence.bullet?.threshold}` : null, weakAlpha ? `alpha t < ${ALPHA_T_BAR}` : null].filter(Boolean).join(' or '),
+			target: { tab: 'robustness', anchor: confidence?.weak ? 'rb-dsr' : 'rb-wfa' },
 		});
 	}
 
@@ -159,8 +169,8 @@ export function buildFindings(input: FindingsInput): Finding[] {
 		});
 	}
 
-	// 7. Failed gates (anything the gate itself rejected).
-	for (const row of input.stressRows.filter((item) => item.tone === 'fail' && item.key !== 'held_back')) {
+	// 7. Other failed gates. Held-back and confidence already have dedicated findings.
+	for (const row of input.stressRows.filter((item) => item.tone === 'fail' && item.key !== 'held_back' && item.key !== 'deflated_sharpe')) {
 		out.push({
 			key: `fail-${row.key}`, tone: 'fail', title: `${row.label} failed.`,
 			body: `${row.value}${row.thresholdText ? ` against ${row.thresholdText}` : ''}. ${row.evidence}.`,

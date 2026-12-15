@@ -485,6 +485,8 @@ def test_gauntlet_step_loop_runs_via_tracked_sync_job(monkeypatch, forven_db):
     """The gauntlet tick must dispatch through _run_sync_job (under the job-id
     contextvar) so its timed-out worker thread is registered as a zombie —
     that is what makes the B-30 lock-holding apply to gauntlet tick overlap."""
+    from forven import paper_revalidation
+
     captured: dict = {}
 
     async def fake_run_sync_job(fn, *args, timeout_seconds=None, **kwargs):
@@ -501,7 +503,13 @@ def test_gauntlet_step_loop_runs_via_tracked_sync_job(monkeypatch, forven_db):
         "payload": json.dumps({"kind": "gauntlet_step_loop", "max_workflows": 7}),
     }
 
-    status, error = asyncio.run(scheduler.run_job(job))
+    # The scheduler also starts a real replay pass outside _run_sync_job.
+    # Finish it before teardown switches the worker to another test's DB.
+    try:
+        status, error = asyncio.run(scheduler.run_job(job))
+    finally:
+        assert paper_revalidation._PASS_LOCK.acquire(timeout=10), "Paper replay worker did not finish"
+        paper_revalidation._PASS_LOCK.release()
 
     from forven.gauntlet.engine import tick_active_gauntlet_workflows
 

@@ -44,6 +44,32 @@ def _finished(job_id: str) -> dict:
     pytest.fail("background job did not finish")
 
 
+def test_offline_example_stays_separate_from_evidence_from_enqueue_onward(
+    queued_body: BacktestSubmitBody, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pending = threading.Event()
+
+    def example(body: BacktestSubmitBody, *, job_id: str, result_id: str) -> dict:
+        assert body.offline_example
+        assert pending.wait(5)
+        return {"job_id": job_id, "result_id": result_id, "status": "succeeded"}
+
+    monkeypatch.setattr(core, "post_backtest_submit", example)
+    queued_body.offline_example = True
+    job = backtest_jobs.submit_backtest_job(queued_body)
+    try:
+        assert jobs.get_job_compat(job["job_id"])["type"] == "example"
+        with get_db() as conn:
+            stored = conn.execute(
+                "SELECT result_type,config_json FROM backtest_results WHERE result_id=?", (job["result_id"],),
+            ).fetchone()
+            assert stored["result_type"] == "example"
+            assert json.loads(stored["config_json"])["offline_example"] is True
+    finally:
+        pending.set()
+    assert _finished(job["job_id"])["status"] == "succeeded"
+
+
 def test_slow_backtest_returns_before_completion_and_preserves_identity(queued_body, monkeypatch):
     started, release = threading.Event(), threading.Event()
     captured = {}

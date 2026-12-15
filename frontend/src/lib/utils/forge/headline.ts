@@ -23,7 +23,7 @@ function plural(n: number, one: string, many = `${one}s`): string {
 export function forgeHeadline(input: HeadlineInput): string[] {
 	const sentences: string[] = [];
 	const trading = input.live + input.paper;
-	if (trading === 0) sentences.push('Nothing is trading forward yet.');
+	if (trading === 0) sentences.push('No strategies are trading on paper or live yet.');
 	else if (input.live === 0) sentences.push(`${plural(input.paper, 'strategy', 'strategies')} on paper, none live yet.`);
 	else if (input.paper === 0) sentences.push(`${input.live} live, none on paper.`);
 	else sentences.push(`${input.live} live and ${input.paper} on paper.`);
@@ -48,7 +48,7 @@ export function forgeHeadline(input: HeadlineInput): string[] {
 	}
 
 	if (input.attention !== null) {
-		sentences.push(input.attention === 0 ? 'Nothing needs you.' : `${plural(input.attention, 'thing')} ${input.attention === 1 ? 'needs' : 'need'} you.`);
+		sentences.push(input.attention === 0 ? 'No items need attention.' : `${plural(input.attention, 'item')} ${input.attention === 1 ? 'needs' : 'need'} attention.`);
 	}
 	return sentences;
 }

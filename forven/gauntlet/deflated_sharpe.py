@@ -47,6 +47,8 @@ the DSR is computed over:
 
 from __future__ import annotations
 
+from forven.transition_evidence import VISIBLE_BASELINE_SQL
+
 import logging
 import math
 
@@ -384,17 +386,9 @@ def _judgeable_trade_count(metrics: dict) -> float:
     The larger of the headline, out-of-sample and in-sample counts (see
     gauntlet.tasks._quick_screen_trade_count).
     """
-    from forven.policy import metrics_trade_count
+    from forven.quick_screen_rule import largest_sample_trades
 
-    counts = [
-        metrics_trade_count(section)
-        for section in (
-            metrics,
-            metrics.get("out_of_sample") or metrics.get("oos"),
-            metrics.get("in_sample") or metrics.get("is"),
-        )
-    ]
-    return max((float(c) for c in counts if c is not None), default=0.0)
+    return largest_sample_trades(metrics) or 0.0
 
 
 def _sibling_trial_ids(conn, strategy_ids: list[str], min_trades: int) -> set[str]:
@@ -412,10 +406,8 @@ def _sibling_trial_ids(conn, strategy_ids: list[str], min_trades: int) -> set[st
         chunk = strategy_ids[i : i + 500]
         placeholders = ",".join("?" for _ in chunk)
         rows = conn.execute(
-            f"""SELECT strategy_id, metrics_json FROM backtest_results
-                WHERE strategy_id IN ({placeholders})
-                  AND LOWER(TRIM(COALESCE(result_type, 'backtest'))) = 'backtest'
-                  AND (deleted_at IS NULL OR TRIM(COALESCE(deleted_at, '')) = '')""",
+            f"""SELECT strategy_id, metrics_json FROM backtest_results br
+                WHERE strategy_id IN ({placeholders}) AND {VISIBLE_BASELINE_SQL}""",
             tuple(chunk),
         ).fetchall()
         for row in rows:
@@ -588,6 +580,7 @@ def compute_strategy_dsr(
     default_trials: int | None = None,
     with_reason: bool = False,
     dry_run: bool = False,
+    pipeline_config: dict | None = None,
 ) -> dict | None:
     """Best-effort DSR for a strategy's latest backtest. Returns None on any issue.
 
@@ -597,7 +590,8 @@ def compute_strategy_dsr(
     configured default), then scales the trial count by the swarm-level cluster
     attempts (issue #17, scoped by ``dsr_swarm_scope``). The scopes actually
     used are returned (``trade_scope``, ``swarm_scope``, ...).
-    Never raises — DSR is advisory, not on the critical path.
+    Status readers can supply the same current configuration they display.
+    On failure, callers enforcing this check must treat missing evidence as a hold.
 
     dsr-gate-fails-open (2026-07-25): pass ``with_reason=True`` and every
     unavailability path returns ``{"dsr": None, "reason": <code>, "unavailable": True}``
@@ -613,12 +607,13 @@ def compute_strategy_dsr(
 
         from forven.db import get_db
 
-        try:
-            from forven.policy import load_pipeline_config
+        if pipeline_config is None:
+            try:
+                from forven.policy import load_pipeline_config
 
-            pipeline_config = load_pipeline_config() or {}
-        except Exception:
-            pipeline_config = {}
+                pipeline_config = load_pipeline_config() or {}
+            except Exception:
+                pipeline_config = {}
         rob = pipeline_config.get("robustness_thresholds", {}) or {}
         if default_trials is None:
             try:
@@ -656,14 +651,7 @@ def compute_strategy_dsr(
                 }
 
         with get_db() as conn:
-            bt = conn.execute(
-                """SELECT result_id, config_json, metrics_json FROM backtest_results
-                   WHERE strategy_id = ?
-                     AND LOWER(TRIM(COALESCE(result_type, 'backtest'))) = 'backtest'
-                     AND (deleted_at IS NULL OR TRIM(COALESCE(deleted_at, '')) = '')
-                   ORDER BY datetime(created_at) DESC LIMIT 1""",
-                (strategy_id,),
-            ).fetchone()
+            bt = conn.execute(_LATEST_BACKTEST_SQL, (strategy_id,)).fetchone()
             # ALL non-deleted optimization runs (newest first), not just the latest:
             # selection bias accumulates across re-optimizations (see
             # _cumulative_n_trials). The latest row still drives trial_sharpe_var.
@@ -800,18 +788,18 @@ def compute_strategy_dsr(
 # --- Paper->live evidence (2026-10 gate plan) -------------------------------------
 
 
+_LATEST_BACKTEST_SQL = f"""
+    SELECT result_id, config_json, metrics_json FROM backtest_results br
+    WHERE br.strategy_id = ? AND {VISIBLE_BASELINE_SQL}
+    ORDER BY julianday(br.created_at) DESC, br.created_at DESC, br.rowid DESC LIMIT 1
+"""
+
+
 def _latest_backtest_row(strategy_id: str):
     from forven.db import get_db
 
     with get_db() as conn:
-        return conn.execute(
-            """SELECT result_id, config_json, metrics_json FROM backtest_results
-               WHERE strategy_id = ?
-                 AND LOWER(TRIM(COALESCE(result_type, 'backtest'))) = 'backtest'
-                 AND (deleted_at IS NULL OR TRIM(COALESCE(deleted_at, '')) = '')
-               ORDER BY datetime(created_at) DESC LIMIT 1""",
-            (strategy_id,),
-        ).fetchone()
+        return conn.execute(_LATEST_BACKTEST_SQL, (strategy_id,)).fetchone()
 
 
 def load_backtest_trade_returns(strategy_id: str, pipeline_config: dict | None = None) -> tuple[list[float], dict]:
@@ -837,7 +825,7 @@ def trade_returns_for_row(bt, pipeline_config: dict | None = None) -> tuple[list
     rob = (pipeline_config or {}).get("robustness_thresholds", {}) or {}
     from forven.api_core import get_backtest_result
 
-    detail = get_backtest_result(bt["result_id"], remote_skip=True)
+    detail = get_backtest_result(bt["result_id"], remote_skip=True, trades_only=True)
     trades = detail.get("trades") if isinstance(detail, dict) else None
     if not isinstance(trades, list) or not trades:
         return [], {"reason": "no_trades_in_artifact", "result_id": bt["result_id"]}
@@ -877,6 +865,7 @@ def compute_live_dsr(
     forward_returns: list[float],
     *,
     pipeline_config: dict | None = None,
+    confirmation_result_id: str | None = None,
 ) -> dict:
     """Deflated Sharpe over backtest PLUS forward paper trades, read-only.
 
@@ -904,10 +893,31 @@ def compute_live_dsr(
             default_trials = int(rob.get("deflated_sharpe_default_trials", 50) or 50)
         except (TypeError, ValueError):
             default_trials = 50
-        backtest, info = load_backtest_trade_returns(strategy_id, pipeline_config)
-        joined = _standardised(backtest) + _standardised(list(forward_returns or []))
-        if len(joined) < 2:
-            return {"dsr": None, "reason": info.get("reason") or "insufficient_trade_returns", "unavailable": True}
+        if confirmation_result_id is None:
+            backtest, info = load_backtest_trade_returns(strategy_id, pipeline_config)
+        else:
+            # Probation compares matched paper trades with their signed-off
+            # confirmation, even when newer exploratory runs are available.
+            with get_db() as conn:
+                bt = conn.execute(
+                    f"""SELECT result_id, config_json, metrics_json FROM backtest_results br
+                        WHERE br.strategy_id=? AND br.result_id=? AND {VISIBLE_BASELINE_SQL}""",
+                    (strategy_id, confirmation_result_id),
+                ).fetchone()
+            if not bt:
+                return {"dsr": None, "unavailable": True, "reason": "confirmation_unavailable"}
+            backtest, info = trade_returns_for_row(bt, pipeline_config)
+        # One variable series cannot stand in for both halves of the live
+        # guard. Missing or constant returns have no usable volatility scale.
+        historical = _standardised(backtest)
+        forward = _standardised(list(forward_returns or []))
+        if not historical or not forward:
+            missing = "backtest" if not historical else "forward"
+            return {
+                "dsr": None, "unavailable": True, "reason": f"insufficient_{missing}_returns",
+                "n_obs_backtest": len(historical), "n_obs_forward": len(forward), "backtest_source": info,
+            }
+        joined = historical + forward
 
         with get_db() as conn:
             opt_rows = conn.execute(
@@ -947,8 +957,8 @@ def compute_live_dsr(
         result = deflated_sharpe_ratio(joined, n_trials, None)
         result.update(
             scope="backtest_plus_forward",
-            n_obs_backtest=len(_standardised(backtest)),
-            n_obs_forward=len(_standardised(list(forward_returns or []))),
+            n_obs_backtest=len(historical),
+            n_obs_forward=len(forward),
             n_trials_base=int(n_trials_base),
             n_optimization_runs=int(n_runs),
             swarm_cluster_attempts=int(swarm_attempts),

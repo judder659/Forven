@@ -37,8 +37,6 @@
 	import ChartWorkspace from '$lib/components/chart/ChartWorkspace.svelte';
 	import EquityChart from '$lib/components/EquityChart.svelte';
 	import HeatmapChart from '$lib/components/charts/HeatmapChart.svelte';
-	import RobustnessPanel from '$lib/components/robustness/RobustnessPanel.svelte';
-	import GauntletStatusCard from '$lib/components/robustness/GauntletStatusCard.svelte';
 	import ExecutionSettingsFields from '$lib/components/lab/ExecutionSettingsFields.svelte';
 	import ContainerHeatmap from '$lib/components/strategy/ContainerHeatmap.svelte';
 	import ContainerMarkets from '$lib/components/strategy/ContainerMarkets.svelte';
@@ -93,8 +91,8 @@
 	import MonthlyHeatmap from '$lib/components/strategy/container/MonthlyHeatmap.svelte';
 	import TradeTable from '$lib/components/strategy/container/TradeTable.svelte';
 	import LifecycleRail from '$lib/components/strategy/container/LifecycleRail.svelte';
-	import ProbationPanel from '$lib/components/probation/ProbationPanel.svelte';
 	import type { ProbationStatus } from '$lib/api/probation';
+	import { probationPermissions } from '$lib/utils/probation';
 	import VerdictCard from '$lib/components/strategy/container/VerdictCard.svelte';
 	import StandingCard from '$lib/components/strategy/container/StandingCard.svelte';
 	import CoinBreakdown from '$lib/components/strategy/container/CoinBreakdown.svelte';
@@ -103,6 +101,7 @@
 	import EvidenceTimeline from '$lib/components/strategy/container/EvidenceTimeline.svelte';
 	import AttributionCard from '$lib/components/strategy/container/AttributionCard.svelte';
 	import ForwardCone from '$lib/components/strategy/container/ForwardCone.svelte';
+	import StrategyGateOutcome from '$lib/components/lifecycle/StrategyGateOutcome.svelte';
 	import GateCard from '$lib/components/strategy/container/GateCard.svelte';
 	import StressMatrix from '$lib/components/strategy/container/StressMatrix.svelte';
 	import WalkForwardFolds from '$lib/components/strategy/container/WalkForwardFolds.svelte';
@@ -122,6 +121,7 @@
 		profitConcentration,
 		readSlice,
 		regimeSlices,
+		runExecution,
 		runSlices,
 		sideSlices,
 		tradeRows,
@@ -140,6 +140,7 @@
 	import { bookStats, buildLadder, paperEquityPath } from '$lib/utils/strategyContainer/ladder';
 	import { buildRail, fmtEtaWindow, paperGateEta, stageEntries } from '$lib/utils/strategyContainer/lifecycle';
 	import { buildFindings, summarizeVerdict } from '$lib/utils/strategyContainer/verdict';
+	import { assertLinkedReport, baselineEligible, localReturnPath, offlineExample, validReportId } from '$lib/utils/strategyContainer/reportLink';
 	import { fmtDateUtc, fmtNum, fmtUsd, humanizeStrategyType, toNumber } from '$lib/utils/strategyContainer/format';
 
 	// ── Display-name editing ─────────────────────────────────────────────────────
@@ -320,9 +321,9 @@
 	let loading = true;
 	let error = '';
 	let lastLoadedId = '';
+	let resolvedRoute = '';
 	let container: StrategyContainerPayload | null = null;
-	// Header-level stage control; owns the promote/demote/archive confirm flow
-	// (including the gate-blocked -> informed-override path) from ANY tab.
+	// Stage changes from every tab share the same gated confirmation flow.
 	let stageControl: StageControl | null = null;
 	let submitStatus: SubmitStatus = 'idle';
 	let submitMessage = '';
@@ -408,6 +409,21 @@
 		n_trials: 100,
 	};
 
+	// Opening a summary should not download five test runners or start their
+	// status polling. Once opened, keep form state while the section collapses.
+	async function loadValidationTools() {
+		const [gauntlet, tests] = await Promise.all([
+			import('$lib/components/robustness/GauntletStatusCard.svelte'),
+			import('$lib/components/robustness/RobustnessPanel.svelte'),
+		]);
+		return { GauntletStatusCard: gauntlet.default, RobustnessPanel: tests.default };
+	}
+
+	const loadProbationPanel = () => import('$lib/components/probation/ProbationPanel.svelte').then(module => module.default);
+	let runnersOpen = false;
+	let validationTools: ReturnType<typeof loadValidationTools> | null = null;
+	$: if (runnersOpen && !validationTools) validationTools = loadValidationTools();
+
 	let selectedRobustnessTest: GauntletTestKey = 'walk_forward';
 	let robustnessStatusOverrides: Partial<Record<GauntletTestKey, GauntletTestEntry>> = {};
 
@@ -429,10 +445,27 @@
 	let pickedResultId = '';
 	let pickedLoading = false;
 	let pickedError = '';
+	let pickedSequence = 0;
+	let openedLink = '';
+	$: linkedReportId = $page.url.searchParams.get('resultId') ?? '';
+	$: routeStrategyId = $page.params.id ?? '';
+	// Built-in links can predate startup's canonical ID assignment. A second
+	// saved run under the same alias can belong to another historical reference.
+	$: routeKey = JSON.stringify([routeStrategyId, /^S\d+$/i.test(routeStrategyId) ? '' : linkedReportId]);
+	$: strategyId = resolvedRoute === routeKey && container ? container.strategy.id : routeStrategyId;
+	$: reportLinkKey = linkedReportId ? JSON.stringify([routeStrategyId, linkedReportId]) : '';
+	$: if (container && resolvedRoute === routeKey && !loading && reportLinkKey && reportLinkKey !== openedLink) {
+		openedLink = reportLinkKey;
+		void showLinkedReport(linkedReportId, container.strategy.id);
+	}
+	$: if (!reportLinkKey && openedLink) {
+		openedLink = '';
+		clearPickedReport();
+	}
 	$: referenceRunId = String(activeRunItem?.result_id ?? '').trim();
 	$: performanceTargetId = performanceRunId || referenceRunId;
-	$: usingReferenceRun = !performanceRunId || performanceRunId === referenceRunId;
-	$: usingPickedRun = !usingReferenceRun && pickedResultId === performanceRunId;
+	$: usingPickedRun = Boolean(pickedResultId) && pickedResultId === performanceRunId;
+	$: usingReferenceRun = !usingPickedRun && (!performanceRunId || performanceRunId === referenceRunId);
 	$: performanceResult = usingReferenceRun
 		? overviewResult
 		: usingPickedRun
@@ -460,23 +493,62 @@
 	$: perfTradeStats = tradeStats(perfTrades);
 	$: perfDrawdowns = drawdownPeriods(perfOosCurve);
 	$: perfMonths = monthlyReturns(perfCurve);
-	$: perfCapital = Number(performanceResult?.config?.initial_capital) > 0 ? Number(performanceResult?.config?.initial_capital) : 10000;
+	$: perfCapital = runExecution(performanceResult).capital;
 
-	async function selectPerformanceRun(resultId: string): Promise<void> {
-		const id = String(resultId || '').trim();
-		performanceRunId = id === referenceRunId ? '' : id;
-		if (!performanceRunId) return;
-		pickedResultId = id;
+	function clearPickedReport(): void {
+		pickedSequence++;
+		performanceRunId = '';
+		pickedResultId = '';
 		pickedResult = null;
 		pickedError = '';
+		pickedLoading = false;
+	}
+
+	async function showLinkedReport(id: string, owner: string): Promise<void> {
+		// History clicks also seed an editable draft. A deep link must only
+		// select the report, including runs outside the first history page.
+		activeTab = 'runs';
+		selectedResultId = null;
+		selectedResult = null;
+		selectedResultSection = null;
+		selectedChartContext = null;
+		const pending = selectPerformanceRun(id, owner);
+		await tick();
+		if (!destroyed && typeof document !== 'undefined' && pickedResultId === id) {
+			document.getElementById('run-report')?.scrollIntoView?.({ block: 'start' });
+		}
+		await pending;
+	}
+
+	async function selectPerformanceRun(resultId: string, owner?: string): Promise<void> {
+		const id = String(resultId || '');
+		clearPickedReport();
+		if (!owner && id === referenceRunId) return;
+		const sequence = pickedSequence;
+		performanceRunId = id;
+		pickedResultId = id;
 		pickedLoading = true;
 		try {
+			if (!validReportId(id)) throw new Error('Invalid report ID. Choose a saved backtest from history.');
 			const response = await getResult(id);
-			if (pickedResultId === id) pickedResult = response;
+			if (destroyed || sequence !== pickedSequence) return;
+			if (owner) assertLinkedReport(response, id, owner);
+			pickedResult = response;
 		} catch (err) {
-			if (pickedResultId === id) pickedError = err instanceof Error ? err.message : 'Failed to load the run';
+			if (!destroyed && sequence === pickedSequence) {
+				pickedError = err instanceof Error ? err.message : 'Failed to load the run';
+			}
 		} finally {
-			if (pickedResultId === id) pickedLoading = false;
+			if (!destroyed && sequence === pickedSequence) pickedLoading = false;
+		}
+	}
+
+	function retryReport(): void {
+		if (usingReferenceRun && activeRunItem) {
+			overviewResultId = '';
+			void loadOverviewResult(activeRunItem);
+		} else if (container) {
+			void selectPerformanceRun(performanceTargetId, container.strategy.id);
 		}
 	}
 
@@ -498,7 +570,7 @@
 		const sequence = ++evidenceSequence;
 		evidenceLoading = true;
 		const next = await loadContainerEvidence(targetStrategyId).catch(() => EMPTY_EVIDENCE);
-		if (destroyed || sequence !== evidenceSequence || strategyId !== targetStrategyId) return;
+		if (destroyed || sequence !== evidenceSequence || container?.strategy.id !== targetStrategyId) return;
 		evidence = next;
 		evidenceLoading = false;
 	}
@@ -519,6 +591,7 @@
 	$: jitterPayload = bagOf(evidence.payloads.parameter_jitter?.payload);
 	$: costPayload = bagOf(evidence.payloads.cost_stress?.payload);
 	$: regimePayload = bagOf(evidence.payloads.regime_split?.payload);
+	$: dsrPolicy = evidence.gauntlet ? evidence.gauntlet.deflated_sharpe_policy : null;
 	$: dsrValue = toNumber(evidence.gauntlet?.deflated_sharpe?.dsr);
 	$: dsrTrials = toNumber(evidence.gauntlet?.deflated_sharpe?.n_trials);
 	$: gauntletComposite = toNumber(evidence.gauntlet?.composite_robustness_score);
@@ -540,7 +613,7 @@
 	$: refCurve = refUsesFull ? refFullCurve : refOosCurve;
 	$: refBenchmark = curvePoints(refUsesFull ? overviewResult?.benchmark_curve_full : overviewResult?.benchmark_curve);
 	$: refOosStart = refUsesFull && refOosCurve.length ? refOosCurve[0].t : null;
-	$: refCapital = Number(overviewResult?.config?.initial_capital) > 0 ? Number(overviewResult?.config?.initial_capital) : 10000;
+	$: refCapital = runExecution(overviewResult).capital;
 
 	// Forward evidence: paper and live books, never summed.
 	$: bookTrades = growthTrades ?? executionTrades;
@@ -566,37 +639,49 @@
 	// how many matched paper trades, and for slow strategies days, it needs.
 	let probationStatus: ProbationStatus | null = null;
 	$: if (container?.strategy.id && probationStatus && probationStatus.strategy_id !== container.strategy.id) probationStatus = null;
+	$: gateSnapshot = evidence.explain?.id === container?.strategy.id
+		&& (evidence.explain?.stage === currentLifecycleStage || evidence.explain?.stage === 'reference')
+		? evidence.explain : null;
+	$: gateProbation = gateSnapshot?.evidence?.probation;
+	$: liveBlock = probationStatus?.entry_block || gateSnapshot?.evidence?.live_entry_block || null;
+	$: liveNotice = currentLifecycleStage !== 'live_graduated' ? null
+		: liveBlock ? 'New entries blocked'
+		: !probationStatus && !gateSnapshot ? 'Authorization unconfirmed' : null;
+	$: permissions = probationPermissions(probationStatus);
 	$: probationEntry = probationStatus?.entry ?? null;
-	$: paperNeedDays = probationEntry?.need_days ? probationEntry.need_days : null;
-	$: paperNeedTrades = probationEntry?.need_trades ?? null;
+	$: paperNeedDays = probationEntry?.need_days ?? gateProbation?.need_days ?? null;
+	$: paperNeedTrades = probationEntry?.need_trades ?? gateProbation?.need_trades ?? null;
+	$: confirmedTrades = probationEntry?.confirmation?.matched ?? gateProbation?.matched ?? null;
 	$: paperProgress =
 		currentLifecycleStage === 'paper'
 			? {
 					days: probationEntry?.paper_days ?? (paperStageStart && Number.isFinite(Date.parse(paperStageStart)) ? (Date.now() - Date.parse(paperStageStart)) / 86_400_000 : null),
 					needDays: paperNeedDays,
-					trades: probationEntry?.confirmation?.matched ?? 0,
+					trades: confirmedTrades,
 					needTrades: paperNeedTrades,
 				}
 			: null;
+	$: probationSize = probationStatus?.in_probation ? probationStatus.record?.size_pct
+		: gateSnapshot?.pipeline_stage === 'probation' ? gateProbation?.size_pct : null;
 	$: probationProgress =
-		currentLifecycleStage === 'live_graduated' && probationStatus?.in_probation && probationStatus.record
+		currentLifecycleStage === 'live_graduated' && probationSize != null
 			? {
-					sizePct: probationStatus.record.size_pct,
-					liveTrades: probationStatus.live?.live_trades ?? 0,
-					graduateTrades: probationStatus.ladder?.graduate_trades ?? 10,
+					sizePct: probationSize,
+					liveTrades: probationStatus?.live?.live_trades ?? gateProbation?.live_trades ?? null,
+					graduateTrades: probationStatus?.ladder?.graduate_trades ?? gateProbation?.graduate_trades ?? null,
 				}
 			: null;
 	$: refOosRate = tradesPerMonth(refSlices.outOfSample);
 	$: heldRate = tradesPerMonth(readSlice(heldBack?.metrics));
 	$: tradesPerWeek = refOosRate === null ? null : (refOosRate * 12) / 52;
 	$: gateEta =
-		currentLifecycleStage === 'paper'
+		currentLifecycleStage === 'paper' && confirmedTrades != null
 			? paperGateEta({
 					now: Date.now(),
 					stageStart: paperStageStart,
 					needDays: paperNeedDays,
 					needTrades: paperNeedTrades,
-					closedTrades: probationEntry?.confirmation?.matched ?? 0,
+					closedTrades: confirmedTrades,
 					rates: [refOosRate, heldRate],
 				})
 			: null;
@@ -642,41 +727,52 @@
 		paper: paperProgress,
 		liveDays: liveRampInfo ? liveRampInfo.daysLive : null,
 		probation: probationProgress,
+		liveNotice,
 	});
 	$: railGate = (() => {
 		const stage = currentLifecycleStage;
+		if (liveNotice) return { label: 'Live controls', headline: liveNotice, detail: liveBlock || 'Verify live permissions in the probation panel.', terminal: '' };
+		if (gateSnapshot?.status === 'untestable') return { label: 'Unable to test', headline: '', detail: '', terminal: gateSnapshot.gate_reason || 'Check the data and strategy before retrying.' };
+		if (gateSnapshot?.pending_approval) return { label: 'Operator review', headline: 'Awaiting approval', detail: gateSnapshot.next_action?.label || '', terminal: '' };
 		if (stage in TERMINAL_STAGES) return { label: 'Pipeline', headline: '', detail: '', terminal: TERMINAL_STAGES[stage] };
+		if (gateSnapshot && (stage === 'quick_screen' || stage === 'gauntlet')) {
+			return {
+				label: gateSnapshot.next_transition?.label ?? 'Pipeline',
+				headline: gateSnapshot.gate_reason || 'Review current evidence.',
+				detail: gateSnapshot.next_action?.label ?? '', terminal: '',
+			};
+		}
 		if (stage === 'quick_screen') return { label: 'Next gate · quick screen → gauntlet', headline: 'Entry gate on its own backtest.', detail: 'Checklist below.', terminal: '' };
 		if (stage === 'gauntlet') {
 			return {
 				label: 'Next gate · gauntlet → paper',
 				headline: gauntletPassed !== null && gauntletTotal !== null ? `${gauntletPassed} of ${gauntletTotal} robustness tests passed${gauntletStale ? ` (${gauntletStale} stale)` : ''}.` : 'Robustness suite.',
-				detail: heldBack?.verdict === 'PASS' ? 'Held-back test passed.' : heldBack?.verdict === 'FAIL' ? 'Held-back test failed.' : 'The held-back test runs last.',
+				detail: heldBack?.verdict === 'PASS' ? 'Held-back test passed.' : heldBack?.verdict === 'FAIL' ? 'Held-back test failed.' : heldBack?.guidance ?? 'Check the held-back evidence in Robustness.',
 				terminal: '',
 			};
 		}
 		if (stage === 'paper') {
-			const failing = probationEntry?.failing ?? [];
+			const failing = permissions.entry.failing;
 			return {
 				label: 'Next step · paper → probation',
 				headline: !probationEntry
-					? 'Probation checks loading.'
-					: probationEntry.eligible
+					? 'Check eligibility in the probation panel.'
+					: permissions.start
 						? 'Every probation check passes.'
-						: `${failing.length} probation ${failing.length === 1 ? 'check' : 'checks'} to go.`,
-				detail: probationEntry?.eligible
-					? 'Start it in the panel below.'
-					: gateEta && gateEta.remainingTrades > 0
+						: failing.length ? `${failing.length} probation ${failing.length === 1 ? 'check' : 'checks'} to go.` : 'Entry awaiting verification.',
+				detail: permissions.start
+					? 'Review the starting size and confirm live trading in the panel below.'
+					: failing[0]?.key === 'paper_confirmation' && gateEta && gateEta.remainingTrades > 0
 						? `Earliest ${fmtEtaWindow(gateEta)} at the backtest's pace.`
-						: failing[0] ? `${failing[0].label}.` : '',
+						: failing[0]?.label ?? '',
 				terminal: '',
 			};
 		}
 		if (stage === 'live_graduated' && probationProgress) {
 			return {
 				label: 'Next step · probation → full size',
-				headline: `${probationProgress.liveTrades} of ${probationProgress.graduateTrades} live trades.`,
-				detail: `Trading at ${Math.round(probationProgress.sizePct)}% size; full size needs the graduation checks and GO LIVE.`,
+				headline: `${probationProgress.liveTrades ?? '—'} of ${probationProgress.graduateTrades ?? '—'} live trades.`,
+				detail: permissions.graduation.failing[0]?.detail || `Trading at ${Math.round(probationProgress.sizePct)}% size. Full size requires every graduation check.`,
 				terminal: '',
 			};
 		}
@@ -800,7 +896,7 @@
 	$: tabList = [
 		{ key: 'summary', label: 'Overview', count: null },
 		{ key: 'parameters', label: 'Parameters', count: null },
-		{ key: 'runs', label: 'Backtests', count: backtestHistoryRaw.length },
+		{ key: 'runs', label: 'Backtests', count: backtestHistoryRaw.length || null },
 		{ key: 'robustness', label: 'Robustness', count: null },
 		{ key: 'execution', label: 'Paper & live', count: (paperBook?.count ?? 0) + (liveBook?.count ?? 0) },
 		{ key: 'activity', label: 'Activity', count: container?.events?.length ?? 0 },
@@ -850,11 +946,11 @@
 		}
 	}
 
-	$: strategyId = $page.params.id ?? '';
-	$: returnTo = $page.url.searchParams.get('returnTo') || '/lab';
+	$: returnTo = localReturnPath($page.url.searchParams.get('returnTo'), $page.url);
 
 	$: backtestHistoryRaw = container?.history.backtests ?? [];
-	$: pinnedBacktestId = (container?.strategy?.pinned_backtest_id ?? '').toString().trim();
+	$: savedPin = (container?.strategy?.pinned_backtest_id ?? '').toString().trim();
+	$: pinnedBacktestId = backtestHistoryRaw.some((row) => row.result_id === savedPin && !baselineEligible(row)) ? '' : savedPin;
 	// The active/default Gauntlet run is pinned to the very top of the list (and
 	// rendered green) regardless of the current sort, so the run actually driving
 	// paper/live is always the first row the operator sees.
@@ -870,11 +966,11 @@
 		(pinnedBacktestId
 			? backtestHistoryRaw.find((item) => item.result_id === pinnedBacktestId)
 			: null) ??
-		[...backtestHistoryRaw].sort(
+		backtestHistoryRaw.filter(baselineEligible).sort(
 			(left, right) => parseTimestamp(right.created_at) - parseTimestamp(left.created_at),
 		)[0] ??
 		null;
-	$: if ((activeTab === 'summary' || activeTab === 'runs') && activeRunItem && String(activeRunItem.result_id || '').trim() !== overviewResultId) {
+	$: if (!loading && (activeTab === 'summary' || (activeTab === 'runs' && usingReferenceRun)) && activeRunItem && String(activeRunItem.result_id || '').trim() !== overviewResultId) {
 		void loadOverviewResult(activeRunItem);
 	}
 	$: hasRunDetail = resultLoading || !!resultError || !!selectedResult;
@@ -1159,7 +1255,7 @@
 	let growthTrades: Record<string, unknown>[] | null = null;
 	let growthTradesLoadedFor = '';
 
-	$: if (container && strategyId && growthTradesLoadedFor !== strategyId) {
+	$: if (container && resolvedRoute === routeKey && strategyId && growthTradesLoadedFor !== strategyId) {
 		growthTradesLoadedFor = strategyId;
 		void loadGrowthTrades(strategyId);
 	}
@@ -1808,13 +1904,13 @@
 		}));
 	}
 
-	const PROBATION_TOOLTIP = 'Live with real money at reduced size (25%, then 50%) until its live trades confirm the backtest. Goes back to paper by itself if live results drift from the backtest.';
+	const PROBATION_TOOLTIP = 'Live trading at reduced size. The probation panel shows the current size, thresholds and automatic controls. Full size requires every graduation check.';
 
 	const PIPELINE_STAGES = [
 		{ key: 'quick_screen', label: 'Quick Screen', tooltip: 'Initial filter over a 1yr backtest: positive return, IS Sharpe, max drawdown, plus required validation artifacts.' },
 		{ key: 'gauntlet', label: 'Gauntlet', tooltip: 'Robustness testing: walk-forward, Monte Carlo, parameter jitter, cost stress, and regime split.' },
-		{ key: 'paper', label: 'Paper Trading', tooltip: 'Forward paper trading with no money. Probation starts once enough paper trades match the backtest, paper is at breakeven or better and the edge covers costs.' },
-		{ key: 'live_graduated', label: 'Live', tooltip: 'Real money. A paper strategy gets here through probation at reduced size; full size needs 10 live trades, a live result at breakeven or better and GO LIVE.' },
+		{ key: 'paper', label: 'Paper Trading', tooltip: 'Simulated trading. Probation requires that enough paper trades match the backtest and all other entry checks pass.' },
+		{ key: 'live_graduated', label: 'Live', tooltip: 'Real money. Probation begins at reduced size. Full size requires all graduation checks and explicit authorization.' },
 	] as const;
 
 	$: gauntletMinScore = pipelineThresholds?.gauntlet?.min_robustness_score ?? null;
@@ -3981,6 +4077,7 @@
 			if (selectedResultId !== resultId) return;
 			selectedResult = resultResponse;
 		} catch (err) {
+			if (destroyed || selectedResultId !== resultId) return;
 			selectedChartContext = null;
 			chartLoading = false;
 			resultError = err instanceof Error ? err.message : 'Failed to load backtest result';
@@ -4334,12 +4431,14 @@
 	}
 
 	async function setBacktestRowAsDefault(item: StrategyContainerHistoryItem): Promise<void> {
-		if (!container || settingDefaultParams) return;
+		if (!container || settingDefaultParams || !baselineEligible(item)) return;
+		const target = container.strategy.id;
 		const params = getBacktestParamDraft(item);
 		if (Object.keys(params).length === 0) return;
 		const openPositionWarning = describeOpenPositionWarning(
 			await fetchOpenPositionSummary(container.strategy.id),
 		);
+		if (container?.strategy.id !== target || !backtestHistoryRaw.includes(item) || settingDefaultParams) return;
 		const warnings = [executionEditWarning(params), openPositionWarning].filter(Boolean).join('\n\n');
 		const confirmMessage = warnings
 			? `Set this backtest as the strategy default?\n\nIts parameters will drive paper trading and live execution, and its metrics will display on the Lab manager.\n\n${warnings}`
@@ -4446,8 +4545,11 @@
 	}
 
 	async function loadContainer(options: { autoOpenLatestBacktest?: boolean } = {}) {
-		if (!strategyId) return;
+		if (!routeStrategyId) return;
 		const loadSequence = ++prebuiltLoadSequence;
+		const targetKey = routeKey;
+		clearPickedReport();
+		openedLink = options.autoOpenLatestBacktest ? reportLinkKey : '';
 		loading = true;
 		error = '';
 		selectedResult = null;
@@ -4482,13 +4584,21 @@
 		let loadSucceeded = false;
 		try {
 			const [payload, datasetCatalog, nextPipelineSettings, nextPipelineThresholds] = await Promise.all([
-				getStrategyContainer(strategyId, { result_limit: 300, trade_limit: 500 }),
+				getStrategyContainer(routeStrategyId, {
+					result_limit: 300, trade_limit: 500,
+					...(validReportId(linkedReportId) ? { result_id: linkedReportId } : {}),
+				}),
 				getDatasets().catch(() => []),
 				getPipelineSettings().catch(() => null),
 				getPipelineConfig().catch(() => null),
 			]);
-			container = payload;
-			void refreshEvidence(strategyId);
+			if (destroyed || loadSequence !== prebuiltLoadSequence || targetKey !== routeKey) return;
+			// Even a malformed history response cannot make an example the default.
+			const visibleRuns = payload.history.backtests.filter((item) => !offlineExample(item));
+			const canonicalRuns = visibleRuns.filter(baselineEligible);
+			resolvedRoute = targetKey;
+			container = { ...payload, history: { ...payload.history, backtests: visibleRuns } };
+			void refreshEvidence(payload.strategy.id);
 			availableDatasets = Array.isArray(datasetCatalog) ? datasetCatalog : [];
 			pipelineSettings = nextPipelineSettings;
 			pipelineThresholds = nextPipelineThresholds;
@@ -4499,8 +4609,8 @@
 			// (the pinned one), else the newest run.
 			const pinnedRunId = String(payload.strategy.pinned_backtest_id ?? '').trim();
 			const defaultRun =
-				(pinnedRunId ? payload.history.backtests.find((item) => item.result_id === pinnedRunId) : undefined) ??
-				payload.history.backtests[0];
+				(pinnedRunId ? canonicalRuns.find((item) => item.result_id === pinnedRunId) : undefined) ??
+				canonicalRuns[0];
 			const resolvedStartDate = toDateInput(defaultRun?.start_date) || defaultOneYearRange.startDate;
 			const resolvedEndDate = toDateInput(defaultRun?.end_date) || defaultOneYearRange.endDate;
 
@@ -4522,16 +4632,17 @@
 			executionDraft = buildContainerExecutionDefaults();
 			gauntletDraftSource = 'defaults';
 			gauntletDraftSourceId = '';
-			backtestParamDrafts = buildBacktestParamDraftMap(payload.history.backtests);
+			backtestParamDrafts = buildBacktestParamDraftMap(visibleRuns);
 			expandedBacktestParamsId = null;
 			backtestParamRunnerId = null;
 			parameterSaveMessage = '';
 			parameterSaveError = '';
 			if (options.autoOpenLatestBacktest) {
-				nextSelectedBacktest = payload.history.backtests[0] ?? null;
+				nextSelectedBacktest = canonicalRuns[0] ?? null;
 			}
 			loadSucceeded = true;
 		} catch (err) {
+			if (destroyed || loadSequence !== prebuiltLoadSequence || targetKey !== routeKey) return;
 			container = null;
 			availableDatasets = [];
 			pipelineSettings = null;
@@ -4542,7 +4653,7 @@
 			addParamHelperText = '';
 			error = err instanceof Error ? err.message : 'Failed to load container';
 		} finally {
-			loading = false;
+			if (!destroyed && loadSequence === prebuiltLoadSequence && targetKey === routeKey) loading = false;
 		}
 		if (loadSucceeded && loadSequence === prebuiltLoadSequence && !destroyed) {
 			void loadPrebuiltStrategies()
@@ -4791,8 +4902,8 @@
 	}
 
 
-	$: if (strategyId && strategyId !== lastLoadedId) {
-		lastLoadedId = strategyId;
+	$: if (routeStrategyId && routeKey !== lastLoadedId) {
+		lastLoadedId = routeKey;
 		void loadContainer();
 	}
 
@@ -4815,7 +4926,7 @@
 		<header class="bg-sc-bg">
 			<div class={`mx-auto grid max-w-[1480px] gap-3.5 px-5 pt-3.5 ${container && !loading && !error ? 'pb-3' : 'pb-3.5'}`}>
 				<div class="flex flex-wrap items-center gap-2 text-[12px] text-sc-ink3">
-					<button type="button" class="transition-colors hover:text-sc-ink" on:click={goBack}>‹ Back</button>
+					<button type="button" data-testid="strategy-back" class="transition-colors hover:text-sc-ink" on:click={goBack}>‹ Back</button>
 					<span class="text-sc-ink4">·</span>
 					<span>The Forge</span>
 					<span class="text-sc-ink4">/</span>
@@ -4985,12 +5096,22 @@
 				{#if container && !loading && !error}
 					<LifecycleRail stages={railStages} tooltips={{ ...stageTooltips, probation: PROBATION_TOOLTIP }} gateLabel={railGate.label} gateHeadline={railGate.headline} gateDetail={railGate.detail} terminalNote={railGate.terminal} />
 					{#if currentLifecycleStage === 'paper' || currentLifecycleStage === 'live_graduated'}
-						<ProbationPanel
-							strategyId={container.strategy.id}
-							refreshKey={`${currentLifecycleStage}|${container.strategy.state_changed_at ?? ''}`}
-							on:changed={() => loadContainer()}
-							on:status={(event) => (probationStatus = event.detail)}
-						/>
+						<div id="probation" tabindex="-1" class="scroll-mt-44 min-w-0 rounded-lg focus-visible:outline focus-visible:outline-2 focus-visible:outline-sc-ink2">
+							{#await loadProbationPanel()}
+								<div class="mt-2 text-xs text-sc-ink2" role="status">Loading probation controls…</div>
+							{:then ProbationPanel}
+								<ProbationPanel
+									strategyId={container.strategy.id}
+									refreshKey={`${currentLifecycleStage}|${container.strategy.state_changed_at ?? ''}`}
+									on:changed={() => loadContainer()}
+									on:status={(event) => (probationStatus = event.detail)}
+								/>
+							{:catch}
+								<div role="alert" class="mt-2 text-xs text-sc-ink2">
+									Probation controls unavailable. <button type="button" class="underline" on:click={() => window.location.reload()}>Reload page</button>
+								</div>
+							{/await}
+						</div>
 					{/if}
 				{/if}
 				{#if container && !loading && !error && isExecutingStage(currentLifecycleStage)}
@@ -5072,6 +5193,7 @@
 								testsStale={gauntletStale}
 								{heldBack}
 								dsr={dsrValue}
+								{dsrPolicy}
 								{dsrTrials}
 								{tradesPerWeek}
 							/>
@@ -5080,7 +5202,7 @@
 							<article class="rounded-md grid content-start gap-3 border border-sc-line bg-sc-panel p-4" data-testid="summary-growth">
 								<div class="flex flex-wrap items-baseline justify-between gap-2">
 									<div>
-										<h2 class="m-0 text-[13px] font-semibold text-sc-ink">Growth of {fmtUsd(refCapital, 0, false)}</h2>
+										<h2 class="m-0 text-[13px] font-semibold text-sc-ink">{refCapital !== null ? `Growth of ${fmtUsd(refCapital, 0, false)}` : 'Equity curve'}</h2>
 										<div class="text-[11px] text-sc-ink3">
 											{#if activeRunItem}
 												Run {referenceRunId} · {pinnedBacktestId && pinnedBacktestId === referenceRunId ? 'pinned, drives paper and live' : 'newest; the saved defaults drive execution'}{refUsesFull ? ' · the shaded span is in-sample' : ''}
@@ -5115,6 +5237,17 @@
 								<EvidenceTimeline segments={timelineSegments} folds={walkForwardEvidence?.folds ?? []} />
 							</article>
 							<GateCard title={`Next step · ${gateTitle}`} eta={gateEta} needDays={paperNeedDays} needTrades={paperNeedTrades}>
+							{#if gateSnapshot}
+								<StrategyGateOutcome gate={gateSnapshot} refreshing={evidenceLoading}
+									refresh={() => refreshEvidence(container?.strategy.id ?? '')} navigate={navigateTo} />
+							{:else if evidenceLoading}
+								<div class="animate-pulse text-xs text-sc-ink3">Checking the current gate…</div>
+							{:else}
+								<div class="text-xs text-sc-ink2" data-testid="gate-evidence-unavailable">
+									Current gate unavailable. Verify the checks before making a stage change.
+									<button type="button" class="underline" on:click={() => refreshEvidence(container?.strategy.id ?? '')}>Retry</button>
+								</div>
+							{/if}
 							{#if liveRampInfo}
 								<div class="rounded-md border border-emerald-900/40 bg-sc-panel p-3" data-testid="overview-live-ramp">
 									<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Live Status</div>
@@ -5140,7 +5273,7 @@
 									</div>
 								</div>
 							{/if}
-							{#if currentLifecycleStage in TERMINAL_STAGES}
+							{#if currentLifecycleStage in TERMINAL_STAGES && gateSnapshot?.status !== 'untestable'}
 								<div class="mt-2 border border-red-900/40 bg-red-950/15 px-2 py-1.5 text-xs text-red-200">
 									<span class="font-medium">{lifecycleStageLabel(currentLifecycleStage)}.</span>
 									<span class="ml-1 text-red-300/80">{TERMINAL_STAGES[currentLifecycleStage]}</span>
@@ -5153,22 +5286,26 @@
 										class="rounded-md border border-emerald-700/50 bg-emerald-950/30 px-3 py-1.5 text-[12px] text-emerald-200 transition-colors hover:bg-emerald-900/40"
 									>Revive to Quick Screen</button>
 								</div>
+							{:else if gateSnapshot?.status === 'untestable'}
+								<a href="/strategy-creator" class="text-xs text-sc-ink2 underline">Review your strategy design</a>
 							{:else if currentLifecycleStage === 'paper' || currentLifecycleStage === 'live_graduated'}
 								<!-- One road: paper → probation → live. The probation panel under the
 									 rail holds the checks and the buttons, so this card only points there. -->
 								<p class="m-0 text-[12px] leading-relaxed text-sc-ink2" data-testid="gate-card-probation">
-									{#if currentLifecycleStage === 'paper'}
-										{#if probationEntry?.eligible}
-											Every probation check passes. Start probation in the panel at the top of the page.
-										{:else if probationEntry}
-											Waiting on: {probationEntry.failing.map((c) => c.label.toLowerCase()).join(', ')}. The checks are in the probation panel at the top of the page.
+									{#if liveNotice}
+										<strong>{liveNotice}.</strong> {liveBlock || 'Check the probation panel and live controls before taking action.'}
+									{:else if currentLifecycleStage === 'paper'}
+										{#if permissions.start}
+											Every probation check passes. Review the starting size and live controls in the probation panel.
+										{:else if permissions.entry.failing.length}
+											Waiting on {permissions.entry.failing.map((c) => c.label.toLowerCase()).join(', ')}. Review the probation panel for details.
 										{:else}
 											The probation checks are in the panel at the top of the page.
 										{/if}
 									{:else if probationProgress}
-										On probation at {Math.round(probationProgress.sizePct)}% size: {probationProgress.liveTrades} of {probationProgress.graduateTrades} live trades toward full size. The controls are in the probation panel at the top of the page.
+										On probation at {Math.round(probationProgress.sizePct)}% size: {probationProgress.liveTrades ?? '—'} of {probationProgress.graduateTrades ?? '—'} live trades toward full size. The controls are in the probation panel at the top of the page.
 									{:else}
-										Live at full size. Forven watches its live results and drops it back to probation at reduced size if they drift from the backtest.
+										Graduated from probation. Check the Live desk for the current size, wallet and entry permissions.
 									{/if}
 								</p>
 								<div class="mt-2 flex flex-wrap items-center gap-2">
@@ -5181,6 +5318,7 @@
 								</div>
 							{:else}
 								<div class="mt-2">
+									{#if !gateSnapshot && !evidenceLoading}
 									<PromotionReadiness
 										{strategyId}
 										stage={currentLifecycleStage}
@@ -5189,13 +5327,14 @@
 											const action = e.detail?.action;
 											if (action === 'run_optimization' || action === 'apply_best_params') activeTab = 'parameters';
 											else if (action === 'run_confirmation_backtest') activeTab = 'runs';
-											else if (action === 'run_validation_suite' || action === 're_run_validation_suite') activeTab = 'robustness';
+											else if (action === 'run_validation_suite' || action === 're_run_validation_suite') void navigateTo('robustness', 'rb-run');
 										}}
 									/>
+									{/if}
 								</div>
 
 								<div class="mt-2 flex flex-wrap items-center gap-2">
-									{#if nextPipelineStage}
+									{#if nextPipelineStage && gateSnapshot?.status === 'ready' && gateSnapshot.promotable && !gateSnapshot.pending_approval && gateSnapshot.next_transition?.to_stage === nextPipelineStage.key}
 										<button
 											data-testid="overview-promote-button"
 											on:click={() => openStageChange(nextPipelineStage?.key)}
@@ -5838,21 +5977,19 @@
 						</div>
 					{/if}
 
-					<div class="rounded-md border border-sc-line bg-sc-panel p-3">
-						<div class="flex items-center justify-between gap-2">
-							<h2 class="m-0 text-[13px] font-semibold text-sc-ink">Backtest runs</h2>
-							<span class="text-[11px] text-sc-ink3">{backtestHistory.length} run{backtestHistory.length === 1 ? '' : 's'}</span>
-						</div>
-						<p class="mt-2 text-[11px] leading-relaxed text-sc-ink3">
-							Left columns are <span class="text-sc-ink2">full-window</span> (IS + OOS combined); the
-							<span class="text-sc-ink2">OOS</span> columns on the right are out-of-sample only.
-							<span class="text-sc-ink2">ⓘ</span>/<span class="text-sc-ink2">~</span> marks an approximation
-							(e.g. Sharpe is a month-weighted average and Max DD is the max of the IS/OOS halves, not recomputed
-							from the combined stream). Hover any header for details.
-						</p>
-						{#if backtestHistory.length === 0}
-							<div class="rounded-md mt-4 border border-sc-line bg-sc-panel2 px-4 py-6 text-sm text-sc-ink3">No Gauntlet runs yet.</div>
-						{:else}
+					{#if backtestHistory.length > 0}
+						<div class="rounded-md border border-sc-line bg-sc-panel p-3">
+							<div class="flex items-center justify-between gap-2">
+								<h2 class="m-0 text-[13px] font-semibold text-sc-ink">Backtest history</h2>
+								<span class="text-[11px] text-sc-ink3">{backtestHistory.length} run{backtestHistory.length === 1 ? '' : 's'}</span>
+							</div>
+							<p class="mt-2 text-[11px] leading-relaxed text-sc-ink3">
+								The left columns cover the <span class="text-sc-ink2">full window</span>. The
+								<span class="text-sc-ink2">OOS</span> columns on the right are out-of-sample only.
+								<span class="text-sc-ink2">ⓘ</span>/<span class="text-sc-ink2">~</span> marks an approximation
+								(e.g. Sharpe is a month-weighted average and Max DD is the max of the IS/OOS halves, not recomputed
+								from the combined stream). Hover any header for details.
+							</p>
 							<div class="rounded-md mt-4 overflow-hidden border border-sc-line bg-sc-panel2">
 								<div class="max-h-[620px] overflow-auto">
 									<table class="min-w-full text-xs">
@@ -5980,6 +6117,7 @@
 													</td>
 													<td class="px-3 py-2 text-right">
 														<div class="flex items-center justify-end gap-2">
+															{#if baselineEligible(item)}
 															<button
 																type="button"
 																data-testid={`set-default-backtest-params-${item.result_id}`}
@@ -5998,6 +6136,9 @@
 																		? 'Active'
 																		: 'Set Default'}
 															</button>
+															{:else}
+																<span class="text-[11px] text-sc-ink3" title="Copy the parameters into a draft and run a regular backtest to set a default.">Draft only</span>
+															{/if}
 															<button
 																type="button"
 																data-testid={`edit-backtest-params-${item.result_id}`}
@@ -6094,11 +6235,17 @@
 									</table>
 								</div>
 							</div>
-						{/if}
-					</div>
+						</div>
+					{/if}
 					</div>
 				</div>
-					<div class="mt-3 grid gap-3" id="run-report" data-testid="performance-tab">
+					<div class="mt-3 grid min-w-0 gap-3 scroll-mt-4" id="run-report" data-testid="performance-tab">
+						{#if offlineExample(performanceResult)}
+							<div data-testid="offline-example" class="rounded-md border border-sc-line2 bg-sc-panel2 px-4 py-3 text-[12px] text-sc-ink2">
+								<strong class="text-sc-ink">Offline example</strong> · This saved demonstration cannot be pinned or used as strategy evidence.
+								<a class="ml-1 underline" href="/backtest/new">Run a backtest</a>
+							</div>
+						{/if}
 						<RunFacts
 							result={performanceResult}
 							runs={backtestHistory}
@@ -6108,16 +6255,21 @@
 							on:select={(event) => selectReportRun(event.detail.resultId)}
 						/>
 						{#if !performanceTargetId}
-							<div class="rounded-md border border-sc-line bg-sc-panel2 px-4 py-6 text-sm text-sc-ink3">No runs yet. Run a backtest above to see its full report.</div>
+							<div class="rounded-md border border-sc-line bg-sc-panel2 px-4 py-6 text-sm text-sc-ink3">No saved backtests yet. <a class="underline" href="/backtest/new">Run a backtest</a> to see the full report.</div>
 						{:else if performanceLoading && !performanceResult}
 							<div class="rounded-md border border-sc-line2 bg-sc-panel2 px-3 py-4 text-xs text-sc-ink">Loading the run…</div>
 						{:else if performanceError}
-							<div class="border border-yellow-900 bg-yellow-500/5 px-3 py-2 text-xs text-yellow-400">{performanceError}</div>
+							<div role="alert" data-testid="report-load-error" class="rounded-md border border-sc-line2 bg-sc-panel2 px-3 py-2 text-xs text-sc-ink">
+								{performanceError}
+								{#if validReportId(performanceTargetId)}
+									<button type="button" class="ml-2 underline" data-testid="report-retry" on:click={retryReport}>Retry</button>
+								{/if}
+							</div>
 						{:else if performanceResult}
 							<article class="rounded-md grid gap-3 border border-sc-line bg-sc-panel p-4" data-testid="performance-growth">
 								<div class="flex flex-wrap items-baseline justify-between gap-2">
 									<div>
-										<h2 class="m-0 text-[13px] font-semibold text-sc-ink">Growth of {fmtUsd(perfCapital, 0, false)}</h2>
+										<h2 class="m-0 text-[13px] font-semibold text-sc-ink">{perfCapital !== null ? `Growth of ${fmtUsd(perfCapital, 0, false)}` : 'Equity curve'}</h2>
 										<div class="text-[11px] text-sc-ink3">{perfUsesFull ? 'Whole run, closed-trade equity; the shaded span is in-sample.' : 'Out-of-sample equity (this run stored no full-window curve).'} Log scale keeps early and late moves comparable.</div>
 									</div>
 								</div>
@@ -6179,12 +6331,12 @@
 									<RegimeSplit payload={regimePayload} />
 								</article>
 								<article class="rounded-md grid content-start gap-3 border border-sc-line bg-sc-panel p-4" id="rb-holdout">
-									<div><h2 class="m-0 text-[13px] font-semibold text-sc-ink">Held-back test</h2><div class="text-[11px] text-sc-ink3">One shot on data sealed away from research; its baselines cover the same days.</div></div>
+									<div><h2 class="m-0 text-[13px] font-semibold text-sc-ink">Held-back test</h2><div class="text-[11px] text-sc-ink3">One test on data sealed from research. Baselines cover the same days.</div></div>
 									<HeldBackCard held={heldBack} />
 								</article>
 								<article class="rounded-md grid content-start gap-3 border border-sc-line bg-sc-panel p-4" id="rb-dsr">
-									<div><h2 class="m-0 text-[13px] font-semibold text-sc-ink">Deflated Sharpe</h2><div class="text-[11px] text-sc-ink3">Probability the edge is real after counting every variant tried.</div></div>
-									<DeflatedSharpeCard dsr={dsrValue} trials={dsrTrials} />
+									<div><h2 class="m-0 text-[13px] font-semibold text-sc-ink">Deflated Sharpe</h2><div class="text-[11px] text-sc-ink3">Backtest confidence adjusted for the number of trials.</div></div>
+									<DeflatedSharpeCard dsr={dsrValue} trials={dsrTrials} policy={dsrPolicy} frozen={evidence.gauntlet?.deflated_sharpe?.frozen_stamp === true} />
 								</article>
 							</div>
 							<div class="grid gap-3 xl:grid-cols-2" id="rb-other-coins">
@@ -6205,30 +6357,42 @@
 					</article>
 								{/if}
 							</div>
-							<details class="rounded-md border border-sc-line bg-sc-panel" id="rb-run" data-testid="robustness-runners">
+							<details class="rounded-md border border-sc-line bg-sc-panel" id="rb-run" data-testid="robustness-runners" bind:open={runnersOpen}>
 								<summary class="cursor-pointer px-4 py-3"><span class="text-[13px] font-semibold text-sc-ink">Run tests</span> <span class="text-[11px] text-sc-ink3">Pick a test, run it, and see its past runs. The results above update when a run finishes.</span></summary>
 								<div class="grid gap-3 border-t border-sc-line p-3">
-							<GauntletStatusCard
-								{strategyId}
-								stage={currentLifecycleStage}
-								selectedTestKey={selectedRobustnessTest}
-								testOverrides={robustnessStatusOverrides}
-								on:selectTest={(event) => {
-									selectedRobustnessTest = event.detail.key;
-								}}
-								on:promote={() => openStageChange()}
-							/>
-							<RobustnessPanel
-								{strategyId}
-								{backtestHistory}
-								validationHistory={validationHistory}
-								{symbolSuggestions}
-								defaultSymbol={String(container?.configuration?.symbol ?? '')}
-								defaultTimeframe={String(container?.configuration?.timeframe ?? '1h')}
-								{pinnedBacktestId}
-								activeTestKey={selectedRunnerTestKey(selectedRobustnessTest)}
-								on:testComplete={(event) => noteRobustnessTestComplete(event.detail)}
-							/>
+									{#if validationTools}
+										{#await validationTools}
+											<p role="status" class="text-sm text-sc-ink2">Loading validation tools…</p>
+										{:then { GauntletStatusCard, RobustnessPanel }}
+											<GauntletStatusCard
+												{strategyId}
+												stage={currentLifecycleStage}
+												selectedTestKey={selectedRobustnessTest}
+												testOverrides={robustnessStatusOverrides}
+												on:selectTest={(event) => {
+													selectedRobustnessTest = event.detail.key;
+												}}
+												on:promote={() => openStageChange()}
+											/>
+											<RobustnessPanel
+												{strategyId}
+												{backtestHistory}
+												validationHistory={validationHistory}
+												{symbolSuggestions}
+												defaultSymbol={String(container?.configuration?.symbol ?? '')}
+												defaultTimeframe={String(container?.configuration?.timeframe ?? '1h')}
+												{pinnedBacktestId}
+												activeTestKey={selectedRunnerTestKey(selectedRobustnessTest)}
+												on:testComplete={(event) => noteRobustnessTestComplete(event.detail)}
+											/>
+										{:catch}
+											<div role="alert" class="flex flex-wrap items-center gap-2 text-sm text-sc-ink">
+												Validation tools could not load. Check your connection to Forven.
+												<button type="button" class="rounded-md border border-sc-line2 px-3 py-1 hover:bg-sc-raise"
+													on:click={() => (validationTools = loadValidationTools())}>Retry</button>
+											</div>
+										{/await}
+									{/if}
 							{#if selectedRobustnessTest === 'walk_forward'}
 								<div class="rounded-md border border-sc-line bg-sc-panel p-4">
 									<div class="border-b border-sc-line px-3 py-2 text-[13px] font-semibold text-sc-ink">Walk-forward runs</div>

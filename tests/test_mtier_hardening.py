@@ -42,12 +42,29 @@ class TestDuplicateOpenIndexM1:
             n = conn.execute("SELECT COUNT(*) FROM trades WHERE status='OPEN'").fetchone()[0]
         assert n == 2
 
-    def test_migration_dedups_preexisting_open_duplicates(self, forven_db):
+    def test_migration_waits_for_reconciliation_of_open_duplicates(self, forven_db: object) -> None:
         from forven.migrations import _m_2026_06_unique_open_trade
         with get_db() as conn:
             conn.execute("DROP INDEX IF EXISTS idx_trades_unique_open")
         _insert_open_trade("MT-MIG-1", size=1.0)
         _insert_open_trade("MT-MIG-2", size=2.0)  # only possible with index dropped
+        from forven.exchange.risk import register
+        for tid in ("MT-MIG-1", "MT-MIG-2"):
+            register(tid, "BTC", "long", "S-MT", 0.01, 100.0, execution_type="live")
+
+        with get_db() as conn:
+            before = [tuple(row) for row in conn.execute("SELECT * FROM trades ORDER BY id")]
+            reservations = [tuple(row) for row in conn.execute("SELECT * FROM portfolio_positions ORDER BY trade_id")]
+            assert len(reservations) == 2
+            with pytest.raises(RuntimeError, match="Reconcile duplicate open trades"):
+                _m_2026_06_unique_open_trade(conn)
+            assert [tuple(row) for row in conn.execute("SELECT * FROM trades ORDER BY id")] == before
+            assert [tuple(row) for row in conn.execute(
+                "SELECT * FROM portfolio_positions ORDER BY trade_id"
+            )] == reservations
+            # Simulate an operator-confirmed reconciliation, then retry the migration.
+            conn.execute("UPDATE trades SET status='CLOSED' WHERE id='MT-MIG-2'")
+            conn.execute("DELETE FROM portfolio_positions WHERE trade_id='MT-MIG-2'")
         with get_db() as conn:
             _m_2026_06_unique_open_trade(conn)
             open_rows = conn.execute(
@@ -56,7 +73,8 @@ class TestDuplicateOpenIndexM1:
             idx = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_trades_unique_open'"
             ).fetchone()
-        assert len(open_rows) == 1  # one demoted
+        assert len(open_rows) == 1
+        assert open_rows[0]["id"] == "MT-MIG-1"
         assert idx is not None  # index recreated
 
 
@@ -399,3 +417,20 @@ class TestCancelByOidM10:
             "exchange_take_profit_order_id": "222",
         })}
         assert set(sc._trade_stop_oids(trade)) == {"111", "222"}
+
+    def test_unknown_stop_ids_never_expand_to_an_asset_wide_cancellation(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from unittest.mock import Mock
+
+        from forven import scanner
+
+        vault = "0x" + "b2" * 20
+        cancel = Mock(return_value=[{"oid": 12}])
+        monkeypatch.setattr(scanner, "cancel_reduce_only_orders_for_asset", cancel)
+        monkeypatch.setattr(scanner, "_resolve_hyperliquid_testnet", lambda: True)
+        recovered = scanner._trade_stop_oids({"signal_data": {"recovery_open_order_ids": "123"}})
+        assert recovered == []
+        for malformed in (None, [], "123", recovered):
+            assert scanner._retire_trade_protection_orders("BTC", vault, stop_oids=malformed) == []
+        cancel.assert_not_called()
+        assert scanner._retire_trade_protection_orders("BTC", vault, stop_oids=["12"]) == [{"oid": 12}]
+        cancel.assert_called_once_with("BTC", testnet=True, vault_address=vault, only_oids={"12"})

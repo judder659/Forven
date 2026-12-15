@@ -1,35 +1,18 @@
 import type { Strategy } from './types';
+import type { MarketVolumeEvidence } from './probation';
+import type { PaperRevalidation } from './paper';
 import {
 	asArray,
 	asRecord,
 	fetchApi,
-	isNotFoundError,
 	LONG_TIMEOUT_MS,
 } from './core';
 import { getForvenStrategiesQuery, promoteForvenStrategy } from './forven';
-import { normalizeStrategyPayload } from './strategies';
+import { getStrategies } from './strategies';
 import { parseCoinList, parseMultiCoin, type CoinList, type MultiCoinInfo } from './multiCoin';
 
 export async function getPromotedStrategies(): Promise<{ strategies: Strategy[] }> {
-	try {
-		// Compatibility: some backend revisions do not expose `/strategies/promoted`.
-		// Use status-filtered strategies as the promoted source.
-		const payload = await fetchApi<unknown>('/strategies?status=deployed');
-		return normalizeStrategyPayload(payload);
-	} catch (error) {
-		if (isNotFoundError(error)) {
-			try {
-				const payload = await fetchApi<unknown>('/strategies/promoted');
-				return normalizeStrategyPayload(payload);
-			} catch (fallbackError) {
-				if (isNotFoundError(fallbackError)) {
-					return { strategies: [] };
-				}
-				throw fallbackError;
-			}
-		}
-		throw error;
-	}
+	return getStrategies({ status: 'live_graduated' });
 }
 
 // ============================================================================
@@ -302,10 +285,11 @@ function parseContainerHistoryItem(raw: unknown): StrategyContainerHistoryItem {
 
 export async function getStrategyContainer(
 	strategyId: string,
-	options?: { result_limit?: number; trade_limit?: number }
+	options?: { result_limit?: number; trade_limit?: number; result_id?: string }
 ): Promise<StrategyContainerPayload> {
 	const params = new URLSearchParams();
 	if (options?.result_limit != null) params.set('result_limit', String(options.result_limit));
+	if (options?.result_id) params.set('result_id', options.result_id);
 	if (options?.trade_limit != null) params.set('trade_limit', String(options.trade_limit));
 	const query = params.toString();
 	const data = await fetchApi<unknown>(
@@ -701,6 +685,64 @@ export async function getPaperLiveReadiness(strategyId: string): Promise<Promoti
 
 // ── Explainable pipeline ────────────────────────────────────────────────────
 
+export interface CodeReviewLogEntry {
+	message: string;
+	created_at: string;
+	detail?: { agent_id?: string; strategy_id?: string; description?: string };
+}
+
+export function getCodeReviewLog(): Promise<CodeReviewLogEntry[]> {
+	return fetchApi('/pipeline/code-review-log?days=30&limit=100');
+}
+
+export interface PipelineActivity {
+	ok: boolean;
+	generated_at: string;
+	by_pipeline_stage: Record<string, number>;
+	workflows: {
+		queued: number;
+		running: number;
+		collecting: number;
+		blocked: number;
+		unassigned: number;
+	};
+	largest_wait: { stage: string; step: string | null; status: 'queued' | 'blocked'; count: number } | null;
+	workers: {
+		state: 'recent' | 'stale' | 'missing' | 'unavailable';
+		active: number | null;
+		checked_at: string | null;
+	};
+}
+
+export async function getPipelineInventory(): Promise<PipelineActivity> {
+	return fetchApi('/lifecycle/pipeline/activity');
+}
+
+export interface PipelineComparison {
+	metric: string;
+	label: string;
+	current: number | null;
+	threshold: number;
+	direction: 'gte' | 'gt' | 'lte' | 'lt';
+	unit: string;
+	passed: boolean | null;
+	advisory?: boolean;
+	approximate?: boolean;
+	unbounded?: boolean;
+}
+
+export interface PipelineDataReadiness {
+	verdict: string;
+	summary: string;
+	requirements: Array<{
+		key: string;
+		status: string;
+		stream?: string;
+		detail?: string;
+		fix?: { label?: string; request?: Record<string, unknown> } | null;
+	}>;
+}
+
 export interface PipelineExplainAction {
 	key: string;
 	label: string;
@@ -716,6 +758,10 @@ export interface PipelineExplainBlocker {
 	kind: 'evidence' | 'merit' | 'contention' | 'advisory' | string;
 	source: string;
 	action: PipelineExplainAction | null;
+	validation_steps?: string[];
+	validation_reruns?: Record<string, 'scheduled' | 'held' | 'exhausted' | 'unavailable' | 'changed' | 'removed'>;
+	retryable?: boolean;
+	workflow_status?: string;
 	step?: string;
 	extra?: { current?: number; threshold?: number; direction?: string; unit?: string } | null;
 }
@@ -736,6 +782,11 @@ export interface PipelineExplainValidationEvidence {
 }
 
 export interface PipelineExplainEvidence {
+	paper_revalidation?: PaperRevalidation;
+	last_backtest_id?: string;
+	last_optimization_id?: string;
+	data_readiness?: PipelineDataReadiness;
+	live_entry_block?: string;
 	last_backtest_at?: string;
 	last_backtest_age_days?: number;
 	last_optimization_at?: string;
@@ -755,7 +806,13 @@ export interface PipelineExplainEvidence {
 export interface PipelineExplainProbationEvidence {
 	// Paper (entry checks)
 	eligible?: boolean;
-	matched?: number;
+	coin_volume?: MarketVolumeEvidence | null;
+	deflated_sharpe?: { current?: number | null; required?: number | null; unavailable_reason?: string | null } | null;
+	home_coin?: string | null;
+	unresolved_trades?: number | null;
+	paper_return_pct?: number | null;
+	live_return_pct?: number | null;
+	matched?: number | null;
 	mismatched?: number;
 	need_trades?: number;
 	need_days?: number;
@@ -772,12 +829,14 @@ export interface PipelineExplainProbationEvidence {
 	size_pct?: number;
 	size_locked?: boolean;
 	entered_at?: string | null;
-	live_trades?: number;
-	graduate_trades?: number;
+	live_trades?: number | null;
+	graduate_trades?: number | null;
 	graduation?: Record<string, unknown>;
 }
 
 export type PipelineExplainStatus =
+	| 'queued'
+	| 'collecting'
 	| 'ready'
 	| 'in_flight'
 	| 'waiting_evidence'
@@ -789,6 +848,8 @@ export type PipelineExplainStatus =
 	| 'unknown';
 
 export interface PipelineExplainStrategy {
+	lifecycle_status?: string | null;
+	workflow?: { id: string; status: string; current_step: string | null; collecting: boolean } | null;
 	id: string;
 	display_id: string | null;
 	name: string;
@@ -805,7 +866,12 @@ export interface PipelineExplainStrategy {
 	status: PipelineExplainStatus | string;
 	promotable: boolean | null;
 	gate_reason: string | null;
+	gate_reason_code?: string;
+	testing_notice?: string;
+	profitability_deferred?: boolean;
 	blockers: PipelineExplainBlocker[];
+	comparisons?: PipelineComparison[];
+	untestable_code?: string | null;
 	next_action: PipelineExplainAction | null;
 	next_transition: PipelineExplainTransition | null;
 	evidence: PipelineExplainEvidence;
@@ -842,12 +908,19 @@ export interface PipelineExplainResponse {
 	generated_at: string;
 	pipeline_preset: string;
 	stages: string[];
-	counts: { by_stage: Record<string, number>; by_status: Record<string, number>; by_pipeline_stage?: Record<string, number> };
+	counts: {
+		total?: number;
+		shown?: number;
+		by_stage: Record<string, number>;
+		by_pipeline_stage?: Record<string, number>;
+		/** Only cards with a gate report, which may be fewer than the stage totals. */
+		by_status: Record<string, number>;
+	};
 	truncated: boolean;
 	strategies: PipelineExplainStrategy[];
 	errors: Array<{ id: string | null; error: string }>;
 	/** Set when the backend served its cached copy; refreshing = a rebuild is running. */
-	cache?: { age_seconds: number; refreshing: boolean };
+	cache?: { age_seconds: number; refreshing: boolean; stale?: boolean };
 }
 
 /** Fleet-wide "why is every strategy where it is" — read-only on the backend. */
@@ -860,7 +933,7 @@ export async function explainPipeline(opts?: { stage?: string; limit?: number; f
 	return fetchApi(`/lifecycle/pipeline/explain${query ? `?${query}` : ''}`, { timeoutMs: LONG_TIMEOUT_MS });
 }
 
-export async function explainStrategy(strategyId: string): Promise<{ ok: boolean; generated_at?: string; strategy?: PipelineExplainStrategy; error?: string }> {
+export async function explainStrategy(strategyId: string): Promise<{ ok: boolean; generated_at?: string; strategy?: PipelineExplainStrategy; error?: string; detail?: string }> {
 	return fetchApi(`/lifecycle/strategies/${encodeURIComponent(strategyId)}/explain`);
 }
 
@@ -878,6 +951,8 @@ export interface GauntletTestEntry {
 	// longer describes the current strategy). null/undefined = staleness unknown
 	// (legacy rows without a stamped params hash).
 	stale?: boolean | null;
+	stale_engine?: boolean | null;
+	stale_source?: boolean | null;
 	// Walk-forward fold-rescue (issue #18): the step passed the workflow even though
 	// the raw WFA verdict was FAIL, because the fold pass rate cleared the floor.
 	// verdict_raw carries the original verdict; fold_pass_rate is a 0-1 fraction.
@@ -889,7 +964,14 @@ export interface GauntletTestEntry {
 // Deflated Sharpe payload embedded in the gauntlet status response. n_trials is
 // the EFFECTIVE trial count: optimizer trials (n_trials_base) x swarm attempts
 // (1 + swarm_cluster_attempts same-cluster siblings that failed, issue #17).
+export interface DeflatedSharpePolicy {
+	minimum: number;
+	paper: 'enforce' | 'observe' | 'off';
+	probation: boolean;
+}
+
 export interface DeflatedSharpeInfo {
+	frozen_stamp?: boolean;
 	dsr: number | null;
 	sr_hat?: number;
 	sr0_benchmark?: number;
@@ -915,6 +997,7 @@ export interface GauntletStatus {
 	composite_robustness_score: number | null;
 	min_robustness_score?: number | null;
 	deflated_sharpe?: DeflatedSharpeInfo | null;
+	deflated_sharpe_policy?: DeflatedSharpePolicy | null;
 	tests: Record<GauntletTestKey, GauntletTestEntry | null>;
 	tests_completed: number;
 	tests_passed: number;
@@ -922,6 +1005,8 @@ export interface GauntletStatus {
 	required_tests: GauntletTestKey[];
 	missing_required: GauntletTestKey[];
 	ready_for_paper: boolean;
+	// Null means no review is waiting. Older servers omit this field.
+	pending_paper_approval_id?: number | null;
 	promotion_reason?: string | null;
 	error?: string;
 }
@@ -936,6 +1021,8 @@ export interface TimeframeSweepResult {
 	// Present on the ok:true path; absent on the not-found branch (which returns { ok, error }).
 	submitted?: string[];
 	skipped?: string[];
+	// Intervals already running are a subset of skipped. Older releases omit this list.
+	pending?: string[];
 	total_timeframes?: number;
 	errors?: Array<{ timeframe: string; error: string }>;
 	error?: string;
@@ -1056,27 +1143,17 @@ export async function getContainerTasks(strategyId: string): Promise<TaskContain
 	return getTaskContainers({ strategy_id: strategyId, limit: 200 });
 }
 
-function normalizePipelineStageToStatus(stage: string): string {
-	const normalized = String(stage || '').trim().toLowerCase();
-	if (!normalized) return 'quick_screen';
-	if (normalized === 'graveyard' || normalized === 'archived' || normalized === 'retired' || normalized === 'killed') return 'retired';
-	if (normalized === 'paper_trading' || normalized === 'paper-trading' || normalized === 'paper') return 'paper';
-	if (normalized === 'researching' || normalized === 'developing' || normalized === 'quick_screen') return 'quick_screen';
-	if (normalized === 'backtesting' || normalized === 'gauntlet') return 'gauntlet';
-	if (normalized === 'deployed' || normalized === 'live_graduated' || normalized === 'review' || normalized === 'ceo_review') return 'live_graduated';
-	return normalized.replace(/-/g, '_');
-}
-
 export async function transitionStage(
 	strategyId: string,
 	targetStage: string,
 	reason = '',
 	actor = 'manual',
+	fromStage?: string,
 ): Promise<{ ok: boolean; strategy_id: string; from: string; to: string; display_id?: string; owner?: string | null }> {
 	const promoted = await promoteForvenStrategy(
 		strategyId,
-		normalizePipelineStageToStatus(targetStage),
-		{ reason: reason || `manual:${actor}`, force: actor === 'manual' },
+		targetStage,
+		{ reason: reason || `manual:${actor}`, fromStatus: fromStage },
 	);
 	return {
 		ok: Boolean(promoted.ok),
@@ -1154,9 +1231,10 @@ export async function getGraveyard(): Promise<{ active: ContainerStrategy[]; arc
 	};
 }
 
-export async function reviveFromGraveyard(strategyId: string): Promise<{ ok: boolean; strategy_id: string; from: string; to: string }> {
+export async function reviveFromGraveyard(strategyId: string, fromStatus?: string): Promise<{ ok: boolean; strategy_id: string; from: string; to: string }> {
 	const promoted = await promoteForvenStrategy(strategyId, 'researching', {
 		reason: 'Revive from graveyard',
+		fromStatus,
 	});
 	return {
 		ok: Boolean(promoted.ok),

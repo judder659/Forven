@@ -500,6 +500,7 @@ def get_polygon_status():
             valid = client.validate_key()
         finally:
             client.close()
-        return {"configured": True, "valid": valid}
+        return {"configured": True, "valid": valid, "test_status": "success" if valid else "failed"}
     except Exception:
-        return {"configured": True, "valid": False}
+        return {"configured": True, "valid": False, "test_status": "unavailable",
+                "message": "Could not verify the Polygon key. Check connectivity and retry."}

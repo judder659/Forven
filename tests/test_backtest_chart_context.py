@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pandas as pd
+import pytest
 
 from forven.api_core import BacktestSubmitBody, post_backtest_submit
 from forven.db import create_strategy_container, get_db
@@ -129,7 +131,11 @@ def _insert_result_row(
 		)
 
 
-def test_chart_context_returns_artifact_for_new_backtests(forven_db, _isolate_forven_home, monkeypatch):
+@pytest.mark.parametrize("free_gib,expected_source", [(20, "artifact"), (2, "recomputed")])
+def test_chart_context_returns_artifact_for_new_backtests(
+    forven_db, _isolate_forven_home, monkeypatch, free_gib: int, expected_source: str,
+) -> None:
+	monkeypatch.setattr("shutil.disk_usage", lambda _: SimpleNamespace(free=free_gib * 1024**3))
 	results_dir = _configure_chart_paths(_isolate_forven_home, monkeypatch)
 	_seed_local_candles()
 	strategy_id = _seed_strategy()
@@ -167,10 +173,14 @@ def test_chart_context_returns_artifact_for_new_backtests(forven_db, _isolate_fo
 
 	assert response["status"] == "succeeded"
 	result_id = response["result_id"]
-	assert any(results_dir.glob(f"{result_id}_chart.json"))
+	if expected_source == "artifact":
+		assert any(results_dir.glob(f"{result_id}_chart.json"))
+	else:
+		assert not any(results_dir.glob("*_chart.json"))
+		assert (results_dir / f"{result_id}_trades.json").exists()
 
 	context = strategies_router.get_backtest_result_chart_context(result_id, remote_skip=True)
-	assert context["source"] == "artifact"
+	assert context["source"] == expected_source
 	assert context["result_id"] == result_id
 	assert len(context["bars"]) > 0
 	assert len(context["entry_markers"]) == 2

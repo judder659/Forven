@@ -62,7 +62,8 @@ def _insert_bt(
         "total_trades": trades,
         "sharpe_ratio": sharpe,
         "total_return_pct": total_return,
-        "in_sample": {"total_trades": is_trades},
+        "max_drawdown_pct": 0.10,
+        "in_sample": {"total_trades": is_trades, "sharpe": sharpe, "max_drawdown_pct": 0.10},
     }
     config = {"engine_version": BACKTEST_ENGINE_VERSION, "params": _PARAMS}
     if as_of:

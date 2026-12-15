@@ -1,8 +1,6 @@
 """Phase 6 / P6-T01 — operator profile parser tests."""
 from __future__ import annotations
 
-import importlib
-
 import pytest
 
 
@@ -18,11 +16,9 @@ def workspace(tmp_path, monkeypatch):
 
     import forven.workspace as ws_mod
 
-    importlib.reload(ws_mod)
     monkeypatch.setattr(ws_mod, "WORKSPACE_DIR", ws, raising=False)
     monkeypatch.setattr(ws_mod, "LEGACY_WORKSPACE_DIR", ws, raising=False)
-    yield ws_mod, ws
-    importlib.reload(ws_mod)
+    return ws_mod, ws
 
 
 def test_returns_none_when_user_md_missing(workspace):

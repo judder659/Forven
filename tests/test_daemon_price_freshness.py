@@ -39,3 +39,57 @@ async def test_run_tick_publishes_price_before_risk_cycle(forven_db, monkeypatch
     assert order.index("publish") < order.index("risk_cycle"), f"publish must precede risk cycle: {order}"
     assert state["last_prices"] == {"BTC": 100.0}  # the fresh prices were published
     assert state["last_price_source"] == "ws"
+
+
+@pytest.mark.asyncio
+async def test_account_read_never_moves_to_another_network_during_tick(forven_db, monkeypatch) -> None:
+    network = {"testnet": True}
+
+    async def fake_call(name: str, timeout: float, fn, *args, **kwargs) -> dict:
+        if name == "daemon.get_account_value":
+            assert kwargs["testnet"] is True
+            network["testnet"] = False
+            return {"source": "exchange", "accountValue": 123}
+        if name == "daemon.update_equity":
+            pytest.fail("account changed before the balance was validated")
+        return {}
+
+    monkeypatch.setattr(d, "_to_thread_with_timeout", fake_call)
+    monkeypatch.setattr(d, "_get_testnet", lambda: network["testnet"])
+    state = {"exchange_account": {"accountValue": 99, "source": "exchange", "network": "testnet"}}
+    await d._run_tick(state, {"BTC": 100.0}, "ws", [float("inf")])
+    assert state["exchange_account"]["network"] is None
+    assert state["exchange_account"]["degraded"] is True
+    assert state["exchange_account"]["accountValue"] == 99
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["validator timeout", "network after validation", "healthy", "zero"])
+async def test_only_publish_validated_balance_for_original_network(forven_db, monkeypatch, change: str) -> None:
+    network = {"testnet": True}
+    amount = 0 if change == "zero" else 123
+
+    async def fake_call(name: str, timeout: float, fn, *args, **kwargs) -> dict | None:
+        if name == "daemon.get_account_value":
+            return {"source": "exchange", "accountValue": amount}
+        if name == "daemon.update_equity":
+            if change == "validator timeout":
+                return None
+            if change == "network after validation":
+                network["testnet"] = False
+            return {"kill_switch": False}
+        return {}
+
+    monkeypatch.setattr(d, "_to_thread_with_timeout", fake_call)
+    monkeypatch.setattr(d, "_get_testnet", lambda: network["testnet"])
+    state = {"exchange_account": {"accountValue": 99, "source": "exchange", "network": "testnet"}}
+    await d._run_tick(state, {"BTC": 100.0}, "ws", [float("inf")])
+    account = state["exchange_account"]
+    if change in {"healthy", "zero"}:
+        assert account["accountValue"] == amount
+        assert account["network"] == "testnet"
+        assert account["degraded"] is False
+    else:
+        assert account["accountValue"] == 99
+        assert account["network"] is None
+        assert account["degraded"] is True

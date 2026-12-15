@@ -17,7 +17,9 @@
 
 	export let mode: DeskMode;
 	export let leg: Leg;
-	export let math: LegMath;
+	export let math: LegMath | null;
+	export let sessionWarning: string | null = null;
+	export let exitPending = false;
 	export let asset: string;
 	export let timeframe: string;
 	export let leverage = 1;
@@ -37,8 +39,9 @@
 		targetInput = leg.takeProfit !== null ? Number(leg.takeProfit.toFixed(pxDigits(leg.takeProfit))) : '';
 	}
 
-	$: geometry = ladder(leg, math.mark);
-	$: fundingPerHour = positionFundingPerHour(leg.side, leg.size, math.mark, market?.funding?.rate_hourly);
+	$: geometry = math ? ladder(leg, math.mark) : null;
+	$: fundingPerHour = math ? positionFundingPerHour(leg.side, leg.size, math.mark, market?.funding?.rate_hourly) : null;
+	$: waiting = leg.entryUnconfirmed || leg.pendingOpen || leg.pendingClose || exitPending || sessionWarning;
 	$: controllable = leg.primary;
 	$: stopValue = num(stopInput);
 	$: targetValue = num(targetInput);
@@ -58,11 +61,21 @@
 <article class="grid gap-2.5 rounded-md border border-sc-line2 bg-sc-panel2 p-3" data-testid="desk-position-card">
 	<div class="flex flex-wrap items-center gap-x-2.5 gap-y-1">
 		<span class={`rounded-full border px-2 text-[11.5px] ${leg.side === 'long' ? 'border-[#139a9f]/55 text-[#5ccac4]' : 'border-[#e0663f]/55 text-[#f2956f]'}`}>{cap1(leg.side)}</span>
-		<b class="font-plex-mono font-medium text-sc-ink">{fmtQty(leg.size)} {asset}</b>
+		<b class="font-plex-mono font-medium text-sc-ink">{leg.entryUnconfirmed ? 'Requested ' : ''}{fmtQty(leg.size)} {asset}</b>
 		<span class="text-[12px] text-sc-ink3">{leverage}× · {mode === 'live' ? (leg.book ? `${leg.book} wallet` : 'main wallet') : 'paper book'}</span>
 		{#if legCount > 1}<span class="rounded-full border border-sc-line2 px-2 text-[11px] text-sc-ink2">Leg {legIndex + 1} of {legCount}</span>{/if}
 		{#if leg.manualPause}<span class="rounded-full border border-[#e7b24a]/45 px-2 text-[11px] text-[#e7b24a]">Auto-management paused</span>{/if}
 	</div>
+	{#if waiting || !math || !geometry}
+		<div class="rounded border border-amber-700/60 bg-amber-950/20 p-3 text-[13px] leading-relaxed text-amber-200"
+			role="alert" data-testid="desk-reconciliation">
+			{leg.warning || sessionWarning || (waiting ? 'Confirmation pending. Verify your positions and orders at the venue.' : 'Mark unavailable. Refresh the desk to check the current price.')}
+			{#if !math}<p class="mt-1 text-sc-ink2">Open P&amp;L unavailable.</p>{/if}
+		</div>
+		{#if controllable && !exitPending && !leg.pendingClose}
+			<button type="button" class={`${act} border-[#e5574f]/50 text-[#f3a39d]`} disabled={busy} on:click={() => dispatch('action', { kind: 'close' })}>Close</button>
+		{/if}
+	{:else}
 	<div class={`font-plex-mono text-[24px] font-medium ${toneClass(math.pnl)}`}>
 		{fmtUsd(math.pnl, { signed: true })}
 		<small class="ml-1.5 font-sans text-[12px] font-normal text-sc-ink3">{fmtPct(math.pnlPctOfMargin)} of margin{#if math.r !== null}{` · ${math.r >= 0 ? '+' : MINUS}${Math.abs(math.r).toFixed(2)}R`}{/if}</small>
@@ -104,7 +117,7 @@
 			{#if leg.stop === null}
 				No stop on this position.
 			{:else if mode === 'live'}
-				Stop at <b class="font-plex-mono font-medium text-sc-ink">{fmtPx(leg.stop)}</b>{leg.stopSource ? ` (${leg.stopSource.replace(/_/g, ' ')})` : ''}, resting on Hyperliquid as a reduce-only order.
+				Recorded stop at <b class="font-plex-mono font-medium text-sc-ink">{fmtPx(leg.stop)}</b>{leg.stopSource ? ` (${leg.stopSource.replace(/_/g, ' ')})` : ''}. Verify the reduce-only order at the venue.
 			{:else}
 				Stop at <b class="font-plex-mono font-medium text-sc-ink">{fmtPx(leg.stop)}</b>; the daemon fills it at that level when the live mark touches it.
 			{/if}
@@ -142,5 +155,6 @@
 		</div>
 	{:else}
 		<p class="text-[12px] text-sc-ink3">Manual controls act on the first leg. This {leg.side} leg closes by the strategy{mode === 'live' ? ' or on the exchange' : ''}.</p>
+	{/if}
 	{/if}
 </article>

@@ -149,6 +149,8 @@ describe('forge status', () => {
 
 	it('maps explainer statuses to labels, with unknown for anything else', () => {
 		expect(statusMeta('awaiting_operator').label).toBe('Needs your review');
+		expect(statusMeta('queued').label).toBe('Validation queued');
+		expect(statusMeta('collecting').label).toBe('Collecting result');
 		expect(statusMeta('awaiting_operator').rank).toBeLessThan(statusMeta('waiting_evidence').rank);
 		expect(statusMeta('something_new').key).toBe('unknown');
 	});
@@ -181,12 +183,71 @@ describe('forge status', () => {
 		const quota = { codes: { held_back: 'holdout_budget_exhausted' } };
 		expect(paper('waiting_evidence', ['held_back'], quota).label).toBe('Held-back test queued');
 		expect(paper('blocked_merit', ['held_back']).label).toBe('Failed held-back data');
+		for (const failing of [['held_back'], ['held_back', 'edge_covers_costs']]) {
+			const hold = paper('awaiting_operator', failing, { codes: { held_back: 'holdout_review' } });
+			expect(hold).toMatchObject({ label: 'Review held-back evidence', tone: 'caution' });
+			expect(hold.help).toContain('An operator must review');
+			expect(hold.help).not.toMatch(/rerun|re-run|bypass/i);
+		}
 		expect(paper('waiting_evidence', ['backtest_trades'], { codes: { backtest_trades: 'backtest_rebuilding' } }).label).toBe('Rebuilding backtest');
 		expect(paper('blocked_merit', ['backtest_trades'], { codes: { backtest_trades: 'backtest_rebuild_failed' } }).label).toBe('Backtest trades missing');
 		expect(paper('blocked_merit', ['robustness'], { codes: { robustness: 'robustness_failed' } }).label).toBe('Failed robustness');
 		expect(paper('waiting_evidence', ['robustness'], { codes: { robustness: 'robustness_missing' } }).label).toBe('Robustness missing');
 		// No probation evidence (another stage): the plain status words.
 		expect(entryStatusMeta(explainEntry({ stage: 'gauntlet', status: 'blocked_merit' })).label).toBe('Blocked on merit');
+	});
+
+	it('uses each held-back verdict instead of inferring it from an unrelated failure', () => {
+		const held = (code: string, other?: string) => entryStatusMeta(explainEntry({
+			status: 'blocked_merit',
+			evidence: { probation: {
+				failing: other ? ['held_back', other] : ['held_back'],
+				codes: { held_back: code, robustness: 'robustness_failed' },
+			} },
+		}));
+		expect(held('holdout_pending', 'robustness').label).toBe('Failed robustness');
+		expect(held('holdout_pending', 'paper_breakeven').label).toBe('Paper losing');
+		expect(held('holdout_reject', 'robustness').label).toBe('Failed held-back data');
+		expect(held('holdout_pending').label).not.toBe('Failed held-back data');
+	});
+
+	it('separates missing volume from a measured zero without inventing a reading', () => {
+		const volume = (code: string, current: number | null) => entryStatusMeta(explainEntry({
+			evidence: { probation: {
+				home_coin: 'SOL', failing: ['coin_volume'], codes: { coin_volume: code },
+				coin_volume: { current, required: 2_500_000 },
+			} },
+		}));
+		const unknown = volume('market_volume_unavailable', null);
+		expect(unknown).toMatchObject({ label: 'Market volume pending', tone: 'wait' });
+		expect(unknown.help).toMatch(/refresh/i);
+		expect(unknown.help).not.toContain('$0');
+		const thin = volume('low_market_volume', 0);
+		expect(thin).toMatchObject({ label: 'Market volume below floor', tone: 'caution' });
+		expect(thin.help).toContain('SOL');
+		expect(thin.help).toContain('$0');
+		expect(thin.help).toContain('$2,500,000');
+	});
+
+	it('distinguishes unavailable Deflated Sharpe inputs from measured misses and conflicting readiness', () => {
+		const view = (code: string, details: Record<string, unknown>, status = 'waiting_evidence') =>
+			entryStatusMeta(explainEntry({
+				status,
+				evidence: { probation: {
+					failing: ['deflated_sharpe', 'edge_covers_costs'], codes: { deflated_sharpe: code },
+					deflated_sharpe: { current: null, required: 0.9, ...details },
+				} },
+			}));
+		expect(view('dsr_unavailable', { unavailable_reason: 'insufficient_forward_returns' }).help).toMatch(/wait.*paper trades/i);
+		expect(view('dsr_unavailable', { unavailable_reason: 'confirmation_unavailable' }).help).toMatch(/restore.*backtest/i);
+		const failure = view('sharpe_reject', { current: 0 }, 'blocked_merit');
+		expect(failure).toMatchObject({ tone: 'fail', label: 'Deflated Sharpe below target' });
+		expect(failure.help).toContain('0 and must reach 0.9');
+		expect(view('sharpe_reject', { current: 0.89999 }, 'ready').label).toBe('Refresh probation checks');
+		for (const failing of [['edge_covers_costs'], ['edge_covers_costs', 'paper_confirmation'], ['robustness']]) {
+			const status = entryStatusMeta(explainEntry({ status: 'blocked_merit', evidence: { probation: { failing } } }));
+			expect(status.help).not.toMatch(/bypass|override|if you trust/i);
+		}
 	});
 
 	it('shows a probation strategy with its size and live trades', () => {
@@ -321,10 +382,13 @@ describe('forge attention', () => {
 
 	it('lists a paper strategy ready for probation, right after approvals', () => {
 		const items = buildAttention({
-			activeIds: new Set(['S5', 'S6', 'S8']),
+			activeIds: new Set(['S5', 'S6', 'S8', 'S9', 'S10']),
 			explain: [
 				explainEntry({ id: 'S6', status: 'blocked_merit', gate_reason: 'Edge covers costs: 1.3x (need 2x)' }),
 				explainEntry({ id: 'S5', status: 'ready' }),
+				// A stale headline cannot override the check for this strategy.
+				explainEntry({ id: 'S9', status: 'ready', evidence: { probation: { eligible: false } } }),
+				explainEntry({ id: 'S10', status: 'ready', evidence: { probation: { failing: ['coin_volume'] } } }),
 				// Ready to promote out of the gauntlet happens on its own: not a decision.
 				explainEntry({ id: 'S8', stage: 'gauntlet', status: 'ready' }),
 			],
@@ -518,11 +582,11 @@ describe('forge headline, forward and time', () => {
 		expect(forgeHeadline({ live: 6, paper: 17, gauntlet: 0, quickScreen: 0, flow, windowLabel: '24 hours', attention: 9 })).toEqual([
 			'6 live and 17 on paper.',
 			'In the last 24 hours the factory screened 107 ideas: 7 passed the quick screen and none cleared the gauntlet.',
-			'9 things need you.',
+			'9 items need attention.',
 		]);
 		expect(forgeHeadline({ live: 0, paper: 0, gauntlet: 0, quickScreen: 0, flow: null, windowLabel: '7 days', attention: 0 })).toEqual([
-			'Nothing is trading forward yet.',
-			'Nothing needs you.',
+			'No strategies are trading on paper or live yet.',
+			'No items need attention.',
 		]);
 	});
 
@@ -554,5 +618,33 @@ describe('forge headline, forward and time', () => {
 		expect(ago('2026-09-27T16:30:00Z', now)).toBe('2d ago');
 		expect(daysLabel(20.8)).toBe('20d');
 		expect(daysLabel(0.4)).toBe('<1d');
+	});
+});
+
+describe('paper engine rechecks in the Forge', () => {
+	it.each([
+		['queued', 'queued', 'Runs automatically'],
+		['running', 'running', 'Testing saved settings'],
+		['retry', 'open_position', 'position to close'],
+		['retry', 'runtime', 'retry automatically'],
+		['held', 'missing_history', 'Original confirmation unavailable'],
+		['passed', 'passed', 'Probation checks are separate'],
+	] as const)('explains %s (%s) without replacing the probation gate', (status, reason_code, text) => {
+		const entry = explainEntry({
+			gate_reason: 'Probation needs current evidence',
+			evidence: {
+				probation: { failing: ['robustness'], codes: { robustness: 'robustness_missing' } },
+				paper_revalidation: {
+					strategy_id: 'S1', status, reason_code, message: 'Original confirmation unavailable',
+					action: 'Review the evidence', attempts: 1, updated_at: '', result_id: null, next_attempt_at: null,
+				},
+			},
+		});
+		expect(statusLine(entry).text).toContain(text);
+		expect(statusLine(entry).full).toContain(entry.gate_reason);
+		expect(entryStatusMeta(entry).label).toBe('Robustness missing');
+		expect(statusLine({ ...entry, stage: 'live_graduated' }).text).toBe(entry.gate_reason);
+		expect(statusLine({ ...entry, id: 'S2' }).text).toBe(entry.gate_reason);
+		expect(statusLine({ ...entry, status: 'awaiting_operator' }).text).toBe(entry.gate_reason);
 	});
 });

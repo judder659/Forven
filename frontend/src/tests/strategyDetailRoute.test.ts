@@ -166,6 +166,7 @@ const gauntletStatus = {
 	tests_total: 5,
 	required_tests: ['walk_forward', 'parameter_jitter', 'cost_stress'],
 	missing_required: ['walk_forward', 'parameter_jitter', 'cost_stress'],
+	pending_paper_approval_id: null,
 	ready_for_paper: false,
 };
 
@@ -498,7 +499,11 @@ async function openOptimizationTab(target: HTMLDivElement): Promise<void> {
 async function openRobustnessTab(target: HTMLDivElement): Promise<void> {
 	await waitForCondition(() => target.querySelector('[data-testid="strategy-tab-robustness"]') !== null);
 	clickByTestId(target, 'strategy-tab-robustness');
-	await waitForCondition(() => target.textContent?.includes('Robustness Runners') ?? false);
+	await waitForCondition(() => target.querySelector('#rb-run > summary') !== null);
+	const summary = target.querySelector<HTMLElement>('#rb-run > summary')!;
+	summary.click();
+	expect(target.querySelector<HTMLDetailsElement>('#rb-run')?.open).toBe(true);
+	await vi.waitFor(() => expect(target.textContent).toContain('Robustness Runners'), { timeout: 5000 });
 }
 
 async function openOptimizationHistory(target: HTMLDivElement): Promise<void> {
@@ -598,6 +603,144 @@ describe('/lab/strategy/[id] backtest history', () => {
 		}
 		target.remove();
 		vi.clearAllMocks();
+	});
+
+	it('shows the active workflow and feed repair without a competing promotion action', async () => {
+		apiMocks.getStrategyContainer.mockResolvedValue(buildContainer([]));
+		lifecycleMocks.explainStrategy.mockResolvedValue({ ok: true, strategy: {
+			id: 'S0001', stage: 'gauntlet', status: 'waiting_evidence', promotable: false,
+			gate_reason: 'Waiting for open interest history', next_action: { key: 'fix_data', label: 'Collect missing history' },
+			blockers: [{ reason: 'Missing history', validation_steps: ['walk_forward'] }],
+			evidence: { data_readiness: { verdict: 'needs_data', summary: 'Restore a missing stream', requirements: [
+				{ key: 'stream:oi', stream: 'oi', status: 'missing', fix: { label: 'Download open interest' } },
+			] } },
+			comparisons: [{ label: 'Trades', current: 15, threshold: 20, unit: 'trades', direction: 'gte', passed: false }],
+		} });
+		app = mount(StrategyDetailPage, { target });
+		await waitForCondition(() => target.querySelector('[data-testid="strategy-gate-outcome"]') !== null);
+		const gate = target.querySelector('[data-testid="strategy-gate-outcome"]');
+		expect(gate?.textContent).toContain('Download open interest');
+		expect(gate?.textContent).toContain('walk forward');
+		expect(gate?.textContent).toContain('≥ 20 trades');
+		expect(gate?.querySelector('a[href="/data"]')).not.toBeNull();
+		expect(target.querySelector('[data-testid="overview-promote-button"]')).toBeNull();
+	});
+
+	it('holds promotion advice when a response belongs to another strategy', async () => {
+		apiMocks.getStrategyContainer.mockResolvedValue(buildContainer([]));
+		lifecycleMocks.explainStrategy.mockResolvedValue({ ok: true, strategy: {
+			id: 'S0002', stage: 'gauntlet', status: 'ready', promotable: true, next_transition: { to_stage: 'paper' },
+		} });
+		app = mount(StrategyDetailPage, { target });
+		await waitForCondition(() => target.querySelector('[data-testid="gate-evidence-unavailable"]') !== null);
+		expect(target.querySelector('[data-testid="overview-promote-button"]')).toBeNull();
+		expect(target.querySelector('[data-testid="gate-evidence-unavailable"]')?.textContent).toContain('Retry');
+	});
+
+	it('keeps experimental and held-back runs editable without offering to pin them', async () => {
+		const payload = buildContainer([]);
+		(payload.history as Record<string, unknown>).backtests = [
+			buildHistoryItem('WHATIF', { config: { what_if: true } }),
+			buildHistoryItem('HELD', { result_type: 'holdout' }),
+			buildHistoryItem('FAILED', { metrics: { error: 'missing candles' } }),
+			buildHistoryItem('REGULAR'),
+		];
+		apiMocks.getStrategyContainer.mockResolvedValue(payload);
+		app = mount(StrategyDetailPage, { target });
+		await openBacktestHistory(target);
+		for (const id of ['WHATIF', 'HELD', 'FAILED']) {
+			expect(target.querySelector(`[data-testid="set-default-backtest-params-${id}"]`)).toBeNull();
+		}
+		expect(target.querySelector('[data-testid="set-default-backtest-params-REGULAR"]')).not.toBeNull();
+		clickByTestId(target, 'edit-backtest-params-WHATIF');
+		await waitForCondition(() => target.querySelector('[data-testid="backtest-param-editor-WHATIF"]') !== null);
+		expect(backtestingMocks.updateStrategyDefaultParams).not.toHaveBeenCalled();
+	});
+
+	it('opens a linked report read-only while keeping the pinned baseline and return filters', async () => {
+		appMocks.pageValue.url.searchParams.set('resultId', 'OLDER');
+		appMocks.pageValue.url.searchParams.set('returnTo', '/lab?tab=history&page=2#results');
+		const payload = buildContainer(['PINNED', 'OLDER']);
+		(payload.strategy as Record<string, unknown>).pinned_backtest_id = 'PINNED';
+		apiMocks.getStrategyContainer.mockResolvedValue(payload);
+		apiMocks.getResult.mockImplementation(async (id: string) => buildResult(id, { strategy_id: 'S0001' }));
+		app = mount(StrategyDetailPage, { target });
+		await waitForCondition(() => target.querySelector('[data-testid="performance-growth"]') !== null);
+		expect(target.querySelector('[data-testid="run-facts-id"]')?.textContent).toBe('OLDER');
+		expect(target.querySelector('[data-testid="performance-growth"] h2')?.textContent).toBe('Equity curve');
+		expect(target.textContent).toContain('driven by run PINNED');
+		expect(apiMocks.getResultChartContext).not.toHaveBeenCalled();
+		expect(backtestingMocks.updateStrategyDefaultParams).not.toHaveBeenCalled();
+		target.querySelector<HTMLButtonElement>('[data-testid="strategy-back"]')?.click();
+		expect(appMocks.goto).toHaveBeenCalledWith('/lab?tab=history&page=2#results');
+	});
+
+	it('uses the resolved owner for the saved report and every request after startup renumbering', async () => {
+		appMocks.pageValue = {
+			params: { id: 'adl' },
+			url: new URL('http://localhost/lab/strategy/adl?resultId=adl-manual-saved'),
+		};
+		apiMocks.getStrategyContainer.mockResolvedValue(buildContainer([]));
+		apiMocks.getResult.mockResolvedValue(buildResult('adl-manual-saved', {
+			strategy_id: 'S0001', result_type: 'example', config: { strategy_id: 'adl', offline_example: true },
+		}));
+		app = mount(StrategyDetailPage, { target });
+		await waitForCondition(() => target.querySelector('[data-testid="offline-example"]') !== null);
+		expect(apiMocks.getStrategyContainer).toHaveBeenCalledTimes(1);
+		expect(apiMocks.getStrategyContainer).toHaveBeenCalledWith('adl', expect.objectContaining({ result_id: 'adl-manual-saved' }));
+		expect(apiMocks.getResult).toHaveBeenCalledOnce();
+		expect(lifecycleMocks.explainStrategy).toHaveBeenCalledWith('S0001');
+		expect(lifecycleMocks.getStrategyExecutionGrowth).toHaveBeenCalledWith('S0001');
+		expect(lifecycleMocks.getStrategyExecutionGrowth).not.toHaveBeenCalledWith('adl');
+		expect(target.querySelector('[data-testid="run-facts-id"]')?.textContent).toBe('adl-manual-saved');
+	});
+
+	it('reads a saved offline example outside canonical history without offering it as a baseline', async () => {
+		appMocks.pageValue.url.searchParams.set('resultId', 'EXAMPLE');
+		apiMocks.getStrategyContainer.mockResolvedValue(buildContainer([]));
+		apiMocks.getResult.mockResolvedValue(buildResult('EXAMPLE', {
+			result_type: 'example', lifecycle_strategy_id: 'S0001', config: {
+				offline_example: true,
+				execution_contract: { fee_bps: 4.5, slippage_bps: 2, initial_capital: 12000, leverage: 1, execution_controls: null },
+			},
+		}));
+		app = mount(StrategyDetailPage, { target });
+		await waitForCondition(() => target.querySelector('[data-testid="performance-growth"]') !== null);
+		expect(target.querySelector('[data-testid="run-facts-id"]')?.textContent).toBe('EXAMPLE');
+		expect(target.querySelector('[data-testid="offline-example"]')?.textContent).toContain('Offline example');
+		expect(target.querySelector('[data-testid="backtest-row-EXAMPLE"]')).toBeNull();
+		expect(target.querySelector('[data-testid="run-facts-costs"]')?.textContent).toContain('4.5 / 2 bps');
+		expect(target.querySelector('[data-testid="performance-growth"] h2')?.textContent).toBe('Growth of $12,000');
+		expect(target.textContent).not.toContain('No Gauntlet runs');
+		expect(target.textContent).not.toContain('0 runs');
+		expect(target.textContent).not.toContain('— sizing');
+		expect(backtestingMocks.updateStrategyDefaultParams).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		['foreign owner', { strategy_id: 'S9999', lifecycle_strategy_id: 'S0001' }],
+		['unknown owner', {}],
+		['mismatched result', { id: 'ANOTHER', strategy_id: 'S0001' }],
+		['unrelated artifact', { strategy_id: 'S0001', result_type: 'optimization' }],
+	])('does not show a linked report with %s', async (_label, overrides) => {
+		appMocks.pageValue.url.searchParams.set('resultId', 'WRONG');
+		appMocks.pageValue.url.searchParams.set('returnTo', '//outside.invalid/landing');
+		apiMocks.getStrategyContainer.mockResolvedValue(buildContainer([]));
+		apiMocks.getResult.mockResolvedValue(buildResult('WRONG', overrides));
+		app = mount(StrategyDetailPage, { target });
+		await waitForCondition(() => target.querySelector('[data-testid="report-load-error"]') !== null);
+		expect(target.querySelector('[data-testid="performance-growth"]')).toBeNull();
+		expect(target.querySelector('[data-testid="report-retry"]')).not.toBeNull();
+		target.querySelector<HTMLButtonElement>('[data-testid="strategy-back"]')?.click();
+		expect(appMocks.goto).toHaveBeenCalledWith('/lab');
+	});
+
+	it('rejects result path traversal before any lookup', async () => {
+		appMocks.pageValue.url.searchParams.set('resultId', '../other');
+		apiMocks.getStrategyContainer.mockResolvedValue(buildContainer([]));
+		app = mount(StrategyDetailPage, { target });
+		await waitForCondition(() => target.querySelector('[data-testid="report-load-error"]') !== null);
+		expect(apiMocks.getResult).not.toHaveBeenCalled();
 	});
 
 	it('loads chart context when a backtest row is selected', async () => {
@@ -2199,8 +2342,7 @@ describe('/lab/strategy/[id] backtest history', () => {
 		});
 
 		app = mount(StrategyDetailPage, { target });
-		await waitForCondition(() => target.querySelector('[data-testid="strategy-tab-robustness"]') !== null);
-		clickByTestId(target, 'strategy-tab-robustness');
+		await openRobustnessTab(target);
 		await waitForCondition(() => target.querySelector('[data-testid="gauntlet-test-stale-walk_forward"]') !== null);
 
 		expect(target.querySelector('[data-testid="gauntlet-test-stale-walk_forward"]')?.textContent).toContain('Stale');

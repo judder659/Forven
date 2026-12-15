@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from forven.gauntlet.limits import minimum_fold_trades as minimum_fold_trades
+from forven.gauntlet.limits import positive_int as _positive_int
 from forven.gauntlet.models import normalize_step_key
 
 
@@ -38,12 +40,31 @@ def normalize_required_tests(value: object) -> list[str]:
     return out
 
 
+PARAM_JITTER_MIN_BARS = 720
+PARAM_JITTER_DEFAULT_ITERATIONS = 30
+
+
+def jitter_max_iterations(robustness: dict) -> int:
+    """Retain the historical zero-as-default convention without raising an operator's positive cap."""
+    return _positive_int(robustness.get("param_jitter_max_iterations"), PARAM_JITTER_DEFAULT_ITERATIONS)
+
+
+def step_stale_minutes(pipeline: object, legacy: object) -> int:
+    """Use the Settings page value first, including on upgraded installs."""
+    key = "gauntlet_step_stale_minutes"
+    fallback = legacy.get(key) if isinstance(legacy, dict) else None
+    value = pipeline.get(key, fallback) if isinstance(pipeline, dict) else fallback
+    return _positive_int(value, 30)
+
+
 def build_settings_snapshot() -> dict[str, Any]:
     from forven.api_core import _load_pipeline_settings_payload
+    from forven.db import kv_get
     from forven.policy import load_pipeline_config
 
     pipeline_config = load_pipeline_config()
     pipeline_settings = _load_pipeline_settings_payload()
+    runtime_settings = kv_get("forven:settings", {})
 
     quick_screen = dict(pipeline_config.get("quick_screen") or {})
     gauntlet = dict(pipeline_config.get("gauntlet") or {})
@@ -67,8 +88,8 @@ def build_settings_snapshot() -> dict[str, Any]:
                 pipeline_settings.get("auto_approve_promotions"),
                 False,
             ),
-            "quick_screen_max_attempts": int(pipeline_settings.get("gauntlet_quick_screen_max_attempts") or 3),
-            "step_stale_minutes": int(pipeline_settings.get("gauntlet_step_stale_minutes") or 30),
+            "quick_screen_max_attempts": _positive_int(pipeline_settings.get("gauntlet_quick_screen_max_attempts"), 3),
+            "step_stale_minutes": step_stale_minutes(pipeline_settings, runtime_settings),
         },
         "pipeline_settings": pipeline_settings,
     }

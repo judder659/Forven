@@ -154,6 +154,33 @@ def test_clean_ohlcv_off_grid_bars_are_not_dropped():
     assert set(idx) == set(cleaned.index)
 
 
+def test_sparse_history_does_not_expand_years_of_missing_minutes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An outlying timestamp must not multiply memory use on the scanner path."""
+    recent = pd.date_range("2026-01-01", periods=30, freq="min", tz="UTC")
+    idx = recent.insert(0, pd.Timestamp("2000-01-01", tz="UTC"))
+    frame = _flat_ohlcv(idx)
+    calls = []
+
+    def record_grid(self: pd.DataFrame, freq: pd.Timedelta) -> pd.DataFrame:
+        calls.append((self.index[-1] - self.index[0]) // freq)
+        return self
+
+    monkeypatch.setattr(pd.DataFrame, "asfreq", record_grid)
+    result = clean_ohlcv(frame, interval="1m")
+    assert result.index.equals(frame.index)
+    assert all(size < 10_000 for size in calls)
+
+
+def test_missing_volume_is_not_copied_from_an_adjacent_candle() -> None:
+    idx = pd.date_range("2026-01-01", periods=8, freq="h", tz="UTC")
+    frame = _flat_ohlcv(idx)
+    frame.loc[idx[2], "volume"] = np.nan
+    for interval in ("1h", None):
+        cleaned = clean_ohlcv(frame, interval=interval)
+        assert cleaned.index.equals(idx.delete(2))
+    assert pd.isna(frame.loc[idx[2], "volume"])
+
+
 def test_compute_vpin_is_bounded():
     idx = pd.date_range("2026-01-01", periods=120, freq="h", tz="UTC")
     close = np.linspace(100.0, 120.0, 120)

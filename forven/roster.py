@@ -41,7 +41,7 @@ BRAIN_AGENT_IDS: list[str] = [
 CANONICAL_AGENT_ROLES: frozenset[str] = frozenset(LIVE_AGENTS)
 
 # ── Retired agents ──────────────────────────────────────────────────────────
-# Deleted from the DB at seed time (forven.bot.seed_default_agents).
+# Disabled at seed time. Historical records and custom developers keep their IDs.
 DEPRECATED_AGENT_IDS: frozenset[str] = frozenset({
     "portfolio-optimizer",
     "sentiment-analyst",
@@ -50,6 +50,22 @@ DEPRECATED_AGENT_IDS: frozenset[str] = frozenset({
     # operator's manual controls; no LLM order path remains.
     "execution-trader",
 })
+
+
+def retired_builtin_identity(agent_id: str, name: str, role: str) -> bool:
+    """The historical Hub let operators choose names matching retired IDs."""
+    identifier = str(agent_id or "").strip().lower()
+    mandate = str(role or "").strip().lower()
+    # The 0.6 and 0.7 Hub always used this role when creating a custom agent.
+    if identifier not in DEPRECATED_AGENT_IDS or mandate == "strategy-developer":
+        return False
+    label = "-".join(str(name or "").lower().split())
+    if identifier == "execution-trader" and (
+        mandate == "executor" or mandate.startswith("execute trades on hyperliquid")
+    ):
+        return True
+    return identifier in {label, "-".join(mandate.split())}
+
 
 # Legacy/retired agent ids -> the agent that inherited their duties.
 # Used for task attribution and lock/ownership normalization.
@@ -88,6 +104,9 @@ STAGE_OWNER_GUARD: dict[str, str] = {
     "live_graduated": "risk-manager",
 }
 
+# Retired requests for review are not evidence of a live deployment.
+LEGACY_REVIEW_STAGES = frozenset({"review", "ceoreview", "ceo-review", "ceo_review"})
+
 # Historical/UI stage spellings -> canonical stage keys (for owner lookups).
 STAGE_KEY_ALIASES: dict[str, str] = {
     "researching": "quick_screen",
@@ -96,10 +115,7 @@ STAGE_KEY_ALIASES: dict[str, str] = {
     "paper_trading": "paper",
     "papertrading": "paper",
     "paper-trading": "paper",
-    "review": "live_graduated",
-    "ceoreview": "live_graduated",
-    "ceo-review": "live_graduated",
-    "ceo_review": "live_graduated",
+    **dict.fromkeys(LEGACY_REVIEW_STAGES, "quick_screen"),
     "deployed": "live_graduated",
     "retired": "archived",
 }

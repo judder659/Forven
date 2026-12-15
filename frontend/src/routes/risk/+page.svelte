@@ -1,13 +1,16 @@
 <script lang="ts">
+	import { goto } from '$app/navigation';
+	import { accountPolicy, exchangeEquity, resettableHalt } from '$lib/utils/tradingDesk/gates';
+	import { liveNetwork, exchangeLabel, formatUsd as formatPositionCap } from '$lib/utils/liveDashboard';
 	import { onDestroy, onMount } from 'svelte';
 	import {
 		getForvenDashboard,
 		getForvenRisk,
-		resetTradingHalt,
 		type ForvenDashboardResponse,
 		type ForvenRiskStatus,
 	} from '$lib/api';
-	import { rebaselineEquityAnchors, setLiveNotionalCeiling, triggerEmergencyHalt } from '$lib/api/forven';
+	import { reviewHalt, reviewReset } from '$lib/stores/operatorReview';
+	import LimitReview from '$lib/components/risk/LimitReview.svelte';
 	import ErrorBanner from '$lib/components/ErrorBanner.svelte';
 	import LoadingState from '$lib/components/LoadingState.svelte';
 	import LiveNettingPanel from '$lib/components/risk/LiveNettingPanel.svelte';
@@ -19,9 +22,11 @@
 	let risk: ForvenRiskStatus | null = null;
 	let loading = true;
 	let error = '';
-	let actionMessage = '';
-	let resetBusy = false;
-	let haltBusy = false;
+	let readVersion = 0;
+	let limitReview: {
+		accountScope: string; network: ReturnType<typeof liveNetwork>;
+		change: { kind: 'equity' } | { kind: 'cap' | 'clear'; strategy: string; current?: number; slice?: number };
+	} | null = null;
 	let realtime: RealtimeRefreshController | null = null;
 	// FE-01/FE-03: per-source freshness. `*Stale` = that read failed on the most
 	// recent poll (we may still be rendering its last-good payload);
@@ -59,8 +64,12 @@
 			(group) => Number(group.gross_long ?? 0) + Number(group.gross_short ?? 0)
 		)
 	);
-	$: tradingAllowed = dashboard?.trading_allowed ?? true;
-	$: tradingReason = dashboard?.trading_reason || 'OK';
+	$: policy = accountPolicy(dashboard, risk);
+	$: tradingAllowed = telemetryStale && policy !== false ? null : policy;
+	$: canReset = !telemetryStale && resettableHalt(dashboard, risk);
+	$: canAdjustLimits = !telemetryStale && !!dashboard?.account?.account_scope
+		&& exchangeEquity(dashboard, Date.now()) !== null;
+	$: tradingReason = dashboard?.trading_reason || (tradingAllowed === true ? 'OK' : 'Check account status');
 	$: killSwitchActive = Boolean(risk?.kill_switch_active || dashboard?.risk?.kill_switch_active);
 	$: dailyLossHalt = Boolean(risk?.daily_loss_halt || dashboard?.risk?.daily_loss_halt);
 	$: systemPaused = Boolean(dashboard?.paused);
@@ -74,7 +83,7 @@
 	$: dailyPnlUsd = dailyStartEquity > 0 ? accountValue - dailyStartEquity : 0;
 	$: if (!loading) {
 		setPageContext({
-			summary: `Risk Command (${tradingAllowed ? 'Trading OK' : haltBannerTitle}, drawdown ${(currentDrawdown * 100).toFixed(1)}%)`,
+			summary: `Risk Command (${tradingAllowed == null ? 'Trading status unavailable' : tradingAllowed ? 'Trading OK' : haltBannerTitle}, drawdown ${(currentDrawdown * 100).toFixed(1)}%)`,
 			data: {
 				trading_allowed: tradingAllowed,
 				kill_switch_active: killSwitchActive,
@@ -89,11 +98,11 @@
 	$: recovery = dashboard?.recovery ?? null;
 	$: recoveryActive = Boolean(recovery?.active || risk?.recovery_active);
 	$: recoverySummary = recovery?.summary || risk?.recovery_summary || '';
-	$: recoveryRequiresOperator = Boolean(recovery?.requires_operator);
+	$: recoveryRequiresOperator = Boolean(recovery?.requires_operator || risk?.recovery_requires_operator);
 
 	// PORT-1: the LIVE account-level portfolio budget (dollar risk-to-stop and net
 	// exposure vs real equity) — the admission gate every new live position passes.
-	$: liveBudget = risk?.portfolio_budget_live ?? null;
+	$: liveBudget = dashboard?.account?.degraded ? null : risk?.portfolio_budget_live ?? null;
 	$: liveBudgetRiskUsed = Number(liveBudget?.total_open_risk_usd ?? 0);
 	$: liveBudgetRiskLimit = Number(liveBudget?.total_open_risk_limit_usd ?? 0);
 	$: liveBudgetAssets = Object.entries(liveBudget?.per_asset ?? {});
@@ -130,7 +139,13 @@
 	// /api/risk while /api/dashboard succeeded rendered three confident 0.00%
 	// gauges against fabricated default limits and NO error banner — the page
 	// claimed "no drawdown, no risk" precisely when it had stopped knowing.
-	$: hasRiskData = dashboard !== null && risk !== null;
+	$: hasRiskData = dashboard !== null && !dashboard.account?.degraded && risk !== null && [
+		dashboard.account?.accountValue ?? dashboard.daily_risk?.current_equity,
+		risk.high_water_mark ?? dashboard.risk?.high_water_mark,
+		risk.daily_start_equity ?? dashboard.daily_risk?.start_equity,
+		risk.portfolio?.total_net_risk, risk.current_per_trade_risk,
+		limits.max_drawdown, limits.daily_loss_limit, limits.portfolio_budget, limits.max_risk_per_trade,
+	].every(value => typeof value === 'number' && Number.isFinite(value));
 	// A source that failed on the LAST poll while we still hold its previous
 	// payload: the numbers on screen are real but no longer current. Never
 	// substitute zeros for this — say so instead.
@@ -140,16 +155,16 @@
 		.join(' + ');
 
 	$: gauges = [
-		{ label: 'Drawdown', value: currentDrawdown, max: Number(limits.max_drawdown ?? 0.1) },
-		{ label: 'Daily Loss', value: dailyLoss, max: Number(limits.daily_loss_limit ?? 0.05) },
-		{ label: 'Portfolio Risk', value: portfolioRisk, max: Number(limits.portfolio_budget ?? 0.02) },
+		{ label: 'Drawdown', value: currentDrawdown, max: Number(limits.max_drawdown) },
+		{ label: 'Daily Loss', value: dailyLoss, max: Number(limits.daily_loss_limit) },
+		{ label: 'Portfolio Risk', value: portfolioRisk, max: Number(limits.portfolio_budget) },
 	];
 
 	$: limitBars = [
-		{ label: 'Max Drawdown', current: currentDrawdown, max: Number(limits.max_drawdown ?? 0.1) },
-		{ label: 'Daily Loss Limit', current: dailyLoss, max: Number(limits.daily_loss_limit ?? 0.05) },
-		{ label: 'Portfolio Budget', current: portfolioRisk, max: Number(limits.portfolio_budget ?? 0.02) },
-		{ label: 'Per-Trade Max', current: perTradeRisk, max: Number(limits.max_risk_per_trade ?? 0.02) },
+		{ label: 'Max Drawdown', current: currentDrawdown, max: Number(limits.max_drawdown) },
+		{ label: 'Daily Loss Limit', current: dailyLoss, max: Number(limits.daily_loss_limit) },
+		{ label: 'Portfolio Budget', current: portfolioRisk, max: Number(limits.portfolio_budget) },
+		{ label: 'Per-Trade Max', current: perTradeRisk, max: Number(limits.max_risk_per_trade) },
 	];
 
 	function breakerColor(state?: string): string {
@@ -186,33 +201,36 @@
 	}
 
 	function getExposureWidth(value: number, budget: number): number {
-		const base = budget > 0 ? budget : 0.02;
+		if (!(budget > 0)) return 0;
+		const base = budget;
 		const ratio = Math.abs(value) / base;
 		return Math.max(2, Math.min(50, ratio * 50));
 	}
 
 	async function loadRiskData() {
-		error = '';
+		const read = ++readVersion;
 		const [dashboardResult, riskResult] = await Promise.allSettled([
 			getForvenDashboard(),
 			getForvenRisk(),
 		]);
 
-		if (dashboardResult.status === 'fulfilled') {
+		if (read !== readVersion) return;
+		error = '';
+		if (dashboardResult.status === 'fulfilled' && dashboardResult.value) {
 			dashboard = dashboardResult.value;
 			dashboardStale = false;
 		} else {
 			dashboardStale = true;
 		}
 
-		if (riskResult.status === 'fulfilled') {
+		if (riskResult.status === 'fulfilled' && riskResult.value) {
 			risk = riskResult.value;
 			riskStale = false;
 		} else {
 			riskStale = true;
 		}
 
-		if (dashboardResult.status === 'rejected' && riskResult.status === 'rejected') {
+		if (dashboardStale && riskStale) {
 			error = 'Risk telemetry unavailable.';
 		}
 
@@ -223,133 +241,16 @@
 		loading = false;
 	}
 
-	// EQ-BASIS-3: re-anchor HWM / daily start to a fresh books-aware live read —
-	// the explicit confirmation for a poisoned anchor or a genuine large deposit
-	// that the fail-closed equity jump guard refuses to accept on its own.
-	let rebaselineBusy = false;
-	async function handleRebaseline() {
-		if (rebaselineBusy) return;
-		const confirmed = window.confirm(
-			'Re-baseline the equity anchors?\n\nHigh-water mark, daily start, and last equity will be re-anchored to a fresh live wallet reading (sum of the trading wallets). Drawdown and daily PnL restart from there. Use this after a bad reading poisoned the anchors, or to confirm a large deposit.'
-		);
-		if (!confirmed) return;
-		rebaselineBusy = true;
-		error = '';
-		try {
-			const result = await rebaselineEquityAnchors();
-			actionMessage = `Equity anchors re-baselined to $${Number(result.equity).toLocaleString(undefined, { maximumFractionDigits: 2 })} (was HWM $${Number(result.previous_high_water_mark).toLocaleString(undefined, { maximumFractionDigits: 2 })}).`;
-			await loadRiskData();
-		} catch (e) {
-			error = e instanceof Error ? e.message : 'Equity re-baseline failed';
-		} finally {
-			rebaselineBusy = false;
-		}
-	}
-
-	// GO-LIVE-1: adjust (or add) a live strategy's per-asset notional ceiling
-	// after go-live. 0 clears it — only the account-wide budget caps remain.
-	// SLICE-1: switch a strategy back to system sizing (its equal share of the
-	// account). Clearing the manual cap IS system sizing — there is no separate
-	// "on" state to set.
-	async function useSystemSizing(strategyId: string) {
-		const sliceLabel = capitalSlice?.slice_usd
-			? `~${formatBudgetUsd(Number(capitalSlice.slice_usd))} (1/${capitalSlice.cohort_size} of the account)`
-			: 'its equal share of the account';
-		if (
-			typeof window !== 'undefined' &&
-			!window.confirm(
-				`Let the system size ${strategyId}?\n\nIt will trade at ${sliceLabel}, ` +
-					`re-divided automatically as the account changes or strategies are added.\n\n` +
-					`This removes your manual cap.`
-			)
-		)
-			return;
-		error = '';
-		try {
-			await setLiveNotionalCeiling(strategyId, null);
-			actionMessage = `${strategyId} now uses system sizing.`;
-			await loadRiskData();
-		} catch (e) {
-			error = e instanceof Error ? e.message : `Failed to update sizing for ${strategyId}`;
-		}
-	}
-
-	async function editCeiling(strategyId: string, current?: number) {
-		const sliceHint = capitalSlice?.slice_usd
-			? `\n\nSystem sizing would give it ${formatBudgetUsd(Number(capitalSlice.slice_usd))} ` +
-				`(1/${capitalSlice.cohort_size} of the account). A manual cap only ever makes it SMALLER — ` +
-				`the lower of the two always wins.`
-			: '';
-		const raw = window.prompt(
-			`Largest live position (USD) for ${strategyId}.\n\nThis caps the POSITION SIZE, not the loss — ` +
-				`the stop bounds the loss and is much closer.${sliceHint}\n\nEnter 0 to return to system sizing.`,
-			String(current && current > 0 ? current : Math.round(Number(capitalSlice?.slice_usd ?? 1000)))
-		);
-		if (raw === null) return;
-		const value = Number(raw);
-		if (!Number.isFinite(value) || value < 0) {
-			error = 'Ceiling must be a number ≥ 0 (0 clears it).';
+	function requestLimit(kind: 'equity' | 'cap' | 'clear', strategy = '', current?: number): void {
+		const accountScope = dashboard?.account?.account_scope;
+		if (limitReview || !canAdjustLimits || !accountScope || exchangeEquity(dashboard, Date.now()) === null) {
+			error = 'Refresh Risk and check the live wallet before changing these limits.';
 			return;
 		}
-		error = '';
-		try {
-			await setLiveNotionalCeiling(strategyId, value === 0 ? null : value);
-			actionMessage =
-				value === 0
-					? `${strategyId} now uses system sizing.`
-					: `${strategyId} capped at $${value.toLocaleString()} per position.`;
-			await loadRiskData();
-		} catch (e) {
-			error = e instanceof Error ? e.message : `Failed to update ceiling for ${strategyId}`;
-		}
-	}
-
-	async function handleTradingReset() {
-		if (resetBusy) return;
-		const confirmed = typeof window === 'undefined'
-			? true
-			: window.confirm('Reset the current trading halt and resume the runtime?');
-		if (!confirmed) return;
-		resetBusy = true;
-		error = '';
-		actionMessage = '';
-		try {
-			const result = await resetTradingHalt();
-			await loadRiskData();
-			actionMessage = result.trading_allowed
-				? 'Trading reset complete. New entries are allowed again.'
-				: `Trading reset completed, but entries are still blocked: ${result.trading_reason}`;
-		} catch (err) {
-			error = err instanceof Error ? err.message : 'Trading halt reset failed';
-		} finally {
-			resetBusy = false;
-		}
-	}
-
-	async function handleEmergencyHalt() {
-		if (haltBusy) return;
-		const confirmed = typeof window === 'undefined'
-			? false
-			: window.confirm(
-					'EMERGENCY HALT will immediately close ALL open positions at market and stop trading. This cannot be undone. Continue?',
-				);
-		if (!confirmed) return;
-		haltBusy = true;
-		error = '';
-		actionMessage = '';
-		try {
-			const result = await triggerEmergencyHalt();
-			if (result.ok === false) {
-				throw new Error(result.error || 'Emergency halt failed');
-			}
-			await loadRiskData();
-			const closedCount = Array.isArray(result.closed) ? result.closed.length : 0;
-			actionMessage = `Emergency halt triggered. Closed ${closedCount} position${closedCount === 1 ? '' : 's'}.`;
-		} catch (err) {
-			error = err instanceof Error ? err.message : 'Emergency halt failed';
-		} finally {
-			haltBusy = false;
-		}
+		limitReview = {
+			accountScope, network: liveNetwork(dashboard),
+			change: kind === 'equity' ? { kind } : { kind, strategy, current, slice: capitalSlice?.slice_usd ?? undefined },
+		};
 	}
 
 	// Live/Paper scope for the position-derived panels. Live-only guard panels
@@ -361,6 +262,11 @@
 
 	function setScope(next: RiskScope) {
 		scope = next;
+		const url = new URL(window.location.href);
+		if (url.searchParams.has('scope')) {
+			url.searchParams.set('scope', next);
+			void goto(url, { replaceState: true, keepFocus: true, noScroll: true });
+		}
 		try {
 			localStorage.setItem(RISK_SCOPE_KEY, next);
 		} catch {
@@ -369,50 +275,60 @@
 	}
 
 	onMount(() => {
-		try {
-			const stored = localStorage.getItem(RISK_SCOPE_KEY);
-			if (stored === 'paper' || stored === 'live') scope = stored;
-		} catch {
-			/* ignore */
+		const requested = new URLSearchParams(window.location.search).get('scope');
+		if (requested === 'paper' || requested === 'live') {
+			scope = requested;
+		} else {
+			try {
+				const stored = localStorage.getItem(RISK_SCOPE_KEY);
+				if (stored === 'paper' || stored === 'live') scope = stored;
+			} catch { /* optional */ }
 		}
 		void loadRiskData();
+		window.addEventListener('forven:risk-action', loadRiskData);
 		// FE-03: keep the interval poller running EVEN while the websocket is
 		// connected. Drawdown, equity and daily PnL move with the mark, and mark
 		// movement emits none of the whitelisted WS events — with the default
 		// (poll only while WS is offline) these gauges froze for hours on a
 		// healthy socket, which is exactly when an operator trusts them most.
 		realtime = createRealtimeRefresh(loadRiskData, {
-			fallbackMs: 20_000,
+			seeded: true, fallbackMs: 20_000,
 			wsDebounceMs: 1200,
 			pollWhenWsOfflineOnly: false,
 		});
 		realtime.start();
+		return () => window.removeEventListener('forven:risk-action', loadRiskData);
 	});
 
 	onDestroy(() => {
+		readVersion++;
 		realtime?.stop();
 		realtime = null;
 	});
 </script>
 
 <svelte:head>
-	<title>Risk Command | Forven</title>
+	<title>Risk | Forven</title>
 	<meta name="description" content="Monitor drawdown, kill-switch state, and live portfolio risk guardrails." />
 </svelte:head>
 
+{#if limitReview}
+	<LimitReview {...limitReview} dismiss={() => limitReview = null} refresh={() => void loadRiskData()} />
+{/if}
+
 <div class="h-full overflow-y-auto p-4 space-y-4">
-	<div class="flex items-center justify-between">
-		<div class="flex items-center gap-3">
+	<div class="flex flex-wrap items-center justify-between gap-2">
+		<div class="flex flex-wrap items-center gap-3">
 			<svg class="w-6 h-6 text-red-400" viewBox="0 0 24 24" fill="currentColor">
 				<path d="M12 1L3 5v6c0 5.55 3.84 10.74 9 12 5.16-1.26 9-6.45 9-12V5l-9-4zm0 11H5V6.3l7-3.11v8.8h7c-.53 4.12-3.28 7.79-7 8.94V12z" />
 			</svg>
-			<h1 class="text-[22px] font-semibold tracking-[-0.01em] text-sc-ink">Risk Command</h1>
+			<h1 class="text-[22px] font-semibold tracking-[-0.01em] text-sc-ink">Risk</h1>
 			<div class="inline-flex border border-sc-line2" role="group" aria-label="risk scope">
 				<button
 					class="border-r border-sc-line2 px-3 py-1 text-[12px] {scope === 'live'
 						? 'bg-red-950/60 font-medium text-red-300'
 						: 'text-sc-ink2 hover:text-sc-ink'}"
-					on:click={() => setScope('live')}
+					aria-pressed={scope === 'live'} on:click={() => setScope('live')}
 				>
 					Live
 				</button>
@@ -420,33 +336,34 @@
 					class="px-3 py-1 text-[12px] {scope === 'paper'
 						? 'bg-sc-ink font-medium text-black'
 						: 'text-sc-ink2 hover:text-sc-ink'}"
-					on:click={() => setScope('paper')}
+					aria-pressed={scope === 'paper'} on:click={() => setScope('paper')}
 				>
 					Paper
 				</button>
 			</div>
 			<span class="text-[10px] text-sc-ink3">
-				{scope === 'live' ? 'real-wallet exposure' : 'paper sandboxes · $10k each, no shared budget'}
+				{scope === 'live' ? exchangeLabel(liveNetwork(dashboard)) : 'paper sandboxes · $10k each, no shared budget'}
 			</span>
 		</div>
 		<div class="flex items-center gap-2">
 			<button
 				type="button"
 				class="rounded-md text-[12px] border border-red-800 bg-red-950/30 px-3 py-1.5 font-medium text-red-300 hover:bg-red-900/50 hover:text-red-100 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-				on:click={handleEmergencyHalt}
-				disabled={haltBusy}
-				title="Immediately close all open positions and halt trading"
+				on:click={() => reviewHalt(dashboard)}
+				title="Pause new entries and request exits for live positions in all wallets"
 			>
-				{haltBusy ? 'Halting...' : 'Emergency Halt'}
+				Emergency Halt
 			</button>
-			<a href="/settings" class="text-xs border border-sc-line2 px-3 py-1.5 text-sc-ink2 hover:text-sc-ink hover:border-sc-line2 transition-colors">
-				Open Settings
+			<a href="/settings#trading" class="text-xs border border-sc-line2 px-3 py-1.5 text-sc-ink2 hover:text-sc-ink hover:border-sc-line2 transition-colors">
+				Trading settings
 			</a>
 		</div>
 	</div>
 
-	{#if !tradingAllowed}
-		<div class="border p-4 flex items-start justify-between gap-4 {killSwitchActive ? 'border-red-800 bg-red-950/20' : dailyLossHalt ? 'border-yellow-800 bg-yellow-950/20' : 'border-yellow-700/60 bg-yellow-950/10'}">
+	{#if error}<ErrorBanner message={error} tone="error" />{/if}
+	{#if loading}<LoadingState message="Loading risk readings…" />{/if}
+	{#if tradingAllowed === false}
+		<div class="border p-4 flex flex-wrap items-start justify-between gap-4 {killSwitchActive ? 'border-red-800 bg-red-950/20' : dailyLossHalt ? 'border-yellow-800 bg-yellow-950/20' : 'border-yellow-700/60 bg-yellow-950/10'}">
 			<div>
 				<div class="text-sm font-bold tracking-wider uppercase {killSwitchActive ? 'text-red-300' : 'text-yellow-300'}">
 					{haltBannerTitle}
@@ -458,13 +375,11 @@
 					{/if}
 				</div>
 			</div>
-			<button
-				class="rounded-md px-3 py-1.5 text-[12px] border border-sc-line2 text-sc-ink2 hover:text-sc-ink hover:border-sc-line2 transition-colors disabled:opacity-60"
-				on:click={handleTradingReset}
-				disabled={resetBusy}
-			>
-				{resetBusy ? 'Resetting...' : 'Reset Trading Halt'}
-			</button>
+			{#if canReset}
+				<button class="terminal-button" on:click={() => reviewReset(dashboard, risk)}>Reset Trading Halt</button>
+			{:else}
+				<a href="/diagnostics" class="text-sm underline">Review diagnostics</a>
+			{/if}
 		</div>
 	{/if}
 
@@ -496,12 +411,6 @@
 		</div>
 	{/if}
 
-	{#if actionMessage}
-		<div class="border border-[#3a3220] bg-[#16130d] px-4 py-3 text-sm text-yellow-200">
-			{actionMessage}
-		</div>
-	{/if}
-
 	<!-- FE-01/FE-03: staleness strip + explicit "as of" stamp. A risk page that
 	     silently stops updating is worse than one that admits it. -->
 	<div class="flex flex-wrap items-center justify-between gap-2 text-[11px]">
@@ -510,12 +419,21 @@
 			<span class="text-sc-ink2">{lastTelemetryAt ? lastTelemetryAt.toLocaleTimeString() : '—'}</span>
 		</span>
 		{#if telemetryStale}
-			<span class="border border-[#3a2f1a] bg-[#161208] px-2 py-1 text-yellow-200">
-				STALE — the {staleSources} read failed on the last refresh; figures shown are the
-				last known values, not current ones.
+			<span role="status" class="border border-amber-800 bg-amber-500/10 px-2 py-1 text-amber-300">
+				{staleSources} unavailable. Readings may be out of date.
+				<button class="ml-1 underline" on:click={loadRiskData}>Retry</button>
 			</span>
+		{:else if !loading && !canAdjustLimits}
+			<a href="/settings#trading" class="text-sc-accent underline">Verify a live wallet to adjust caps and equity baselines</a>
 		{/if}
 	</div>
+
+	<nav aria-label="Risk sections" class="flex flex-wrap gap-x-5 gap-y-2 border-b border-sc-line pb-3 text-sc-accent">
+		{#if hasRiskData}<a href="#limits" class="hover:underline">Trading status and limits</a>{/if}
+		{#if scope === 'live' && liveBudget}<a href="#budget" class="hover:underline">Portfolio budget</a>{/if}
+		{#if scope === 'live' && liquidityGuard}<a href="#liquidity" class="hover:underline">Liquidity</a>{/if}
+		<a href="#correlations" class="hover:underline">Correlation groups</a>
+	</nav>
 
 	{#if circuitBreakers.length > 0}
 		<div class="flex flex-wrap items-center gap-2">
@@ -552,15 +470,15 @@
 		{/each}
 	</div>
 
-	<div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+	<div id="limits" class="grid scroll-mt-4 grid-cols-1 lg:grid-cols-2 gap-4">
 		<div class="rounded-md border border-sc-line bg-sc-panel p-4 space-y-3">
 			<div class="flex items-center justify-between">
 				<h2 class="text-[14px] font-semibold text-sc-ink">
 					Trading Status
 					<span class="ml-2 border border-sc-line2 px-1.5 py-0.5 text-[9px] font-normal tracking-wider text-sc-ink3" title="Kill switch, daily-loss halt, and equity anchors are driven by live account equity but halt PAPER trading too">GLOBAL</span>
 				</h2>
-				<span class={`text-xs px-2 py-1 border ${tradingAllowed ? 'text-emerald-400 border-emerald-800' : 'text-red-400 border-red-800'}`}>
-					{tradingAllowed ? 'Allowed' : 'Halted'}
+				<span class={`text-xs px-2 py-1 border ${tradingAllowed == null ? 'text-sc-ink3' : tradingAllowed ? 'text-emerald-400 border-emerald-800' : 'text-red-400 border-red-800'}`}>
+					{tradingAllowed == null ? 'Unknown' : tradingAllowed ? (dashboard?.account?.source === 'paper' ? 'Simulated account' : 'Allowed by policy') : 'Halted'}
 				</span>
 			</div>
 			<div class="text-xs text-sc-ink2">{tradingReason}</div>
@@ -574,13 +492,13 @@
 						<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Equity Anchors</div>
 						<button
 							type="button"
-							disabled={rebaselineBusy}
+							disabled={!canAdjustLimits}
 							class="rounded-md border border-sc-line2 px-1.5 py-0.5 text-[12px] text-sc-ink3 transition hover:text-sc-ink disabled:opacity-50"
-							title="Re-anchor HWM / daily start to a fresh live wallet reading"
-							on:click={() => void handleRebaseline()}
-						>{rebaselineBusy ? 'Re-baselining…' : 'Re-baseline'}</button>
+							title="Reset the high-water mark and daily starting equity from a fresh wallet balance"
+							on:click={() => requestLimit('equity')}
+						>Reset baselines</button>
 					</div>
-					<div class="text-xs text-sc-ink2">HWM: ${highWaterMark.toFixed(2)}</div>
+					<div class="text-xs text-sc-ink2">High-water mark ${highWaterMark.toFixed(2)}</div>
 					<div class="text-xs text-sc-ink2">Daily Start: ${dailyStartEquity.toFixed(2)}</div>
 				</div>
 			</div>
@@ -611,16 +529,20 @@
 	</div>
 	{:else if !loading}
 		<div class="border border-[#3a2f1a] bg-[#161208] p-4 text-sm text-yellow-200">
-			Risk telemetry is incomplete{staleSources ? ` (${staleSources} unavailable)` : ''}. Gauges and
-			limits are hidden on purpose — rendering them from a partial read would show 0.00% where the
-			true value is simply unknown.
+			{#if dashboard?.account?.degraded}
+				Wallet data is incomplete. Waiting for current balances before showing risk gauges and available capital.
+			{:else}
+				Risk telemetry is incomplete{staleSources ? ` (${staleSources} unavailable)` : ''}. Gauges and
+				limits are hidden on purpose — rendering them from a partial read would show 0.00% where the
+				true value is simply unknown.
+			{/if}
 		</div>
 	{/if}
 
 	{#if scope === 'live' && liveBudget}
 	<div class="rounded-md border border-sc-line bg-sc-panel p-4 space-y-3">
 		<div class="flex items-center justify-between">
-			<h2 class="text-[14px] font-semibold text-sc-ink">Live Portfolio Budget</h2>
+			<h2 id="budget" class="scroll-mt-8 text-[14px] font-semibold text-sc-ink">Live Portfolio Budget</h2>
 			<div class="flex items-center gap-2">
 				<span class={`text-xs px-2 py-1 border ${liveBudget.enabled ? 'text-emerald-400 border-emerald-800' : 'text-yellow-400 border-yellow-800'}`}>
 					{liveBudget.enabled ? 'Enforcing' : 'Disabled'}
@@ -630,10 +552,16 @@
 		</div>
 		<p class="text-[11px] text-sc-ink3">
 			Account-level admission gate for new LIVE positions — total dollars at risk to stops, plus net
-			exposure per asset and per correlated group, all against real account equity. Paper strategies
+			exposure per asset and per correlated group, all against account equity. Paper strategies
 			keep their own isolated $10k sandboxes and are not counted here.
 		</p>
 
+		{#if liveBudget.ceiling_error}
+			<div role="alert" class="flex flex-wrap items-center justify-between gap-2 rounded-md border border-red-800 bg-red-950/20 p-3 text-red-300">
+				<span>{liveBudget.ceiling_error}</span>
+				<button type="button" class="terminal-button" on:click={loadRiskData}>Retry</button>
+			</div>
+		{/if}
 		{#if !liveBudget.equity_available}
 			<div class="border border-red-800 bg-red-950/20 px-3 py-2 text-xs text-red-200">
 				Account equity snapshot unavailable — the budget gate is FAILING CLOSED (new live opens are blocked)
@@ -657,7 +585,7 @@
 						<button
 							type="button"
 							class="rounded-md border border-yellow-700 bg-yellow-950/40 px-2 py-0.5 text-[11px] text-yellow-100 transition hover:bg-yellow-900/40"
-							on:click={() => void editCeiling(sid)}
+							disabled={!canAdjustLimits} on:click={() => requestLimit('cap', sid)}
 						>Set ceiling for {sid}</button>
 					{/each}
 				</div>
@@ -713,11 +641,11 @@
 							<div class="mt-1.5 flex items-center justify-between gap-2">
 								<span class="text-sc-ink2">
 									{#if row.effective_usd}
-										<span class="text-sc-ink">{formatBudgetUsd(Number(row.effective_usd))}</span>
+										<span class="text-sc-ink">{formatPositionCap(Number(row.effective_usd))}</span>
 										max position
 										{#if isManual && row.slice_usd}
 											<span class="text-sc-ink3">
-												&middot; system would give {formatBudgetUsd(Number(row.slice_usd))}
+												&middot; system would give {formatPositionCap(Number(row.slice_usd))}
 											</span>
 										{/if}
 									{:else}
@@ -729,15 +657,15 @@
 										<button
 											type="button"
 											class="rounded-md border border-sc-line2 px-1.5 py-0.5 text-[12px] text-sc-ink3 transition hover:text-sc-ink"
-											on:click={() => void useSystemSizing(row.strategy_id)}
+											disabled={!canAdjustLimits} on:click={() => requestLimit('clear', row.strategy_id, row.manual_usd ?? undefined)}
 											title="Remove the manual cap and use this strategy's equal share of the account"
 										>Use system</button>
 									{/if}
 									<button
 										type="button"
 										class="rounded-md border border-sc-line2 px-1.5 py-0.5 text-[12px] text-sc-ink3 transition hover:text-sc-ink"
-										on:click={() =>
-											void editCeiling(row.strategy_id, Number(row.manual_usd ?? 0))}
+										disabled={!canAdjustLimits}
+										on:click={() => requestLimit('cap', row.strategy_id, row.manual_usd ?? undefined)}
 									>{isManual ? 'Edit' : 'Set my own'}</button>
 								</span>
 							</div>
@@ -847,7 +775,7 @@
 	{#if scope === 'live' && liquidityGuard}
 	<div class="rounded-md border border-sc-line bg-sc-panel p-4 space-y-3">
 		<div class="flex items-center justify-between">
-			<h2 class="text-[14px] font-semibold text-sc-ink">Liquidity Guard</h2>
+			<h2 id="liquidity" class="scroll-mt-8 text-[14px] font-semibold text-sc-ink">Liquidity Guard</h2>
 			<div class="flex items-center gap-2">
 				<span class={`text-xs px-2 py-1 border ${liquidityGuard.enabled ? 'text-emerald-400 border-emerald-800' : 'text-yellow-400 border-yellow-800'}`}>
 					{liquidityGuard.enabled ? 'Enforcing' : liquidityGuard.enabled === false ? 'Disabled' : 'Unavailable'}
@@ -921,7 +849,7 @@
 
 	<div class="rounded-md border border-sc-line bg-sc-panel p-4 space-y-3">
 		<div class="flex items-center justify-between">
-			<h2 class="text-[14px] font-semibold text-sc-ink">
+			<h2 id="correlations" class="scroll-mt-8 text-[14px] font-semibold text-sc-ink">
 				Correlation Groups
 				<span class="ml-2 border px-1.5 py-0.5 text-[9px] font-normal tracking-wider {scope === 'live' ? 'border-red-900 text-red-400' : 'border-sc-line2 text-sc-ink2'}">{scope.toUpperCase()}</span>
 			</h2>
@@ -939,7 +867,7 @@
 		{:else}
 			<div class="space-y-3">
 				{#each Object.entries(groups) as [name, group]}
-					{@const budget = scope === 'paper' ? paperScaleBase : Number(limits.portfolio_budget ?? 0.02)}
+					{@const budget = scope === 'paper' ? paperScaleBase : Number(limits.portfolio_budget)}
 					{@const longValue = Number(group.gross_long ?? 0)}
 					{@const shortValue = Number(group.gross_short ?? 0)}
 					{@const netValue = Number(group.net ?? 0)}
@@ -964,11 +892,4 @@
 		{/if}
 	</div>
 
-	{#if loading}
-		<LoadingState message="Loading risk telemetry..." />
-	{/if}
-
-	{#if error}
-		<ErrorBanner message={error} tone="error" />
-	{/if}
 </div>

@@ -1,12 +1,47 @@
 import type { OHLCVBar } from './data';
 import {
 	ApiOutcomeUnknownError,
+	deskReviewHeaders,
 	fetchApi,
 } from './core';
 
 // ============== Paper Trading ==============
 
-export interface PaperPosition {
+export interface PaperRevalidation {
+	strategy_id: string;
+	status: 'queued' | 'running' | 'retry' | 'held' | 'passed';
+	reason_code: string;
+	message: string;
+	action: string;
+	attempts: number;
+	next_attempt_at: string | null;
+	updated_at: string;
+	result_id: string | null;
+}
+
+export interface PaperRevalidationOverview {
+	engine_version: number;
+	counts: Record<PaperRevalidation['status'], number>;
+	total: number;
+	filtered_total?: number;
+	items: PaperRevalidation[];
+}
+
+export function getPaperRevalidation(limit = 50, offset = 0, status?: PaperRevalidation['status']): Promise<PaperRevalidationOverview> {
+	const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+	if (status) params.set('status', status);
+	return fetchApi(`/paper/revalidation?${params}`);
+}
+
+interface PositionReconciliation {
+	pending_open_reconcile?: boolean;
+	pending_close_reconcile?: boolean;
+	warning?: string | null;
+}
+
+export interface PaperPosition extends PositionReconciliation {
+	position_review?: string;
+	entry_fill_unconfirmed?: boolean;
 	id: string;
 	symbol: string;
 	side: 'long' | 'short' | 'flat';
@@ -14,8 +49,8 @@ export interface PaperPosition {
 	entry_time: string;
 	size: number;
 	current_price: number;
-	unrealized_pnl: number;
-	unrealized_pnl_pct: number;
+	unrealized_pnl: number | null;
+	unrealized_pnl_pct: number | null;
 	stop_loss_price?: number | null;
 	take_profit_price?: number | null;
 	stop_loss_source?: string | null;
@@ -98,7 +133,10 @@ export interface ReplayState {
 	progress_pct: number;
 }
 
-export interface PaperTradingSession {
+export interface PaperTradingSession extends PositionReconciliation {
+	closed_size?: number;
+	requested_close_size?: number;
+	ceiling_error?: string | null;
 	id: string;
 	strategy_id?: string;
 	strategy_name: string;
@@ -156,6 +194,7 @@ export interface PaperTradingSession {
 	account_margin_used?: number | null;
 	balance_source?: 'exchange' | 'books_only' | 'books_aggregate' | 'simulated' | 'unavailable' | string | null;
 	account_network?: string | null;
+	account_scope?: string | null;
 	account_synced_at?: string | null;
 	// GO-LIVE-1: per-asset notional ceiling (USD) enforced on every live open;
 	// null = no per-strategy cap. Deployed/live sessions only.
@@ -175,6 +214,7 @@ export interface PaperTradingSession {
 	gated_by_regime?: boolean;
 	gated_reason?: string;
 	blocked_reason?: string | null;
+	paper_revalidation?: PaperRevalidation | null;
 }
 
 export interface PaperSessionPerformance {
@@ -338,10 +378,13 @@ export interface OpenManualPaperPositionOptions {
 // Close the current position at the paper mid
 export async function closePaperPosition(
 	sessionId: string,
-	reason?: string
+	reason?: string,
+	scope?: string,
+	positionReview?: string
 ): Promise<PaperTradingSession> {
 	return fetchApi(`/paper/sessions/${sessionId}/close-position`, {
 		method: 'POST',
+		headers: deskReviewHeaders(scope, positionReview),
 		body: JSON.stringify({ reason: reason ?? null }),
 	});
 }
@@ -349,10 +392,13 @@ export async function closePaperPosition(
 // Close part of the position (by quantity or percent); residual stays open
 export async function partialClosePaperPosition(
 	sessionId: string,
-	args: { qty?: number; pct?: number }
+	args: { qty?: number; pct?: number },
+	scope?: string,
+	positionReview?: string
 ): Promise<PaperTradingSession> {
 	return fetchApi(`/paper/sessions/${sessionId}/partial-close`, {
 		method: 'POST',
+		headers: deskReviewHeaders(scope, positionReview),
 		body: JSON.stringify({ qty: args.qty ?? null, pct: args.pct ?? null }),
 	});
 }
@@ -360,7 +406,8 @@ export async function partialClosePaperPosition(
 // Open a brand-new position by hand (one per strategy/asset)
 export async function openManualPaperPosition(
 	sessionId: string,
-	options: OpenManualPaperPositionOptions
+	options: OpenManualPaperPositionOptions,
+	scope?: string
 ): Promise<PaperTradingSession> {
 	const body = {
 		direction: options.direction,
@@ -370,7 +417,7 @@ export async function openManualPaperPosition(
 		stop_loss_price: options.stopLossPrice ?? null,
 		take_profit_price: options.takeProfitPrice ?? null,
 	};
-	const fingerprint = JSON.stringify(body);
+	const fingerprint = JSON.stringify([scope, body]);
 	const existing = pendingManualOpenIntents.get(sessionId);
 	const intent = existing?.fingerprint === fingerprint
 		? existing
@@ -380,7 +427,7 @@ export async function openManualPaperPosition(
 	try {
 		const result = await fetchApi<PaperTradingSession>(`/paper/sessions/${sessionId}/open-position`, {
 			method: 'POST',
-			headers: { 'Idempotency-Key': intent.key },
+			headers: { ...deskReviewHeaders(scope), 'Idempotency-Key': intent.key },
 			body: JSON.stringify(body),
 		});
 		pendingManualOpenIntents.delete(sessionId);
@@ -396,10 +443,13 @@ export async function openManualPaperPosition(
 // Set/clear (price=null) the absolute stop-loss on the open position
 export async function adjustPaperStopLoss(
 	sessionId: string,
-	price: number | null
+	price: number | null,
+	scope?: string,
+	positionReview?: string
 ): Promise<PaperTradingSession> {
 	return fetchApi(`/paper/sessions/${sessionId}/position/stop-loss`, {
 		method: 'POST',
+		headers: deskReviewHeaders(scope, positionReview),
 		body: JSON.stringify({ price }),
 	});
 }
@@ -407,26 +457,36 @@ export async function adjustPaperStopLoss(
 // Set/clear (price=null) the absolute take-profit on the open position
 export async function adjustPaperTakeProfit(
 	sessionId: string,
-	price: number | null
+	price: number | null,
+	scope?: string,
+	positionReview?: string
 ): Promise<PaperTradingSession> {
 	return fetchApi(`/paper/sessions/${sessionId}/position/take-profit`, {
 		method: 'POST',
+		headers: deskReviewHeaders(scope, positionReview),
 		body: JSON.stringify({ price }),
 	});
 }
 
 // Close the position and re-open the opposite side at the same size
-export async function flipPaperPosition(sessionId: string): Promise<PaperTradingSession> {
-	return fetchApi(`/paper/sessions/${sessionId}/flip`, { method: 'POST' });
+export async function flipPaperPosition(
+	sessionId: string,
+	scope?: string,
+	positionReview?: string
+): Promise<PaperTradingSession> {
+	return fetchApi(`/paper/sessions/${sessionId}/flip`, { method: 'POST', headers: deskReviewHeaders(scope, positionReview) });
 }
 
 // Pause/resume scanner auto-management for the open position (full detach)
 export async function setPaperAutoManagement(
 	sessionId: string,
-	paused: boolean
+	paused: boolean,
+	scope?: string,
+	positionReview?: string
 ): Promise<PaperTradingSession> {
 	return fetchApi(`/paper/sessions/${sessionId}/position/auto-management`, {
 		method: 'POST',
+		headers: deskReviewHeaders(scope, positionReview),
 		body: JSON.stringify({ paused }),
 	});
 }

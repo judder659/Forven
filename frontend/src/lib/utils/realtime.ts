@@ -4,6 +4,8 @@ import { forvenWsConnected } from '$lib/stores/forvenWebSocket';
 
 export interface RealtimeRefreshOptions {
 	fallbackMs: number;
+	/** Caller already fetched the initial snapshot. */
+	seeded?: boolean;
 	wsDebounceMs?: number;
 	wsEvents?: string[];
 	/** Further narrows the matching events (e.g. only actionable notifications). */
@@ -52,8 +54,11 @@ export function createRealtimeRefresh(
 	let refreshTimer: ReturnType<typeof setTimeout> | null = null;
 	let refreshInFlight = false;
 	let refreshQueued = false;
+	let active = false;
+	let generation = 0;
 
 	async function runRefresh(): Promise<void> {
+		if (!active) return;
 		if (typeof document !== 'undefined' && document.hidden) return;
 		if (refreshInFlight) {
 			refreshQueued = true;
@@ -61,20 +66,24 @@ export function createRealtimeRefresh(
 		}
 
 		refreshInFlight = true;
+		const started = generation;
 		try {
 			await refreshFn();
 		} catch (error) {
 			console.error('[RealtimeRefresh] refresh error:', error);
 		} finally {
-			refreshInFlight = false;
-			if (refreshQueued) {
-				refreshQueued = false;
-				scheduleRefresh();
+			if (started === generation) {
+				refreshInFlight = false;
+				if (refreshQueued) {
+					refreshQueued = false;
+					scheduleRefresh();
+				}
 			}
 		}
 	}
 
 	function scheduleRefresh(): void {
+		if (!active) return;
 		if (typeof document !== 'undefined' && document.hidden) return;
 		if (refreshTimer !== null) return;
 		refreshTimer = setTimeout(() => {
@@ -93,7 +102,7 @@ export function createRealtimeRefresh(
 
 	function startFallbackPollerIfNeeded(): void {
 		if (poller) return;
-		poller = createPoller(runRefresh, options.fallbackMs);
+		poller = createPoller(runRefresh, options.fallbackMs, false);
 		poller.start();
 	}
 
@@ -116,8 +125,11 @@ export function createRealtimeRefresh(
 	}
 
 	function start(): void {
+		if (active) return;
+		active = true;
+		const startedAt = Date.now();
 		syncFallbackPoller();
-		scheduleRefresh();
+		if (!options.seeded) void runRefresh();
 
 		if (typeof window !== 'undefined' && !wsEventHandler) {
 			wsEventHandler = handleWsEvent;
@@ -132,7 +144,8 @@ export function createRealtimeRefresh(
 		if (typeof window !== 'undefined' && !wsConnectedHandler) {
 			wsConnectedHandler = () => {
 				syncFallbackPoller();
-				scheduleRefresh();
+				// Initial connection follows the mount read. Reconnect has its own event.
+				if (Date.now() - startedAt > 2000) scheduleRefresh();
 			};
 			window.addEventListener('forven:connected', wsConnectedHandler);
 		}
@@ -144,13 +157,16 @@ export function createRealtimeRefresh(
 
 		if (typeof document !== 'undefined' && !visibilityHandler) {
 			visibilityHandler = () => {
-				if (!document.hidden) scheduleRefresh();
+				// The fallback poller already refreshes on foreground.
+				if (!document.hidden && !poller) scheduleRefresh();
 			};
 			document.addEventListener('visibilitychange', visibilityHandler);
 		}
 	}
 
 	function stop(): void {
+		active = false;
+		generation++;
 		stopFallbackPoller();
 
 		if (refreshTimer !== null) {
