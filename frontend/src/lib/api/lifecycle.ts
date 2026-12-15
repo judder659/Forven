@@ -1,5 +1,6 @@
 import type { Strategy } from './types';
 import type { MarketVolumeEvidence } from './probation';
+import type { PaperRevalidation } from './paper';
 import {
 	asArray,
 	asRecord,
@@ -781,6 +782,7 @@ export interface PipelineExplainValidationEvidence {
 }
 
 export interface PipelineExplainEvidence {
+	paper_revalidation?: PaperRevalidation;
 	last_backtest_id?: string;
 	last_optimization_id?: string;
 	data_readiness?: PipelineDataReadiness;

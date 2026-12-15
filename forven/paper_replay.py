@@ -119,6 +119,13 @@ def _scored_window(inputs: dict, validation: dict) -> None:
     if inputs["whole_window"]:
         if not (oos_start - left < bar and oos_start - start in {timedelta(0), EXECUTION_WARMUP * bar}):
             raise _Hold("missing_history")
+        # Older confirmations dated the empty in-sample leg with the
+        # indicator prefix. Only that exact prefix can be discarded.
+        if inputs["is_start"] is not None or inputs["is_end"] is not None:
+            if (evidence_timestamp(inputs["is_start"]) != start
+                    or oos_start - start != EXECUTION_WARMUP * bar
+                    or evidence_timestamp(inputs["is_end"]) != oos_start - bar):
+                raise _Hold("missing_history")
     else:
         # A legacy IS/OOS split used the warm-up in IS, never in scored OOS.
         first = evidence_timestamp(inputs["is_start"])
@@ -137,13 +144,21 @@ def _same_window(inputs: dict, baseline: sqlite3.Row) -> bool:
     ins = metrics.get("in_sample") or {}
     if not isinstance(out, dict) or not isinstance(ins, dict):
         return False
-    expected = inputs["oos_start"] if inputs["whole_window"] else inputs["start"]
+    whole = inputs["whole_window"]
+    # _scored_window checked the historical prefix. The current engine
+    # reports no in-sample dates or trades for a whole-window confirmation.
+    if whole and (ins.get("start_date") is not None or ins.get("end_date") is not None
+                  or ins.get("total_trades", 0) != 0):
+        return False
+    expected = inputs["oos_start"] if whole else inputs["start"]
+    if not whole and any(evidence_timestamp(ins.get(field)) != evidence_timestamp(inputs[key])
+                         for field, key in (("start_date", "is_start"), ("end_date", "is_end"))):
+        return False
     return (
         (cfg.get("whole_window") is True) == inputs["whole_window"] and cfg.get("as_of") == inputs["as_of"]
         and all(evidence_timestamp(a) == evidence_timestamp(b) for a, b in [
             (baseline["start_date"], expected), (baseline["end_date"], inputs["end"]),
             (out.get("start_date"), inputs["oos_start"]), (out.get("end_date"), inputs["oos_end"]),
-            (ins.get("start_date"), inputs["is_start"]), (ins.get("end_date"), inputs["is_end"]),
         ])
     )
 

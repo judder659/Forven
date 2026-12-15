@@ -151,3 +151,40 @@ def test_idle_or_parallel_capacity_keeps_draining_without_artificial_skips(
             if workers > 1:
                 assert worker.has_capacity(for_claim=True)
     assert worker.has_capacity(for_claim=True)
+
+
+@pytest.mark.parametrize("limit,allow_extra", [(1, False), (2, False), (3, True)])
+def test_second_replay_reserves_regular_worker_and_backtest_capacity(
+    monkeypatch: pytest.MonkeyPatch, limit: int, allow_extra: bool,
+) -> None:
+    from forven.gauntlet import engine, worker
+    from forven.strategies import concurrency
+
+    monkeypatch.setattr(worker, "_active", set())
+    monkeypatch.setattr(worker, "_yield_to_gauntlet", False)
+    monkeypatch.setattr(engine, "_resolve_gauntlet_drain_workers", lambda: limit)
+    monkeypatch.setenv("FORVEN_BACKTEST_SUBPROCESS_BUDGET", str(limit))
+    monkeypatch.setattr(concurrency, "_active", 0)
+    with worker.spare_slot() as first, concurrency.try_replay_slot(extra=False) as admitted:
+        assert first and admitted
+        with worker.spare_slot(extra=True) as second, concurrency.try_replay_slot(extra=True) as extra:
+            assert second is allow_extra and extra is allow_extra
+            assert concurrency.active_backtest_subprocess_slots() == 1 + int(allow_extra)
+            if allow_extra:
+                assert worker.has_capacity(for_claim=True)
+                with concurrency.backtest_subprocess_slot(), concurrency.try_replay_slot(extra=True) as denied:
+                    assert not denied
+    assert worker.runtime_status()["active_steps"] == concurrency.active_backtest_subprocess_slots() == 0
+
+
+@pytest.mark.parametrize("cores,available,expected", [(4, 8, False), (12, 1, False), (12, 8, True)])
+def test_extra_replay_needs_cpu_and_free_memory(
+    monkeypatch: pytest.MonkeyPatch, cores: int, available: int, expected: bool,
+) -> None:
+    from types import SimpleNamespace
+
+    from forven import paper_revalidation as queue
+
+    monkeypatch.setattr(queue.os, "cpu_count", lambda: cores)
+    monkeypatch.setattr(queue.psutil, "virtual_memory", lambda: SimpleNamespace(available=available * 1024**3))
+    assert queue._extra_replay_headroom() is expected

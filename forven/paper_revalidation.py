@@ -24,9 +24,12 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal, get_args
 
+import psutil
+
 from forven.backtest_publication import strategy_snapshot
 from forven.engine_provenance import BACKTEST_ENGINE_VERSION
 from forven.gauntlet.worker import owner_is_alive, process_owner, spare_slot
+from forven.strategies.concurrency import try_replay_slot
 from forven.strategies.execution_contract import contract_error
 from forven.transition_evidence import (
     VALIDATION_PENDING_STATUSES, VISIBLE_BASELINE_SQL, VISIBLE_EVIDENCE_SQL,
@@ -68,6 +71,7 @@ CREATE TABLE IF NOT EXISTS paper_engine_revalidation (
     stage_changed_at TEXT,
     status TEXT NOT NULL,
     reason_code TEXT NOT NULL,
+    replay_revision INTEGER NOT NULL DEFAULT 0,
     attempts INTEGER NOT NULL DEFAULT 0,
     next_attempt_at TEXT,
     queued_at TEXT NOT NULL,
@@ -140,9 +144,53 @@ def overview(
             "filtered_total": counts[status] if status else total, "items": items}
 
 
+def _recover_warmup_holds(conn: sqlite3.Connection) -> int:
+    """Retry pre-fix whole-window holds once, including after an interrupted upgrade."""
+    if not any(row["name"] == "replay_revision" for row in conn.execute("PRAGMA table_info(paper_engine_revalidation)")):
+        conn.execute("ALTER TABLE paper_engine_revalidation ADD COLUMN replay_revision INTEGER NOT NULL DEFAULT 0")
+    # Read the historical records outside the writer lock. Recheck ownership
+    # on update and leave all other holds, leases and successful proofs alone.
+    candidates = conn.execute(
+        f"""SELECT q.strategy_id, q.admission_id, q.stage_changed_at, br.start_date, br.metrics_json
+            FROM paper_engine_revalidation q
+            JOIN strategies s ON s.id=q.strategy_id AND s.stage_changed_at IS q.stage_changed_at
+            JOIN strategy_events e ON e.id=q.admission_id AND e.strategy_id=s.id
+            JOIN backtest_results br ON br.strategy_id=s.id AND br.result_id=CASE WHEN json_valid(e.details_json)
+                THEN json_extract(e.details_json,'$.execution_validation.result_id') END
+            WHERE q.engine_version=? AND q.replay_revision=0 AND q.status='held' AND q.reason_code='missing_history'
+              AND s.stage IN ('paper','paper_trading') AND {VISIBLE_BASELINE_SQL}
+              AND CASE WHEN json_valid(br.config_json) THEN json_type(br.config_json,'$.whole_window')='true' END""",
+        (BACKTEST_ENGINE_VERSION,),
+    )
+    # Legacy regime profit factors can contain Infinity, which SQLite rejects
+    # as JSON. Use the replay reader and inspect only the empty warmup leg.
+    rows = []
+    for candidate in candidates:
+        ins = (result_object(candidate["metrics_json"]) or {}).get("in_sample")
+        if (isinstance(ins, dict) and ins.get("total_trades") == 0 and candidate["start_date"]
+                and ins.get("start_date") == candidate["start_date"] and ins.get("end_date")):
+            rows.append((candidate["strategy_id"], candidate["admission_id"], candidate["stage_changed_at"]))
+    recovered = 0
+    for i in range(0, len(rows), 64):
+        now = _now().isoformat()
+        conn.execute("BEGIN IMMEDIATE")
+        result = conn.executemany(
+            """UPDATE paper_engine_revalidation SET status='queued', reason_code='queued',
+                      replay_revision=1, queued_at=?, updated_at=?, attempts=0
+               WHERE strategy_id=? AND engine_version=? AND admission_id=? AND stage_changed_at IS ?
+                 AND replay_revision=0 AND status='held' AND reason_code='missing_history'""",
+            [(now, now, sid, BACKTEST_ENGINE_VERSION, admission, changed)
+             for sid, admission, changed in rows[i:i + 64]],
+        )
+        recovered += result.rowcount
+        conn.commit()
+    return recovered
+
+
 def discover(conn: sqlite3.Connection) -> int:
     """Enqueue the last actual admission only. A new paper stint supersedes an old one."""
     conn.execute(_SCHEMA)
+    inserted = _recover_warmup_holds(conn)
     rows = conn.execute(
         """SELECT s.id, s.stage_changed_at, e.id AS admission_id,
                   e.from_state IN ('live','live_graduated','deployed') AS demoted
@@ -158,7 +206,6 @@ def discover(conn: sqlite3.Connection) -> int:
               json_extract(e.details_json,'$.execution_validation.contract.engine_version')<>:engine END)
            ORDER BY e.id, s.id""", {"engine": BACKTEST_ENGINE_VERSION},
     ).fetchall()
-    inserted = 0
     for i in range(0, len(rows), 64):
         now = _now().isoformat()
         conn.execute("BEGIN IMMEDIATE")
@@ -217,19 +264,38 @@ def _reschedule(conn: sqlite3.Connection, claim: dict, code: str, result_id: str
     )
 
 
-def claim_next(conn: sqlite3.Connection) -> dict | None:
-    """One active isolated replay per profile, including across launcher restarts."""
+def _position_open(conn: sqlite3.Connection, sid: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM trades WHERE status='OPEN' AND (strategy_id=? OR strategy=?) LIMIT 1", (sid, sid),
+    ).fetchone() is not None
+
+
+def claim_next(conn: sqlite3.Connection, *, pass_id: str | None = None) -> dict | None:
+    """Only two workers from the same locked pass may share a profile."""
     engine = BACKTEST_ENGINE_VERSION
     now = _now().isoformat()
-    owner = process_owner()
+    owner: dict[str, Any] = dict(process_owner())
+    if pass_id:
+        owner["pass_id"] = pass_id
+    peers = 0
     conn.execute("BEGIN IMMEDIATE")
     for row in conn.execute(
         "SELECT * FROM paper_engine_revalidation WHERE status='running' AND engine_version=?", (engine,),
     ).fetchall():
-        if owner_is_alive(result_object(row["owner_json"]) or {}, max_age=_BUDGET + 60):
+        previous = result_object(row["owner_json"]) or {}
+        # _PASS_LOCK spans both workers through publication. Only a prior
+        # local pass can be abandoned after a failed write, never our peer.
+        local = bool(pass_id) and previous.get("owner_pid") == owner["owner_pid"]
+        if local and previous.get("pass_id") == pass_id:
+            peers += 1
+            if peers == 2:
+                conn.rollback()
+                return None
+            continue
+        if not local and owner_is_alive(previous, max_age=_BUDGET + 60):
             conn.rollback()
             return None
-        _reschedule(conn, dict(row), "runtime")
+        _reschedule(conn, dict(row), "open_position" if _position_open(conn, row["strategy_id"]) else "runtime")
     chosen = conn.execute(
         "SELECT q.* " + _ACTIVE + """
         AND (q.status='queued' OR (q.status='retry' AND q.next_attempt_at<=:now))
@@ -242,7 +308,7 @@ def claim_next(conn: sqlite3.Connection) -> dict | None:
     lease = uuid4().hex
     conn.execute(
         """UPDATE paper_engine_revalidation SET status='running', reason_code='running',
-              next_attempt_at=NULL, attempts=attempts+1, updated_at=?, lease=?, owner_json=?
+              next_attempt_at=NULL, attempts=attempts+1, updated_at=?, lease=?, owner_json=?, replay_revision=1
            WHERE strategy_id=? AND engine_version=?""",
         (now, lease, json.dumps(owner), chosen["strategy_id"], engine),
     )
@@ -327,9 +393,7 @@ def _inputs(conn: sqlite3.Connection, claim: dict, divergence_key: _Key) -> tupl
     if (not row or row["admission"] != claim["admission_id"]
             or str(row["status"] or "").strip().lower() not in _PAPER):
         return {}, "strategy_changed"
-    if conn.execute(
-        "SELECT 1 FROM trades WHERE status='OPEN' AND (strategy_id=? OR strategy=?) LIMIT 1", (sid, sid),
-    ).fetchone():
+    if _position_open(conn, sid):
         return {}, "open_position"
     if conn.execute(
         """SELECT 1 FROM approvals WHERE target_type='strategy' AND target_id=?
@@ -385,6 +449,10 @@ def _inputs(conn: sqlite3.Connection, claim: dict, divergence_key: _Key) -> tupl
     ins = metrics.get("in_sample") or {}
     if not isinstance(out, dict) or not isinstance(ins, dict):
         return {}, "missing_history"
+    if cfg.get("whole_window") is True:
+        dated = ins.get("start_date") is not None or ins.get("end_date") is not None
+        if ins.get("total_trades", None if dated else 0) != 0:
+            return {}, "missing_history"
     return {
         "strategy_id": sid, "admission_id": claim["admission_id"], "snapshot": strategy_snapshot(dict(row)),
         "admitted_at": row["admitted_at"],
@@ -523,8 +591,6 @@ def _run_isolated(inputs: dict, source: str, data_dir: Path) -> dict:
         try:
             code = child.wait(timeout=_BUDGET)
         except subprocess.TimeoutExpired:
-            import psutil
-
             try:
                 for descendant in psutil.Process(child.pid).children(recursive=True):
                     try:
@@ -543,9 +609,10 @@ def _run_isolated(inputs: dict, source: str, data_dir: Path) -> dict:
 
 def _process_one(
     db: _DB, data_dir: Path, divergence_key: _Key, required_tests: _Required, register: Callable[[], None],
+    pass_id: str,
 ) -> bool:
     with db() as conn:
-        claim = claim_next(conn)
+        claim = claim_next(conn, pass_id=pass_id)
     if not claim:
         return False
     inputs = {}
@@ -573,6 +640,14 @@ def _process_one(
     return True
 
 
+def _extra_replay_headroom() -> bool:
+    """Keep smaller or memory-constrained hosts on the serial path."""
+    try:
+        return (os.cpu_count() or 1) >= 8 and psutil.virtual_memory().available >= 4 * 1024**3
+    except (OSError, psutil.Error):
+        return False
+
+
 def start_pass(
     db: _DB, data_dir: Path, divergence_key: _Key, required_tests: _Required, register: Callable[[], None],
 ) -> None:
@@ -580,20 +655,44 @@ def start_pass(
     if not _PASS_LOCK.acquire(blocking=False):
         return
 
+    pass_id = uuid4().hex
+
+    def _work(deadline: float, extra: bool) -> None:
+        try:
+            for index in range(64):
+                if time.monotonic() >= deadline or (extra and not _extra_replay_headroom()):
+                    break
+                with spare_slot(first_in_pass=index == 0, extra=extra) as available:
+                    if not available:
+                        break
+                    with try_replay_slot(extra=extra) as granted:
+                        if not granted or not _process_one(db, data_dir, divergence_key, required_tests, register, pass_id):
+                            break
+        except Exception as exc:
+            log.warning("Paper replay paused until the next scheduler tick (%s)", type(exc).__name__)
+
     def _drain() -> None:
+        partner = None
         try:
             with db() as conn:
                 discover(conn)
+                backlog = conn.execute(
+                    "SELECT 1 " + _ACTIVE + " AND q.status='queued' LIMIT 1 OFFSET 1",
+                    {"engine": BACKTEST_ENGINE_VERSION},
+                ).fetchone()
             deadline = time.monotonic() + 480
-            for index in range(64):
-                if time.monotonic() >= deadline:
-                    break
-                with spare_slot(first_in_pass=index == 0) as available:
-                    if not available or not _process_one(db, data_dir, divergence_key, required_tests, register):
-                        break
+            if backlog and _extra_replay_headroom():
+                partner = threading.Thread(target=_work, args=(deadline, True), name="paper-revalidation-extra", daemon=True)
+                try:
+                    partner.start()
+                except RuntimeError:
+                    partner = None
+            _work(deadline, False)
         except Exception as exc:
-            log.warning("Paper replay paused until the next scheduler tick (%s)", type(exc).__name__)
+            log.warning("Paper replay discovery paused until the next scheduler tick (%s)", type(exc).__name__)
         finally:
+            if partner is not None:
+                partner.join()
             _PASS_LOCK.release()
 
     try:

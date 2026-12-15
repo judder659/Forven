@@ -279,8 +279,14 @@ function paperHoldMeta(
 }
 
 export function statusMeta(status: string | null | undefined): StatusMeta {
-	const key = String(status ?? '').trim().toLowerCase() as ForgeStatusKey;
-	return STATUS_META[key] ?? STATUS_META.unknown;
+	const key = String(status ?? '').trim().toLowerCase();
+	if (key === 'queued') {
+		return { ...STATUS_META.in_flight, label: 'Validation queued', short: 'queued', help: 'The scheduler will start the next validation step automatically.' };
+	}
+	if (key === 'collecting') {
+		return { ...STATUS_META.in_flight, label: 'Collecting result', short: 'collecting', help: 'The worker finished. The scheduler will collect the result.' };
+	}
+	return STATUS_META[key as ForgeStatusKey] ?? STATUS_META.unknown;
 }
 
 /** Text + dot classes per tone, in the strategy page's palette. */
@@ -369,6 +375,19 @@ export function statusLine(entry: PipelineExplainStrategy | null | undefined): S
 		return { text, full: approval.reason ? `${text} — ${approval.reason}` : text };
 	}
 	const reason = entry.gate_reason || entry.blockers?.[0]?.reason || '';
+	const replay = entry.evidence?.paper_revalidation;
+	if (entry.stage === 'paper' && replay?.strategy_id === entry.id && entry.status !== 'awaiting_operator') {
+		const text = {
+			queued: 'Paper recheck queued · Runs automatically',
+			running: 'Paper recheck running · Testing saved settings',
+			retry: replay.reason_code === 'open_position'
+				? 'Paper recheck waits for the position to close'
+				: 'Paper recheck will retry automatically',
+			held: `Paper recheck on hold · ${replay.message}`,
+			passed: 'Paper recheck passed · Probation checks are separate',
+		}[replay.status];
+		return { text, full: [text, replay.action, reason].filter(Boolean).join(' — ') };
+	}
 	if (reason) return { text: cleanReason(reason), full: cleanReason(reason, { firstClause: false }) };
 	const next = entry.next_action?.label || entry.next_transition?.trigger || '';
 	return { text: cleanReason(next), full: next };

@@ -79,3 +79,27 @@ def test_whole_holdout_does_not_score_the_indicator_prefix(candles: pd.DataFrame
     assert not run["is_trades"]
     assert run["trades"]
     assert pd.Timestamp(run["equity_curve_full"][0]["timestamp"]) == START
+
+
+def test_engine_replay_matches_only_the_original_scored_period(candles: pd.DataFrame) -> None:
+    import json
+
+    from forven.paper_replay import _same_window, _scored_window
+
+    run = _run(candles, whole_window=True)
+    inputs = {
+        "contract": {"timeframe": "1h", "warmup": EXECUTION_WARMUP},
+        "start": candles.index[0].isoformat(), "end": END.isoformat(), "whole_window": True,
+        "is_start": candles.index[0].isoformat(), "is_end": candles.index[EXECUTION_WARMUP - 1].isoformat(),
+        "oos_start": START.isoformat(), "oos_end": END.isoformat(), "as_of": "original",
+    }
+    _scored_window(inputs, {"start": START.isoformat(), "end": END.isoformat()})
+    current = {"start_date": run["start_date"], "end_date": run["end_date"],
+               "config_json": json.dumps({"whole_window": True, "as_of": "original"}),
+               "metrics_json": json.dumps(run["metrics"])}
+    assert _same_window(inputs, current)
+    assert not _same_window({**inputs, "as_of": "later"}, current)
+    assert not _same_window(inputs, {**current, "start_date": inputs["start"]})
+    for change in ({"total_trades": 1}, {"start_date": inputs["start"]}, {"end_date": inputs["is_end"]}):
+        metrics = {**run["metrics"], "in_sample": {**run["metrics"]["in_sample"], **change}}
+        assert not _same_window(inputs, {**current, "metrics_json": json.dumps(metrics)})

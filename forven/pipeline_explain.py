@@ -574,6 +574,8 @@ def _fleet_prefetch(
     selected: list[tuple[dict, str]], probation_ready: dict | None = None,
 ) -> dict[str, Any]:
     """Read all per-strategy fleet metadata in a few bulk queries on one connection."""
+    from forven.paper_revalidation import state_by_strategy
+
     all_ids = [str(row.get("id") or "").strip() for row, _ in selected]
     since_by_id = {
         str(row.get("id") or "").strip(): (str(row.get("stage_changed_at") or "").strip() or None)
@@ -592,6 +594,7 @@ def _fleet_prefetch(
             "latest_results": _fleet_latest_result_times(conn, all_ids),
             "workflows": current_workflows(conn, [r["id"] for r, stage in selected if stage in PRE_PAPER], details=True),
             "last_paper_trade": _fleet_last_paper_trade_at(conn, paper_since),
+            "paper_revalidation": state_by_strategy(conn) if any(stage == "paper" for _, stage in selected) else {},
             "pending_approvals": _fleet_pending_approvals(conn),
             "rejections": _fleet_rejections(conn, since_by_id),
         }
@@ -1094,6 +1097,16 @@ def _explain_row(
         blockers.extend(_readiness_blockers(readiness_steps, "promotion_readiness", seen_reasons))
 
     elif stage == "paper":
+        # A paper-only replay is separate from the checks for live probation.
+        if prefetched is None:
+            from forven.paper_revalidation import state_by_strategy
+
+            with get_db() as conn:
+                replay = state_by_strategy(conn, strategy_id).get(strategy_id)
+        else:
+            replay = prefetched.get("paper_revalidation", {}).get(strategy_id)
+        if replay:
+            evidence["paper_revalidation"] = replay
         # The paper door leads only to reduced-size live probation. No read
         # authorizes a transition or places an order.
         report = _probation_entry(strategy_id, probation_ready)

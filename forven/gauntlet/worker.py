@@ -82,7 +82,7 @@ def has_capacity(*, for_claim: bool = False) -> bool:
 
 
 @contextmanager
-def spare_slot(*, first_in_pass: bool = True) -> Iterator[bool]:
+def spare_slot(*, first_in_pass: bool = True, extra: bool = False) -> Iterator[bool]:
     """Use idle capacity without starving regular claims on a single worker.
 
     The scheduler can start private replay before every Gauntlet tick. If
@@ -95,9 +95,13 @@ def spare_slot(*, first_in_pass: bool = True) -> Iterator[bool]:
     token = f"{_REPLAY_PREFIX}{uuid4().hex}"
     with _lock:
         waiting = _yield_to_gauntlet and limit == 1
-        if first_in_pass or limit > 1:
+        if (first_in_pass and not extra) or limit > 1:
             _yield_to_gauntlet = False
         available = not waiting and len(_active) < limit
+        if extra:
+            # Two paper checks may share a larger pool. Leave at least one
+            # worker for ordinary validation, even on a live settings edit.
+            available = available and limit >= 3 and len(_active) < limit - 1
         if available:
             _active.add(token)
     try:

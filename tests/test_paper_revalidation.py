@@ -370,3 +370,168 @@ def test_only_documented_post_admission_housekeeping_allows_a_private_replay(
         assert claim is not None
         assert queue._inputs(c, claim, divergence_key)[1] == expected
         assert [tuple(r) for r in c.execute("SELECT * FROM gauntlet_workflows")] == before
+
+
+def test_upgrade_recovers_legacy_warmup_holds_only_once() -> None:
+    from forven.paper_replay import _Hold, _scored_window
+
+    with get_db() as c:
+        for sid in ("S01", "split", "failed", "missing", "edited", "passed", "hidden"):
+            _seed(c, sid, original=sid != "missing")
+        c.execute(
+            """UPDATE backtest_results SET config_json=json_set(config_json,'$.whole_window',json('true')),
+               metrics_json=? WHERE strategy_id<>'split'""",
+            (json.dumps({"in_sample": {"start_date": "2025-01-01", "end_date": "2025-01-09T17", "total_trades": 0},
+                         "out_of_sample": {"start_date": "2025-01-09T18", "end_date": "2026-01-01"}}),),
+        )
+        c.execute("UPDATE backtest_results SET deleted_at='today' WHERE strategy_id='hidden'")
+        c.commit()
+        assert queue.discover(c) == 7
+        c.execute("ALTER TABLE paper_engine_revalidation DROP COLUMN replay_revision")
+        c.execute("UPDATE paper_engine_revalidation SET status='held',reason_code='missing_history',attempts=1")
+        c.execute("UPDATE paper_engine_revalidation SET reason_code='robustness' WHERE strategy_id='failed'")
+        c.execute("UPDATE paper_engine_revalidation SET reason_code='passed',status='passed' WHERE strategy_id='passed'")
+        c.execute("UPDATE strategies SET stage_changed_at='later' WHERE id='edited'")
+        c.commit()
+        assert queue.discover(c) == 1
+        assert queue.discover(c) == 0
+        claim = queue.claim_next(c)
+        assert claim and claim["strategy_id"] == "S01" and claim["attempts"] == 1
+        inputs, code = queue._inputs(c, claim, divergence_key)
+        assert code is None
+        window = {"start": inputs["oos_start"], "end": inputs["end"]}
+        _scored_window(inputs, window)
+        for change in ({"is_start": None}, {"is_end": "2025-01-09T16"}, {"is_start": "2024-12-31"}):
+            with pytest.raises(_Hold, match="missing_history"):
+                _scored_window({**inputs, **change}, window)
+        c.execute("""UPDATE backtest_results SET metrics_json=json_set(metrics_json,'$.in_sample.total_trades',1)
+                     WHERE strategy_id='S01'""")
+        c.commit()
+        assert queue._inputs(c, claim, divergence_key)[1] == "missing_history"
+        queue.finish(c, claim, inputs, {"reason_code": "missing_history"}, divergence_key, required_paper_tests)
+        c.execute("""UPDATE backtest_results SET metrics_json=json_set(metrics_json,'$.in_sample.total_trades',0)
+                     WHERE strategy_id='S01'""")
+        c.commit()
+        assert queue.discover(c) == 0
+        assert queue.claim_next(c) is None
+        assert c.execute("SELECT count(*) FROM strategy_events").fetchone()[0] == 7
+
+
+def test_forge_exposes_queue_progress_without_changing_probation_or_claiming_work(monkeypatch: pytest.MonkeyPatch) -> None:
+    from forven import pipeline_explain
+
+    with get_db() as c:
+        _seed(c, "S01")
+        c.commit()
+        assert queue.discover(c) == 1
+        before = queue.state_by_strategy(c)["S01"]
+    monkeypatch.setattr(pipeline_explain, "_probation_entry", lambda *_: None)
+    fleet = pipeline_explain.explain_pipeline(stage="paper")
+    single = pipeline_explain.explain_strategy("S01")
+    for row in (fleet["strategies"][0], single["strategy"]):
+        assert row["evidence"]["paper_revalidation"] == before
+        assert row["promotable"] is not True
+    with get_db() as c:
+        assert queue.state_by_strategy(c)["S01"] == before
+
+
+def test_next_serial_pass_recovers_failed_publication_without_claiming_another_process(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with get_db() as c:
+        abandoned, inputs = _claim(c)
+        _position(c, "S01", "paper")
+        _seed(c, "S02")
+        c.commit()
+        assert queue.discover(c) == 1
+        assert queue.claim_next(c) is None
+        with monkeypatch.context() as other:
+            other.setattr(queue, "process_owner", lambda: {"owner_pid": -1})
+            assert queue.claim_next(c, pass_id="next") is None
+        second = queue.claim_next(c, pass_id="next")
+        assert second and second["strategy_id"] == "S02"
+        item = queue.state_by_strategy(c)["S01"]
+        assert item["status"] == "retry" and item["reason_code"] == "open_position" and item["attempts"] == 0
+        assert queue.finish(c, abandoned, inputs, _reply(inputs), divergence_key, required_paper_tests) == "superseded"
+
+
+def test_upgrade_reads_legacy_infinite_regime_profit_factor_without_rewriting_report() -> None:
+    metrics = json.dumps({
+        "in_sample": {"start_date": "2025-01-01", "end_date": "2025-01-09T17", "total_trades": 0},
+        "out_of_sample": {"start_date": "2025-01-09T18", "end_date": "2026-01-01",
+                          "regimes": {"HIGH_VOL": {"profit_factor": float("inf")}}},
+    })
+    with get_db() as c:
+        for sid, raw in (("legacy", metrics), ("invalid", "{")):
+            _seed(c, sid)
+            c.execute(
+                """UPDATE backtest_results SET config_json=json_set(config_json,'$.whole_window',json('true')),
+                   metrics_json=? WHERE strategy_id=?""", (raw, sid),
+            )
+        c.commit()
+        assert queue.discover(c) == 2
+        c.execute("UPDATE paper_engine_revalidation SET status='held',reason_code='missing_history'")
+        c.commit()
+        assert queue.discover(c) == 1
+        assert queue.discover(c) == 0
+        claim = queue.claim_next(c)
+        assert claim and claim["strategy_id"] == "legacy"
+        inputs, code = queue._inputs(c, claim, divergence_key)
+        assert code is None
+        assert queue._fingerprint(inputs)
+        assert c.execute("SELECT metrics_json FROM backtest_results WHERE strategy_id='legacy'").fetchone()[0] == metrics
+        assert queue.state_by_strategy(c)["invalid"]["status"] == "held"
+
+
+def test_parallel_pass_claims_once_and_keeps_both_leases_until_publication(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import threading
+
+    from forven.gauntlet import engine, worker
+    from forven.strategies import concurrency
+
+    monkeypatch.setattr(queue, "_PASS_LOCK", threading.Lock())
+    monkeypatch.setattr(queue, "_extra_replay_headroom", lambda: True)
+    monkeypatch.setattr(worker, "_active", set())
+    monkeypatch.setattr(engine, "_resolve_gauntlet_drain_workers", lambda: 3)
+    monkeypatch.setenv("FORVEN_BACKTEST_SUBPROCESS_BUDGET", "3")
+    with get_db() as c:
+        for sid in ("S01", "S02", "S03"):
+            _seed(c, sid)
+
+    both, release = threading.Barrier(3), threading.Event()
+    seen = []
+
+    def compute(inputs: dict, *_: object) -> dict:
+        seen.append(inputs["result_id"])
+        if inputs["result_id"] != "confirmed-S03":
+            both.wait(timeout=10)
+            release.wait(timeout=10)
+        return _reply(inputs)
+
+    def dispatch() -> None:
+        queue.start_pass(get_db, tmp_path, divergence_key, required_paper_tests, lambda: None)
+
+    monkeypatch.setattr(queue, "_run_isolated", compute)
+    dispatch()
+    try:
+        both.wait(timeout=10)
+        dispatch()
+        assert worker.has_capacity(for_claim=True)
+        assert concurrency.active_backtest_subprocess_slots() == 2
+        with get_db() as c:
+            owners = [json.loads(row[0]) for row in c.execute(
+                "SELECT owner_json FROM paper_engine_revalidation WHERE status='running'"
+            )]
+            assert len(owners) == 2 and owners[0]["pass_id"] == owners[1]["pass_id"]
+            assert queue.claim_next(c, pass_id=owners[0]["pass_id"]) is None
+            assert queue.claim_next(c) is None
+    finally:
+        release.set()
+        assert queue._PASS_LOCK.acquire(timeout=15)
+        queue._PASS_LOCK.release()
+    assert sorted(seen) == ["confirmed-S01", "confirmed-S02", "confirmed-S03"]
+    assert worker.runtime_status()["active_steps"] == concurrency.active_backtest_subprocess_slots() == 0
+    with get_db() as c:
+        assert queue.overview(c)["counts"]["passed"] == 3

@@ -34,6 +34,7 @@ import logging
 import os
 import threading
 import time
+from collections.abc import Iterator
 from contextlib import contextmanager
 
 from forven.work_budget import check_work_budget, remaining_time
@@ -146,6 +147,28 @@ def active_backtest_subprocess_slots() -> int:
     """Currently-held slots (observability/tests)."""
     with _cond:
         return _active
+
+
+@contextmanager
+def try_replay_slot(*, extra: bool) -> Iterator[bool]:
+    """Charge each private replay's one nested backtest to the parent pool.
+
+    Never queue maintenance ahead of user work. A second replay needs a
+    budget of at least three and leaves the last slot for regular requests.
+    """
+    global _active
+    budget = _budget_for_slot()
+    with _cond:
+        granted = _active < budget if not extra else budget >= 3 and _active < budget - 1
+        if granted:
+            _active += 1
+    try:
+        yield granted
+    finally:
+        if granted:
+            with _cond:
+                _active -= 1
+                _cond.notify_all()
 
 
 @contextmanager

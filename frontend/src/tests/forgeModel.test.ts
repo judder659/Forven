@@ -149,6 +149,8 @@ describe('forge status', () => {
 
 	it('maps explainer statuses to labels, with unknown for anything else', () => {
 		expect(statusMeta('awaiting_operator').label).toBe('Needs your review');
+		expect(statusMeta('queued').label).toBe('Validation queued');
+		expect(statusMeta('collecting').label).toBe('Collecting result');
 		expect(statusMeta('awaiting_operator').rank).toBeLessThan(statusMeta('waiting_evidence').rank);
 		expect(statusMeta('something_new').key).toBe('unknown');
 	});
@@ -616,5 +618,33 @@ describe('forge headline, forward and time', () => {
 		expect(ago('2026-09-27T16:30:00Z', now)).toBe('2d ago');
 		expect(daysLabel(20.8)).toBe('20d');
 		expect(daysLabel(0.4)).toBe('<1d');
+	});
+});
+
+describe('paper engine rechecks in the Forge', () => {
+	it.each([
+		['queued', 'queued', 'Runs automatically'],
+		['running', 'running', 'Testing saved settings'],
+		['retry', 'open_position', 'position to close'],
+		['retry', 'runtime', 'retry automatically'],
+		['held', 'missing_history', 'Original confirmation unavailable'],
+		['passed', 'passed', 'Probation checks are separate'],
+	] as const)('explains %s (%s) without replacing the probation gate', (status, reason_code, text) => {
+		const entry = explainEntry({
+			gate_reason: 'Probation needs current evidence',
+			evidence: {
+				probation: { failing: ['robustness'], codes: { robustness: 'robustness_missing' } },
+				paper_revalidation: {
+					strategy_id: 'S1', status, reason_code, message: 'Original confirmation unavailable',
+					action: 'Review the evidence', attempts: 1, updated_at: '', result_id: null, next_attempt_at: null,
+				},
+			},
+		});
+		expect(statusLine(entry).text).toContain(text);
+		expect(statusLine(entry).full).toContain(entry.gate_reason);
+		expect(entryStatusMeta(entry).label).toBe('Robustness missing');
+		expect(statusLine({ ...entry, stage: 'live_graduated' }).text).toBe(entry.gate_reason);
+		expect(statusLine({ ...entry, id: 'S2' }).text).toBe(entry.gate_reason);
+		expect(statusLine({ ...entry, status: 'awaiting_operator' }).text).toBe(entry.gate_reason);
 	});
 });

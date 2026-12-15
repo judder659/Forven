@@ -2295,9 +2295,14 @@ def tick_active_gauntlet_workflows(
         log.exception("Gauntlet tick: engine re-baseline sweep failed")
         engine_rebaseline = {"reset": 0, "revived": 0, "converged": 0}
     backfilled = backfill_missing_quick_screen_workflows(limit=max_workflows)
+    from forven.gauntlet.market_recovery import repair_market_conflicts
     from forven.gauntlet.recovery import resolve_dead_market_blocks, resolve_evidence_blocks
 
     evidence_recovery = resolve_evidence_blocks(limit=max_workflows)
+    try:
+        evidence_recovery["market_identities_repaired"] = repair_market_conflicts(limit=max_workflows)
+    except Exception:
+        log.exception("Gauntlet tick: market identity recovery failed")
     try:
         evidence_recovery.update(resolve_dead_market_blocks(limit=max_workflows))
     except Exception:
