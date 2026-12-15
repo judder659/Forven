@@ -18,7 +18,7 @@ from cryptography.fernet import InvalidToken
 from filelock import FileLock, Timeout
 
 from forven import config
-from forven.result_artifacts import open_result_file, safe_directory
+from forven.result_artifacts import FileReplacedDuringOpen, open_result_file, safe_directory
 from forven.secret_storage import decrypt_secret, encrypt_secret, is_encrypted_secret
 from forven.storage_archive.codec import ArchiveError, derive_key
 
@@ -46,11 +46,20 @@ def settings_lock() -> Iterator[None]:
 
 
 def read_json(name: str, default: Any = None) -> Any:
+    # An atomic save can replace the record between lstat and open. Retry
+    # the full path and handle checks only for that race, never a bad read.
     try:
-        with open(local() / name, "rb", opener=open_result_file) as stream:
-            return json.load(stream)
-    except FileNotFoundError:
-        return default
+        for attempt in range(3):
+            try:
+                with open(local() / name, "rb", opener=open_result_file) as stream:
+                    return json.load(stream)
+            except FileReplacedDuringOpen:
+                if attempt == 2:
+                    raise
+            except FileNotFoundError:
+                if attempt:
+                    raise  # The record disappeared after a verified replacement.
+                return default
     except (OSError, ValueError) as exc:
         raise ArchiveError("Local archive records are unreadable. Check disk permissions and the profile backup.") from exc
 

@@ -403,3 +403,79 @@ def test_snapshot_error_survives_a_concurrent_status_reader(drive: Path, monkeyp
     result = _run(saved)
     assert blocked and result["state"] == "error" and "SQLite" in result["message"]
     assert path.read_bytes() == b"invalid snapshot"
+
+
+@pytest.mark.parametrize("updates", [1, 2, 3])
+def test_status_reopens_a_replaced_job_record(
+    drive: Path, monkeypatch: pytest.MonkeyPatch, updates: int,
+) -> None:
+    """Publish between the path lookup and open, as a concurrent worker can."""
+    job = state.local() / "job.json"
+    state.save_json(job.name, {"revision": "current", "state": "complete", "verified_files": 0})
+    lookup = Path.lstat
+    lookups = 0
+
+    def publish(path: Path) -> os.stat_result:
+        nonlocal lookups
+        info = lookup(path)
+        if path == job:
+            lookups += 1
+            if lookups <= updates:
+                state.save_json(job.name, {"revision": "current", "state": "complete", "verified_files": lookups})
+        return info
+
+    monkeypatch.setattr(Path, "lstat", publish)
+    if updates < 3:
+        assert jobs.status("current") == {"state": "complete", "verified_files": updates}
+        assert lookups == updates + 1
+    else:
+        with pytest.raises(codec.ArchiveError, match="unreadable"):
+            jobs.status("current")
+        assert lookups == 3
+
+
+def test_status_never_reads_a_linked_replacement(drive: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    job = state.local() / "job.json"
+    state.save_json(job.name, {"revision": "current", "state": "complete"})
+    outside = drive / "unrelated.json"
+    outside.write_text('{"revision":"current","state":"running"}')
+    lookup = Path.lstat
+    switched = False
+
+    def swap(path: Path) -> os.stat_result:
+        nonlocal switched
+        info = lookup(path)
+        if path == job and not switched:
+            switched = True
+            job.unlink()
+            os.link(outside, job)
+        return info
+
+    monkeypatch.setattr(Path, "lstat", swap)
+    with pytest.raises(codec.ArchiveError, match="unreadable"):
+        jobs.status("current")
+    assert switched and json.loads(outside.read_bytes())["state"] == "running"
+
+
+def test_status_rejects_a_record_that_disappears_during_retry(drive: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert jobs.status("current") is None
+    job = state.local() / "job.json"
+    state.save_json(job.name, {"revision": "current", "state": "complete"})
+    lookup = Path.lstat
+    lookups = 0
+
+    def remove(path: Path) -> os.stat_result:
+        nonlocal lookups
+        if path == job:
+            lookups += 1
+            if lookups == 2:
+                job.unlink()
+            info = lookup(path)
+            state.save_json(job.name, {"revision": "current", "state": "error"})
+            return info
+        return lookup(path)
+
+    monkeypatch.setattr(Path, "lstat", remove)
+    with pytest.raises(codec.ArchiveError, match="unreadable"):
+        jobs.status("current")
+    assert lookups == 2

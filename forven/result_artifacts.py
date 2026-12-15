@@ -126,6 +126,10 @@ def _single_file(info: os.stat_result) -> bool:
     return stat.S_ISREG(info.st_mode) and not _is_link(info) and info.st_nlink == 1
 
 
+class FileReplacedDuringOpen(OSError):
+    """The inspected file was replaced or unlinked before its handle was verified."""
+
+
 def open_result_file(path: str, flags: int) -> int:
     """Open one known result file without following a link out of its folder."""
     candidate = Path(path)
@@ -137,8 +141,10 @@ def open_result_file(path: str, flags: int) -> int:
     fd = os.open(path, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     try:
         opened = os.fstat(fd)
-        if not _single_file(opened) or not os.path.samestat(expected, opened):
-            raise OSError("Result changed while it was being opened")
+        if opened.st_nlink == 0 or not os.path.samestat(expected, opened):
+            raise FileReplacedDuringOpen("Result changed while it was being opened")
+        if not _single_file(opened):
+            raise OSError("Refusing to read a linked or non-file result artifact")
         return fd
     except BaseException:
         os.close(fd)
