@@ -31,6 +31,23 @@ use a separate manual dispatch on main with **dry_run** cleared and
 publishes the tag and GitHub Release and can send the Discord announcement.
 Direct existing installations to the [maintenance procedure](UPGRADE.md).
 
+### Full Windows checks
+
+The **Windows full suite** workflow distributes test files across four runners.
+Every runner must pass. Each file stays on a single pytest worker. Runner 1
+also runs the strategy worker parity and portability suites serially after its
+parallel tests finish. A new candidate push cancels older pushes on that branch.
+Nightly and manual runs remain independent.
+
+To reproduce a runner's parallel tests in an isolated checkout, replace `1/4`
+with the runner number and total from the workflow run.
+
+```bash
+python -m pytest -q -n auto --dist loadfile -p tests.ci_shards --ci-shard=1/4 --ignore tests/test_strategy_worker_parity.py --ignore tests/test_strategy_portability.py
+```
+
+Run the serial tests separately with `python -m pytest -q tests/test_strategy_worker_parity.py tests/test_strategy_portability.py`.
+
 ## Weekly release (automatic)
 
 Every Monday at 09:00 UTC, after the nightly Windows full suite, the workflow:

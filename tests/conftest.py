@@ -5,6 +5,7 @@ import os
 import sys
 import tempfile
 from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -249,6 +250,12 @@ def _preserve_native_duckdb_modules():
 
 @pytest.fixture(autouse=True)
 def _isolate_forven_home(tmp_path: Path) -> Iterator[Path]:
+    with _isolated_profile(tmp_path) as home:
+        yield home
+
+
+@contextmanager
+def _isolated_profile(tmp_path: Path) -> Iterator[Path]:
     """Point FORVEN_HOME to a temp dir so tests don't touch ~/.forven.
 
     Patches both config module AND db module references so get_db()
@@ -308,18 +315,39 @@ def _isolate_forven_home(tmp_path: Path) -> Iterator[Path]:
             secret_storage._reset_cache_for_tests()
 
 
+@pytest.fixture(scope="session")
+def _empty_db_image(tmp_path_factory: pytest.TempPathFactory) -> bytes:
+    """Build a verified, immutable starting database once per pytest worker."""
+    from forven import db
+
+    with _isolated_profile(tmp_path_factory.mktemp("schema")) as home:
+        db.init_runtime_db()
+        # Include every committed page before reading the private main file.
+        with db.get_db() as conn:
+            if conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+                pytest.fail("Could not checkpoint the test database template")
+        return (home / "forven.db").read_bytes()
+
+
 @pytest.fixture
-def forven_db(tmp_path):
-    """Initialize the isolated Forven SQLite DB with schema."""
+def forven_db(_isolate_forven_home: Path, _empty_db_image: bytes) -> Path:
+    """Give each test its own writable file, WAL, locks and runtime identity."""
     import forven.config as cfg
     import forven.db as db_mod
 
-    db_path = cfg.FORVEN_DB
-    # Ensure db module also points here (should already via _isolate_forven_home)
-    db_mod.FORVEN_DB = db_path
-
-    from forven.db import init_db
-    init_db()
+    db_path = _isolate_forven_home / "forven.db"
+    assert db_path == cfg.FORVEN_DB == db_mod.FORVEN_DB
+    if any(db_path.with_name(db_path.name + suffix).exists() for suffix in ("", "-wal", "-shm", "-journal")):
+        # Earlier fixtures can seed an existing database. Preserve it and run
+        # the normal upgrade path, including backups and failure checks.
+        db_mod.init_runtime_db()
+    else:
+        with db_path.open("xb") as handle:
+            handle.write(_empty_db_image)
+        # Match init_runtime_db's per-file cache only for this verified copy.
+        identity = db_mod._database_identity()
+        assert identity is not None
+        db_mod._INITIALIZED_DATABASES.add(identity)
 
     # Reset the once-per-process scheduler-bootstrap guard so each test's fresh DB
     # is re-seeded by get_scheduler()/_bootstrap_scheduler_jobs(); the module-level

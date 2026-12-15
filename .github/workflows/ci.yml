@@ -236,8 +236,8 @@ jobs:
   # development happens on Linux. This job is the per-PR Windows check: the
   # PowerShell launcher, plus the tests that cover Windows-only code paths
   # (file locking, process spawning, the bot sandbox, console windows).
-  # The whole suite takes ~1h40m on a Windows runner (vs ~8 min on Linux),
-  # so it runs nightly in windows-full.yml instead of on every PR.
+  # windows-full.yml runs the complete suite across multiple Windows runners
+  # on candidate pushes, nightly and on demand.
   windows:
     runs-on: windows-latest
     timeout-minutes: 40
