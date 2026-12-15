@@ -329,6 +329,25 @@ def _empty_db_image(tmp_path_factory: pytest.TempPathFactory) -> bytes:
         return (home / "forven.db").read_bytes()
 
 
+def _install_db_image(path: Path, image: bytes) -> bool:
+    """Publish a private, complete SQLite file without replacing a racing writer."""
+    if any(path.with_name(path.name + suffix).exists() for suffix in ("", "-wal", "-shm", "-journal")):
+        return False
+    # SQLite can initialize the WAL header as soon as it sees an empty file.
+    # Stage a new copy per test, then expose it atomically and exclusively.
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as staged:
+        staged.write(image)
+    try:
+        os.link(staged.name, path)
+    except OSError:
+        # A concurrent connection created the DB, or this filesystem cannot
+        # create hard links. Let SQLite initialize the profile in either case.
+        return False
+    finally:
+        Path(staged.name).unlink()
+    return True
+
+
 @pytest.fixture
 def forven_db(_isolate_forven_home: Path, _empty_db_image: bytes) -> Path:
     """Give each test its own writable file, WAL, locks and runtime identity."""
@@ -337,13 +356,11 @@ def forven_db(_isolate_forven_home: Path, _empty_db_image: bytes) -> Path:
 
     db_path = _isolate_forven_home / "forven.db"
     assert db_path == cfg.FORVEN_DB == db_mod.FORVEN_DB
-    if any(db_path.with_name(db_path.name + suffix).exists() for suffix in ("", "-wal", "-shm", "-journal")):
+    if not _install_db_image(db_path, _empty_db_image):
         # Earlier fixtures can seed an existing database. Preserve it and run
         # the normal upgrade path, including backups and failure checks.
         db_mod.init_runtime_db()
     else:
-        with db_path.open("xb") as handle:
-            handle.write(_empty_db_image)
         # Match init_runtime_db's per-file cache only for this verified copy.
         identity = db_mod._database_identity()
         assert identity is not None

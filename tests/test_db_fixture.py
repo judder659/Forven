@@ -1,5 +1,6 @@
 """Each database fixture must behave like a fresh, fully migrated profile."""
 
+import os
 from pathlib import Path
 
 import pytest
@@ -10,10 +11,9 @@ from forven.migrations import pending_migrations
 
 @pytest.mark.parametrize("value", ["first", "second"])
 def test_database_copies_are_independent(
-    forven_db: Path, _empty_db_image: bytes, tmp_path: Path, value: str,
+    forven_db: Path, tmp_path: Path, value: str,
 ) -> None:
     assert forven_db == tmp_path / ".forven" / "forven.db"
-    assert forven_db.read_bytes() == _empty_db_image
     assert db._database_identity() in db._INITIALIZED_DATABASES
     with db.get_db() as conn:
         assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
@@ -30,3 +30,34 @@ def test_existing_database_is_preserved(request: pytest.FixtureRequest) -> None:
     db.kv_set("fixture_write", "seeded")
     request.getfixturevalue("forven_db")
     assert db.kv_get("fixture_write") == "seeded"
+
+
+@pytest.mark.parametrize("race", [True, False], ids=["concurrent-open", "unsupported-filesystem"])
+def test_snapshot_publication_falls_back_to_sqlite(
+    _empty_db_image: bytes, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, race: bool,
+) -> None:
+    """Force a second connection to win the create race, without relying on timing."""
+    staged: list[Path] = []
+    link = os.link
+
+    def publish(source: str, destination: Path) -> None:
+        assert destination == db.FORVEN_DB
+        assert not destination.exists()
+        staged.append(Path(source))
+        assert Path(source).read_bytes() == _empty_db_image
+        if not race:
+            raise OSError("Hard links unavailable")
+        with db.get_db() as conn:
+            conn.execute("CREATE TABLE early_writer (id INTEGER PRIMARY KEY)")
+        link(source, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "link", publish)
+        request.getfixturevalue("forven_db")
+    assert len(staged) == 1 and not staged[0].exists()
+    with db.get_db() as conn:
+        assert not pending_migrations(conn)
+        conn.execute("SELECT 1 FROM activity_log")
+        conn.execute("SELECT 1 FROM trades")
+        if race:
+            conn.execute("SELECT 1 FROM early_writer")
