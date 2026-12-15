@@ -295,7 +295,7 @@
 			<div class="rounded-md border border-sc-line bg-sc-panel p-4">
 				<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Resumable Runs</div>
 				<div class="text-2xl font-bold mt-1 text-sc-ink">{resumable.length}</div>
-				<div class="text-[11px] text-sc-ink3 mt-1">interrupted &amp; recoverable</div>
+				<div class="text-[11px] text-sc-ink3 mt-1">interrupted · review before resuming</div>
 			</div>
 			<div class="rounded-md border border-sc-line bg-sc-panel p-4">
 				<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Last Snapshot</div>
@@ -435,6 +435,8 @@
 									{/if}
 									{#if task.checkpoint_count > 0}
 										· {task.checkpoint_count} checkpoint(s)
+									{:else}
+										· No checkpoint saved. Resuming may repeat work.
 									{/if}
 								</div>
 								{#if task.latest_checkpoint}

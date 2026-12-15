@@ -247,6 +247,19 @@ def _configure_runtime_logging() -> None:
         sys.stderr.write(f"WARNING: runtime logging setup failed: {exc}\n")
 
 
+def _server_draining() -> bool:
+    """Uvicorn closes the listener before it sends lifespan.shutdown.
+
+    Both the CLI and packaged server install Server.handle_exit while
+    serving. Observe the owner's exit flag without replacing any signal
+    handlers. Other ASGI hosts still have the lifespan shutdown path.
+    """
+    import signal
+
+    server = getattr(signal.getsignal(signal.SIGTERM), "__self__", None)
+    return isinstance(server, uvicorn.Server) and server.should_exit
+
+
 def _initialize_local_storage() -> None:
     """Verify the migration prerequisite before any recovery, jobs or listeners."""
     from forven.control_plane.credentials import protect_legacy_settings
@@ -467,7 +480,9 @@ async def lifespan(_app: FastAPI):
         # Start bot heartbeat monitor as background task
         try:
             from forven.bot_factory.manager import BotManager
-            _bot_monitor_task = spawn(BotManager.get_instance().monitor_bots(), name="bot-monitor")
+            _bot_monitor_task = spawn(
+                BotManager.get_instance().monitor_bots(stopping=_server_draining), name="bot-monitor",
+            )
         except Exception:
             log.exception("Failed to start bot monitor.")
 
@@ -629,6 +644,16 @@ async def lifespan(_app: FastAPI):
         # Stop the deferred runtime-lock retry so it can't grab the lock while
         # we are tearing down.
         _runtime_lock_retry_stop.set()
+        await stop_background_task(_bot_monitor_task)
+
+        # Heartbeats cannot reach a closed listener. Stop owned runners
+        # before waiting on other workers and leave their runs recoverable.
+        try:
+            from forven.bot_factory.manager import BotManager
+            await asyncio.to_thread(BotManager.get_instance().shutdown_all)
+        except Exception:
+            log.exception("Bot shutdown failed")
+
         await stop_background_task(_runtime_retry_task)
         if _runtime_retry is not None:
             await asyncio.to_thread(_runtime_retry.join)
@@ -672,15 +697,6 @@ async def lifespan(_app: FastAPI):
                 await _health_monitor.stop()
             except Exception:
                 pass
-
-        await stop_background_task(_bot_monitor_task)
-
-        # Shutdown: stop all running bots
-        try:
-            from forven.bot_factory.manager import BotManager
-            BotManager.get_instance().shutdown_all()
-        except Exception:
-            pass
 
 
 app = FastAPI(

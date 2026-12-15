@@ -807,3 +807,35 @@ def test_a_bot_fill_announced_by_two_api_workers_is_shown_once():
     assert second_worker["status"] == "suppressed"
     assert close["status"] == "stored"
     assert next_trade["status"] == "stored"
+
+
+@pytest.mark.parametrize("level", ["critical", "warning"])
+def test_health_recovery_clears_only_its_incident_and_allows_a_relapse(
+    monkeypatch: pytest.MonkeyPatch, level: str,
+) -> None:
+    from forven.notifications import (
+        filter_actionable_notifications, get_actionable_notification_summary, get_notification,
+    )
+
+    init_db()
+    monkeypatch.setattr("forven.notifications._discord_configured", lambda: False)
+
+    def health(component: str, kind: str) -> dict:
+        return emit_notification(
+            f"health_{kind}", source="health_monitor", severity="info" if kind == "recovery" else kind,
+            title=component, dedupe_key=f"health_{component}:{kind}",
+        )
+
+    other = health("data_collector", "critical")
+    old = health("data_freshness", level)
+    recovered = health("data_freshness", "recovery")
+    assert get_notification(old["id"])["recovered_at"] == recovered["created_at"]
+    assert get_notification(old["id"])["acknowledged_at"] is None
+    assert [n["id"] for n in list_notifications(actionable=True, limit=1)] == [other["id"]]
+    assert get_actionable_notification_summary()["notification_ids"] == [other["id"]]
+    new = health("data_freshness", level)
+    assert new["status"] != "suppressed"
+    assert not get_notification(new["id"])["recovered_at"]
+    assert [n["id"] for n in filter_actionable_notifications(list_notifications())] == [new["id"], other["id"]]
+    assert get_actionable_notification_summary()["notification_ids"] == [new["id"], other["id"]]
+    assert health("data_freshness", level)["status"] == "suppressed"

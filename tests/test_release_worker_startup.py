@@ -110,3 +110,32 @@ def test_missing_listings_do_not_make_a_perpetual_a_spot_pair(monkeypatch: pytes
             market_data.resolve_binance_market("BTC")
     client.load_markets.assert_called_once()
     spot.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_daily_learning_uses_verified_reader_during_active_writes(
+    forven_db: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven.jobs import daily_learning
+
+    db.init_runtime_db(worker=True)
+
+    def read_receipt() -> str:
+        with db.get_db() as conn:
+            return conn.execute("SELECT value FROM kv WHERE key=?", (db._WORKER_SCHEMA_KEY,)).fetchone()[0]
+
+    receipt = read_receipt()
+    main_thread = threading.get_ident()
+    migrate = Mock(side_effect=AssertionError("daily learning attempted a schema repair"))
+    monkeypatch.setattr(db, "_run_migrations", migrate)
+
+    def verify_worker(*, worker: bool) -> None:
+        assert worker and threading.get_ident() != main_thread
+        db.init_runtime_db(worker=worker)
+
+    monkeypatch.setattr(daily_learning, "init_runtime_db", verify_worker)
+    with db.get_db_immediate() as writer:
+        writer.execute("INSERT INTO kv(key, value) VALUES ('concurrent_scan','1')")
+        await daily_learning.run_daily_learning()
+    assert receipt and read_receipt() == receipt
+    migrate.assert_not_called()

@@ -8527,13 +8527,31 @@ def get_running_bots(*, include_paused: bool = False) -> list[dict]:
         return [dict(r) for r in rows]
 
 
-def heartbeat_bot(bot_id: str) -> None:
-    """Update last heartbeat timestamp for a bot."""
-    with get_db() as conn:
-        conn.execute(
-            "UPDATE bot_status SET last_heartbeat = ? WHERE bot_id = ?",
-            (_now_utc(), bot_id),
-        )
+def heartbeat_bot(bot_id: str, *, run_id: str | None = None) -> bool | None:
+    """Record one pulse. Only an explicit ownership mismatch retires a runner.
+
+    Stop waiting for SQLite before the bot's HTTP deadline. A late request
+    must never refresh a replacement run or move a newer heartbeat backwards.
+    Legacy callers without a run ID keep their original return value.
+    """
+    if run_id is not None and (not isinstance(run_id, str) or not run_id):
+        raise ValueError("Invalid bot run ID")
+    try:
+        # Pin legacy calls to the run observed before waiting for the writer.
+        owner = run_id if run_id is not None else get_bot_run_id(bot_id)
+        with get_db_immediate(timeout_seconds=3.0) as conn:
+            cursor = conn.execute(
+                """UPDATE bot_status SET last_heartbeat=?
+                   WHERE bot_id=? AND NULLIF(run_id,'') IS ?
+                   AND (run_id IS NULL OR run_id='' OR status IN ('running','paused'))""",
+                (_now_utc(), bot_id, owner),
+            )
+            return None if run_id is None else cursor.rowcount == 1
+    except sqlite3.OperationalError as exc:
+        if not _is_sqlite_lock_error(exc):
+            raise
+        log.warning("Bot %s heartbeat missed due to SQLite contention", bot_id)
+        return None
 
 
 def increment_bot_llm_calls(bot_id: str) -> int:

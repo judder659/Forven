@@ -383,7 +383,7 @@ def list_notifications(
         rows = conn.execute(
             f"""
             SELECT
-{_NOTIFICATION_SELECT_COLUMNS}
+{_NOTIFICATION_SELECT_COLUMNS}, {_health_recovered_at_sql()} AS recovered_at
             FROM notifications
             {where_clause}
             ORDER BY id DESC
@@ -746,6 +746,27 @@ def is_actionable_notification(notification: Mapping[str, Any]) -> bool:
     )
 
 
+def _health_recovered_at_sql(alias: str = "") -> str:
+    """First later recovery for this exact component, including prior installations.
+
+    Notification IDs order events even within one second. Delivery and
+    acknowledgement are independent of the monitor observing a recovery.
+    """
+    n = alias or "notifications"
+    return f"""CASE WHEN {n}.source='health_monitor' AND (
+        ({n}.event_type='health_critical' AND {n}.dedupe_key GLOB 'health_?*:critical')
+        OR ({n}.event_type='health_warning' AND {n}.dedupe_key GLOB 'health_?*:warning')
+    ) THEN (
+        SELECT recovery.created_at FROM notifications AS recovery
+        WHERE recovery.dedupe_key = substr({n}.dedupe_key, 1, length({n}.dedupe_key) -
+            CASE {n}.event_type WHEN 'health_critical' THEN length(':critical') ELSE length(':warning') END
+        ) || ':recovery'
+        AND recovery.id > {n}.id AND recovery.source='health_monitor'
+        AND recovery.event_type='health_recovery'
+        ORDER BY recovery.id LIMIT 1
+    ) END"""
+
+
 def _actionable_sql_clause(*, alias: str = "") -> tuple[str, list[Any]]:
     """SQL predicate for 'unacknowledged and worth an operator's attention'."""
     prefix = f"{alias}." if alias else ""
@@ -755,6 +776,7 @@ def _actionable_sql_clause(*, alias: str = "") -> tuple[str, list[Any]]:
     clause = (
         f"LOWER(COALESCE({prefix}status, '')) NOT IN ('acknowledged', 'suppressed') "
         f"AND LOWER(COALESCE({prefix}event_type, '')) NOT IN ({excluded_marks}) "
+        f"AND ({_health_recovered_at_sql(alias)}) IS NULL "
         f"AND (LOWER(COALESCE({prefix}event_type, '')) IN ({event_marks}) "
         f"OR LOWER(COALESCE({prefix}severity, '')) IN ({severity_marks}))"
     )
@@ -1001,7 +1023,7 @@ def get_notification(notification_id: int) -> dict[str, Any]:
         row = conn.execute(
             f"""
             SELECT
-{_NOTIFICATION_SELECT_COLUMNS}
+{_NOTIFICATION_SELECT_COLUMNS}, {_health_recovered_at_sql()} AS recovered_at
             FROM notifications
             WHERE id = ?
             """,
@@ -1153,6 +1175,9 @@ def _find_recent_duplicate(
     if normalized_event_type:
         conditions.append("event_type = ?")
         params.append(normalized_event_type)
+    if normalized_event_type in {"health_critical", "health_warning"}:
+        # A new incident may start inside the previous incident's cooldown.
+        conditions.append(f"({_health_recovered_at_sql()}) IS NULL")
     if str(severity or "").strip().lower() == "critical":
         # Never suppress a critical alert because of a non-critical sibling.
         conditions.append("severity = 'critical'")
@@ -1454,7 +1479,7 @@ def _notification_is_actionable(notification: Mapping[str, Any]) -> bool:
     event_type = str(notification.get("event_type") or "").strip().lower()
     status = str(notification.get("status") or "").strip().lower()
     severity = normalize_severity(notification.get("severity"))
-    if status == "suppressed":
+    if status == "suppressed" or notification.get("recovered_at"):
         return False
     if event_type in _NON_ACTIONABLE_EVENT_TYPES:
         return False

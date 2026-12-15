@@ -11,7 +11,7 @@ import secrets
 import subprocess
 import sys
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -944,7 +944,7 @@ class BotManager:
         )
         return {"stopped": stopped, **outcomes}
 
-    async def monitor_bots(self) -> None:
+    async def monitor_bots(self, *, stopping: Callable[[], bool] | None = None) -> None:
         """Background loop that checks heartbeats and marks stale bots as error."""
         from forven.bot_factory.alerts import BotAlertWatcher
         from forven.db import get_bot_trade_events_since, list_bots
@@ -957,6 +957,12 @@ class BotManager:
         )
         cycle = 0
         while True:
+            if stopping is not None and stopping():
+                # No broker endpoint is accepting pulses during a graceful
+                # drain. Preserve owned runs for recovery, even if an HTTP
+                # request takes longer than the heartbeat cutoff to finish.
+                await asyncio.to_thread(self.shutdown_all)
+                return
             try:
                 self._respawn_exited_survivors()
             except Exception as e:

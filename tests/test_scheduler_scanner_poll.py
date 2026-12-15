@@ -209,3 +209,82 @@ async def test_poll_requires_matching_scanner_identity(monkeypatch: pytest.Monke
         await task
         await _drain_tasks()
     assert calls == ["watchdog"]
+
+
+@pytest.mark.asyncio
+async def test_collector_keeps_running_during_foreground_drain(monkeypatch: pytest.MonkeyPatch) -> None:
+    collector = "forven-data-sla-collector"
+    _insert(collector, "data_sla_collect", 2)
+    release = asyncio.Event()
+    calls: list[str] = []
+
+    async def run(job: dict) -> tuple[str, None]:
+        calls.append(job["id"])
+        if job["id"] == "watchdog":
+            await release.wait()
+        return "ok", None
+
+    monkeypatch.setattr(scheduler, "run_job", run)
+    task = asyncio.create_task(scheduler.tick(scanner_poll_seconds=0.02))
+    try:
+        await _until(lambda: _row(collector)["last_status"] == "ok")
+        assert _row("watchdog")["running_since"]
+    finally:
+        release.set()
+        await task
+        await _drain_tasks()
+    assert calls == ["watchdog", collector]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["same", "different_bar", "faster_signals", "busy", "failure", "disabled"])
+async def test_only_matching_successful_scans_share_signal_work(
+    monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    from unittest.mock import Mock
+
+    from forven import scanner
+
+    _insert(_SIGNAL, "scanner_signal_run", 1)
+    _insert(_EXEC, "scanner_run", 1)
+    with get_db() as conn:
+        if case != "different_bar":
+            conn.execute("UPDATE scheduler_jobs SET next_run_at=(SELECT next_run_at FROM scheduler_jobs WHERE id=?) "
+                         "WHERE id=?", (_EXEC, _SIGNAL))
+        if case == "faster_signals":
+            conn.execute("UPDATE scheduler_jobs SET schedule_expr='60000' WHERE id=?", (_SIGNAL,))
+        if case == "busy":
+            conn.execute("UPDATE scheduler_jobs SET running_since=? WHERE id=?",
+                         (datetime.now(timezone.utc).isoformat(), _EXEC))
+    if case == "disabled":
+        scheduler.enable_job(_EXEC, False)
+    execution = Mock(side_effect=RuntimeError("scan failed") if case == "failure" else None)
+    signal = Mock()
+    monkeypatch.setattr(scanner, "run_scan", execution)
+    monkeypatch.setattr(scanner, "run_signal_scan", signal)
+    jobs = [j for j in scheduler.get_enabled_jobs() if j["id"] in {_EXEC, _SIGNAL}]
+    await scheduler._dispatch_due_jobs(sorted(jobs, key=lambda j: j["id"] != _SIGNAL), datetime.now(timezone.utc))
+    await _drain_tasks()
+    assert execution.call_count == int(case not in ("busy", "disabled"))
+    assert signal.call_count == int(case != "same")
+    assert _row(_SIGNAL)["last_status"] == "ok"
+    assert _row(_SIGNAL)["running_since"] is None
+    if case not in ("busy", "disabled"):
+        assert _row(_EXEC)["last_status"] == ("error" if case == "failure" else "ok")
+
+
+@pytest.mark.asyncio
+async def test_cancel_signal_wait_preserves_execution(monkeypatch: pytest.MonkeyPatch) -> None:
+    _insert(_SIGNAL, "scanner_signal_run", 1)
+    release = asyncio.Event()
+    execution = asyncio.create_task(release.wait())
+    signal = asyncio.create_task(scheduler.run_job({**_row(_SIGNAL), "_same_bar_execution": execution}))
+    try:
+        await asyncio.sleep(0)
+        signal.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await signal
+        assert not execution.done()
+    finally:
+        release.set()
+        await execution

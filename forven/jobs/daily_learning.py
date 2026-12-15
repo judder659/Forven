@@ -4,25 +4,25 @@ import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
 
-from forven.db import get_db, init_db
+from forven.db import get_db, init_runtime_db
 from forven.ai import call_ai
 from forven.workspace import append_workspace
 from forven.reporter import post_daily_summary
 
 log = logging.getLogger("forven.jobs.daily_learning")
 
-async def run_daily_learning():
-    init_db()
-    
-    now = datetime.now(timezone.utc)
+
+def _build_prompt(now: datetime) -> str | None:
+    # This also runs standalone. Verify migrations as a worker, without
+    # replaying bulk repairs under the writer lock on every scheduled run.
+    init_runtime_db(worker=True)
     lookback_start = (now - timedelta(days=1)).isoformat()
-    
     with get_db() as conn:
         closed_trades = conn.execute(
-            "SELECT strategy_id, asset, pnl_pct, pnl_usd, signal_data FROM trades WHERE status = 'CLOSED' AND closed_at >= ?",
+            "SELECT strategy_id, asset, pnl_pct FROM trades WHERE status = 'CLOSED' AND closed_at >= ?",
             (lookback_start,)
         ).fetchall()
-        
+
         degradations = conn.execute(
             "SELECT strategy_id, status_before, status_after, reason FROM strategy_decay_audit WHERE triggered_at >= ?",
             (lookback_start,)
@@ -30,25 +30,34 @@ async def run_daily_learning():
 
     if not closed_trades and not degradations:
         log.info("No data in the last 24h to learn from. Skipping daily learning.")
-        return
+        return None
 
     prompt = (
         "Analyze the following trading day (last 24h) and provide a concise, "
         "bullet-point markdown summary of lessons learned for a quant trading system.\n\n"
     )
-    
+
     if closed_trades:
         prompt += f"CLOSED TRADES ({len(closed_trades)} total):\n"
         for t in closed_trades:
             pnl_pct = t["pnl_pct"] or 0
             prompt += f"- {t['strategy_id']} on {t['asset']}: PnL {pnl_pct*100:.2f}%\n"
-            
+
     if degradations:
         prompt += f"\nSTRATEGY DEGRADATIONS ({len(degradations)} total):\n"
         for d in degradations:
             prompt += f"- {d['strategy_id']}: {d['status_before']} -> {d['status_after']} (Reason: {d['reason']})\n"
-            
+
     prompt += "\nFormat the response strictly as markdown with a list of 'Lessons' and 'Pattern Observations'. Avoid fluff."
+
+    return prompt
+
+
+async def run_daily_learning() -> None:
+    now = datetime.now(timezone.utc)
+    prompt = await asyncio.to_thread(_build_prompt, now)
+    if prompt is None:
+        return
 
     try:
         # Route via the operator's configured primary provider/model, NEVER a
@@ -71,7 +80,7 @@ async def run_daily_learning():
             return
 
         lesson_block = f"\n\n## Daily Review - {now.strftime('%Y-%m-%d')}\n{summary}\n"
-        append_workspace("LESSONS.md", lesson_block)
+        await asyncio.to_thread(append_workspace, "LESSONS.md", lesson_block)
 
         # Post to Discord
         await post_daily_summary(summary)
@@ -80,9 +89,11 @@ async def run_daily_learning():
     except Exception as exc:
         log.error("Failed to execute daily learning job: %s", exc)
 
-def execute_daily_learning_sync():
+
+def execute_daily_learning_sync() -> None:
     """Sync wrapper for the scheduler"""
     asyncio.run(run_daily_learning())
+
 
 if __name__ == "__main__":
     execute_daily_learning_sync()

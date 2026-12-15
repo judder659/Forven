@@ -157,7 +157,9 @@ def write(op: str, _direct: Any, **args: Any) -> Any:
         raise ValueError(f"unknown bot write {op!r}")
     if not via_api():
         return _direct(**args)
-    if not _flush():
+    # A run-scoped pulse is independent of the bookkeeping queue. The
+    # heartbeat thread must never drain it concurrently with a decision.
+    if op != "heartbeat_bot" and not _flush():
         return _unavailable(op, args)
     try:
         return _post(op, args)

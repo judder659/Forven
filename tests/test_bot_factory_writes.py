@@ -561,3 +561,28 @@ class TestLiveRoute:
         assert ok.json() == {"result": []}
         assert flatten.call_args.kwargs["reason"] == "bot_max_drawdown"
         assert far.status_code == 403 and bad.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_independent_of_queued_bookkeeping(in_bot_process: None) -> None:
+    import asyncio
+    import threading
+
+    from forven.bot_factory.runner import BotRunner
+
+    with patch.object(bw, "_post", side_effect=ConnectionError("down")):
+        bw.routed(FakeDb(), "increment_bot_llm_calls")("B1")
+    assert bw.queued() == 1
+    runner = BotRunner("B1", 1, run_id="original")
+    loop_thread = threading.get_ident()
+
+    def replaced(op: str, args: dict) -> bool:
+        assert threading.get_ident() != loop_thread
+        assert op == "heartbeat_bot" and args == {"bot_id": "B1", "run_id": "original"}
+        return False
+
+    with patch.object(bw, "_post", side_effect=replaced) as post:
+        await asyncio.wait_for(runner._heartbeat_loop(), timeout=5)
+    post.assert_called_once()
+    assert runner._shutdown and runner._superseded
+    assert bw.queued() == 1

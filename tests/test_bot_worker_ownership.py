@@ -223,3 +223,57 @@ def test_daily_pause_releases_only_after_utc_reset_for_same_run_and_never_clears
             "bot_id": bot_id, "status": "paused", "error_message": "Daily LLM cap reached: 1 calls",
         })
     assert db.get_bot_status(bot_id)["error_message"] == "Max drawdown breached"
+
+
+@pytest.mark.parametrize("status", ["running", "paused"])
+def test_heartbeat_updates_only_its_active_run(worker: tuple, status: str) -> None:
+    bot_id, _, _, _ = worker
+    db.set_bot_status(bot_id, status)
+    with db.get_db() as conn:
+        conn.execute("UPDATE bot_status SET last_heartbeat=NULL WHERE bot_id=?", (bot_id,))
+    assert db.heartbeat_bot(bot_id, run_id="other") is False
+    assert db.get_bot_status(bot_id)["last_heartbeat"] is None
+    assert db.heartbeat_bot(bot_id, run_id=RUN) is True
+    assert db.get_bot_status(bot_id)["last_heartbeat"]
+    db.set_bot_status(bot_id, "error")
+    assert db.heartbeat_bot(bot_id, run_id=RUN) is False
+
+
+@pytest.mark.asyncio
+async def test_api_drain_stops_runner_for_recovery_before_stale_check(
+    worker: tuple, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import uvicorn
+
+    from forven import api
+
+    bot_id, process, manager, token = worker
+    server = uvicorn.Server(uvicorn.Config(api.app, log_config=None))
+    monkeypatch.setattr(signal, "getsignal", lambda sig: server.handle_exit)
+    assert not api._server_draining()
+    server.should_exit = True
+    with db.get_db() as conn:
+        conn.execute("UPDATE bot_status SET last_heartbeat='2000-01-01T00:00:00Z' WHERE bot_id=?", (bot_id,))
+    monkeypatch.setattr(manager, "_respawn_exited_survivors", Mock(side_effect=AssertionError("tried to respawn")))
+    monkeypatch.setattr(signal, "CTRL_BREAK_EVENT", 1, raising=False)
+    await manager.monitor_bots(stopping=api._server_draining)
+    manager._respawn_exited_survivors.assert_not_called()
+    process.wait.assert_called_once()
+    process.kill.assert_not_called()
+    assert db.get_bot_status(bot_id)["status"] == "running"
+    assert db.get_bot_run_id(bot_id) == RUN
+    assert mgr.verify_bot_token(bot_id, token)
+
+
+def test_heartbeat_lock_timeout_does_not_refresh_or_retire_the_worker(
+    worker: tuple, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+
+    bot_id, _, _, _ = worker
+    before = db.get_bot_status(bot_id)
+    writer = Mock(side_effect=sqlite3.OperationalError("database is locked"))
+    monkeypatch.setattr(db, "get_db_immediate", writer)
+    assert db.heartbeat_bot(bot_id, run_id=RUN) is None
+    writer.assert_called_once_with(timeout_seconds=3.0)
+    assert db.get_bot_status(bot_id) == before

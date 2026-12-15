@@ -829,6 +829,7 @@ export interface ForvenNotification {
 	created_at: string;
 	delivered_at?: string | null;
 	acknowledged_at?: string | null;
+	recovered_at?: string | null;
 	delivery_error?: string | null;
 	repair_task?: NotificationRepairTaskSummary | null;
 }

@@ -902,7 +902,9 @@ def _get_due_jobs(jobs: list[dict], now: datetime) -> list[tuple[datetime, dict]
         if next_dt is None or now < next_dt:
             continue
         due_jobs.append((next_dt, job))
-    due_jobs.sort(key=lambda item: item[0])
+    # At the same bar boundary the execution pass evaluates signals too.
+    # Start it first so the signal-only job can share that work.
+    due_jobs.sort(key=lambda item: (item[0], item[1].get("id") != "forven-scanner-hourly"))
     return due_jobs
 
 
@@ -1015,6 +1017,10 @@ _BAR_ALIGNED_JOB_KINDS = {
 }
 _BAR_ALIGNED_JOB_IDS = frozenset(_BAR_ALIGNED_JOB_KINDS)
 _BAR_ALIGN_OFFSET_SECONDS = 20.0
+
+# These background jobs must keep their cadence during long foreground work.
+# The collector retains its configured interval without scanner bar alignment.
+_POLL_DURING_DRAIN = {**_BAR_ALIGNED_JOB_KINDS, _DATA_SLA_COLLECTOR_JOB_ID: "data_sla_collect"}
 
 
 def _compute_next_run(schedule_type: str, schedule_expr: str, tz: str = "UTC", *, job_id: str | None = None) -> str:
@@ -1517,6 +1523,20 @@ async def run_job(job: dict) -> tuple[str, str | None]:
         if kind == "scanner_signal_run":
             from forven.scanner import run_signal_scan
             timeout_seconds = _scanner_job_timeout_seconds(job, payload)
+            execution = job.get("_same_bar_execution")
+            if execution is not None:
+                # The execution pass publishes scanner_state (including the
+                # full signal matrix) before returning. Never cancel it when
+                # the signal job is cancelled. Keep the original time budget
+                # for an independent signal pass if execution fails early.
+                started = time.monotonic()
+                done, _ = await asyncio.wait({execution}, timeout=timeout_seconds)
+                if done and not execution.cancelled() and execution.exception() is None and execution.result():
+                    log.info("Signal scan served by the execution scan for the same bar")
+                    return "ok", None
+                timeout_seconds -= time.monotonic() - started
+                if timeout_seconds < 1:
+                    raise asyncio.TimeoutError
             await _run_sync_job(
                 run_signal_scan,
                 timeout_seconds=timeout_seconds,
@@ -2461,7 +2481,7 @@ def _expire_old_pending_tasks():
         log.error("Task expiration error: %s", e)
 
 
-async def _execute_claimed_scheduler_job(job: dict) -> None:
+async def _execute_claimed_scheduler_job(job: dict) -> bool:
     """Run a job after its DB lock has been acquired and persist completion."""
     from forven.async_utils import contain_process_exit
     job_id = str(job.get("id"))
@@ -2511,28 +2531,29 @@ async def _execute_claimed_scheduler_job(job: dict) -> None:
         except Exception:
             next_run_str = (datetime.now(timezone.utc) + timedelta(seconds=3600)).isoformat()
         _update_job_state(job_id, "error", f"scheduler next-run error: {e}", next_run_str, keep_lock=zombie_held)
-        return
+        return False
 
     _update_job_state(job_id, status, error, next_run_str, keep_lock=zombie_held)
     _record_scheduler_tick_progress()
     if job_id in _DEFERRABLE_JOBS:
         _clear_user_priority_defer(job_id)
+    return status == "ok"
 
 
-async def _execute_background_scheduler_job(job: dict) -> None:
+async def _execute_background_scheduler_job(job: dict) -> bool:
     job_id = str(job.get("id"))
     try:
-        await _execute_claimed_scheduler_job(job)
+        return await _execute_claimed_scheduler_job(job)
     finally:
         _SCHEDULER_BACKGROUND_JOB_IDS.discard(job_id)
 
 
-def _start_background_scheduler_job(job: dict) -> bool:
+def _start_background_scheduler_job(job: dict) -> asyncio.Task[bool] | None:
     job_id = str(job.get("id"))
     if not job_id:
-        return False
+        return None
     if job_id in _SCHEDULER_BACKGROUND_JOB_IDS:
-        return False
+        return None
     _SCHEDULER_BACKGROUND_JOB_IDS.add(job_id)
     task = asyncio.create_task(
         _execute_background_scheduler_job(dict(job)),
@@ -2550,7 +2571,7 @@ def _start_background_scheduler_job(job: dict) -> bool:
             log.error("Background scheduler job %s crashed: %s", job_id, exc)
 
     task.add_done_callback(_discard_background_task)
-    return True
+    return task
 
 
 async def tick(*, scanner_poll_seconds: float = 30.0) -> None:
@@ -2602,12 +2623,11 @@ async def tick(*, scanner_poll_seconds: float = 30.0) -> None:
         log.warning("Approval-expiry sweep failed: %s", exc)
     jobs = get_enabled_jobs()
     # Keep foreground mutations (probation, paper pool, mirror, etc.) in order.
-    # While the drain awaits one of them, poll only the two existing background
-    # scanners. A fresh poll supersedes even a disabled or completed scanner
-    # from this tick's original snapshot.
+    # While awaiting one, recheck the scanners and SLA collector. Fresh polls
+    # supersede the original snapshot, even for disabled or completed jobs.
     refreshed = asyncio.Event()
     poller = asyncio.create_task(
-        _poll_scanners(scanner_poll_seconds, refreshed), name="forven-scheduler-scan-poll",
+        _poll_during_drain(scanner_poll_seconds, refreshed), name="forven-scheduler-scan-poll",
     )
     try:
         await _dispatch_due_jobs(jobs, now, refreshed)
@@ -2616,19 +2636,19 @@ async def tick(*, scanner_poll_seconds: float = 30.0) -> None:
         await asyncio.gather(poller, return_exceptions=True)
 
 
-async def _poll_scanners(interval_seconds: float, refreshed: asyncio.Event) -> None:
+async def _poll_during_drain(interval_seconds: float, refreshed: asyncio.Event) -> None:
     while True:
         await asyncio.sleep(interval_seconds)
         refreshed.set()
         try:
-            scanners = [
+            due_candidates = [
                 job for job in get_enabled_jobs()
-                if job["id"] in _BAR_ALIGNED_JOB_IDS
-                and _scheduler_job_kind(job) == _BAR_ALIGNED_JOB_KINDS[job["id"]]
+                if job["id"] in _POLL_DURING_DRAIN
+                and _scheduler_job_kind(job) == _POLL_DURING_DRAIN[job["id"]]
             ]
-            await _dispatch_due_jobs(scanners, datetime.now(timezone.utc))
+            await _dispatch_due_jobs(due_candidates, datetime.now(timezone.utc))
         except Exception:
-            log.exception("Scanner poll failed during scheduler drain; retrying next interval")
+            log.exception("Background job poll failed during scheduler drain; retrying next interval")
 
 
 async def _dispatch_due_jobs(
@@ -2636,8 +2656,11 @@ async def _dispatch_due_jobs(
 ) -> None:
     user_active = is_user_active()
     autonomy_paused = is_autonomy_paused()
+    # Local to one dispatch. Never join a prior bar, a different cadence,
+    # a manual scan or an execution job claimed by another scheduler.
+    scans: dict[tuple[datetime, str], asyncio.Task[bool]] = {}
     for next_dt, job in _get_due_jobs(jobs, now):
-        if refreshed is not None and refreshed.is_set() and job["id"] in _BAR_ALIGNED_JOB_IDS:
+        if refreshed is not None and refreshed.is_set() and job["id"] in _POLL_DURING_DRAIN:
             continue
         _record_scheduler_tick_progress()
         # A pause must not release an active background job's DB claim.
@@ -2780,7 +2803,15 @@ async def _dispatch_due_jobs(
             continue
 
         if _should_run_scheduler_job_in_background(job):
-            if _start_background_scheduler_job(job):
+            aligned = (job.get("schedule_type") == "interval" and job["id"] in _BAR_ALIGNED_JOB_IDS
+                       and _scheduler_job_kind(job) == _BAR_ALIGNED_JOB_KINDS[job["id"]])
+            slot = (next_dt, str(job.get("schedule_expr")))
+            if aligned and job["id"] == "forven-scanner-signal" and slot in scans:
+                job = {**job, "_same_bar_execution": scans[slot]}
+            task = _start_background_scheduler_job(job)
+            if task:
+                if aligned and job["id"] == "forven-scanner-hourly":
+                    scans[slot] = task
                 log.info("Started long scheduler job %s in background", job.get("id"))
                 _record_scheduler_tick_progress()
             continue

@@ -879,3 +879,41 @@ class TestPipelineThroughputRecovery:
                         mock_kill.assert_called_once()
         asyncio.run(_run())
 
+
+
+def test_recovery_through_amber_allows_an_immediate_new_incident() -> None:
+    state = HealthState()
+    green, amber, red = ({"feed": ComponentStatus(name="feed", state=s)}
+                         for s in (State.GREEN, State.AMBER, State.RED))
+    with patch(_EMIT_TARGET, return_value={"status": "stored"}) as emit:
+        _dispatch_alerts(state, green, red)
+        _dispatch_alerts(state, red, amber)
+        _dispatch_alerts(state, amber, green)
+        _dispatch_alerts(state, green, red)
+    assert [call.args[0] for call in emit.call_args_list] == ["health_critical", "health_recovery", "health_critical"]
+
+
+def test_sustained_amber_warns_once_at_threshold() -> None:
+    state = HealthState()
+    green = {"feed": ComponentStatus(name="feed", state=State.GREEN)}
+    amber = {"feed": ComponentStatus(name="feed", state=State.AMBER)}
+    with patch(_EMIT_TARGET, return_value={"status": "stored"}) as emit:
+        _dispatch_alerts(state, green, amber)
+        emit.assert_not_called()
+        _dispatch_alerts(state, amber, amber)
+        _dispatch_alerts(state, amber, amber)
+        _dispatch_alerts(state, amber, green)
+    assert [call.args[0] for call in emit.call_args_list] == ["health_warning", "health_recovery"]
+
+
+def test_dvol_outage_identifies_provider_and_recovers_without_forwarding_url() -> None:
+    from forven.health_monitor import check_data_freshness
+
+    feed = {"consecutive_failures": 3, "last_error": "ETH: 503 Service Unavailable for url: https://test.invalid"}
+    with patch("forven.data_manager.data_manager_stats", return_value={"dvol": feed}), \
+            patch("forven.health_monitor._sla_breaches_by_stream", return_value={}):
+        failed = check_data_freshness()
+        assert failed.state == State.RED and "Deribit ETH: 503" in failed.message
+        assert "https" not in failed.message
+        feed.update(consecutive_failures=0, last_success_ts="2026-12-15T13:01:42Z")
+        assert check_data_freshness().state == State.GREEN

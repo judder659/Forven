@@ -417,16 +417,24 @@ class BotRunner:
             logger.error("Failed to load config for bot %s: %s", self.bot_id, e)
             return None
 
-    async def _heartbeat_loop(self):
-        """Periodically update heartbeat in database."""
+    async def _heartbeat_loop(self) -> None:
+        """Submit one pulse per tick of the runner loop, even with queued writes."""
         while not self._shutdown:
-            if not self._owns_bot():
-                return
+            started = time.monotonic()
             try:
-                heartbeat_bot(self.bot_id)
+                # Check ownership in the UPDATE itself. An extra broker read
+                # here would also wait for all queued bookkeeping to flush.
+                owned = await asyncio.to_thread(heartbeat_bot, self.bot_id, run_id=self.run_id)
+                if owned is False:
+                    self._superseded = True
+                    self._shutdown = True
+                    logger.warning("Bot %s lost ownership of its run", self.bot_id)
+                    return
             except Exception as e:
                 logger.error("Heartbeat failed for bot %s: %s", self.bot_id, e)
-            await asyncio.sleep(_HEARTBEAT_INTERVAL)
+                if not self._owns_bot():
+                    return
+            await asyncio.sleep(max(1.0, _HEARTBEAT_INTERVAL - (time.monotonic() - started)))
 
     async def _parent_check_loop(self):
         """Periodically check if parent process and backend are alive.
