@@ -98,10 +98,11 @@ def spare_slot(*, first_in_pass: bool = True, extra: bool = False) -> Iterator[b
         if (first_in_pass and not extra) or limit > 1:
             _yield_to_gauntlet = False
         available = not waiting and len(_active) < limit
-        if extra:
-            # Two paper checks may share a larger pool. Leave at least one
-            # worker for ordinary validation, even on a live settings edit.
-            available = available and limit >= 3 and len(_active) < limit - 1
+        # The helper can acquire its slot before the primary or outlive it.
+        # Reserve ordinary capacity whenever a second replay would start.
+        replays = sum(job.startswith(_REPLAY_PREFIX) for job in _active)
+        if extra or replays:
+            available = available and replays < 2 and limit >= 3 and len(_active) < limit - 1
         if available:
             _active.add(token)
     try:

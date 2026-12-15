@@ -57,6 +57,7 @@ _SLOT_POLL_SECONDS = 5.0
 
 _cond = threading.Condition()
 _active = 0
+_active_replays = 0
 
 # HARDEN-DATA-OPS (backtest-slot-db-under-condlock): how long the slot monitor
 # may reuse a settings-KV budget read. Short enough that a Settings edit still
@@ -156,18 +157,23 @@ def try_replay_slot(*, extra: bool) -> Iterator[bool]:
     Never queue maintenance ahead of user work. A second replay needs a
     budget of at least three and leaves the last slot for regular requests.
     """
-    global _active
+    global _active, _active_replays
     budget = _budget_for_slot()
     with _cond:
-        granted = _active < budget if not extra else budget >= 3 and _active < budget - 1
+        # Either thread may be the second to acquire a slot on any iteration.
+        granted = _active < budget
+        if extra or _active_replays:
+            granted = _active_replays < 2 and budget >= 3 and _active < budget - 1
         if granted:
             _active += 1
+            _active_replays += 1
     try:
         yield granted
     finally:
         if granted:
             with _cond:
                 _active -= 1
+                _active_replays -= 1
                 _cond.notify_all()
 
 
