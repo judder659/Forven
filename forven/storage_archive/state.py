@@ -11,7 +11,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 from uuid import uuid4
 
 from cryptography.fernet import InvalidToken
@@ -167,8 +167,14 @@ def _marker(path: Path, data: bytes) -> os.stat_result:
     return info
 
 
-def probe(directory: str) -> dict:
-    state = current()
+DriveRunner = Callable[[Callable[[], dict]], dict]
+
+
+def _direct(action: Callable[[], dict]) -> dict:
+    return action()
+
+
+def _check_folder(directory: str, state: dict) -> dict:
     folder = _base(directory)
     identity = _identity(folder)
     if state.get("directory") == str(folder):
@@ -180,16 +186,26 @@ def probe(directory: str) -> dict:
     path.unlink()
     if _identity(folder) != identity:
         raise ArchiveError(OFFLINE)
+    return {
+        "directory": str(folder), "identity": identity,
+        "free_bytes": shutil.disk_usage(folder).free, "same_volume": _same_volume(folder),
+    }
+
+
+def probe(directory: str, *, run_drive: DriveRunner = _direct) -> dict:
+    state = current()
+    checked = run_drive(lambda: _check_folder(directory, state))
     ticket = secrets.token_urlsafe(32)
-    free = shutil.disk_usage(folder).free
-    same = _same_volume(folder)
     with settings_lock():
         current(state["revision"])
         save_json("test.json", {
-            "revision": state["revision"], "directory": str(folder), "identity": identity,
+            "revision": state["revision"], "directory": checked["directory"], "identity": checked["identity"],
             "expires": time.time() + 600, "digest": hashlib.sha256(ticket.encode()).hexdigest(),
         })
-    return {"directory": str(folder), "ticket": ticket, "free_bytes": free, "same_volume": same}
+    return {
+        "directory": checked["directory"], "ticket": ticket,
+        "free_bytes": checked["free_bytes"], "same_volume": checked["same_volume"],
+    }
 
 
 def target(state: dict) -> Path:
@@ -223,10 +239,9 @@ def _require_test(folder: Path, revision: str, ticket: str | None) -> None:
         raise ArchiveError(RETEST)
 
 
-def configure(
+def _prepare_settings(
     revision: str, settings: dict, *, ticket: str | None, passphrase: str | None,
-    deadline: float | None = None,
-) -> None:
+) -> dict:
     old = current(revision)
     if not settings.get("backups") and not settings.get("results"):
         raise ArchiveError("Select scheduled backups, older results or both.")
@@ -264,10 +279,18 @@ def configure(
         new.update({k: old[k] for k in ("marker", "salt", "wrapped_key")})
         archive_key(new)
     target(new)
+    return new
+
+
+def configure(
+    revision: str, settings: dict, *, ticket: str | None, passphrase: str | None,
+    run_drive: DriveRunner = _direct,
+) -> None:
+    # A worker can outlive a timed-out request. It must never publish settings
+    # or enable a scheduled transfer after the caller has reported failure.
+    new = run_drive(lambda: _prepare_settings(revision, settings, ticket=ticket, passphrase=passphrase))
     with settings_lock():
         current(revision)
-        if deadline is not None and time.monotonic() >= deadline:
-            raise ArchiveError(OFFLINE)
         save_json("settings.json", new)
 
 

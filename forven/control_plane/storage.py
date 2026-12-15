@@ -41,16 +41,16 @@ class ArchiveRequest(StorageRequest, FolderRequest):
     passphrase: SecretStr | None = None
 
 
-def _drive_call(action: Callable[[float], dict | None]) -> dict | None:
-    """A stalled mount cannot consume the API pool or hold up shutdown."""
+def _drive_call(action: Callable[[], dict]) -> dict:
+    """Bound mount access. Only the caller may commit a returned result."""
     if not _DRIVE.acquire(blocking=False):
         raise HTTPException(503, "A drive check is still in progress. Check the mount and retry.")
-    result: Future = Future()
+    result: Future[dict] = Future()
     deadline = time.monotonic() + _DRIVE_SECONDS
 
     def run() -> None:
         try:
-            result.set_result(action(deadline))
+            result.set_result(action())
         except Exception as exc:
             result.set_exception(exc)
         finally:
@@ -62,7 +62,10 @@ def _drive_call(action: Callable[[float], dict | None]) -> dict | None:
         _DRIVE.release()
         raise
     try:
-        return result.result(timeout=_DRIVE_SECONDS)
+        value = result.result(timeout=max(0.0, deadline - time.monotonic()))
+        if time.monotonic() >= deadline:
+            raise TimeoutError
+        return value
     except TimeoutError:
         raise HTTPException(503, state.OFFLINE) from None
 
@@ -73,7 +76,7 @@ def handle(
     try:
         job = None
         if action == "test" and isinstance(body, FolderRequest):
-            return _drive_call(lambda _: state.probe(body.directory)) or {}
+            return state.probe(body.directory, run_drive=_drive_call)
         if action == "save" and isinstance(body, ArchiveRequest):
             if body.passphrase is not None and (
                 not request or (request.url.scheme != "https" and (
@@ -82,12 +85,12 @@ def handle(
                 ))
             ):
                 raise HTTPException(403, "Connect through localhost or HTTPS to set the recovery passphrase.")
-            _drive_call(lambda deadline: state.configure(
+            state.configure(
                 body.revision, body.model_dump(include=set(state.PUBLIC)),
                 ticket=body.ticket.get_secret_value() if body.ticket else None,
                 passphrase=body.passphrase.get_secret_value() if body.passphrase else None,
-                deadline=deadline,
-            ))
+                run_drive=_drive_call,
+            )
         elif action == "disconnect" and isinstance(body, StorageRequest):
             state.disconnect(body.revision)
         elif action == "preview" and isinstance(body, StorageRequest):

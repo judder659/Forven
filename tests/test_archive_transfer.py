@@ -249,7 +249,58 @@ def test_api_does_not_echo_passphrases_or_touch_remote_on_get(
     assert client.post(URL + "/archive/disconnect", json={"revision": saved.json()["revision"]}).status_code in (401, 403)
 
 
+@pytest.mark.parametrize("action", ["save", "test"])
 def test_stalled_drive_does_not_commit_a_late_configuration(
+    drive: Path, monkeypatch: pytest.MonkeyPatch, action: str,
+) -> None:
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from forven.control_plane import storage
+
+    saved = _connect(drive, monkeypatch, remove=False)
+    ticket = state.read_json("test.json")
+    body = storage.FolderRequest(directory=str(drive))
+    if action == "save":
+        changes = dict(state.public(saved), automatic=True)
+        body = storage.ArchiveRequest(revision=saved["revision"], **changes)
+    release = threading.Event()
+    checked = threading.Event()
+    target = state.target
+
+    def delayed(settings: dict) -> Path:
+        assert release.wait(5)
+        folder = target(settings)
+        checked.set()
+        return folder
+
+    # Simulate a timed wait expiring before the next monotonic clock tick.
+    # Keep the actual thread wait and both calls through the API handler.
+    clock = SimpleNamespace(monotonic=lambda: 100.0, time=time.time)
+    monkeypatch.setattr(state, "time", clock)
+    monkeypatch.setattr(storage, "time", clock)
+    monkeypatch.setattr(storage, "_DRIVE_SECONDS", .05)
+    monkeypatch.setattr(state, "target", delayed)
+    try:
+        with pytest.raises(HTTPException) as first:
+            storage.handle(action, body)
+        with pytest.raises(HTTPException) as second:
+            storage.handle(action, body)
+        assert first.value.status_code == second.value.status_code == 503
+        assert first.value.detail == state.OFFLINE
+        assert "still in progress" in second.value.detail
+    finally:
+        release.set()
+        # Wait until the worker has finished, including any late writes.
+        assert storage._DRIVE.acquire(timeout=5)
+        storage._DRIVE.release()
+    assert checked.is_set()
+    assert state.current() == saved
+    assert state.read_json("test.json") == ticket
+
+
+def test_disconnect_while_drive_is_checked_prevents_reconnect(
     drive: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from fastapi import HTTPException
@@ -257,28 +308,21 @@ def test_stalled_drive_does_not_commit_a_late_configuration(
     from forven.control_plane import storage
 
     saved = _connect(drive, monkeypatch, remove=False)
-    release = threading.Event()
-    complete = threading.Event()
-    monkeypatch.setattr(storage, "_DRIVE_SECONDS", .05)
+    changes = dict(state.public(saved), automatic=True)
+    body = storage.ArchiveRequest(revision=saved["revision"], **changes)
+    target = state.target
 
-    def delayed(deadline: float) -> None:
-        try:
-            release.wait(3)
-            state.configure(saved["revision"], {**state.public(saved), "automatic": True},
-                            ticket=None, passphrase=None, deadline=deadline)
-        finally:
-            complete.set()
+    def disconnect_after_check(settings: dict) -> Path:
+        folder = target(settings)
+        state.disconnect(saved["revision"])
+        return folder
 
-    try:
-        with pytest.raises(HTTPException) as first:
-            storage._drive_call(delayed)
-        with pytest.raises(HTTPException) as second:
-            storage._drive_call(delayed)
-        assert first.value.status_code == second.value.status_code == 503
-    finally:
-        release.set()
-    assert complete.wait(5)
-    assert state.current() == saved
+    monkeypatch.setattr(state, "target", disconnect_after_check)
+    with pytest.raises(HTTPException) as stale:
+        storage.handle("save", body)
+    assert stale.value.status_code == 409
+    assert stale.value.detail == state.CHANGED
+    assert state.public(state.current()) is None
 
 
 def test_scheduled_archive_starts_only_after_a_successful_snapshot(
