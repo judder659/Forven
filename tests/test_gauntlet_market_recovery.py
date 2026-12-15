@@ -11,8 +11,7 @@ import pytest
 
 from forven.db import get_db
 from forven.engine_provenance import BACKTEST_ENGINE_VERSION
-from forven.gauntlet.engine import resume_workflow, tick_active_gauntlet_workflows
-from forven.gauntlet.market_recovery import repair_market_conflicts
+from forven.gauntlet.engine import repair_market_conflicts, resume_workflow, tick_active_gauntlet_workflows
 from forven.gauntlet.store import get_workflow_detail
 from forven.gauntlet.tasks import run_paper_promotion_gate
 from forven.strategies import registry
@@ -147,7 +146,7 @@ def test_other_holds_or_uncertain_identity_never_restart(conflict: dict, mutatio
 def test_operator_edit_between_review_and_write_wins(conflict: dict, monkeypatch: pytest.MonkeyPatch) -> None:
     from forven.gauntlet import market_recovery
 
-    review = market_recovery._corrected_params
+    review = market_recovery.corrected_params
 
     def edit(row: dict) -> dict | None:
         proposed = review(row)
@@ -156,7 +155,7 @@ def test_operator_edit_between_review_and_write_wins(conflict: dict, monkeypatch
             conn.execute("UPDATE strategies SET timeframe='4h' WHERE id=?", (row["id"],))
         return proposed
 
-    monkeypatch.setattr(market_recovery, "_corrected_params", edit)
+    monkeypatch.setattr(market_recovery, "corrected_params", edit)
     assert repair_market_conflicts() == 0
     assert get_workflow_detail(conflict["id"])["workflow"]["status"] == "blocked_operator"
     with get_db() as conn:

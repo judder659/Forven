@@ -151,7 +151,7 @@ def active_backtest_subprocess_slots() -> int:
 
 
 @contextmanager
-def try_replay_slot(*, extra: bool) -> Iterator[bool]:
+def try_replay_slot(extra: bool) -> Iterator[bool]:
     """Charge each private replay's one nested backtest to the parent pool.
 
     Never queue maintenance ahead of user work. A second replay needs a

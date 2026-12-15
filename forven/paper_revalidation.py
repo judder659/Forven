@@ -29,7 +29,6 @@ import psutil
 from forven.backtest_publication import strategy_snapshot
 from forven.engine_provenance import BACKTEST_ENGINE_VERSION
 from forven.gauntlet.worker import owner_is_alive, process_owner, spare_slot
-from forven.strategies.concurrency import try_replay_slot
 from forven.strategies.execution_contract import contract_error
 from forven.transition_evidence import (
     VALIDATION_PENDING_STATUSES, VISIBLE_BASELINE_SQL, VISIBLE_EVIDENCE_SQL,
@@ -650,6 +649,7 @@ def _extra_replay_headroom() -> bool:
 
 def start_pass(
     db: _DB, data_dir: Path, divergence_key: _Key, required_tests: _Required, register: Callable[[], None],
+    *, replay_slot: Callable[[bool], AbstractContextManager[bool]],
 ) -> None:
     """Scan once per scheduler tick and drain a bounded batch without blocking exits."""
     if not _PASS_LOCK.acquire(blocking=False):
@@ -665,7 +665,7 @@ def start_pass(
                 with spare_slot(first_in_pass=index == 0, extra=extra) as available:
                     if not available:
                         break
-                    with try_replay_slot(extra=extra) as granted:
+                    with replay_slot(extra) as granted:
                         if not granted or not _process_one(db, data_dir, divergence_key, required_tests, register, pass_id):
                             break
         except Exception as exc:

@@ -2288,14 +2288,18 @@ async def run_job(job: dict) -> tuple[str, str | None]:
             from forven.paper_revalidation import start_pass
             from forven.policy import required_paper_tests
             from forven.source_reconciliation import divergence_key
+            from forven.strategies.concurrency import try_replay_slot
             from forven.strategies.registry import discover as register_strategies
 
             # Recheck only existing paper allocations. Discovery, SQLite waits
             # and compute stay off the scanner and scheduler event loop.
             # A dropped completion leaves a claimed replay behind. Allow this
             # background thread to wait out short writes on busy upgrades.
-            start_pass(functools.partial(get_db_best_effort, timeout_seconds=5.0),
-                       DATA_DIR, divergence_key, required_paper_tests, register_strategies)
+            start_pass(
+                functools.partial(get_db_best_effort, timeout_seconds=5.0),
+                DATA_DIR, divergence_key, required_paper_tests, register_strategies,
+                replay_slot=try_replay_slot,
+            )
             # max_workflows: cover the full 50-slot gauntlet WIP cap so every active
             # workflow is eligible each tick (FIFO), not just the oldest 20.
             max_workflows = (

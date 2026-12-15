@@ -104,7 +104,11 @@ def test_busy_single_worker_yields_to_gauntlet_before_another_paper_replay(
         return False
 
     def dispatch() -> None:
-        queue.start_pass(get_db, tmp_path, lambda *_: "", lambda *_: set(), lambda: None)
+        from forven.strategies.concurrency import try_replay_slot
+
+        queue.start_pass(
+            get_db, tmp_path, lambda *_: "", lambda *_: set(), lambda: None, replay_slot=try_replay_slot,
+        )
 
     def wait_for_pass() -> None:
         assert queue._PASS_LOCK.acquire(timeout=10)

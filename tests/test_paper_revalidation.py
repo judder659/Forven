@@ -511,7 +511,10 @@ def test_parallel_pass_claims_once_and_keeps_both_leases_until_publication(
         return _reply(inputs)
 
     def dispatch() -> None:
-        queue.start_pass(get_db, tmp_path, divergence_key, required_paper_tests, lambda: None)
+        queue.start_pass(
+            get_db, tmp_path, divergence_key, required_paper_tests, lambda: None,
+            replay_slot=concurrency.try_replay_slot,
+        )
 
     monkeypatch.setattr(queue, "_run_isolated", compute)
     dispatch()

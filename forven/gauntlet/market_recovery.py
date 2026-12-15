@@ -2,23 +2,18 @@
 
 from __future__ import annotations
 
-import json
-import logging
 import sqlite3
 from typing import Any
 
-from forven.backtest_publication import metrics_for_new_run
-from forven.engine_provenance import BACKTEST_ENGINE_VERSION, stamp_engine_version
+from forven.engine_provenance import BACKTEST_ENGINE_VERSION
 from forven.gauntlet.definition import WORKFLOW_DEFINITION_VERSION
 from forven.strategies.execution_contract import contract_error
 from forven.strategies.identity import execution_identity_error
 from forven.symbols import normalize_symbol
 from forven.transition_evidence import VISIBLE_BASELINE_SQL, is_nonresult_validation_row, result_object
 
-log = logging.getLogger(__name__)
 
-
-def _candidate(conn: sqlite3.Connection, workflow_id: str) -> dict[str, Any] | None:
+def candidate(conn: sqlite3.Connection, workflow_id: str) -> dict[str, Any] | None:
     """Bind the exact hold and its evidence. Repeat under the writer lock before changing anything."""
     row = conn.execute(
         """SELECT s.*, w.id workflow_id, w.updated_at workflow_updated, g.id gate_id,
@@ -67,7 +62,7 @@ def _candidate(conn: sqlite3.Connection, workflow_id: str) -> dict[str, Any] | N
     return candidate
 
 
-def _corrected_params(row: dict[str, Any]) -> dict[str, Any] | None:
+def corrected_params(row: dict[str, Any]) -> dict[str, Any] | None:
     market = normalize_symbol(row["symbol"])
     params = result_object(row["params"])
     if not market.ok or market.repaired or not params or not isinstance(params.get("_asset"), str):
@@ -109,61 +104,3 @@ def _corrected_params(row: dict[str, Any]) -> dict[str, Any] | None:
     if contract_error({**row, "params": corrected}, {**confirmation, "engine_version": BACKTEST_ENGINE_VERSION}):
         return None
     return corrected
-
-
-def repair_market_conflicts(*, limit: int = 50) -> int:
-    """Restart research once. A correction never attests to a result or changes a stage."""
-    from forven.db import get_db, get_db_immediate
-    from forven.gauntlet.engine import _now, _reset_workflow_to_pending
-    from forven.gauntlet.settings import build_settings_snapshot
-    from forven.gauntlet.store import _insert_event
-
-    with get_db() as conn:
-        ids = conn.execute(
-            """SELECT workflow_id FROM gauntlet_steps WHERE status='blocked_operator'
-               AND step_key='paper_promotion_gate' AND CASE WHEN json_valid(error_json)
-               THEN json_extract(error_json,'$.reason_code')='execution_market_conflict' END
-               ORDER BY updated_at, id""",
-        ).fetchall()
-    if not ids:
-        return 0
-    settings = stamp_engine_version(build_settings_snapshot())
-    if not settings["workflow"]["auto_quick_screen_enabled"]:
-        return 0
-    repaired = 0
-    for (wid,) in ids:
-        if repaired >= limit:
-            break
-        try:
-            with get_db() as conn:
-                row = _candidate(conn, wid)
-            if not row:
-                continue
-            params = _corrected_params(row)
-            if not params:
-                continue
-            with get_db_immediate() as conn:
-                if _candidate(conn, wid) != row:
-                    continue
-                now = _now()
-                metrics = metrics_for_new_run({}, result_object(row["metrics"]))
-                conn.execute(
-                    "UPDATE strategies SET params=?, metrics=?, updated_at=? WHERE id=?",
-                    (json.dumps(params, allow_nan=False), json.dumps(metrics), now, row["id"]),
-                )
-                _reset_workflow_to_pending(conn, wid, now, reason="Revalidate after correcting the market parameter")
-                conn.execute(
-                    "UPDATE gauntlet_workflows SET settings_snapshot_json=? WHERE id=?",
-                    (json.dumps(settings, allow_nan=False), wid),
-                )
-                _insert_event(
-                    conn, workflow_id=wid, step_id=row["gate_id"], event_type="market_identity_repaired",
-                    message="Aligned the asset parameter with the saved market and restarted validation.",
-                    payload={"previous_asset": json.loads(row["params"])["_asset"], "asset": params["_asset"],
-                             "symbol": row["symbol"], "quick_screen": row["quick_screen"]["result_id"],
-                             "confirmation": row["confirmation_backtest"]["result_id"]},
-                )
-            repaired += 1
-        except Exception:
-            log.exception("Could not repair market identity for workflow %s", wid)
-    return repaired

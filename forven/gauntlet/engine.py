@@ -2219,6 +2219,67 @@ def drain_exhausted_blocked_steps(*, limit: int = 50) -> int:
     return drained
 
 
+def repair_market_conflicts(*, limit: int = 50) -> int:
+    """Restart research once. A correction never attests to a result or changes a stage."""
+    from forven.backtest_publication import metrics_for_new_run
+    from forven.db import get_db, get_db_immediate
+    from forven.engine_provenance import stamp_engine_version
+    from forven.gauntlet.market_recovery import candidate, corrected_params
+    from forven.gauntlet.settings import build_settings_snapshot
+    from forven.gauntlet.store import _insert_event
+    from forven.transition_evidence import result_object
+
+    with get_db() as conn:
+        ids = conn.execute(
+            """SELECT workflow_id FROM gauntlet_steps WHERE status='blocked_operator'
+               AND step_key='paper_promotion_gate' AND CASE WHEN json_valid(error_json)
+               THEN json_extract(error_json,'$.reason_code')='execution_market_conflict' END
+               ORDER BY updated_at, id""",
+        ).fetchall()
+    if not ids:
+        return 0
+    settings = stamp_engine_version(build_settings_snapshot())
+    if not settings["workflow"]["auto_quick_screen_enabled"]:
+        return 0
+    repaired = 0
+    for (wid,) in ids:
+        if repaired >= limit:
+            break
+        try:
+            with get_db() as conn:
+                row = candidate(conn, wid)
+            if not row:
+                continue
+            params = corrected_params(row)
+            if not params:
+                continue
+            with get_db_immediate() as conn:
+                if candidate(conn, wid) != row:
+                    continue
+                now = _now()
+                metrics = metrics_for_new_run({}, result_object(row["metrics"]))
+                conn.execute(
+                    "UPDATE strategies SET params=?, metrics=?, updated_at=? WHERE id=?",
+                    (json.dumps(params, allow_nan=False), json.dumps(metrics), now, row["id"]),
+                )
+                _reset_workflow_to_pending(conn, wid, now, reason="Revalidate after correcting the market parameter")
+                conn.execute(
+                    "UPDATE gauntlet_workflows SET settings_snapshot_json=? WHERE id=?",
+                    (json.dumps(settings, allow_nan=False), wid),
+                )
+                _insert_event(
+                    conn, workflow_id=wid, step_id=row["gate_id"], event_type="market_identity_repaired",
+                    message="Aligned the asset parameter with the saved market and restarted validation.",
+                    payload={"previous_asset": json.loads(row["params"])["_asset"], "asset": params["_asset"],
+                             "symbol": row["symbol"], "quick_screen": row["quick_screen"]["result_id"],
+                             "confirmation": row["confirmation_backtest"]["result_id"]},
+                )
+            repaired += 1
+        except Exception:
+            log.exception("Could not repair market identity for workflow %s", wid)
+    return repaired
+
+
 _DEFAULT_GAUNTLET_DRAIN_WORKERS = 3
 
 
@@ -2295,7 +2356,6 @@ def tick_active_gauntlet_workflows(
         log.exception("Gauntlet tick: engine re-baseline sweep failed")
         engine_rebaseline = {"reset": 0, "revived": 0, "converged": 0}
     backfilled = backfill_missing_quick_screen_workflows(limit=max_workflows)
-    from forven.gauntlet.market_recovery import repair_market_conflicts
     from forven.gauntlet.recovery import resolve_dead_market_blocks, resolve_evidence_blocks
 
     evidence_recovery = resolve_evidence_blocks(limit=max_workflows)
