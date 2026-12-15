@@ -880,7 +880,6 @@ class TestPipelineThroughputRecovery:
         asyncio.run(_run())
 
 
-
 def test_recovery_through_amber_allows_an_immediate_new_incident() -> None:
     state = HealthState()
     green, amber, red = ({"feed": ComponentStatus(name="feed", state=s)}
