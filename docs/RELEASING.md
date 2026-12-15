@@ -59,8 +59,19 @@ Tick `dry_run` to see the version and notes without tagging anything.
 ## Discord
 
 Add the changelog channel's webhook URL as the repository secret
-`DISCORD_RELEASE_WEBHOOK` (Settings → Secrets and variables → Actions). Without it the
-release still goes out; only the post is skipped.
+`DISCORD_RELEASE_WEBHOOK` (Settings → Secrets and variables → Actions). If it is
+unset, publication skips the Discord post.
+
+For 1.0.0 the publisher reads the [announcement](release-notes/announcements/v1.0.0.md)
+and [detailed notes](release-notes/v1.0.0.md) from the exact candidate commit.
+The major dry run above prints the Discord preview without sending it. Check the
+title, upgrade link and closing paragraph. Missing copy, a mismatched title, a
+missing upgrade link or an oversized description stops the workflow before tagging.
+
+After approval and successful GitHub publication, the publisher sends one Discord
+embed with the release link. The GitHub release shows the announcement and an
+expandable changelog. The in-app updater uses the structured notes from the tag.
+Weekly and hotfix announcements continue to use the standard summary.
 
 ## What an update does on each install
 

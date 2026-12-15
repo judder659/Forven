@@ -59,7 +59,8 @@ SECTIONS = ("New", "Fixes", "Safety")
 
 CI_WORKFLOW = "ci.yml"
 WINDOWS_WORKFLOW = "windows-full.yml"
-DISCORD_DESCRIPTION_LIMIT = 4000
+DISCORD_DESCRIPTION_LIMIT = 4096
+DISCORD_SUMMARY_LIMIT = 4000
 
 NOTES_BASE_URL = "https://openrouter.ai/api/v1"
 NOTES_MODEL = "anthropic/claude-sonnet-4.5"
@@ -138,37 +139,62 @@ def tag_message(version: str, grouped: dict[str, list[str]], urgent: bool) -> st
     return "\n".join(lines).rstrip() + "\n"
 
 
-def release_markdown(version: str, grouped: dict[str, list[str]], urgent: bool) -> str:
+def release_markdown(
+    version: str, grouped: dict[str, list[str]], urgent: bool, *, announcement: str | None = None,
+) -> str:
     lines: list[str] = []
+    if version == "1.0.0":
+        lines.append("**Before upgrading**, follow the [maintenance and backup guide]"
+                     "(https://github.com/judder659/Forven/blob/v1.0.0/docs/UPGRADE.md). "
+                     "Use a fresh environment and verify the restore before restarting.\n")
     if urgent:
         lines += ["**Urgent update.** Install it as soon as you can.", ""]
+    if announcement is not None:
+        # The release page already supplies the version heading.
+        lines += [announcement.partition("\n")[2].strip(), "", "<details>", "<summary>Detailed changes</summary>", ""]
     for name in SECTIONS:
         if grouped.get(name):
             lines.append(f"### {name}")
             lines.extend(f"- {item}" for item in grouped[name])
             lines.append("")
-    if version == "1.0.0":
-        lines.insert(0, "**Before upgrading**, follow the [maintenance and backup guide]"
-                     "(https://github.com/judder659/Forven/blob/v1.0.0/docs/UPGRADE.md). "
-                     "Use a fresh environment and verify the restore before restarting.\n")
-    else:
+    if announcement is not None:
+        lines.append("</details>")
+    if version != "1.0.0":
         lines.append("Update from the pill in Forven's top bar, or Settings > System > Updates.")
     return "\n".join(lines)
 
 
-def discord_payload(version: str, grouped: dict[str, list[str]], urgent: bool, url: str) -> dict[str, Any]:
-    parts: list[str] = []
-    for name in SECTIONS:
-        if grouped.get(name):
-            parts.append(f"**{name}**\n" + "\n".join(f"• {item}" for item in grouped[name]))
-    description = "\n\n".join(parts) or "Maintenance release."
-    if len(description) > DISCORD_DESCRIPTION_LIMIT:
-        description = description[: DISCORD_DESCRIPTION_LIMIT - 30].rsplit("\n", 1)[0] + "\n… and more in the full notes"
+def discord_payload(
+    version: str, grouped: dict[str, list[str]], urgent: bool, url: str, *, announcement: str | None = None,
+) -> dict[str, Any]:
+    title = f"{'Urgent update: ' if urgent else ''}Forven {version}"
+    if announcement is not None:
+        heading, _, body = announcement.partition("\n")
+        if heading != f"# 🚀 Forven {version}" or not body.strip():
+            raise ValueError("Expected a versioned announcement heading and body")
+        title = heading.removeprefix("# ")
+        # Embed descriptions support bold text and literal bullets reliably.
+        description = re.sub(r"^#{2,3} (.+)$", r"**\1**", body.strip(), flags=re.MULTILINE)
+        description = re.sub(r"^- ", "• ", description, flags=re.MULTILINE)
+        if f"](https://github.com/judder659/Forven/blob/v{version}/docs/UPGRADE.md)" not in description:
+            raise ValueError("The announcement must link to the upgrade guide for this version")
+        # Count astral emoji conservatively. Never clip a reviewed announcement.
+        if len(description.encode("utf-16-le")) // 2 > DISCORD_DESCRIPTION_LIMIT:
+            raise ValueError("The announcement exceeds the Discord embed description limit")
+    else:
+        parts: list[str] = []
+        for name in SECTIONS:
+            if grouped.get(name):
+                parts.append(f"**{name}**\n" + "\n".join(f"• {item}" for item in grouped[name]))
+        description = "\n\n".join(parts) or "Maintenance release."
+        if len(description) > DISCORD_SUMMARY_LIMIT:
+            description = description[: DISCORD_SUMMARY_LIMIT - 30].rsplit("\n", 1)[0] + "\n… and more in the full notes"
     return {
         "username": "Forven releases",
+        "allowed_mentions": {"parse": []},
         "embeds": [
             {
-                "title": f"{'Urgent update: ' if urgent else ''}Forven {version}",
+                "title": title,
                 "url": url,
                 "description": description,
                 "color": 0xF59E0B if urgent else 0x34D399,
@@ -238,7 +264,7 @@ def squash_title(subject: str) -> str:
 
 
 def git(*args: str) -> str:
-    return subprocess.run(["git", *args], check=True, capture_output=True, text=True).stdout.strip()
+    return subprocess.run(["git", *args], check=True, capture_output=True, encoding="utf-8").stdout.strip()
 
 
 def is_ancestor(older: str, newer: str) -> bool:
@@ -434,6 +460,20 @@ def major_release(sha: str, approval: str | None = None) -> int:
         return 1
     print(f"{'Preview only' if approval is None else 'Major candidate'} — {sha} after {previous[0]}")
     print(tag_message(version, notes, False))
+    announcement = None
+    if version == "1.0.0":
+        # Verify the exact text from the tested commit before any publication writes.
+        announcement_path = f"docs/release-notes/announcements/v{version}.md"
+        try:
+            announcement = git("show", f"{sha}:{announcement_path}")
+            embed = discord_payload(version, notes, False, "", announcement=announcement)["embeds"][0]
+        except subprocess.CalledProcessError:
+            print(f"HOLD — missing {announcement_path} at the specified commit.")
+            return 1
+        except ValueError as exc:
+            print(f"HOLD — invalid {announcement_path}. {exc}")
+            return 1
+        print("Discord preview", embed["title"], embed["description"], embed["footer"]["text"], sep="\n")
     if not all(os.getenv(key) for key in ("GITHUB_REPOSITORY", "GITHUB_TOKEN")):
         print("HOLD — offline preview. CI and Windows results are unverified.")
         return 1
@@ -465,7 +505,7 @@ def major_release(sha: str, approval: str | None = None) -> int:
     if last_release() != previous or github("/commits/main").get("sha") != sha:
         print("HOLD — release history or main moved during verification.")
         return 1
-    return _publish(sha, version, notes, False)
+    return _publish(sha, version, notes, False, announcement=announcement)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -540,7 +580,9 @@ def main(argv: list[str] | None = None) -> int:
     return _publish(sha, version, grouped, urgent)
 
 
-def _publish(sha: str, version: str, grouped: dict[str, list[str]], urgent: bool) -> int:
+def _publish(
+    sha: str, version: str, grouped: dict[str, list[str]], urgent: bool, *, announcement: str | None = None,
+) -> int:
     message = tag_message(version, grouped, urgent)
     git("tag", "-a", f"v{version}", sha, "-m", message)
     git("push", "origin", f"v{version}")
@@ -550,7 +592,7 @@ def _publish(sha: str, version: str, grouped: dict[str, list[str]], urgent: bool
         body={
             "tag_name": f"v{version}",
             "name": f"Forven {version}{' (urgent)' if urgent else ''}",
-            "body": release_markdown(version, grouped, urgent),
+            "body": release_markdown(version, grouped, urgent, announcement=announcement),
         },
     )
     print(f"Published {release.get('html_url')}")
@@ -558,7 +600,8 @@ def _publish(sha: str, version: str, grouped: dict[str, list[str]], urgent: bool
     webhook = os.environ.get("DISCORD_RELEASE_WEBHOOK", "").strip()
     if webhook:
         try:
-            post_discord(webhook, discord_payload(version, grouped, urgent, release.get("html_url", "")))
+            payload = discord_payload(version, grouped, urgent, release.get("html_url", ""), announcement=announcement)
+            post_discord(webhook, payload)
             print("Posted to Discord.")
         except urllib.error.URLError as exc:
             # The release is out; a missed Discord post shouldn't fail the run.
