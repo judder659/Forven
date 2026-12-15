@@ -43,6 +43,23 @@ if hasattr(os, "register_at_fork"):
     )
 
 
+def read_service_pid(path: Path) -> int | None:
+    """Read only the advisory PID, never the byte reserved for ownership."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        # A buffered read can cross the mandatory Windows lock at byte 1024
+        # even when the caller asks for only the first few bytes.
+        with path.open("rb", buffering=0) as handle:
+            raw = handle.read(65)
+        if len(raw) > 64 or not raw.strip().isdigit():
+            return None
+        pid = int(raw)
+        return pid if pid > 0 else None
+    except (OSError, ValueError):
+        return None
+
+
 class ServiceLock:
     """Keep a stable lock file across handoffs. The PID is advisory only."""
 

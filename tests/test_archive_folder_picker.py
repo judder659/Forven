@@ -133,6 +133,19 @@ def test_deadline_and_departure_reap_the_dialog(monkeypatch: pytest.MonkeyPatch,
     assert released.is_set()
 
 
+def test_picker_child_gets_eof_and_no_operator_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FORVEN_OPERATOR_KEY", "sensitive")
+    script = (
+        "import os, sys\n"
+        "assert 'FORVEN_OPERATOR_KEY' not in os.environ\n"
+        "assert sys.stdin.buffer.read(1) == b''\n"
+    )
+    monkeypatch.setattr(picker, "_command", lambda: [sys.executable, "-I", "-c", script])
+    monkeypatch.setattr(picker, "_SECONDS", 15)
+    request = Mock(is_disconnected=AsyncMock(return_value=False))
+    assert asyncio.run(picker._choose(request)) is None
+
+
 def test_native_desktop_picker_script(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Exercise the shipped scripts without opening a modal window in CI."""
     if sys.platform == "darwin":
@@ -142,6 +155,12 @@ def test_native_desktop_picker_script(tmp_path: Path, monkeypatch: pytest.Monkey
         command = picker._command()
         assert command[-1].count("$picker.ShowDialog()") == 1
         command[-1] = command[-1].replace("$picker.ShowDialog()", "[System.Windows.Forms.DialogResult]::Cancel")
+        # Use the actual noninteractive child process, closed stdin, private
+        # environment, deadline and cleanup. Only suppress the modal dialog.
+        monkeypatch.setattr(picker, "_command", lambda: command)
+        request = Mock(is_disconnected=AsyncMock(return_value=False))
+        assert asyncio.run(picker._choose(request)) is None
+        return
     else:
         monkeypatch.setenv("DISPLAY", ":123")
         monkeypatch.setattr(picker.shutil, "which", lambda name: None)

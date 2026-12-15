@@ -31,7 +31,7 @@ except ImportError:  # pragma: no cover - non-Windows fallback
 import discord
 from discord.ext import commands, tasks
 
-from forven.service_lock import ServiceLock
+from forven.service_lock import ServiceLock, read_service_pid
 from forven.config import FORVEN_HOME, ensure_dirs, load_config
 from forven.control_plane.queue_processing import (
     QUEUE_PROCESS_REQUEST_KEY,
@@ -288,18 +288,6 @@ _bot_service_lock: ServiceLock | None = None
 _LOCK_BYTE_OFFSET = 1024
 
 
-def _read_lock_pid(lock_path) -> int | None:
-    """Read PID from lock file if present and parseable."""
-    try:
-        raw = lock_path.read_text().strip()
-        if not raw:
-            return None
-        pid = int(raw)
-        return pid if pid > 0 else None
-    except Exception:
-        return None
-
-
 def _is_pid_running(pid: int | None) -> bool:
     """Check whether a PID appears to be alive."""
     if not isinstance(pid, int) or pid <= 0:
@@ -379,7 +367,7 @@ def get_bot_lock_status() -> dict:
         return status
 
     lock_held = _is_bot_lock_held(lock_path)
-    active_pid = _read_lock_pid(lock_path)
+    active_pid = read_service_pid(lock_path)
     active_pid_running = _is_pid_running(active_pid)
 
     status["lock_held"] = bool(lock_held)

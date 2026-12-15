@@ -112,6 +112,16 @@ def safe_directory(directory: Path) -> bool:
         return False
 
 
+def entry_metadata(entry: os.DirEntry[str]) -> os.stat_result:
+    """Get link count and identity without following symlinks or junctions."""
+    info = entry.stat(follow_symlinks=False)
+    # Windows may fill st_nlink, st_ino and st_dev with zero in DirEntry.stat.
+    # Reopen the metadata by path before eligibility or hard-link accounting.
+    if info.st_nlink == 0:
+        return os.lstat(entry.path)
+    return info
+
+
 def _single_file(info: os.stat_result) -> bool:
     return stat.S_ISREG(info.st_mode) and not _is_link(info) and info.st_nlink == 1
 
@@ -208,7 +218,7 @@ def _inventory(directory: Path, minimum_age: int) -> tuple[list[_File], set[str]
             if suffix != "_chart.json":
                 ledgers.add(key)
             try:
-                info = entry.stat(follow_symlinks=False)
+                info = entry_metadata(entry)
             except FileNotFoundError:
                 continue
             if not _single_file(info):

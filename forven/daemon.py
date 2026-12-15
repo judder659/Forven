@@ -39,7 +39,7 @@ try:
 except ImportError:  # pragma: no cover - non-Windows fallback
     msvcrt = None
 
-from forven.service_lock import ServiceLock
+from forven.service_lock import ServiceLock, read_service_pid
 from forven.config import FORVEN_HOME, ensure_dirs, get_execution_mode
 from forven.db import get_db, init_runtime_db, kv_get, kv_set_best_effort, log_activity
 from forven.exchange.hyperliquid import (
@@ -836,18 +836,6 @@ def _exchange_credentials_status() -> tuple[bool, str | None]:
     return True, None
 
 
-def _read_lock_pid(lock_path) -> int | None:
-    """Read PID from daemon lock file if present and parseable."""
-    try:
-        raw = lock_path.read_text().strip()
-        if not raw:
-            return None
-        pid = int(raw)
-        return pid if pid > 0 else None
-    except Exception:
-        return None
-
-
 def _is_pid_running(pid: int | None) -> bool:
     """Check whether a PID appears to still be alive."""
     if not isinstance(pid, int) or pid <= 0:
@@ -991,7 +979,7 @@ def get_daemon_lock_status() -> dict[str, object]:
         return status
 
     lock_held = _is_daemon_lock_held(lock_path)
-    active_pid = _read_lock_pid(lock_path)
+    active_pid = read_service_pid(lock_path)
     active_pid_running = _is_pid_running(active_pid)
 
     status["lock_held"] = bool(lock_held)

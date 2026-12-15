@@ -11,7 +11,7 @@ from pathlib import Path
 from forven import config
 from forven.backups import required_snapshot_bytes
 from forven.maintenance import _resolve_results_dir
-from forven.result_artifacts import _is_link, safe_directory
+from forven.result_artifacts import _is_link, entry_metadata, safe_directory
 
 _LOCK = threading.Lock()
 _EMPTY = dict(database_bytes=None, backup_bytes=None, results_bytes=None, free_bytes=None,
@@ -37,7 +37,7 @@ def _tree_size(root: Path) -> int:
         with os.scandir(folder) as entries:
             for item in entries:
                 try:
-                    info = item.stat(follow_symlinks=False)
+                    info = entry_metadata(item)
                 except FileNotFoundError:
                     continue  # A writer may have just published a partial file.
                 if _is_link(info):

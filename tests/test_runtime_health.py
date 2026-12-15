@@ -149,3 +149,36 @@ def test_slow_daemon_health_probe_preserves_new_heartbeat(
 
 def test_pid_outside_native_range_is_not_a_process() -> None:
     assert not pid_exists(2**100)
+
+
+def test_pid_read_stays_outside_mandatory_lock_byte(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A buffered 64-byte read can issue an 8 KiB request across the Windows lock."""
+    import io
+
+    path = tmp_path / "daemon.lock"
+    path.write_bytes(b"43210")
+    original = Path.open
+
+    class LockedFile(io.BytesIO):
+        def readinto(self, buffer: bytearray) -> int:
+            if self.tell() + len(buffer) > 1024:
+                raise PermissionError("read overlaps the locked byte")
+            return super().readinto(buffer)
+
+    def locked_open(file: Path, mode: str = "r", buffering: int = -1, **kwargs: object) -> io.IOBase:
+        if file != path or mode != "rb":
+            return original(file, mode, buffering, **kwargs)
+        raw = LockedFile(b"43210")
+        return raw if buffering == 0 else io.BufferedReader(raw)
+
+    monkeypatch.setattr(Path, "open", locked_open)
+    assert runtime_health.read_daemon_lock_pid(path) == 43210
+
+
+@pytest.mark.parametrize("raw", [b"", b"-1", b"0", b"123x", b"43210" + b" " * 60])
+def test_invalid_or_truncated_pid_is_ignored(tmp_path: Path, raw: bytes) -> None:
+    path = tmp_path / "daemon.lock"
+    path.write_bytes(raw)
+    assert runtime_health.read_daemon_lock_pid(path) is None

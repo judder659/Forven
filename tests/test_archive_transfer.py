@@ -300,3 +300,40 @@ def test_scheduled_archive_starts_only_after_a_successful_snapshot(
     monkeypatch.setattr(backups, "create_managed_db_backup", fail)
     monkeypatch.setattr(scheduler, "_after_backup", lambda: pytest.fail("failed backup dispatched archive"))
     assert asyncio.run(scheduler.run_job(job)) == ("error", "test reserve")
+
+
+def test_result_selection_rechecks_incomplete_directory_metadata(
+    drive: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Windows directory entries lack the link count and file identity."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    saved = _connect(drive, monkeypatch, remove=False)
+    single = _result("bt_single")
+    linked = _result("bt_linked")
+    alias = linked.with_name("alias_trades.json")
+    os.link(linked, alias)
+    vanished = _result("bt_vanished")
+
+    def entry(path: Path) -> SimpleNamespace:
+        values = list(path.lstat())
+        values[1:4] = [0, 0, 0]  # st_ino, st_dev, st_nlink
+        return SimpleNamespace(name=path.name, path=str(path), stat=lambda **kw: os.stat_result(values))
+
+    entries = [entry(path) for path in (single, linked, alias, vanished)]
+    vanished.unlink()
+    original = os.scandir
+
+    def scan(path: Path) -> object:
+        if path == single.parent:
+            return nullcontext(iter(entries))
+        return original(path)
+
+    with monkeypatch.context() as mock:
+        mock.setattr(os, "scandir", scan)
+        selected = sources.select(saved)
+        size = usage._tree_size(single.parent)
+    assert [item.path for item in selected] == [single]
+    assert selected[0].unchanged()
+    assert size == single.stat().st_size + linked.stat().st_size

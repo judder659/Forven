@@ -13,7 +13,7 @@ except ImportError:  # pragma: no cover
 
 from forven.config import FORVEN_HOME
 from forven.db import kv_get, kv_set, kv_write_scope
-from forven.service_lock import ServiceLock
+from forven.service_lock import ServiceLock, read_service_pid
 
 _RUNTIME_FINGERPRINT_FILES = (
     "forven/daemon.py",
@@ -57,14 +57,7 @@ def _parse_epoch_seconds(value: object) -> datetime | None:
 
 def read_daemon_lock_pid(lock_path: Path | None = None) -> int | None:
     path = Path(lock_path or (FORVEN_HOME / "daemon.lock"))
-    if path.is_symlink() or not path.is_file():
-        return None
-    try:
-        with path.open("rb") as handle:
-            raw = handle.read(64).strip()
-        return int(raw) if raw else None
-    except Exception:
-        return None
+    return read_service_pid(path)
 
 
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
