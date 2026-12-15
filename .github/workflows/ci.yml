@@ -328,6 +328,8 @@ jobs:
             tests/test_selfheal.py \
             tests/test_no_console_window_spawns.py \
             tests/test_workspace_path_safety.py \
+            tests/test_workspace_concurrent_writes.py tests/test_repo_results_isolation.py \
+            tests/test_factory_reset_results.py \
             tests/test_claude_code_provider.py \
             tests/test_harden_agents.py \
             tests/test_strategy_frame_contract.py \

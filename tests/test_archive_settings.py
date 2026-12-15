@@ -150,6 +150,8 @@ def test_denied_settings_replace_preserves_old_record_and_cleans_temp(
 ) -> None:
     from types import SimpleNamespace
 
+    from forven import util
+
     state.save_json("job.json", {"id": "old"})
     folder = state.local()
     prior = set(folder.iterdir())
@@ -165,7 +167,7 @@ def test_denied_settings_replace_preserves_old_record_and_cleans_temp(
         error.winerror = winerror
         raise error
 
-    monkeypatch.setattr(state, "time", SimpleNamespace(sleep=waits.append))
+    monkeypatch.setattr(util, "time", SimpleNamespace(sleep=waits.append))
     monkeypatch.setattr(state.os, "replace", denied)
     with pytest.raises(PermissionError):
         state.save_json("job.json", {"id": "new"})

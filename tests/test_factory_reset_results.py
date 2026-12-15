@@ -72,6 +72,25 @@ def test_only_catalogued_artifacts_move_to_new_recovery_storage(external: Path) 
         assert any(copy.read_bytes() == original[path] for copy in copies)
 
 
+def test_confirmed_reset_handles_a_new_ledger_ahead_of_the_wall_clock(
+    external: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven import result_artifacts
+
+    local = put(config.FORVEN_HOME / "data" / "results" / "S2_trades.json", b"local")
+    shared = put(external / local.name, b"shared")
+    # The filesystem can timestamp a just-closed file ahead of time.time().
+    now = local.stat().st_mtime - 0.01
+    monkeypatch.setattr(result_artifacts, "time", SimpleNamespace(time=lambda: now))
+    assert not result_artifacts._inventory(local.parent, minimum_age=0)[0]
+    assert not result_artifacts._inventory(local.parent, minimum_age=86400)[0]
+    db.factory_reset(KEEP)
+    assert shared.read_bytes() == b"shared"
+    assert not local.exists()
+    recovered, = (local.parent / QUARANTINE).glob("saved-*/S2_trades.json")
+    assert recovered.read_bytes() == b"local"
+
+
 def test_reset_keeps_every_file_when_pipeline_data_is_kept(external: Path) -> None:
     owned = put(external / "bt_run123_trades.json")
     db.factory_reset([key for key in db.FACTORY_RESET_CATEGORIES if key != "activity_log"])

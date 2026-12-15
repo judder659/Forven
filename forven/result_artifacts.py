@@ -206,12 +206,12 @@ class _File:
         return _single_file(info) and self.identity == (info.st_dev, info.st_ino, info.st_ctime_ns)
 
 
-def _inventory(directory: Path, minimum_age: int) -> tuple[list[_File], set[str], int]:
+def _inventory(directory: Path, minimum_age: int | None) -> tuple[list[_File], set[str], int]:
     """Stat metadata only. Leave unrelated JSON, hidden files and links alone."""
     files = []
     ledgers = set()
     total = 0
-    cutoff = time.time() - minimum_age
+    cutoff = None if minimum_age is None else time.time() - minimum_age
     with os.scandir(directory) as entries:
         for entry in entries:
             name = entry.name
@@ -230,7 +230,7 @@ def _inventory(directory: Path, minimum_age: int) -> tuple[list[_File], set[str]
             if not _single_file(info):
                 continue
             total += info.st_size
-            if info.st_mtime <= cutoff:
+            if cutoff is None or info.st_mtime <= cutoff:
                 identity = (info.st_dev, info.st_ino, info.st_ctime_ns)
                 files.append(_File(name, key, info.st_size, info.st_mtime, identity))
     return files, ledgers, total

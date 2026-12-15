@@ -14,6 +14,7 @@ import yaml
 from rich.console import Console
 
 from forven.config import OPENCLAW_WORKSPACE, WORKSPACE_DIR, LEGACY_WORKSPACE_DIR, ensure_dirs, repo_results_dir
+from forven.util import replace_staged_file
 from forven.workspace_reset import ResultReset
 
 console = Console()
@@ -161,7 +162,7 @@ def write_workspace(filename: str, content: str) -> None:
             else:
                 if stat.S_ISREG(existing.st_mode):
                     tmp.chmod(existing.st_mode & 0o777)
-            tmp.replace(path)
+            replace_staged_file(tmp, path)
             tmp = None
         finally:
             if tmp is not None:

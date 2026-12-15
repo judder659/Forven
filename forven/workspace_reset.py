@@ -51,7 +51,9 @@ class ResultReset:
                 continue
             try:
                 identity = path.lstat()
-                files, _, _ = _inventory(path, minimum_age=0)
+                # A confirmed reset selects by ownership, even when a newly
+                # closed ledger's timestamp is ahead of the system clock.
+                files, _, _ = _inventory(path, minimum_age=None)
                 if files and os.path.samestat(identity, path.lstat()):
                     self._roots.append(_Root(path, identity, files, home in path.parents))
             except OSError:

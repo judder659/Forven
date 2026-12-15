@@ -4,15 +4,16 @@ import os
 import stat
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, local
 
 import pytest
 
 from forven import workspace
 
 
+@pytest.mark.parametrize("winerror", [None, 5, 32])
 def test_workspace_writers_publish_independent_complete_files(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, winerror: int | None,
 ) -> None:
     tmp_path = tmp_path / "private-workspace"
     tmp_path.mkdir()
@@ -23,11 +24,20 @@ def test_workspace_writers_publish_independent_complete_files(
     other = dest.with_suffix(".tmp")
     other.write_text("Operator scratchpad", encoding="utf-8")
     ready = Barrier(2)
+    writer = local()
     replace = Path.replace
 
     def publish(path: Path, target: Path) -> Path:
         if target == dest:
-            ready.wait(timeout=5)
+            if not hasattr(writer, "staged"):
+                writer.staged = path
+                # Only synchronize each writer's first attempt. A retry has
+                # no peer once the competing writer has already finished.
+                if ready.wait(timeout=5) == 0 and winerror is not None:
+                    error = PermissionError("Temporary Windows replace conflict")
+                    error.winerror = winerror
+                    raise error
+            assert writer.staged == path
         return replace(path, target)
 
     monkeypatch.setattr(Path, "replace", publish)

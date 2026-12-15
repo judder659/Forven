@@ -6,6 +6,8 @@ import logging
 import math
 import os
 import secrets
+import time
+from pathlib import Path
 from typing import Any
 
 from forven.roster import LEGACY_REVIEW_STAGES
@@ -32,6 +34,20 @@ def assert_db_access_allowed() -> None:
             "database access is disabled inside the strategy sandbox "
             "(forven.db connection requested from the isolated strategy worker)"
         )
+
+
+def replace_staged_file(staged: Path, destination: Path) -> None:
+    """Publish a closed temporary file, tolerating brief Windows sharing conflicts."""
+    # Retry only the atomic rename. The caller retains ownership of the
+    # staged file and handles cleanup if the destination stays unavailable.
+    for attempt in range(6):
+        try:
+            staged.replace(destination)
+            return
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in (5, 32) or attempt == 5:
+                raise
+            time.sleep(0.01 * 2**attempt)
 
 
 def is_remote() -> bool:
