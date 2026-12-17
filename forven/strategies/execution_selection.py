@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import math
 
+from forven.strategies import sizing
+from forven.strategies.execution_costs import selection_funding_incomplete
 from forven.work_budget import check_work_budget
 
 # The objective the operator chose: risk-adjusted return. Sharpe is the canonical,
@@ -30,15 +32,17 @@ from forven.work_budget import check_work_budget
 DEFAULT_OBJECTIVE = "sharpe_ratio"
 
 
-def _coerce(value, default=None):
+def _coerce(value: object, default: float | None = None) -> float | None:
+    if isinstance(value, bool):
+        return default
     try:
         out = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return out if math.isfinite(out) else default
 
 
-def _metric(metrics: dict, *names, default=None):
+def _metric(metrics: dict, *names: str, default: float | None = None) -> float | None:
     if not isinstance(metrics, dict):
         return default
     for name in names:
@@ -49,9 +53,32 @@ def _metric(metrics: dict, *names, default=None):
     return default
 
 
+def _stop_risk(profile: dict | None, leverage: float) -> float | None:
+    """Conservative nominal stop exposure as a fraction of entry equity.
+
+    The kernel sizes fraction/ATR inversely to stop distance and leverage. Full
+    and fixed margin can use all entry equity (fixed as the account shrinks).
+    Kelly's fraction is bounded by its multiplier and the shared 100% clamp.
+    This bounds the price move to the stop, excluding gaps, fees and funding.
+    """
+    controls = sizing.default_controls() if profile is None else sizing.normalize_execution_controls(profile)
+    if not controls or not math.isfinite(leverage) or leverage <= 0:
+        return None
+    mode = controls["sizing_mode"]
+    if mode == "atr":
+        return controls["risk_per_trade"]
+    if controls["stop_loss_pct"] is None:
+        return None
+    if mode == "fraction":
+        return controls["risk_per_trade"]
+    size = sizing.clamp01(controls["kelly_multiplier"]) if mode == "kelly" else 1.0
+    return size * leverage * (controls["stop_loss_pct"] / 100.0)
+
+
 def candidate_profiles(
     *,
     max_risk: float = 0.05,
+    leverage: float = 1.0,
     include_full: bool = True,
     include_kelly: bool = True,
     with_tp: bool = True,
@@ -70,18 +97,13 @@ def candidate_profiles(
     ``lean`` trims the grid for latency-sensitive callers (the promotion gate); the
     backfill uses the full grid.
     """
-    risks = [r for r in (0.01, 0.02, 0.03, 0.05) if r <= max_risk + 1e-9]
-    if not risks:
-        risks = [round(float(max_risk), 4)]
-    if lean:
-        risks = [r for r in (0.01, 0.02, 0.03) if r <= max_risk + 1e-9] or [round(float(max_risk), 4)]
-        frac_stops = (3.0, 5.0)
-        atr_mults = (2.0, 3.0)
-        tps = [None] if not with_tp else [None, 10.0]
-    else:
-        frac_stops = (3.0, 5.0, 8.0)
-        atr_mults = (2.0, 3.0)
-        tps = [None] if not with_tp else [None, 10.0]
+    if not math.isfinite(max_risk) or max_risk <= 0:
+        return [None]
+    sizes = (0.01, 0.02, 0.03) if lean else (0.01, 0.02, 0.03, 0.05)
+    risks = [r for r in sizes if r <= max_risk] or [max_risk]
+    frac_stops = (3.0, 5.0) if lean else (3.0, 5.0, 8.0)
+    atr_mults = (2.0, 3.0)
+    tps = [None, 10.0] if with_tp else [None]
 
     out: list[dict | None] = [None]  # the shared default engine (1% risk / 2x-ATR)
     for risk in risks:
@@ -104,10 +126,17 @@ def candidate_profiles(
     if include_full:
         for stop in ((5.0,) if lean else (5.0, 8.0)):
             out.append({"sizing_mode": "full", "stop_loss_pct": stop})
-    return out
+    # Full and Kelly have no risk_per_trade field. Exclude unsafe profiles
+    # before simulating them and check caller-supplied candidates at selection.
+    return [
+        p for p in out
+        if p is None or ((risk := _stop_risk(p, leverage)) is not None and risk <= max_risk)
+    ]
 
 
-def objective_score(metrics: dict, objective: str | None = DEFAULT_OBJECTIVE) -> float | None:
+def objective_score(
+    metrics: dict, objective: str | None = DEFAULT_OBJECTIVE, *, allow_fallback: bool = True,
+) -> float | None:
     """Risk-adjusted score for a candidate's metrics.
 
     Honors the requested objective (sharpe/sortino/calmar) when present, then falls
@@ -135,6 +164,8 @@ def objective_score(metrics: dict, objective: str | None = DEFAULT_OBJECTIVE) ->
             return calmar_proxy
     if obj in ("sharpe", "sharpe_ratio") and sharpe is not None:
         return sharpe
+    if not allow_fallback:
+        return None
     for val in (sharpe, sortino, calmar):
         if val is not None and math.isfinite(val):
             return val
@@ -144,15 +175,13 @@ def objective_score(metrics: dict, objective: str | None = DEFAULT_OBJECTIVE) ->
 def _resolve_bars(timeframe: str, bars: int | None) -> int:
     if bars:
         return int(bars)
-    try:
-        from forven.api_core import stage_backtest_duration_days
+    from forven.api_core import _timeframe_to_minutes, stage_backtest_duration_days
 
+    try:
         duration_days = stage_backtest_duration_days("confirmation")
     except Exception:
         duration_days = 180
-    minutes = {"1m": 1, "5m": 5, "15m": 15, "30m": 30, "1h": 60, "2h": 120, "4h": 240, "1d": 1440}.get(
-        str(timeframe or "1h").strip().lower(), 60
-    )
+    minutes = _timeframe_to_minutes(timeframe)
     return max(int(duration_days) * 24 * 60 // minutes, 200)
 
 
@@ -174,7 +203,7 @@ def _run_candidate(
     start_date: str | None,
     end_date: str | None,
 ) -> dict | None:
-    """One confirmation backtest under the shared kernel with the given profile."""
+    """One selection backtest under the shared kernel with the given profile."""
     from forven.strategies.backtest import backtest_strategy
 
     result = backtest_strategy(
@@ -200,9 +229,8 @@ def _run_candidate(
         return None
     metrics = result.get("metrics") if isinstance(result.get("metrics"), dict) else {}
     return {
-        "score": objective_score(metrics, None),  # filled by caller's objective below
         "sharpe": _metric(metrics, "sharpe_ratio", "sharpe"),
-        "total_return": _metric(metrics, "total_return", "total_return_pct"),
+        "total_return": _metric(metrics, "total_return_pct", "total_return"),
         # The kernel emits the drawdown FRACTION under ``max_drawdown_pct`` — read that
         # primary key so the selection's drawdown guard is not a no-op.
         "max_drawdown": _metric(metrics, "max_drawdown_pct", "max_drawdown", "max_dd", "maximum_drawdown"),
@@ -237,8 +265,9 @@ def select_execution_profile(
     """Pick the best risk engine for a strategy by a risk-adjusted objective.
 
     Runs each candidate profile through the shared kernel, scores by ``objective``
-    (default Sharpe), and selects the highest-scoring profile that passes the
-    drawdown / min-trade guards. ``regime_gate`` defaults to ``False`` to match the
+    (default Sharpe), and selects among profitable profiles within the risk,
+    drawdown and sample limits. The default wins ties.
+    ``regime_gate`` defaults to ``False`` to match the
     paper scanner's kernel call (the parity reference).
 
     Returns a dict with ``chosen`` (the winning profile dict, or ``None`` when the
@@ -247,14 +276,18 @@ def select_execution_profile(
     """
     tf = str(timeframe or "1h").strip().lower() or "1h"
     resolved_bars = _resolve_bars(tf, bars)
-    if leverage is None:
-        # Resolve via the shared engine default (strategy's declared leverage, else the
-        # operator default_leverage) so selection sizes leverage-sensitive profiles
-        # exactly as the confirmation backtest and paper will.
-        from forven.strategies.backtest import resolve_leverage as _resolve_leverage
+    from forven.api_core import get_settings
+    from forven.strategies.backtest import resolve_leverage
 
-        leverage = _resolve_leverage(params if isinstance(params, dict) else {})
-    grid = candidates if candidates is not None else candidate_profiles(max_risk=max_risk, lean=lean)
+    # A settings edit partway through a sweep must not give later candidates
+    # cheaper fills or a different leverage assumption.
+    settings = get_settings()
+    leverage = resolve_leverage(params, explicit=leverage, settings=settings)
+    fee_bps = float(fee_bps if fee_bps is not None else settings.get("backtest_fee_bps", 4.5))
+    slippage_bps = float(slippage_bps if slippage_bps is not None else settings.get("backtest_slippage_bps", 2.0))
+    grid = candidates if candidates is not None else candidate_profiles(
+        max_risk=max_risk, leverage=leverage, lean=lean,
+    )
 
     scored: list[dict] = []
     baseline: dict | None = None
@@ -280,43 +313,44 @@ def select_execution_profile(
         check_work_budget()  # never select/freeze from an interrupted sweep
         if res is None:
             continue
-        res["score"] = objective_score(res["metrics"], objective)
+        # Keep every contender in the same units. The display helper's
+        # per-row fallback would compare a missing Sharpe to a Sortino or return.
+        res["score"] = objective_score(res["metrics"], objective, allow_fallback=False)
         res["profile"] = profile
         res["is_default"] = profile is None
         dd = res.get("max_drawdown")
         trades = res.get("trades") or 0
         ret = res.get("total_return")
-        # A degenerate candidate that deploys ~zero size (e.g. kelly with no win/loss
-        # evidence yet) posts score 0.0 and exactly-zero return; it must never be able
-        # to win a sweep over real-sizing candidates.
-        degenerate = (res.get("score") in (None, 0.0)) and (ret in (None, 0.0))
+        stop_risk = _stop_risk(profile, leverage)
+        res["stop_risk"] = stop_risk
         res["eligible"] = (
-            (trades >= min_trades)
-            and (dd is not None and dd <= max_dd)  # fail closed: unknown/excessive DD is NOT eligible
-            and (res["score"] is not None)
-            and not degenerate
+            trades >= min_trades and float(trades).is_integer()
+            and dd is not None and abs(dd) <= max_dd
+            and stop_risk is not None and stop_risk <= max_risk
+            and ret is not None and ret > 0
+            and not selection_funding_incomplete(res["metrics"])
+            and res["score"] is not None and math.isfinite(res["score"]) and res["score"] > 0
         )
         if profile is None:
             baseline = res
         scored.append(res)
 
-    # Prefer eligible candidates. If NONE clear the drawdown/min-trade guard, keep the
-    # conservative DEFAULT engine (chosen=None) rather than freezing an ineligible
-    # (e.g. excessive-drawdown) winner; only if there is no usable default do we fall
-    # back to min-trade-passing / anything scored.
+    # Never fall back to a guard-rejected profile when the default run failed.
+    # A failed comparison is distinct from a measured default-engine win.
     eligible = [s for s in scored if s.get("eligible")]
-    if eligible:
-        pool = eligible
-    elif baseline is not None and baseline.get("score") is not None:
-        pool = [baseline]
-    else:
-        pool = [s for s in scored if (s.get("trades") or 0) >= min_trades] or scored
-    pool = [s for s in pool if s.get("score") is not None]
-    best = max(pool, key=lambda s: s["score"]) if pool else None
+
+    best = max(eligible, key=lambda result: (result["score"], result["is_default"]), default=None)
+    status = "selected" if best else "no_eligible_candidate"
+    if None in grid and (
+        baseline is None or baseline["score"] is None or selection_funding_incomplete(baseline["metrics"])
+    ):
+        best = None
+        status = "baseline_unavailable"
 
     chosen = best.get("profile") if best else None
     return {
         "strategy_id": strategy_id,
+        "status": status,
         "objective": objective,
         "chosen": chosen,
         "chosen_label": profile_label(chosen),
@@ -324,6 +358,9 @@ def select_execution_profile(
         "baseline": baseline,
         "best": best,
         "n_candidates": len(scored),
+        # The reference already contributes the optimizer path. Every other
+        # completed comparison counts, even if it misses an eligibility floor.
+        "n_alternatives": sum(not item["is_default"] for item in scored),
         "n_eligible": len(eligible),
         "scored": scored,
     }

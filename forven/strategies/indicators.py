@@ -310,6 +310,26 @@ def _f_donchian(df, p, i):
     return {i: mid, f"{i}_mid": mid, f"{i}_upper": upper, f"{i}_lower": lower}
 
 
+def _discovery_outputs(out_id: str) -> list[str]:
+    from forven.discovery import CONDITIONS, EVENTS
+
+    return [out_id, *(f"{out_id}_{name}" for name in (*EVENTS, *CONDITIONS))]
+
+
+def _f_discovery(df: pd.DataFrame, params: dict, out_id: str) -> dict[str, pd.Series]:
+    """Share only the causal features with the study. Never expose its forward returns."""
+    from forven.discovery import WARMUP, signals, valid_ohlcv
+
+    bars = df[["open", "high", "low", "close", "volume"]].astype(float)
+    events, conditions, trend = signals(bars)
+    ready = valid_ohlcv(bars).rolling(WARMUP).sum().eq(WARMUP)
+    return {
+        out_id: trend.where(ready),
+        **{f"{out_id}_{name}": values.astype(float).where(ready)
+           for name, values in (events | conditions).items()},
+    }
+
+
 def _f_stochastic(df, p, i):
     k_len, d_len, smooth = p["k"], p["d"], p["smooth"]
     low_n = df["low"].rolling(k_len).min()
@@ -783,6 +803,9 @@ _DEFS: list[IndicatorDef] = [
     IndicatorDef("oi_roc", "Open Interest ROC", "Crypto", "Percent change in open interest over N bars (0 when no data).",
                  [_P("length", 24, 1, 400, 1)], _single, _f_oi_roc, panel="sub",
                  requires=("open_interest",)),
+    IndicatorDef("discovery_v1", "Discovery events", "Trend",
+                 "Prior trend, signed price events and 0/1 conditions. Use 4h bars to reproduce discovery.",
+                 [], _discovery_outputs, _f_discovery),
 ]
 
 REGISTRY: dict[str, IndicatorDef] = {d.kind: d for d in _DEFS}

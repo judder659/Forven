@@ -52,6 +52,10 @@ def test_worker_override_tiles_every_bar_after_the_boundary(forven_db, monkeypat
     assert "error" not in result, result.get("error")
     splits = result["splits"]
     assert len(splits) == 5
+    assert splits[0]["warmup_bars"] == 50
+    assert splits[0]["is_bars"] == 603 - 50
+    assert splits[0]["date_range"]["start"] == df.index[50].isoformat()
+    assert all(s["bars"] == s["is_bars"] + s["oos_bars"] for s in splits)
     assert splits[0]["date_range"]["split_at"] == df.index[603].isoformat()
     # 897 OOS bars do not divide by 5: the remainder lands in the last fold
     # instead of being dropped, so every bar after the boundary is scored.

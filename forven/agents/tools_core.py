@@ -1,12 +1,14 @@
 """Core shared agent tool handlers (files, datasets)."""
 
 import json
+import re
 from pathlib import Path
 
 from forven.workspace import append_workspace, read_workspace
 from forven.agents.context import (
     _current_agent_id_var,
     _current_task_display_id_var,
+    _current_tools_context_var,
 )
 from forven.agents.tool_registry import register_tool
 
@@ -30,6 +32,13 @@ def _tool_read_file(path: str) -> str:
         safe_workspace_path(path)
     except WorkspacePathError as exc:
         return f"Error: {exc}"
+    if _current_tools_context_var.get() == "develop":
+        # The runner copies post-mortem excerpts into daily logs. Keep
+        # curated MEMORY.md, general lessons and project guidance available.
+        name = Path(path.strip().replace("\\", "/")).as_posix().casefold()
+        if (name.startswith("post_mortems/")
+                or re.fullmatch(r"(?:agents/[^/]+/)?memory/\d{4}-\d{2}-\d{2}\.md", name)):
+            return "Task logs and post-mortems may include independent results. Use the supplied paper evidence."
     content = read_workspace(path, optional=True)
     if content is None:
         return f"File not found: {path}. {_read_file_miss_hint(path)}"
@@ -376,17 +385,36 @@ def _tool_get_local_ohlcv(
     DataManager.enrich, they were just never surfaced on this read tool.
     """
     from forven.data import dataset_ohlcv
+    from forven.gauntlet.preview import generation_calendar
     from forven.research_contract import research_read_cutoff
+    from forven.strategies.candidate_checks import creation_preview_time
 
     try:
         # Max limit 1000 for safety
         requested_limit = max(min(int(limit or 100), 1000), 1)
         # Research holdout: agents are research, so they read only up to the cutoff.
         cutoff = research_read_cutoff()
+        created = creation_preview_time()
+        if created:
+            from forven.dataeng.coverage import canonical_market_symbol
+
+            symbol = canonical_market_symbol(symbol) or symbol
+            calendar = generation_calendar(symbol, timeframe, created_at=created)
+            boundary = calendar.validation_not_before
+            cutoff = min(cutoff, boundary) if cutoff is not None else boundary
         result = dataset_ohlcv(symbol, timeframe, limit=requested_limit, before=cutoff)
         data = result.get("data", [])
+        if created:
+            # Even an interval straddling the boundary must be fully closed.
+            data = [bar for bar in data if calendar.contains_screen(timeframe, bar.get("timestamp"))]
         if not data:
             return f"No data found for {symbol} {timeframe}"
+
+        if created:
+            from forven.strategy_creation import record_selection_end
+            from forven.transition_evidence import evidence_timestamp
+
+            record_selection_end(timeframe, max(evidence_timestamp(bar["timestamp"]) for bar in data))
 
         enrichment_error = None
         if include_enrichment:

@@ -327,7 +327,9 @@ def _project(
     return strategy, optimizer["result_id"]
 
 
-def _confirmation(inputs: dict, row: dict, optimizer: str) -> tuple[dict, str, dict]:
+def _confirmation(
+    inputs: dict, row: dict, optimizer: str, *, profile_trials: int = 0,
+) -> tuple[dict, str, dict]:
     from forven.db import get_db
     from forven.gauntlet import tasks, worker
     from forven.gauntlet.settings import build_settings_snapshot
@@ -358,6 +360,13 @@ def _confirmation(inputs: dict, row: dict, optimizer: str) -> tuple[dict, str, d
     selection, validation = tasks._workflow_optimization_windows(workflow)
     if not tasks._selection_precedes_holdout(selection, validation):
         raise _Hold("missing_history")
+    _scored_window(inputs, validation)
+    # Authorize only this pre-verified pair of historical windows in this
+    # scratch process. No database flag or creator name grants the exception.
+    workflow["_paper_replay_windows"] = (optimizer, selection, {
+        key: value for key, value in validation.items() if key != "minimum_validation_bars"
+    })
+    workflow["_paper_replay_coverage_window"] = {"start": inputs["oos_start"], "end": inputs["oos_end"]}
     if tasks._data_quality_block(row["symbol"], row["timeframe"], 1,
                                  start=validation["start"], end=validation["end"]):
         raise _Hold("missing_data")
@@ -407,9 +416,17 @@ def _confirmation(inputs: dict, row: dict, optimizer: str) -> tuple[dict, str, d
         if is_nonresult_validation_row(result_object(result["metrics_json"]), cfg):
             raise _Hold("confirmation")
         conn.execute("UPDATE strategies SET metrics=? WHERE id=?", (result["metrics_json"], row["id"]))
+        # Transfer the original comparison count only after verifying this
+        # replay's exact execution contract and dates. Never rerun selection.
+        output: dict = {"result_id": rid}
+        if profile_trials:
+            output["execution_profile_selection"] = {
+                "skipped": True, "reason": "replayed admitted profile",
+                "selection": {"n_alternatives": profile_trials},
+            }
         conn.execute(
             """UPDATE gauntlet_steps SET status='passed',result_id=?,output_json=? WHERE id=?""",
-            (rid, json.dumps({"result_id": rid}), step["id"]),
+            (rid, json.dumps(output), step["id"]),
         )
     return workflow, rid, contract
 
@@ -460,6 +477,15 @@ def _battery(workflow: dict, required: set[str]) -> dict:
             "engine_version": cfg["engine_version"], "measured": True, "result_id": evidence["result_id"],
             "verdict": str(out.get("verdict") or "")[:32],
         }
+        # This disposable workflow does not dispatch the regular worker.
+        # Bind the exact measured result here, including cached jobs whose
+        # dispatch IDs belong to the original database.
+        with get_db() as conn:
+            conn.execute(
+                """UPDATE gauntlet_steps SET status='passed', result_id=?
+                   WHERE workflow_id=? AND step_key=?""",
+                (evidence["result_id"], workflow["id"], "parameter_jitter" if kind == "param_jitter" else kind),
+            )
     return measured
 
 
@@ -467,7 +493,7 @@ def replay(inputs: dict, source: Path, results: Path) -> dict:
     from forven import policy
     from forven.config import FORVEN_DB, repo_results_dir
     from forven.db import get_db, init_db
-    from forven.paper_revalidation import _fingerprint
+    from forven.paper_revalidation import _fingerprint, _selection_history
     from forven.strategies.registry import discover_for_single_module
 
     home = Path.cwd().resolve()
@@ -493,9 +519,13 @@ def replay(inputs: dict, source: Path, results: Path) -> dict:
         origin.execute("PRAGMA query_only=ON")
         origin.execute("BEGIN")
         stamps: dict[str, str] = {}
+        history = _selection_history(origin, inputs["strategy_id"], inputs["result_id"])
+        if history is None or history[0] != inputs.get("selection_digest"):
+            raise _Hold("missing_history")
+        profiles = history[1]
         row, optimizer = _project(origin, inputs, config, results, stamps)
     # Do not retain the input DB handle while executing any strategy code.
-    workflow, result_id, contract = _confirmation(inputs, row, optimizer)
+    workflow, result_id, contract = _confirmation(inputs, row, optimizer, profile_trials=profiles)
     required = policy._required_battery(config["gauntlet"])
     tests = _battery(workflow, required)
     from forven.pipeline_comparisons import capture

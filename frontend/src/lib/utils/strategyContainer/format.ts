@@ -10,6 +10,15 @@ export function isNum(value: unknown): value is number {
 	return typeof value === 'number' && Number.isFinite(value);
 }
 
+/** Only label runs that record which estimator they used. */
+export function alphaUncertainty(method: unknown, sePct: unknown, lags: unknown): string | null {
+	if (method !== 'newey_west') return null;
+	const se = toNumber(sePct);
+	const days = toNumber(lags);
+	const horizon = days !== null && Number.isInteger(days) && days >= 0 ? ` · ${days} daily lags` : '';
+	return `Newey–West standard error ${se !== null && se > 0 ? fmtPct(se, 1, false) + '/yr' : 'unavailable'}${horizon}`;
+}
+
 /** A finite number, or null. `null`, `''` and booleans are missing, not zero. */
 export function toNumber(value: unknown): number | null {
 	if (typeof value === 'number') return Number.isFinite(value) ? value : null;

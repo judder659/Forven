@@ -219,8 +219,10 @@ def test_robustness_baseline_uses_workflow_confirmation_over_pin(forven_db):
 @pytest.mark.parametrize("response", [{}, {"error": "worker crashed"}, {"status": "running", "result_id": "pending"}])
 def test_confirmation_requires_completed_result_with_metrics(forven_db, monkeypatch, response):
     from forven.gauntlet import tasks
+    from tests.test_gauntlet_research_calendar import seed_selection_history
 
     workflow = _workflow()
+    seed_selection_history(workflow, monkeypatch)
     monkeypatch.setattr(tasks, "_submit_backtest", lambda *args, **kwargs: response)
     assert tasks.run_confirmation_backtest(workflow, {})["status"] == "blocked_runtime"
 

@@ -111,3 +111,82 @@ def test_paper_review_is_rechecked_inside_the_writer(
     assert _row(sid)["stage"] == "gauntlet"
     assert db.get_approval(aid)["status"] == "pending_approval"
     assert get_workflow_detail(w["id"])["workflow"]["status"] == "blocked_operator"
+
+
+def _end_review(monkeypatch: pytest.MonkeyPatch, decision: str) -> tuple[dict, int, dict]:
+    from forven.control_plane.approvals import expire_overdue_approvals, post_deny_approval
+
+    workflow, aid = _pending(monkeypatch)
+    if decision == "denied":
+        post_deny_approval(aid, ApprovalDecisionBody(actor="operator"))
+    else:
+        with db.get_db() as conn:
+            conn.execute("UPDATE approvals SET expires_at='2000-01-01' WHERE id=?", (aid,))
+        assert expire_overdue_approvals(aid) == 1
+    gate = next(step for step in get_workflow_detail(workflow["id"])["steps"]
+                if step["step_key"] == "paper_promotion_gate")
+    return workflow, aid, gate
+
+
+@pytest.mark.parametrize("decision", ["denied", "expired"])
+def test_only_explicit_retry_of_an_ended_decision_can_request_a_fresh_review(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch, decision: str,
+) -> None:
+    from forven import policy
+    from forven.gauntlet.status import get_strategy_gauntlet_status
+
+    w, aid, gate = _end_review(monkeypatch, decision)
+    sid = w["strategy_id"]
+    monkeypatch.setattr(policy, "evaluate_promotion", lambda *a, **kw: (True, "verified"))
+    status = get_strategy_gauntlet_status(sid)
+    assert not status["ready_for_paper"] and status["pending_paper_approval_id"] is None
+    assert status["paper_review_retry"]["decision"] == decision
+    assert status["paper_review_retry"]["step_id"] == gate["id"]
+    assert policy._promotion_gate_step(sid, "gauntlet")["status"] == "failed"
+    assert engine.resume_workflow(w["id"], max_steps=1)["steps_run"] == 0
+    assert w["id"] not in engine.list_active_workflow_ids()
+    with pytest.raises(ValueError):
+        engine.retry_step(gate["id"])
+    # A second manual promotion cannot orphan the operator hold or change the book.
+    direct = brain.transition_stage(sid, "paper", actor="ui")
+    assert direct["to"] == "gauntlet" and not direct.get("approval_id")
+    assert db.get_approval(aid)["status"] == decision
+
+    before = get_workflow_detail(w["id"])
+    assert engine.retry_step(gate["id"], actor="api")["status"] == "queued"
+    monkeypatch.setattr(brain, "_auto_approve_promotions_enabled", lambda *a: True)
+    result = engine.resume_workflow(w["id"], max_steps=1)["last_outcome"]
+    assert result["status"] == "blocked_operator"
+    new_id = int(result["transition"]["approval_id"])
+    assert new_id != aid and _row(sid)["stage"] == "gauntlet"
+    assert db.get_approval(aid)["status"] == decision
+    assert post_approve_approval(new_id, ApprovalDecisionBody(actor="operator"))["ok"]
+    assert _row(sid)["stage"] == "paper"
+    after = get_workflow_detail(w["id"])
+    assert after["workflow"]["status"] == "passed"
+    assert [s for s in after["steps"] if s["id"] != gate["id"]] == [
+        s for s in before["steps"] if s["id"] != gate["id"]
+    ]
+
+
+@pytest.mark.parametrize("change", ["new_params", "new_confirmation", "incorrect_attempt", "other_request"])
+def test_a_new_decision_cannot_use_a_stale_or_unrelated_review(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    w, aid, gate = _end_review(monkeypatch, "denied")
+    sid = w["strategy_id"]
+    with db.get_db() as conn:
+        if change == "new_params":
+            conn.execute("UPDATE strategies SET params=? WHERE id=?", ('{"period":999}', sid))
+        elif change == "new_confirmation":
+            conn.execute("UPDATE gauntlet_steps SET result_id='new' WHERE step_key='confirmation_backtest' AND workflow_id=?",
+                         (w["id"],))
+        elif change == "incorrect_attempt":
+            conn.execute("UPDATE gauntlet_steps SET attempt_count=attempt_count+1 WHERE id=?", (gate["id"],))
+        else:
+            conn.execute("UPDATE approvals SET target_id='another' WHERE id=?", (aid,))
+        assert not engine.ended_paper_review(conn, sid)
+    with pytest.raises(ValueError):
+        engine.retry_step(gate["id"], actor="operator")
+    assert get_workflow_detail(w["id"])["workflow"]["status"] == "blocked_operator"
+    assert _row(sid)["stage"] == "gauntlet"

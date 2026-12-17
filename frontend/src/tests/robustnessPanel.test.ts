@@ -295,6 +295,9 @@ describe('RobustnessPanel', () => {
 			n_days: 310,
 			alpha_pct: -6.4,
 			alpha_t: -1.2,
+			standard_error: 'newey_west',
+			alpha_se_pct: 5.3333,
+			hac_lags: 5,
 			beta_market: 0.55,
 			beta_trend: 0.1,
 			sharpe: { strategy: 0.31, buy_hold: 0.62, trend: 0.44 },
@@ -318,11 +321,36 @@ describe('RobustnessPanel', () => {
 
 		await waitForCondition(() => target.querySelector('[data-testid="wf-baseline-hurdle"]') !== null);
 		const panel = target.querySelector('[data-testid="wf-baseline-hurdle"]')?.textContent ?? '';
-		expect(panel).toContain('NO ALPHA');
-		expect(panel).toContain('-6.4%');
+		expect(panel).toContain('BELOW HURDLE');
+		expect(panel).toContain('−6.4%');
+		expect(panel).toContain('Newey–West standard error 5.3%/yr · 5 daily lags');
+		expect(panel).toContain('does not adjust for other strategies');
 		expect(panel).toContain('->paper observed · ->live blocks');
 		expect(panel).toContain('310 OOS days');
 	});
+
+	it.each([[null, 'unavailable'], [0, '0.0%'], [18.12345, '18.1%']])(
+		'keeps a cost degradation of %s distinct from missing evidence', async (loss, display) => {
+			backtestingMocks.getRobustnessResult.mockResolvedValue({
+				...buildPersistedWalkForwardResult('CS-1'),
+				result_type: 'cost_stress',
+				payload: { verdict: 'FAIL', fee_multiplier: 2, slippage_multiplier: 2, degradation_pct: loss },
+			});
+			app = mount(RobustnessPanel, {
+				target,
+				props: {
+					strategyId: 'S0001',
+					backtestHistory: [buildBacktestHistoryItem()],
+					validationHistory: [buildValidationHistoryItem('CS-1', 'succeeded', { result_type: 'cost_stress' })],
+					activeTestKey: 'cost_stress',
+					defaultSymbol: 'BTC/USDT',
+					defaultTimeframe: '1h',
+					symbolSuggestions: ['BTC/USDT'],
+				},
+			});
+			await waitForCondition(() => target.textContent?.includes(`Sharpe degradation ${display}`) ?? false);
+		}
+	);
 
 	it('submits walk-forward runs, tracks the job, polls completion, and hydrates the persisted result', async () => {
 		backtestingMocks.submitWalkForwardRobustness.mockResolvedValue({

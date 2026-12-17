@@ -1,11 +1,13 @@
 """Single source of truth for all pipeline promotion, demotion, and gate policies."""
 
 import copy
+import hashlib
 import importlib
 import json
 import logging
 import math
 import sqlite3
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from statistics import mean, pstdev
 from typing import Any
@@ -19,7 +21,13 @@ from forven.dethrone_cooldown import dethrone_cooldown_active_until
 
 from forven.gauntlet.engine import RETRYABLE_BLOCK_REASON_CODES
 from forven.gauntlet.limits import positive_int
-from forven.gauntlet.legitimacy import PARAM_JITTER_MIN_RERUNS, validate_robustness_payload
+from forven.gauntlet.legitimacy import (
+    PARAM_JITTER_MIN_RERUNS,
+    jitter_retention_rate,
+    measurement_count,
+    monte_carlo_tail_drawdown,
+    validate_robustness_payload,
+)
 from forven.gauntlet.models import REPAIRABLE_VALIDATION_STEPS, ROBUSTNESS_STEP_KEYS, normalize_step_key
 from forven.gauntlet.settings import (
     PARAM_JITTER_DEFAULT_ITERATIONS,
@@ -76,15 +84,17 @@ class GateRejection(str):
     fails if an exempt rejection is reworded without carrying its code.
     """
 
-    __slots__ = ("reason_code", "validation_steps")
+    __slots__ = ("reason_code", "validation_steps", "evidence_id")
     reason_code: str | None
     validation_steps: tuple[str, ...]
+    evidence_id: str | None
 
     def __new__(
         cls, text: str, reason_code: str | None = None, *, validation_steps: tuple[str, ...] = (),
     ) -> "GateRejection":
         obj = super().__new__(cls, text)
         obj.reason_code = reason_code
+        obj.evidence_id = None
         # Only measurements may be repeated in response to a gate.
         # Never use an arbitrary identifier from the message to schedule work.
         obj.validation_steps = tuple(dict.fromkeys(
@@ -206,7 +216,7 @@ DEFAULT_PIPELINE_CONFIG = {
         "wfa_baseline_hurdle_paper": "observe",
         "wfa_baseline_hurdle_live": "enforce",
         "wfa_baseline_min_alpha_pct": 0.0,  # annualised alpha must exceed this
-        "wfa_baseline_min_alpha_t": 0.0,  # OLS t floor; see the SE caveat in baseline_hurdle._ols
+        "wfa_baseline_min_alpha_t": 0.0,  # Newey-West t floor on current results
         "wfa_baseline_min_oos_days": 60,  # fewer OOS days = insufficient evidence, never a fail
         # IMPLAUSIBLE-METRICS REJECT (defense-in-depth at the gauntlet->paper gate;
         # the primary catch is in quick_screen). See the quick_screen note above.
@@ -1073,7 +1083,7 @@ def resolve_profit_factor(section: object) -> float | None:
     return math.inf if gross_profit > 0 else None
 
 
-def score_strategy(metrics: dict) -> float:
+def score_strategy(metrics: dict, *, pipeline: dict | None = None) -> float:
     """
     Compute fitness score (0-100) from backtest metrics.
     Consolidated from fitness.py. Scales dynamically based on user limits.
@@ -1093,7 +1103,8 @@ def score_strategy(metrics: dict) -> float:
     # Previously the value was discarded, so demoted strategies received
     # the same fitness as clean ones.
 
-    pipeline = load_pipeline_config()
+    if pipeline is None:
+        pipeline = load_pipeline_config()
     quick_screen = pipeline.get("quick_screen", {})
     max_dd_limit = quick_screen.get("max_drawdown_pct", 0.25)
     # Launch hardening: these two were hardcoded (dead knobs) while max_dd and
@@ -1915,6 +1926,21 @@ def _promotion_gate_step(strategy_id: str, stage: str) -> dict:
         passed, reason = evaluate_promotion(
             strategy_id, stage, "paper", record_rejection=False, dry_run=True
         )
+        if passed and stage == "gauntlet":
+            from forven.gauntlet.store import latest_workflow_status
+            from forven.pipeline_activity import pending_strategy_approval
+
+            with kv_read_scope() as conn:
+                approval = pending_strategy_approval(conn, strategy_id)
+                if approval:
+                    passed, reason = False, GateRejection(
+                        f"Review pending approval #{approval['id']}.", reason_code="operator_promotion_approval_required",
+                    )
+                elif latest_workflow_status(strategy_id, conn=conn) == "blocked_operator":
+                    passed, reason = False, GateRejection(
+                        "Review the operator hold on the current Gauntlet workflow.",
+                        reason_code="workflow_owns_transition",
+                    )
     except Exception as exc:
         passed, reason = False, f"Promotion gate unavailable: {exc}"
     step = {"name": "promotion_gate", "status": "passed" if passed else "failed",
@@ -2096,22 +2122,7 @@ def _check_paper_trades(strategy_id: str) -> tuple:
     if not row:
         return False, "Strategy not found"
     stage_since = _paper_trade_window_since(row)
-    params: list[object] = [strategy_id]
-    where_since = ""
-    if stage_since:
-        where_since = " AND datetime(closed_at) >= datetime(?)"
-        params.append(stage_since)
-    with get_db() as conn:
-        count_row = conn.execute(
-            "SELECT COUNT(*) AS cnt FROM trades "
-            "WHERE COALESCE(strategy_id, strategy) = ? "
-            "AND status = 'CLOSED' AND pnl_pct IS NOT NULL "
-            "AND LOWER(COALESCE(execution_type, '')) LIKE 'paper%'"
-            + _PARITY_PNL_FILTER
-            + where_since,
-            tuple(params),
-        ).fetchone()
-    total = int(count_row["cnt"] or 0) if count_row else 0
+    total = len(live_forward_pnls(strategy_id, stage_since))
     extra = {"current": total, "threshold": min_trades, "direction": "gte", "unit": "trades"}
     if total >= min_trades:
         return True, f"Paper trades: {total}/{min_trades}", extra
@@ -2127,23 +2138,7 @@ def _check_paper_return(strategy_id: str) -> tuple:
     if not row:
         return False, "Strategy not found"
     stage_since = _paper_trade_window_since(row)
-    params: list[object] = [strategy_id]
-    where_since = ""
-    if stage_since:
-        where_since = " AND datetime(closed_at) >= datetime(?)"
-        params.append(stage_since)
-    with get_db() as conn:
-        trade_rows = conn.execute(
-            "SELECT COALESCE(net_pnl_pct, pnl_pct) AS pnl_pct FROM trades "
-            "WHERE COALESCE(strategy_id, strategy) = ? "
-            "AND status = 'CLOSED' AND pnl_pct IS NOT NULL "
-            "AND LOWER(COALESCE(execution_type, '')) LIKE 'paper%'"
-            + _PARITY_PNL_FILTER
-            + where_since,
-            tuple(params),
-        ).fetchall()
-    pnls = [float(r["pnl_pct"]) for r in trade_rows if r["pnl_pct"] is not None]
-    live = compute_live_metrics(pnls)
+    live = paper_forward_record(strategy_id, stage_since).gate_metrics()
     total_return = float(live.get("total_return_pct", 0.0))
     extra = {"current": round(total_return, 4), "threshold": 0.0, "direction": "gt", "unit": "%"}
     if total_return > 0:
@@ -2160,23 +2155,7 @@ def _check_paper_drawdown(strategy_id: str) -> tuple:
     if not row:
         return False, "Strategy not found"
     stage_since = _paper_trade_window_since(row)
-    params: list[object] = [strategy_id]
-    where_since = ""
-    if stage_since:
-        where_since = " AND datetime(closed_at) >= datetime(?)"
-        params.append(stage_since)
-    with get_db() as conn:
-        trade_rows = conn.execute(
-            "SELECT COALESCE(net_pnl_pct, pnl_pct) AS pnl_pct FROM trades "
-            "WHERE COALESCE(strategy_id, strategy) = ? "
-            "AND status = 'CLOSED' AND pnl_pct IS NOT NULL "
-            "AND LOWER(COALESCE(execution_type, '')) LIKE 'paper%'"
-            + _PARITY_PNL_FILTER
-            + where_since,
-            tuple(params),
-        ).fetchall()
-    pnls = [float(r["pnl_pct"]) for r in trade_rows if r["pnl_pct"] is not None]
-    live = compute_live_metrics(pnls)
+    live = paper_forward_record(strategy_id, stage_since).gate_metrics()
     max_dd = float(live.get("max_drawdown_pct", 0.0))
     extra = {
         "current": round(max_dd * 100, 4),
@@ -2601,20 +2580,16 @@ def _validation_row_to_verdict_payload(
         return payload
 
     if result_type == "monte_carlo":
-        p95_ratio = _coerce_optional_float(metrics.get("max_dd_p95_ratio"))
-        if p95_ratio is None:
-            dd = metrics.get("drawdown_distribution") if isinstance(metrics.get("drawdown_distribution"), dict) else {}
-            p95_ratio = _coerce_float(dd.get("p95"), 0.0) / 100.0
-        prob_profitable = _coerce_optional_float(metrics.get("prob_profitable"))
+        prob_profitable = _first_observation(metrics.get("prob_profitable"))
         percentile_score = _first_observation(metrics.get("percentile_score"), metrics.get("robustness_pct"))
         if percentile_score is None and prob_profitable is not None:
             percentile_score = prob_profitable / 100.0
         return {
             "status": status,
             "passed": status == "pass",
-            "max_dd_p95": float(p95_ratio or 0.0),
-            "n_trades": int(_first_observation(metrics.get("n_trades"), metrics.get("trade_count")) or 0),
-            "n_simulations": int(_first_observation(metrics.get("n_simulations"), metrics.get("simulations")) or 0),
+            "max_dd_p95": monte_carlo_tail_drawdown(metrics),
+            "n_trades": measurement_count(metrics, "n_trades", "trade_count", "total_trades"),
+            "n_simulations": measurement_count(metrics, "n_simulations", "simulations", "num_simulations"),
             "percentile_rank": _coerce_optional_float(metrics.get("percentile_rank")),
             "percentile_score": percentile_score,
             "prob_profitable": prob_profitable,
@@ -2622,13 +2597,20 @@ def _validation_row_to_verdict_payload(
         }
 
     if result_type == "param_jitter":
+        if metrics.get("not_applicable") is True and validate_robustness_payload(result_type, metrics)["ok"]:
+            return {"status": "pass", "passed": True, "not_applicable": True, "verdict": "NOT_APPLICABLE"}
+        rate = jitter_retention_rate(metrics)
+        if rate is None:
+            # _battery_evidence_reason blocks this only when jitter is required.
+            return {
+                "status": "invalid", "passed": False, "verdict": "INVALID", "pass_rate": None,
+                "error": "Parameter jitter needs a measured stability pass rate.",
+            }
         return {
             "status": status,
             "passed": status == "pass",
-            "pct_positive_sharpe": _coerce_float(metrics.get("pct_positive_sharpe"), 0.0),
-            # Project the analysis' pass_rate (0-1) so the param-jitter pass-rate floor
-            # gate can actually read it; without this the calibration gate was dead.
-            "pass_rate": _coerce_optional_float(metrics.get("pass_rate")),
+            "pct_positive_sharpe": _first_observation(metrics.get("pct_positive_sharpe")),
+            "pass_rate": rate,
             "verdict": verdict,
         }
 
@@ -2667,6 +2649,27 @@ def _validation_row_to_verdict_payload(
     return {"status": status, "passed": status == "pass", "verdict": verdict}
 
 
+def measured_validation_payload(
+    result_type: str, metrics: dict, config: dict, *, pipeline: dict | None = None,
+) -> dict:
+    """One measurement check for the gate, the workflow and the status card.
+
+    A submitted plan can specify a floor but cannot supply observations.
+    Keep a malformed latest result visible so an earlier pass cannot replace it.
+    """
+    key = _canonicalize_gauntlet_verdict_test(result_type)
+    payload = _validation_row_to_verdict_payload(key, metrics, config, pipeline=pipeline)
+    if metrics.get("non_required_failure") or config.get("non_required_failure"):
+        payload["non_required_failure"] = True
+    evidence = {**metrics, **payload}
+    if key == "monte_carlo":
+        evidence.setdefault("min_trades", config.get("min_trades", 10))
+    validity = validate_robustness_payload(key, evidence)
+    if not validity["ok"]:
+        payload.update(status="invalid", passed=False, error=validity["reason"])
+    return payload
+
+
 def is_nonresult_wfa_row(metrics_blob: object) -> bool:
     """True when a COMPLETED walk_forward row EXPLICITLY measured nothing: an
     empty splits list and zero OOS trades. Such a run carries no evidence in
@@ -2680,7 +2683,7 @@ def is_nonresult_wfa_row(metrics_blob: object) -> bool:
     - a re-run with REAL folds that genuinely fails must still displace an
       older pass (degraded re-runs are never masked);
     - a legacy verdict-only row (no `splits` key at all) is shape-unknown, not
-      measured-zero — its verdict stays honored;
+      measured-zero. It owns the latest slot but still needs measurements;
     - real-but-tiny folds keep the designed "insufficient evidence" handling."""
     metrics = metrics_blob if isinstance(metrics_blob, dict) else {}
     splits = metrics.get("splits")
@@ -2696,6 +2699,27 @@ def is_nonresult_wfa_row(metrics_blob: object) -> bool:
         return float(oos_trades or 0.0) <= 0.0
     except (TypeError, ValueError):
         return True
+
+
+def validation_staleness(row: sqlite3.Row, config: dict) -> dict[str, bool | None]:
+    """One provenance check for the gate, its status and the score used to rank candidates."""
+    from forven.data_provenance import is_stale_data_artifact
+    from forven.engine_provenance import BACKTEST_ENGINE_VERSION, artifact_engine_version
+    from forven.strategies.identity import stale_source_identity
+
+    version = artifact_engine_version(config)
+    try:
+        stale_data = is_stale_data_artifact(config, str(row["symbol"] or ""), str(row["timeframe"] or "1h"))
+    except Exception:
+        # A check that cannot run cannot clear a result for use, including
+        # when the reported verdict is a failure.
+        log.warning("Cannot verify data for result %s", row["result_id"], exc_info=True)
+        stale_data = True
+    return {
+        "stale_engine": None if version is None else version != BACKTEST_ENGINE_VERSION,
+        "stale_source": stale_source_identity(config),
+        "stale_data": stale_data,
+    }
 
 
 def _extract_gauntlet_verdict_payloads(strategy_id: str, row, metrics: dict) -> tuple[dict[str, object], str | None]:
@@ -2727,71 +2751,22 @@ def _extract_gauntlet_verdict_payloads(strategy_id: str, row, metrics: dict) -> 
     with get_db() as conn:
         parsed_rows = validation_artifacts(conn, strategy_id, _current_params_hash_for_ordering(conn, strategy_id))
 
-    stale_engine_types: set[str] = set()
+    stale_types: set[str] = set()
     for result_row, config_blob in parsed_rows:
         normalized_type = _canonicalize_gauntlet_verdict_test(result_row["result_type"])
-        if normalized_type in payloads or normalized_type in stale_engine_types:
+        if normalized_type in payloads or normalized_type in stale_types:
             continue
         metrics_blob = result_object(result_row["metrics_json"])
         if metrics_blob is None or is_nonresult_validation_row(metrics_blob, config_blob):
             continue
         if normalized_type == "walk_forward" and is_nonresult_wfa_row(metrics_blob):
             continue
-        # A verdict produced by a DIFFERENT engine version must never be compared
-        # against fresh numbers. It CLAIMS its test type (so an even-older row or
-        # the cached fallback blob cannot sneak in as the verdict) but contributes
-        # no payload: the test reads as MISSING evidence, the gate blocks with the
-        # counter-exempt stale_engine_artifacts code, and the gauntlet sweep
-        # re-queues the run. Unstamped legacy rows are grandfathered (see
-        # forven/engine_provenance.py).
-        from forven.strategies.identity import stale_source_identity
-
-        if is_stale_engine_artifact(config_blob) or stale_source_identity(config_blob):
-            stale_engine_types.add(normalized_type)
+        # Claim the type so neither a cached label nor an older measurement
+        # can supply a verdict after a change in engine, source or data.
+        if any(validation_staleness(result_row, config_blob).values()):
+            stale_types.add(normalized_type)
             continue
-        # Same rule for DATA semantics: a verdict scored while a stream carried
-        # a different print cadence / value scale describes numbers the current
-        # lake would never produce (the 2026-07-07 funding-interval incident:
-        # +54%/yr "validated" on mid-rewrite files, -14%/yr on the settled
-        # ones). Stale-data rows claim their type and contribute no payload —
-        # the test re-runs through the normal missing-artifact flow. Unstamped
-        # rows are grandfathered (forven/data_provenance.py).
-        try:
-            from forven.data_provenance import is_stale_data_artifact
-
-            if is_stale_data_artifact(
-                config_blob,
-                str(result_row["symbol"] or ""),
-                str(result_row["timeframe"] or "1h"),
-            ):
-                stale_engine_types.add(normalized_type)
-                continue
-        except Exception as exc:
-            # Provenance is part of the verdict's trust boundary. If it cannot be
-            # checked, this row has no current verdict; an older/cached payload must
-            # not backfill the type and turn an unverifiable artifact into a pass.
-            log.warning(
-                "Data-provenance check failed for %s/%s: %s",
-                strategy_id,
-                normalized_type,
-                exc,
-            )
-            stale_engine_types.add(normalized_type)
-            continue
-        payload = _validation_row_to_verdict_payload(normalized_type, metrics_blob, config_blob)
-        if metrics_blob.get("non_required_failure") or config_blob.get("non_required_failure"):
-            payload["non_required_failure"] = True
-        legitimacy_payload = dict(config_blob)
-        legitimacy_payload.update(metrics_blob)
-        legitimacy_payload.update(payload)
-        if normalized_type == "monte_carlo" and "min_trades" not in legitimacy_payload:
-            legitimacy_payload["min_trades"] = 10
-        legitimacy = validate_robustness_payload(normalized_type, legitimacy_payload)
-        if not legitimacy.get("ok"):
-            payload["status"] = "fail"
-            payload["passed"] = False
-            payload["error"] = str(legitimacy.get("reason") or "validation payload is not legitimate")
-        payloads[normalized_type] = payload
+        payloads[normalized_type] = measured_validation_payload(normalized_type, metrics_blob, config_blob)
 
     # A cached verdict may describe an existing artifact, but never supply
     # measurements, eligibility, or status. An allowlist also keeps arbitrary
@@ -3211,7 +3186,7 @@ def _extract_reason_code(reason_text: str) -> str:
     if "zero trades" in text or "produces no signals" in text:
         return "zero_trade"
     # The quick screen's sub-floor window ("N trades ... (minimum M): too few to judge").
-    if "too few to judge" in text:
+    if "too few to judge" in text or ("insufficient trade count" in text and "sharpe undefined" in text):
         return "insufficient_trades"
     # L-21 (2026-06-09 audit): paper warm-up rejections ("Insufficient paper
     # duration/sample/trades") are absence of forward evidence, not evidence of
@@ -3248,6 +3223,8 @@ def _extract_reason_code(reason_text: str) -> str:
         return "source_divergence_reject"
     if "overfit" in text:
         return "overfit_reject"
+    if "cost stress reject" in text or "p25-4 reject" in text or "gauntlet required verdict tests failed" in text:
+        return "robustness_reject"
     # WFA fold-DENSITY shortfalls are evidence-insufficiency, not merit: the
     # window was too small for the strategy's trade cadence to produce >=2
     # judgeable folds (S06127 2026-07-06: auto-archived on 5 background polls of
@@ -3358,7 +3335,7 @@ def _load_metrics_snapshot_for_rejection(strategy_id: str, gate: str) -> dict | 
         return None
 
 
-def _log_gate_rejection_record(strategy_id: str, gate: str, reason_text: str, config: dict):
+def _log_gate_rejection_record(strategy_id: str, gate: str, reason_text: str, config: dict) -> None:
     """P0-2/P3-1: Log structured gate rejection with failure taxonomy fields."""
     from forven.engine_provenance import BACKTEST_ENGINE_VERSION
 
@@ -3377,12 +3354,30 @@ def _log_gate_rejection_record(strategy_id: str, gate: str, reason_text: str, co
     # P3-1: Enrich with strategy_type and regime_context for taxonomy
     strategy_type = None
     regime_context = None
+    cleanup_review = None
     try:
         with get_db() as conn:
+            from forven.candidate_review import REVIEW_COLUMNS, review
+
             row = conn.execute(
-                "SELECT name, symbol FROM strategies WHERE id = ?", (strategy_id,)
+                f"SELECT s.name, {REVIEW_COLUMNS} FROM strategies s WHERE s.id = ?", (strategy_id,)
             ).fetchone()
             if row:
+                if (gate in {"quick_screen", "gauntlet"} and row["stage"] == gate
+                        and any(key in metrics_snapshot for key in (
+                            "sharpe", "profit_factor", "total_return_pct", "win_rate", "max_drawdown_pct",
+                        ))):
+                    # Polling a gate does not generate another observation.
+                    # Keep the audit rows, counting only distinct measured
+                    # snapshots for this candidate in its current stage.
+                    cleanup_review = review(row)
+                    observation = [row[key] for key in (
+                        "stage_changed_at", "type", "runtime_type", "symbol", "timeframe", "params",
+                    )]
+                    metrics_snapshot["stage_since"] = row["stage_changed_at"]
+                    metrics_snapshot["evidence_id"] = hashlib.sha256(
+                        json.dumps([observation, metrics_snapshot], sort_keys=True, default=str).encode()
+                    ).hexdigest()
                 name = str(row["name"] or "").strip().lower()
                 # Infer strategy type from name
                 for st in ("rsi_momentum", "ema_cross", "keltner", "bollinger", "macd",
@@ -3407,6 +3402,10 @@ def _log_gate_rejection_record(strategy_id: str, gate: str, reason_text: str, co
     except Exception:
         pass
 
+    # The fallback tester writes a lifecycle event as well. Keep the two
+    # counters on the same measured observation even if the prose changes.
+    if isinstance(reason_text, GateRejection):
+        reason_text.evidence_id = metrics_snapshot.get("evidence_id")
     log_gate_rejection(
         strategy_id=strategy_id,
         gate=gate,
@@ -3420,7 +3419,10 @@ def _log_gate_rejection_record(strategy_id: str, gate: str, reason_text: str, co
     log.info("Gate rejection [%s/%s]: %s — %s", gate, reason_code, strategy_id, reason_text)
 
     # Auto-archive/recommend strategies that fail the same gate repeatedly
-    _check_repeated_failure_auto_archive(strategy_id, gate, reason_code, reason_text)
+    if cleanup_review or gate == "paper":
+        _check_repeated_failure_auto_archive(
+            strategy_id, gate, reason_code, reason_text, cleanup_review=cleanup_review,
+        )
 
 
 _REPEATED_FAILURE_THRESHOLD = 5
@@ -3436,6 +3438,8 @@ _EVIDENCE_ABSENCE_REASON_CODES = RETRYABLE_BLOCK_REASON_CODES | {
     "insufficient_evidence", "invalid_evidence", "invalid_strategy_code", "data_quality_hold",
     "dead_market", "execution_market_conflict", "no_signal", "not_found", "funding_incomplete",
     "operator_approval_required", "operator_promotion_approval_required", "holdout_review",
+    "prior_research_overlap", "prior_research_unverified", "unsupported_market",
+    "workflow_owns_transition", "approval_required", "duplicate_trading_strategy", "timeout_reject",
 }
 _DETHRONE_APPROVAL_TYPE = "strategy_dethrone_recommendation"
 _DETHRONE_MANUAL_STAGES = {"paper", "paper_trading", "live_graduated", "deployed"}
@@ -3571,7 +3575,9 @@ def _check_repeated_failure_auto_archive(
     gate: str,
     reason_code: str,
     reason_text: str,
-):
+    *,
+    cleanup_review: dict | None = None,
+) -> None:
     """Auto-archive non-paper stages; queue dethrone recommendations for paper/live stages."""
     try:
         # Evidence-ABSENCE rejections must never accumulate toward auto-archive:
@@ -3628,11 +3634,27 @@ def _check_repeated_failure_auto_archive(
             # in its current lifecycle stay. Historical failures from a prior
             # archived/recovered cycle should not instantly bury a strategy that
             # an operator intentionally sent back for reevaluation.
+            # Legacy ledgers have no evidence key. Keep them readable but
+            # never mix their unverified polling counts into a new decision.
+            count_expr = "COUNT(*)"
+            if cleanup_review is not None:
+                if current_stage != gate or current_stage not in {"quick_screen", "gauntlet"}:
+                    return
+                count_expr = (
+                    "COUNT(DISTINCT CASE WHEN json_valid(metrics_snapshot) "
+                    "THEN json_extract(metrics_snapshot, '$.evidence_id') END)"
+                )
             count_sql = (
-                "SELECT COUNT(*) as c FROM gate_rejections "
+                f"SELECT {count_expr} AS c FROM gate_rejections "
                 "WHERE strategy_id = ? AND gate = ? AND reason_code = ?"
             )
             count_params: list[object] = [strategy_id, gate, reason_code]
+            if cleanup_review is not None:
+                count_sql += (
+                    " AND CASE WHEN json_valid(metrics_snapshot) "
+                    "THEN COALESCE(json_extract(metrics_snapshot, '$.stage_since'),'') = ? END"
+                )
+                count_params.append(stage_changed_at)
             if reason_code == "gate_reject":
                 # Pre-1.0 rows used this catch-all for missing intervals.
                 # Preserve their original audit records without charging a strike.
@@ -3728,11 +3750,9 @@ def _check_repeated_failure_auto_archive(
         # read-only" comments in brain.transition_stage — so the nested write conn
         # cannot self-deadlock.)
         #
-        # force=True with actor='auto_archive' (in brain._SYSTEM_FORCE_ACTORS): after
-        # 5 genuine ran-and-failed quality rejections the archive must actually happen
-        # rather than park behind ghost protection; the canonical guard still blocks
-        # (auto_archive is neither decay_tracker nor a forced user actor) and the
-        # skill-outcome closure still records (not a _USER_ACTOR).
+        # New gate decisions require both the reviewed snapshot and actual
+        # performance evidence. The explicit legacy ledger reconciliation
+        # path retains its existing terminal cleanup behavior.
         from forven.brain import transition_stage
 
         transition = transition_stage(
@@ -3743,7 +3763,8 @@ def _check_repeated_failure_auto_archive(
                 f"(threshold: {_REPEATED_FAILURE_THRESHOLD})"
             ),
             actor="auto_archive",
-            force=True,
+            force=cleanup_review is None,
+            evidence={"cleanup_review": cleanup_review} if cleanup_review else None,
         )
         if str(transition.get("to") or "").strip().lower() == "archived":
             log.warning(
@@ -4116,12 +4137,7 @@ def _mc_dd_floor_reject(mc_payload: dict, mc_dd_limit: float) -> str | None:
     """
     if not isinstance(mc_payload, dict):
         return None
-    raw = mc_payload.get("max_dd_p95")
-    if raw is None:
-        raw = mc_payload.get("p95_dd")
-    if raw is None:
-        raw = mc_payload.get("drawdown_95th")
-    mc_max_dd = _coerce_optional_float(raw)
+    mc_max_dd = monte_carlo_tail_drawdown(mc_payload)
     if mc_max_dd is not None:
         record_comparison("mc_dd_p95", "Monte Carlo drawdown (95th percentile)", mc_max_dd, "lte", mc_dd_limit, "ratio")
     if mc_max_dd is not None and mc_max_dd > mc_dd_limit:
@@ -4323,6 +4339,11 @@ def measured_live_robustness_rejection(verdict_payloads: dict, config: dict) -> 
 
     mc = verdict_payloads.get("monte_carlo") or verdict_payloads.get("mc")
     if isinstance(mc, dict):
+        limit = min(float(gate.get("mc_max_dd_p95", 0.40)),
+                    float((config.get("safety_floors") or {}).get("mc_max_dd_p95", 0.50)))
+        tail_reason = _mc_dd_floor_reject(mc, limit)
+        if tail_reason:
+            return GateRejection(tail_reason, reason_code="monte_carlo_reject")
         pct = mc.get("percentile_score", mc.get("robustness_pct"))
         mc_min = float(rob.get("monte_carlo_percentile_min", 0.65))
         if pct is not None and float(pct) < mc_min:
@@ -4569,14 +4590,17 @@ def _wfa_consistency_reason(
     # F4(b): the WFA fold-consistency floor fires whenever walk_forward actually
     # ran — narrowing required_tests must NOT disable a ran-but-failed safety
     # check (the membership-gating was a bypass lever).
-    wfa_folds = wfa_payload.get("folds", wfa_payload.get("n_folds", 0))
+    wfa_folds = measurement_count(wfa_payload, "folds", "n_folds")
     # Use pass_rate (numeric 0-1) for fold evaluation, NOT the boolean 'passed'
     # flag which reflects the overall verdict (may fail for non-fold reasons like
     # negative IS Sharpe average).
-    wfa_pass_rate = wfa_payload.get("pass_rate", 1.0)
-    if isinstance(wfa_pass_rate, bool):
-        wfa_pass_rate = 1.0 if wfa_pass_rate else 0.0
-    wfa_pass_rate = float(wfa_pass_rate)
+    wfa_pass_rate = _coerce_optional_float(wfa_payload.get("pass_rate"))
+    if (wfa_folds is None or isinstance(wfa_payload.get("pass_rate"), bool)
+            or wfa_pass_rate is None or not 0 <= wfa_pass_rate <= 1):
+        return GateRejection(
+            "Walk-forward requires a measured fold count and pass rate. Re-run validation.",
+            reason_code="missing_evidence", validation_steps=("walk_forward",),
+        )
     record_comparison("wfa_folds", "Walk-forward folds", wfa_folds, "gte", wfa_thresholds["min_folds"],
                       criterion="walk_forward")
     if wfa_folds < wfa_thresholds["min_folds"]:
@@ -4600,7 +4624,11 @@ def _wfa_consistency_reason(
 
 def _jitter_reason(jitter_payload: dict, rob_thresholds: dict, floors: dict) -> str | None:
     """Parameter-jitter pass-rate floor: does the edge survive parameter perturbation."""
-    jitter_rate = jitter_payload.get("pass_rate", jitter_payload.get("stable_pct"))
+    # Incomplete required evidence is handled before scoring the battery.
+    # An incomplete optional probe has no measured merit decision.
+    if jitter_payload.get("error") or jitter_payload.get("non_required_failure") or jitter_payload.get("not_applicable"):
+        return None
+    jitter_rate = jitter_retention_rate(jitter_payload)
     jitter_min = max(float(rob_thresholds.get("param_jitter_pass_rate_min", 0.60)), floors["param_jitter_pass_rate_min"])  # F2 floor
     record_comparison("jitter_pass_rate", "Parameter jitter pass rate", jitter_rate, "gte", jitter_min, "ratio",
                       criterion="param_jitter")
@@ -4764,7 +4792,7 @@ def strategy_container_coins(strategy_id: str, symbol: str | None = None) -> lis
     if not record:
         return None
     if symbol is None:
-        with get_db() as conn:
+        with kv_read_scope() as conn:
             row = conn.execute("SELECT symbol FROM strategies WHERE id = ?", (strategy_id,)).fetchone()
         symbol = str(row["symbol"] or "") if row else ""
     home = str(symbol or "").strip().upper().replace("-", "/").split("/")[0] or None
@@ -4796,49 +4824,166 @@ def _forward_pnls(strategy_id: str, rows: list) -> list[float]:
     return out
 
 
-def live_forward_pnls(strategy_id: str, since: str | None) -> list[float]:
-    """Closed paper-trade PnL fractions since ``since`` (the paper-stage entry), oldest first.
-
-    Day-pooled for a multi-coin container (``_forward_pnls``).
-    """
+def _observed_forward_rows(strategy_id: str, since: str | None) -> list[sqlite3.Row]:
+    """The full equity-fraction ledger for loss controls, including off-profile exposure."""
     params: list[object] = [strategy_id, strategy_id]
     where_since = ""
     if since:
         where_since = " AND datetime(closed_at) >= datetime(?)"
         params.append(since)
-    with get_db() as conn:
-        rows = conn.execute(
-            "SELECT COALESCE(net_pnl_pct, pnl_pct) AS pnl_pct, closed_at, signal_data FROM trades "
-            # Match the legacy NULL fallback through both strategy indexes.
+    with kv_read_scope() as conn:
+        return conn.execute(
+            "SELECT id, asset, direction, timeframe, opened_at, closed_at, signal_data, "
+            "COALESCE(net_pnl_pct, pnl_pct) AS pnl_pct FROM trades "
+            # Match legacy NULL and empty IDs through both strategy indexes.
             # Keep the planner off the broad status index and preserve the
             # original insertion order for trades closing in the same second.
-            "WHERE (strategy_id = ? OR (strategy_id IS NULL AND strategy = ?)) "
+            "WHERE (strategy_id = ? OR (NULLIF(strategy_id, '') IS NULL AND strategy = ?)) "
             "AND +status = 'CLOSED' "
-            "AND pnl_pct IS NOT NULL "
             "AND LOWER(COALESCE(execution_type, '')) LIKE 'paper%'"
             + _PARITY_PNL_FILTER
             + where_since
             + " ORDER BY datetime(closed_at), rowid",
             tuple(params),
         ).fetchall()
-    return _forward_pnls(strategy_id, rows)
+
+
+@dataclass(frozen=True)
+class PaperForwardRecord:
+    """Separate verified replay outcomes from the broader record of actual exposure."""
+
+    matched: list[float]
+    observed: list[float]
+    confirmation: sqlite3.Row | None = None
+    error: str | None = None
+    contract: dict | None = None
+    home_coin: str = ""
+    home_rows: tuple[dict, ...] = ()
+    unresolved_trades: bool = False
+
+    def retirement_exposure_current(self, strategy_id: str, since: str | None) -> bool:
+        """A risk estimate can include disputed losses. A merit archive needs settled fills."""
+        if self.unresolved_trades:
+            return False
+        rows = _observed_forward_rows(strategy_id, since)
+        now = datetime.now(timezone.utc)
+        seen: set = set()
+        probation = importlib.import_module("forven.probation")
+        for row in rows:
+            signal = result_object(row["signal_data"]) or {}
+            opened, closed = evidence_timestamp(row["opened_at"]), evidence_timestamp(row["closed_at"])
+            if (not opened or not closed or not opened <= closed <= now
+                    or _coerce_optional_float(row["pnl_pct"]) is None or signal.get("close_incomplete")
+                    or signal.get("funding_complete", True) is not True
+                    or (signal.get("kernel_managed") and not row["timeframe"])
+                    or (signal.get("validation_timeframe") and signal["validation_timeframe"] != row["timeframe"])
+                    or not probation._unique_trade(dict(row), signal, seen)):
+                return False
+        # The backtest artifact read may have overlapped a trade correction.
+        return _forward_pnls(strategy_id, rows) == self.observed
+
+    def retirement_edge(self, strategy_id: str, min_trades: int) -> dict | None:
+        """Measure only a complete home sample, once enough trades justify reading the artifact."""
+        if self.error or not self.contract or not min_trades or len(self.home_rows) < min_trades:
+            return None
+        probation = importlib.import_module("forven.probation")
+        _, coverage, paper = probation._edge_measurements(strategy_id, self.contract, self.home_coin, self.home_rows)
+        if coverage is None or paper["coverage"] is None or paper["trades"] < min_trades:
+            return None
+        return {**paper, "backtest_coverage": coverage}
+
+    def gate_metrics(self) -> dict:
+        """Credit only verified outcomes while retaining losses on the broader ledger."""
+        metrics = compute_live_metrics(self.matched)
+        if self.observed and self.matched != self.observed:
+            full = compute_live_metrics(self.observed)
+            metrics["max_drawdown_pct"] = max(metrics["max_drawdown_pct"], full["max_drawdown_pct"])
+            metrics["total_return_pct"] = min(metrics["total_return_pct"], full["total_return_pct"])
+        return metrics
+
+
+def paper_forward_record(
+    strategy_id: str, since: str | None, *, observed: list[float] | None = None,
+) -> PaperForwardRecord:
+    """Bind the current stay to the same replay as probation, retaining all container legs."""
+    if observed is None:
+        observed = _forward_pnls(strategy_id, _observed_forward_rows(strategy_id, since))
+    if not since:
+        # Historical reports explicitly ask for all paper stays.
+        return PaperForwardRecord(observed, observed)
+    probation = importlib.import_module("forven.probation")
+    with kv_read_scope() as conn:
+        row = probation._strategy_row(strategy_id)
+        if row is None or probation._stage(row) not in {"paper", "paper_trading"}:
+            return PaperForwardRecord(observed, observed)
+        contract, error = probation._binding(row)
+        if error or not contract.get("result_id"):
+            # Old ledgers predate execution snapshots. A broken or stale
+            # promotion must never be treated as an unbound legacy ledger.
+            has_admission = conn.execute(
+                """SELECT 1 FROM strategy_events WHERE strategy_id=?
+                   AND LOWER(TRIM(to_state)) IN ('paper','paper_trading')
+                   AND from_state IS NOT to_state LIMIT 1""", (strategy_id,),
+            ).fetchone()
+            if not has_admission:
+                # Even after a lost event, an explicit replay ID on a fill is
+                # evidence that this book used a bound confirmation.
+                tagged = conn.execute(
+                    """SELECT 1 FROM trades WHERE (strategy_id=:sid OR strategy=:sid)
+                       AND COALESCE(NULLIF(strategy_id,''), strategy)=:sid
+                       AND LOWER(execution_type) LIKE 'paper%'
+                       AND CASE WHEN json_valid(signal_data) THEN
+                           json_extract(signal_data, '$.validation_result_id') IS NOT NULL END LIMIT 1""",
+                    {"sid": strategy_id},
+                ).fetchone()
+                if not tagged:
+                    return PaperForwardRecord(observed, observed)
+            return PaperForwardRecord([], observed, error=error or "Missing promotion backtest ID")
+        if not evidence_timestamp(since) or evidence_timestamp(since) != evidence_timestamp(row["stage_changed_at"]):
+            return PaperForwardRecord([], observed, error="Verify the current paper start time")
+        confirmation = probation._confirmation_reference(strategy_id, contract)
+        if confirmation is None:
+            return PaperForwardRecord([], observed, error="Promotion backtest unavailable")
+        coins = strategy_container_coins(strategy_id) or [contract.get("asset") or multi_coin.coin_key(row["symbol"])]
+        rows = [trade for trade in probation._paper_rows(conn, strategy_id, None)
+                if str(trade["asset"]).upper() in coins]
+    sample = probation._paper_sample(rows, since, contract)
+    if sample["unresolved"] or (sample["rows"] and sample["return_pct"] is None):
+        return PaperForwardRecord(
+            [], observed, confirmation, "Reconcile incomplete or duplicate paper trades", unresolved_trades=True,
+        )
+    matched = _forward_pnls(strategy_id, [
+        {"closed_at": trade["closed_at"], "pnl_pct": trade["net"], "signal_data": trade["signal_data"]}
+        for trade in sample["rows"]
+    ])
+    home = tuple(trade for trade in sample["rows"] if str(trade["asset"]).upper() == coins[0])
+    return PaperForwardRecord(matched, observed, confirmation, contract=contract, home_coin=coins[0], home_rows=home)
+
+
+def live_forward_pnls(strategy_id: str, since: str | None) -> list[float]:
+    """Verified, day-pooled net returns for this paper stay, or all stays when since is None."""
+    return paper_forward_record(strategy_id, since).matched
 
 
 def live_pool_size(lookback_days: int, *, now: datetime | None = None) -> int:
     """Distinct strategies in paper at any point in the last ``lookback_days`` (the pool correction's K)."""
-    cutoff = ((now or datetime.now(timezone.utc)) - timedelta(days=int(lookback_days))).isoformat()
+    end = now or datetime.now(timezone.utc)
+    cutoff = (end - timedelta(days=int(lookback_days))).isoformat()
     ids: set[str] = set()
-    with get_db() as conn:
+    with kv_read_scope() as conn:
         for row in conn.execute(
             "SELECT id FROM strategies WHERE LOWER(TRIM(COALESCE(stage, ''))) IN ('paper', 'paper_trading')"
         ).fetchall():
             ids.add(str(row["id"]))
         try:
+            # A strategy can enter before the cutoff and leave during the
+            # window. Counting only entries would drop those retired trials.
             rows = conn.execute(
                 "SELECT DISTINCT strategy_id FROM strategy_events "
-                "WHERE LOWER(TRIM(COALESCE(to_state, ''))) IN ('paper', 'paper_trading') "
-                "AND datetime(created_at) >= datetime(?)",
-                (cutoff,),
+                "WHERE (LOWER(TRIM(from_state)) IN ('paper', 'paper_trading') "
+                "OR LOWER(TRIM(to_state)) IN ('paper', 'paper_trading')) "
+                "AND julianday(created_at) BETWEEN julianday(?) AND julianday(?)",
+                (cutoff, end.isoformat()),
             ).fetchall()
         except Exception:  # noqa: BLE001 — an install without the events table counts current paper only
             rows = []
@@ -4850,7 +4995,7 @@ def evaluate_live_evidence(
     strategy_id: str,
     config: dict | None = None,
     *,
-    forward: list[float] | None = None,
+    forward: list[float] | PaperForwardRecord | None = None,
     pool_size: int | None = None,
 ) -> dict:
     """The sequential evidence test (forven.live_evidence) for one paper strategy, read-only.
@@ -4861,22 +5006,35 @@ def evaluate_live_evidence(
     if config is None:
         config = load_pipeline_config()
     knobs = live_evidence.settings(config)
-    with get_db() as conn:
+    with kv_read_scope() as conn:
         row = conn.execute(
             "SELECT stage, stage_changed_at FROM strategies WHERE id = ?", (strategy_id,)
         ).fetchone()
     if row is None:
         return {"state": live_evidence.STATE_COLLECTING, "reason": "strategy not found", "strategy_id": strategy_id}
     since = str(row["stage_changed_at"] or "").strip() or None
-    if forward is None:
-        forward = live_forward_pnls(strategy_id, since)
+    if not since and normalize_stage(row["stage"]) == "paper":
+        return {"state": live_evidence.STATE_COLLECTING, "reason": "Verify the paper start time", "strategy_id": strategy_id}
+    record = forward if isinstance(forward, PaperForwardRecord) else paper_forward_record(
+        strategy_id, since, observed=forward,
+    )
+    forward = record.matched
+    if record.error:
+        return {"state": live_evidence.STATE_COLLECTING, "reason": record.error,
+                "strategy_id": strategy_id, "forward_trades": len(forward)}
     try:
-        from forven.gauntlet.deflated_sharpe import load_backtest_trade_returns
+        from forven.gauntlet.deflated_sharpe import load_backtest_trade_returns, trade_returns_for_row
 
-        backtest, backtest_info = load_backtest_trade_returns(strategy_id, config)
-    except Exception as exc:  # noqa: BLE001 — forward-only is the documented fallback
+        if record.confirmation is not None:
+            backtest, backtest_info = trade_returns_for_row(record.confirmation, config)
+        else:
+            backtest, backtest_info = load_backtest_trade_returns(strategy_id, config)
+    except Exception as exc:  # noqa: BLE001 — forward-only fallback applies to legacy ledgers
         log.warning("Backtest trade returns unavailable for %s: %s", strategy_id, exc)
         backtest, backtest_info = [], {"reason": "error"}
+    if record.confirmation is not None and not backtest:
+        return {"state": live_evidence.STATE_COLLECTING, "reason": "Promotion backtest trades unavailable",
+                "strategy_id": strategy_id, "forward_trades": len(forward), "backtest_source": backtest_info}
     if pool_size is None:
         pool_size = live_pool_size(knobs["live_pool_lookback_days"])
     result = live_evidence.sequential_evidence(
@@ -5049,9 +5207,10 @@ def _live_dsr_reason(
             comparison["unavailable_reason"] = str(info.get("reason") or "invalid_measurement") if isinstance(info, dict) else "unavailable"
     if value is None:
         why = str(info.get("reason") or "invalid_measurement") if isinstance(info, dict) else "unavailable"
-        action = ("wait for more closed paper trades with varying returns"
-                  if why == "insufficient_forward_returns"
-                  else "verify the backtest trade history and re-run the backtest if needed")
+        action = {
+            "insufficient_forward_returns": "wait for more closed paper trades with varying returns",
+            "invalid_execution_profile_trials": "review the execution profile comparison count on the confirmed backtest",
+        }.get(why, "verify the backtest trade history and re-run the backtest if needed")
         return GateRejection(
             f"DSR BLOCK: deflated-Sharpe on backtest plus forward trades could not be computed ({why}) — {action}",
             reason_code="dsr_unavailable",
@@ -5257,7 +5416,7 @@ def _evaluate_gauntlet_gate(strategy_id: str, config: dict, *, dry_run: bool = F
     # 60% tail drawdown is a real risk signal regardless of operator config. The soft
     # percentile *calibration band* below stays gated behind required_tests.
     if mc_payload:
-        mc_trades = mc_payload.get("n_trades", mc_payload.get("trade_count", mc_payload.get("total_trades")))
+        mc_trades = measurement_count(mc_payload, "n_trades", "trade_count", "total_trades")
         mc_min_trades = max(
             int(gate.get("min_trades", DEFAULT_PIPELINE_CONFIG["gauntlet"]["min_trades"]) or 1)
             if strict_door
@@ -5265,16 +5424,22 @@ def _evaluate_gauntlet_gate(strategy_id: str, config: dict, *, dry_run: bool = F
             floors["min_trades"],
         )  # F2 floor
         if mc_trades is not None:
-            record_comparison("mc_trades", "Monte Carlo baseline", int(float(mc_trades or 0)),
-                              "gte", mc_min_trades, "trades")
-        if mc_trades is not None and int(float(mc_trades or 0)) < mc_min_trades:
-            return False, (
-                f"S00552 REJECT: Monte Carlo baseline has {int(float(mc_trades or 0))} trades, "
-                f"requires minimum {mc_min_trades}"
+            record_comparison("mc_trades", "Monte Carlo baseline", mc_trades, "gte", mc_min_trades, "trades")
+        if mc_trades is not None and mc_trades < mc_min_trades:
+            return False, GateRejection(
+                f"S00552 REJECT: Monte Carlo baseline has {mc_trades} trades, requires minimum {mc_min_trades}",
+                reason_code="insufficient_trades",
             )
         mc_dd_reject = _mc_dd_floor_reject(mc_payload, mc_dd_limit)
         if mc_dd_reject:
-            return False, mc_dd_reject
+            return False, GateRejection(mc_dd_reject, reason_code="monte_carlo_reject")
+        if not mc_payload.get("non_required_failure") and (
+            mc_trades is None or monte_carlo_tail_drawdown(mc_payload) is None
+        ):
+            return False, GateRejection(
+                "Monte Carlo needs a measured baseline trade count and 95th-percentile drawdown.",
+                reason_code="missing_evidence", validation_steps=("monte_carlo",),
+            )
 
     incomplete = _battery_evidence_reason(verdict_payloads, required_tests)
     if incomplete:
@@ -5380,6 +5545,11 @@ def _evaluate_gauntlet_gate(strategy_id: str, config: dict, *, dry_run: bool = F
             # artifact re-runs and the DSR becomes computable), so it is
             # counter-exempt and must never drive the 5-strike auto-archive.
             _dsr_why = str((dsr_info or {}).get("reason") or "unknown") if isinstance(dsr_info, dict) else "unavailable"
+            if _dsr_why == "invalid_execution_profile_trials":
+                return False, GateRejection(
+                    "DSR BLOCK: review the execution profile comparison count on the confirmed backtest.",
+                    reason_code="dsr_unavailable",
+                )
             return False, GateRejection(
                 "DSR BLOCK: deflated-Sharpe could not be computed "
                 f"({_dsr_why}) and the DSR gate is enabled — re-run the backtest so "
@@ -5396,11 +5566,19 @@ def _evaluate_gauntlet_gate(strategy_id: str, config: dict, *, dry_run: bool = F
             # configured default trial count, not a measured optimizer breadth.
             base_is_default = str(dsr_info.get("trials_source") or "").startswith("default")
             base_label = "default" if base_is_default else "optimizer"
-            if swarm_n > 0:
+            discarded = max(0, int(dsr_info.get("discovery_trials") or 0) - 1)
+            previews = int(dsr_info.get("preview_trials") or 0)
+            profiles = int(dsr_info.get("execution_profile_trials") or 0)
+            if swarm_n > 0 or discarded or previews or profiles:
+                multiplier = f" x {swarm_n + 1} swarm attempts in this idea-cluster" if swarm_n else ""
+                research = f" + {discarded} discarded discovery comparisons" if discarded else ""
+                if previews:
+                    research += f" + {previews} prior preview trial{'s' if previews != 1 else ''}"
+                if profiles:
+                    research += f" + {profiles} alternative execution profile{'s' if profiles != 1 else ''}"
                 trials_note = (
                     f"~{dsr_info.get('n_trials')} effective trials "
-                    f"({runs_note}{dsr_info.get('n_trials_base')} {base_label} x "
-                    f"{swarm_n + 1} swarm attempts in this idea-cluster)"
+                    f"({runs_note}{dsr_info.get('n_trials_base')} {base_label}{multiplier}{research})"
                 )
             else:
                 trials_note = f"{runs_note}{dsr_info.get('n_trials')} trials"
@@ -5586,25 +5764,11 @@ def _evaluate_paper_gate(strategy_id: str, config: dict, *, dry_run: bool = Fals
             reason_code="insufficient_paper_evidence",
         )
 
-    params: list[object] = [strategy_id, stage_since]
-    where_since = " AND datetime(closed_at) >= datetime(?)"
-
-    with get_db() as conn:
-        trade_rows = conn.execute(
-            "SELECT COALESCE(net_pnl_pct, pnl_pct) AS pnl_pct, closed_at, signal_data FROM trades "
-            "WHERE COALESCE(strategy_id, strategy) = ? "
-            "AND status = 'CLOSED' "
-            "AND pnl_pct IS NOT NULL "
-            "AND LOWER(COALESCE(execution_type, '')) LIKE 'paper%'"
-            + _PARITY_PNL_FILTER
-            + where_since
-            + " ORDER BY datetime(closed_at)",
-            tuple(params),
-        ).fetchall()
-
-    # A multi-coin container's record is pooled per day (strategy_container_coins).
-    pnls = _forward_pnls(strategy_id, trade_rows)
-    live = compute_live_metrics(pnls)
+    record = paper_forward_record(strategy_id, stage_since)
+    if record.error:
+        return False, GateRejection(record.error, reason_code="insufficient_paper_evidence")
+    pnls = record.matched
+    live = record.gate_metrics()
     total_trades = int(live.get("total_trades", 0))
     total_return = float(live.get("total_return_pct", 0.0))
     max_dd = float(live.get("max_drawdown_pct", 0.0))
@@ -5626,7 +5790,8 @@ def _evaluate_paper_gate(strategy_id: str, config: dict, *, dry_run: bool = Fals
 
     # === S00152: Load and validate backtest metrics for overfitting guardrails ===
     # Only evaluate these once the strategy has accumulated sufficient forward paper evidence.
-    metrics = _load_metrics_blob(row)
+    metrics = (confirmation_metrics(record.confirmation) if record.confirmation is not None
+               else _load_metrics_blob(row)) or {}
 
     # S00152: OOS>>IS Flag - Block if OOS Sharpe far exceeds IS Sharpe (overfit/
     # lucky OOS window). M-14 (2026-06-09 audit): real metrics nest Sharpe under
@@ -5657,13 +5822,14 @@ def _evaluate_paper_gate(strategy_id: str, config: dict, *, dry_run: bool = Fals
         gate.get("pf_position_reduction_threshold", _pt_defaults["pf_position_reduction_threshold"]),
         _pt_defaults["pf_position_reduction_threshold"],
     )
-    profit_factor = float(metrics.get("profit_factor", 0.0) or 0.0)
+    # A measured OOS zero is a losing result. A missing measurement needs
+    # evidence, and only an unsplit legacy run may use its headline alone.
     oos_section = _metrics_section(metrics, "out_of_sample", "oos")
-    oos_profit_factor = _coerce_float(
-        metrics.get("oos_profit_factor", oos_section.get("profit_factor", profit_factor))
-    )
-    # Use OOS profit factor if available, otherwise use general PF
-    eval_pf = oos_profit_factor if oos_profit_factor > 0 else profit_factor
+    if "oos_profit_factor" in metrics:
+        oos_section = {**oos_section, "profit_factor": metrics["oos_profit_factor"]}
+    eval_pf = resolve_profit_factor(oos_section or metrics)
+    if eval_pf is None:
+        return False, GateRejection("Backtest Profit Factor not measured", reason_code="missing_evidence")
 
     pf_position_reduction = False
     if eval_pf < min_pf_live:
@@ -5728,11 +5894,14 @@ def _evaluate_paper_gate(strategy_id: str, config: dict, *, dry_run: bool = Fals
         moved_reason = _paper_door_checks_at_live(strategy_id, row, metrics, config)
         if moved_reason:
             return False, moved_reason
-        dsr_reason = _live_dsr_reason(strategy_id, pnls, config)
+        dsr_reason = _live_dsr_reason(
+            strategy_id, pnls, config,
+            confirmation_result_id=record.confirmation["result_id"] if record.confirmation is not None else None,
+        )
         if dsr_reason:
             return False, dsr_reason
     if sequential:
-        evidence = evaluate_live_evidence(strategy_id, config, forward=pnls)
+        evidence = evaluate_live_evidence(strategy_id, config, forward=record)
         state = evidence.get("state")
         if state == live_evidence.STATE_FAIL:
             return False, GateRejection(

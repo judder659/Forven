@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor } from '@testing-library/svelte';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { tick } from 'svelte';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PipelineExplainStrategy } from '$lib/api/lifecycle';
@@ -6,7 +6,8 @@ import StrategyPeek from '$lib/components/forge/StrategyPeek.svelte';
 import GauntletStatusCard from '$lib/components/robustness/GauntletStatusCard.svelte';
 import { parseManagerRow } from '$lib/utils/strategy';
 
-const api = vi.hoisted(() => ({ status: vi.fn(), approvals: vi.fn() }));
+const api = vi.hoisted(() => ({ status: vi.fn(), approvals: vi.fn(), retry: vi.fn() }));
+vi.mock('$lib/api/gauntlet', () => ({ retryGauntletStep: api.retry }));
 vi.mock('$lib/api/lifecycle', () => ({ getGauntletStatus: api.status }));
 vi.mock('$lib/api/forven', () => ({ getApprovals: api.approvals }));
 
@@ -23,9 +24,107 @@ const card = () => render(GauntletStatusCard, { props: { strategyId: 'S1', stage
 describe('Gauntlet status evidence and approvals', () => {
 	beforeEach(() => {
 		api.status.mockReset();
+		api.retry.mockReset();
 		api.approvals.mockReset().mockResolvedValue([]);
 	});
 	afterEach(cleanup);
+
+	it('only retries an ended review on an explicit click and checks for the new approval', async () => {
+		api.status.mockResolvedValueOnce({
+			...report, ready_for_paper: true, promotion_reason: 'Paper approval #27 was denied.',
+			paper_review_retry: { step_id: 'gate-4', approval_id: 27, decision: 'denied', confirmation_id: 'C1' }
+		}).mockResolvedValue({ ...report, pending_paper_approval_id: 28 });
+		api.retry.mockResolvedValue({ ok: true });
+		card();
+		const request = await screen.findByRole('button', { name: 'Request new paper review' });
+		expect(api.retry).not.toHaveBeenCalled();
+		expect(screen.queryByRole('button', { name: 'Promote' })).toBeNull();
+		await fireEvent.click(request);
+		expect(api.retry).toHaveBeenCalledExactlyOnceWith('gate-4');
+		expect((await screen.findByTestId('gauntlet-approval-pending')).textContent).toContain('#28');
+	});
+
+	it('leaves a rejected review retry visibly blocked', async () => {
+		api.status.mockResolvedValue({
+			...report, stage: 'gauntlet', promotion_reason: 'Paper approval #27 expired.',
+			paper_review_retry: { step_id: 'gate-4', approval_id: 27, decision: 'expired', confirmation_id: 'C1' }
+		});
+		api.retry.mockResolvedValue({ ok: false });
+		card();
+		await fireEvent.click(await screen.findByRole('button', { name: 'Request new paper review' }));
+		expect(await screen.findByText(/gate could not be queued/)).toBeTruthy();
+		expect(screen.queryByRole('button', { name: 'Promote' })).toBeNull();
+	});
+
+	it.each([
+		['restart_screen', 'Restart with fresh history'],
+		['retry_gate', 'Recheck paper gate'],
+	])('only retries the specific operator hold on request for %s', async (action, label) => {
+		api.status.mockResolvedValueOnce({
+			...report, workflow_status: 'blocked_operator',
+			operator_recovery: { step_id: 'gate-9', action, updated_at: '2026-12-17T00:01:00+00:00', message: 'Wait for fresh dates.' }
+		}).mockResolvedValue(report);
+		api.retry.mockResolvedValue({ ok: true });
+		card();
+		const request = await screen.findByRole('button', { name: label });
+		expect(api.retry).not.toHaveBeenCalled();
+		await fireEvent.click(request);
+		expect(api.retry).toHaveBeenCalledExactlyOnceWith('gate-9', '2026-12-17T00:01:00+00:00');
+		await waitFor(() => expect(screen.queryByTestId('gauntlet-recovery')).toBeNull());
+	});
+
+	it('explains removed results without offering an early retry', async () => {
+		api.status.mockResolvedValue({
+			...report, workflow_status: 'blocked_operator',
+			operator_recovery: { step_id: 'gate-9', action: null, message: 'Restore the removed validation.' }
+		});
+		card();
+		expect((await screen.findByTestId('gauntlet-recovery')).textContent).toContain('Restore the removed validation.');
+		expect(screen.queryByRole('button', { name: /Recheck paper gate|Restart with fresh history/i })).toBeNull();
+		expect(api.retry).not.toHaveBeenCalled();
+	});
+
+	it('shows how the discarded discovery comparisons affect confidence', async () => {
+		api.status.mockResolvedValue({
+			...report, deflated_sharpe: {
+				dsr: 0.59, n_trials: 43, n_trials_base: 13, swarm_cluster_attempts: 1, discovery_trials: 18
+			}
+		});
+		card();
+		const score = await screen.findByTestId('gauntlet-dsr');
+		expect(score.textContent).toContain('43 trials · 13 opt × 2 swarm + 17 discovery');
+		expect(score.title).toContain('initial screen compared 18');
+	});
+
+	it.each([
+		[0, 0, 1, 14, '13 opt + 1 preview trial'],
+		[18, 1, 3, 46, '13 opt × 2 swarm + 17 discovery + 3 preview trials']
+	] as const)('accounts for prior preview trials with %s screen comparisons', async (discovery, swarm, previews, total, breakdown) => {
+		api.status.mockResolvedValue({
+			...report, deflated_sharpe: {
+				dsr: 0.52, n_trials: total, n_trials_base: 13, swarm_cluster_attempts: swarm,
+				discovery_trials: discovery, preview_trials: previews
+			}
+		});
+		card();
+		const score = await screen.findByTestId('gauntlet-dsr');
+		expect(score.textContent).toContain(`${total} trials · ${breakdown}`);
+		expect(score.title).toContain('Exact repeats count once');
+		expect(score.title).toContain('correlated results');
+	});
+
+	it('counts execution profiles once beyond the default', async () => {
+		api.status.mockResolvedValue({
+			...report, deflated_sharpe: {
+				dsr: 0.51, n_trials: 44, n_trials_base: 13, swarm_cluster_attempts: 1,
+				preview_trials: 2, execution_profile_trials: 16
+			}
+		});
+		card();
+		const score = await screen.findByTestId('gauntlet-dsr');
+		expect(score.textContent).toContain('44 trials · 13 opt × 2 swarm + 2 preview trials + 16 profiles');
+		expect(score.title).toContain('reference profile is already included');
+	});
 
 	it('keeps the margin-weighted number neutral when the required set is incomplete', async () => {
 		api.status.mockResolvedValue(report);

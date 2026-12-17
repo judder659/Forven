@@ -308,7 +308,7 @@ def _tool_create_strategy(params: dict) -> str:
 
     agent_id = str(_current_agent_id_var.get() or "").strip()
     task_display_id = str(_current_task_display_id_var.get() or "").strip()
-    registration_error = validate_agent_registration(agent_id, task_display_id)
+    registration_error = validate_agent_registration(agent_id, task_display_id, symbol=params.get("symbol") or "")
     if registration_error:
         return f"Error creating strategy: {registration_error}"
     from forven.creation_markets import non_market_reason

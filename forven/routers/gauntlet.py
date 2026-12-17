@@ -77,11 +77,11 @@ def resume_gauntlet_workflow(workflow_id: str, max_steps: int = 1):
 
 
 @router.post("/api/gauntlet/steps/{step_id}/retry")
-def retry_gauntlet_step(step_id: str):
+def retry_gauntlet_step(step_id: str, expected_updated_at: str | None = None) -> dict:
     from forven.gauntlet import engine
 
     try:
-        return {"ok": True, "step": engine.retry_step(step_id, actor="api")}
+        return {"ok": True, "step": engine.retry_step(step_id, actor="api", expected_updated_at=expected_updated_at)}
     except ValueError as exc:
         raise _http_for_value_error(exc) from exc
 

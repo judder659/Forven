@@ -35,6 +35,8 @@ first-party import cycle (tests/test_finish_db_layering.py).
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import math
 import sqlite3
@@ -286,9 +288,15 @@ def strategy_row(conn, strategy_id: str):
     ).fetchone()
 
 
-def paper_rows(conn) -> list:
+_PAPER_FIELDS = (
+    "id", "name", "type", "runtime_type", "params", "metrics", "symbol", "timeframe", "stage",
+    "stage_changed_at", "created_at", "status", "owner", "status_reason", "source_ref", "pinned_backtest_id",
+)
+
+
+def paper_rows(conn: sqlite3.Connection) -> list[sqlite3.Row]:
     return conn.execute(
-        "SELECT id, name, type, runtime_type, params, metrics, symbol, stage, stage_changed_at, created_at "
+        f"SELECT {', '.join(_PAPER_FIELDS)} "
         "FROM strategies WHERE LOWER(TRIM(COALESCE(stage, ''))) IN ('paper', 'paper_trading')"
     ).fetchall()
 
@@ -572,12 +580,125 @@ def expected_trade_gap_days(trades: float | None, span_days: float | None) -> fl
     return float(span_days) / float(trades)
 
 
+_LEDGER_OWNER = "(strategy_id = ? OR (strategy = ? AND COALESCE(strategy_id, '') = ''))"
+
+
+def retirement_settings(conn: sqlite3.Connection) -> tuple[dict, str]:
+    """Read the persisted rules and their version together, without repairing KV inside a writer."""
+    pipeline, holdout = conn.execute(
+        """SELECT (SELECT value FROM kv WHERE key='forven:pipeline_thresholds'),
+                  (SELECT CASE WHEN json_valid(value)
+                               THEN json_extract(value, '$.research_settings.research_holdout') ELSE value END
+                   FROM kv WHERE key='forven:settings')"""
+    ).fetchone()
+    return json.loads(pipeline or "{}"), hashlib.sha256(repr((pipeline, holdout)).encode()).hexdigest()
+
+
+def retirement_version(conn: sqlite3.Connection, row: sqlite3.Row, rules: str) -> str | None:
+    """Bind the paper stay and its ledger before reading any performance evidence.
+
+    Repeat under the lifecycle writer. Read only this strategy's indexed
+    rows, including opens from earlier stays. No artifact I/O or gate reruns.
+    """
+    from forven.multi_coin import kv_key
+    from forven.probation_rules import IN_PROBATION
+
+    sid = row["id"]
+    if (str(row["stage"]).strip().lower() not in _PAPER_STAGES
+            or str(row["owner"]).strip().lower() == "system"):
+        return None
+    probation = conn.execute("SELECT state FROM strategy_probation WHERE strategy_id=?", (sid,)).fetchone()
+    if probation and probation["state"] in IN_PROBATION:
+        return None
+    digest = hashlib.sha256(rules.encode())
+    digest.update(repr(tuple(row[key] for key in _PAPER_FIELDS)).encode())
+    # An operator can create and decide a request during the same sweep.
+    for approval in conn.execute(
+        """SELECT id, approval_type, requested_status, status, owner, updated_at, decided_at
+           FROM approvals WHERE target_type='strategy' AND target_id=? ORDER BY id""", (sid,),
+    ):
+        if approval["status"] in {"pending_approval", "pending", "running"}:
+            return None
+        digest.update(repr(tuple(approval)).encode())
+    # A same-second re-entry can have identical fields but a different
+    # admission. Also cover an in-place correction or a paper-only replay.
+    for event in conn.execute(
+        """SELECT id, from_state, to_state, actor, details_json FROM strategy_events
+           WHERE id IN (
+              (SELECT MAX(id) FROM strategy_events WHERE strategy_id=? AND from_state IS NOT to_state),
+              (SELECT MAX(id) FROM strategy_events WHERE strategy_id=? AND actor='paper_engine_revalidation')
+           ) ORDER BY id""", (sid, sid),
+    ):
+        digest.update(repr(tuple(event)).encode())
+        if event["to_state"] == "paper" and event["from_state"] in {"live_graduated", "deployed", "live"}:
+            # Demotions can inherit an earlier operator-accepted baseline.
+            from forven.strategies.execution_contract import accepted_execution
+
+            digest.update(repr(accepted_execution(conn, sid, include_paper_recheck=True)).encode())
+    coins = conn.execute("SELECT value FROM kv WHERE key=?", (kv_key(sid),)).fetchone()
+    digest.update(repr(coins[0] if coins else None).encode())
+    since = row["stage_changed_at"] or row["created_at"]
+    for trade in conn.execute(
+        f"""SELECT rowid, * FROM trades WHERE {_LEDGER_OWNER}
+            AND LOWER(execution_type) LIKE 'paper%'
+            AND (UPPER(status)='OPEN' OR datetime(?) IS NULL OR datetime(closed_at) IS NULL
+                 OR datetime(closed_at)>=datetime(?) OR datetime(opened_at)>=datetime(?))
+            ORDER BY rowid""", (sid, sid, since, since, since),
+    ):
+        digest.update(repr(tuple(trade)).encode())
+    return digest.hexdigest()
+
+
+def retirement_holdout_version(conn: sqlite3.Connection, strategy_id: str) -> str:
+    """Only an unchanged recorded failure may retire the book for a held-back test."""
+    digest = hashlib.sha256()
+    for result in conn.execute(
+        """SELECT b.result_id, b.metrics_json, b.config_json, b.symbol, b.timeframe, b.created_at, b.deleted_at,
+                  EXISTS (SELECT 1 FROM backtest_result_trash t WHERE t.result_id=b.result_id)
+           FROM backtest_results b WHERE b.strategy_id=? AND +b.result_type='holdout' ORDER BY b.rowid""",
+        (strategy_id,),
+    ):
+        digest.update(repr(tuple(result)).encode())
+    return digest.hexdigest()
+
+
+def retirement_reference(conn: sqlite3.Connection, strategy_id: str, *, result_id: str | None = None,
+                         measured: sqlite3.Row | None = None) -> str:
+    """Bind the actual reference. Only legacy sequential checks use the latest visible report."""
+    from forven.transition_evidence import VISIBLE_BASELINE_SQL
+
+    if measured is None:
+        measured = conn.execute(
+            f"""SELECT result_id, metrics_json, config_json, symbol, timeframe, start_date, end_date, created_at
+                FROM backtest_results br WHERE br.strategy_id=? AND (? IS NULL OR br.result_id=?)
+                  AND {VISIBLE_BASELINE_SQL}
+                ORDER BY julianday(br.created_at) DESC, br.created_at DESC, br.rowid DESC LIMIT 1""",
+            (strategy_id, result_id, result_id),
+        ).fetchone()
+    keys = ("result_id", "metrics_json", "config_json", "symbol", "timeframe", "start_date", "end_date", "created_at")
+    values = tuple(measured[key] for key in keys) if measured else None
+    return hashlib.sha256(repr(values).encode()).hexdigest()
+
+
+def retirement_current(conn: sqlite3.Connection, row: sqlite3.Row, evidence: dict) -> bool:
+    """Verify only the inputs used by the selected retirement rule, under the lifecycle lock."""
+    review = evidence["retirement_review"]
+    _, rules = retirement_settings(conn)
+    if not review.get("version") or review["version"] != retirement_version(conn, row, rules):
+        return False
+    if evidence.get("reason_code") == "paper_retired:holdout_fail":
+        return review.get("holdout") == retirement_holdout_version(conn, row["id"])
+    if "reference" in review:
+        return review["reference"] == retirement_reference(conn, row["id"], result_id=review.get("result_id"))
+    return True
+
+
 def trade_activity(conn: sqlite3.Connection, strategy_id: str, since: str | None) -> tuple[bool, str | None]:
     """Retain every open position, but measure activity on real paper evidence."""
     from forven.transition_evidence import PAPER_FORWARD_SQL
 
-    # Paper retirement checks every strategy. Match COALESCE's NULL-only
-    # fallback via both existing indexes instead of scanning all trades each time.
+    # Retain open positions even when they predate the current paper stint or
+    # use the legacy empty-ID fallback. Only closed activity is windowed.
     params: list[object] = [strategy_id, strategy_id]
     where_since = ""
     if since:
@@ -586,9 +707,9 @@ def trade_activity(conn: sqlite3.Connection, strategy_id: str, since: str | None
     row = conn.execute(
         "SELECT SUM(CASE WHEN UPPER(COALESCE(status, '')) = 'OPEN' THEN 1 ELSE 0 END) AS open_count, "
         "MAX(COALESCE(closed_at, opened_at, created_at)) AS last_at FROM trades "
-        "WHERE (strategy_id = ? OR (strategy_id IS NULL AND strategy = ?)) "
+        f"WHERE {_LEDGER_OWNER} "
         "AND LOWER(COALESCE(execution_type, '')) LIKE 'paper%' "
-        f"AND (UPPER(status)='OPEN' OR {PAPER_FORWARD_SQL})" + where_since,
+        f"AND (UPPER(status)='OPEN' OR ({PAPER_FORWARD_SQL}{where_since}))",
         tuple(params),
     ).fetchone()
     if row is None:

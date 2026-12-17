@@ -490,7 +490,7 @@ def test_the_sweep_retires_a_losing_paper_strategy_and_leaves_live_alone(forven_
 
     retired: list[tuple] = []
     monkeypatch.setattr(
-        evolution, "_retire_paper_strategy", lambda sid, code, detail: retired.append((sid, code)) or "archived"
+        evolution, "_retire_paper_strategy", lambda sid, code, detail, **kw: retired.append((sid, code)) or "archived"
     )
     out = evolution.paper_retire_sweep(cfg)
     assert [entry["strategy_id"] for entry in out] == ["LOSER"]
@@ -514,7 +514,7 @@ def test_the_sweep_retires_a_failed_held_back_test(forven_db, monkeypatch):
     monkeypatch.setattr("forven.robustness.engine.holdout_state", lambda sid, settings=None: states[sid])
     retired: list[tuple] = []
     monkeypatch.setattr(
-        evolution, "_retire_paper_strategy", lambda sid, code, detail: retired.append((sid, code, detail)) or "archived"
+        evolution, "_retire_paper_strategy", lambda sid, code, detail, **kw: retired.append((sid, code, detail)) or "archived"
     )
     evolution.paper_retire_sweep(cfg)
     assert retired == [("FAILED", "holdout_fail", "held-back test failed: lost money on the held-back period (-4.2%)")]
@@ -524,36 +524,62 @@ def test_the_sweep_retires_a_failed_held_back_test(forven_db, monkeypatch):
     assert retired == []
 
 
-def test_the_sweep_retires_an_edge_too_thin_in_backtest_and_paper(forven_db, monkeypatch):
+def test_the_sweep_retires_an_edge_too_thin_in_backtest_and_paper(forven_db: object, monkeypatch: pytest.MonkeyPatch) -> None:
     cfg = _config(paper_pool={"retire_on_sequential_fail": False, "retire_on_holdout_fail": False})
     with get_db() as conn:
         _insert_paper_strategy(conn, "THIN", days=20)
-    monkeypatch.setattr("forven.policy._backtest_pace", lambda metrics: (6.0, 0.0001))  # 1.08x
-    monkeypatch.setattr("forven.policy.strategy_container_coins", lambda sid, symbol=None: ["ETH"])
-    paper = {"trades": 19, "coverage": 1.2, "coin": "ETH"}
-    monkeypatch.setattr("forven.probation._paper_cost_coverage", lambda sid, since, coin, cost: dict(paper))
-    retired: list[tuple] = []
-    monkeypatch.setattr(
-        evolution, "_retire_paper_strategy", lambda sid, code, detail: retired.append((sid, code)) or "archived"
-    )
-    evolution.paper_retire_sweep(cfg)
-    assert retired == []  # 19 of 20 trades: not yet
+        _insert_forward_trades(conn, "THIN", [0.0001] * 20)
+        conn.execute(
+            "INSERT INTO backtest_results(result_id, strategy_id, result_type, metrics_json, config_json) "
+            "VALUES ('accepted', 'THIN', 'backtest', ?, '{}')",
+            (json.dumps({"total_trades": 50, "avg_trade_pct": 0.0001}),),
+        )
+        conn.execute(
+            "UPDATE trades SET asset='ETH', timeframe='1h', entry_price=100, exit_price=100.15, signal_data=?",
+            (json.dumps({"pnl_is_equity_fraction": True, "kernel_managed": True, "validation_result_id": "accepted"}),),
+        )
+        conn.execute("UPDATE trades SET timeframe='4h' WHERE id='t-THIN-19'")
+    monkeypatch.setattr("forven.probation._binding", lambda row: (
+        {"result_id": "accepted", "trade_mode": "both", "timeframe": "1h"}, None,
+    ))
+    monkeypatch.setattr("forven.api_core.get_backtest_result", lambda *a, **kw: {"trades": []})
+    assert evolution.paper_retire_sweep(cfg, dry_run=True) == []  # 19 of 20 match
 
-    paper["trades"] = 20
-    evolution.paper_retire_sweep(cfg)
-    assert retired == [("THIN", "edge_below_costs")]
+    with get_db() as conn:
+        conn.execute("UPDATE trades SET timeframe='1h' WHERE id='t-THIN-19'")
+    [retired] = evolution.paper_retire_sweep(cfg, dry_run=True)
+    assert retired["strategy_id"] == "THIN" and retired["code"] == "edge_below_costs"
 
-    retired.clear()
-    paper["coverage"] = 2.5  # real fills clear the bar: it stays
-    evolution.paper_retire_sweep(cfg)
-    assert retired == []
+    with get_db() as conn:
+        conn.execute("UPDATE trades SET fill_exit_price=100.4")  # actual fills clear the bar
+    assert evolution.paper_retire_sweep(cfg, dry_run=True) == []
+
+
+def test_pool_correction_counts_paper_exits_during_the_window_once(forven_db: object) -> None:
+    now = datetime(2026, 12, 15, tzinfo=timezone.utc)
+    with get_db() as conn:
+        for sid in ("stay", "left", "both", "old", "future", "other"):
+            _insert_paper_strategy(conn, sid)
+        conn.execute("UPDATE strategies SET stage='archived' WHERE id!='stay'")
+        for sid, before, after, age in (
+            ("left", "gauntlet", "paper", 110), ("left", " paper_trading ", "archived", 10),
+            ("both", "gauntlet", "paper", 45), ("both", "paper", "archived", 15),
+            ("old", "paper", "archived", 91), ("future", "paper", "archived", -1),
+            ("other", "gauntlet", "archived", 2),
+        ):
+            conn.execute(
+                "INSERT INTO strategy_events(strategy_id, from_state, to_state, created_at) VALUES (?,?,?,?)",
+                (sid, before, after, (now - timedelta(days=age)).isoformat()),
+            )
+    assert policy.live_pool_size(90, now=now) == 3
 
 
 def test_retirement_archives_with_a_status_reason(forven_db):
     with get_db() as conn:
         _insert_paper_strategy(conn, "LOSER", days=20)
-    result = evolution._retire_paper_strategy("LOSER", "losing", "16 forward trades, mean -0.0100")
-    assert result == "archived"
+        _insert_forward_trades(conn, "LOSER", [-0.01] * 16)
+    [result] = evolution.paper_retire_sweep(_config(paper_pool={"retire_on_sequential_fail": False}))
+    assert result["result"] == "archived"
     with get_db() as conn:
         row = conn.execute("SELECT stage, status_reason FROM strategies WHERE id = 'LOSER'").fetchone()
     assert row["stage"] == "archived"

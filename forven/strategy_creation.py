@@ -1,6 +1,6 @@
 """Strategy creation: an agent writes an idea, then builds strategies from it.
 
-Each scheduler tick queues at most one ``generate_strategies`` task for the
+Each scheduler tick fills free ``generate_strategies`` slots for the
 strategy-developer while today's budget and the in-flight cap allow. The agent
 writes the idea (``create_hypothesis``: what it exploits, why, and what would
 disprove it) and registers strategies linked to it; the pipeline then judges
@@ -11,11 +11,18 @@ Operator-submitted ideas queue the same task type.
 
 from __future__ import annotations
 
+import json
 import logging
+import sqlite3
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from forven.db import get_db
+
+if TYPE_CHECKING:
+    from forven.creation_research import Assignment
+    from forven.discovery import Probe
 
 log = logging.getLogger(__name__)
 
@@ -44,7 +51,7 @@ _IMPLEMENT_STEP = (
     "undeclared it falls back to the idea's timeframe or 1h."
 )
 _PREVIEW_TEXT = (
-    "run_backtest with no bars or dates tests the quick screen's own window and returns a "
+    "run_backtest with no bars or dates uses the available selection window and returns a "
     "quick_screen_preview with the checks it would fail."
 )
 _REGISTER_STEPS = (
@@ -59,12 +66,14 @@ _REGISTER_STEPS = (
 )
 _BUILD_STEPS = (
     _IMPLEMENT_STEP,
-    f"Test before you register. {_PREVIEW_TEXT} Try a few honest variants of the idea (long, "
-    "short or both sides; the assigned coin and one or two other liquid coins with long "
-    "history; a slower setting) and keep the ones that pass. Every strategy is also tested "
-    "later on recent data you cannot see, so prefer a variant that passes on several coins "
-    "with round settings over one tuned to a single result.",
-    *_REGISTER_STEPS,
+    f"Test before you register. {_PREVIEW_TEXT} Use a registered family or a rule_engine prototype. "
+    "A new Python class becomes available to run_backtest only after sandbox registration. "
+    "Commit to one primary rule, its control and any planned variants in the hypothesis before testing. "
+    "Keep the same settings across markets. Report every result including losses and missing evidence.",
+    "Register the primary implementation with register_strategy and the hypothesis_id. "
+    "Correct implementation errors. Do not search for a passing threshold, direction or coin after a failure. "
+    "If the evidence contradicts the idea, say so explicitly. The pipeline independently evaluates it.",
+    _REGISTER_STEPS[-1],
 )
 # Outside claims and operator ideas are tested as stated, so only the market,
 # timeframe and side may vary.
@@ -87,19 +96,14 @@ AUTONOMOUS_TASK_DESCRIPTION = "Write one new trading idea and build a strategy f
         "why that edge exists, and who is on the other side of the trade. Use inputs that exist "
         "with enough history (see the data schema in your context; list_local_datasets shows "
         "what is stored).",
-        "Avoid what has already failed: read the failure patterns and strategy-family outcomes "
-        "in your context, and do not rebuild known dead ends (fast EMA/MACD crosses, ORB/ROC "
-        "breakouts, RSI 30/70 fades on majors, naive taker-flow momentum, volatility risk premium "
-        "trades, prior-day high/low sweeps, calendar/flow effects, standalone funding-rate fades, "
-        "plain Bollinger fades on alts). Slow trend rules (channel breakouts, long moving-average "
-        "trends, volatility-squeeze breakouts on 4h or slower, held for weeks) are allowed when "
-        "your tests show them passing on the coin. Design for an "
-        "edge across the full history and most liquid coins that trades rarely (1h or slower "
-        "bars, a handful of trades a month) with an expected move per trade of at least twice "
-        "the round-trip cost, while still reaching the quick screen's minimum trade count. "
-        "Busy, thin-edge strategies are eaten by costs. Declare parameter_space() as a real "
-        "search grid.",
-        "Write the idea with create_hypothesis, including disproof: the backtest or forward "
+        "Use the assigned research question and prior results to avoid known dead ends. Distinguish "
+        "failed economics from missing data, untested ideas and pending results. A different parameter "
+        "or coin alone does not make a new mechanism. Before seeing a result, specify the signal, "
+        "direction, exit, a comparable case where it should not work and a test on a second market. "
+        "Prefer simple round settings, a small real parameter_space() and enough independent trades "
+        "for the quick screen's minimum trade count. Include round-trip costs and funding.",
+        "Before any preview, call create_hypothesis once with the assigned market in target_assets. "
+        "Keep the returned hypothesis.id for registration. Include disproof: the backtest or forward "
         "result that would show the idea is wrong. An idea that needs a second asset's series, "
         "a second timeframe, or an input with no local feed cannot be built yet; pick another.",
         *_BUILD_STEPS,
@@ -239,6 +243,476 @@ def creation_task_counts() -> dict[str, int]:
     return {"created_today": int(created_today or 0), "in_flight": int(in_flight or 0)}
 
 
+def _creation_task(conn: sqlite3.Connection, task_id: str | None) -> sqlite3.Row | None:
+    """Resolve one stored task. A display ID must never match another task's numeric suffix."""
+    if not isinstance(task_id, str) or not task_id.strip():
+        return None
+    task_id = task_id.strip()
+    match = "id" if task_id.isdecimal() else "display_id"
+    rows = conn.execute(
+        f"SELECT id, agent_id, type, status, source, input_data, strategy_id FROM agent_tasks WHERE {match}=? LIMIT 2",
+        (task_id,),
+    ).fetchall()
+    return rows[0] if len(rows) == 1 else None
+
+
+def _selection_date(raw: object) -> datetime:
+    from forven.transition_evidence import evidence_timestamp
+
+    stamp = evidence_timestamp(raw)
+    if stamp is None:
+        raise ValueError("Cannot verify the last date used to develop this strategy.")
+    return stamp.astimezone(timezone.utc)
+
+
+def _selection_key(task_id: int) -> str:
+    return f"forven:creation_selection_end:{task_id}"
+
+
+def _advance_selection_end(task_id: int, end: datetime) -> None:
+    """Keep the furthest exclusive close, including concurrent retries. Caller holds the KV writer."""
+    from forven.db import kv_get, kv_set
+
+    key = _selection_key(task_id)
+    previous = kv_get(key)
+    if previous is None or end > _selection_date(previous):
+        kv_set(key, end.isoformat())
+
+
+def _record_assigned_lead(task_id: str) -> None:
+    """Keep the original research end even if task metadata is revised later."""
+    from forven.db import kv_write_scope
+
+    # Assignment can deduplicate onto a pending task. Only persist what was
+    # actually queued, just as we do when a preview is completed.
+    with kv_write_scope() as conn:
+        assigned = _discovery_assignment(_creation_task(conn, task_id), running=False)
+        if assigned and assigned[0]["trials"]:
+            study, _ = assigned
+            _advance_selection_end(study["task_id"], _selection_date(study["end_exclusive"]))
+
+
+def record_selection_end(timeframe: str, last_open: object) -> None:
+    """Remember dates shown to a creator across markets and previews, independent of trial accounting."""
+    from forven.agents.context import _current_agent_id_var, _current_task_display_id_var
+    from forven.db import kv_write_scope
+    from forven.gauntlet.history import _bar
+    from forven.strategies.candidate_checks import CREATION_TASK_TYPES
+
+    ref = _current_task_display_id_var.get()
+    if not ref:
+        return
+    with kv_write_scope() as conn:
+        task = _creation_task(conn, ref)
+        if task is None or task["type"] not in CREATION_TASK_TYPES:
+            return
+        if task["status"] != "running" or (task["agent_id"] and task["agent_id"] != _current_agent_id_var.get()):
+            raise ValueError("The current agent no longer owns this creation task.")
+        _advance_selection_end(task["id"], _selection_date(last_open) + _bar(timeframe))
+
+
+def observed_selection_end(task_display_id: str | None) -> datetime | None:
+    """Latest exclusive UTC close used by the assigned study or any preview of this task.
+
+    Read persisted dates even after completion. Recomputing the reserve after a
+    backfill, clock change or settings edit can move it over previously seen bars.
+    """
+    from forven.db import kv_get, kv_read_scope
+    from forven.transition_evidence import result_object
+
+    if not task_display_id:
+        return None
+    with kv_read_scope() as conn:
+        task = _creation_task(conn, task_display_id)
+        if task is None:
+            return None
+        previous = kv_get(_selection_key(task["id"]))
+    end = _selection_date(previous) if previous is not None else None
+    payload = result_object(task["input_data"]) or {}
+    study = payload.get("discovery")
+    if (task["type"] == CREATION_TASK_TYPE and payload.get("origin_mode") == AUTONOMOUS_ORIGIN
+            and not payload.get("outside_idea") and isinstance(study, dict) and study.get("kind") == "challenge"):
+        lead = _selection_date(study.get("end_exclusive"))
+        end = max(end, lead) if end else lead
+    return end
+
+
+def _discovery_assignment(task: sqlite3.Row | None, *, running: bool) -> tuple[dict, dict] | None:
+    """Return the verified screen record and the scheduler's original task payload."""
+    if (task is None or task["type"] != CREATION_TASK_TYPE or task["agent_id"] != CREATION_AGENT_ID
+            or task["source"] != "system" or (running and task["status"] != "running")):
+        return None
+    try:
+        payload = json.loads(task["input_data"] or "{}")
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if (not isinstance(payload, dict) or payload.get("origin_mode") != AUTONOMOUS_ORIGIN
+            or payload.get("outside_idea")):
+        return None
+
+    from forven.creation_research import QUESTIONS
+    from forven.discovery import CONDITIONS, EVENTS, TRIALS, VERSION
+
+    study = payload.get("discovery")
+    if (not isinstance(study, dict) or type(study.get("version")) is not int or study["version"] != VERSION
+            or not isinstance(study.get("mechanism_id"), str)):
+        return None
+    key = study["mechanism_id"]
+    if study.get("kind") == "challenge" and key in {f"{e}_{c}" for e in EVENTS for c in CONDITIONS}:
+        _selection_date(study.get("end_exclusive"))
+        trials = TRIALS
+    elif study.get("kind") == "explore" and key in QUESTIONS:
+        trials = 0
+    else:
+        return None
+    return {
+        "task_id": task["id"], "version": VERSION, "mechanism_id": key,
+        "end_exclusive": study.get("end_exclusive") if trials else None, "trials": trials,
+    }, payload
+
+
+def _assigned_pair(payload: dict) -> tuple[str, str] | None:
+    from forven.symbols import normalize_symbol
+
+    target = payload.get("target_symbol")
+    peer = payload["discovery"].get("comparison_market")
+    for symbol in (target, peer):
+        if not isinstance(symbol, str):
+            return None
+        market = normalize_symbol(symbol)
+        if not market.ok or symbol != market.symbol:
+            return None
+    return (target, peer) if target != peer else None
+
+
+def _assigned_market(payload: dict) -> str | None:
+    """A valid assignment can have a primary even when no comparison market is available."""
+    from forven.symbols import normalize_symbol
+
+    target = payload.get("target_symbol")
+    if isinstance(target, str):
+        market = normalize_symbol(target)
+        if market.ok and market.symbol == target:
+            return target
+    return None
+
+
+@dataclass(frozen=True)
+class DiscoveryPlan:
+    """The scheduler's assignment and the one idea written for it by this worker."""
+
+    task_id: int
+    market: str
+    study: dict
+    hypothesis_id: str | None
+    strategy_id: str | None
+
+    @property
+    def key(self) -> str:
+        return f"forven:creation_plan:{self.task_id}"
+
+
+def discovery_plan(task_display_id: str | None) -> DiscoveryPlan | None:
+    """Only assigned system research has this protocol. Never adopt an ID from tool inputs."""
+    from forven.db import kv_get, kv_read_scope
+
+    if not task_display_id:
+        return None
+    with kv_read_scope() as conn:
+        task = _creation_task(conn, task_display_id)
+        if task is None:
+            return None
+        frozen = kv_get(f"forven:creation_plan:{task['id']}")
+        assigned = _discovery_assignment(task, running=False)
+        target = _assigned_market(assigned[1]) if assigned else None
+        if not target or not assigned:
+            if frozen is not None:
+                raise ValueError("The discovery assignment changed after declaration. Review the original task.")
+            return None
+        if task["status"] != "running":
+            raise ValueError("This discovery assignment is no longer running.")
+        study, payload = assigned
+        identity = {**study, "target": target, "peer": payload["discovery"].get("comparison_market")}
+        if frozen is not None and (not isinstance(frozen, dict) or frozen.get("study") != identity
+                                   or not frozen.get("hypothesis_id")):
+            raise ValueError("The discovery assignment changed after declaration. Review the original task.")
+        return DiscoveryPlan(task["id"], target, identity, (frozen or {}).get("hypothesis_id"), task["strategy_id"])
+
+
+def declare_discovery_idea(ref: str, fields: dict) -> dict | None:
+    """Insert and bind the declaration atomically, including retries from concurrent tool calls."""
+    from forven.db import kv_set, kv_write_scope
+    from forven.hypotheses import create_hypothesis
+    from forven.symbols import normalize_symbol
+
+    with kv_write_scope() as conn:
+        plan = discovery_plan(ref)
+        if not plan:
+            return None
+        if plan.hypothesis_id:
+            raise ValueError(f"This task already declared its idea. Use hypothesis_id={plan.hypothesis_id}.")
+        if not any(normalize_symbol(str(asset)).symbol == plan.market for asset in fields.get("target_assets", [])):
+            raise ValueError(f"Include the assigned market {plan.market} in target_assets.")
+        idea = create_hypothesis(**fields, connection=conn)
+        kv_set(plan.key, {"study": plan.study, "hypothesis_id": idea["id"]})
+        return idea
+
+
+def require_declared_idea(ref: str | None) -> DiscoveryPlan | None:
+    """Gate outcomes, leaving feed availability and research questions readable before declaration."""
+    plan = discovery_plan(ref)
+    if plan and not plan.hypothesis_id:
+        raise ValueError(
+            f"Call create_hypothesis first. Declare the primary rule on {plan.market}, its control and disproof "
+            "before previewing or registering. Use the returned hypothesis.id for registration."
+        )
+    return plan
+
+
+def declared_registration_error(ref: str | None, hypothesis_id: str | None) -> str | None:
+    """Recheck inside the container write, before linking it to the running task."""
+    try:
+        plan = require_declared_idea(ref)
+    except ValueError as exc:
+        return str(exc)
+    if plan:
+        if plan.hypothesis_id != hypothesis_id:
+            return f"Register only the predeclared idea for this task. Use hypothesis_id={plan.hypothesis_id}."
+        if plan.strategy_id:
+            return f"This task already registered {plan.strategy_id}. Report its result without trying a replacement."
+    return None
+
+
+def _paired_key(task_id: int) -> str:
+    # A changed or missing study version must not release a measured comparison.
+    return f"forven:creation_pair:{task_id}"
+
+
+def paired_assignment(task_display_id: str) -> tuple[str, str, dict] | None:
+    """Resolve the markets and the assigned study in the same read transaction."""
+    from forven.db import kv_get, kv_read_scope
+
+    with kv_read_scope() as conn:
+        assignment = _discovery_assignment(_creation_task(conn, task_display_id), running=True)
+        if assignment is None:
+            return None
+        study, payload = assignment
+        pair = _assigned_pair(payload)
+        if pair and kv_get(_paired_key(study["task_id"]), list(pair)) == list(pair):
+            return pair[0], pair[1], study
+    return None
+
+
+def assignment_markets(task_display_id: str) -> tuple[str, str] | None:
+    assignment = paired_assignment(task_display_id)
+    return assignment[:2] if assignment else None
+
+
+class PairedMarketError(ValueError):
+    """An assigned candidate would violate its declared research plan."""
+
+
+def paired_registration_error(task_display_id: str | None, symbol: object = None) -> str | None:
+    """Enforce the assigned primary even when previews used ordinary single-market tools."""
+    from forven.db import kv_get, kv_read_scope
+    from forven.symbols import normalize_symbol
+
+    if not task_display_id:
+        return None
+    with kv_read_scope() as conn:
+        task = _creation_task(conn, task_display_id)
+        if task is None:
+            return None
+        recorded = kv_get(_paired_key(task["id"]))
+    try:
+        assignment = _discovery_assignment(task, running=False)
+    except ValueError as exc:
+        return str(exc)
+    pair = _assigned_pair(assignment[1]) if assignment else None
+    if recorded is not None and (not pair or recorded != list(pair)):
+        return "The assigned markets changed after a paired preview. Review the original assignment."
+    target = _assigned_market(assignment[1]) if assignment else None
+    if target and normalize_symbol(str(symbol or "")).symbol != target:
+        peer = f" {pair[1]} is for comparison only." if pair else ""
+        return f"Register only the assigned market {target}.{peer}"
+    return None
+
+
+def _preview_ledger_key(study: dict) -> str:
+    return f"forven:creation_trials:v{study['version']}:{study['task_id']}"
+
+
+def record_preview(*, kind: str, request: dict, trials: int = 1) -> bool:
+    """Record a successful preview under the running task's own identity."""
+    from forven.agents.context import _current_agent_id_var, _current_task_display_id_var, _current_tools_context_var
+    from forven.creation_trials import preview_fingerprint
+    from forven.db import kv_get, kv_set, kv_write_scope
+
+    ref = _current_task_display_id_var.get()
+    if (_current_agent_id_var.get() != CREATION_AGENT_ID or not isinstance(ref, str) or not ref.strip()
+            or _current_tools_context_var.get() != "develop"
+            or type(trials) is not int or trials < 1):
+        return False
+    fingerprint = preview_fingerprint(kind, request)
+    if fingerprint is None:
+        return False
+    # Check task ownership and status inside the writer lock, including on
+    # retries. Parallel previews cannot drop a count or double-charge a retry.
+    with kv_write_scope() as conn:
+        assignment = _discovery_assignment(_creation_task(conn, ref), running=True)
+        if assignment is None:
+            return False
+        study, payload = assignment
+        if kind == "entry_filter":
+            # Freeze only the scheduler's own markets in the same transaction as
+            # the count. A changed assignment cannot publish the old results.
+            pair = _assigned_pair(payload)
+            key = _paired_key(study["task_id"])
+            if (not pair or request.get("target", pair[0]) != pair[0] or request.get("peer", pair[1]) != pair[1]
+                    or ("assigned_probe" in request and request["assigned_probe"] != study)
+                    or kv_get(key, list(pair)) != list(pair)):
+                return False
+            kv_set(key, list(pair))
+            if "last_open" in request:
+                from forven.gauntlet.history import _bar
+
+                _advance_selection_end(study["task_id"], _selection_date(request["last_open"]) + _bar(request["timeframe"]))
+        key = _preview_ledger_key(study)
+        counts = kv_get(key, {})
+        if trials > counts.get(fingerprint, 0):
+            counts[fingerprint] = trials
+            kv_set(key, counts)
+    return True
+
+
+def record_backtest_preview(*, kind: str, request: dict, result: dict) -> None:
+    """A verified calendar alone cannot turn an unfinished job into a trial."""
+    from forven.gauntlet.preview import verify_preview_end
+    from forven.transition_evidence import is_nonresult_validation_row
+
+    last_open = verify_preview_end(result, request["end_date"])
+    record_selection_end(request["timeframe"], last_open)
+    metrics = result.get("metrics")
+    if (isinstance(metrics, dict) and metrics and result.get("ok") is not False
+            and not is_nonresult_validation_row(metrics, result)):
+        # The pre-registration tool and the automatic registration preview can
+        # run exactly the same test. Match actual execution and measured dates
+        # across both paths even when the engine injected default parameters.
+        contract = metrics.get("execution_contract")
+        if isinstance(contract, dict) and contract.get("params_hash") and result.get("start_date"):
+            kind = "run_backtest"
+            request = {
+                "contract": {k: v for k, v in contract.items() if k != "params"},
+                "start": str(result["start_date"]), "last_open": last_open.isoformat(),
+            }
+        record_preview(kind=kind, request=request)
+
+
+def discovery_provenance(task_display_id: str | None) -> dict[str, Any] | None:
+    """Freeze the task's cumulative screen and preview counts at optimizer submission."""
+    if not task_display_id:
+        return None
+    from forven.db import kv_get, kv_read_scope
+
+    with kv_read_scope() as conn:
+        assignment = _discovery_assignment(_creation_task(conn, str(task_display_id)), running=False)
+        if assignment is None:
+            return None
+        study, _ = assignment
+        previews = sum(kv_get(_preview_ledger_key(study), {}).values())
+    if previews:
+        study["preview_trials"] = previews
+    return study if study["trials"] or previews else None
+
+
+def _previous_questions() -> list[tuple[str, str, str]]:
+    """Count work already assigned, including tasks still being written."""
+    with get_db() as conn:
+        rows = conn.execute(
+            """SELECT json_extract(input_data, '$.target_symbol'),
+                      json_extract(input_data, '$.discovery.mechanism_id'),
+                      json_extract(input_data, '$.discovery.end_exclusive')
+               FROM agent_tasks WHERE type=? AND datetime(created_at)>=datetime('now','-90 days')
+                AND CASE WHEN json_valid(input_data) THEN
+                    json_extract(input_data, '$.origin_mode')=?
+                    AND COALESCE(json_extract(input_data, '$.outside_idea'),0)=0
+                    AND json_type(input_data, '$.discovery.mechanism_id')='text' END
+               ORDER BY id DESC LIMIT 5000""",
+            (CREATION_TASK_TYPE, AUTONOMOUS_ORIGIN),
+        ).fetchall()
+    return [(str(symbol or ""), key, str(end or "")) for symbol, key, end in rows]
+
+
+def _research_panel(universe: list[str], created_at: str) -> tuple[list[Probe], str, float, float]:
+    """Read only local selection data. One calendar and fee model cover the entire panel."""
+    from forven import discovery
+    from forven.api_core import get_settings
+    from forven.gauntlet.preview import generation_calendar
+    from forven.gauntlet.settings import build_settings_snapshot
+    from forven.market_data import local_market_replay
+    from forven.strategies.backtest import load_backtest_candles
+    from forven.symbols import normalize_symbol
+
+    import pandas as pd
+
+    snapshot = build_settings_snapshot()
+    settings = get_settings()
+    fee = float(settings.get("backtest_fee_bps", 4.5))
+    slippage = float(settings.get("backtest_slippage_bps", 2.0))
+    tf = discovery.INTERVAL
+    # Only study a common lawful window. A correlation across different
+    # markets must never expose a later bar on a more constrained market.
+    end = pd.Timestamp(min(
+        generation_calendar(symbol, tf, created_at=created_at, settings=snapshot).validation_not_before
+        for symbol in universe
+    ))
+    start = end - discovery.REPEAT - discovery.FIT - discovery.WARMUP * discovery.BAR
+    frames = {}
+    with local_market_replay():
+        for symbol in universe:
+            try:
+                frame = load_backtest_candles(
+                    symbol, timeframe=tf, start_date=start.isoformat(), end_date=(end - discovery.BAR).isoformat(),
+                    as_of=created_at, warmup_bars=0, offline_example=True, enrich_market_data=True,
+                )
+                market = (frame.attrs.get("forven_candle_source") or {}).get("symbol")
+                if (frame.empty or normalize_symbol(market).symbol != symbol or frame.index.max() >= end
+                        or "funding_rate" not in frame or not frame.funding_rate.notna().any()):
+                    continue
+                frames[symbol] = frame
+            except Exception as exc:
+                # An unavailable panel member cannot receive or support a claim.
+                log.debug("Skipping unavailable discovery series %s (%s)", symbol, type(exc).__name__)
+    if len(frames) < 3:
+        return [], "", fee, slippage
+    studies = discovery.study(frames, end=end, fee_bps=fee, slippage_bps=slippage)
+    return studies, end.isoformat(), fee, slippage
+
+
+def _plan_questions(slots: list[tuple[int, str | None]], universe: list[str]) -> dict[int, Assignment]:
+    if not slots:
+        return {}
+    from forven.creation_research import assign_questions
+    from forven.strategy_diversity import mechanism_outcome_stats
+
+    recent = _previous_questions()
+    try:
+        feedback = mechanism_outcome_stats()
+    except Exception:
+        log.warning("Creation feedback unavailable. Keeping research open.", exc_info=True)
+        feedback = {}
+    studies, end, fee, slip = [], "", 0.0, 0.0
+    if len(universe) >= 3 and 2 * (sum(bool(item[2]) for item in recent) + 1) <= len(recent) + len(slots):
+        try:
+            studies, end, fee, slip = _research_panel(universe, datetime.now(timezone.utc).isoformat())
+        except Exception:
+            # A data problem can leave questions open. It cannot clear a
+            # validation, extend a date range or cause an external data fetch.
+            log.warning("No matched event study available for this creation cycle", exc_info=True)
+    return assign_questions(slots, probes=studies, end=end, fee_bps=fee, slippage_bps=slip,
+                            recent=recent, outcomes=feedback)
+
+
 def _log_idle(message: str) -> None:
     global _last_idle_logged
     if message != _last_idle_logged:
@@ -294,6 +768,11 @@ def run_creation_cycle() -> dict[str, Any]:
     markets = pick_creation_markets(room, universe=universe)
     share_pct = int(settings.get("outside_idea_share_pct") or 0)
     outside_sources = outside_idea_source_types() if share_pct > 0 else []
+    internal = [
+        (i, market) for i, market in enumerate(markets, start=counts["created_today"] + 1)
+        if not (outside_sources and _is_outside_slot(i, share_pct))
+    ]
+    assignments = _plan_questions(internal, universe)
     task_ids = []
     for index, market in enumerate(markets):
         ordinal = counts["created_today"] + index + 1
@@ -306,8 +785,22 @@ def run_creation_cycle() -> dict[str, Any]:
             # discover_/inspect_ tools (tools_research._external_source_access_error).
             input_data["research_contract"] = _outside_research_contract()
             input_data["outside_idea"] = True
+        else:
+            question = assignments[ordinal]
+            if question.record.get("kind") == "challenge":
+                _selection_date(question.record.get("end_exclusive"))
+            description += f"\n\nResearch question\n{question.brief}"
+            input_data["discovery"] = dict(question.record)
+            peers = [m for m in universe if m != market]
+            if market and peers:
+                peer = peers[(ordinal - 1) % len(peers)]
+                input_data["discovery"]["comparison_market"] = peer
+                description += f"\n\n{question.comparison_brief(market, peer)}"
         if market:
-            assignment = market_assignment_text(market, universe)
+            assignment = market_assignment_text(
+                market, universe, comparison=(input_data.get("discovery") or {}).get("comparison_market"),
+                assigned_only=not outside,
+            )
             if outside:
                 assignment = (
                     f"Test the claim on the market the source names if it is a crypto pair with local "
@@ -324,6 +817,8 @@ def run_creation_cycle() -> dict[str, Any]:
             description=description,
             input_data=input_data,
         )
+        if task_id and (input_data.get("discovery") or {}).get("kind") == "challenge":
+            _record_assigned_lead(str(task_id))
         task_ids.append(int(task_id) if task_id else None)
     log.info(
         "strategy creation: queued %d task(s) (%d/%d today)",

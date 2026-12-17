@@ -137,3 +137,46 @@ def test_step_output_before_setup_reports_missing_workflow(
     monkeypatch.setattr("forven.db.get_db", lambda: sqlite3.connect(":memory:"))
     with pytest.raises(ValueError, match="not found"):
         tasks._latest_step_output("absent", "walk_forward")
+
+
+@pytest.mark.parametrize("code", [
+    "prior_research_overlap", "approval_required", "not_found", "invalid_evidence",
+    "unsupported_market", "execution_market_conflict", "workflow_owns_transition", "unspecified_refusal",
+])
+def test_unmeasured_refusal_is_a_hold_even_with_rejection_language(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch, code: str,
+) -> None:
+    result = _paper_gate(monkeypatch, _workflow(), {
+        "to": "gauntlet", "reason_code": "gate_failure", "gate_reason_code": code,
+        "blocked_reason": "A prior Sharpe reject is under review",
+    })
+    assert result["status"] == "blocked_operator" and result["reason_code"] == code
+    assert result["merit"] is False and result["retryable"] is False
+
+
+@pytest.mark.parametrize("transition", [{}, {"target_stage": "paper"}, {"to": "gauntlet", "reason_code": "unknown"}])
+def test_only_a_confirmed_move_or_measured_failure_can_complete_the_workflow(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch, transition: dict,
+) -> None:
+    result = _paper_gate(monkeypatch, _workflow(), transition)
+    assert result["status"] == "blocked_operator" and result["merit"] is False
+
+
+@pytest.mark.parametrize("code", ["holdout_reject", "return_reject", "monte_carlo_reject", "baseline_hurdle_reject"])
+def test_measured_paper_failure_remains_terminal(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch, code: str,
+) -> None:
+    result = _paper_gate(monkeypatch, _workflow(), {
+        "to": "gauntlet", "reason_code": "gate_failure", "gate_reason_code": code, "reason": "A measured failure",
+    })
+    assert result["status"] == "failed_gate" and result.get("merit", True)
+
+
+@pytest.mark.parametrize("payload", [
+    {"folds": 5}, {"folds": 3.5, "pass_rate": .6}, {"folds": 5, "pass_rate": True},
+    {"folds": 5, "pass_rate": float("nan")}, {"folds": 5, "pass_rate": 60},
+])
+def test_walk_forward_needs_a_finite_measured_pass_rate_and_count(payload: dict) -> None:
+    result = policy._wfa_consistency_reason(payload, {"min_folds": 3}, {}, policy._PAPER_GATE_FLOORS)
+    assert isinstance(result, policy.GateRejection) and result.reason_code == "missing_evidence"
+    assert result.validation_steps == ("walk_forward",)

@@ -629,9 +629,9 @@ def _register_nudge(rounds_left: int, *, ending: bool = False) -> str:
         else f"You have {rounds_left} tool rounds left and no strategy is registered for this task yet."
     )
     return (
-        f"{lead} Write the idea with create_hypothesis if you have not, then register your best "
-        "candidate now with register_strategy (pass hypothesis_id); stop exploring. If the "
-        "registration check rejects it, fix it and register once more. If no candidate can be "
+        f"{lead} Write the idea with create_hypothesis if you have not, then register the candidate "
+        "specified by the task now with register_strategy (pass hypothesis_id). Stop exploring. "
+        "Correct implementation errors before retrying registration. If no candidate can be "
         "registered (data missing, the daily registration cap reached), say exactly why in "
         "your final answer."
     )
@@ -1582,6 +1582,24 @@ async def _run_agent_task_inner(
             )
         else:
             context = build_agent_context(agent_id, role_md, task_description=task_desc)
+            # A saved ROLE.md can predate the research protocol. Resolve the
+            # selection conflict for this task without rewriting operator files.
+            if task_type == "generate_strategies" and input_data.get("discovery"):
+                from forven.strategy_creation import AUTONOMOUS_ORIGIN, CREATION_AGENT_ID
+
+                if (agent_id == CREATION_AGENT_ID and task.get("source") == "system"
+                        and input_data.get("origin_mode") == AUTONOMOUS_ORIGIN and not input_data.get("outside_idea")):
+                    context += (
+                        "\n\n# Internal discovery protocol\n"
+                        "This task supersedes any advice to try variants until one passes. "
+                        "First call create_hypothesis once with the assigned market in target_assets, "
+                        "the primary rule, its control, planned tests and disproof. Save hypothesis_id. "
+                        "Then preview the planned tests and pass that same ID to register_strategy once. "
+                        "Keep the assigned primary market and register the predeclared primary implementation "
+                        "even if its preview is weak. Use the peer for comparison only. "
+                        "Correct implementation errors only. Report losses and missing evidence. "
+                        "All registration checks, data limits and risk controls still apply."
+                    )
 
         # Determine tools via registry — permission-filtered per agent, then
         # context-filtered (P5-T05) for the task's tools_context.

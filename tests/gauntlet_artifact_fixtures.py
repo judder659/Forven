@@ -33,6 +33,7 @@ arithmetic, not data provenance (``test_data_provenance.py`` owns that).
 from __future__ import annotations
 
 import json
+import sqlite3
 from datetime import datetime, timedelta, timezone
 
 from forven.engine_provenance import BACKTEST_ENGINE_VERSION
@@ -41,6 +42,8 @@ __all__ = [
     "artifact_config_json",
     "passing_payloads",
     "insert_gauntlet_artifacts",
+    "bind_validation_steps",
+    "bind_adapter_confirmation",
 ]
 
 
@@ -49,6 +52,47 @@ def artifact_config_json(**extra) -> str:
     config = {"engine_version": BACKTEST_ENGINE_VERSION}
     config.update(extra)
     return json.dumps(config)
+
+
+def bind_adapter_confirmation(strategy_id: str, workflow_id: str) -> str:
+    """Create the dated confirmation used by workflow adapter and status tests."""
+    from forven.db import get_db
+
+    result_id = f"confirmation-{workflow_id}"
+    with get_db() as conn:
+        conn.execute(
+            """
+            INSERT INTO backtest_results (
+                result_id, strategy_id, result_type, symbol, timeframe, start_date, end_date, metrics_json, config_json, created_at
+            )
+            SELECT ?, id, 'backtest', symbol, timeframe, '2025-01-01', '2026-01-01',
+                   '{"total_trades": 25}', '{}', '2026-04-23T00:00:00+00:00'
+            FROM strategies WHERE id=?
+            """,
+            (result_id, strategy_id),
+        )
+        conn.execute(
+            "UPDATE gauntlet_steps SET status='passed', result_id=? "
+            "WHERE workflow_id=? AND step_key='confirmation_backtest'",
+            (result_id, workflow_id),
+        )
+    return result_id
+
+
+def bind_validation_steps(conn: sqlite3.Connection, workflow_id: str) -> None:
+    """Attach the fixture's persisted verdict rows to their actual workflow steps."""
+    for row in conn.execute(
+        """SELECT br.result_type, br.result_id FROM gauntlet_workflows w
+           JOIN backtest_results br ON br.strategy_id=w.strategy_id WHERE w.id=? ORDER BY br.rowid""",
+        (workflow_id,),
+    ):
+        kind = row["result_type"]
+        if kind not in {"walk_forward", "monte_carlo", "param_jitter", "cost_stress", "regime_split"}:
+            continue
+        conn.execute(
+            "UPDATE gauntlet_steps SET status='passed',result_id=? WHERE workflow_id=? AND step_key=?",
+            (row["result_id"], workflow_id, "parameter_jitter" if kind == "param_jitter" else kind),
+        )
 
 
 def passing_payloads() -> dict[str, dict]:
@@ -75,6 +119,7 @@ def passing_payloads() -> dict[str, dict]:
             "verdict": "PASS",
             "n_simulations": 1000,
             "n_trades": 60,
+            "max_dd_p95_ratio": 0.15,
             "percentile_score": 0.85,
         },
         "param_jitter": {

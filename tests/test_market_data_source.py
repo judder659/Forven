@@ -152,7 +152,7 @@ def test_binance_funding_series_is_expressed_per_hour(monkeypatch):
     assert series == [
         (base, 0.0008 / 8),
         (base + h8, 0.0016 / 8),
-        (base + 2 * h8, 0.0024 / 8),  # last print falls back to the series median (8h)
+        (base + 2 * h8, 0.0024 / 8),
     ]
 
 
@@ -226,9 +226,8 @@ def test_funding_cache_does_not_blank_a_recent_window_after_a_sealed_backtest(mo
 
 def test_funding_cache_answers_a_covered_window_exactly_like_a_fresh_fetch(monkeypatch):
     # The settlement cadence drops from 8h to 4h right after the inner window's last
-    # print. A fresh fetch of the inner window gives that print the window's median
-    # interval (8h); the covering fetch knows its true 4h gap. The cache must serve
-    # the fresh-fetch value, or the frame would still depend on what ran first.
+    # print. A cached future change cannot alter the previous 8h settlement.
+    # A fresh fetch of the shorter history must give exactly the same result.
     base = _ms("2025-01-01")
     prints = _funding_prints(base, base + 50 * _H8) + _funding_prints(base + 50 * _H8 + 4 * _H1, base + 80 * _H8, 4 * _H1)
     fake = _FakeFuturesExchange(funding=prints)
@@ -305,3 +304,87 @@ def test_binance_funding_skips_live_call_while_it_returns_nothing(monkeypatch):
     md._FUNDING_SERIES_CACHE.clear()
     md.fetch_binance_funding_series("BTC", start_ms=1000, end_ms=30000)
     assert fake.funding_calls == 2  # retried once the memo expires
+
+
+def test_settlement_gap_expires_instead_of_funding_a_long_outage(monkeypatch) -> None:
+    from forven.strategies import backtest as bt
+
+    candles = _hourly_frame("2025-02-01", "2025-02-12 16:00")
+    origin = candles.index[0]
+    records = [(_ms(origin + pd.Timedelta(hours=h)), float(i)) for i, h in enumerate([0, 8, 264])]
+    monkeypatch.setattr(md, "resolve_market_data_source", lambda: "binance")
+    monkeypatch.setattr(bt, "_resolve_market_data_series", lambda *args: (records, []))
+    rates = bt._enrich_with_market_data(candles, "BTC")["funding_rate"]
+    assert rates.iloc[:8].eq(0).all()
+    assert rates.iloc[8:16].eq(1).all()
+    assert rates.iloc[16:264].isna().all()
+    assert rates.iloc[264:272].eq(2).all()
+    assert pd.isna(rates.iloc[-1])
+
+
+def test_delayed_print_never_lends_its_value_to_a_prior_bar() -> None:
+    from forven.strategies.backtest import _align_funding_rates
+
+    index = pd.date_range("2023-06-01", periods=25, freq="1h", tz="UTC")
+    rates = pd.Series([.0001, .9, .0003], index=[index[0], index[8]+pd.Timedelta(milliseconds=47), index[16]])
+    aligned = _align_funding_rates(index, rates, pd.Timedelta(hours=8))
+    # At expiry we cannot know that a replacement print will arrive in
+    # another 47ms. Its presence must not rewrite the signal at the open.
+    assert pd.isna(aligned.iloc[8])
+    prefix = _align_funding_rates(index[:9], rates.iloc[:1], pd.Timedelta(hours=8))
+    pd.testing.assert_series_equal(aligned.iloc[:9], prefix)
+    assert aligned.iloc[9] == .9
+    assert aligned.iloc[16] == .0003
+    assert pd.isna(aligned.iloc[24])
+
+
+def test_missing_faster_funding_cadence_stays_unknown() -> None:
+    from forven.strategies.backtest import _align_funding_rates
+
+    index = pd.date_range("2023-06-01", periods=12, freq="1h", tz="UTC")
+    rates = pd.Series([.0001, .0003, .0005], index=index[[0, 2, 4]])
+    aligned = _align_funding_rates(index, rates, pd.Timedelta(hours=8))
+    assert aligned.iloc[:6].notna().all()
+    assert aligned.iloc[6:].isna().all()
+
+
+def test_adding_future_prints_never_rewrites_previous_settlements(tmp_path, monkeypatch) -> None:
+    from forven import data_manager
+    from forven.data import symbol_to_fs
+
+    base = _ms("2025-01-01")
+    raw = [(base + hour * _H1 + delay, .0008)
+           for hour, delay in [(0, 0), (8, 9), (16, 0), (20, 29), (24, 0), (25, 0), (26, 0)]]
+    expected = md._to_per_hour_funding(raw)
+    for length in range(1, len(raw)):
+        assert md._to_per_hour_funding(raw[:length]) == expected[:length]
+    assert [v for _, v in expected] == [.0001] * 3 + [.0002] * 2 + [.0008] * 2
+    monkeypatch.setattr(data_manager, "FUNDING_DIR", tmp_path)
+    path = tmp_path / symbol_to_fs("BTC/USDT") / "history.parquet"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    short_end = raw[4][0]
+    for rows in (raw[:5], raw):
+        pd.DataFrame({"timestamp": pd.to_datetime([t for t, _ in rows], unit="ms", utc=True),
+                      "funding_rate": [r for _, r in rows]}).to_parquet(path)
+        assert md._read_binance_funding_parquet_series("BTC/USDT", raw[2][0], short_end) == expected[2:5]
+
+
+def test_regular_and_offline_funding_share_cadence_at_the_first_bar(monkeypatch) -> None:
+    from forven.strategies import backtest as bt
+
+    candles = _hourly_frame("2025-02-01 09:00", "2025-02-01 12:00")
+    origin = candles.index[0]
+    records = [(_ms(origin - pd.Timedelta(hours=h)), float(h)) for h in (5, 3, 1)]
+
+    def rates(symbol: str, start: int, end: int) -> list[tuple[int, float]]:
+        return [(ts, val) for ts, val in records if start <= ts <= end]
+
+    monkeypatch.setattr(md, "resolve_market_data_source", lambda: "binance")
+    monkeypatch.setattr(md, "fetch_binance_funding_series", rates)
+    monkeypatch.setattr(md, "fetch_binance_oi_series", lambda *a: [])
+    monkeypatch.setattr(md, "_read_binance_funding_parquet_series", rates)
+    normal = bt._enrich_with_market_data(candles, "BTC")["funding_rate"]
+    offline = bt._enrich_with_market_data(candles, "BTC", offline_example=True)["funding_rate"]
+    assert normal.iloc[0] == 1.
+    assert normal.iloc[1:].isna().all()
+    pd.testing.assert_series_equal(normal, offline)

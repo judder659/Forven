@@ -6697,6 +6697,7 @@ def _persist_completed_backtest_run(
     session_id: str | None = None,
     as_of: str | None = None,
     data_venue: str | None = None,
+    generation_preview: bool = False,
 ) -> dict[str, object]:
     metrics = run.get("metrics")
     if not isinstance(metrics, dict):
@@ -6778,6 +6779,9 @@ def _persist_completed_backtest_run(
         "job_id": job_id,
         "dropzone_session_id": (str(session_id).strip() or None) if session_id else None,
         "data_venue": data_venue,
+        # A creator may try a different timeframe or parameters on a saved
+        # strategy. Never let that preview compete with the frozen baseline.
+        "what_if": True if generation_preview else None,
     }
     # Verdict auditability (edge-data-expansion Run 2): record the identity of
     # the data this result was scored on (checksum/rows/span/market/as_of).
@@ -6890,10 +6894,11 @@ def _persist_completed_backtest_run(
     except Exception:
         pass
 
-    try:
-        auto_assign_best_symbol(strategy_id)
-    except Exception:
-        pass
+    if not generation_preview:
+        try:
+            auto_assign_best_symbol(strategy_id)
+        except Exception:
+            pass
 
     auto_trash, auto_reason = _should_auto_trash_backtest_result(
         total_return_pct=float(total_return_pct),
@@ -8230,7 +8235,10 @@ def post_backtest_submit(
 
         touch_session(compact_config["dropzone_session_id"])
 
-    if not body.offline_example and not timeframe_coverage:
+    # A legacy replay may use a split window too. Identify the stage by the
+    # active workflow claim, never by the presence of a whole-window flag.
+    training_stage = not claim or claim.get("step_key") in {"quick_screen", "quick_screen_gate", "timeframe_sweep"}
+    if not body.offline_example and not timeframe_coverage and training_stage:
         try:
             from forven.quant_skills_extractor import record_backtest_for_learning
 
@@ -8354,6 +8362,7 @@ def _enqueue_optimization(
     from forven.data_provenance import DATA_FINGERPRINT_DETAIL_KEY, DATA_FINGERPRINT_KEY, stamp_data_fingerprint
     from forven.engine_provenance import ENGINE_VERSION_KEY, stamp_engine_version
     from forven.gauntlet.worker import process_owner
+    from forven.strategy_creation import discovery_provenance
 
     requested_strategy_id = str(body.strategy_id or body.lifecycle_id or "").strip()
     if not requested_strategy_id:
@@ -8442,6 +8451,7 @@ def _enqueue_optimization(
     # Persist a placeholder row so the UI can see a "running" optimization.
     placeholder_config: dict[str, object] = {
         "strategy_id": strategy_id,
+        "discovery": discovery_provenance(strategy_row.get("origin_task_id")),
         "strategy_name": strategy_name,
         "strategy": strategy_id,
         "symbol": asset,
@@ -8459,6 +8469,7 @@ def _enqueue_optimization(
         "execution_parameter_ranges": execution_parameter_ranges,
         "parameter_ranges": body.parameter_ranges if isinstance(body.parameter_ranges, dict) else None,
         "minimum_validation_bars": body.minimum_validation_bars,
+        "validation_not_before": body.validation_not_before,
         "job_id": job_id,
         **process_owner(),
         "status": "running",
@@ -8542,6 +8553,7 @@ def _enqueue_optimization(
                 leverage=body.leverage,
                 as_of=body_as_of,
                 minimum_validation_bars=body.minimum_validation_bars,
+                validation_not_before=body.validation_not_before,
             )
 
             if not isinstance(opt_result, dict) or opt_result.get("error"):
@@ -8589,10 +8601,12 @@ def _enqueue_optimization(
                 "base_params": base_params,
                 "objective": body_objective,
                 "n_trials": body.n_trials,
-                "initial_capital": body.initial_capital,
-                "fee_bps": placeholder_config.get("fee_bps"),
-                "slippage_bps": placeholder_config.get("slippage_bps"),
-                "leverage": body.leverage,
+                # Record the actual grid/WFA context. Omitted request fields
+                # resolve from settings, which can change before acceptance.
+                "initial_capital": opt_result.get("initial_capital", body.initial_capital),
+                "fee_bps": opt_result.get("fee_bps", body.fee_bps),
+                "slippage_bps": opt_result.get("slippage_bps", body.slippage_bps),
+                "leverage": opt_result.get("leverage", body.leverage),
                 "base_execution_profile": body_execution_profile or None,
                 "best_execution_controls": best_execution_controls if isinstance(best_execution_controls, dict) else None,
                 "execution_profile": best_execution_profile if isinstance(best_execution_profile, dict) else None,
@@ -8604,6 +8618,9 @@ def _enqueue_optimization(
                 "validated": opt_result.get("validated"),
                 "holdout_applied": opt_result.get("holdout_applied"),
                 "minimum_validation_bars": opt_result.get("minimum_validation_bars"),
+                "validation_not_before": body.validation_not_before,
+                "grid_window": opt_result.get("grid_window"),
+                "optimizer_validation_window": opt_result.get("optimizer_validation_window"),
                 "selection_window": opt_result.get("selection_window"),
                 "validation_window": opt_result.get("validation_window"),
                 "validation_dataset_fingerprint": opt_result.get("validation_dataset_fingerprint"),
@@ -8614,7 +8631,7 @@ def _enqueue_optimization(
             }
             # Keep the provenance measured at submission, even if market-data
             # semantics changed before the worker finished.
-            for key in (ENGINE_VERSION_KEY, DATA_FINGERPRINT_KEY, DATA_FINGERPRINT_DETAIL_KEY):
+            for key in (ENGINE_VERSION_KEY, DATA_FINGERPRINT_KEY, DATA_FINGERPRINT_DETAIL_KEY, "discovery"):
                 if key in compact_placeholder:
                     config_payload[key] = compact_placeholder[key]
             compact_config = {k: v for k, v in config_payload.items() if v is not None}
@@ -8651,6 +8668,8 @@ def _enqueue_optimization(
                 metrics_for_storage["wfa_verdict"] = opt_result.get("wfa_verdict")
             if opt_result.get("validated") is not None:
                 metrics_for_storage["validated"] = bool(opt_result.get("validated"))
+            if opt_result.get("validation_status"):
+                metrics_for_storage["validation_status"] = opt_result["validation_status"]
 
             if not _update_optimization_result_row(
                 result_id=result_id,
@@ -8675,10 +8694,14 @@ def _enqueue_optimization(
             except Exception:
                 pass
 
-            try:
-                auto_assign_best_symbol(strategy_id)
-            except Exception:
-                pass
+            if (not body_start and not body_end
+                    and body.minimum_validation_bars is None and body.validation_not_before is None):
+                # Automatic assignment also consults unrelated runs. A dated
+                # experiment must not learn from results outside its window.
+                try:
+                    auto_assign_best_symbol(strategy_id)
+                except Exception:
+                    pass
 
             log_activity(
                 "info",
@@ -8999,7 +9022,14 @@ def post_backtesting_run(body: dict):
             # Check if we are pointing to ourself to avoid recursion
             settings = kv_get("forven:settings", {})
             is_remote = settings.get("remote_engine_enabled", False)
-            
+            creation_time = None
+            if body.get("request_source") == "agent_tool" and body.get("origin_task_id"):
+                from forven.strategies.candidate_checks import creation_preview_time
+
+                creation_time = creation_preview_time(body["origin_task_id"])
+                if creation_time and is_remote:
+                    return {"ok": False, "error": "Use run_backtest for a dated local preview during strategy creation."}
+
             if not is_remote:
                 # Fallback to local backtest execution
                 from forven.strategies.backtest import backtest_strategy
@@ -9013,6 +9043,18 @@ def post_backtesting_run(body: dict):
                 # the row has none. Everything below (bar estimate, backtest, task
                 # row, result row and config) reads this resolved value.
                 timeframe = timeframe or str(strategy_row.get("timeframe") or "").strip() or "1h"
+                if creation_time:
+                    # Recheck at execution time. An old worker may still send an
+                    # undated request or the local history may have changed.
+                    from forven.strategies.candidate_checks import candidate_window
+
+                    preview = candidate_window(
+                        symbol, timeframe, created_at=creation_time, bars=body.get("bars"),
+                        start_date=body.get("start") or body.get("start_date"),
+                        end_date=body.get("end") or body.get("end_date"),
+                    )
+                    body = {**body, "start": preview["start_date"], "end": preview["end_date"],
+                            "bars": preview["bars"], "as_of": creation_time}
                 base_params = _parse_strategy_params_blob(
                     strategy_row.get("params") if strategy_row else {}
                 )
@@ -9105,6 +9147,7 @@ def post_backtesting_run(body: dict):
                         timeframe=timeframe,
                         bars=int(_bars_override) if _bars_override else None,
                         leverage=_bt_leverage,
+                        regime_gate=not creation_time,  # Generation mirrors the Gauntlet quick screen.
                         persist_legacy_run=False,
                         trade_mode=body.get("trade_mode"),
                         allow_shorting=body.get("allow_shorting"),
@@ -9119,6 +9162,10 @@ def post_backtesting_run(body: dict):
                         sync_strategy_state=False,
                     )
                     if isinstance(result, dict) and not result.get("error"):
+                        if creation_time:
+                            from forven.gauntlet.preview import verify_preview_end
+
+                            verify_preview_end(result, preview["end_date"])
                         persisted = _persist_completed_backtest_run(
                             strategy_id=strategy_id,
                             strategy_name=(strategy_row.get("name") if strategy_row else strategy_id) or strategy_id,
@@ -9150,6 +9197,7 @@ def post_backtesting_run(body: dict):
                             session_id=body.get("session_id"),
                             as_of=body.get("as_of"),
                             data_venue=_data_venue,
+                            generation_preview=bool(creation_time),
                         )
                         result.setdefault("job_id", str(persisted.get("job_id") or ""))
                         result.setdefault("result_id", str(persisted.get("result_id") or ""))
@@ -9180,7 +9228,7 @@ def post_backtesting_run(body: dict):
                     _finalize_inline_backtest_task(
                         task_id=_nw_task_id,
                         status=_nw_final_status,
-                        result=result,
+                        result=None if creation_time and _nw_error else result,
                         error=_nw_error,
                     )
 

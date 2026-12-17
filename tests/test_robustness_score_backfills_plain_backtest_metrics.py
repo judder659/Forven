@@ -81,7 +81,7 @@ def _strategy_metrics(strategy_id: str) -> dict:
 
 
 _JITTER_PASS = (
-    {"verdict": "PASS", "n_iterations": 50, "pct_positive_sharpe": 0.9},
+    {"verdict": "PASS", "n_iterations": 50, "pass_rate": 0.9},
     {"status": "succeeded"},
 )
 

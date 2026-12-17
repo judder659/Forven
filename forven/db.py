@@ -3797,10 +3797,12 @@ def query_failure_taxonomy(
     days: int = 30,
     gate: str | None = None,
     strategy_type: str | None = None,
+    *,
+    summary_limit: int | None = None,
 ) -> list[dict]:
-    """P3-1: Query failure taxonomy — structured failure patterns for ideation feedback."""
+    """Aggregate gate checks, or summarize distinct ideas for a bounded discovery prompt."""
     try:
-        conditions = ["datetime(created_at) > datetime('now', ? || ' days')"]
+        conditions = ["datetime(g.created_at) BETWEEN datetime('now', ? || ' days') AND datetime('now')"]
         params: list = [str(-abs(days))]
         if gate:
             conditions.append("gate = ?")
@@ -3808,17 +3810,29 @@ def query_failure_taxonomy(
         if strategy_type:
             conditions.append("strategy_type = ?")
             params.append(strategy_type)
+        measure = "COUNT(*) AS count, GROUP_CONCAT(DISTINCT g.strategy_id) AS strategy_ids"
+        join = limit = ""
+        if summary_limit is not None:
+            # One idea may have many variants, each with many repeated checks.
+            # Never surface the result of a sealed draw to the idea generator.
+            join = "LEFT JOIN strategies s ON s.id = g.strategy_id"
+            measure = "COUNT(DISTINCT COALESCE(NULLIF(s.hypothesis_id, ''), g.strategy_id)) AS count"
+            conditions.extend((
+                "LOWER(TRIM(g.reason_code)) NOT LIKE 'holdout%'",
+                "LOWER(TRIM(g.gate)) NOT LIKE '%holdout%'",
+                "LOWER(TRIM(COALESCE(s.status_reason, ''))) NOT LIKE 'untestable:%'",
+            ))
+            limit = "LIMIT ?"
+            params.append(max(1, min(24, int(summary_limit))))
         where = " AND ".join(conditions)
 
         with get_db() as conn:
             rows = conn.execute(
-                f"""SELECT gate, reason_code, strategy_type, regime_context,
-                           COUNT(*) as count,
-                           GROUP_CONCAT(DISTINCT strategy_id) as strategy_ids
-                    FROM gate_rejections
+                f"""SELECT gate, reason_code, strategy_type, regime_context, {measure}
+                    FROM gate_rejections g {join}
                     WHERE {where}
                     GROUP BY gate, reason_code, strategy_type, regime_context
-                    ORDER BY count DESC""",
+                    ORDER BY count DESC, gate, reason_code, strategy_type, regime_context {limit}""",
                 params,
             ).fetchall()
         return [dict(r) for r in rows]

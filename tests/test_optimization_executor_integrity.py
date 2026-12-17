@@ -39,6 +39,24 @@ def _body() -> api_core.OptimizationSubmitBody:
     return api_core.OptimizationSubmitBody(strategy_id="S31001")
 
 
+@pytest.mark.parametrize("bounded", [True, False])
+def test_only_undated_optimizations_consult_other_result_windows(
+    executor: _Deferred, monkeypatch: pytest.MonkeyPatch, bounded: bool,
+) -> None:
+    body = _body()
+    if bounded:
+        body.start, body.end = "2022-01-01", "2023-01-01"
+    assigned = []
+    monkeypatch.setattr(api_core, "auto_assign_best_symbol", assigned.append)
+    monkeypatch.setattr("forven.strategies.optimizer.optimize_strategy", lambda **kw: {
+        "best_params": {"period": 12}, "best_fitness": 3, "best_metrics": {"total_trades": 40},
+    })
+    submitted = api_core.post_optimization_submit(body)
+    executor.jobs[0][0]()
+    assert tasks._load_result_payload(submitted["result_id"])["config"]["status"] == "succeeded"
+    assert assigned == ([] if bounded else ["S31001"])
+
+
 @pytest.mark.parametrize("workers", [1, 2, 4])
 def test_system_capacity_reserved_before_queueing_without_faking_user_activity(
     executor: _Deferred, monkeypatch: pytest.MonkeyPatch, workers: int,
@@ -170,6 +188,35 @@ def test_completed_optimizer_keeps_submission_data_provenance(
     assert api_core._opt_system_running == 0
 
 
+def test_completed_optimizer_persists_actual_costs_and_comparison_dates(
+    executor: _Deferred, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    body = _body()
+    body.validation_not_before = "2025-09-01T00:00:00Z"
+    body.minimum_validation_bars = 420
+    body.leverage = 2.
+    observed = {}
+    assignments = []
+    monkeypatch.setattr(api_core, "auto_assign_best_symbol", lambda sid: assignments.append(sid))
+    actual = {
+        "fee_bps": 6.25, "slippage_bps": 0., "initial_capital": 25_000., "leverage": 3.,
+        "grid_window": {"start": "2025-01-01", "end": "2025-05-31", "bars": 3624},
+        "optimizer_validation_window": {"start": "2025-06-01", "end": "2025-08-31", "bars": 2208, "n_splits": 5},
+    }
+
+    def optimize(**kwargs: object) -> dict:
+        observed.update(kwargs)
+        return {**actual, "best_params": {"period": 12}, "best_metrics": {"total_trades": 50}}
+
+    monkeypatch.setattr("forven.strategies.optimizer.optimize_strategy", optimize)
+    result = tasks._submit_optimization(body)
+    executor.jobs[0][0]()
+    config = tasks._load_result_payload(result["result_id"])["config"]
+    assert observed["validation_not_before"] == config["validation_not_before"] == body.validation_not_before
+    assert {k: config[k] for k in actual} == actual
+    assert not assignments  # no second timeframe choice from unrelated baseline results
+
+
 def test_startup_cleanup_rechecks_row_and_skips_corrupt_history(
     executor: _Deferred, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -195,3 +242,71 @@ def test_startup_cleanup_rechecks_row_and_skips_corrupt_history(
     monkeypatch.setattr(worker, "owner_is_alive", finish)
     robustness._cleanup_orphaned_running_jobs()
     assert tasks._load_result_payload(result["result_id"])["config"]["status"] == "succeeded"
+
+
+@pytest.mark.parametrize("kind,origin,outside,stamped", [
+    ("challenge", "autonomous_creation", False, True),
+    ("explore", "autonomous_creation", False, False),
+    ("challenge", "operator_idea", False, False),
+    ("challenge", "autonomous_creation", True, False),
+])
+def test_submission_uses_only_the_original_autonomous_study(
+    executor: _Deferred, monkeypatch: pytest.MonkeyPatch, kind: str, origin: str, outside: bool, stamped: bool,
+) -> None:
+    from forven.discovery import TRIALS, VERSION
+
+    payload = {
+        "origin_mode": origin, "outside_idea": outside,
+        "discovery": {"version": VERSION, "kind": kind, "mechanism_id": "range_break_activity",
+                      "trials": 1, "end_exclusive": "2024-01-01T00:00:00Z"},
+    }
+    with db.get_db() as conn:
+        conn.execute(
+            "INSERT INTO agent_tasks (display_id, type, agent_id, input_data, status) "
+            "VALUES ('T321', 'generate_strategies', 'strategy-developer', ?, 'completed')",
+            (json.dumps(payload),),
+        )
+        conn.execute("UPDATE strategies SET origin_task_id='T321' WHERE id='S31001'")
+    result = tasks._submit_optimization(_body())
+    cfg = tasks._load_result_payload(result["result_id"])["config"]
+    assert ("discovery" in cfg) == stamped
+    if stamped:
+        assert cfg["discovery"]["trials"] == TRIALS == 18
+        assert cfg["discovery"]["mechanism_id"] == "range_break_activity"
+    with db.get_db() as conn:
+        conn.execute("UPDATE agent_tasks SET input_data=NULL WHERE display_id='T321'")
+    monkeypatch.setattr("forven.strategies.optimizer.optimize_strategy", lambda **kw: {
+        "best_params": {"period": 12}, "best_fitness": 3, "best_metrics": {"total_trades": 40},
+    })
+    executor.jobs[0][0]()
+    final = tasks._load_result_payload(result["result_id"])["config"]
+    assert final["status"] == "succeeded"
+    assert final.get("discovery") == cfg.get("discovery")
+
+
+@pytest.mark.parametrize("kind", ["explore", "challenge"])
+def test_preview_count_is_frozen_when_optimization_is_submitted(
+    executor: _Deferred, monkeypatch: pytest.MonkeyPatch, kind: str,
+) -> None:
+    from forven.discovery import TRIALS
+    from forven.strategy_creation import discovery_provenance, record_preview
+    from tests.test_creation_trials import _running, _task
+
+    _task(kind=kind)
+    with db.get_db() as conn:
+        conn.execute("UPDATE strategies SET origin_task_id='T801' WHERE id='S31001'")
+    with _running():
+        record_preview(kind="entry_filter", request={"period": 12}, trials=2)
+        submitted = tasks._submit_optimization(_body())
+        record_preview(kind="run_backtest", request={"period": 14})
+    with db.get_db() as conn:
+        conn.execute("UPDATE agent_tasks SET status='done' WHERE display_id='T801'")
+    assert discovery_provenance("T801")["preview_trials"] == 3
+    monkeypatch.setattr("forven.strategies.optimizer.optimize_strategy", lambda **kw: {
+        "best_params": {"period": 12}, "best_fitness": 3, "best_metrics": {"total_trades": 40},
+    })
+    executor.jobs[0][0]()
+    final = tasks._load_result_payload(submitted["result_id"])["config"]
+    assert final["status"] == "succeeded"
+    assert final["discovery"]["preview_trials"] == 2
+    assert final["discovery"]["trials"] == (TRIALS if kind == "challenge" else 0)

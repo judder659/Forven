@@ -24,6 +24,52 @@ def _cost(sharpe: object = 0.74) -> dict:
             "stressed": {"sharpe_ratio": sharpe, "total_trades": 40}}
 
 
+@pytest.mark.parametrize("missing", [
+    {}, {"drawdown_distribution": {}}, {"max_dd_p95_ratio": None},
+    {"max_dd_p95_ratio": -0.02}, {"max_dd_p95_ratio": True},
+    {"max_dd_p95_ratio": "inf", "drawdown_distribution": {"p95": 10}},
+    {"drawdown_distribution": {"p95": "nan"}}, {"drawdown_distribution": {"p95": 105}},
+    {"verdict_threshold": {"max_dd_p95": 0.40}},
+])
+def test_unmeasured_tail_is_a_repairable_gap_even_with_a_cached_pass(forven_db: object, missing: dict) -> None:
+    sid = "no-mc-tail"
+    row = _paper_strategy(sid)
+    raw = {"verdict": "PASS", "n_trades": 30, "n_simulations": 1000, **missing}
+    assert not validate_robustness_payload("monte_carlo", raw)["ok"]
+    _insert_validation_row(sid, "monte_carlo", raw)
+    cache = {"verdict_tests": {"monte_carlo": {"max_dd_p95": 0.10, "status": "pass"}}}
+    payloads, _ = policy._extract_gauntlet_verdict_payloads(sid, row, cache)
+    assert payloads["monte_carlo"]["max_dd_p95"] is None
+    reason = policy._battery_evidence_reason(payloads, {"monte_carlo"})
+    assert reason.reason_code == "missing_evidence"
+    assert reason.validation_steps == ("monte_carlo",)
+
+
+@pytest.mark.parametrize("observations, expected", [
+    ({"drawdown_distribution": {"p95": 0.5}}, 0.005),
+    ({"max_dd_p95_ratio": 0.400001, "drawdown_distribution": {"p95": 40}}, 0.400001),
+    ({"max_dd_p95_ratio": 0, "drawdown_distribution": {"p95": 66}}, 0),
+    ({"p95_dd": 0.72}, 0.72),
+])
+def test_tail_units_and_precision_reach_both_doors(observations: dict, expected: float) -> None:
+    raw = {"verdict": "PASS", "total_trades": 30, "num_simulations": 1000, **observations}
+    assert validate_robustness_payload("monte_carlo", raw)["ok"]
+    result = policy._validation_row_to_verdict_payload("monte_carlo", raw, {})
+    assert result["max_dd_p95"] == pytest.approx(expected)
+    assert result["n_simulations"] == 1000 and result["n_trades"] == 30
+    assert bool(policy._mc_dd_floor_reject(result, 0.40)) == (expected > 0.40)
+    reason = policy.measured_live_robustness_rejection({"monte_carlo": result}, {})
+    assert bool(reason) == (expected > 0.40)
+
+
+@pytest.mark.parametrize("bad", [0, -1, False, 3.5, "nan"])
+def test_mc_sample_cannot_be_filled_from_conflicting_aliases(bad: object) -> None:
+    raw = {"n_trades": bad, "total_trades": 40, "n_simulations": 1000, "max_dd_p95_ratio": 0.15}
+    assert not validate_robustness_payload("monte_carlo", raw)["ok"]
+    result = policy._validation_row_to_verdict_payload("monte_carlo", raw, {})
+    assert result["n_trades"] in (None, 0)
+
+
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), True, "broken", 1.01, -0.01, RuntimeError()])
 def test_invalid_dsr_is_evidence_absence_at_each_enforcing_door(
     forven_db: object, monkeypatch: pytest.MonkeyPatch, bad: object,

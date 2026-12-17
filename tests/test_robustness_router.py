@@ -529,7 +529,18 @@ def test_cost_stress_reruns_disable_strategy_state_sync(forven_db, monkeypatch):
 
 
 def test_recalculate_robustness_score_reconciles_gauntlet_to_paper(forven_db):
+    from tests.gauntlet_artifact_fixtures import bind_validation_steps
+
     strategy_id = _create_strategy()
+    measured = {
+        "sharpe": 0.9,
+        "profit_factor": 1.2,
+        "total_return_pct": 0.14,
+        "max_drawdown_pct": 0.08,
+        "win_rate": 0.55,
+        "total_trades": 42,
+    }
+    confirmation = {**measured, "in_sample": {"sharpe": 1.4, "profit_factor": 1.6}, "out_of_sample": measured}
     with get_db() as conn:
         conn.execute(
             "INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)",
@@ -553,28 +564,7 @@ def test_recalculate_robustness_score_reconciles_gauntlet_to_paper(forven_db):
         )
         conn.execute(
             "UPDATE strategies SET stage = 'gauntlet', status = 'gauntlet', metrics = ? WHERE id = ?",
-            (
-                json.dumps(
-                    {
-                        "in_sample": {"sharpe": 1.4, "profit_factor": 1.6},
-                        "out_of_sample": {
-                            "sharpe": 0.9,
-                            "profit_factor": 1.2,
-                            "total_return_pct": 0.14,
-                            "max_drawdown_pct": 0.08,
-                            "win_rate": 0.55,
-                            "total_trades": 42,
-                        },
-                        "sharpe": 0.9,
-                        "profit_factor": 1.2,
-                        "total_return_pct": 0.14,
-                        "max_drawdown_pct": 0.08,
-                        "win_rate": 0.55,
-                        "total_trades": 42,
-                    }
-                ),
-                strategy_id,
-            ),
+            (json.dumps(confirmation), strategy_id),
         )
 
     _insert_result(
@@ -584,34 +574,6 @@ def test_recalculate_robustness_score_reconciles_gauntlet_to_paper(forven_db):
         metrics={"status": "pass"},
         config={"status": "pass"},
     )
-    _insert_result(
-        strategy_id,
-        result_id="wfa-promotable",
-        result_type="walk_forward",
-        metrics={
-            "verdict": "PASS",
-            "splits": [
-                {"out_of_sample": {"sharpe": 0.8}},
-                {"out_of_sample": {"sharpe": 0.9}},
-            ],
-        },
-        config={"status": "succeeded"},
-    )
-    _insert_result(
-        strategy_id,
-        result_id="jitter-promotable",
-        result_type="param_jitter",
-        metrics={"verdict": "PASS", "n_iterations": 50, "pct_positive_sharpe": 0.9},
-        config={"status": "succeeded"},
-    )
-    _insert_result(
-        strategy_id,
-        result_id="cost-promotable",
-        result_type="cost_stress",
-        metrics={"verdict": "PASS", "stressed_sharpe": 0.6},
-        config={"status": "succeeded"},
-    )
-
     # A gauntlet→paper transition now requires the exact confirmation backtest
     # and execution contract that was accepted for promotion. Bind that
     # evidence here so this fixture exercises the real promotion path.
@@ -635,11 +597,40 @@ def test_recalculate_robustness_score_reconciles_gauntlet_to_paper(forven_db):
         strategy_id,
         result_id="confirmation-promotable",
         result_type="backtest",
-        metrics={"total_trades": 42},
+        metrics=confirmation,
         config={"status": "succeeded", "execution_contract": contract},
     )
+    _insert_result(
+        strategy_id,
+        result_id="wfa-promotable",
+        result_type="walk_forward",
+        metrics={
+            "verdict": "PASS",
+            "splits": [
+                {"out_of_sample": {"sharpe": 0.8}},
+                {"out_of_sample": {"sharpe": 0.9}},
+            ],
+        },
+        config={"status": "succeeded"},
+    )
+    _insert_result(
+        strategy_id,
+        result_id="jitter-promotable",
+        result_type="param_jitter",
+        metrics={"verdict": "PASS", "n_iterations": 50, "pass_rate": 0.9},
+        config={"status": "succeeded"},
+    )
+    _insert_result(
+        strategy_id,
+        result_id="cost-promotable",
+        result_type="cost_stress",
+        metrics={"verdict": "PASS", "stressed_sharpe": 0.6},
+        config={"status": "succeeded"},
+    )
+
     workflow = create_or_get_workflow(strategy_id=strategy_id, settings_snapshot={})
     with get_db() as conn:
+        bind_validation_steps(conn, workflow["id"])
         conn.execute(
             "UPDATE gauntlet_steps SET status='passed', result_id=? "
             "WHERE workflow_id=? AND step_key='confirmation_backtest'",
@@ -655,9 +646,11 @@ def test_recalculate_robustness_score_reconciles_gauntlet_to_paper(forven_db):
         held = conn.execute("SELECT stage FROM strategies WHERE id=?", (strategy_id,)).fetchone()
         assert held["stage"] == "gauntlet"
         conn.execute(
-            "UPDATE gauntlet_workflows SET status='passed', completed_at=datetime('now') WHERE id=?",
+            "UPDATE gauntlet_workflows SET status='passed', completed_at=created_at WHERE id=?",
             (workflow["id"],),
         )
+    # A manual completion can publish the score after the workflow releases it.
+    robustness_router._recalculate_robustness_score(strategy_id)
     robustness_router._reconcile_stage_after_validation(strategy_id)
 
     with get_db() as conn:

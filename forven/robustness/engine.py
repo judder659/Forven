@@ -25,6 +25,7 @@ import json
 import logging
 import math
 import os
+import sqlite3
 import threading
 import time
 from collections import defaultdict
@@ -375,25 +376,34 @@ def _coerce_trade_rows(value: object) -> list[dict]:
 
 
 def _coerce_trade_return_ratio(trade: dict) -> float | None:
-    # `return_pct` from the canonical backtester is percent points (see
-    # api_core._build_trade_rows where return_pct = ratio * 100). Fall back
-    # to `pnl_pct` (legacy fraction) then `return` (raw ratio). Consumers of
-    # this value feed it into cumprod(1 + r), so we must return a ratio.
-    raw_value = trade.get("return_pct")
-    source_is_percent_points = raw_value not in (None, "")
-    if not source_is_percent_points:
-        raw_value = trade.get("pnl_pct")
-    if raw_value in (None, ""):
-        raw_value = trade.get("return")
+    # The kernel's net portfolio return already reflects leverage, sizing,
+    # fees and funding. Only the result viewer's return_pct is in points.
+    key = next((k for k in ("pnl_pct_raw", "return_pct", "pnl_pct", "return") if trade.get(k) not in (None, "")), None)
+    if key is None or isinstance(trade[key], bool):
+        return None
     try:
-        value = float(raw_value)
-    except (TypeError, ValueError):
+        value = float(trade[key])
+    except (TypeError, ValueError, OverflowError):
         return None
     if not np.isfinite(value):
         return None
-    if source_is_percent_points:
+    if key == "return_pct":
         value = value / 100.0
     return max(value, -0.999)
+
+
+def _measured_trade_return(trade: dict, default_notional: float) -> float | None:
+    """Use dollar PnL only for legacy records with no return field at all."""
+    if trade.get("return_estimated"):
+        return None
+    if any(trade.get(k) not in (None, "") for k in ("pnl_pct_raw", "return_pct", "pnl_pct", "return")):
+        return _coerce_trade_return_ratio(trade)
+    raw = trade.get("pnl", trade.get("pnl_usd"))
+    pnl = _coerce_float(raw, float("nan"))
+    capital = _coerce_float(trade.get("equity_at_entry", default_notional), float("nan"))
+    if isinstance(raw, bool) or not math.isfinite(pnl) or not capital > 0:
+        return None
+    return max(pnl / capital, -0.999)
 
 
 def _finite_array(values: list[float]) -> np.ndarray:
@@ -670,6 +680,8 @@ def _compact_result_for_storage(result_type: str, result: dict) -> dict:
 
 def _result_context_from_detail(result_id: str) -> dict:
     from forven.api_core import get_backtest_result
+    from forven.engine_provenance import artifact_engine_version
+    from forven.transition_evidence import is_nonresult_validation_row
 
     detail = get_backtest_result(result_id, remote_skip=True)
     if not isinstance(detail, dict):
@@ -677,6 +689,27 @@ def _result_context_from_detail(result_id: str) -> dict:
 
     config = detail.get("config") if isinstance(detail.get("config"), dict) else {}
     metrics = detail.get("metrics") if isinstance(detail.get("metrics"), dict) else {}
+    if (
+        str(detail.get("result_type") or "backtest").strip().lower() != "backtest"
+        or config.get("offline_example") or config.get("what_if")
+        or is_nonresult_validation_row(metrics, config)
+        or is_nonresult_validation_row(detail, {})
+    ):
+        raise HTTPException(409, "Select a completed strategy baseline backtest for robustness analysis.")
+    contract = config.get("execution_contract")
+    contract = contract if isinstance(contract, dict) else {}
+
+    def _cost_bps(key: str) -> float | None:
+        # The submission only stores explicit overrides. The execution contract
+        # records the costs actually charged, including defaults at the time.
+        raw = contract.get(key, config.get(key))
+        if raw is None and key not in contract:
+            return None
+        cost = _coerce_float(raw, float("nan"))
+        if isinstance(raw, bool) or not math.isfinite(cost) or cost < 0:
+            raise HTTPException(409, f"Baseline has invalid {key}. Check its execution settings.")
+        return cost
+
     trades = _coerce_trade_rows(detail.get("trades"))
     start_date = str(detail.get("start") or config.get("start") or "").strip() or None
     end_date = str(detail.get("end") or config.get("end") or "").strip() or None
@@ -708,40 +741,89 @@ def _result_context_from_detail(result_id: str) -> dict:
 
     symbol = str(detail.get("symbol") or config.get("symbol") or config.get("asset") or "").strip()
     timeframe = str(detail.get("timeframe") or config.get("timeframe") or "1h").strip() or "1h"
-    primary_metrics = (
-        metrics.get("out_of_sample")
-        if isinstance(metrics.get("out_of_sample"), dict)
-        else metrics
-    )
-    trade_count = int(
-        _coerce_float(
-            primary_metrics.get("total_trades", primary_metrics.get("trades"))
-            if isinstance(primary_metrics, dict)
-            else 0.0,
-            0.0,
-        )
-        or 0
-    )
+    primary_metrics = _extract_primary_backtest_metrics(detail)
+    raw_count = primary_metrics.get("total_trades", primary_metrics.get("trades", 0))
+    trade_count = _coerce_float(raw_count, float("nan"))
+    if isinstance(raw_count, bool) or not trade_count.is_integer() or trade_count < 0:
+        raise HTTPException(409, "Baseline has an invalid trade count.")
 
     return {
         "detail": detail,
         "config": config,
         "metrics": metrics,
         "trades": trades,
-        "trade_count": trade_count,
+        "trade_count": int(trade_count),
         "strategy_id": strategy_id,
         "symbol": symbol,
         "timeframe": timeframe,
         "start_date": start_date,
         "end_date": end_date,
-        "fee_bps": _coerce_float(config.get("fee_bps"), 0.0) if config.get("fee_bps") is not None else None,
-        "slippage_bps": _coerce_float(config.get("slippage_bps"), 0.0) if config.get("slippage_bps") is not None else None,
+        "fee_bps": _cost_bps("fee_bps"),
+        "slippage_bps": _cost_bps("slippage_bps"),
+        "contract": contract,
+        "data_venue": config.get("data_venue"),
+        "as_of": config.get("as_of"),
+        # Engine 13 started storing the first scored bar. Older baselines
+        # store the first loaded bar, with the indicator history included.
+        "scored_start": (artifact_engine_version(config) or 0) >= 13,
         "params": config.get("params") if isinstance(config.get("params"), dict) else {},
         "definition_json": config.get("definition_json") if isinstance(config.get("definition_json"), dict) else None,
         # A whole-window baseline (the gauntlet's holdout confirmation) is
         # rerun the same way so its reruns score the bars it scored.
         "whole_window": bool(config.get("whole_window")),
     }
+
+
+def _rerun_options(
+    context: dict,
+    body: ParamJitterBody | CostStressBody,
+    strategy_type: str,
+    params: dict,
+) -> dict:
+    """Keep the replay on the selected baseline's market, parameters and execution."""
+    from forven.api_core import get_settings
+    from forven.strategies.execution_contract import parameter_identity
+    from forven.symbols import normalize_symbol
+
+    if context["strategy_id"] != body.strategy_id:
+        raise HTTPException(409, "The selected baseline belongs to a different strategy.")
+    if isinstance(body, CostStressBody) and (
+        normalize_symbol(body.symbol).symbol != normalize_symbol(context["symbol"]).symbol
+        or body.timeframe != context["timeframe"]
+    ):
+        raise HTTPException(409, "The cost-stress market or timeframe differs from the selected baseline.")
+
+    config = context["config"]
+    contract = context["contract"]
+    # The engine reads this switch directly from settings, so a replay
+    # cannot reconstruct an earlier funding policy by supplying kwargs.
+    if "include_funding" in contract and (
+        contract["include_funding"] is not bool(get_settings().get("backtest_include_funding", True))
+    ):
+        raise HTTPException(409, "Funding settings have changed since the selected baseline.")
+    baseline_params = contract.get("params", config.get("params"))
+    if baseline_params is not None and (
+        not isinstance(baseline_params, dict)
+        or parameter_identity(strategy_type, baseline_params) != parameter_identity(strategy_type, params)
+    ):
+        # The result is stamped with the current strategy's parameter hash.
+        # A different baseline cannot supply evidence for that configuration.
+        raise HTTPException(409, "Strategy parameters have changed since the selected baseline.")
+    as_of = context["as_of"]
+    if as_of and body.as_of and as_of != body.as_of and (
+        pd.to_datetime(as_of, utc=True, errors="coerce") != pd.to_datetime(body.as_of, utc=True, errors="coerce")
+    ):
+        raise HTTPException(409, "The requested data snapshot differs from the selected baseline.")
+    options = {
+        "as_of": as_of or body.as_of,
+        "data_venue": context["data_venue"],
+        "regime_gate": contract.get("regime_gate", False),
+    }
+    for key in ("leverage", "initial_capital", "trade_mode", "execution_controls"):
+        value = contract.get(key, config.get(key))
+        if value is not None:
+            options[key] = value
+    return options
 
 
 def _extract_primary_backtest_metrics(run: dict) -> dict:
@@ -753,11 +835,19 @@ def _extract_primary_backtest_metrics(run: dict) -> dict:
 
 
 def _snapshot_from_metrics(metrics_blob: dict) -> dict:
+    raw = metrics_blob.get("sharpe", metrics_blob.get("sharpe_ratio"))
+    sharpe = _coerce_float(raw, float("nan"))
+    if isinstance(raw, bool) or not math.isfinite(sharpe):
+        raise HTTPException(500, "Cost-stress rerun did not report a finite Sharpe.")
+    count = metrics_blob.get("total_trades", metrics_blob.get("trades"))
+    trades = _coerce_float(count, float("nan"))
+    if isinstance(count, bool) or not trades.is_integer() or trades < 0:
+        raise HTTPException(500, "Cost-stress rerun did not report a valid trade count.")
     return {
-        "sharpe": round(_coerce_float(metrics_blob.get("sharpe", metrics_blob.get("sharpe_ratio"))), 3),
+        "sharpe": sharpe,
         "total_return": round(_coerce_float(metrics_blob.get("total_return_pct", metrics_blob.get("total_return"))), 5),
         "max_drawdown": round(_coerce_float(metrics_blob.get("max_drawdown_pct", metrics_blob.get("max_drawdown"))), 5),
-        "total_trades": int(_coerce_float(metrics_blob.get("total_trades", metrics_blob.get("trades")), 0.0) or 0),
+        "total_trades": int(trades),
         "win_rate": round(_coerce_float(metrics_blob.get("win_rate", metrics_blob.get("win_rate_pct"))), 5),
         "profit_factor": round(_coerce_float(metrics_blob.get("profit_factor")), 5),
     }
@@ -794,25 +884,20 @@ def _load_rerun_candles(
     max_bars: int | None = _RERUN_MAX_BARS,
     as_of: str | None = None,
     warmup_bars: int = 210,
-):
+    data_venue: str | None = None,
+) -> pd.DataFrame:
     """Load candles for a robustness rerun over the strategy's ACTUAL window.
 
     Prefers the baseline backtest's (or an explicitly requested) date range so the
     rerun trades like the baseline did, instead of a fixed recent slice that can
     legitimately contain zero trades. Caps at ``max_bars`` (keeping the most
-    recent bars) so sub-hourly windows can't blow up compute; falls back to a
-    recent ``max_bars`` window when no date range is available. ``max_bars=None``
-    replays the dated window whole and never falls back to a different one.
-
-    A baseline's persisted start is the first bar it LOADED, warm-up included, so
-    callers replaying a baseline window pass ``warmup_bars=0``. Adding the default
-    210 again moved the rerun's in-sample/out-of-sample split ~63 bars earlier
-    than the baseline's, so the "unchanged" rerun no longer reproduced it.
+    recent bars) so sub-hourly windows can't blow up compute. Only undated
+    requests can use recent bars. An unavailable dated window stays empty.
     """
     from forven.strategies.backtest import load_backtest_candles
 
     candles = None
-    if start_date and end_date:
+    if start_date or end_date:
         candles = load_backtest_candles(
             asset=symbol,
             timeframe=timeframe,
@@ -820,19 +905,20 @@ def _load_rerun_candles(
             end_date=end_date,
             as_of=as_of,
             warmup_bars=warmup_bars,
+            data_venue=data_venue,
+            **({"bars": max_bars} if max_bars and not (start_date and end_date) else {}),
         )
         if candles is not None and not candles.empty and max_bars is not None and len(candles) > max_bars:
             candles = candles.tail(max_bars)
-    if max_bars is None:
-        return candles if candles is not None else pd.DataFrame()
-    if candles is None or candles.empty:
+    elif max_bars is not None:
         candles = load_backtest_candles(
             asset=symbol,
             timeframe=timeframe,
             bars=max_bars,
             as_of=as_of,
+            data_venue=data_venue,
         )
-    return candles
+    return candles if candles is not None else pd.DataFrame()
 
 
 def _raise_missing_trade_artifacts(test_label: str) -> None:
@@ -844,6 +930,21 @@ def _raise_missing_trade_artifacts(test_label: str) -> None:
             "this strategy/window so trade rows are persisted, then rerun the robustness test."
         ),
     )
+
+
+def _baseline_trade_rows(context: dict, test_label: str) -> list[dict]:
+    count = int(context.get("trade_count") or 0)
+    if count <= 0:
+        _raise_zero_trade_prerequisite("Baseline backtest")
+    trades = context["trades"]
+    if not trades:
+        _raise_missing_trade_artifacts(test_label)
+    if len(trades) != count:
+        raise HTTPException(
+            400, f"{test_label} found {len(trades)} trade rows for {count} baseline trades. "
+            "The complete trade record is required.",
+        )
+    return trades
 
 
 def _jitter_pass_rate(sharpes_arr, original_sharpe: float, allowed_degradation: float) -> float:
@@ -934,7 +1035,7 @@ def _prepare_cost_stress_context(body: CostStressBody) -> dict:
         "timeframe": body.timeframe,
         "start_date": body.start_date,
         "end_date": body.end_date,
-        "baseline_result_id": None,
+        "baseline_result_id": body.baseline_result_id,
     }
 
 
@@ -1091,19 +1192,19 @@ def _monte_carlo_bootstrap_worker(
     rng = np.random.default_rng(42)
     returns_arr = _finite_array(returns)
     n_trades = len(returns)
-    # Preserve the original loop/output semantics exactly: the loop is clamped to >=1
-    # iteration, while the path-sampling stride and the reported n_simulations use the
-    # RAW requested count (so a degenerate 0 request reports 0, as before).
+    if not n_trades or returns_arr.size != n_trades:
+        raise ValueError("Monte Carlo needs finite returns for all baseline trades")
     n_simulations = int(n_simulations)
-    n_iterations = max(n_simulations, 1)
     initial_capital = float(initial_capital)
+    if n_simulations <= 0 or not math.isfinite(initial_capital) or initial_capital <= 0:
+        raise ValueError("Monte Carlo needs a positive simulation count and starting capital")
     final_returns: list[float] = []
     max_drawdowns: list[float] = []
     sharpes: list[float] = []
     equity_paths: list[list[float]] = []
     max_paths = 50
 
-    for sim_idx in range(n_iterations):
+    for sim_idx in range(n_simulations):
         sampled = rng.choice(returns_arr, size=n_trades, replace=True)
         equity_factors = np.cumprod(1.0 + sampled)
         equity = equity_factors * initial_capital
@@ -1138,6 +1239,8 @@ def _monte_carlo_bootstrap_worker(
 
     final_returns_arr = _finite_array(final_returns)
     max_drawdowns_arr = _finite_array(max_drawdowns)
+    if final_returns_arr.size != n_simulations or max_drawdowns_arr.size != n_simulations:
+        raise ValueError("Monte Carlo could not measure every simulated path")
     sharpes_arr = _finite_array(sharpes)
     percentile_rank = (
         float(np.mean(final_returns_arr <= original_return) * 100.0)
@@ -1145,8 +1248,11 @@ def _monte_carlo_bootstrap_worker(
         else 0.0
     )
     max_dd_percentiles = _percentile_distribution(max_drawdowns_arr)
-    prob_profitable = round(float(np.mean(final_returns_arr > 0) * 100.0), 1) if final_returns_arr.size else 0.0
-    max_dd_p95 = float(max_dd_percentiles.get("p95", 0.0) or 0.0)
+    # Rounded distribution summaries are for charts. A drawdown of 40.004%
+    # must still breach a 40% cap even when both display as 40.00%.
+    profitable_ratio = float(np.mean(final_returns_arr > 0))
+    prob_profitable = profitable_ratio * 100.0
+    max_dd_p95 = float(np.percentile(max_drawdowns_arr, 95))
     verdict_reasons: list[str] = []
     if prob_profitable < mc_profitable_min:
         verdict_reasons.append(
@@ -1172,7 +1278,7 @@ def _monte_carlo_bootstrap_worker(
         "n_simulations": int(n_simulations),
         "n_trades": n_trades,
         "percentile_rank": round(percentile_rank, 1),
-        "percentile_score": round(prob_profitable / 100.0, 5),
+        "percentile_score": profitable_ratio,
         "return_distribution": _percentile_distribution(final_returns_arr),
         "drawdown_distribution": max_dd_percentiles,
         "sharpe_distribution": _percentile_distribution(sharpes_arr),
@@ -1189,7 +1295,7 @@ def _monte_carlo_bootstrap_worker(
         "return_histogram": _make_histogram(final_returns_arr),
         "drawdown_histogram": _make_histogram(max_drawdowns_arr),
         "sharpe_histogram": _make_histogram(sharpes_arr),
-        "max_dd_p95_ratio": round(float(max_dd_p95 / 100.0), 5),
+        "max_dd_p95_ratio": max_dd_p95 / 100.0,
     }
 
 
@@ -1271,26 +1377,19 @@ def _run_monte_carlo_bootstrap(
 
 def _run_monte_carlo_analysis(body: MonteCarloBody) -> dict:
     context = _result_context_from_detail(body.result_id)
-    trades = context["trades"]
-    if int(context.get("trade_count") or 0) <= 0:
-        _raise_zero_trade_prerequisite("Baseline backtest")
-    if not trades:
-        _raise_missing_trade_artifacts("Monte Carlo")
+    trades = _baseline_trade_rows(context, "Monte Carlo")
+    if body.n_simulations <= 0 or not math.isfinite(body.initial_capital) or body.initial_capital <= 0:
+        raise HTTPException(400, "Monte Carlo needs a positive simulation count and starting capital.")
 
+    capital = context.get("contract", {}).get("initial_capital", body.initial_capital)
     returns: list[float] = []
     for trade in trades:
-        ret = _coerce_trade_return_ratio(trade)
-        if ret in (None, 0.0):
-            pnl = _coerce_float(trade.get("pnl"), 0.0)
-            if pnl != 0 and body.initial_capital > 0:
-                ret = pnl / body.initial_capital
+        ret = _measured_trade_return(trade, capital)
         if ret is None or not np.isfinite(ret):
-            continue
-        returns.append(max(float(ret), -0.999))
-    if not returns:
-        raise HTTPException(400, "No valid trade returns found in the baseline backtest result.")
+            raise HTTPException(400, "Monte Carlo requires measured returns for all baseline trade rows.")
+        returns.append(ret)
 
-    metrics = context["detail"].get("metrics") if isinstance(context["detail"].get("metrics"), dict) else {}
+    metrics = _extract_primary_backtest_metrics(context["detail"])
     original_sharpe = _coerce_float(metrics.get("sharpe_ratio", metrics.get("sharpe")), 0.0)
     original_return = _coerce_float(metrics.get("total_return", metrics.get("total_return_pct")), 0.0)
     if abs(original_return) <= 1.0:
@@ -1324,10 +1423,10 @@ class JitterConfigurationError(HTTPException):
 
 
 def _run_param_jitter_analysis(body: ParamJitterBody, *, outer_budget_s: float | None = None) -> dict:
-    from forven.api_core import get_backtest_result
     from forven.gauntlet.legitimacy import PARAM_JITTER_MIN_RERUNS
     from forven.gauntlet.settings import PARAM_JITTER_MIN_BARS, jitter_max_iterations
     from forven.strategies.backtest import backtest_strategy
+    from forven.strategies.execution_contract import EXECUTION_WARMUP
 
     baseline_context = _result_context_from_detail(body.result_id)
     if not baseline_context["symbol"] or not baseline_context["timeframe"]:
@@ -1361,8 +1460,8 @@ def _run_param_jitter_analysis(body: ParamJitterBody, *, outer_budget_s: float |
 
     row = _load_strategy_row(body.strategy_id)
     strategy_type, base_params = _extract_strategy_info(row)
-    baseline_result = get_backtest_result(body.result_id, remote_skip=True)
-    baseline_metrics = baseline_result.get("metrics") if isinstance(baseline_result.get("metrics"), dict) else {}
+    options = _rerun_options(baseline_context, body, strategy_type, base_params)
+    baseline_metrics = _extract_primary_backtest_metrics(baseline_context["detail"])
     original_sharpe = _coerce_float(baseline_metrics.get("sharpe_ratio", baseline_metrics.get("sharpe")), 0.0)
     original_return = _coerce_float(
         baseline_metrics.get("total_return", baseline_metrics.get("total_return_pct")),
@@ -1398,6 +1497,10 @@ def _run_param_jitter_analysis(body: ParamJitterBody, *, outer_budget_s: float |
             "iterations": [],
         }
 
+    if not math.isfinite(body.jitter_pct) or body.jitter_pct <= 0:
+        raise HTTPException(400, "Parameter jitter requires a positive, finite perturbation.")
+    if not any(base_params[key] != 0 for key in numeric_keys):
+        raise HTTPException(400, "A percentage perturbation cannot vary zero-valued parameters.")
     if iteration_cap < PARAM_JITTER_MIN_RERUNS:
         raise JitterConfigurationError(
             422,
@@ -1409,14 +1512,20 @@ def _run_param_jitter_analysis(body: ParamJitterBody, *, outer_budget_s: float |
     # trades the baseline produced. The old fixed 720-bar (~30-day) recent window
     # produced zero trades for low-frequency strategies that didn't trade in the
     # most recent month (e.g. range-bound regimes), false-failing a required test.
+    scored_start = baseline_context["scored_start"] and baseline_context.get("start_date")
+    if scored_start:
+        # backtest_strategy separates context from scored bars when given
+        # dates, including when it receives preloaded candles.
+        options.update(start_date=scored_start, end_date=baseline_context.get("end_date"))
     candles = _load_rerun_candles(
         baseline_context["symbol"],
         baseline_context["timeframe"],
         start_date=baseline_context.get("start_date"),
         end_date=baseline_context.get("end_date"),
         max_bars=jitter_max_bars,
-        as_of=body.as_of,
-        warmup_bars=0,  # the baseline's start already includes its warm-up
+        as_of=options["as_of"],
+        data_venue=options["data_venue"],
+        warmup_bars=EXECUTION_WARMUP if scored_start else 0,
     )
     if candles.empty:
         raise HTTPException(400, "No candle data available for parameter jitter reruns.")
@@ -1469,11 +1578,18 @@ def _run_param_jitter_analysis(body: ParamJitterBody, *, outer_budget_s: float |
 
     perturbations: list[dict] = []
     for _ in range(n_iters):
-        perturbed_params = dict(base_params)
-        for key in numeric_keys:
-            factor = 1.0 + rng.uniform(-body.jitter_pct / 100.0, body.jitter_pct / 100.0)
-            perturbed_params[key] = _jitter_param_value(base_params[key], factor)
-        perturbations.append(perturbed_params)
+        # A draw can clamp back to the baseline (e.g. an integer period
+        # of one). It cannot supply evidence that the edge survived a change.
+        for _attempt in range(32):
+            perturbed_params = dict(base_params)
+            for key in numeric_keys:
+                factor = 1.0 + rng.uniform(-body.jitter_pct / 100.0, body.jitter_pct / 100.0)
+                perturbed_params[key] = _jitter_param_value(base_params[key], factor)
+            if perturbed_params != base_params:
+                perturbations.append(perturbed_params)
+                break
+        else:
+            raise HTTPException(400, "Parameter jitter could not generate a changed parameter set.")
 
     def _rerun(perturbed_params: dict) -> dict:
         return backtest_strategy(
@@ -1487,20 +1603,25 @@ def _run_param_jitter_analysis(body: ParamJitterBody, *, outer_budget_s: float |
             slippage_bps=baseline_context["slippage_bps"],
             persist_legacy_run=False,
             candles_df=candles,
-            regime_gate=False,  # Robustness tests evaluate param stability, not regime fit
             sync_strategy_state=False,  # perturbed params must never overwrite stored metrics or auto-promote
-            as_of=body.as_of,
             whole_window=bool(baseline_context.get("whole_window")),
+            **options,
         )
 
     def _reference() -> dict:
-        # The unperturbed rerun goes FIRST, inside the sweep and its deadline. It
-        # used to run after the sweep, so a slow strategy spent one more full rerun
-        # after the deadline fired. A failure falls back to the persisted Sharpe.
-        try:
-            return _rerun(dict(base_params))
-        except Exception as exc:  # noqa: BLE001
-            return {"error": str(exc)}
+        # Keep the reference inside the sweep's deadline. Its failure must
+        # stop the sweep before we grade reruns against the wrong window.
+        result = _rerun(dict(base_params))
+        if result.get("error"):
+            raise HTTPException(500, f"Parameter-jitter reference failed: {result['error']}")
+        metrics = _extract_primary_backtest_metrics(result)
+        raw = metrics.get("sharpe", metrics.get("sharpe_ratio"))
+        trades = metrics.get("total_trades", metrics.get("trades"))
+        count = _coerce_float(trades, float("nan"))
+        if (isinstance(raw, bool) or not math.isfinite(_coerce_float(raw, float("nan")))
+                or isinstance(trades, bool) or not count.is_integer() or count <= 0):
+            raise HTTPException(500, "Parameter-jitter reference needs a measured Sharpe and trade evidence.")
+        return result
 
     # Deadline generous enough to COMPLETE the (now feasibly-sized) sample at the estimated
     # per-rerun cost; honour a larger operator-configured deadline, and hard-cap so a
@@ -1583,15 +1704,9 @@ def _run_param_jitter_analysis(body: ParamJitterBody, *, outer_budget_s: float |
     # original_sharpe. When the baseline window exceeds the rerun cap, comparing jittered
     # reruns (short window) against the full-window Sharpe confounds window-sensitivity
     # with parameter-sensitivity. cost_stress already anchors to a same-window baseline;
-    # this gives param_jitter the same apples-to-apples reference. Falls back to
-    # original_sharpe if the unperturbed rerun fails.
-    reference_sharpe = original_sharpe
-    if isinstance(reference_run, dict) and not reference_run.get("error"):
-        # Same measure as the jittered reruns above.
-        _ref_metrics = _extract_primary_backtest_metrics(reference_run)
-        reference_sharpe = _coerce_float(
-            _ref_metrics.get("sharpe", _ref_metrics.get("sharpe_ratio")), original_sharpe
-        )
+    # this gives param_jitter the same apples-to-apples reference.
+    reference_metrics = _extract_primary_backtest_metrics(reference_run)
+    reference_sharpe = float(reference_metrics.get("sharpe", reference_metrics.get("sharpe_ratio")))
     jitter_pass_rate = _jitter_pass_rate(sharpes_arr, reference_sharpe, allowed_degradation)
     # A small manual probe may report its observations, but it cannot issue a
     # quality verdict below the same evidence floor enforced on promotion.
@@ -1635,6 +1750,7 @@ def _run_param_jitter_analysis(body: ParamJitterBody, *, outer_budget_s: float |
 def _run_cost_stress_analysis(body: CostStressBody) -> dict:
     from forven.api_core import get_settings
     from forven.strategies.backtest import backtest_strategy
+    from forven.strategies.execution_contract import EXECUTION_WARMUP
 
     row = _load_strategy_row(body.strategy_id)
     strategy_type, params = _extract_strategy_info(row)
@@ -1646,19 +1762,24 @@ def _run_cost_stress_analysis(body: CostStressBody) -> dict:
     base_slippage = float(settings.get("backtest_slippage_bps", 2.0))
     baseline_fee_source = "settings_default"
     baseline_ctx = None
-    if getattr(body, "baseline_result_id", None):
-        try:
-            baseline_ctx = _result_context_from_detail(body.baseline_result_id)
-        except HTTPException:
-            baseline_ctx = None
-        if baseline_ctx is not None:
-            ctx_fee = baseline_ctx.get("fee_bps")
-            ctx_slip = baseline_ctx.get("slippage_bps")
-            if ctx_fee is not None:
-                base_fee = float(ctx_fee)
-                baseline_fee_source = "baseline_result"
-            if ctx_slip is not None:
-                base_slippage = float(ctx_slip)
+    options = {"regime_gate": False, "as_of": body.as_of, "data_venue": None}
+    if body.baseline_result_id:
+        baseline_ctx = _result_context_from_detail(body.baseline_result_id)
+        options = _rerun_options(baseline_ctx, body, strategy_type, params)
+        if baseline_ctx["fee_bps"] is not None:
+            base_fee = baseline_ctx["fee_bps"]
+            baseline_fee_source = "baseline_result"
+        if baseline_ctx["slippage_bps"] is not None:
+            base_slippage = baseline_ctx["slippage_bps"]
+
+    stressed_fee = base_fee * body.fee_multiplier
+    stressed_slippage = base_slippage * body.slippage_multiplier
+    if (
+        not all(math.isfinite(cost) and cost >= 0 for cost in (base_fee, base_slippage, stressed_fee, stressed_slippage))
+        or min(body.fee_multiplier, body.slippage_multiplier) < 1
+        or (stressed_fee == base_fee and stressed_slippage == base_slippage)
+    ):
+        raise HTTPException(400, "Cost stress must increase fees or slippage without reducing either.")
 
     # Rerun over the strategy's ACTUAL window (capped) so the rerun produces the
     # same trades the baseline did. Prefer an explicit requested window (UI date
@@ -1669,12 +1790,12 @@ def _run_cost_stress_analysis(body: CostStressBody) -> dict:
     win_start = (str(getattr(body, "start_date", "") or "").strip()) or None
     win_end = (str(getattr(body, "end_date", "") or "").strip()) or None
     requested_window = bool(win_start or win_end)
-    # A requested start gets the usual warm-up before it; a baseline's persisted
-    # start already includes one (see _load_rerun_candles).
-    warmup_bars = 210 if win_start else 0
+    scored_start = bool(win_start or (baseline_ctx and baseline_ctx["scored_start"]))
     if (not win_start or not win_end) and baseline_ctx is not None:
         win_start = win_start or baseline_ctx.get("start_date")
         win_end = win_end or baseline_ctx.get("end_date")
+    if win_start and scored_start:
+        options.update(start_date=win_start, end_date=win_end)
     # Judge the costs on the evidence the strategy was validated on. The baseline's
     # window is replayed whole: the baseline already ran that exact frame, so it is
     # computable, and only the costs differ between the two reruns and the baseline.
@@ -1705,8 +1826,9 @@ def _run_cost_stress_analysis(body: CostStressBody) -> dict:
         start_date=win_start,
         end_date=win_end,
         max_bars=cost_stress_max_bars,
-        as_of=body.as_of,
-        warmup_bars=warmup_bars,
+        as_of=options["as_of"],
+        data_venue=options["data_venue"],
+        warmup_bars=EXECUTION_WARMUP if win_start and scored_start else 0,
     )
     if candles.empty:
         raise HTTPException(400, "No candle data available for cost-stress reruns.")
@@ -1724,12 +1846,11 @@ def _run_cost_stress_analysis(body: CostStressBody) -> dict:
         slippage_bps=base_slippage,
         persist_legacy_run=False,
         candles_df=candles,
-        regime_gate=False,  # Cost-stress tests parameter sensitivity, not regime fit
         # Canonical params, but a rerun (possibly over a different window, with
         # non-default fees) — its metrics must not refresh the strategy row.
         sync_strategy_state=False,
-        as_of=body.as_of,
         whole_window=whole_window,
+        **options,
     )
     baseline_error = str(baseline_run.get("error") or "").strip()
     if baseline_error:
@@ -1742,14 +1863,13 @@ def _run_cost_stress_analysis(body: CostStressBody) -> dict:
         params=params,
         bars=len(candles),
         timeframe=body.timeframe,
-        fee_bps=base_fee * float(body.fee_multiplier),
-        slippage_bps=base_slippage * float(body.slippage_multiplier),
+        fee_bps=stressed_fee,
+        slippage_bps=stressed_slippage,
         persist_legacy_run=False,
         candles_df=candles,
-        regime_gate=False,  # Cost-stress tests parameter sensitivity, not regime fit
         sync_strategy_state=False,  # stressed costs must never overwrite stored metrics or auto-promote
-        as_of=body.as_of,
         whole_window=whole_window,
+        **options,
     )
     stressed_error = str(stressed_run.get("error") or "").strip()
     if stressed_error:
@@ -1761,9 +1881,9 @@ def _run_cost_stress_analysis(body: CostStressBody) -> dict:
         _raise_zero_trade_prerequisite("Cost-stress baseline rerun")
     if int(stressed_metrics.get("total_trades") or 0) <= 0:
         _raise_zero_trade_prerequisite("Cost-stress stressed rerun")
-    degradation_pct = 0.0
-    if baseline_metrics["sharpe"] != 0:
-        degradation_pct = round((1.0 - stressed_metrics["sharpe"] / baseline_metrics["sharpe"]) * 100.0, 1)
+    degradation_pct = None
+    if baseline_metrics["sharpe"] > 0:
+        degradation_pct = (1.0 - stressed_metrics["sharpe"] / baseline_metrics["sharpe"]) * 100.0
 
     from forven.policy import load_pipeline_config
 
@@ -1772,6 +1892,8 @@ def _run_cost_stress_analysis(body: CostStressBody) -> dict:
 
     return {
         "method": "rerun_cost_stress",
+        "start_date": baseline_run.get("start_date") or win_start,
+        "end_date": baseline_run.get("end_date") or win_end,
         "fee_multiplier": body.fee_multiplier,
         "slippage_multiplier": body.slippage_multiplier,
         "base_fee_bps": base_fee,
@@ -1786,11 +1908,11 @@ def _run_cost_stress_analysis(body: CostStressBody) -> dict:
 
 
 def _regime_classify_trades_worker(candles: "pd.DataFrame", trades: list[dict]) -> dict:
-    """Classify each trade by its entry-bar regime — the regime-split compute core.
+    """Classify trades using the regime known when each order was signalled.
 
-    This is the GIL-bound hotspot of the regime-split step: for every trade it slices
-    the candle frame up to the entry bar and runs ``_detect_entry_regime`` (RSI/ADX/EMA
-    over the prefix). It touches no database and its inputs (a candles frame + plain
+    Modern artifacts carry the kernel's signal-bar label. Legacy artifacts
+    need RSI/ADX/EMA computed over the prefix strictly before the fill.
+    It touches no database and its inputs (a candles frame + plain
     trade dicts) are picklable, so ``_run_regime_split_analysis`` offloads it to an
     isolated subprocess (mirroring the isolated backtest workers). MODULE-LEVEL so
     spawn-based ProcessPoolExecutor can pickle it on Windows. Deterministic — same
@@ -1799,7 +1921,8 @@ def _regime_classify_trades_worker(candles: "pd.DataFrame", trades: list[dict]) 
     Returns the by-regime return/PnL buckets and the unresolved tally; the (light)
     per-regime aggregation + verdict stay in the caller so its logic is unchanged.
     """
-    from forven.strategies.backtest import _detect_entry_regime
+    from forven.strategies.backtest import REGIME_KEYS, _detect_entry_regime
+    from forven.strategies.execution_contract import EXECUTION_WARMUP
 
     by_regime_returns: dict[str, list[float]] = defaultdict(list)
     by_regime_pnl: dict[str, list[float]] = defaultdict(list)
@@ -1812,21 +1935,29 @@ def _regime_classify_trades_worker(candles: "pd.DataFrame", trades: list[dict]) 
             unresolved_trades += 1
             unresolved_reasons["missing_entry_time"] += 1
             continue
-        idx = int(candles.index.searchsorted(entry_ts, side="right")) - 1
-        if idx < 210:
-            unresolved_trades += 1
-            unresolved_reasons["insufficient_history"] += 1
-            continue
-        regime = str(_detect_entry_regime(candles.iloc[: idx + 1]) or "").strip()
-        if not regime:
+        regime = str(trade.get("regime") or "").strip().upper()
+        if regime not in REGIME_KEYS:
+            idx = int(candles.index.searchsorted(entry_ts, side="left"))
+            if idx >= len(candles) or candles.index[idx] != entry_ts:
+                unresolved_trades += 1
+                unresolved_reasons["missing_fill_bar"] += 1
+                continue
+            if idx < EXECUTION_WARMUP:
+                unresolved_trades += 1
+                unresolved_reasons["insufficient_history"] += 1
+                continue
+            # The order fills at the next bar's open. Its final high,
+            # low and close are still in the future at that point.
+            regime = str(_detect_entry_regime(candles.iloc[:idx]) or "").strip()
+        if regime not in REGIME_KEYS:
             unresolved_trades += 1
             unresolved_reasons["unclassified"] += 1
             continue
-        ret_ratio = _coerce_trade_return_ratio(trade)
+        ret_ratio = _measured_trade_return(trade, 10_000.0)
         if ret_ratio is None:
-            # Derive a return from PnL + initial notional as a last resort.
-            pnl_val = _coerce_trade_pnl(trade)
-            ret_ratio = pnl_val / 10_000.0 if pnl_val else 0.0
+            unresolved_trades += 1
+            unresolved_reasons["missing_return"] += 1
+            continue
         by_regime_returns[regime].append(float(ret_ratio))
         by_regime_pnl[regime].append(_coerce_trade_pnl(trade))
 
@@ -1891,37 +2022,39 @@ def _run_regime_classification(candles: "pd.DataFrame", trades: list[dict]) -> d
 
 
 def _run_regime_split_analysis(body: RegimeSplitBody) -> dict:
-    from forven.strategies.backtest import load_backtest_candles
+    from forven.strategies.backtest import REGIME_KEYS, load_backtest_candles
 
     context = _result_context_from_detail(body.result_id)
-    trades = context["trades"]
-    if int(context.get("trade_count") or 0) <= 0:
-        _raise_zero_trade_prerequisite("Baseline backtest")
-    if not trades:
-        _raise_missing_trade_artifacts("Regime split")
+    trades = _baseline_trade_rows(context, "Regime split")
     if not context["symbol"] or not context["timeframe"]:
         raise HTTPException(400, "Baseline backtest is missing symbol/timeframe metadata.")
 
-    entry_times = [ts for ts in (_coerce_trade_timestamp(trade) for trade in trades) if ts is not None]
-    if not entry_times:
-        raise HTTPException(400, "Regime split requires trade entry timestamps.")
-
-    candles = load_backtest_candles(
-        asset=context["symbol"],
-        timeframe=context["timeframe"],
-        bars=720,
-        start_date=(min(entry_times) - pd.Timedelta(days=60)).isoformat(),
-        end_date=context["end_date"] or max(entry_times).isoformat(),
-    )
-    if candles.empty:
-        raise HTTPException(400, "No candle data available for regime classification.")
+    if all(str(trade.get("regime") or "").strip().upper() in REGIME_KEYS for trade in trades):
+        # Kernel labels came from the exact baseline window. No lake read
+        # or indicator computation is needed for a fully labelled artifact.
+        classified = _regime_classify_trades_worker(pd.DataFrame(), trades)
+    else:
+        entry_times = [ts for ts in (_coerce_trade_timestamp(trade) for trade in trades) if ts is not None]
+        if not entry_times:
+            raise HTTPException(400, "Regime split requires trade entry timestamps.")
+        candles = load_backtest_candles(
+            asset=context["symbol"],
+            timeframe=context["timeframe"],
+            bars=720,
+            start_date=(min(entry_times) - pd.Timedelta(days=60)).isoformat(),
+            end_date=context["end_date"] or max(entry_times).isoformat(),
+            as_of=context.get("as_of"),
+            data_venue=context.get("data_venue"),
+        )
+        if candles.empty:
+            raise HTTPException(400, "No candle data available for regime classification.")
+        classified = _run_regime_classification(candles, trades)
 
     # Bucket trades by regime using *return* (dimensionless, position-size-invariant)
     # rather than absolute PnL dollars. Absolute PnL double-counts position sizing
     # decisions and is misleading when comparing regime profitability. The per-trade
     # classification (the RSI/ADX/EMA hotspot) is offloaded to an isolated subprocess;
     # the light aggregation + verdict below stay in-thread.
-    classified = _run_regime_classification(candles, trades)
     by_regime_returns: dict[str, list[float]] = defaultdict(list, classified["by_regime_returns"])
     by_regime_pnl: dict[str, list[float]] = defaultdict(list, classified["by_regime_pnl"])
     unresolved_trades = int(classified["unresolved_trades"])
@@ -1931,6 +2064,11 @@ def _run_regime_split_analysis(body: RegimeSplitBody) -> dict:
         raise HTTPException(
             400,
             "Regime labeling is unavailable for this result window; no trades could be classified.",
+        )
+    if unresolved_trades:
+        raise HTTPException(
+            400, f"Regime split could not classify {unresolved_trades} of {len(trades)} baseline trades "
+            f"({', '.join(sorted(unresolved_reasons))}). Check the dataset and trade rows.",
         )
 
     regimes: list[dict] = []
@@ -1975,7 +2113,7 @@ def _run_regime_split_analysis(body: RegimeSplitBody) -> dict:
     dropped_regimes = [r["name"] for r in regimes if r["trade_count"] < min_trades_per_regime]
 
     # Profitable measured in return space, over the QUALIFYING regimes only.
-    profitable_regimes = sum(1 for item in scored_regimes if item["total_return_pct"] > 0)
+    profitable_regimes = sum(math.fsum(by_regime_returns[item["name"]]) > 0 for item in scored_regimes)
     dominant_regime = max(regimes, key=lambda item: item["trade_count"])["name"] if regimes else "UNKNOWN"
     _weakest_pool = scored_regimes or regimes
     weakest_regime = min(_weakest_pool, key=lambda item: item["win_rate"])["name"] if _weakest_pool else "UNKNOWN"
@@ -2013,7 +2151,7 @@ def _run_regime_split_analysis(body: RegimeSplitBody) -> dict:
         "regimes": regimes,
         "dominant_regime": dominant_regime,
         "weakest_regime": weakest_regime,
-        "profitable_regime_share": round(profitable_share, 3),
+        "profitable_regime_share": profitable_share,
         "verdict": verdict,
         "verdict_reasons": verdict_reasons,
         "verdict_threshold": round(profitable_min, 3),
@@ -2274,11 +2412,10 @@ def _test_pass_margin(result_type: str, metrics: dict, config: dict) -> float:
             return _clamp01((v - thr) / denom)
 
         if rt in ("param_jitter", "parameter_jitter"):
+            from forven.gauntlet.legitimacy import jitter_retention_rate
+
             thr = float(rcfg.get("param_jitter_pass_rate_min", 0.70) or 0.70)
-            v = _num("pass_rate", "stable_pct")
-            if v is None:
-                pp = _num("pct_positive_sharpe")
-                v = pp / 100.0 if pp is not None and pp > 1 else pp
+            v = jitter_retention_rate(metrics)
             if v is None:
                 return 0.5
             denom = max(1.0 - thr, 0.01)
@@ -2334,7 +2471,7 @@ def compute_composite_robustness_score(strategy_id: str) -> dict | None:
     if not rows:
         return None
 
-    from forven.policy import is_nonresult_wfa_row, load_pipeline_config
+    from forven.policy import is_nonresult_wfa_row, load_pipeline_config, validation_staleness
 
     gauntlet_cfg = load_pipeline_config().get("gauntlet", {})
     min_trades = int(gauntlet_cfg.get("min_trades", 10) or 10)
@@ -2359,6 +2496,10 @@ def compute_composite_robustness_score(strategy_id: str) -> dict | None:
         if rt == "walk_forward" and is_nonresult_wfa_row(metrics):
             continue
         seen.add(rt)
+        # A stale verdict claims its type but cannot contribute a measurement
+        # or let an older, more favourable result take its place.
+        if any(validation_staleness(row, config).values()):
+            continue
         passed_result, reason = _validation_row_passed(
             rt,
             metrics,
@@ -2413,11 +2554,32 @@ def compute_composite_robustness_score(strategy_id: str) -> dict | None:
     }
 
 
+def _score_owner(conn: sqlite3.Connection, strategy_id: str) -> str | None:
+    """Only the current workflow attempt or an unclaimed candidate can publish a score."""
+    from forven.candidate_review import fallback_promotion_token, review, REVIEW_COLUMNS
+    from forven.gauntlet.worker import attempt_is_current, current_attempt
+    from forven.util import normalize_stage
+
+    row = conn.execute(
+        f"SELECT {REVIEW_COLUMNS} FROM strategies s WHERE s.id=?", (strategy_id,),
+    ).fetchone()
+    if not row:
+        return None
+    if claim := current_attempt():
+        return review(row)["digest"] if attempt_is_current(conn, claim, strategy_id) else None
+    return fallback_promotion_token(conn, strategy_id, normalize_stage(row["stage"] or row["status"]))
+
+
 def _recalculate_robustness_score(strategy_id: str) -> None:
     """Recalculate composite robustness score from all test results and sync to strategy record."""
     try:
-        from forven.db import get_db
+        from forven.db import get_db, get_db_immediate
 
+        with get_db() as conn:
+            conn.execute("BEGIN")
+            owner = _score_owner(conn, strategy_id)
+        if not owner:
+            return
         computed = compute_composite_robustness_score(strategy_id)
         if computed is None:
             return
@@ -2427,23 +2589,12 @@ def _recalculate_robustness_score(strategy_id: str) -> None:
         avg_margin = computed["avg_margin"]
         total = computed["measured_total"]
 
-        # Sync to strategy record
-        with get_db() as conn:
-            existing = conn.execute(
-                "SELECT metrics, stage FROM strategies WHERE id = ?", (strategy_id,)
-            ).fetchone()
-            # Operator-owned (paper/live) strategies have FROZEN stored metrics —
-            # mirror the paper guard in _reconcile_stage_after_validation and skip
-            # the write so a background robustness recalc can't overwrite a real
-            # paper run's metrics.
-            from forven.brain import stage_is_param_locked
-
-            if existing and stage_is_param_locked(existing["stage"]):
-                log.info(
-                    "metrics locked: %s at %s; robustness-score metric-sync skipped",
-                    strategy_id, str(existing["stage"] or "").strip().lower(),
-                )
+        # Compute without a writer. A cancellation, review, re-entry or
+        # concurrent edit must win over a late composite calculation.
+        with get_db_immediate() as conn:
+            if owner != _score_owner(conn, strategy_id):
                 return
+            existing = conn.execute("SELECT metrics FROM strategies WHERE id=?", (strategy_id,)).fetchone()
             if existing:
                 try:
                     metrics = json.loads(existing["metrics"] or "{}")
@@ -2476,19 +2627,7 @@ def _recalculate_robustness_score(strategy_id: str) -> None:
                 # resurrect a stale value from a prior (better) run.
                 metrics["robustness_score"] = score
                 metrics["robustness"] = round(score / 100.0, 4)
-                updated = conn.execute(
-                    """UPDATE strategies SET metrics = ?
-                       WHERE id = ?
-                         AND LOWER(TRIM(COALESCE(stage, status, ''))) NOT IN
-                             ('paper', 'paper_trading', 'live_graduated', 'deployed')""",
-                    (json.dumps(metrics), strategy_id),
-                )
-                if updated.rowcount != 1:
-                    log.info(
-                        "metrics locked: %s entered an operator-owned stage during robustness sync",
-                        strategy_id,
-                    )
-                    return
+                conn.execute("UPDATE strategies SET metrics=? WHERE id=?", (json.dumps(metrics), strategy_id))
                 log.info(
                     "Robustness score updated for %s: %d/%d tests passed = %.1f/100",
                     strategy_id, passed, total, score,
@@ -2553,7 +2692,7 @@ def _collect_succeeded_validation_types(strategy_id: str) -> set[str]:
     current_hash = _current_params_hash(strategy_id)
     with get_db() as conn:
         rows = validation_artifacts(conn, strategy_id, current_hash)
-    from forven.policy import is_nonresult_wfa_row
+    from forven.policy import is_nonresult_wfa_row, validation_staleness
 
     gauntlet_cfg = load_pipeline_config().get("gauntlet", {})
     min_trades = int(gauntlet_cfg.get("min_trades", 10) or 10)
@@ -2574,6 +2713,8 @@ def _collect_succeeded_validation_types(strategy_id: str) -> set[str]:
         if rt == "walk_forward" and is_nonresult_wfa_row(metrics):
             continue
         seen.add(rt)
+        if any(validation_staleness(row, config).values()):
+            continue
         passed_result, _reason = _validation_row_passed(
             rt,
             metrics,
@@ -2642,38 +2783,30 @@ def _has_paper_readiness_artifacts(strategy_id: str) -> bool:
 def _reconcile_stage_after_validation(strategy_id: str) -> None:
     from forven.brain import transition_stage
     from forven.db import get_db
-    from forven.gauntlet.store import latest_workflow_status
-    from forven.policy import evaluate_promotion, load_pipeline_config
+    from forven.candidate_review import fallback_promotion_token
+    from forven.policy import load_pipeline_config
     from forven.util import normalize_stage
 
-    with get_db() as conn:
-        # A single manual result cannot replace the workflow's promotion step
-        # or undo a cancellation while the operator is reviewing the strategy.
-        if latest_workflow_status(strategy_id, conn=conn) not in {None, "passed"}:
-            return
-        if conn.execute(
-            "SELECT 1 FROM approvals WHERE target_type='strategy' AND target_id=? AND status='pending_approval'",
-            (strategy_id,),
-        ).fetchone():
-            return
-        row = conn.execute("SELECT stage, status FROM strategies WHERE id = ?", (strategy_id,)).fetchone()
-    if not row:
-        return
+    def candidate(stage: str) -> dict | None:
+        with get_db() as conn:
+            conn.execute("BEGIN")
+            token = fallback_promotion_token(conn, strategy_id, stage)
+        return {"expected_stage": stage, "fallback_promotion": token} if token else None
 
-    current_stage = normalize_stage(row["stage"] or row["status"]) or "quick_screen"
-    if current_stage in {"archived", "rejected", "paper", "live_graduated", "backtest_failed"}:
-        return
-
-    if current_stage == "quick_screen":
+    if evidence := candidate("quick_screen"):
         transition = transition_stage(
             strategy_id=strategy_id,
             target_stage="gauntlet",
             reason="Robustness artifacts persisted; re-checking gauntlet entry",
-            actor="system",
+            actor="validation_reconciliation",
+            evidence=evidence,
         )
-        current_stage = normalize_stage(transition.get("to")) or current_stage
+        if (normalize_stage(transition.get("to")) != "gauntlet" or transition.get("blocked_reason")
+                or transition.get("reason_code") == "concurrent_idempotent"):
+            return
 
-    if current_stage != "gauntlet":
+    evidence = candidate("gauntlet")
+    if not evidence:
         return
 
     if not _has_paper_readiness_artifacts(strategy_id):
@@ -2690,16 +2823,14 @@ def _reconcile_stage_after_validation(strategy_id: str) -> None:
     if required_tests and not required_tests.issubset(available_tests):
         return
 
-    allowed, reason = evaluate_promotion(strategy_id, current_stage, "paper")
-    if not allowed:
-        log.info("Skipping automatic paper promotion for %s: %s", strategy_id, reason)
-        return
-
+    # The lifecycle rechecks the token before the gate (which can spend a
+    # held-back test) and again under the writer lock. Never run it twice.
     transition_stage(
         strategy_id=strategy_id,
         target_stage="paper",
         reason="Robustness artifacts persisted; re-checking paper readiness",
-        actor="system",
+        actor="validation_reconciliation",
+        evidence=evidence,
     )
 
 

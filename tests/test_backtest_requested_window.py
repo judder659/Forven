@@ -68,6 +68,20 @@ def test_bundled_adl_has_no_funding_history(candles: pd.DataFrame) -> None:
     assert all(trade["funding_complete"] is False for trade in run["trades"] if trade["bars_held"])
 
 
+def test_clean_oos_does_not_hide_unpriced_in_sample_holds(candles: pd.DataFrame) -> None:
+    candles["funding_rate"] = 0.0
+    scored = candles.loc[START:END]
+    split = scored.index[int(len(scored) * 0.7)]
+    candles.loc[(candles.index >= START) & (candles.index < split), "funding_rate"] = float("nan")
+    run = _run(candles)
+    metrics = run["metrics"]
+    assert run["is_trades"] and run["trades"]
+    assert metrics["in_sample"]["funding_complete"] is False
+    assert metrics["out_of_sample"]["funding_complete"] is True
+    assert metrics["funding_applied"] is True
+    assert metrics["funding_complete"] is False
+
+
 def test_whole_holdout_does_not_score_the_indicator_prefix(candles: pd.DataFrame) -> None:
     run = _run(candles, whole_window=True)
     metrics = run["metrics"]

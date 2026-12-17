@@ -6286,9 +6286,11 @@ def _resolve_deployed_strategies(rows: list[sqlite3.Row], conn: sqlite3.Connecti
             from forven.strategies.identity import execution_identity_error
 
             identity_error = execution_identity_error(row, resolved_runtime_type)
-            from forven.strategies.execution_contract import execution_binding
+            from forven.strategies.execution_contract import scanner_execution_bindings
 
-            execution_contract, binding_error = execution_binding(row, read_conn=conn)
+            execution_contract, binding_error, exit_settings = scanner_execution_bindings(
+                row, read_conn=conn, include_exit_settings=not identity_error and not exits_only,
+            )
             identity_error = identity_error or binding_error
             if exits_only:
                 # Both dispatch paths check this before a new entry. Never
@@ -6314,6 +6316,7 @@ def _resolve_deployed_strategies(rows: list[sqlite3.Row], conn: sqlite3.Connecti
                 "paper_certified": certified_for_paper,
                 "execution_identity_error": identity_error,
                 "execution_contract": execution_contract,
+                "exit_only_settings": exit_settings,
             }
             diagnostic["execution_decision"] = "manage_existing_only" if identity_error else "loaded"
             diagnostic["blocked_reason"] = identity_error
@@ -6601,15 +6604,24 @@ def _container_leg(strat: dict, coin: str, coins: list[str], since: str | None =
             quote = symbol.split(sep, 1)[1].split(":")[0] or quote
             break
     params = {**dict(strat.get("params") or {}), "_asset": coin}
-    contract = strat.get("execution_contract")
-    if isinstance(contract, dict) and contract:
-        contract = {**contract, "asset": coin}
-        if isinstance(contract.get("params"), dict):
-            contract["params"] = {**contract["params"], "_asset": coin}
+    def project(settings: dict | None) -> dict | None:
+        if not settings:
+            return settings
+        projected = {**settings, "asset": coin}
+        if isinstance(settings.get("params"), dict):
+            projected["params"] = {**settings["params"], "_asset": coin}
+        return projected
+
+    # Frozen secondary legs need the same management settings as the home
+    # leg during an upgrade. These are never promoted to an entry contract.
+    exits = strat.get("exit_only_settings")
+    if (isinstance(exits, dict) and exits and strat.get("execution_identity_error")
+            and exits.get("asset") == strat.get("asset") == coins[0] and coin in coins):
+        exits = project(exits)
     leg = {
         **strat, "asset": coin, "symbol": f"{coin}/{quote}", "params": params,
-        "execution_contract": contract, "container_coins": list(coins),
-        "container_weight": 1.0 / len(coins),
+        "execution_contract": project(strat.get("execution_contract")), "container_coins": list(coins),
+        "exit_only_settings": exits, "container_weight": 1.0 / len(coins),
     }
     if coin != coins[0]:
         joined = _parse_iso_ts(since) if since else None
@@ -7074,47 +7086,93 @@ def _kernel_open_paper_trade(strat_id: str, strat: dict, action, *, sizing_equit
     return f"KERNEL-OPEN{' (fill-now)' if late else ''} {asset} {direction} @ {entry_price:.6g} size={units}"
 
 
-def _late_trade_funding_pct(
-    df: "pd.DataFrame | None", direction: str, opened_at, closed_at, leverage: float, size_fraction: float,
-    timeframe: str,
-) -> float:
-    """Perp funding accrued over a FILL-NOW trade's ACTUAL holding window [opened_at, closed_at).
+def _paper_holding_funding(
+    df: pd.DataFrame | None, asset: str, start: pd.Timestamp, end: pd.Timestamp, hours: float,
+) -> tuple[float, bool]:
+    """Return the observed unit cost on the real [fill, close) interval and whether it is complete."""
+    from forven.strategies.funding import align_funding, funding_intervals
 
-    The kernel's own funding pass (``_apply_funding_to_trades``, applied to ``res.closed_trades``
-    in ``manage_positions_via_kernel``) sums over the KERNEL's historical entry_bar/bars_held
-    window — which does not describe a late hop-in's real (current-mark) entry/exit. Without
-    this, a fill-now position's recomputed PnL was funding-free while every other kernel trade is
-    net-of-funding (the gap noted in the original fill-now work). Mirrors the same per-bar-rate *
-    hours-per-bar * leverage * size_fraction convention, applied to a TIME-bounded slice of the
-    same ``df`` instead of a bar-index slice. Fails closed (0.0) on any missing data — a missed
-    funding charge is a smaller error than a fabricated one."""
-    if df is None or getattr(df, "empty", True) or "funding_rate" not in getattr(df, "columns", []):
-        return 0.0
-    try:
-        start = pd.Timestamp(opened_at)
-        if start.tzinfo is None:
-            start = start.tz_localize("UTC")
-        end = pd.Timestamp(closed_at)
-        if end.tzinfo is None:
-            end = end.tz_localize("UTC")
-    except Exception:
-        return 0.0
-    if end <= start:
-        return 0.0  # zero/negative-duration hold — no funding interval crossed
-    try:
-        mask = (df.index >= start) & (df.index < end)
-        window = df["funding_rate"][mask]
-        if not len(window):
-            return 0.0
-        funding_sum = float(window.fillna(0.0).sum())
-        from forven.strategies import backtest as _bt
+    if start == end:
+        return 0., True
+    if end < start or pd.isna(start) or pd.isna(end) or not math.isfinite(hours) or hours <= 0:
+        return 0., False
+    available = df is not None and not df.empty and "funding_rate" in df
+    integrated = available and ("_funding_accrued_prior" in df or "_funding_covered_hours_prior" in df)
+    if available:
+        index = pd.to_datetime(df.index, utc=True)
+        if not index.is_unique or not index.is_monotonic_increasing:
+            return 0., False
+        if integrated and start in index and end in index:
+            charges, valid = funding_intervals(df, hours)
+            span = (index >= start) & (index < end)
+            return float(charges[span].sum()), bool(valid[span].all())
+        if not integrated:
+            # Legacy frames have one per-hour observation per bar. Charge
+            # only the actual overlap and never fill a missing bar.
+            rates = pd.to_numeric(df["funding_rate"], errors="coerce").to_numpy(dtype=float, na_value=np.nan)
+            step = pd.Timedelta(hours=hours)
+            cursor, charge, complete = start, 0., True
+            for t, rate in zip(index, rates):
+                left, right = max(t, start), min(t + step, end)
+                if right <= left:
+                    continue
+                if left < cursor:
+                    return 0., False
+                if not np.isfinite(rate):
+                    complete = False
+                else:
+                    charge += rate * ((right - left) / pd.Timedelta(hours=1))
+                complete = complete and left == cursor
+                cursor = right
+            return float(charge), complete and cursor == end
 
-        hours = _bt._hours_per_bar(timeframe)
+    # A partial candle can contain multiple rates. Read the original
+    # settlement timestamps locally, without a download or market order.
+    if asset:
+        from forven.strategies.backtest import _offline_example_series
+
+        records, _, limit = _offline_example_series(asset, start.value // 1_000_000, end.value // 1_000_000)
+        if records:
+            stamps, values = zip(*records)
+            prints = pd.Series(values, index=pd.to_datetime(stamps, unit="ms", utc=True))
+            frame = align_funding(pd.DatetimeIndex([start, end]), prints, limit)
+            charges, valid = funding_intervals(frame, (end - start) / pd.Timedelta(hours=1))
+            return float(charges[0]), bool(valid[0])
+    if integrated:
+        # Retain measured full intervals for risk accounting. The partial
+        # fill remains unresolved until the missing evidence is reconciled.
+        charges, _ = funding_intervals(df, hours)
+        span = (index >= start) & (index + pd.Timedelta(hours=hours) <= end)
+        return float(charges[span].sum()), False
+    return 0., False
+
+
+def _late_trade_funding(
+    df: pd.DataFrame | None, direction: str, opened_at: object, closed_at: object,
+    leverage: float, size_fraction: float, timeframe: str, *, asset: str = "",
+) -> tuple[float, bool]:
+    """Funding in equity units, using the observed fill dates even for a delayed entry."""
+    from forven.strategies.backtest import _hours_per_bar
+
+    try:
+        start, end = pd.to_datetime([opened_at, closed_at], utc=True, format="mixed")
+        cost, complete = _paper_holding_funding(df, asset, start, end, _hours_per_bar(timeframe))
         sign = 1.0 if str(direction).strip().lower() == "long" else -1.0
-        lev = max(float(leverage), 0.0)
-        return round(-sign * funding_sum * hours * lev * max(float(size_fraction), 0.0), 6)
+        gain = -sign * cost * max(float(leverage), 0.0) * max(float(size_fraction), 0.0)
+        if math.isfinite(gain):
+            return gain, complete
     except Exception:
-        return 0.0
+        log.debug("Could not measure paper funding for %s", asset, exc_info=True)
+    # Missing funding must never prevent closing a position.
+    return 0., False
+
+
+def _late_trade_funding_pct(
+    df: pd.DataFrame | None, direction: str, opened_at: object, closed_at: object,
+    leverage: float, size_fraction: float, timeframe: str,
+) -> float:
+    """Compatibility view for callers that only display the measured amount."""
+    return round(_late_trade_funding(df, direction, opened_at, closed_at, leverage, size_fraction, timeframe)[0], 6)
 
 
 def _price_exit_bar_close_stamp(exit_time_value, timeframe: str) -> str | None:
@@ -7242,15 +7300,17 @@ def _kernel_close_recorded(
         # (_apply_funding_to_trades) only covers a FAITHFUL trade's historical bar range,
         # which doesn't describe a fill-now position's real (current-mark) entry/exit.
         _funding_pct = 0.0
+        _funding_complete = True
         if assumptions["include_funding"]:
             if not (late or pending or mark_fill) and trade.get("funding_applied"):
                 _kernel_fraction = float(trade.get("size_fraction_raw", trade.get("size_fraction")) or 0)
+                _funding_complete = trade.get("funding_complete") is True and _kernel_fraction > 0
                 _funding_pct = (float(trade.get("funding_cost_pct_raw", trade.get("funding_cost_pct")) or 0)
                                 * _size_frac / _kernel_fraction if _kernel_fraction > 0 else 0.0)
             else:
-                _funding_pct = _late_trade_funding_pct(
+                _funding_pct, _funding_complete = _late_trade_funding(
                     funding_df, direction, row.get("opened_at"), _closed_at, _lev, _size_frac,
-                    timeframe or "1h",
+                    timeframe or "1h", asset=str(row.get("asset") or strat.get("asset") or ""),
                 )
         if _our_entry > 0:
             _pnl_eq = (((exit_price - _our_entry) / _our_entry) * _sgn * _lev - _drag) * _size_frac + _funding_pct
@@ -7270,6 +7330,7 @@ def _kernel_close_recorded(
                 "kernel_exit_time": trade.get("exit_time"), "kernel_managed": bool(sd.get("kernel_managed", True)),
                 "close_fill_now": fresh_exit, "close_mark_fill": mark_fill,
                 "funding_cost_pct": _funding_pct,
+                "funding_complete": _funding_complete,
                 # Itemize the costs the net _pnl_eq already charged (drag + funding)
                 # so reporting can show paper fees/slippage/funding, not a bare net.
                 **_kernel_cost_breakdown_usd(
@@ -7317,6 +7378,7 @@ def _kernel_close_recorded(
         close_reason=exit_reason, close_price_source="kernel", closed_at=_closed_at,
         extra_signal_data={
             "kernel_exit_time": trade.get("exit_time"), "kernel_managed": True,
+            "funding_complete": not assumptions["include_funding"] or trade.get("funding_complete") is True,
             **_kernel_cost_breakdown_usd(
                 equity_at_entry=equity_at_entry,
                 leverage=float(row.get("leverage") or 1.0),
@@ -8579,6 +8641,15 @@ def manage_positions_via_kernel(strat_id: str, strat: dict, *, account_equity=No
             }
         return KERNEL_SKIP_SCAN
 
+    # An engine upgrade freezes entries. Preserve the approved settings only
+    # inside the management walk and never expose them as an entry binding.
+    exit_settings = strat.get("exit_only_settings")
+    if (exit_settings and strat.get("execution_identity_error") and not strat.get("execution_contract")
+            and (not strat.get("container_coins") or execution_type == "paper")
+            and exit_settings.get("runtime_type") == strat.get("runtime_type")
+            and exit_settings.get("asset") == strat.get("asset")
+            and exit_settings.get("timeframe") == strat.get("timeframe")):
+        strat = {**strat, "execution_contract": exit_settings}
     try:
         p = dict(strat.get("params") or {})
         contract = strat.get("execution_contract") or {}
@@ -8853,10 +8924,11 @@ def manage_positions_via_kernel(strat_id: str, strat: dict, *, account_equity=No
     # actions when disabled or on the live path (the gated live path handles its own).
     if is_live or not _scanner_bool_setting("paper_kernel_converge_orphans", True):
         actions_plan = [a for a in actions_plan if a.kind != "orphan_close"]
-    # A paused container leg (its strategy trades live on the home coin) only
-    # exits what it already holds: no new or backfilled trades on this coin.
-    if strat.get("paper_exits_only") or strat.get("manage_live_exits_only"):
-        actions_plan = [a for a in actions_plan if a.recorded is not None]
+    # A paused leg or an entry hold can only manage recorded positions.
+    # In particular, a missed round trip must not manufacture a fresh fill.
+    if (strat.get("paper_exits_only") or strat.get("manage_live_exits_only")
+            or strat.get("execution_identity_error") or exit_settings):
+        actions_plan = [a for a in actions_plan if a.recorded is not None and a.kind not in {"open", "backfill"}]
     open_applier = _kernel_open_live_trade if is_live else _kernel_open_paper_trade
     label = "live" if is_live else "paper"
 

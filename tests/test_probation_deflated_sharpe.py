@@ -128,7 +128,33 @@ def test_measured_dsr_uses_execution_confirmation_even_with_newer_other_results(
     assert source == ["validated"]
 
 
-@pytest.mark.parametrize("changed", ["none", "holdout_review", "trash", "search_trials", "contract", "holdout_policy"])
+def test_corrupt_profile_count_keeps_probation_pending_without_spending_holdout(
+    env: dict, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.test_dsr_scopes import _profile_step
+
+    _ready()
+    with db.get_db() as conn:
+        conn.execute(
+            """INSERT INTO backtest_results
+               (result_id,strategy_id,result_type,symbol,timeframe,metrics_json,config_json)
+               VALUES ('validated','S1','backtest','BTC/USDT','4h','{"total_trades":50}','{}')"""
+        )
+    _profile_step("S1", "validated", 1, {"n_candidates": 17, "n_alternatives": -1})
+    monkeypatch.setattr(deflated_sharpe, "trade_returns_for_row",
+                        lambda *a: ([.01, .012, -.001, .02, .007] * 10, {"result_id": "validated"}))
+    submitted = []
+    monkeypatch.setattr(policy, "holdout_gate_reason", lambda sid, submit, stage: submitted.append(submit))
+    report = probation.entry_check("S1", submit_holdout=True)
+    assert not report["eligible"] and submitted == [False]
+    [pending] = report["failing"]
+    assert pending["ok"] is None and pending["code"] == "dsr_unavailable"
+    assert "execution profile comparison count" in pending["detail"]
+
+
+@pytest.mark.parametrize("changed", [
+    "none", "holdout_review", "trash", "search_trials", "contract", "holdout_policy", "preview_trials", "profiles",
+])
 def test_probation_writer_rechecks_the_scored_ledger_before_authorizing_entries(
     admission_env: dict, monkeypatch: pytest.MonkeyPatch, changed: str,
 ) -> None:
@@ -158,11 +184,18 @@ def test_probation_writer_rechecks_the_scored_ledger_before_authorizing_entries(
         elif changed == "search_trials":
             conn.execute("UPDATE backtest_results SET metrics_json=? WHERE result_id='search'",
                          (json.dumps({"n_trials": 2000}),))
+        elif changed == "preview_trials":
+            conn.execute("UPDATE backtest_results SET config_json=? WHERE result_id='search'",
+                         (json.dumps({"discovery": {"preview_trials": 37}}),))
         elif changed == "contract":
             conn.execute("UPDATE backtest_results SET config_json=? WHERE result_id='validated'",
                          (json.dumps({"params": {"period": 24}}),))
     if changed == "holdout_policy":
         db.kv_set("forven:settings", {"research_settings": {"research_holdout": {"enabled": True, "months": 8}}})
+    if changed == "profiles":
+        from tests.test_dsr_scopes import _profile_step
+
+        _profile_step("S1", "validated", 1, {"n_candidates": 17})
     outcome = brain.transition_stage("S1", "live_graduated", actor="probation",
                                      probation_entry=True, probation_context=context)
     if changed == "none":

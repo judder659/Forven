@@ -3,11 +3,13 @@
 import json
 import math
 import sqlite3
+from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from forven import quick_screen_rule
 from forven.engine_provenance import is_stale_engine_artifact
 from forven.metrics_integrity import check_metrics_integrity
+from forven.symbols import normalize_symbol
 
 # Apply this predicate to backtest_results AS br before ORDER BY / LIMIT.
 # Otherwise a batch of example or what-if runs can displace a real baseline.
@@ -88,7 +90,11 @@ def workflow_confirmation(conn: sqlite3.Connection, strategy_id: str) -> sqlite3
     evidence must never fall through to an older workflow or the screen.
     """
     return conn.execute(
-        f"""SELECT w.id AS workflow_id, br.result_id, br.metrics_json, br.config_json
+        f"""SELECT w.id AS workflow_id, s.result_id AS step_result_id,
+                   CASE WHEN json_valid(s.output_json) THEN json_extract(s.output_json, '$.result_id') END
+                       AS output_result_id,
+                   br.result_id, br.metrics_json, br.config_json, br.symbol, br.timeframe,
+                   br.start_date, br.end_date, br.created_at
             FROM gauntlet_workflows w
             LEFT JOIN gauntlet_steps s ON s.workflow_id=w.id
               AND s.step_key='confirmation_backtest' AND s.status='passed'
@@ -100,12 +106,73 @@ def workflow_confirmation(conn: sqlite3.Connection, strategy_id: str) -> sqlite3
     ).fetchone()
 
 
-def confirmation_metrics(result: sqlite3.Row) -> dict | None:
+def execution_profile_trials(
+    conn: sqlite3.Connection, strategy_id: str, confirmation_result_id: str | None,
+) -> int | None:
+    """Count the profile search recorded on this exact confirmation.
+
+    Only a passed step can attest to the selection that preceded the
+    confirmation. Replays may repeat it, but cannot add a second search.
+    Untracked history adds zero. A corrupted count leaves DSR unavailable.
+    """
+    if not confirmation_result_id:
+        return 0
+    counts: set[int] = set()
+    for row in conn.execute(
+        """SELECT s.workflow_id, s.output_json FROM gauntlet_workflows w
+           JOIN gauntlet_steps s ON s.workflow_id=w.id
+           WHERE w.strategy_id=? AND s.step_key='confirmation_backtest'
+             AND s.status='passed' AND s.result_id=?""", (strategy_id, confirmation_result_id),
+    ):
+        output = result_object(row["output_json"])
+        if output is None or output.get("result_id") not in (None, "", confirmation_result_id):
+            return None
+        if "execution_profile_selection" not in output:
+            continue
+        record = output["execution_profile_selection"]
+        if not isinstance(record, dict):
+            return None
+        if "selection" not in record:
+            continue  # Manually specified profile or no comparison performed.
+        selection = record["selection"]
+        if not isinstance(selection, dict) or selection.get("workflow_id") not in (None, row["workflow_id"]):
+            return None
+        for field in ("n_candidates", "n_eligible", "n_alternatives"):
+            if field in selection and (type(selection[field]) is not int or selection[field] < 0):
+                return None
+        total = selection.get("n_candidates")
+        extras = selection.get("n_alternatives")
+        if total is not None:
+            if selection.get("n_eligible", 0) > total or (
+                selection.get("status") == "selected" and (total == 0 or selection.get("n_eligible") == 0)
+            ):
+                return None
+            # Historical Gauntlet grids included exactly one default profile.
+            # A missing reference can only be counted from an explicit tally.
+            if selection.get("status") == "baseline_unavailable":
+                if extras is None and total:
+                    return None
+                if extras is not None and extras not in (total, total - 1):
+                    return None
+            elif extras is not None and extras != max(total - 1, 0):
+                return None
+            if extras is None:
+                extras = max(total - 1, 0)
+        if extras is not None:
+            counts.add(extras)
+    return None if len(counts) > 1 else next(iter(counts), 0)
+
+
+def confirmation_metrics(result: sqlite3.Row, *, include_stale_for_review: bool = False) -> dict | None:
     """Reject incomplete jobs even if they carry partial performance numbers."""
+    if ("output_result_id" in result.keys() and result["output_result_id"]
+            and result["output_result_id"] != result["result_id"]):
+        return None
     metrics = result_object(result["metrics_json"])
     config = result_object(result["config_json"])
     if (not result["result_id"] or not metrics or config is None
-            or is_nonresult_validation_row(metrics, config) or is_stale_engine_artifact(config)):
+            or is_nonresult_validation_row(metrics, config)
+            or (not include_stale_for_review and is_stale_engine_artifact(config))):
         return None
     return metrics
 
@@ -151,6 +218,108 @@ JOB_SUMMARY_SQL = """
 """
 
 
+def _same_time(left: object, right: object) -> bool:
+    timestamp = evidence_timestamp(left)
+    return timestamp is not None and timestamp == evidence_timestamp(right)
+
+
+@dataclass(frozen=True)
+class _ValidationBinding:
+    """Provenance of the confirmation and the steps that evaluated it."""
+
+    strategy_id: str
+    baseline: sqlite3.Row
+    config: dict
+    steps: dict[str, sqlite3.Row]
+
+    def accepts(self, row: sqlite3.Row, job: dict) -> bool:
+        # A prior engine's verdict must remain discoverable for remeasurement
+        # after an upgrade. A stale baseline cannot support a current verdict.
+        if is_stale_engine_artifact(self.config) and not is_stale_engine_artifact(job):
+            return False
+        kind = str(row["result_type"]).strip().lower()
+        step = self.steps.get("parameter_jitter" if kind == "param_jitter" else kind)
+        request = job.get("request", {})
+        if not isinstance(request, dict):
+            return False
+        for blob in (job, request):
+            if blob.get("strategy_id") and blob["strategy_id"] != self.strategy_id:
+                return False
+        # A request can name an old baseline even when the job wrapper
+        # has no link (older cost-stress writers), or vice versa.
+        links = [job.get("baseline_result_id"), request.get("baseline_result_id"), request.get("result_id")]
+        ids = [value for value in links if value not in (None, "")]
+        if any(value != self.baseline["result_id"] for value in ids):
+            return False
+        created, confirmed = evidence_timestamp(row["created_at"]), evidence_timestamp(self.baseline["created_at"])
+        if confirmed and (not created or created < confirmed):
+            return False
+        market = normalize_symbol(self.baseline["symbol"] or self.config.get("symbol"))
+        timeframe = self.baseline["timeframe"] or self.config.get("timeframe")
+        for value in (row["symbol"], job.get("symbol"), request.get("symbol")):
+            if value and market.symbol:
+                candidate = normalize_symbol(value)
+                if (not candidate.ok or not market.ok or candidate.symbol != market.symbol
+                        or (candidate.timeframe and timeframe and candidate.timeframe != timeframe)):
+                    return False
+        if timeframe and any(value and value != timeframe for value in (
+            row["timeframe"], job.get("timeframe"), request.get("timeframe"),
+        )):
+            return False
+        if request.get("as_of") and not _same_time(request["as_of"], self.config.get("as_of")):
+            return False
+
+        # A completed step identifies its exact saved result, including
+        # historical jobs without a request and explicitly reused replay jobs.
+        linked = step is not None and step["status"] == "passed" and step["result_id"] == row["result_id"]
+        claim = job.get("gauntlet_attempt")
+        # A scratch workflow links its pre-verified cache without ever
+        # dispatching a local attempt. A real dispatch must still match.
+        if claim is not None and not (linked and step["attempt_count"] == 0):
+            if (not isinstance(claim, dict) or not step or claim.get("step_id") != step["id"]
+                    or type(claim.get("attempt")) is not int or claim["attempt"] < 1
+                    or claim.get("attempt") != step["attempt_count"]
+                    or (step["result_id"] and step["result_id"] != row["result_id"])
+                    or (claim.get("started_at") and claim["started_at"] != step["started_at"])):
+                return False
+        if kind == "walk_forward":
+            # Walk-forward is run on a dated OOS interval, without a baseline
+            # ID. A manual result needs the same boundaries and data snapshot.
+            if linked or claim:
+                return True
+            if job.get("source") == "gauntlet" or (not request.get("as_of") and self.config.get("as_of")):
+                return False
+            if request.get("oos_start"):
+                prefix = evidence_timestamp(request.get("start_date"))
+                boundary = evidence_timestamp(request["oos_start"])
+                if not prefix or not boundary or prefix >= boundary:
+                    return False
+            start = request.get("oos_start") or request.get("start_date")
+            return (_same_time(start, self.baseline["start_date"])
+                    and _same_time(request.get("end_date"), self.baseline["end_date"]))
+        if kind == "cost_stress":
+            for key in ("start_date", "end_date"):
+                if request.get(key) and not _same_time(request[key], self.baseline[key]):
+                    return False
+        # Prefer the newest measurement *on this baseline*, including
+        # manual failures newer than a completed workflow pass.
+        return bool(ids) or (linked and "request" not in job and "baseline_result_id" not in job)
+
+
+def _validation_binding(
+    conn: sqlite3.Connection, strategy_id: str, baseline: sqlite3.Row,
+) -> _ValidationBinding | None:
+    if confirmation_metrics(baseline, include_stale_for_review=True) is None:
+        return None
+    steps = conn.execute(
+        """SELECT step_key, id, status, result_id, attempt_count, started_at
+           FROM gauntlet_steps WHERE workflow_id=?""", (baseline["workflow_id"],),
+    )
+    return _ValidationBinding(
+        strategy_id, baseline, result_object(baseline["config_json"]) or {}, {s["step_key"]: s for s in steps},
+    )
+
+
 def validation_artifacts(
     conn: sqlite3.Connection, strategy_id: str, current_hash: str | None, *, show_stale: bool = False,
     summary_only: bool = False,
@@ -161,6 +330,8 @@ def validation_artifacts(
     The caller decides whether to display pending jobs or skip non-results.
     Defer parsing large metric ledgers until a reader needs a particular test.
     """
+    baseline = workflow_confirmation(conn, strategy_id)
+    binding = _validation_binding(conn, strategy_id, baseline) if baseline is not None else None
     metrics_sql = JOB_SUMMARY_SQL if summary_only else "br.metrics_json"
     rows = conn.execute(
         f"""SELECT br.result_id, br.result_type, {metrics_sql} AS metrics_json, br.config_json,
@@ -178,6 +349,13 @@ def validation_artifacts(
         config = result_object(row["config_json"])
         if config is None:
             continue
+        # Workflow-less history remains available for diagnostics. Once a
+        # workflow exists, only its confirmation can provide measurements.
+        # An outstanding job remains visible to every in-flight check even
+        # while its confirmation is missing or being replaced.
+        if baseline is not None and (binding is None or not binding.accepts(row, config)):
+            if validation_job_status(result_object(row["metrics_json"]), config) not in VALIDATION_PENDING_STATUSES:
+                continue
         stamp = str(config.get("params_hash") or "").strip()
         if not current_hash or not stamp:
             legacy.append((row, config))

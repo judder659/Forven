@@ -64,20 +64,19 @@ class _FakeFundingExchange:
         return rows[: (limit or len(rows))]
 
 
-def test_funding_interval_measures_the_gap_to_the_next_print():
+def test_funding_interval_measures_the_gap_from_the_preceding_print():
     base = 1_600_000_000_000
     stamps = [base, base + 4 * H_MS, base + 8 * H_MS, base + 12 * H_MS]
-    assert md.funding_interval_hours_per_print(stamps) == [4.0, 4.0, 4.0, 4.0]
+    assert md.funding_interval_hours_per_print(stamps) == [8.0, 4.0, 4.0, 4.0]
 
 
 def test_funding_interval_handles_mixed_cadence_and_clamps():
     base = 1_600_000_000_000
-    # 8h, then 4h, then the tail (median of [8, 4] = 6h).
+    # Initial fallback, followed by the two observed settlement intervals.
     stamps = [base, base + 8 * H_MS, base + 12 * H_MS]
-    assert md.funding_interval_hours_per_print(stamps) == [8.0, 4.0, 6.0]
-    # A 48h gap clamps to the 24h ceiling; the tail's median (48h) is itself
-    # out of range, so it falls back to the conservative 8h default.
-    assert md.funding_interval_hours_per_print([base, base + 48 * H_MS]) == [24.0, 8.0]
+    assert md.funding_interval_hours_per_print(stamps) == [8.0, 8.0, 4.0]
+    # An outage is not a new 48h funding interval.
+    assert md.funding_interval_hours_per_print([base, base + 48 * H_MS]) == [8.0, 8.0]
     assert md.funding_interval_hours_per_print([]) == []
     assert md.funding_interval_hours_per_print([base]) == [8.0]  # lone print
 
@@ -87,6 +86,7 @@ def test_binance_funding_series_divides_by_the_pairs_own_4h_interval(monkeypatch
     md._FUNDING_SERIES_CACHE.clear()
     base = 1_600_000_000_000
     rows = [
+        {"timestamp": base - 4 * H_MS, "fundingRate": 0.0008},
         {"timestamp": base, "fundingRate": 0.0008},
         {"timestamp": base + 4 * H_MS, "fundingRate": 0.0004},
         {"timestamp": base + 8 * H_MS, "fundingRate": 0.0012},
@@ -96,7 +96,7 @@ def test_binance_funding_series_divides_by_the_pairs_own_4h_interval(monkeypatch
     assert series == [
         (base, 0.0008 / 4),
         (base + 4 * H_MS, 0.0004 / 4),
-        (base + 8 * H_MS, 0.0012 / 4),  # tail falls back to the 4h median
+        (base + 8 * H_MS, 0.0012 / 4),
     ]
     # The old behaviour would have been half of each of these.
     assert series[0][1] == pytest.approx(2 * (0.0008 / 8))
@@ -109,8 +109,8 @@ def test_on_disk_funding_fallback_uses_the_measured_interval(tmp_path, monkeypat
     base = pd.Timestamp("2026-01-01", tz="UTC")
     frame = pd.DataFrame(
         {
-            "timestamp": [base + pd.Timedelta(hours=4 * i) for i in range(4)],
-            "funding_rate": [0.0008, 0.0008, 0.0008, 0.0008],
+            "timestamp": [base + pd.Timedelta(hours=4 * i) for i in range(-1, 4)],
+            "funding_rate": [0.0008] * 5,
         }
     )
     path = tmp_path / data_mod.symbol_to_fs("SOME/USDT") / "history.parquet"

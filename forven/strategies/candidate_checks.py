@@ -55,18 +55,18 @@ def get_agent_task(task_display_id: str | None) -> dict[str, Any]:
         if numeric_id is not None:
             row = conn.execute(
                 """
-                SELECT id, agent_id, status, type, input_data
+                SELECT id, agent_id, status, type, input_data, created_at
                 FROM agent_tasks
                 WHERE display_id = ? OR id = ?
-                ORDER BY id DESC
+                ORDER BY (display_id = ?) DESC, id DESC
                 LIMIT 1
                 """,
-                (normalized_display_id, numeric_id),
+                (normalized_display_id, numeric_id, normalized_display_id),
             ).fetchone()
         else:
             row = conn.execute(
                 """
-                SELECT id, agent_id, status, type, input_data
+                SELECT id, agent_id, status, type, input_data, created_at
                 FROM agent_tasks
                 WHERE display_id = ?
                 ORDER BY id DESC
@@ -91,6 +91,110 @@ def current_task_is_creation_task(task_display_id: str | None) -> bool:
     if str(task.get("status") or "").strip() != "running":
         return False
     return str(task.get("type") or "").strip() in CREATION_TASK_TYPES
+
+
+def creation_preview_time(task_display_id: str | None = None) -> str | None:
+    """Pin all reads for a generation task, including calls across a quarter roll."""
+    from datetime import datetime, timezone
+
+    from forven.agents.context import _current_task_display_id_var, _current_tools_context_var
+
+    task = get_agent_task(task_display_id or _current_task_display_id_var.get())
+    developing = not task_display_id and _current_tools_context_var.get() == "develop"
+    if not developing and str(task.get("type") or "").strip().lower() not in CREATION_TASK_TYPES:
+        return None
+    return task.get("created_at") or datetime.now(timezone.utc).isoformat()
+
+
+def candidate_window(
+    symbol: str, timeframe: str, *, created_at: str | None, bars: object = None,
+    start_date: object = None, end_date: object = None,
+) -> dict[str, Any]:
+    """Bound the generation preview while retaining the pre-existing compute cap."""
+    from forven.api_core import stage_backtest_duration_days
+    from forven.evolution import _bars_for_validation_timeframe
+    from forven.gauntlet.preview import preview_window
+
+    return preview_window(
+        symbol, timeframe, created_at=created_at, screen_days=stage_backtest_duration_days("quick_screen"),
+        max_bars=_bars_for_validation_timeframe(timeframe), bars=bars, start_date=start_date, end_date=end_date,
+    )
+
+
+def compare_entry_filter(
+    spec: dict | None, *, target: str, peer: str, timeframe: str, created: str, assigned: dict | None = None,
+) -> dict[str, Any]:
+    """Freeze both rules, both markets and one common calendar before any outcomes."""
+    import pandas as pd
+
+    from forven.api_core import get_settings
+    from forven.creation_experiment import assigned_prototype, market_test, without_entry_filter
+    from forven.discovery import INTERVAL
+    from forven.gauntlet.history import _bar
+    from forven.market_data import local_market_replay
+    from forven.strategies.backtest import backtest_strategy, load_backtest_candles, resolve_leverage
+    from forven.strategies.builtin.rule_engine import spec_feed_columns, validate_rule_spec
+    from forven.symbols import normalize_symbol
+
+    if assigned is not None:
+        if spec is not None or timeframe != INTERVAL or not assigned["trials"]:
+            raise ValueError(f"An assigned discovery challenge requires {INTERVAL} and no spec overrides.")
+        params = assigned_prototype(assigned["mechanism_id"])
+        spec = params["spec"]
+    else:
+        params = {"spec": spec}
+    errors = validate_rule_spec(spec)
+    if errors:
+        raise ValueError(" ".join(errors[:3]))
+    control, mode = without_entry_filter(spec)
+    if not target or not peer or target == peer or any(
+        normalize_symbol(symbol).symbol != symbol for symbol in (target, peer)
+    ):
+        raise ValueError("A pair of distinct assigned markets is required.")
+    settings = get_settings()
+    if not settings.get("backtest_include_funding", True):
+        raise ValueError("Funding is disabled. This comparison cannot verify net returns.")
+    fee = float(settings.get("backtest_fee_bps", 4.5))
+    slippage = float(settings.get("backtest_slippage_bps", 2.))
+    if not all(math.isfinite(v) and v >= 0 for v in (fee, slippage)):
+        raise ValueError("Invalid cost settings.")
+    step = pd.Timedelta(_bar(timeframe))
+    windows = [candidate_window(m, timeframe, created_at=created) for m in (target, peer)]
+    start = max(pd.Timestamp(w["start_date"]) for w in windows)
+    end = min(pd.Timestamp(w["end_date"]) for w in windows)
+    if assigned is not None:
+        end = min(end, pd.to_datetime(assigned["end_exclusive"], utc=True) - step)
+    if end <= start or (end - start) % step:
+        raise ValueError("The assigned markets do not share a usable selection window.")
+    rules = {"proposed": params, "control": {**params, "spec": control}}
+    leverage = resolve_leverage(params)
+    markets = {}
+    with local_market_replay():
+        for market in (target, peer):
+            try:
+                candles = load_backtest_candles(
+                    market, timeframe=timeframe, start_date=start.isoformat(), end_date=end.isoformat(),
+                    as_of=created, warmup_bars=210, offline_example=True, enrich_market_data=True,
+                )
+                markets[market] = market_test(
+                    market, timeframe, rules, mode, created, start=start, end=end, step=step,
+                    fee=fee, slippage=slippage, leverage=leverage, candles=candles,
+                    required=spec_feed_columns(spec), simulate=backtest_strategy,
+                )
+            except ValueError as exc:
+                markets[market] = {"unavailable": str(exc)}
+    return {
+        "scope": "selection_only", "start": start.isoformat(), "last_open": end.isoformat(),
+        "timeframe": timeframe, "trade_mode": mode, "leverage": leverage, "fee_bps": fee,
+        "slippage_bps": slippage, "markets": markets,
+        **({"mechanism_id": assigned["mechanism_id"], "prototype_params": params} if assigned else {}),
+        "interpretation": (
+            "Compare the proposed rule with the same rule minus the last entry filter. "
+            "Both slices are research data. Net returns are percentages for each slice. "
+            "Alpha is the annualized intercept after market and trend exposure. "
+            "A positive difference alone can still lose money. No promotion evidence."
+        ),
+    }
 
 
 _DEFAULT_REGISTRATION_DAILY_CAP = 120
@@ -147,7 +251,9 @@ def registration_cap_error() -> str | None:
     )
 
 
-def validate_agent_registration(agent_id: str | None, task_display_id: str | None) -> str | None:
+def validate_agent_registration(
+    agent_id: str | None, task_display_id: str | None, *, symbol: object = None,
+) -> str | None:
     """Return an agent-facing error when an in-app agent may not register now.
 
     Manual, MCP and Brain calls pass. An agent must register from its own
@@ -165,6 +271,11 @@ def validate_agent_registration(agent_id: str | None, task_display_id: str | Non
         )
     if str(task.get("agent_id") or "").strip() != normalized_agent_id:
         return "Agent-created strategies must be registered from a task assigned to the current agent."
+    if symbol is not None:
+        from forven.strategy_creation import paired_registration_error
+
+        if error := paired_registration_error(task_display_id, symbol):
+            return error
     return no_signal_attempts_error(task_display_id) or registration_cap_error()
 
 
@@ -255,28 +366,13 @@ def min_feed_coverage_pct() -> float:
         return _DEFAULT_MIN_FEED_COVERAGE_PCT
 
 
-def _effective_trades(metrics: dict) -> int:
-    """Trades as the quick screen counts them.
+def _effective_trades(metrics: dict) -> int | None:
+    """Count trades as the quick screen does. A missing measurement cannot establish zero trades."""
+    from forven import quick_screen_rule
 
-    Under the fair-sample rule the quick screen counts the whole window (in-sample
-    plus out-of-sample), so the check does too: counting only the larger slice
-    archived candidates with ~20-28 trades as untestable (2026-10 review). Under
-    the strict rule it judges one slice; the top level is the OOS slice.
-    """
-    if fair_sample_window_days() is not None:
-        from forven import quick_screen_rule
-
-        whole = quick_screen_rule.whole_window_trades(metrics)
-        if whole is not None:
-            return int(whole)
-    counts = []
-    for block in (metrics, metrics.get("in_sample"), metrics.get("out_of_sample")):
-        if isinstance(block, dict):
-            try:
-                counts.append(int(float(block.get("total_trades") or 0)))
-            except (TypeError, ValueError):
-                continue
-    return max(counts) if counts else 0
+    count = (quick_screen_rule.whole_window_trades(metrics) if fair_sample_window_days() is not None
+             else quick_screen_rule.largest_sample_trades(metrics))
+    return int(count) if count is not None and math.isfinite(count) else None
 
 
 def quick_screen_preview(metrics: object) -> tuple[str, list[str]]:
@@ -329,20 +425,19 @@ def quick_screen_preview(metrics: object) -> tuple[str, list[str]]:
 def check_candidate_trades(strategy_id: str, *, budget_seconds: float = CANDIDATE_TRADE_CHECK_MAX_SECONDS) -> CandidateTradeCheck:
     """Backtest a just-registered candidate on its own market and timeframe.
 
-    Uses the quick screen's window and regime gating, so a candidate that fails
-    here would fail the quick screen's trade floor too. A third of agent
-    candidates used to never trade at all, and the agent only learned that
-    after its task ended. Research reads stay sealed by the holdout inside the
-    engine. Not persisted: the quick screen still runs its own sweep.
+    Use quick-screen execution settings and keep the entire preview before
+    the earliest eligible confirmation period. The actual quick screen
+    runs its own sweep and may use a later interval on the chosen market.
     """
-    from forven.evolution import _bars_for_validation_timeframe, _normalize_timeframe
-    from forven.strategies.backtest import backtest_strategy
+    from forven.evolution import _normalize_timeframe
+    from forven.strategies.backtest import backtest_strategy, resolve_leverage
     from forven.strategies.registry import resolve_runtime_type
     from forven.work_budget import WorkDeadlineExceeded, work_budget
 
     with get_db() as conn:
         row = conn.execute(
-            "SELECT id, type, runtime_type, symbol, timeframe, params, stage, source_ref FROM strategies WHERE id = ?",
+            "SELECT id, type, runtime_type, symbol, timeframe, params, stage, source_ref, created_at "
+            "FROM strategies WHERE id = ?",
             (str(strategy_id or "").strip(),),
         ).fetchone()
     if not row:
@@ -365,18 +460,28 @@ def check_candidate_trades(strategy_id: str, *, budget_seconds: float = CANDIDAT
     params = params if isinstance(params, dict) else {}
     try:
         with work_budget(time.monotonic() + float(budget_seconds)):
+            created = creation_preview_time() or row["created_at"]
+            window = candidate_window(symbol, timeframe, created_at=created)
             result = backtest_strategy(
                 strategy_id=str(row["id"]),
                 asset=symbol,
                 strategy_type=str(runtime_type or row["type"] or ""),
                 params=params,
-                bars=_bars_for_validation_timeframe(timeframe),
+                as_of=created,
                 timeframe=timeframe,
-                leverage=float(params.get("leverage", 3.0) or 3.0),
+                leverage=resolve_leverage(params),
                 persist_legacy_run=False,
-                regime_gate=True,
+                regime_gate=False,  # Same entry/exit rules as post_backtest_submit.
                 sync_strategy_state=False,
+                **window,
             )
+            if isinstance(result, dict) and not result.get("error"):
+                from forven.strategy_creation import record_backtest_preview
+
+                record_backtest_preview(kind="run_backtest", result=result, request={
+                    "asset": symbol, "timeframe": timeframe, "strategy_type": runtime_type or row["type"],
+                    "params": params, "as_of": created, **window,
+                })
     except WorkDeadlineExceeded:
         return CandidateTradeCheck("unavailable", min_trades=min_trades, symbol=symbol, timeframe=timeframe,
                                    detail=f"check exceeded {budget_seconds:.0f}s")
@@ -390,6 +495,9 @@ def check_candidate_trades(strategy_id: str, *, budget_seconds: float = CANDIDAT
                                    detail=detail)
     metrics = result.get("metrics") if isinstance(result.get("metrics"), dict) else {}
     trades = _effective_trades(metrics)
+    if trades is None:
+        return CandidateTradeCheck("unavailable", min_trades=min_trades, symbol=symbol, timeframe=timeframe,
+                                   detail="registration preview did not measure a valid trade count")
     min_trades = required_candidate_trades(min_trades, _window_days(result))
     short_feeds = _short_history_feeds(row, symbol, timeframe, result)
     if short_feeds:

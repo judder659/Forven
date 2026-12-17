@@ -191,6 +191,7 @@ class StrategyMarketsBody(BacktestSubmitBody):
 
 class OptimizationSubmitBody(BaseModel):
     minimum_validation_bars: int | None = Field(default=None, ge=420, le=50_000)
+    validation_not_before: str | None = Field(default=None, max_length=64)
     strategy_id: str | None = Field(default=None, min_length=1, max_length=128)
     strategy_name: str | None = Field(default=None, max_length=256)
     # None = optimize on the strategy row's stored symbol/timeframe; an explicit

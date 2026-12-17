@@ -63,7 +63,7 @@ def test_legacy_forced_signals_do_not_end_minimum_paper_soak(forven_db: object, 
         assert "paper soak" in brain._paper_dethrone_soak_block(conn, sid, "paper")
 
 
-def test_pool_activity_uses_indexed_identity_and_null_only_fallback(forven_db: object) -> None:
+def test_pool_activity_uses_indexed_identity_and_null_or_empty_fallback(forven_db: object) -> None:
     sid = "S-POOL"
     with get_db() as conn:
         _insert_strategy(conn, sid, stage="paper")
@@ -81,12 +81,15 @@ def test_pool_activity_uses_indexed_identity_and_null_only_fallback(forven_db: o
         queries: list[str] = []
         conn.set_trace_callback(queries.append)
         try:
-            assert paper_pool.trade_activity(conn, sid, "2026-01-01") == (False, "2026-01-02")
+            assert paper_pool.trade_activity(conn, sid, "2026-01-01") == (False, "2026-01-04")
         finally:
             conn.set_trace_callback(None)
         plan = [r[-1] for r in conn.execute("EXPLAIN QUERY PLAN " + queries[0])]
         assert any("strategy_id=?" in row for row in plan)
         assert any("strategy=?" in row for row in plan)
+        assert paper_pool.trade_activity(conn, sid, "2026-01-03") == (False, "2026-01-04")
+        conn.execute("DELETE FROM trades WHERE id='t-S-POOL-3'")
         assert paper_pool.trade_activity(conn, sid, "2026-01-03") == (False, None)
+        assert paper_pool.trade_activity(conn, sid, None) == (False, "2026-01-02")
         conn.execute("DELETE FROM trades WHERE id='t-S-POOL-1'")
         assert paper_pool.trade_activity(conn, sid, None) == (False, "2026-01-01")

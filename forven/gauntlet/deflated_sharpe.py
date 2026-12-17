@@ -23,6 +23,11 @@ gauntlet, so a survivor's effective trial count is per-strategy trials x cluster
 attempts. compute_strategy_dsr() therefore multiplies n_trials by (1 + same-
 cluster siblings that failed on merit within the lookback window).
 
+Autonomous tasks can also inspect local previews before optimization. Count
+that prior search, the discarded screen alternatives and sizing or stop
+profiles compared before confirmation once across runs and siblings. This
+conservative approximation allows correlated trials.
+
 Scopes (2026-10-15). Two settings under ``robustness_thresholds`` decide what
 the DSR is computed over:
 
@@ -47,7 +52,9 @@ the DSR is computed over:
 
 from __future__ import annotations
 
-from forven.transition_evidence import VISIBLE_BASELINE_SQL, confirmation_metrics, workflow_confirmation
+from forven.transition_evidence import (
+    VISIBLE_BASELINE_SQL, confirmation_metrics, execution_profile_trials, result_object, workflow_confirmation,
+)
 from forven.util import normalize_stage
 
 import logging
@@ -144,6 +151,14 @@ def describe_dsr_scope(info: dict | None) -> str:
         if other:
             text += f", {other} other-origin failures excluded"
         parts.append(text)
+    if info.get("discovery_trials"):
+        parts.append(f"one selection from {info['discovery_trials']} discovery comparisons")
+    if info.get("preview_trials"):
+        unit = "trial" if info["preview_trials"] == 1 else "trials"
+        parts.append(f"{info['preview_trials']} prior preview {unit} counted once")
+    if info.get("execution_profile_trials"):
+        unit = "profile" if info["execution_profile_trials"] == 1 else "profiles"
+        parts.append(f"{info['execution_profile_trials']} alternative execution {unit} counted once")
     return "; ".join(parts)
 
 
@@ -243,32 +258,33 @@ def deflated_sharpe_ratio(
 
 
 def _extract_trade_returns(trades: list) -> list[float]:
-    """Per-trade returns in field-preference order (see comment in the loop)."""
+    """A malformed or estimated return invalidates the sample as a whole."""
     returns: list[float] = []
     for tr in trades:
-        if not isinstance(tr, dict):
-            continue
+        if not isinstance(tr, dict) or tr.get("return_estimated"):
+            return []
         # Prefer the scale-invariant per-trade RETURN fields. ``pnl`` is compounded
         # dollars off a growing equity base — a TIME-VARYING scale that distorts
         # sr_hat/skew/kurt (and thus the DSR + its SR0 benchmark). ``return_pct``
         # (= ratio*100, present on every normalized trade) is a constant scale of the
         # true ratio, so it yields the intended scale-invariant DSR; demote ``pnl``
         # to a last resort.
-        r = tr.get("net_pnl_pct")
+        r = tr.get("net_pnl_pct", tr.get("pnl_pct_raw"))
         if r is None:
             r = tr.get("pnl_pct")
         if r is None:
             r = tr.get("return_pct")
         if r is None:
             r = tr.get("pnl")
-        if r is None:
-            continue
+        if r is None or isinstance(r, bool):
+            return []
         try:
             rv = float(r)
-        except (TypeError, ValueError):
-            continue
-        if math.isfinite(rv):
-            returns.append(rv)
+        except (TypeError, ValueError, OverflowError):
+            return []
+        if not math.isfinite(rv):
+            return []
+        returns.append(rv)
     return returns
 
 
@@ -372,6 +388,24 @@ def _cumulative_n_trials(
         default_trials,
     )
     return max(sum(counted), latest, 1), len(counted)
+
+
+def _effective_trials(
+    rows: list[tuple[dict | None, dict | None]], base: int, swarm_attempts: int, profile_trials: int,
+) -> tuple[int, int, int]:
+    """The selected research question already contributes one optimizer path.
+
+    Sibling strategies and re-optimizations derive from the same initial
+    study. Its rejected alternatives were never optimized. Count them once,
+    without multiplying them by the size of a parameter grid. Earlier previews
+    and alternative execution profiles are additional choices. The breadth
+    estimate can include correlated trials.
+    """
+    from forven.creation_trials import discovery_counts
+
+    breadth, previews = discovery_counts(rows)
+    total = base * (1 + swarm_attempts) + max(0, breadth - 1) + previews + profile_trials
+    return total, breadth, previews
 
 
 def _base_asset(symbol: object) -> str:
@@ -564,6 +598,59 @@ def _load_confirmation_in_sample_trades(
     return None, "in_sample_trades_not_persisted"
 
 
+def _trade_return_sample(
+    result_id: str, config_json: object, metrics_json: object, trades: object, scope: str,
+) -> tuple[list[float], dict]:
+    """Use one complete sample for both the Gauntlet and read-only DSR callers."""
+    from forven.engine_provenance import artifact_engine_version
+
+    info = {"result_id": result_id, "trade_scope": scope}
+    if not isinstance(trades, list) or not trades:
+        return [], {**info, "reason": "no_trades_in_artifact"}
+    metrics = result_object(metrics_json)
+    if metrics is None:
+        return [], {**info, "reason": "incomplete_trade_metrics"}
+    modern = (artifact_engine_version(config_json) or 0) >= 13
+
+    def _complete(rows: list, returns: list[float], section: str) -> bool:
+        if len(rows) != len(returns):
+            return False
+        block = metrics.get(section, {})
+        if not isinstance(block, dict):
+            return False
+        if section == "out_of_sample" and not ("total_trades" in block or "trades" in block):
+            block = metrics
+        if "total_trades" not in block and "trades" not in block:
+            # An unsplit run can persist an empty IS file. Only an absent
+            # leg with no rows is exempt from the modern count check.
+            if section == "in_sample" and section not in metrics and rows == []:
+                return True
+            return not modern  # A legacy artifact may have no stored count.
+        count = block.get("total_trades", block.get("trades"))
+        try:
+            return not isinstance(count, bool) and float(count) == len(rows)
+        except (TypeError, ValueError, OverflowError):
+            return False
+
+    oos = _extract_trade_returns(trades)
+    if not _complete(trades, oos, "out_of_sample"):
+        return [], {**info, "reason": "incomplete_out_of_sample_trade_returns"}
+    ins: list[float] = []
+    if scope == TRADE_SCOPE_CONFIRMATION_WINDOW:
+        is_trades, fallback = _load_confirmation_in_sample_trades(result_id, config_json, metrics_json)
+        if is_trades is None:
+            # Historical writers did not persist an in-sample file. A modern
+            # result reporting an in-sample leg cannot silently lose it.
+            if fallback == "in_sample_trades_unreadable" or (modern and "in_sample" in metrics):
+                return [], {**info, "reason": "incomplete_in_sample_trade_returns"}
+            info.update(trade_scope=TRADE_SCOPE_OOS, trade_scope_fallback=fallback)
+        else:
+            ins = _extract_trade_returns(is_trades)
+            if not _complete(is_trades, ins, "in_sample"):
+                return [], {**info, "reason": "incomplete_in_sample_trade_returns"}
+    return ins + oos, {**info, "n_in_sample": len(ins), "n_oos": len(oos)}
+
+
 def _unavailable(reason: str, with_reason: bool) -> dict | None:
     """Uniform "DSR could not be computed" value (dsr-gate-fails-open).
 
@@ -658,6 +745,9 @@ def compute_strategy_dsr(
                 bt = conn.execute(_LATEST_BACKTEST_SQL, (strategy_id,)).fetchone()
             elif confirmation_metrics(bt) is None:
                 return _unavailable("confirmation_unavailable", with_reason)
+            profiles = execution_profile_trials(conn, strategy_id, bt["result_id"] if bt else None)
+            if profiles is None:
+                return _unavailable("invalid_execution_profile_trials", with_reason)
             # ALL non-deleted optimization runs (newest first), not just the latest:
             # selection bias accumulates across re-optimizations (see
             # _cumulative_n_trials). The latest row still drives trial_sharpe_var.
@@ -677,25 +767,12 @@ def compute_strategy_dsr(
 
         detail = get_backtest_result(bt["result_id"], remote_skip=True)
         trades = detail.get("trades") if isinstance(detail, dict) else None
-        if not isinstance(trades, list) or not trades:
-            # Canonical case: the trades artifact was COMPACTED away, so the
-            # per-trade return series the DSR needs no longer exists.
-            return _unavailable("no_trades_in_artifact", with_reason)
-
-        oos_returns = _extract_trade_returns(trades)
         trade_scope_requested = resolve_trade_scope(rob)
-        trade_scope = trade_scope_requested
-        trade_scope_fallback: str | None = None
-        is_returns: list[float] = []
-        if trade_scope_requested == TRADE_SCOPE_CONFIRMATION_WINDOW:
-            in_sample_trades, trade_scope_fallback = _load_confirmation_in_sample_trades(
-                bt["result_id"], bt["config_json"], bt["metrics_json"]
-            )
-            if in_sample_trades is None:
-                trade_scope = TRADE_SCOPE_OOS
-            else:
-                is_returns = _extract_trade_returns(in_sample_trades)
-        returns = is_returns + oos_returns
+        returns, sample = _trade_return_sample(
+            bt["result_id"], bt["config_json"], bt["metrics_json"], trades, trade_scope_requested,
+        )
+        if sample.get("reason"):
+            return _unavailable(sample["reason"], with_reason)
         if len(returns) < 2:
             return _unavailable("insufficient_trade_returns", with_reason)
 
@@ -715,8 +792,8 @@ def compute_strategy_dsr(
         opt_config = parsed_opt_rows[0][1] if parsed_opt_rows else None
         n_trials_base, n_optimization_runs = _cumulative_n_trials(parsed_opt_rows, default_trials)
 
-        # Effective trials = optimizer trials x cluster attempts (the survivor
-        # itself + same-cluster siblings that failed). 0 siblings -> unchanged.
+        # Siblings multiply the optimizer count. Add the original task's
+        # screening alternatives and previously observed previews once.
         swarm_attempts = 0
         swarm: dict = {}
         if bool(rob.get("dsr_swarm_trials_enabled", True)):
@@ -732,7 +809,7 @@ def compute_strategy_dsr(
             swarm = _swarm_cluster_breakdown(strategy_id, lookback, resolve_swarm_scope(rob), trial_floor)
             swarm_attempts = int(swarm.get("attempts") or 0)
 
-        n_trials = n_trials_base * (1 + swarm_attempts)
+        n_trials, discovery, previews = _effective_trials(parsed_opt_rows, n_trials_base, swarm_attempts, profiles)
         trial_var = _latest_trial_sharpe_var(opt_metrics, opt_config)
         result = deflated_sharpe_ratio(returns, n_trials, trial_var)
         if n_optimization_runs > 0:
@@ -745,15 +822,24 @@ def compute_strategy_dsr(
         result["trials_source"] = trials_base_source + (
             "+swarm" if swarm_attempts > 0 else ""
         )
+        if discovery:
+            result["discovery_trials"] = discovery
+            result["trials_source"] += "+discovery"
+        if previews:
+            result["preview_trials"] = previews
+            result["trials_source"] += "+previews"
+        if profiles:
+            result["execution_profile_trials"] = profiles
+            result["trials_source"] += "+execution_profiles"
         result["n_trials_base"] = int(n_trials_base)
         result["n_optimization_runs"] = int(n_optimization_runs)
         result["swarm_cluster_attempts"] = int(swarm_attempts)
-        result["trade_scope"] = trade_scope
+        result["trade_scope"] = sample["trade_scope"]
         result["trade_scope_requested"] = trade_scope_requested
-        if trade_scope_fallback:
-            result["trade_scope_fallback"] = trade_scope_fallback
-        result["n_obs_in_sample"] = len(is_returns)
-        result["n_obs_oos"] = len(oos_returns)
+        if sample.get("trade_scope_fallback"):
+            result["trade_scope_fallback"] = sample["trade_scope_fallback"]
+        result["n_obs_in_sample"] = sample["n_in_sample"]
+        result["n_obs_oos"] = sample["n_oos"]
         if swarm:
             result["swarm_scope"] = swarm.get("scope")
             result["swarm_origin"] = swarm.get("origin")
@@ -833,25 +919,9 @@ def trade_returns_for_row(bt, pipeline_config: dict | None = None) -> tuple[list
 
     detail = get_backtest_result(bt["result_id"], remote_skip=True, trades_only=True)
     trades = detail.get("trades") if isinstance(detail, dict) else None
-    if not isinstance(trades, list) or not trades:
-        return [], {"reason": "no_trades_in_artifact", "result_id": bt["result_id"]}
-    oos_returns = _extract_trade_returns(trades)
-    scope = resolve_trade_scope(rob)
-    is_returns: list[float] = []
-    if scope == TRADE_SCOPE_CONFIRMATION_WINDOW:
-        in_sample_trades, _why = _load_confirmation_in_sample_trades(
-            bt["result_id"], bt["config_json"], bt["metrics_json"]
-        )
-        if in_sample_trades is None:
-            scope = TRADE_SCOPE_OOS
-        else:
-            is_returns = _extract_trade_returns(in_sample_trades)
-    return is_returns + oos_returns, {
-        "result_id": bt["result_id"],
-        "trade_scope": scope,
-        "n_in_sample": len(is_returns),
-        "n_oos": len(oos_returns),
-    }
+    return _trade_return_sample(
+        bt["result_id"], bt["config_json"], bt["metrics_json"], trades, resolve_trade_scope(rob),
+    )
 
 
 def _standardised(returns: list[float]) -> list[float]:
@@ -876,8 +946,8 @@ def compute_live_dsr(
     """Deflated Sharpe over backtest PLUS forward paper trades, read-only.
 
     The paper->live gate's selection-bias guard (2026-10 gate plan): the
-    deflation counts the optimizer's search and the same-origin sibling attempts
-    exactly as the paper-entry DSR does, while the sample now includes the
+    deflation counts the optimizer's search, sibling attempts, screen and
+    previews exactly as the paper-entry DSR does, while the sample includes the
     forward trades nobody selected on. Backtest per-trade returns and paper PnL
     fractions are on different scales, so each series is divided by its own
     volatility before the two are joined. Never writes the DSR stamp (a
@@ -926,6 +996,9 @@ def compute_live_dsr(
         joined = historical + forward
 
         with get_db() as conn:
+            profiles = execution_profile_trials(conn, strategy_id, confirmation_result_id or info.get("result_id"))
+            if profiles is None:
+                return {"dsr": None, "unavailable": True, "reason": "invalid_execution_profile_trials"}
             opt_rows = conn.execute(
                 """SELECT metrics_json, config_json FROM backtest_results
                    WHERE strategy_id = ?
@@ -957,10 +1030,16 @@ def compute_live_dsr(
                 trial_floor = _default_trial_min_trades()
             swarm = _swarm_cluster_breakdown(strategy_id, lookback, resolve_swarm_scope(rob), trial_floor)
             swarm_attempts = int(swarm.get("attempts") or 0)
-        n_trials = n_trials_base * (1 + swarm_attempts)
+        n_trials, discovery, previews = _effective_trials(parsed_rows, n_trials_base, swarm_attempts, profiles)
         # The optimizer's cross-trial variance is on the backtest's own scale; the
         # joined series is standardised, so the estimator proxy is the consistent choice.
         result = deflated_sharpe_ratio(joined, n_trials, None)
+        if discovery:
+            result["discovery_trials"] = discovery
+        if previews:
+            result["preview_trials"] = previews
+        if profiles:
+            result["execution_profile_trials"] = profiles
         result.update(
             scope="backtest_plus_forward",
             n_obs_backtest=len(historical),

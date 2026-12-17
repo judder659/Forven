@@ -953,6 +953,7 @@ export interface GauntletTestEntry {
 	stale?: boolean | null;
 	stale_engine?: boolean | null;
 	stale_source?: boolean | null;
+	stale_data?: boolean | null;
 	// Walk-forward fold-rescue (issue #18): the step passed the workflow even though
 	// the raw WFA verdict was FAIL, because the fold pass rate cleared the floor.
 	// verdict_raw carries the original verdict; fold_pass_rate is a 0-1 fraction.
@@ -963,7 +964,8 @@ export interface GauntletTestEntry {
 
 // Deflated Sharpe payload embedded in the gauntlet status response. n_trials is
 // the EFFECTIVE trial count: optimizer trials (n_trials_base) x swarm attempts
-// (1 + swarm_cluster_attempts same-cluster siblings that failed, issue #17).
+// (1 + swarm_cluster_attempts same-cluster siblings that failed, issue #17)
+// plus discovery, preview and alternative execution profile trials, counted once.
 export interface DeflatedSharpePolicy {
 	minimum: number;
 	paper: 'enforce' | 'observe' | 'off';
@@ -978,6 +980,9 @@ export interface DeflatedSharpeInfo {
 	n_obs?: number;
 	n_trials?: number;
 	n_trials_base?: number;
+	discovery_trials?: number;
+	preview_trials?: number;
+	execution_profile_trials?: number;
 	swarm_cluster_attempts?: number;
 	skew?: number;
 	kurtosis?: number;
@@ -1007,6 +1012,20 @@ export interface GauntletStatus {
 	ready_for_paper: boolean;
 	// Null means no review is waiting. Older servers omit this field.
 	pending_paper_approval_id?: number | null;
+	operator_recovery?: {
+		step_id: string;
+		updated_at: string;
+		reason_code: string;
+		message: string;
+		action: 'restart_screen' | 'retry_gate' | null;
+	} | null;
+	paper_review_retry?: {
+		step_id: string;
+		updated_at?: string;
+		approval_id: number;
+		decision: 'denied' | 'expired';
+		confirmation_id: string;
+	} | null;
 	promotion_reason?: string | null;
 	error?: string;
 }

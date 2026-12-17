@@ -99,6 +99,46 @@ def test_creation_cycle_assigns_a_market(auto_mode, monkeypatch):
     assert "build this strategy on BTC/USDT" in rows[0]["description"]
 
 
+def test_single_slot_cycles_rotate_after_abstentions(auto_mode: object, monkeypatch: pytest.MonkeyPatch) -> None:
+    from forven import strategy_creation
+
+    universe = ["BTC/USDT", "ETH/USDT", "SOL/USDT"]
+    monkeypatch.setattr(creation_markets, "liquid_universe", lambda: universe)
+    monkeypatch.setattr(strategy_creation, "creation_settings", lambda: {"max_in_flight": 1, "daily_budget": 8})
+    monkeypatch.setattr(strategy_creation, "_research_panel", lambda *a: ([], "", 4.5, 2.))
+    assigned = []
+    for _ in range(6):
+        result = strategy_creation.run_creation_cycle()
+        assert result["status"] == "queued"
+        with get_db() as conn:
+            data = conn.execute("SELECT input_data FROM agent_tasks WHERE id=?", (result["task_id"],)).fetchone()[0]
+            assigned.append(json.loads(data)["target_symbol"])
+            conn.execute("UPDATE agent_tasks SET status='done' WHERE id=?", (result["task_id"],))
+    assert assigned == universe * 2
+    assert creation_markets.recent_agent_counts() == {"BTC": 2, "ETH": 2, "SOL": 2}
+
+
+def test_turns_only_supplement_unregistered_internal_assignments(forven_db: object) -> None:
+    with get_db() as conn:
+        for i in range(9):
+            payload = {
+                "target_symbol": "ETH/USDT" if i < 2 else "SOL/USDT",
+                "origin_mode": "operator_idea" if i == 3 else "autonomous_creation",
+                "outside_idea": i == 4,
+            }
+            conn.execute(
+                """INSERT INTO agent_tasks(display_id, type, agent_id, source, status, created_at, input_data)
+                   VALUES (?, 'generate_strategies', ?, ?, 'running', ?, ?)""",
+                (f"T{i}", "other" if i == 5 else "strategy-developer", "user" if i == 6 else "system",
+                 (NOW - timedelta(days=14 if i == 7 else 0)).isoformat(), "bad" if i == 8 else json.dumps(payload)),
+            )
+        _agent_strategy(conn, "one", "ETH/USDT", NOW.isoformat())
+        _agent_strategy(conn, "variant", "ETH/USDT", NOW.isoformat())
+    # T0 counts once, T1's registrations count twice, T2 counts once.
+    assert creation_markets.recent_agent_counts() == {"ETH": 3, "SOL": 1}
+    assert creation_markets.pick_creation_markets(1, universe=["ETH/USDT", "SOL/USDT"]) == ["SOL/USDT"]
+
+
 def test_creation_cycle_without_a_universe_assigns_nothing(auto_mode, monkeypatch):
     from forven import strategy_creation
 

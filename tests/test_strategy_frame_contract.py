@@ -120,27 +120,32 @@ def test_short_history_columns_flags_a_recently_collected_feed(tmp_path, monkeyp
 
 
 def test_candidate_with_a_short_feed_is_rejected_as_insufficient_history(forven_db, tmp_path, monkeypatch):
-    from forven.strategies.candidate_checks import check_candidate_trades
     from forven.db import get_db
+    from forven.strategies.candidate_checks import candidate_window, check_candidate_trades
 
+    created = "2026-12-16T07:23:45+00:00"
+    window = candidate_window("BTC/USDT", "1h", created_at=created)
+    start, end = pd.Timestamp(window["start_date"]), pd.Timestamp(window["end_date"])
+    first_feed = end - (end - start) / 10
     source = tmp_path / "liq_gate.py"
     source.write_text('LONG = "long_liq_usd"\n', encoding="utf-8")
     with get_db() as conn:
         conn.execute(
-            "INSERT INTO strategies (id, name, type, runtime_type, symbol, timeframe, params, stage, sandbox_only, source_ref) "
-            "VALUES ('S-LIQ', 'n', 'liq_gate', 'imported__dropzone_liq_gate_abc', 'BTC/USDT', '1h', '{}', 'quick_screen', 1, ?)",
-            (str(source),),
+            "INSERT INTO strategies (id, name, type, runtime_type, symbol, timeframe, params, stage, sandbox_only, "
+            "source_ref, created_at) VALUES ('S-LIQ', 'n', 'liq_gate', 'imported__dropzone_liq_gate_abc', "
+            "'BTC/USDT', '1h', '{}', 'quick_screen', 1, ?, ?)",
+            (str(source), created),
         )
     monkeypatch.setattr(
         "forven.strategies.backtest.backtest_strategy",
-        lambda **_k: {"metrics": {"total_trades": 40}, "start_date": "2024-09-25", "end_date": "2026-09-25"},
+        lambda **kw: {"metrics": {"total_trades": 40}, "start_date": kw["start_date"], "end_date": kw["end_date"]},
     )
     monkeypatch.setattr(
         "forven.strategies.data_availability.feed_history_start",
-        lambda *_a: {"long_liq_usd": pd.Timestamp("2026-07-06", tz="UTC")},
+        lambda *_a: {"long_liq_usd": first_feed},
     )
 
     check = check_candidate_trades("S-LIQ")
 
     assert check.status == "short_history"
-    assert check.short_feeds == (("long_liq_usd", "2026-07-06"),)
+    assert check.short_feeds == (("long_liq_usd", first_feed.date().isoformat()),)

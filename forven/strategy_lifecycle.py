@@ -34,7 +34,7 @@ from forven.strategies.certification import (
     resolve_initial_stage,
 )
 from forven.strategies.params import canonicalize_params
-from forven.quick_screen_rule import combine_is_oos_metrics
+from forven.quick_screen_rule import LEGACY_WINDOW_RISK, combine_is_oos_metrics
 from forven.util import normalize_stage, requested_stage, sanitize_json_floats
 
 _TERMINAL_DISPLAY_STAGES = {"archived", "rejected", "backtest_failed"}
@@ -470,7 +470,7 @@ def _apply_full_window_overlay(normalized: dict, raw: dict) -> None:
     if not in_sample and not out_of_sample:
         return
 
-    combined = combine_is_oos_metrics(in_sample, out_of_sample)
+    combined = combine_is_oos_metrics(in_sample, out_of_sample, risk=raw.get("window_risk", LEGACY_WINDOW_RISK))
     if not combined:
         return
 
@@ -491,7 +491,7 @@ def _apply_full_window_overlay(normalized: dict, raw: dict) -> None:
         "sharpe_is_reliable",
         "max_drawdown_pct",
     ):
-        if combined.get(key) is not None:
+        if combined.get(key) is not None or key in {"sharpe", "max_drawdown_pct"}:
             normalized[key] = combined[key]
     # The old flat dates and reliability flag usually refer only to the held-out
     # slice. Override even with None when the entire span cannot be established.
@@ -507,8 +507,8 @@ def _apply_full_window_overlay(normalized: dict, raw: dict) -> None:
     normalized["profitFactor"] = combined["profit_factor"]
     normalized["pf"] = combined["profit_factor"]
     normalized["total_return"] = normalized["total_return_pct"]
-    normalized["sharpe_is_approximation"] = True
-    normalized["max_drawdown_is_approximation"] = True
+    normalized["sharpe_is_approximation"] = combined["sharpe_is_approximation"]
+    normalized["max_drawdown_is_approximation"] = combined["max_drawdown_is_approximation"]
 
     if isinstance(out_of_sample, dict):
         oos_sharpe = _coerce_optional_float(out_of_sample.get("sharpe"))

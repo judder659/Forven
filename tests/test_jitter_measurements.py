@@ -15,6 +15,41 @@ from forven.robustness.models import ParamJitterBody
 from tests.test_param_jitter_sweep import BASE_PARAMS, _strategy, _wire
 
 
+@pytest.mark.parametrize("bad", [
+    {}, {"pass_rate": None}, {"pass_rate": True}, {"pass_rate": 1.2}, {"pass_rate": -0.1},
+    {"pass_rate": "NaN", "stable_pct": 91}, {"stable_pct": 104}, {"not_applicable": True},
+])
+def test_positive_sharpe_cannot_replace_a_missing_jitter_rate(
+    forven_db: object, bad: dict,
+) -> None:
+    from tests.test_harden_gates import _insert_validation_row, _paper_strategy
+
+    row = _paper_strategy("missing-rate")
+    _insert_validation_row("missing-rate", "param_jitter", {
+        "verdict": "PASS", "n_iterations": 30, "pct_positive_sharpe": 100, **bad,
+    })
+    rows, _ = policy._extract_gauntlet_verdict_payloads("missing-rate", row, {})
+    reason = policy._battery_evidence_reason(rows, {"param_jitter"})
+    assert reason and reason.reason_code == "missing_evidence"
+    assert reason.validation_steps == ("parameter_jitter",)
+    assert not rows["param_jitter"]["passed"]
+    # Invalid optional evidence cannot fail the strategy on merit.
+    assert policy._jitter_reason(rows["param_jitter"], {}, policy._PAPER_GATE_FLOORS) is None
+    rows["walk_forward"] = {"passed": True}
+    assert policy._battery_evidence_reason(rows, {"walk_forward"}) is None
+
+
+@pytest.mark.parametrize(("evidence", "expected"), [
+    ({"stable_pct": 85.0}, 0.85), ({"stable_pct": 0.85}, 0.85),
+    ({"pass_rate": 0.0, "stable_pct": 80.0, "pct_positive_sharpe": 100}, 0.0),
+])
+def test_legacy_stability_and_measured_zero_reach_the_jitter_floor(evidence: dict, expected: float) -> None:
+    payload = policy._validation_row_to_verdict_payload("param_jitter", {"verdict": "PASS", **evidence}, {})
+    assert payload["pass_rate"] == expected
+    reason = policy._jitter_reason(payload, {}, policy._PAPER_GATE_FLOORS)
+    assert bool(reason) is (expected == 0.0)
+
+
 @pytest.mark.parametrize("bad", [None, "nan", True, float("inf")])
 def test_missing_measurements_cannot_supply_the_minimum_sample(
     forven_db: object, monkeypatch: pytest.MonkeyPatch, bad: object,

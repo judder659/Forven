@@ -85,3 +85,100 @@ def test_structured_absence_beats_reject_wording_and_previous_measured_losses(
     db.kv_set(evolution._SWEEP_COOLDOWN_KEY, "1970-01-01T00:00:00+00:00")
     evolution._sweep_pipeline_hygiene()
     assert _stage() == "quick_screen"
+
+
+def test_automatic_attempts_distinguish_observations_from_wording(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _insert_strategy(_SID, stage="quick_screen", owner="simulation-agent", metrics=_slice(trades=45, sharpe=-.33))
+    for wording, sharpe in [("old text", -.33), ("different text", -.33), ("different text", -.44)]:
+        with db.get_db() as conn:
+            conn.execute("UPDATE strategies SET metrics=? WHERE id=?", (
+                json.dumps(_slice(trades=45, sharpe=sharpe)), _SID,
+            ))
+        monkeypatch.setattr(policy, "_evaluate_quick_screen_gate", lambda *args: (
+            False, policy.GateRejection(wording, reason_code="sharpe_reject"),
+        ))
+        assert not evolution._attempt_stage_promotion(_SID, "quick_screen", "gauntlet", "scheduled review")[0]
+    assert evolution._merit_attempts(_SID, 5) == 2
+    with db.get_db() as conn:
+        stamps = [json.loads(row[0]).get("gate_evidence_id") for row in conn.execute(
+            "SELECT details_json FROM strategy_events WHERE strategy_id=? AND reason LIKE 'Gate failure:%' ORDER BY rowid",
+            (_SID,),
+        )]
+        assert stamps[0] and stamps[0] == stamps[1] != stamps[2]
+        assert set(stamps) == {json.loads(row[0])["evidence_id"] for row in conn.execute(
+            "SELECT metrics_snapshot FROM gate_rejections WHERE strategy_id=?", (_SID,),
+        )}
+
+
+@pytest.mark.parametrize("interruption", ["lookup_error", "approval", "cancelled", "changed_stage", "conflicting_status"])
+def test_fallback_checks_ownership_before_any_side_effectful_work(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch, interruption: str,
+) -> None:
+    from forven.gauntlet import store
+    from tests.test_candidate_cleanup import _claim
+
+    _insert_strategy(_SID, stage="quick_screen", owner="simulation-agent", metrics=_slice(trades=45, sharpe=1.3))
+    monkeypatch.setattr(evolution, "_sweep_pipeline_hygiene", lambda: {})
+
+    def unexpected(*args: object, **kwargs: object) -> None:
+        pytest.fail("A claimed or unverifiable candidate reached fallback evaluation")
+
+    for name in ("evaluate_promotion", "_run_backtest_validation_matrix_sync", "assign_task"):
+        monkeypatch.setattr(evolution, name, unexpected)
+    if interruption == "lookup_error":
+        def unreadable(sid: str) -> None:
+            raise RuntimeError("unavailable scheduler")
+        monkeypatch.setattr(store, "has_active_workflow_for_strategy", unreadable)
+    elif interruption == "approval":
+        _claim(_SID, "approval")
+    elif interruption == "cancelled":
+        workflow = store.create_or_get_workflow(strategy_id=_SID)
+        with db.get_db() as conn:
+            conn.execute("UPDATE gauntlet_workflows SET status='cancelled' WHERE id=?", (workflow["id"],))
+    elif interruption == "conflicting_status":
+        with db.get_db() as conn:
+            conn.execute("UPDATE strategies SET status='deployed' WHERE id=?", (_SID,))
+    else:
+        candidates = db.get_strategies()
+        monkeypatch.setattr(evolution, "get_strategies", lambda: candidates)
+        with db.get_db() as conn:
+            conn.execute("UPDATE strategies SET stage='paper',status='paper' WHERE id=?", (_SID,))
+    outcome = evolution.run_testing_step(code_first=True)
+    assert outcome["workflow_deferred_ids"] == [_SID]
+    assert not outcome["validated"] and not outcome["promoted"]
+    assert evolution._merit_attempts(_SID, 5) == 0
+
+
+@pytest.mark.parametrize("claim", ["approval", "pending", "owner", "params", "metrics", "none"])
+def test_fallback_rechecks_the_owner_and_review_inside_the_final_writer(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch, claim: str,
+) -> None:
+    from forven import brain
+    from tests.test_candidate_cleanup import _claim
+
+    metrics = _slice(trades=55, sharpe=1.31)
+    _insert_strategy(_SID, stage="quick_screen", owner="simulation-agent", metrics=metrics)
+    _committed_matrix(_SID, {"best": {"symbol": "ETH", "timeframe": "1m", "metrics": metrics}})
+    gate_calls = []
+
+    def late_claim(*args: object, **kwargs: object) -> tuple[bool, str]:
+        gate_calls.append(kwargs["dry_run"])
+        if claim in {"approval", "pending"}:
+            _claim(_SID, claim)
+        elif claim != "none":
+            value = "research-agent" if claim == "owner" else '{"period":77}'
+            with db.get_db() as conn:
+                conn.execute(f"UPDATE strategies SET {claim}=? WHERE id=?", (value, _SID))
+        return True, "OK"
+
+    monkeypatch.setattr(brain, "evaluate_promotion", late_claim)
+    promoted, reason = evolution._attempt_stage_promotion(_SID, "quick_screen", "gauntlet", "scheduled review")
+    assert gate_calls == [True], reason
+    if claim == "none":
+        assert promoted and _stage() == "gauntlet", reason
+    else:
+        assert not promoted and _stage() == "quick_screen"
+        assert reason.reason_code == "workflow_owns_transition"
+        assert evolution._merit_attempts(_SID, 5) == 0

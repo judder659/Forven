@@ -318,36 +318,15 @@ def strategies_list(status):
 
 
 @strategies.command("triage-stale")
-@click.option("--days", "-d", default=7, show_default=True, type=int,
-              help="Quick-screen strategies older than N days with no recent agent_task activity will be archived.")
+@click.option("--days", "-d", default=7, show_default=True, type=click.IntRange(min=1),
+              help="Archive unclaimed quick screens after this many days without activity.")
 @click.option("--apply", "do_apply", is_flag=True, default=False,
-              help="Actually archive. Without this flag the command runs as dry-run.")
+              help="Archive as untestable. Without this flag the command runs as dry-run.")
 def strategies_triage_stale(days: int, do_apply: bool) -> None:
     """Bulk-archive stale quick_screen strategies that never advanced."""
-    import datetime as _dt
-    from forven.db import get_db
-    from forven.brain import transition_stage
+    from forven.evolution import triage_candidates
 
-    cutoff = (_dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(days=days)).isoformat()
-
-    with get_db() as conn:
-        rows = conn.execute(
-            """
-            SELECT id, name, stage_changed_at
-            FROM strategies
-            WHERE LOWER(TRIM(stage)) = 'quick_screen'
-              AND stage_changed_at IS NOT NULL
-              AND stage_changed_at < ?
-              AND id NOT IN (
-                  SELECT strategy_id FROM agent_tasks
-                  WHERE strategy_id IS NOT NULL AND created_at >= ?
-              )
-            ORDER BY stage_changed_at ASC
-            """,
-            (cutoff, cutoff),
-        ).fetchall()
-
-    candidates = [dict(row) for row in rows]
+    candidates = triage_candidates(days=days)
     mode = "APPLY" if do_apply else "DRY-RUN"
     click.echo(f"[{mode}] Found {len(candidates)} stale quick_screen strategies (>{days}d, no recent activity).")
     for c in candidates:
@@ -357,55 +336,30 @@ def strategies_triage_stale(days: int, do_apply: bool) -> None:
         click.echo("Dry-run only. Re-run with --apply to archive.")
         return
 
-    archived = 0
-    failed = 0
-    reason = f"stale: no activity in {days}d"
-    for c in candidates:
+    _apply_triage(candidates)
+
+
+def _apply_triage(candidates: list[dict]) -> None:
+    from forven.evolution import apply_triage
+
+    archived = failed = 0
+    for candidate in candidates:
         try:
-            # actor="triage-cli" must be in brain._USER_ACTORS for force=True to
-            # bypass verify_fitness_before_archive (stale quick_screen strategies
-            # legitimately have no metrics and would otherwise be blocked).
-            transition_stage(c["id"], "archived", reason=reason, actor="triage-cli", force=True)
-            archived += 1
+            archived += int(apply_triage(candidate, actor="triage-cli"))
         except Exception as exc:
             failed += 1
-            click.echo(f"  ! failed to archive {c['id']}: {exc}", err=True)
-
-    click.echo(f"Done. archived={archived} failed={failed}")
+            click.echo(f"  ! failed to archive {candidate['id']}: {exc}", err=True)
+    click.echo(f"Done. archived={archived} failed={failed} deferred={len(candidates) - archived - failed}")
 
 
 @strategies.command("triage-orphans")
 @click.option("--apply", "do_apply", is_flag=True, default=False,
               help="Actually archive orphans as untestable. Without this flag the command runs as dry-run.")
 def strategies_triage_orphans(do_apply: bool) -> None:
-    """List strategies whose runtime type has no registered class or param family.
+    """List unclaimed research candidates with an unresolved runtime."""
+    from forven.evolution import triage_candidates
 
-    Orphans silently fail optimization, chart overlays, promotion gates, and
-    paper/live execution. They typically come from LLM-fabricated type names
-    that never had a backing class file.
-    """
-    from forven.db import get_db
-    from forven.brain import archive_untestable
-    from forven.strategies.params import is_known_runtime_type
-
-    with get_db() as conn:
-        rows = conn.execute(
-            """
-            SELECT id, name, type, stage FROM strategies
-            WHERE stage NOT IN ('archived', 'rejected', 'backtest_failed')
-            ORDER BY type, id
-            """,
-        ).fetchall()
-
-    orphans: list[dict] = []
-    for row in rows:
-        stype = str(row["type"] or "").strip()
-        if not stype:
-            continue
-        if is_known_runtime_type(stype):
-            continue
-        orphans.append(dict(row))
-
+    orphans = triage_candidates()
     mode = "APPLY" if do_apply else "DRY-RUN"
     click.echo(f"[{mode}] Found {len(orphans)} orphan strategies (unregistered runtime type).")
     by_type: dict[str, int] = {}
@@ -420,26 +374,7 @@ def strategies_triage_orphans(do_apply: bool) -> None:
         click.echo("Dry-run only. Re-run with --apply to archive them as untestable.")
         return
 
-    demoted = 0
-    failed = 0
-    for o in orphans:
-        try:
-            archive_untestable(
-                o["id"],
-                code="broken_code",
-                detail=(
-                    f"orphan runtime type '{o['type']}': "
-                    "no registered class and not a known param family"
-                ),
-                actor="triage-cli",
-                force=True,
-            )
-            demoted += 1
-        except Exception as exc:
-            failed += 1
-            click.echo(f"  ! failed to archive {o['id']}: {exc}", err=True)
-
-    click.echo(f"Done. archived={demoted} failed={failed}")
+    _apply_triage(orphans)
 
 
 # --- Bot commands ---
@@ -668,7 +603,7 @@ def scanner_backtest(bars, strategy):
         results = backtest_all(bars)
 
     save_backtest_results(results)
-    fitness_results = evaluate_all()
+    fitness_results = evaluate_all(results=results)
 
     table = Table(title="Backtest Results + Fitness Scores")
     table.add_column("Strategy")
@@ -679,7 +614,7 @@ def scanner_backtest(bars, strategy):
     table.add_column("PF", justify="right")
     table.add_column("Return", justify="right")
     table.add_column("Fitness", justify="right")
-    table.add_column("Verdict")
+    table.add_column("Evidence")
 
     for fr in fitness_results:
         m = fr.get("metrics") or {}

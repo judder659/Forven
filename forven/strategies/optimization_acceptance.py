@@ -28,7 +28,8 @@ How acceptance works
 1. **Precheck (necessary, not sufficient).** The persisted optimizer fields
    (``status==succeeded``, ``validated is True``, ``wfa_verdict=="PASS"``,
    non-empty ``best_params``) gate entry. They come from the optimizer's own
-   cheap WFA (capped at 1440 bars), so they only *filter* — they never decide.
+   WFA, so they only filter. Gauntlet runs reserve a separate confirmation
+   window beyond both the grid and this comparison.
 2. **No-material-change short-circuit.** If the candidate equals the baseline or
    differs only on engine-inert axes, retain the baseline (nothing to prove).
 3. **Decisive held-out bake-off.** Run a fresh walk-forward on the *current*
@@ -52,6 +53,9 @@ import math
 from dataclasses import dataclass, field
 from typing import Callable
 
+from forven.gauntlet.limits import MIN_COMPARISON_FOLDS, valid_optimization_windows
+from forven.strategies.execution_costs import selection_funding_incomplete
+
 log = logging.getLogger("forven.strategies.optimization_acceptance")
 
 # --- Acceptance thresholds -------------------------------------------------
@@ -60,7 +64,6 @@ log = logging.getLogger("forven.strategies.optimization_acceptance")
 # clearing improvement".
 ACCEPT_FOLD_WIN_FRACTION = 0.6      # candidate must be >= baseline OOS Sharpe in this share of folds
 FOLD_TIE_TOLERANCE = 1e-6          # a fold within this of baseline counts as not-worse
-MIN_FOLDS_FOR_DECISION = 2         # fewer comparable folds -> cannot prove improvement -> retain
 IMPROVE_MIN_SHARPE_MARGIN = 0.10   # absolute floor on mean OOS-Sharpe improvement
 IMPROVE_NOISE_K = 0.5              # improvement must also clear K x (per-fold delta std)
 PF_EPSILON = 1e-9                  # OOS profit-factor must be >= baseline minus this
@@ -99,12 +102,35 @@ class AcceptanceDecision:
 # Precheck + material-change helpers
 # ---------------------------------------------------------------------------
 
+def wfa_matches_comparison(wfa: dict, comparison: dict) -> bool:
+    """Verify actual OOS folds stay inside the reserved comparison dates."""
+    from forven.transition_evidence import evidence_timestamp
+
+    start = evidence_timestamp(comparison.get("start"))
+    end = evidence_timestamp(comparison.get("end"))
+    splits = wfa.get("splits")
+    if not (start and end and isinstance(splits, list) and len(splits) == comparison.get("n_splits")):
+        return False
+    if evidence_timestamp(wfa.get("oos_start")) != start:
+        return False
+    previous = None
+    for split in splits:
+        dates = split.get("date_range") if isinstance(split, dict) else None
+        if not isinstance(dates, dict):
+            return False
+        first, last = evidence_timestamp(dates.get("split_at")), evidence_timestamp(dates.get("end"))
+        if not (first and last and start <= first < last <= end and (previous is None or previous < first)):
+            return False
+        previous = last
+    return previous == end
+
+
 def _precheck(optimization_metrics: dict, candidate_params: dict) -> tuple[bool, str]:
     """The cheap, necessary filter from the persisted optimizer result.
 
     These fields are written by the optimization submit path
     (``api_core`` persists ``status``/``validated``/``wfa_verdict``). They reflect
-    the optimizer's *own* WFA (1440-bar cap), so a pass here is necessary but the
+    the optimizer's *own* WFA, so a pass here is necessary but the
     bake-off below is what actually decides.
     """
     if not isinstance(candidate_params, dict) or not candidate_params:
@@ -113,6 +139,8 @@ def _precheck(optimization_metrics: dict, candidate_params: dict) -> tuple[bool,
     status = str(metrics.get("status") or "").strip().lower()
     if status and status != "succeeded":
         return False, f"optimization status={status!r} (need 'succeeded')"
+    if selection_funding_incomplete(metrics) or metrics.get("validation_status") == "funding_incomplete":
+        return False, "insufficient_evidence: incomplete optimizer funding coverage"
     validated = metrics.get("validated")
     wfa_verdict = str(metrics.get("wfa_verdict") or "").strip().upper()
     if validated is not True or wfa_verdict != "PASS":
@@ -121,21 +149,7 @@ def _precheck(optimization_metrics: dict, candidate_params: dict) -> tuple[bool,
         return False, "insufficient_evidence: independent holdout was not applied"
     if not metrics.get("validation_dataset_fingerprint"):
         return False, "insufficient_evidence: validation dataset content identity is missing"
-    try:
-        import pandas as pd
-
-        selection = metrics["selection_window"]
-        validation = metrics["validation_window"]
-        boundaries = [pd.Timestamp(window[key]) for window, key in (
-            (selection, "start"), (selection, "end"), (validation, "start"), (validation, "end")
-        )]
-        if any(pd.isna(value) for value in boundaries):
-            raise ValueError("missing dates")
-        if not boundaries[0] <= boundaries[1] < boundaries[2] < boundaries[3]:
-            raise ValueError("overlapping or reversed windows")
-        if int(validation["bars"]) < 2:
-            raise ValueError("empty holdout")
-    except (KeyError, TypeError, ValueError):
+    if not valid_optimization_windows(metrics):
         return False, "insufficient_evidence: valid disjoint selection and validation windows required"
     return True, "precheck ok"
 
@@ -174,17 +188,44 @@ def _is_material_change(current_params: dict, candidate_params: dict) -> bool:
 # Held-out bake-off
 # ---------------------------------------------------------------------------
 
-def _oos_sharpes(wfa: dict) -> list[float]:
-    """Per-fold out-of-sample Sharpe from a walk_forward result."""
-    out: list[float] = []
-    for split in wfa.get("splits") or []:
-        oos = split.get("out_of_sample") if isinstance(split, dict) else None
-        if isinstance(oos, dict):
-            try:
-                out.append(float(oos.get("sharpe", 0.0) or 0.0))
-            except (TypeError, ValueError):
-                out.append(0.0)
-    return out
+def _measurement(section: dict, key: str) -> float:
+    value = section.get(key)
+    if isinstance(value, bool) or value is None or not math.isfinite(float(value)):
+        raise ValueError(f"missing or invalid {key}")
+    return float(value)
+
+
+def _fold_deltas(baseline: dict, candidate: dict) -> list[float]:
+    """Pair identical chronological folds or decline to compare the runs."""
+    if any(selection_funding_incomplete(result) for result in (baseline, candidate)):
+        raise ValueError("incomplete funding evidence")
+    left, right = baseline.get("splits"), candidate.get("splits")
+    if not isinstance(left, list) or not isinstance(right, list) or len(left) != len(right):
+        raise ValueError("different or missing WFA fold counts")
+    deltas = []
+    active_folds = 0
+    for i, (base, cand) in enumerate(zip(left, right), start=1):
+        if not isinstance(base, dict) or not isinstance(cand, dict):
+            raise ValueError("missing WFA fold")
+        dates = base.get("date_range")
+        if (
+            base.get("split") != i or cand.get("split") != i
+            or not isinstance(dates, dict) or not dates.get("split_at") or not dates.get("end")
+            or dates != cand.get("date_range") or base.get("oos_bars") != cand.get("oos_bars")
+        ):
+            raise ValueError(f"unaligned WFA fold {i}")
+        b, c = base.get("out_of_sample"), cand.get("out_of_sample")
+        if not isinstance(b, dict) or not isinstance(c, dict):
+            raise ValueError(f"unmeasured WFA fold {i}")
+        for section in (b, c):
+            trades = _measurement(section, "total_trades")
+            if not trades.is_integer() or trades < 0:
+                raise ValueError(f"incomplete WFA fold {i}")
+        active_folds += int(_measurement(c, "total_trades") > 0)
+        deltas.append(_measurement(c, "sharpe") - _measurement(b, "sharpe"))
+    if active_folds < MIN_COMPARISON_FOLDS:
+        raise ValueError(f"only {active_folds} active candidate fold(s)")
+    return deltas
 
 
 def _agg_oos(wfa: dict) -> dict:
@@ -193,11 +234,20 @@ def _agg_oos(wfa: dict) -> dict:
     return agg if isinstance(agg, dict) else {}
 
 
-def _f(value: object, default: float = 0.0) -> float:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return default
+def _oos_guardrails(section: dict) -> tuple[float, float, float, float]:
+    from forven.policy import resolve_profit_factor
+
+    trades = _measurement(section, "total_trades")
+    drawdown = _measurement(section, "max_drawdown_pct")
+    net = _measurement(section, "total_return_pct")
+    pf = resolve_profit_factor(section)
+    if pf is None or pf < 0 or math.isnan(pf):
+        raise ValueError("missing or invalid profit factor")
+    if not trades.is_integer() or trades < 1 or not 0 <= drawdown <= 1:
+        raise ValueError("invalid trade count or drawdown")
+    if section.get("funding_complete") is False:
+        raise ValueError("incomplete funding evidence")
+    return pf, drawdown, trades, net
 
 
 def _decide(baseline_wfa: dict, candidate_wfa: dict) -> AcceptanceDecision:
@@ -217,21 +267,20 @@ def _decide(baseline_wfa: dict, candidate_wfa: dict) -> AcceptanceDecision:
     * **OOS trade count** doesn't collapse (>= 75% of baseline).
     * **candidate robustness** — candidate's own WFA verdict is PASS.
     """
-    base_folds = _oos_sharpes(baseline_wfa)
-    cand_folds = _oos_sharpes(candidate_wfa)
-    n = min(len(base_folds), len(cand_folds))
-
     base_oos = _agg_oos(baseline_wfa)
     cand_oos = _agg_oos(candidate_wfa)
-
-    if n < MIN_FOLDS_FOR_DECISION:
+    try:
+        deltas = _fold_deltas(baseline_wfa, candidate_wfa)
+        base_pf, base_dd, base_trades, _ = _oos_guardrails(base_oos)
+        cand_pf, cand_dd, cand_trades, cand_return = _oos_guardrails(cand_oos)
+    except (TypeError, ValueError, OverflowError) as exc:
         return AcceptanceDecision(
             accepted=False, code="insufficient_data",
-            reason=f"only {n} comparable WFA fold(s) (need {MIN_FOLDS_FOR_DECISION}); retaining baseline",
+            reason=f"incomplete WFA comparison ({exc}); retaining baseline",
             baseline_oos=base_oos, candidate_oos=cand_oos,
         )
 
-    deltas = [cand_folds[i] - base_folds[i] for i in range(n)]
+    n = len(deltas)
     mean_delta = sum(deltas) / n
     if n > 1:
         var = sum((d - mean_delta) ** 2 for d in deltas) / (n - 1)
@@ -242,16 +291,14 @@ def _decide(baseline_wfa: dict, candidate_wfa: dict) -> AcceptanceDecision:
     not_worse_folds = sum(1 for d in deltas if d >= -FOLD_TIE_TOLERANCE)
     win_floor = math.ceil(ACCEPT_FOLD_WIN_FRACTION * n)
 
-    base_pf = _f(base_oos.get("profit_factor"))
-    cand_pf = _f(cand_oos.get("profit_factor"))
-    base_dd = _f(base_oos.get("max_drawdown_pct"))
-    cand_dd = _f(cand_oos.get("max_drawdown_pct"))
-    base_trades = _f(base_oos.get("total_trades"))
-    cand_trades = _f(cand_oos.get("total_trades"))
     dd_ceiling = max(base_dd * DRAWDOWN_MULT_SLACK, base_dd + DRAWDOWN_ABS_SLACK)
     cand_verdict = str(candidate_wfa.get("verdict") or "").strip().upper()
 
     rules = {
+        "positive_net_return": {
+            "passed": cand_return > 0,
+            "detail": f"OOS net return {cand_return:+.2%} must be positive",
+        },
         "improvement_clears_noise": {
             "passed": mean_delta >= improve_margin,
             "detail": f"mean OOS-Sharpe delta {mean_delta:+.3f} vs margin {improve_margin:.3f} (noise std {std_delta:.3f})",
@@ -373,6 +420,19 @@ def evaluate_optimization_candidate(
     from forven.strategies.backtest import resolve_leverage
 
     resolved_leverage = resolve_leverage(current_params, explicit=leverage)
+    try:
+        if optimization_metrics.get("leverage") is not None:
+            if _measurement(optimization_metrics, "leverage") != resolved_leverage:
+                raise ValueError("optimizer leverage differs from the current baseline")
+        if "leverage" in candidate_params and resolve_leverage(candidate_params) != resolved_leverage:
+            raise ValueError("candidate changes the leverage used for comparison")
+        if "execution_profile" in candidate_params and candidate_params["execution_profile"] != current_params.get("execution_profile"):
+            raise ValueError("candidate changes the execution profile used for comparison")
+    except (TypeError, ValueError, OverflowError) as exc:
+        return AcceptanceDecision(
+            accepted=False, code="precheck_failed", reason=f"precheck failed: {exc}",
+            candidate_params=candidate_params, baseline_params=current_params,
+        )
 
     # Source ONE execution profile from the live baseline (the deployment context)
     # and judge BOTH sides on it. The optimizer never sweeps execution controls,
@@ -387,7 +447,10 @@ def evaluate_optimization_candidate(
         else execution_controls_from_params(current_params)
     )
 
-    validation = optimization_metrics["validation_window"]
+    # Replay the optimizer's exact dated comparison. For a Gauntlet this
+    # stops before confirmation, with the grid as the training prefix.
+    comparison = optimization_metrics.get("optimizer_validation_window")
+    validation = optimization_metrics["selection_window" if comparison else "validation_window"]
     total_bars = int(validation["bars"])
     experiment_context = {
         "start_date": validation["start"], "end_date": validation["end"],
@@ -395,6 +458,8 @@ def evaluate_optimization_candidate(
         **{key: optimization_metrics[key] for key in ("fee_bps", "slippage_bps", "initial_capital")
            if optimization_metrics.get(key) is not None},
     }
+    if comparison:
+        experiment_context.update(oos_start=comparison["start"], n_splits=int(comparison["n_splits"]))
     baseline_wfa, baseline_error = _run_walk_forward(
         strategy_id, asset, strategy_type, current_params,
         eval_timeframe=resolved_tf, total_bars=total_bars, leverage=resolved_leverage,
@@ -416,6 +481,12 @@ def evaluate_optimization_candidate(
         )
 
     expected_fingerprint = optimization_metrics["validation_dataset_fingerprint"]
+    if comparison and not all(wfa_matches_comparison(r, comparison) for r in (baseline_wfa, candidate_wfa)):
+        return AcceptanceDecision(
+            accepted=False, code="insufficient_data",
+            reason="walk-forward folds differ from the reserved optimizer comparison dates",
+            candidate_params=candidate_params, baseline_params=current_params,
+        )
     if any(result.get("dataset_fingerprint") != expected_fingerprint for result in (baseline_wfa, candidate_wfa)):
         return AcceptanceDecision(
             accepted=False, code="insufficient_data",

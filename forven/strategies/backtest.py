@@ -75,9 +75,11 @@ from forven.scanner import (
 )
 
 
+from forven.asset_constants import CRYPTO_BARS_PER_YEAR as _BARS_PER_YEAR
 from forven.strategies.certification import certify_execution_strategy
 from forven.strategies.base import BaseStrategy, DirectionalSignals, TradeMode, normalize_trade_mode
 from forven.strategies.experiment_evidence import frame_fingerprint
+from forven.strategies.funding import align_funding, funding_coverage_pct, funding_intervals
 
 
 from forven.strategies.params import canonicalize_params, resolve_strategy_family
@@ -87,22 +89,6 @@ log = logging.getLogger("forven.strategies.backtest")
 
 
 REGIME_KEYS = [TREND_UP, TREND_DOWN, RANGE_BOUND, HIGH_VOL]
-
-
-# Bars per calendar year for each supported timeframe (used for Sharpe annualization).
-# These are the crypto (24/7) defaults.  For equities, forex, and indices use
-# ``asset_constants.get_bars_per_year(timeframe, asset_class)`` instead.
-
-
-_BARS_PER_YEAR = {
-    "1m": 525_960,
-    "5m": 105_192,
-    "15m": 35_064,
-    "1h": 8_760,
-    "4h": 2_190,
-    "1d": 365,
-    "1w": 52,
-}
 
 
 _RATIO_EPSILON = 1e-6
@@ -405,7 +391,9 @@ def _score_backtest_legs(
 ) -> dict:
     """Use the measured trade ledgers and actual evaluation periods for both legs."""
     oos_start_timestamp = oos_df.index[0]
-    is_equity_curve = _build_equity_curve_from_trades(is_trades, is_scored, initial_capital)
+    is_equity_curve = _build_equity_curve_from_trades(
+        is_trades, is_scored, initial_capital, timeframe=resolved_timeframe,
+    )
     is_metrics = compute_metrics(
         is_trades, len(is_scored), timeframe=resolved_timeframe,
         start_date=is_scored.index[0].isoformat() if len(is_scored) else None,
@@ -418,6 +406,7 @@ def _score_backtest_legs(
         oos_trades,
         oos_context_df,
         initial_capital,
+        timeframe=resolved_timeframe,
     )
     # Parse in one batch: per-point pandas parser setup dominated parallel
     # optimizer threads for long curves. Preserve the same OOS boundary.
@@ -567,11 +556,17 @@ def _isolated_walk_forward_worker(
                 is_trades, _ = _apply_funding_to_trades(
                     is_trades, train_window, leverage, resolved_timeframe
                 )
-            is_curve = _build_equity_curve_from_trades(is_trades, train_window, initial_capital)
+            # Context initializes the indicators. Neither side of the fold
+            # can trade its warmup bars or count them as idle performance.
+            scored_train = train_window.iloc[warmup:]
+            is_curve = _build_equity_curve_from_trades(
+                is_trades, scored_train, initial_capital, timeframe=resolved_timeframe,
+            )
             is_metrics = compute_metrics(
                 is_trades,
-                len(train_window),
+                len(scored_train),
                 timeframe=resolved_timeframe,
+                start_date=scored_train.index[0].isoformat(), end_date=scored_train.index[-1].isoformat(),
                 trade_mode=trade_mode,
                 equity_curve=is_curve,
             )
@@ -598,12 +593,9 @@ def _isolated_walk_forward_worker(
                 oos_trades, _ = _apply_funding_to_trades(
                     oos_trades, oos_context, leverage, resolved_timeframe
                 )
-            oos_curve = _build_equity_curve_from_trades(oos_trades, oos_context, initial_capital)
-            oos_curve = [
-                point
-                for point in oos_curve
-                if pd.to_datetime(point.get("timestamp"), utc=True, errors="coerce") >= oos_boundary
-            ]
+            oos_curve = _build_equity_curve_from_trades(
+                oos_trades, df.iloc[test_start:test_end], initial_capital, timeframe=resolved_timeframe,
+            )
             oos_metrics = compute_metrics(
                 oos_trades, oos_bars, timeframe=resolved_timeframe,
                 start_date=oos_boundary.isoformat(), end_date=df.index[test_end - 1].isoformat(),
@@ -618,16 +610,17 @@ def _isolated_walk_forward_worker(
         # P25-3: Per-fold sample-size and coverage in validation artifacts
         splits.append({
             "split": i + 1,
-            "bars": len(train_window) + oos_bars,
-            "is_bars": len(train_window),
+            "bars": len(scored_train) + oos_bars,
+            "is_bars": len(scored_train),
+            "warmup_bars": warmup,
             "oos_bars": oos_bars,
             "purge_bars": purge_bars,
             "embargo_bars": embargo_bars,
             "cv_method": "rolling" if rolling else "expanding",
-            "is_pct": round(len(train_window) / max(len(train_window) + oos_bars, 1), 3),
+            "is_pct": round(len(scored_train) / max(len(scored_train) + oos_bars, 1), 3),
             "date_range": {
-                "start": train_window.index[0].isoformat() if len(train_window) > 0 else None,
-                "train_end": train_window.index[-1].isoformat() if len(train_window) > 0 else None,
+                "start": scored_train.index[0].isoformat(),
+                "train_end": scored_train.index[-1].isoformat(),
                 "split_at": oos_boundary.isoformat(),
                 "end": df.index[test_end - 1].isoformat(),
             },
@@ -1162,29 +1155,12 @@ def _coerce_backtest_timestamp(value: object) -> pd.Timestamp | None:
 
 
 def _timeframe_to_timedelta(timeframe: str) -> pd.Timedelta | None:
-    mapping = {
-        "1m": "1min",
-        "5m": "5min",
-        "15m": "15min",
-        "30m": "30min",
-        "1h": "1h",
-        "4h": "4h",
-        "1d": "1d",
-        "1w": "7d",
-    }
-
-    alias = mapping.get(str(timeframe or "").strip().lower())
-
-    if not alias:
-
-        return None
+    from forven.data import _timeframe_to_ms
 
     try:
-
-        return pd.to_timedelta(alias)
-
-    except ValueError:
-
+        label = str(timeframe or "").strip()
+        return pd.Timedelta(milliseconds=_timeframe_to_ms(label if label == "1M" else label.lower()))
+    except (ValueError, OverflowError):
         return None
 
 
@@ -1690,6 +1666,12 @@ def load_multi_exchange_candles(
     return result
 
 
+def _funding_prefix_ms(start_ms: int) -> int:
+    from forven.market_data import DEFAULT_FUNDING_INTERVAL_HOURS
+
+    return max(0, start_ms - int(2 * DEFAULT_FUNDING_INTERVAL_HOURS * 3_600_000))
+
+
 def _resolve_market_data_series(normalized_asset: str, start_ms: int, end_ms: int):
     """(funding, oi) as (timestamp_ms, value) lists from the configured market-data
     source. Binance (default) keeps the backtest AND paper on ONE venue (no HL);
@@ -1699,8 +1681,10 @@ def _resolve_market_data_series(normalized_asset: str, start_ms: int, end_ms: in
     if resolve_market_data_source() == "binance":
         from forven.market_data import fetch_binance_funding_series, fetch_binance_oi_series
 
+        # Include the preceding settlements so the first bar has a known
+        # rate and cadence, just like the offline replay of the same window.
         return (
-            fetch_binance_funding_series(normalized_asset, start_ms, end_ms),
+            fetch_binance_funding_series(normalized_asset, _funding_prefix_ms(start_ms), end_ms),
             fetch_binance_oi_series(normalized_asset, start_ms, end_ms),
         )
 
@@ -1722,7 +1706,8 @@ def _resolve_market_data_series(normalized_asset: str, start_ms: int, end_ms: in
         log.debug("Funding self-heal skipped for %s: %s", normalized_asset, exc)
 
     return (
-        get_funding_rate_series(normalized_asset, start_ms=start_ms, end_ms=end_ms),
+        # A sub-hour window can begin between hourly settlements.
+        get_funding_rate_series(normalized_asset, start_ms=max(0, start_ms - 3_600_000), end_ms=end_ms),
         get_open_interest_series(normalized_asset, start_ms=start_ms, end_ms=end_ms),
     )
 
@@ -1741,18 +1726,25 @@ def _offline_example_series(
         # The local reader normalizes each actual print to its per-hour value.
         hours = DEFAULT_FUNDING_INTERVAL_HOURS
         funding = _read_binance_funding_parquet_series(
-            _binance_symbol(asset), start_ms - int(hours * 3_600_000), end_ms,
+            _binance_symbol(asset), _funding_prefix_ms(start_ms), end_ms,
         )
         oi = []  # Local open interest joins via data_manager.enrich.
     else:
         from forven.market_data_collector import get_funding_rate_series, get_open_interest_series
 
         hours = 1.0
-        funding = get_funding_rate_series(asset, start_ms=start_ms, end_ms=end_ms)
+        funding = get_funding_rate_series(asset, start_ms=max(0, start_ms - 3_600_000), end_ms=end_ms)
         oi = get_open_interest_series(asset, start_ms=start_ms, end_ms=end_ms)
     # A partial local file must not project its last print over the rest
     # of the example and certify missing funding as complete.
-    return funding, oi, pd.Timedelta(hours=hours) - pd.Timedelta(nanoseconds=1)
+    return funding, oi, pd.Timedelta(hours=hours)
+
+
+def _align_funding_rates(
+    candles: pd.DatetimeIndex, prints: pd.Series, max_interval: pd.Timedelta,
+) -> pd.Series:
+    """Return the signal rate observable at each open, without future prints."""
+    return align_funding(candles, prints, max_interval)["funding_rate"]
 
 
 def _enrich_with_market_data(
@@ -1781,10 +1773,13 @@ def _enrich_with_market_data(
         end_ms = int(df.index[-1].timestamp() * 1000)
 
         # Source-aware funding + OI (Binance by default — no HyperLiquid).
-        funding_tolerance = None
         if offline_example:
-            funding_data, oi_data, funding_tolerance = _offline_example_series(normalized_asset, start_ms, end_ms)
+            funding_data, oi_data, max_interval = _offline_example_series(normalized_asset, start_ms, end_ms)
         else:
+            from forven.market_data import DEFAULT_FUNDING_INTERVAL_HOURS, resolve_market_data_source
+
+            hours = DEFAULT_FUNDING_INTERVAL_HOURS if resolve_market_data_source() == "binance" else 1
+            max_interval = pd.Timedelta(hours=hours)
             funding_data, oi_data = _resolve_market_data_series(normalized_asset, start_ms, end_ms)
 
         # Funding rates
@@ -1800,12 +1795,8 @@ def _enrich_with_market_data(
             fr_df["t"] = pd.to_datetime(fr_df["timestamp_ms"], unit="ms", utc=True)
             fr_df = fr_df.set_index("t").sort_index()[["funding_rate"]]
             fr_df = _coerce_index_to_ns_utc(fr_df)
-            # Merge_asof: align funding to candle timestamps (backward fill)
-            df = pd.merge_asof(
-                df, fr_df,
-                left_index=True, right_index=True,
-                direction="backward", tolerance=funding_tolerance,
-            )
+            funding = align_funding(df.index, fr_df["funding_rate"], max_interval)
+            df = df.assign(**{column: funding[column] for column in funding})
             log.debug("Enriched %s with %d funding rate records", asset, len(fr_df))
 
         # Open interest
@@ -4942,28 +4933,14 @@ def _clamp_ratio(value: float) -> float:
 
 def _filter_trades_from_start(trades: list[dict], start_timestamp: object) -> list[dict]:
     if not trades:
-
         return []
-
     boundary = pd.to_datetime(start_timestamp, utc=True, errors="coerce")
-
     if pd.isna(boundary):
-
         return [dict(trade) for trade in trades]
-
-    filtered: list[dict] = []
-
-    for trade in trades:
-
-        entry_timestamp = pd.to_datetime(trade.get("entry_time"), utc=True, errors="coerce")
-
-        if pd.isna(entry_timestamp) or entry_timestamp < boundary:
-
-            continue
-
-        filtered.append(dict(trade))
-
-    return filtered
+    timestamps = pd.to_datetime(
+        [trade.get("entry_time") for trade in trades], utc=True, errors="coerce", format="mixed",
+    )
+    return [dict(trade) for trade, keep in zip(trades, timestamps >= boundary) if keep]
 
 
 def _to_float(value):
@@ -5164,23 +5141,16 @@ def _build_funding_context(
     leverage: float,
     timeframe: str | None,
 ) -> "_kernel.FundingContext | None":
-    """Build the per-bar funding series the kernel accrues in-walk (funding-aware kelly).
+    """Prepare observed holding charges, including sub-candle settlements.
 
-    Returns None when the frame carries no ``funding_rate`` column, so the kernel stays
-    price-only and the caller's post-walk :func:`_apply_funding_to_trades` still marks the
-    result funding-incomplete (unchanged behaviour). When present, the ``rates`` array is
-    the raw per-bar funding rate (NaN preserved so a missing bar surfaces as
-    funding-incomplete, just as in the post-walk pass).
-
-    Sign/scale are applied inside the kernel's ``_accrue_funding_gross`` to mirror
-    :func:`_apply_funding_to_trades` bit-for-bit (verified by
-    tests/test_funding_kelly_single_application).
+    Both the kernel and post-walk path use the same [entry, exit) accounting.
+    Leverage and side are applied when a position closes, before sizing.
     """
     if df is None or "funding_rate" not in getattr(df, "columns", []):
         return None
-    rates = df["funding_rate"].to_numpy(dtype=float, na_value=np.nan)  # preserve gaps
     hours = _hours_per_bar(str(timeframe or "1h"))
-    return _kernel.FundingContext(rates=rates, hours_per_bar=float(hours))
+    charges, covered = funding_intervals(df, hours)
+    return _kernel.FundingContext(rates=charges, hours_per_bar=1.0, covered=covered)
 
 
 def _apply_funding_to_trades(
@@ -5191,22 +5161,18 @@ def _apply_funding_to_trades(
 ) -> tuple[list[dict], bool]:
     """Deduct cumulative perp funding from each trade's ``pnl_pct``.
 
-    Longs pay positive funding; shorts receive it. Funding accrues per bar the
-    position is open using the merge_asof'd ``funding_rate`` column, scaled by
-    hours-per-bar (Hyperliquid funds hourly). ``entry_bar``/``bars_held`` index
+    Longs pay positive funding and shorts receive it. ``entry_bar``/``bars_held`` index
     into the same ``df`` that produced the trades, so callers must pass the
     matching frame (e.g. is_df for in-sample trades).
 
     Returns ``(trades, all_complete)`` where ``all_complete`` is False if any
     held bar lacked a funding rate, letting callers mark the result incomplete.
     """
-    if not trades:
-        return trades, True
+    if all(t.get("_funding_from_kernel") or t.get("_funding_from_post_walk") for t in trades):
+        # The usual kernel path already integrated this frame in the walk.
+        return trades, all(t.get("funding_complete", False) for t in trades)
 
-    has_col = df is not None and "funding_rate" in getattr(df, "columns", [])
-    rates = df["funding_rate"].to_numpy(dtype=float, na_value=np.nan) if has_col else None
-    hours = _hours_per_bar(timeframe)
-    lev = max(float(leverage), 0.0)
+    context = _build_funding_context(df, leverage, timeframe)
     all_complete = True
     for t in trades:
         # An accounting retry cannot double-charge a trade or erase its
@@ -5215,7 +5181,7 @@ def _apply_funding_to_trades(
             if not t.get("funding_complete", False):
                 all_complete = False
             continue
-        if rates is None:
+        if context is None:
             # Keep missing coverage explicit for every unfunded trade.
             t["funding_applied"] = True
             t["funding_complete"] = False
@@ -5233,8 +5199,10 @@ def _apply_funding_to_trades(
             t["funding_applied"] = True
             t["funding_complete"] = True
             continue
-        funding_sum, complete = _kernel.funding_window(rates, entry_bar, entry_bar + bars_held)
-        sign = _trade_direction_sign(str(t.get("direction", "long")))
+        gross, complete = _kernel._accrue_funding_gross(
+            context, str(t.get("direction", "long")), entry_bar, entry_bar + bars_held, leverage,
+        )
+        assert gross is not None  # The funding context is present.
         # funding_pnl < 0 for a long when funding_rate > 0 (long pays the funding).
         # Funding accrues on the actual notional held, so it scales with the
         # position's size_fraction (1.0 for the legacy full-notional path). Read the
@@ -5244,7 +5212,7 @@ def _apply_funding_to_trades(
         if size is None:
             size = t.get("size_fraction")
         size_fraction = 1.0 if size is None else float(size)
-        funding_pnl = -sign * funding_sum * hours * lev * size_fraction
+        funding_pnl = gross * size_fraction
         t["funding_cost_pct"] = round(float(funding_pnl), 6)
         t["funding_cost_pct_raw"] = float(funding_pnl)
         t["funding_applied"] = True
@@ -6919,6 +6887,10 @@ def backtest_strategy(
 
     robustness_score = round(1.0 - max(0.0, degradation), 3)
 
+    # Selection and live review can consume the whole report. A fully
+    # funded OOS leg must not certify unpriced holds in the earlier leg.
+    # Empty legs (including the intentional whole-window IS) have no holds.
+    funded_legs = [leg for leg, trades in ((is_metrics, is_trades), (oos_metrics, oos_trades)) if trades]
     metrics = {
         "in_sample": is_metrics,
         "out_of_sample": oos_metrics,
@@ -6926,12 +6898,14 @@ def backtest_strategy(
         # "whole": everything after the warmup is out-of-sample and the
         # in-sample leg is empty by design (see metrics_integrity).
         "scored_window": "whole" if whole_window else "split",
+        "funding_applied": any(leg.get("funding_applied") is True for leg in funded_legs),
+        "funding_complete": not resolved_include_funding or all(
+            leg.get("funding_applied") is True and leg.get("funding_complete") is True for leg in funded_legs
+        ),
         # Flatten primary keys for legacy compatibility
         # NOTE: These top-level fields use OOS values. Gate functions (brain.py)
         # should read from the nested "in_sample"/"out_of_sample" dicts for
         # accurate IS vs OOS metrics. See brain.py check_s9100200_guardrails().
-        "funding_applied": bool(oos_metrics.get("funding_applied", False)),
-        "funding_complete": bool(oos_metrics.get("funding_complete", True)),
         "total_trades": oos_metrics.get("total_trades", 0),
         "breakeven_trades": oos_metrics.get("breakeven_trades", 0),
         "sharpe": oos_sharpe,
@@ -6964,7 +6938,7 @@ def backtest_strategy(
     # are visible in results and gateable, instead of silently mis-measured.
     # The unscored prefix cannot hide a coverage gap or create a false one.
     scored = df.iloc[context_rows:]
-    metrics["funding_coverage_pct"] = _enrichment_coverage_pct(scored, "funding_rate")
+    metrics["funding_coverage_pct"] = funding_coverage_pct(scored, _hours_per_bar(resolved_timeframe))
     metrics["open_interest_coverage_pct"] = _enrichment_coverage_pct(scored, "open_interest")
     # Order-flow enrichment (ls_ratio / taker_buy_sell_ratio) joins are
     # 0-filled where unmatched, so these read as presence indicators: 0.0 means
@@ -6986,20 +6960,26 @@ def backtest_strategy(
         oos_trades,
         oos_df,
         resolved_initial_capital,
+        timeframe=resolved_timeframe,
     )
 
     benchmark_curve = _build_buy_and_hold_curve(oos_df, resolved_initial_capital)
 
-    # Full-window (in-sample + out-of-sample) curves for visualization. Metrics stay
-    # OOS-only (the honest unseen-data scoring), but the chart shows the ENTIRE backtest
-    # so the curve matches the stated date range instead of just the OOS tail. The
-    # exit-map replay is keyed by exit timestamp and iterates the full frame
-    # chronologically, so IS trades compound first and OOS continues from there. The
-    # frontend shades the IS portion; the OOS divider is the OOS equity_curve's first
-    # timestamp. Compressed so large frames stay renderable in the browser.
-    full_equity_curve = _downsample_curve(
-        _build_equity_curve_from_trades(list(is_trades) + list(oos_trades), scored, resolved_initial_capital)
+    # The screen judges the complete path. A peak before the split can
+    # still be underwater at the end. Preserve OOS-only headline metrics
+    # for the optimizer and never grade a downsampled chart.
+    from forven.quick_screen_rule import window_risk
+
+    executed_trades = list(is_trades) + list(oos_trades)
+    full_ledger = _build_equity_curve_from_trades(
+        executed_trades, scored, resolved_initial_capital, timeframe=resolved_timeframe,
     )
+    risk = oos_metrics if whole_window else _compute_basic_metrics(
+        executed_trades, len(scored), timeframe=resolved_timeframe, equity_curve=full_ledger,
+    )
+    metrics["window_risk"] = window_risk(is_metrics, oos_metrics, risk)
+    full_equity_curve = _downsample_curve(full_ledger)
+    del full_ledger
     full_benchmark_curve = _downsample_curve(
         _build_buy_and_hold_curve(scored, resolved_initial_capital)
     )
@@ -7023,7 +7003,6 @@ def backtest_strategy(
     metrics["execution_contract"] = contract
     # Legacy execution can return plausible trades while ignoring the profile.
     # The shared kernel supplies entry-capital and concrete-unit evidence.
-    executed_trades = list(is_trades) + list(oos_trades)
     if not executed_trades or not all(
         "equity_at_entry" in trade and "size_units" in trade and "size_fraction_raw" in trade
         for trade in executed_trades
@@ -7261,6 +7240,8 @@ def _build_equity_curve_from_trades(
     trades: list[dict],
     df: "pd.DataFrame",
     initial_capital: float = 10000.0,
+    *,
+    timeframe: str | None = None,
 ) -> list[dict]:
     """Build a mark-to-market ledger for one shared portfolio.
 
@@ -7273,8 +7254,19 @@ def _build_equity_curve_from_trades(
 
     capital = max(float(initial_capital), 0.0)
     index = pd.DatetimeIndex(pd.to_datetime(df.index, utc=True, errors="coerce"))
+    # The kernel stamps fills with str(bar_time). Reuse the ledger labels and
+    # index them once instead of parsing and scanning the whole frame twice
+    # per trade. Legacy timestamps can have a different offset or format.
+    labels = [str(ts) for ts in df.index]
+    positions: dict[str, int] = {}
+    if isinstance(df.index, pd.DatetimeIndex):
+        for i, label in enumerate(labels):
+            if label != "NaT":
+                positions.setdefault(label, i)  # First bar wins for duplicate stamps.
 
     def _bar_position(raw: object) -> int | None:
+        if isinstance(raw, str) and raw in positions:
+            return positions[raw]
         try:
             ts = pd.to_datetime(raw, utc=True, errors="raise")
         except Exception:
@@ -7316,11 +7308,11 @@ def _build_equity_curve_from_trades(
                 exit_map[key] = exit_map.get(key, 0.0) + float(trade.get("pnl_pct", 0.0))
         equity = capital
         curve: list[dict] = []
-        for ts in df.index:
-            equity = max(0.0, equity * (1.0 + exit_map.get(str(ts), 0.0)))
+        for label in labels:
+            equity = max(0.0, equity * (1.0 + exit_map.get(label, 0.0)))
             curve.append(
                 {
-                    "timestamp": str(ts),
+                    "timestamp": label,
                     "equity": round(equity, 2),
                     "drawdown_equity": round(equity, 2),
                     "initial_equity": capital,
@@ -7353,7 +7345,17 @@ def _build_equity_curve_from_trades(
     active: dict[int, dict] = {}
     curve: list[dict] = []
 
-    def _mark_pnl(record: dict, price: float) -> float:
+    # Charge the entry fill immediately. Open positions also carry the
+    # observed funding accrued since entry. Use ledger timestamps, not raw
+    # trade bar numbers, because folds and chart windows omit warmup bars.
+    accrued = None
+    if len(df) > 1 and any(row["trade"].get("funding_applied") for row in records):
+        hours = _hours_per_bar(timeframe) if timeframe else (index[1] - index[0]) / pd.Timedelta(hours=1)
+        if hours > 0:
+            charges, _ = funding_intervals(df, hours)
+            accrued = np.r_[0., np.cumsum(charges)]
+
+    def _mark_pnl(record: dict, price: float, through: int) -> float:
         trade = record["trade"]
         sign = -1.0 if str(trade.get("direction") or "long").lower() == "short" else 1.0
         leverage = max(float(trade.get("leverage", 1.0) or 1.0), 0.0)
@@ -7362,23 +7364,74 @@ def _build_equity_curve_from_trades(
             0.0,
         )
         price_return = ((float(price) - record["entry_price"]) / record["entry_price"]) * sign
-        return float(record["base_equity"] or 0.0) * price_return * leverage * size
+        carry = 0.0
+        if accrued is not None and trade.get("funding_applied"):
+            # Opening marks have only the earlier intervals. The closing
+            # mark includes the just-held bar, never the exit interval.
+            through = min(through, record["exit_i"])
+            carry = float(accrued[through] - accrued[record["entry_i"]])
+        net = (price_return - carry * sign) * leverage * size - float(trade.get("entry_drag_pct_raw", 0.0))
+        return float(record["base_equity"] or 0.0) * net
 
-    for i, ts in enumerate(df.index):
-        # Signal/time exits fill at the open and release capital before a same-open entry.
+    def _closed_pnl(record: dict) -> float:
+        trade = record["trade"]
+        return float(record["base_equity"] or 0.0) * float(trade.get("pnl_pct_raw", trade.get("pnl_pct", 0.0)) or 0.0)
+
+    def _joint_trough(bar: int, low: float, high: float) -> float:
+        """Worst joint PnL along either ordering of the candle extremes.
+
+        Every open leg sees one price. Between fills the portfolio is
+        linear in that price, so only the extremes and fill levels can
+        set the trough. Respect the actual exits chosen by the kernel.
+        """
+        rising: dict[float, set[int]] = {}
+        falling: dict[float, set[int]] = {}
+        for record in active.values():
+            if record["exit_i"] != bar:
+                continue
+            trade = record["trade"]
+            reason = trade.get("exit_reason")
+            if reason not in {"stop_loss", "trailing_stop", "liquidation", "take_profit"}:
+                continue
+            short = str(trade.get("direction") or "long").lower() == "short"
+            events = rising if short != (reason == "take_profit") else falling
+            price = float(trade.get("exit_price") or (high if events is rising else low))
+            events.setdefault(price, set()).add(record["id"])
+
+        if not rising and not falling:
+            return min(sum(_mark_pnl(record, p, bar) for record in active.values()) for p in (low, high))
+
+        # A stop can leave the book exposed to a subsequent reversal.
+        # Simultaneous fills at one price release both legs together.
+        up = sorted(rising.items()) + [(high, set())]
+        down = sorted(falling.items(), reverse=True) + [(low, set())]
+        worst = math.inf
+        for path in (up + down, down + up):
+            closed: set[int] = set()
+            for price, fills in path:
+                closed.update(fills)
+                pnl = sum(
+                    _closed_pnl(record) if key in closed else _mark_pnl(record, price, bar)
+                    for key, record in active.items()
+                )
+                worst = min(worst, pnl)
+        return worst
+
+    lows = df["low"].to_numpy(copy=False)
+    highs = df["high"].to_numpy(copy=False)
+    closes = df["close"].to_numpy(copy=False)
+    for i, label in enumerate(labels):
+        # Signal/time exits fill at the open. A final forced close also
+        # uses the historical "signal" label but remains exposed all bar.
         opening_exits = [
             record
             for record in exits.get(i, [])
             if record["entry_i"] < i
+            and not record["trade"].get("open_at_end")
             and record["trade"].get("exit_at_open", str(record["trade"].get("exit_reason") or "") in {"signal", "time_stop"})
         ]
         for record in opening_exits:
-            realized_equity = max(
-                0.0,
-                realized_equity
-                + float(record["base_equity"] or 0.0)
-                * float(record["trade"].get("pnl_pct_raw", record["trade"].get("pnl_pct", 0.0)) or 0.0),
-            )
+            realized_equity = max(0.0, realized_equity + _closed_pnl(record))
             active.pop(record["id"], None)
 
         # Simultaneous entries size from the same pre-entry account value.
@@ -7387,10 +7440,13 @@ def _build_equity_curve_from_trades(
             record["base_equity"] = entry_base
             active[record["id"]] = record
 
-        bar_low = float(df["low"].iloc[i])
-        bar_high = float(df["high"].iloc[i])
+        bar_low = float(lows[i])
+        bar_high = float(highs[i])
         worst_equity = realized_equity
-        for record in active.values():
+        if len(active) > 1:
+            worst_equity += _joint_trough(i, bar_low, bar_high)
+        elif active:
+            record = next(iter(active.values()))
             trade = record["trade"]
             direction = str(trade.get("direction") or "long").lower()
             adverse = bar_high if direction == "short" else bar_low
@@ -7402,28 +7458,23 @@ def _build_equity_curve_from_trades(
                 "liquidation",
             }:
                 adverse = float(trade.get("exit_price", adverse) or adverse)
-            worst_equity += _mark_pnl(record, adverse)
+            worst_equity += _mark_pnl(record, adverse, i)
 
         for record in exits.get(i, []):
             if record in opening_exits:
                 continue
-            realized_equity = max(
-                0.0,
-                realized_equity
-                + float(record["base_equity"] or 0.0)
-                * float(record["trade"].get("pnl_pct_raw", record["trade"].get("pnl_pct", 0.0)) or 0.0),
-            )
+            realized_equity = max(0.0, realized_equity + _closed_pnl(record))
             active.pop(record["id"], None)
 
-        close_price = float(df["close"].iloc[i])
+        close_price = float(closes[i])
         marked_equity = max(
             0.0,
-            realized_equity + sum(_mark_pnl(record, close_price) for record in active.values()),
+            realized_equity + sum(_mark_pnl(record, close_price, i + 1) for record in active.values()),
         )
         worst_equity = max(0.0, min(worst_equity, marked_equity))
         curve.append(
             {
-                "timestamp": str(ts),
+                "timestamp": label,
                 "equity": round(marked_equity, 2),
                 "drawdown_equity": round(worst_equity, 2),
                 "initial_equity": capital,
@@ -7709,6 +7760,11 @@ def _compute_basic_metrics(
     bar_sortino: float | None = None
     if ledger_points and len(ledger_points) > 2:
         eq = np.array([max(float(p.get("equity") or 0.0), 0.0) for p in ledger_points], dtype=float)
+        # The kernel emits one stamped mark *per close*. Include the first
+        # scored bar, which can already hold a position after warmup. Legacy
+        # balance series include their starting value as the first point.
+        if ledger_points[0].get("timestamp") is not None and ledger_points[0].get("initial_equity") is not None:
+            eq = np.concatenate(([initial_equity], eq))
         prev = eq[:-1]
         # Per-bar simple return; guard bars where prior equity is ~0 (ruin) → 0 return so
         # a wiped-out curve doesn't inject spurious ±inf into the series.
@@ -7827,7 +7883,7 @@ def _compute_backtest_months(
         return 0.0
 
     # Timeframe-aware: 12 months == bars_per_year bars for THIS timeframe.
-    bars_per_year = float(_BARS_PER_YEAR.get(str(timeframe or "1h").strip().lower(), 8760)) or 8760.0
+    bars_per_year = float(_BARS_PER_YEAR.get("1M" if timeframe == "1M" else str(timeframe or "1h").strip().lower(), 8760)) or 8760.0
     return float(total_bars) / bars_per_year * 12.0
 
 
@@ -8600,6 +8656,7 @@ def walk_forward(
             fee_bps=resolved_fee_bps,
             slippage_bps=resolved_slippage_bps,
             timeframe_hours=_hours_per_bar(resolved_timeframe),
+            include_funding=resolved_include_funding,
         )
     except Exception as exc:  # noqa: BLE001 — diagnostics only
         log.warning("Baseline hurdle measurement failed for %s: %s", strategy_id, exc)
@@ -8928,6 +8985,7 @@ def _run_signal_walk(checker, df, params: dict, warmup: int, leverage: float,
             "pnl_pct": round(float(pnl_pct), 5),
             "pnl_pct_raw": float(pnl_pct),
             "cost_drag_pct": round(float(drag), 8),
+            "entry_drag_pct_raw": 0.5 * round_trip_drag,
             "direction": active_direction,
             "trade_mode": trade_mode,
             "position_model": "single_side",
@@ -8967,6 +9025,7 @@ def _run_signal_walk(checker, df, params: dict, warmup: int, leverage: float,
                 "pnl_pct": round(float(pnl_pct), 5),
                 "pnl_pct_raw": float(pnl_pct),
                 "cost_drag_pct": round(float(drag), 8),
+                "entry_drag_pct_raw": 0.5 * round_trip_drag,
                 "direction": active_direction,
                 "trade_mode": trade_mode,
                 "position_model": "single_side",

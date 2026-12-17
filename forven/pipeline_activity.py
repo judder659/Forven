@@ -90,7 +90,7 @@ def pending_strategy_approval(conn: sqlite3.Connection, strategy_id: str) -> dic
     """Read the same operator decision for cards and transactional promotion checks."""
     row = conn.execute(
         """SELECT id, approval_type, requested_status, reason, created_at AS at FROM approvals
-           WHERE target_type = 'strategy' AND target_id = ? AND status = 'pending_approval'
+           WHERE target_type = 'strategy' AND target_id = ? AND status IN ('pending_approval','pending')
            ORDER BY datetime(created_at) DESC, id DESC LIMIT 1""",
         (strategy_id,),
     ).fetchone()

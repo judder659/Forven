@@ -169,7 +169,7 @@ def _dated_screen(days: int, trades: int, *, first_day: int | None = None) -> di
 
 
 @pytest.fixture
-def widening(monkeypatch):
+def widening(monkeypatch: pytest.MonkeyPatch, forven_db: object) -> tuple[list[int], dict]:
     """run_quick_screen against a fake backtester: trades grow with the window."""
     import forven.api_core as api_core
     import forven.dataeng.coverage as coverage

@@ -29,12 +29,18 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+import hashlib
+import json
 import math
 from typing import Any
 
 RULE_FAIR_SAMPLE = "fair_sample"
 RULE_STRICT = "strict"
 RULES = (RULE_FAIR_SAMPLE, RULE_STRICT)
+
+# Only reports predating the whole-window measurement may use estimates.
+# A stored null means the measurement is missing on a report that expected it.
+LEGACY_WINDOW_RISK = object()
 
 DEFAULTS: dict[str, Any] = {
     "rule": RULE_FAIR_SAMPLE,
@@ -133,7 +139,25 @@ def _compound_rate(growth: float, months: float, period: float) -> float | None:
     return result if math.isfinite(result) else None
 
 
-def combine_is_oos_metrics(in_sample: object, out_of_sample: object) -> dict:
+def _risk_digest(first: dict, later: dict) -> str:
+    """A risk observation is only valid for the two slices that supplied it."""
+    fields = ("start_date", "end_date", "total_trades", "total_return_pct", "sharpe", "max_drawdown_pct")
+    values = [[part.get(key) for key in fields] for part in (first, later)]
+    return hashlib.sha256(json.dumps(values, separators=(",", ":"), default=str).encode()).hexdigest()
+
+
+def window_risk(first: dict, later: dict, measured: dict) -> dict:
+    """Keep the two path-dependent observations computed before chart downsampling."""
+    return {
+        "slices": _risk_digest(first, later),
+        "sharpe": measured["sharpe"],
+        "max_drawdown_pct": measured["max_drawdown_pct"],
+    }
+
+
+def combine_is_oos_metrics(
+    in_sample: object, out_of_sample: object, *, risk: object = LEGACY_WINDOW_RISK,
+) -> dict:
     """Compose a full-window (IS + OOS) metrics view from two split blobs.
 
     Exact fields (sums/recomputed from sums):
@@ -143,7 +167,8 @@ def combine_is_oos_metrics(in_sample: object, out_of_sample: object) -> dict:
         monthly_return_pct, annualized_return_pct,
         avg_trade_pct, avg_bars_held.
 
-    Approximate fields (flagged via *_is_approximation):
+    On older runs without the full equity calculation, two fields
+    are estimates (flagged via *_is_approximation):
         sharpe           — bar-weighted average of IS and OOS.
                            True combined Sharpe requires the combined
                            return stream, which we don't persist.
@@ -254,6 +279,19 @@ def combine_is_oos_metrics(in_sample: object, out_of_sample: object) -> dict:
         "start_date": is_dict.get("start_date") or oos_dict.get("start_date"),
         "end_date": oos_dict.get("end_date") or is_dict.get("end_date"),
     }
+    if risk is not LEGACY_WINDOW_RISK:
+        observation = risk if isinstance(risk, dict) else {}
+        measured_sharpe = _coerce_optional_float(observation.get("sharpe"))
+        measured_dd = _coerce_optional_float(observation.get("max_drawdown_pct"))
+        if (observation.get("slices") != _risk_digest(is_dict, oos_dict)
+                or measured_sharpe is None or measured_dd is None or not 0 <= measured_dd <= 1):
+            # A stale or corrupt fresh measurement is not a legacy estimate.
+            measured_sharpe = measured_dd = None
+        combined.update(
+            sharpe=measured_sharpe, max_drawdown_pct=measured_dd,
+            sharpe_is_reliable=measured_sharpe is not None and total_trades >= 20,
+            sharpe_is_approximation=False, max_drawdown_is_approximation=False,
+        )
     return combined
 
 
@@ -282,10 +320,11 @@ def whole_window(metrics: object) -> dict:
     in_sample, out_of_sample = _slices(metrics)
     if not in_sample and not out_of_sample:
         return dict(metrics)
-    combined = combine_is_oos_metrics(in_sample, out_of_sample)
+    combined = combine_is_oos_metrics(in_sample, out_of_sample, risk=metrics.get("window_risk", LEGACY_WINDOW_RISK))
     is_sharpe = _coerce_optional_float(in_sample.get("sharpe"))
     oos_sharpe = _coerce_optional_float(out_of_sample.get("sharpe"))
-    if not combined.get("backtest_months") and is_sharpe is not None and oos_sharpe is not None:
+    if (combined["sharpe_is_approximation"] and not combined.get("backtest_months")
+            and is_sharpe is not None and oos_sharpe is not None):
         # No slice lengths recorded: weight the two Sharpes by trades, not IS alone.
         is_n, oos_n = _trades(in_sample) or 0.0, _trades(out_of_sample) or 0.0
         if is_n + oos_n > 0:

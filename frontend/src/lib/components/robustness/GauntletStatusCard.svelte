@@ -8,6 +8,7 @@
 		type GauntletTestKey,
 	} from '$lib/api/lifecycle';
 	import { getApprovals } from '$lib/api/forven';
+	import { retryGauntletStep } from '$lib/api/gauntlet';
 	import { backtestConfidence } from '$lib/utils/strategyContainer/confidence';
 
 	export let strategyId: string;
@@ -50,6 +51,7 @@
 	let error: string | null = null;
 	let pendingApprovalId: number | null = null;
 	let approvalUnavailable = false;
+	let requestingReview = false;
 	let generation = 0;
 	let pollHandle: ReturnType<typeof setTimeout> | null = null;
 	let destroyed = false;
@@ -76,7 +78,9 @@
 
 	function schedulePoll() {
 		cancelPoll();
-		if (destroyed || !hasInFlight || pollIntervalMs <= 0) return;
+		const checkingGate = status?.current_step === 'paper_promotion_gate' &&
+			(status.workflow_status === 'pending' || status.workflow_status === 'running');
+		if (destroyed || requestingReview || (!hasInFlight && !checkingGate) || pollIntervalMs <= 0) return;
 		pollHandle = setTimeout(() => {
 			void load({ silent: true });
 		}, pollIntervalMs);
@@ -105,6 +109,7 @@
 	}
 
 	async function load(opts: { silent?: boolean } = {}) {
+		if (requestingReview) return;
 		const id = strategyId;
 		const request = ++generation;
 		const current = () => !destroyed && generation === request && strategyId === id;
@@ -143,6 +148,33 @@
 		await load();
 	}
 
+	async function retryHeldStep() {
+		const recovery = status?.operator_recovery;
+		const retry = status?.paper_review_retry ?? (recovery?.action ? recovery : null);
+		const id = strategyId;
+		if (!retry?.step_id || status?.strategy_id !== id || requestingReview || loading ||
+			pendingApprovalId !== null || approvalUnavailable) return;
+		const request = ++generation;
+		cancelPoll();
+		requestingReview = true;
+		const current = () => !destroyed && generation === request && strategyId === id;
+		try {
+			const result = retry.updated_at
+				? await retryGauntletStep(retry.step_id, retry.updated_at)
+				: await retryGauntletStep(retry.step_id);
+			if (result.ok !== true) throw new Error('The gate could not be queued. Refresh to check its status.');
+			if (current()) {
+				requestingReview = false;
+				await load();
+			}
+		} catch (err) {
+			if (current()) {
+				requestingReview = false;
+				error = err instanceof Error ? err.message : 'Refresh to check the current review.';
+			}
+		}
+	}
+
 	onMount(() => {
 		void load();
 	});
@@ -158,6 +190,7 @@
 		status = null;
 		pendingApprovalId = null;
 		approvalUnavailable = false;
+		requestingReview = false;
 		void load();
 	}
 
@@ -168,12 +201,13 @@
 	}
 
 	function isStale(entry: GauntletTestEntry | null | undefined): boolean {
-		return !!(entry?.stale || entry?.stale_engine || entry?.stale_source);
+		return !!(entry?.stale || entry?.stale_engine || entry?.stale_source || entry?.stale_data);
 	}
 
 	function staleReason(entry: GauntletTestEntry | null | undefined): string {
 		if (entry?.stale_engine) return 'The backtest engine changed';
 		if (entry?.stale_source) return 'The strategy code changed';
+		if (entry?.stale_data) return 'The market data may have changed';
 		return 'Params changed';
 	}
 
@@ -187,21 +221,39 @@
 	function dsrTrialsLine(info: DeflatedSharpeInfo): string {
 		if (info.n_trials == null) return '';
 		const swarm = info.swarm_cluster_attempts ?? 0;
-		if (swarm > 0 && info.n_trials_base != null) {
-			return `${info.n_trials} trials · ${info.n_trials_base} opt × ${swarm + 1} swarm`;
+		const discarded = Math.max(0, (info.discovery_trials ?? 0) - 1);
+		const previews = info.preview_trials ?? 0;
+		const profiles = info.execution_profile_trials ?? 0;
+		if ((swarm > 0 || discarded > 0 || previews > 0 || profiles > 0) && info.n_trials_base != null) {
+			const multiplier = swarm ? ` × ${swarm + 1} swarm` : '';
+			const research = discarded ? ` + ${discarded} discovery` : '';
+			const preview = previews ? ` + ${previews} preview trial${previews === 1 ? '' : 's'}` : '';
+			const sizing = profiles ? ` + ${profiles} profile${profiles === 1 ? '' : 's'}` : '';
+			const source = info.trials_source?.startsWith('default') ? 'default' : 'opt';
+			return `${info.n_trials} trials · ${info.n_trials_base} ${source}${multiplier}${research}${preview}${sizing}`;
 		}
 		return `${info.n_trials} trials`;
 	}
 
 	function dsrTitle(info: DeflatedSharpeInfo): string {
 		const swarm = info.swarm_cluster_attempts ?? 0;
-		const base =
+		let base =
 			'Backtest confidence adjusted for selection bias' +
 			(info.n_trials == null ? '.' : ` across ${info.n_trials} trials.`);
+		if ((info.discovery_trials ?? 0) > 1) {
+			base += ` The initial screen compared ${info.discovery_trials} conditions. Each alternative to the chosen condition counts once.`;
+		}
+		if ((info.preview_trials ?? 0) > 0) {
+			const unit = info.preview_trials === 1 ? 'trial' : 'trials';
+			base += ` Earlier previews contributed ${info.preview_trials} ${unit}. Exact repeats count once. This estimates search effort and can include correlated results.`;
+		}
+		if ((info.execution_profile_trials ?? 0) > 0) {
+			base += ' Each alternative sizing or stop profile tested before confirmation counts once. The reference profile is already included.';
+		}
 		if (swarm > 0) {
 			return (
 				base +
-				` Trial count includes swarm-level selection: ${info.n_trials_base ?? '?'} optimizer trials x ` +
+				` Swarm selection contributes ${info.n_trials_base ?? '?'} base trials x ` +
 				`${swarm + 1} attempts in this idea-cluster (${swarm} sibling strategies already failed).`
 			);
 		}
@@ -298,7 +350,7 @@
 			type="button"
 			data-testid="gauntlet-status-refresh"
 			on:click={() => void load()}
-			disabled={loading}
+			disabled={loading || requestingReview}
 			class="rounded-md border border-sc-line2 bg-sc-panel2 text-sc-ink transition hover:border-sc-ink4 px-2 py-0.5 text-[12px]"
 		>
 			{loading ? 'Loading...' : 'Refresh'}
@@ -435,6 +487,35 @@
 				>
 					Review
 				</a>
+			</div>
+		{:else if status.paper_review_retry && status.stage === 'gauntlet'}
+			<div class="rounded-md flex flex-wrap items-center justify-between gap-2 border border-sc-line2 bg-sc-panel px-2.5 py-2 text-[12px] text-sc-ink2">
+				<span>{status.promotion_reason}</span>
+				<button
+					type="button"
+					disabled={loading || requestingReview || hasInFlight || staleTests.length > 0}
+					on:click={retryHeldStep}
+					class="rounded-md border border-sc-line2 bg-sc-panel2 text-sc-ink transition hover:border-sc-ink4 px-2 py-1 disabled:opacity-50"
+				>
+					{requestingReview ? 'Queueing review…' : 'Request new paper review'}
+				</button>
+			</div>
+		{:else if status.operator_recovery && (status.stage === 'gauntlet' || status.stage === 'quick_screen')}
+			<div data-testid="gauntlet-recovery" class="rounded-md flex flex-wrap items-center justify-between gap-2 border border-sc-line2 bg-sc-panel px-2.5 py-2 text-[12px] text-sc-ink2">
+				<span>{status.operator_recovery.action === 'retry_gate'
+					? 'The missing validation is available again. The gate will check the evidence and approvals.'
+					: status.operator_recovery.message}</span>
+				{#if status.operator_recovery.action}
+					<button
+						type="button"
+						disabled={loading || requestingReview}
+						on:click={retryHeldStep}
+						class="rounded-md border border-sc-line2 bg-sc-panel2 text-sc-ink transition hover:border-sc-ink4 px-2 py-1 disabled:opacity-50"
+					>
+						{requestingReview ? 'Queueing…' : status.operator_recovery.action === 'restart_screen'
+							? 'Restart with fresh history' : 'Recheck paper gate'}
+					</button>
+				{/if}
 			</div>
 		{:else if status.ready_for_paper && (status.stage ?? stage)?.toLowerCase() === 'gauntlet' && !hasInFlight && staleTests.length === 0}
 			<div

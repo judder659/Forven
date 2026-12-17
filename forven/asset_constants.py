@@ -9,13 +9,22 @@ from __future__ import annotations
 from forven.symbol_mapping import AssetClass
 
 # Crypto: 24/7/365
-_CRYPTO_BARS_PER_YEAR = {
+CRYPTO_BARS_PER_YEAR = {
     "1m": 525_960,
+    "3m": 175_320,
     "5m": 105_192,
     "15m": 35_064,
+    "30m": 17_532,
+    "45m": 11_688,
     "1h": 8_760,
+    "2h": 4_380,
     "4h": 2_190,
+    "6h": 1_460,
+    "8h": 1_095,
+    "12h": 730,
     "1d": 365,
+    "3d": 122,
+    "1M": 12,
     "1w": 52,
 }
 
@@ -42,7 +51,7 @@ _FOREX_BARS_PER_YEAR = {
 }
 
 _BARS_PER_YEAR = {
-    AssetClass.CRYPTO: _CRYPTO_BARS_PER_YEAR,
+    AssetClass.CRYPTO: CRYPTO_BARS_PER_YEAR,
     AssetClass.STOCK: _EQUITY_BARS_PER_YEAR,
     AssetClass.INDEX: _EQUITY_BARS_PER_YEAR,
     AssetClass.FOREX: _FOREX_BARS_PER_YEAR,
@@ -57,5 +66,6 @@ def get_bars_per_year(
 
     Falls back to crypto (24/7) if asset class or timeframe unknown.
     """
-    class_map = _BARS_PER_YEAR.get(asset_class, _CRYPTO_BARS_PER_YEAR)
-    return class_map.get(timeframe, _CRYPTO_BARS_PER_YEAR.get(timeframe, 8760))
+    class_map = _BARS_PER_YEAR.get(asset_class, CRYPTO_BARS_PER_YEAR)
+    # Keep legacy fallback for unsupported non-crypto intervals.
+    return class_map.get(timeframe, 8760)

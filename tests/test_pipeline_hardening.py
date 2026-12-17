@@ -179,7 +179,10 @@ def _validation_metrics(result_type: str, *, passing: bool = True) -> dict:
             "max_dd_p95_ratio": 0.15 if passing else 0.40,
         }
     if result_type == "param_jitter":
-        return {"verdict": verdict, "n_iterations": 50, "pct_positive_sharpe": 82.0 if passing else 30.0}
+        # The optional-failure cases exercise an old verdict that recorded
+        # only positive Sharpe. A measured low pass_rate has its own floor.
+        measurement = {"pass_rate": 0.82} if passing else {"pct_positive_sharpe": 30.0}
+        return {"verdict": verdict, "n_iterations": 50, **measurement}
     if result_type == "cost_stress":
         return {"verdict": verdict, "degradation_pct": 18.0 if passing else 70.0}
     if result_type == "regime_split":
@@ -241,6 +244,8 @@ def _insert_required_validation_results(strategy_id: str, *, failing: str | None
 
 def _bind_confirmation_backtest(strategy_id: str) -> None:
     """Attach the exact execution evidence required by a paper promotion."""
+    from tests.gauntlet_artifact_fixtures import bind_validation_steps
+
     contract = make_contract(
         runtime_type="rsi_momentum", asset="ETH", timeframe="1m", params={},
         identity=source_identity("rsi_momentum", RSIMomentumStrategy), leverage=1.0,
@@ -256,7 +261,9 @@ def _bind_confirmation_backtest(strategy_id: str) -> None:
         config={"status": "succeeded", "execution_contract": contract},
     )
     workflow = create_or_get_workflow(strategy_id=strategy_id, settings_snapshot={})
+    _insert_required_validation_results(strategy_id)
     with get_db() as conn:
+        bind_validation_steps(conn, workflow["id"])
         conn.execute(
             "UPDATE gauntlet_steps SET status='passed', result_id=? "
             "WHERE workflow_id=? AND step_key='confirmation_backtest'",
@@ -1346,7 +1353,6 @@ def test_testing_step_auto_promotes_with_existing_pass_metrics(forven_db):
             "win_rate": 56.0,
         },
     )
-    _insert_required_validation_results("s-existing-pass")
     _bind_confirmation_backtest("s-existing-pass")
 
     result = run_testing_step(code_first=False)
@@ -3315,7 +3321,7 @@ def test_hygiene_archives_unpromotable_gauntlet_after_grace(forven_db, monkeypat
     monkeypatch.setattr(
         policy,
         "_evaluate_gauntlet_gate",
-        lambda sid, cfg: (False, "Paper gate reject: 5 trades < 30 minimum"),
+        lambda sid, cfg, *, dry_run: (False, "Measured drawdown exceeds the limit") if dry_run else pytest.fail("mutating hygiene check"),
     )
     kv_set(evolution._SWEEP_COOLDOWN_KEY, "1970-01-01T00:00:00+00:00")  # defeat cooldown
 
@@ -3344,7 +3350,7 @@ def test_hygiene_keeps_promotable_gauntlet_strategy(forven_db, monkeypatch):
     """A gauntlet strategy past the grace window that PASSES the paper gate (e.g. a
     challenger merely waiting on a slot/approval) must NOT be archived by R6."""
     monkeypatch.setattr(evolution, "_sweep_unloadable_runtimes", lambda now: 0)
-    monkeypatch.setattr(policy, "_evaluate_gauntlet_gate", lambda sid, cfg: (True, "ok"))
+    monkeypatch.setattr(policy, "_evaluate_gauntlet_gate", lambda sid, cfg, *, dry_run: (True, "ok") if dry_run else pytest.fail("mutating hygiene check"))
     kv_set(evolution._SWEEP_COOLDOWN_KEY, "1970-01-01T00:00:00+00:00")
 
     old = (datetime.now(timezone.utc) - timedelta(days=3)).isoformat()

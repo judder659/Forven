@@ -63,13 +63,19 @@ def make_contract(
 
 def contract_error(row: dict[str, Any], contract: dict[str, Any]) -> str | None:
     BACKTEST_ENGINE_VERSION = importlib.import_module("forven.engine_provenance").BACKTEST_ENGINE_VERSION
-    source_identity = importlib.import_module("forven.strategies.identity").source_identity
 
     prefix = "Execution differs from its promotion backtest: "
     if contract.get("version") != CONTRACT_VERSION:
         return prefix + "missing resolved execution settings; revalidation required"
     if contract.get("engine_version") != BACKTEST_ENGINE_VERSION:
         return prefix + "engine changed; revalidation required"
+    return _settings_error(row, contract)
+
+
+def _settings_error(row: dict[str, Any], contract: dict[str, Any]) -> str | None:
+    """Validate the actual execution inputs independently of the engine comparison."""
+    source_identity = importlib.import_module("forven.strategies.identity").source_identity
+    prefix = "Execution differs from its promotion backtest: "
     if contract.get("execution_model") != "shared_kernel":
         return prefix + "backtest sizing was not produced by the shared execution kernel"
     try:
@@ -198,6 +204,52 @@ def capture_confirmation(conn: sqlite3.Connection, row: dict[str, Any]) -> dict[
 def execution_binding(
     row: dict[str, Any], *, read_conn: sqlite3.Connection | None = None,
 ) -> tuple[dict[str, Any], str | None]:
+    """An execution or promotion caller must never receive a stale contract."""
+    current, error, _ = scanner_execution_bindings(row, read_conn=read_conn, include_exit_settings=False)
+    return current, error
+
+
+def _prior_exit_settings(row: dict[str, Any], accepted: dict, contract: dict) -> dict:
+    """Only the last verified settings of this exact strategy can guide an existing exit."""
+    from forven.engine_provenance import BACKTEST_ENGINE_VERSION
+    from forven.strategies.sizing import HONORED_EXECUTION_CONTROL_FIELDS, normalize_execution_controls
+
+    old = contract.get("engine_version")
+    result_id = accepted.get("result_id")
+    if (row.get("stage") not in (*_LIVE_STAGES, "paper", "paper_trading")
+            or (accepted.get("scope") == "paper_only" and row.get("stage") in _LIVE_STAGES)
+            or not isinstance(result_id, str) or not result_id.strip()
+            or type(old) is not int or not 0 < old < BACKTEST_ENGINE_VERSION
+            or contract.get("version") != CONTRACT_VERSION or not isinstance(contract.get("params"), dict)
+            or type(contract.get("warmup")) is not int):
+        return {}
+    try:
+        # parameter_identity deliberately canonicalizes away the injected
+        # asset. A damaged snapshot still must not run another market's rule.
+        params = contract["params"]
+        if params.get("_asset") and _asset(params["_asset"]) != contract.get("asset"):
+            return {}
+        # Normalization normally substitutes defaults for invalid controls.
+        # Never substitute them when restoring an older position's settings.
+        controls = contract["execution_controls"]
+        if controls is not None:
+            normalized = normalize_execution_controls(controls)
+            if not normalized or any(
+                k not in HONORED_EXECUTION_CONTROL_FIELDS or isinstance(v, bool) or normalized[k] != v
+                for k, v in controls.items()
+            ):
+                return {}
+        if _settings_error(row, contract):
+            return {}
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return {}
+    return contract
+
+
+def scanner_execution_bindings(
+    row: dict[str, Any], *, read_conn: sqlite3.Connection | None, include_exit_settings: bool,
+) -> tuple[dict[str, Any], str | None, dict[str, Any]]:
+    """Read entry authority and separate exit-only settings from one admission snapshot."""
     get_db = importlib.import_module("forven.db").get_db
 
     try:
@@ -211,19 +263,19 @@ def execution_binding(
                 accepted_live_baseline = importlib.import_module("forven.strategies.live_revalidation").accepted_live_baseline
                 accepted = accepted_live_baseline(conn, row) or accepted
     except sqlite3.Error:
-        return {}, "Promotion execution evidence is temporarily unavailable; new entries are blocked"
+        return {}, "Promotion execution evidence is temporarily unavailable; new entries are blocked", {}
     contract = _object(accepted.get("contract"))
     if accepted.get("verified") is not True:
         if row.get("stage") in {"live_graduated", "deployed", "live"}:
-            return {}, "Live execution settings are unverified; validate the existing live configuration before new entries"
-        return {}, "Promotion execution settings are unverified; fresh gauntlet validation is required before new entries"
+            return {}, "Live execution settings are unverified; validate the existing live configuration before new entries", {}
+        return {}, "Promotion execution settings are unverified; fresh gauntlet validation is required before new entries", {}
     error = contract_error(row, contract)
     if error is not None:
-        return {}, error
+        return {}, error, _prior_exit_settings(row, accepted, contract) if include_exit_settings else {}
     binding = {**contract, "result_id": accepted.get("result_id")}
     if accepted.get("scope") == "paper_only":
         binding["paper_only"] = True
-    return binding, None
+    return binding, None, {}
 
 
 def current_execution_error(strategy_id: str, expected_result_id: str | None) -> str | None:
