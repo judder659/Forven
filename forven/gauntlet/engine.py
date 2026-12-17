@@ -4,7 +4,7 @@ import json
 import logging
 import sqlite3
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 from forven.gauntlet.models import RETRYABLE_STEP_STATUSES, ROBUSTNESS_STEP_KEYS
 from forven.gauntlet.queries import (
@@ -1548,7 +1548,7 @@ def backfill_missing_quick_screen_workflows(*, limit: int = 20) -> int:
     return created + healed
 
 
-def _check_archive_requeue(conn: sqlite3.Connection, strategy_id: str) -> None:
+def _check_operator_requeue(conn: sqlite3.Connection, strategy_id: str) -> None:
     """An operator recheck cannot take over a position, decision, or pending worker."""
     from forven.gauntlet.definition import WORKFLOW_DEFINITION_VERSION, ordered_steps
     from forven.transition_evidence import VALIDATION_PENDING_STATUSES, validation_placeholder_current
@@ -1596,7 +1596,7 @@ def _check_archive_requeue(conn: sqlite3.Connection, strategy_id: str) -> None:
 
 def _restart_workflow_in_transaction(
     conn: sqlite3.Connection, strategy_id: str, *, created_by: str, reason: str, settings: dict[str, Any],
-    now: str, from_archive: bool = False,
+    now: str, requeue_source: Literal["archive", "paper"] | None = None,
 ) -> str:
     """Restart or create one workflow under the lifecycle writer, without nested connections."""
     from forven.engine_provenance import artifact_engine_version, stamp_engine_version
@@ -1605,7 +1605,7 @@ def _restart_workflow_in_transaction(
     if not conn.in_transaction:
         raise RuntimeError("A workflow restart requires a writer transaction")
     owner = CANDIDATE_SQL
-    if from_archive:
+    if requeue_source == "archive":
         from forven.pipeline_activity import REFERENCE_STAGES
 
         protected = (*OPERATOR_STAGES, "manual", *REFERENCE_STAGES)
@@ -1614,7 +1614,16 @@ def _restart_workflow_in_transaction(
             f"AND LOWER(TRIM(COALESCE(s.status,''))) NOT IN {protected} "
             "AND LOWER(TRIM(COALESCE(s.owner,''))) <> 'system'"
         )
-        _check_archive_requeue(conn, strategy_id)
+    elif requeue_source == "paper":
+        owner = (
+            "LOWER(TRIM(s.stage)) IN ('paper','paper_trading') "
+            "AND LOWER(TRIM(s.status)) IN ('paper','paper_trading') "
+            "AND LOWER(TRIM(COALESCE(s.owner,''))) <> 'system'"
+        )
+    elif requeue_source is not None:
+        raise ValueError("Unknown strategy re-entry stage.")
+    if requeue_source is not None:
+        _check_operator_requeue(conn, strategy_id)
     if not conn.execute(
         f"""SELECT 1 FROM strategies s WHERE s.id=? AND {owner}
             AND NOT EXISTS (SELECT 1 FROM approvals a WHERE a.target_type='strategy' AND a.target_id=s.id

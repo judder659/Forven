@@ -1130,10 +1130,17 @@ def _blocked_transition(result: dict, target: str, current: str) -> tuple[str, s
     return actual, reason or f"Transition blocked. Strategy remains in {actual or 'its previous stage'}.", details
 
 
-def _transition_options(current: str, target: str, actor: str, override: bool) -> dict:
+def _transition_options(
+    conn: sqlite3.Connection, row: sqlite3.Row | None, target: str, actor: str, override: bool,
+) -> dict:
     # Pass the observed stage for a second comparison in the lifecycle writer.
     # A stale operator click must never turn a demotion into a promotion.
-    options = {"expected_stage": normalize_stage(current)} if current else {}
+    current = normalize_stage(row["stage"] or row["status"]) if row else ""
+    options = {"expected_stage": current, "expected_stage_changed_at": row["stage_changed_at"]} if row else {}
+    if (current, target) == ("paper", "gauntlet"):
+        from forven.brain import paper_return_review
+
+        options["paper_return_review"] = paper_return_review(conn, row["id"])
     if override:
         options["requested_override"] = True
     return {"force": _administrative_move(current, target, actor), "evidence": options}
@@ -1148,22 +1155,23 @@ def batch_transition_strategies(ids: list[str], stage: str, reason: str) -> dict
         return {"ok": False, "transitioned": [], "failed": [
             {"id": sid, "error": "Select an active lifecycle stage.", "reason_code": "invalid_stage"} for sid in ids
         ]}
-    current = {}
+    reviewed = {}
     if ids and target in {"gauntlet", "paper"}:
-        # A batch may contain both upward and downward moves. Force is only
-        # eligible for the latter and the writer checks direction again.
+        # Capture every source before the first write. Reviewing each item
+        # later could silently move a different paper stay in a long batch.
         placeholders = ",".join("?" for _ in ids)
         with get_db() as conn:
-            current = {row["id"]: row["stage"] for row in conn.execute(
-                f"SELECT id, COALESCE(stage, status) AS stage FROM strategies WHERE id IN ({placeholders})", ids,
+            conn.execute("BEGIN")
+            reviewed = {row["id"]: _transition_options(conn, row, target, "ui", False) for row in conn.execute(
+                f"SELECT id, stage, status, stage_changed_at FROM strategies WHERE id IN ({placeholders})", ids,
             )}
     succeeded, failed = [], []
     for sid in ids:
         try:
-            source = current.get(sid) or ""
+            options = reviewed.get(sid) or {"force": _administrative_move("", target, "ui")}
+            source = options.get("evidence", {}).get("expected_stage", "")
             result = transition_stage(
-                strategy_id=sid, target_stage=stage, reason=reason, actor="ui",
-                force=_administrative_move(source, target, "ui"),
+                strategy_id=sid, target_stage=stage, reason=reason, actor="ui", **options,
             )
             _, error, details = _blocked_transition(result or {}, target, source)
             if error:
@@ -1200,8 +1208,9 @@ def promote_strategy(strategy_id: str, body: StrategyPromoteBody) -> dict:
         return {"ok": False, "error": "to_status is required"}
 
     with get_db() as conn:
+        conn.execute("BEGIN")
         row = conn.execute(
-            "SELECT id, stage, status, source FROM strategies WHERE id = ?",
+            "SELECT id, stage, status, source, stage_changed_at FROM strategies WHERE id = ?",
             (strategy_id,),
         ).fetchone()
         if not row:
@@ -1241,6 +1250,7 @@ def promote_strategy(strategy_id: str, body: StrategyPromoteBody) -> dict:
                 "to_status": current_status,
                 "updated_at": _now(),
             }
+        options = _transition_options(conn, row, resolved_target, actor, bool(body.override))
 
     try:
         if resolved_target == "live_graduated":
@@ -1255,7 +1265,7 @@ def promote_strategy(strategy_id: str, body: StrategyPromoteBody) -> dict:
             target_stage=resolved_target,
             reason=body.reason or ("Agent lifecycle request" if body.agent_request else "Manual pipeline request"),
             actor=actor,
-            **_transition_options(current_status, resolved_target, actor, bool(body.override)),
+            **options,
         )
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
@@ -2131,15 +2141,17 @@ def transition_lifecycle_strategy(body: LifecycleTransitionBody) -> dict:
             raise HTTPException(status_code=400, detail=error)
 
     try:
-        with get_db() as conn:
-            row = conn.execute(
-                "SELECT COALESCE(stage, status) AS stage FROM strategies WHERE id=?", (strategy_id,),
-            ).fetchone()
-        current = normalize_stage(row["stage"]) if row else ""
         actor = body.actor or "api"
+        with get_db() as conn:
+            conn.execute("BEGIN")
+            row = conn.execute(
+                "SELECT id, stage, status, stage_changed_at FROM strategies WHERE id=?", (strategy_id,),
+            ).fetchone()
+            options = _transition_options(conn, row, target_status, actor, bool(body.override))
+        current = options["evidence"].get("expected_stage", "")
         transition = transition_stage(
             strategy_id=strategy_id, target_stage=target_status, reason=body.reason or "", actor=actor,
-            **_transition_options(current, target_status, actor, bool(body.override)),
+            **options,
         )
     except Exception as exc:
         message = str(exc)
