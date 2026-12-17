@@ -1,0 +1,242 @@
+"""A shared wallet pays once even when strategies trade in opposite directions."""
+
+from __future__ import annotations
+
+import json
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from forven.netted_costs import reconcile
+
+_BASE = datetime(2025, 3, 1, tzinfo=timezone.utc)
+
+
+def _time(minute: int) -> int:
+    return int((_BASE + timedelta(minutes=minute)).timestamp() * 1000)
+
+
+def _trade(i: int = 1, size: float = 1, start: int = 10, end: int | None = 80) -> dict:
+    sd = {"netting": True, "netting_account": "account-A", "entry_exchange_order_id": str(i * 10)}
+    if end is not None:
+        sd.update(exit_exchange_order_id=str(i * 10 + 1), netting_close_account="account-A",
+                  netting_close_mode="reduce")
+    return {
+        "id": f"L{i}", "asset": "ETH", "direction": "LONG" if size > 0 else "SHORT",
+        "execution_type": "live", "status": "CLOSED" if end is not None else "OPEN",
+        "size": abs(size), "signal_data": sd,
+        "fill_entry_price": 100, "fill_exit_price": 110 if end is not None else None,
+        "opened_at": (_BASE + timedelta(minutes=start)).isoformat(),
+        "closed_at": (_BASE + timedelta(minutes=end)).isoformat() if end is not None else None,
+    }
+
+
+def _fills(trade: dict) -> list[dict]:
+    rows = []
+    for leg, time_key in (("entry", "opened_at"), ("exit", "closed_at")):
+        if not trade[time_key]:
+            continue
+        oid = int(trade["signal_data"][f"{leg}_exchange_order_id"])
+        buy = (trade["direction"] == "LONG") == (leg == "entry")
+        rows.append({
+            "coin": trade["asset"], "oid": oid, "tid": oid * 100, "side": "B" if buy else "A",
+            "time": int(datetime.fromisoformat(trade[time_key]).timestamp() * 1000),
+            "sz": str(trade["size"]), "px": str(trade[f"fill_{leg}_price"]), "feeToken": "USDC",
+            "fee": "0.03", "builderFee": "0.02", "closedPnl": "99999",
+        })
+    return rows
+
+
+def _payment(minute: int = 60, net: float = 1, credited: float = -0.1) -> dict:
+    return {"time": _time(minute) + 68,
+            "delta": {"type": "funding", "coin": "ETH", "szi": str(net),
+                      "usdc": str(credited), "fundingRate": "0.001"}}
+
+
+@pytest.mark.parametrize("a,b", [(1, 3), (3, -1), (1, -3), (-3, -1), (0.1, 0.2)])
+def test_signed_shares_recombine_to_one_payment(a: float, b: float) -> None:
+    book = [_trade(1, a), _trade(2, b)]
+    fills = _fills(book[1]) + _fills(book[0])
+    total = round(a + b, 8)
+    funding = [_payment(60, total, -0.1 * total)]
+    book[0]["signal_data"]["netting_close_mode"] = "through_zero"
+    book[1]["signal_data"] = json.dumps(book[1]["signal_data"])
+    original = deepcopy((book, fills, funding))
+    rows = [reconcile(t, book, fills, funding) for t in book]
+    assert all(r["ok"] and r["settlements"] == 1 for r in rows)
+    assert [r["funding_usd"] for r in rows] == pytest.approx([0.1 * a, 0.1 * b])
+    assert sum(r["funding_usd"] for r in rows) == pytest.approx(0.1 * total)
+    assert sum(r["net_usd"] for r in rows) == pytest.approx(10 * total - 0.12 - 0.1 * total)
+    assert original == (book, fills, funding)
+
+
+def test_interleaved_trades_and_direction_reversal() -> None:
+    trade = _trade(end=230)
+    book = [trade, _trade(2, 2, 80, 130), _trade(3, -2, 160, None)]
+    payments = [_payment(180, -1, 0.3), _payment(60, 1, -0.1), _payment(120, 3, -0.6)]
+    all_fills = [fill for row in book for fill in _fills(row)]
+    assert reconcile(trade, book, _fills(trade), payments)["reason"] == "missing_fills"
+    result = reconcile(trade, book, all_fills, payments)
+    assert result == {"ok": True, "fees_usd": 0.06, "funding_usd": 0.6, "net_usd": 9.34, "settlements": 3}
+
+
+def test_splits_rebates_and_vwap_rounding() -> None:
+    trade = _trade(size=3, end=45)
+    first, last = _fills(trade)
+    first.update(sz="1", fee="-0.005")
+    second = {**first, "tid": 1001, "px": "101", "sz": "2", "fee": "0.02", "time": first["time"] + 20}
+    trade["fill_entry_price"] = 100.66666667
+    trade["opened_at"] = "2025-03-01T01:10:00+01:00"
+    result = reconcile(trade, [trade], [last, second, first], [])
+    assert result == {"ok": True, "fees_usd": 0.045, "funding_usd": 0, "net_usd": 27.955, "settlements": 0}
+    trade["fill_entry_price"] = 100.66
+    assert not reconcile(trade, [trade], [first, second, last], [])["ok"]
+    # A fixed rounding allowance alone would accept a 1% deviation here.
+    first["px"] = second["px"] = "0.000001"
+    trade["fill_entry_price"] = 0.00000101
+    assert not reconcile(trade, [trade], [first, second, last], [])["ok"]
+
+
+def test_other_assets_and_payments_outside_window_do_not_count() -> None:
+    trade = _trade(start=70, end=80)
+    payments = [_payment(60), _payment(120), {"delta": {"coin": "BTC"}}]
+    fills = _fills(trade) + [{"coin": "BTC", "oid": 20}]
+    assert reconcile(trade, [trade, {"asset": "BTC"}], fills, payments)["settlements"] == 0
+    assert not reconcile(trade, [trade], fills, [_payment(75)])["ok"]
+
+
+def test_use_actual_times_for_peer_at_funding_boundary() -> None:
+    trade, peer = _trade(), _trade(2, size=2, start=59, end=None)
+    fills = _fills(trade)
+    other = _fills(peer)[0]
+    payment = _payment()
+    other["time"] = payment["time"] + 1
+    assert reconcile(trade, [peer, trade], [*fills, other], [payment])["ok"]
+    assert not reconcile(trade, [peer, trade], fills, [payment])["ok"]
+    other["time"] -= 1
+    assert not reconcile(trade, [peer, trade], [*fills, other], [payment])["ok"]
+    other["time"] -= 1
+    assert not reconcile(trade, [peer, trade], [*fills, other], [payment])["ok"]
+    assert reconcile(trade, [peer, trade], [*fills, other], [_payment(60, 3, -0.3)])["ok"]
+
+
+@pytest.mark.parametrize("changes", [
+    {"coin": "BTC"}, {"side": "A"}, {"feeToken": "ETH"}, {"feeToken": None},
+    {"fee": "-inf"}, {"fee": True}, {"px": "NaN"}, {"px": 101}, {"px": 0}, {"sz": 0.99},
+    {"sz": -1}, {"sz": "NaN"}, {"time": _time(30)}, {"time": _time(11) / 1000},
+    {"tid": None}, {"oid": 99}, {"oid": True}, {"oid": "invalid"},
+])
+def test_unsupported_or_inconsistent_entry(changes: dict) -> None:
+    trade = _trade()
+    fills = _fills(trade)
+    fills[0].update(changes)
+    assert reconcile(trade, [trade], fills, [_payment()])["ok"] is False
+
+
+@pytest.mark.parametrize("changes", [
+    {"coin": "BTC"}, {"szi": "2"}, {"szi": "-1"}, {"szi": "nan"}, {"szi": 0},
+    {"usdc": "inf"}, {"usdc": "0.1"}, {"usdc": None}, {"usdc": False}, {"fundingRate": "nan"},
+    {"fundingRate": "-0.001"}, {"type": "deposit"},
+])
+def test_funding_must_be_consistent_with_position_and_sign(changes: dict) -> None:
+    trade, payment = _trade(), _payment()
+    payment["delta"].update(changes)
+    assert not reconcile(trade, [trade], _fills(trade), [payment])["ok"]
+
+
+@pytest.mark.parametrize("changes", [
+    {"netting": False}, {"netting_account": ""}, {"netting_close_account": "switched"},
+    {"partial_close": True}, {"netting_fill_price_estimated": True}, {"pending_open_reconcile": True},
+    {"pending_close_reconcile": True}, {"netting_close_mode": "books_only"}, {"netting_close_mode": "carry_sent"},
+    {"netting_under_minimum_close": True}, {"netting_unbacked_close": True}, {"close_incomplete": True},
+    {"entry_exchange_order_id": None}, {"exit_exchange_order_id": "10"}, {"entry_exchange_order_id": ""},
+    {"entry_finalization_state": "order_pending"}, {"fill_persistence_failed": True}, {"filled_size": 2},
+    {"netting_ambiguous_order": True}, {"fill_price_unknown": True},
+])
+def test_uncertain_local_fills_cannot_earn_progress(changes: dict) -> None:
+    trade = _trade()
+    fills = _fills(trade)
+    trade["signal_data"].update(changes)
+    assert not reconcile(trade, [trade], fills, [_payment()])["ok"]
+
+
+def test_missing_duplicate_or_unrelated_fills_and_funding() -> None:
+    trade = _trade()
+    first, last = _fills(trade)
+    payment = _payment()
+    for fills in ([], [first], [last], [first, first, last], [first, {**last, "tid": first["tid"]}]):
+        assert not reconcile(trade, [trade], fills, [payment])["ok"]
+    for funding in ([], [payment, payment], [payment, {**payment, "time": payment["time"] + 1}],
+                    [_payment(65)], [_payment(120)]):
+        assert not reconcile(trade, [trade], [first, last], funding)["ok"]
+    peer = _trade(2, -1)
+    for funding in ([], [payment], [_payment(60, 0, 0)]):
+        assert not reconcile(trade, [trade, peer], [first, last], funding)["ok"]
+
+
+def test_no_reuse_of_order_and_no_unknown_or_conflicting_book_rows() -> None:
+    trade, peer = _trade(), _trade(2)
+    payments = [_payment(60, 2, -0.2)]
+    for book in ([], [peer], [trade, trade], [trade, {**trade, "id": "L2"}], [{**trade, "size": 2}, peer]):
+        assert not reconcile(trade, book, _fills(trade), payments)["ok"]
+    for account in (None, "account-B"):
+        peer["signal_data"].update(netting_account=account, netting_close_account=account)
+        assert not reconcile(trade, [trade, peer], _fills(trade), payments)["ok"]
+
+
+@pytest.mark.parametrize("field,value", [
+    ("fill_exit_price", None), ("fill_entry_price", 0),
+    ("direction", "sideways"), ("opened_at", "2025-03-01"), ("opened_at", None), ("execution_type", "paper"),
+    ("closed_at", "2025-03-01T00:01:00"), ("status", "OPEN"), ("size", "1_0"),
+    ("signal_data", "not JSON"), ("signal_data", "[]"),
+])
+def test_conflicting_or_incomplete_ledger(field: str, value: object) -> None:
+    trade = _trade()
+    fills = _fills(trade)
+    trade[field] = value
+    assert not reconcile(trade, [trade], fills, [_payment()])["ok"]
+
+
+def test_peer_outside_requested_fill_window_and_negative_rate() -> None:
+    trade = _trade()
+    trade.update(entry_price=111, exit_price=101)  # Intent prices are not fills.
+    peer = _trade(2, 2, start=2, end=110)
+    payment = _payment(60, net=3, credited=0.6)
+    payment["delta"]["fundingRate"] = "-0.002"
+    assert reconcile(trade, [trade, peer], _fills(trade), [payment])["funding_usd"] == -0.2
+
+
+def test_shared_statement_conserves_costs_across_many_entries_and_exits() -> None:
+    # All six hours have an externally visible position, including two net shorts.
+    trades = [(3, 5, 375), (-1, 20, 80), (-4, 95, 225), (2, 210, 320), (1, 250, 370)]
+    book = [_trade(i, units, start, stop) for i, (units, start, stop) in enumerate(trades, 1)]
+    fills = [f for row in book for f in _fills(row)]
+    payments = [_payment(i * 60, q, -q * 0.05) for i, q in enumerate((2, -1, -1, 5, 6, 4), 1)]
+    outcomes = [reconcile(row, book, fills, payments) for row in book]
+    assert all(o["ok"] for o in outcomes)
+    credits = sum(float(p["delta"]["usdc"]) for p in payments)
+    assert sum(o["funding_usd"] for o in outcomes) == pytest.approx(-credits)
+    gross = sum(10 * q for q, _, _ in trades)
+    assert sum(o["net_usd"] for o in outcomes) == pytest.approx(gross - 0.06 * len(trades) + credits)
+
+
+def test_orders_across_settlement_and_impossible_chronology() -> None:
+    trade = _trade(start=59, end=61)
+    first, last = _fills(trade)
+    for offsets in [(0, 1), (-1, 1), (1000, -1000)]:
+        assert not reconcile(trade, [trade], [{**first, "time": _time(60) + offsets[0]},
+                                              {**last, "time": _time(60) + offsets[1]}], [_payment()])["ok"]
+    another = {**first, "sz": "0.5", "tid": 1001, "time": _time(60) + 1}
+    assert not reconcile(trade, [trade], [{**first, "sz": "0.5"}, another, last], [_payment()])["ok"]
+
+
+@pytest.mark.parametrize("bad", [None, "", False, 1, [], {}, {"time": "bad"}])
+def test_malformed_records_fail_closed(bad: object) -> None:
+    trade = _trade()
+    fills = _fills(trade)
+    for args in ((bad, [trade], fills, [_payment()]), (trade, [bad], fills, [_payment()]),
+                 (trade, [trade], [bad], [_payment()]), (trade, [trade], fills, [bad])):
+        reply = reconcile(*args)
+        assert reply["ok"] is False and reply["reason"]
+        assert "net_usd" not in reply

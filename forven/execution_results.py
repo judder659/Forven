@@ -24,6 +24,41 @@ class CloseReceipt:
     fill_price: float | None
 
 
+UNRESOLVED_COST_FLAGS = (
+    "pending_open_reconcile", "pending_close_reconcile", "fill_persistence_failed",
+    "partial_close", "close_incomplete", "netting_fill_price_estimated",
+    "netting_under_minimum_close", "netting_unbacked_close", "netting_carry_sent_units",
+    "paper_test_simulation", "forced_test_signal", "fill_price_unknown", "netting_ambiguous_order",
+)
+
+
+def netted_close_metadata(result: dict, account: str | None) -> dict:
+    """Keep only cost evidence from one actual close. Never infer an ID from a resting order."""
+    out: dict = {"netting_close_account": account, "netting_close_mode": result.get("netting_close_mode")}
+    for flag in ("netting_under_minimum_close", "netting_fill_price_estimated", "netting_unbacked_close",
+                 "netting_carry_sent_units", "fill_price_unknown"):
+        if result.get(flag):
+            out[flag] = True
+    nested = result.get("response")
+    data = nested.get("data") if isinstance(nested, dict) else None
+    statuses = data.get("statuses") if isinstance(data, dict) else None
+    ids = [result.get(k) for k in ("order_id", "exit_order_id", "orderId", "oid")]
+    if isinstance(result.get("order_ids"), dict):
+        ids.append(result["order_ids"].get("exit"))
+    if statuses is not None:
+        if (isinstance(statuses, list) and len(statuses) == 1 and isinstance(statuses[0], dict)
+                and isinstance(statuses[0].get("filled"), dict)):
+            ids.append(statuses[0]["filled"].get("oid"))
+        else:
+            out["netting_ambiguous_order"] = True
+    values = {str(v) for v in ids if v is not None}
+    if len(values) == 1:
+        out["exit_exchange_order_id"] = values.pop()
+    elif values:
+        out["netting_ambiguous_order"] = True
+    return out
+
+
 def _positive_float(value: object) -> float | None:
     if isinstance(value, bool):
         return None

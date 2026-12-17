@@ -134,15 +134,19 @@ def _trade(sid: str, i: int, *, live: bool, loss: bool = False, narrow_returns: 
     close = datetime.now(timezone.utc)
     opened = close if live else close - timedelta(days=i + 1)
     kind = "live" if live else "paper_challenger"
-    signal = {"kernel_managed": True, "pnl_is_equity_fraction": True, "validation_result_id": f"confirm-{sid}",
-              "kernel_size_fraction": .04}
+    signal = {"kernel_managed": True, "pnl_is_equity_fraction": not live, "validation_result_id": f"confirm-{sid}",
+              "kernel_size_fraction": .04, "funding_complete": True, "funding_usd": 0.0}
+    fee = .0006 if live else 0.0
+    gross = net + fee
+    price = 100 * (1 + gross)
     with db.get_db() as conn:
         conn.execute(
             """INSERT INTO trades (id, strategy, strategy_id, asset, direction, entry_price, exit_price, size,
-               leverage, pnl_usd, pnl_pct, net_pnl_pct, status, execution_type, signal_data, opened_at, closed_at, timeframe)
-               VALUES (?, ?, ?, 'ETH', 'long', 100, ?, 1, 1, ?, ?, ?, 'CLOSED', ?, ?, ?, ?, '1h')""",
-            (f"{sid}-{kind}-{i}", sid, sid, 100 * (1 + net), net * 100, net, net, kind, json.dumps(signal),
-             opened.isoformat(), close.isoformat()),
+               leverage, pnl_usd, pnl_pct, net_pnl_pct, status, execution_type, signal_data, opened_at, closed_at, timeframe,
+               fill_entry_price, fill_exit_price, fees_pct)
+               VALUES (?, ?, ?, 'ETH', 'long', 100, ?, 1, 1, ?, ?, ?, 'CLOSED', ?, ?, ?, ?, '1h',100,?,?)""",
+            (f"{sid}-{kind}-{i}", sid, sid, price, gross * 100, gross, net, kind, json.dumps(signal),
+             opened.isoformat(), close.isoformat(), price, fee),
         )
 
 

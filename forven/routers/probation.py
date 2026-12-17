@@ -20,6 +20,10 @@ class ProbationSizeBody(BaseModel):
     confirm: str | None = None
 
 
+class ProbationCostsBody(BaseModel):
+    evidence_version: str
+
+
 class ProbationGraduateBody(BaseModel):
     confirm: str | None = None
     bypass: bool = False
@@ -66,6 +70,14 @@ def read_probation_badges():
     from forven import probation
 
     return probation.stage_badges()
+
+
+@router.post("/api/probation/strategies/{strategy_id}/reconcile-costs")
+def review_probation_costs(strategy_id: str, body: ProbationCostsBody) -> dict:
+    """Match closed netted trades to the configured wallet's recorded history."""
+    from forven import probation_costs
+
+    return _call(probation_costs.review, strategy_id, body.evidence_version)
 
 
 @router.get("/api/probation/strategies/{strategy_id}")

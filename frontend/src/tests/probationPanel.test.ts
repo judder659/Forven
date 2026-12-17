@@ -33,6 +33,35 @@ describe('Probation safety and status', () => {
 	beforeEach(() => request.mockReset());
 	afterEach(() => cleanup());
 
+	it('requests only an explicit history check for the displayed evidence', async () => {
+		const live = { ...active.live, cost_reviews_pending: 2, unresolved_trades: 2, closed_trades: 17,
+			evidence_version: 'seen', prior_live_trades: 4, probation_net_usd: -10, probation_return_pct: 1 };
+		const screen = renderPanel({ ...active, live });
+		const button = await screen.findByRole('button', { name: 'Check netted costs (2)' });
+		expect(screen.container.textContent).toContain('4 earlier trades');
+		expect(screen.container.textContent).toContain('-10 USD net');
+		expect(request).toHaveBeenCalledOnce();
+		request.mockResolvedValueOnce({ ...active, cost_review: { verified: 1, held: ['missing_fills'] } });
+		await fireEvent.click(button);
+		await screen.findByText(/Verified costs for 1 trade/);
+		expect(screen.container.textContent).toContain('1 still need');
+		expect(request).toHaveBeenCalledTimes(2);
+		expect(request.mock.calls[1][0]).toBe('/probation/strategies/S1/reconcile-costs');
+		expect(JSON.parse(request.mock.calls[1][1].body)).toEqual({ evidence_version: 'seen' });
+	});
+
+	it('hides netting review for a demotion or a missing evidence version', async () => {
+		const live = { ...active.live, cost_reviews_pending: 3 };
+		const screen = renderPanel({ ...active, live });
+		await screen.findByTestId('probation-panel');
+		expect(screen.queryByRole('button', { name: /Check netted costs/ })).toBeNull();
+		request.mockResolvedValueOnce({ ...active, live: { ...live, evidence_version: 'seen' },
+			record: { ...active.record, state: 'demoting' } });
+		await screen.rerender({ strategyId: 'S1', refreshKey: 'demoting' });
+		await screen.findByText(/Being demoted/);
+		expect(screen.queryByRole('button', { name: /Check netted costs/ })).toBeNull();
+	});
+
 	it.each([
 		{ eligible: false, checks: [rejected], failing: [rejected] },
 		{ eligible: true, checks: [{ ...rejected, ok: null }], failing: [] },

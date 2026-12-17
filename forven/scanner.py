@@ -4212,6 +4212,7 @@ def _execute_direct(
                 # No resting order belongs to this trade: say so, so nothing
                 # later looks for one or reports the position as unprotected.
                 order_meta["netting"] = True
+                order_meta["netting_account"] = _netting._stop_account(testnet)
                 order_meta["exchange_stop_requested"] = False
                 order_meta["exchange_take_profit_requested"] = False
                 if result.get("netting_fill_price_estimated"):
@@ -4403,6 +4404,13 @@ def _execute_direct(
             raise RuntimeError(result.get("error"))
         _, exchange_order_id, order_meta = _extract_order_meta(result)
         receipt = parse_close_receipt(result, size)
+        if netting_on:
+            # A reduce-only response often has the order number only in the
+            # nested fill. Keep it separate from the entry. These annotations
+            # are for cost review only and never decide whether a close filled.
+            from forven.execution_results import netted_close_metadata
+
+            order_meta.update(netted_close_metadata(result, _netting._stop_account(testnet)))
         fill = receipt.fill_price if receipt.outcome == "filled" else None
         if receipt.outcome == "partial":
             # Preserve the residual and its protection, even below eight decimals.
