@@ -6,6 +6,7 @@ import sqlite3
 from datetime import datetime, timezone
 
 from forven import quick_screen_rule
+from forven.engine_provenance import is_stale_engine_artifact
 from forven.metrics_integrity import check_metrics_integrity
 
 # Apply this predicate to backtest_results AS br before ORDER BY / LIMIT.
@@ -78,6 +79,35 @@ def is_nonresult_validation_row(metrics_blob: object, config_blob: object) -> bo
     """Pending and unsuccessful jobs carry no measured verdict."""
     status = validation_job_status(metrics_blob, config_blob)
     return status in VALIDATION_PENDING_STATUSES or status in _VALIDATION_NONRESULT_STATUSES
+
+
+def workflow_confirmation(conn: sqlite3.Connection, strategy_id: str) -> sqlite3.Row | None:
+    """Read the exact confirmation that can be bound at paper admission.
+
+    Only a strategy with no workflow returns None. A workflow with missing
+    evidence must never fall through to an older workflow or the screen.
+    """
+    return conn.execute(
+        f"""SELECT w.id AS workflow_id, br.result_id, br.metrics_json, br.config_json
+            FROM gauntlet_workflows w
+            LEFT JOIN gauntlet_steps s ON s.workflow_id=w.id
+              AND s.step_key='confirmation_backtest' AND s.status='passed'
+            LEFT JOIN backtest_results br ON br.result_id=s.result_id
+              AND br.strategy_id=w.strategy_id AND {VISIBLE_BASELINE_SQL}
+            WHERE w.strategy_id=?
+            ORDER BY w.definition_version DESC, w.created_at DESC LIMIT 1""",
+        (strategy_id,),
+    ).fetchone()
+
+
+def confirmation_metrics(result: sqlite3.Row) -> dict | None:
+    """Reject incomplete jobs even if they carry partial performance numbers."""
+    metrics = result_object(result["metrics_json"])
+    config = result_object(result["config_json"])
+    if (not result["result_id"] or not metrics or config is None
+            or is_nonresult_validation_row(metrics, config) or is_stale_engine_artifact(config)):
+        return None
+    return metrics
 
 
 def evidence_timestamp(raw: object) -> datetime | None:

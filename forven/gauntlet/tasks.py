@@ -2224,14 +2224,9 @@ def run_confirmation_backtest(workflow: dict[str, Any], step: dict[str, Any]) ->
     )
     if not response.get("result_id") or not confirmation_metrics:
         return {"status": "blocked_runtime", "message": "Confirmation backtest returned no result or metrics", "retryable": True}
-    # When the strategy row carries NO performance metrics — the quick-screen gate
-    # deliberately does not persist a degeneracy-skipped declared-TF slice — promote
-    # this confirmation run's metrics as the canonical blob: it is the
-    # POST-optimization run at the declared timeframe over the full IS+OOS window,
-    # exactly the sample the paper (capital) gate needs to judge. Without it the
-    # gate fails closed with "no trade-count metric" despite eleven green steps
-    # (S06895, 2026-07-12). Rows that already carry performance metrics (the normal
-    # sweep-winner path) are left untouched.
+    # Backfill an empty display summary for the declared-timeframe path. The
+    # paper gate reads the completed step's persisted result directly, even
+    # when this summary still describes the winning quick screen.
     try:
         if isinstance(confirmation_metrics, dict) and confirmation_metrics:
             from forven.policy import _resolve_full_sample_trade_count

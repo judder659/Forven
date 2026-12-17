@@ -47,7 +47,8 @@ the DSR is computed over:
 
 from __future__ import annotations
 
-from forven.transition_evidence import VISIBLE_BASELINE_SQL
+from forven.transition_evidence import VISIBLE_BASELINE_SQL, confirmation_metrics, workflow_confirmation
+from forven.util import normalize_stage
 
 import logging
 import math
@@ -582,9 +583,9 @@ def compute_strategy_dsr(
     dry_run: bool = False,
     pipeline_config: dict | None = None,
 ) -> dict | None:
-    """Best-effort DSR for a strategy's latest backtest. Returns None on any issue.
+    """Best-effort DSR for the workflow confirmation or a standalone backtest.
 
-    Pulls per-trade returns from the latest backtest result (its in-sample and
+    Pulls per-trade returns from the selected backtest result (its in-sample and
     OOS slices, or the OOS tail alone, per ``deflated_sharpe_trade_scope``) and
     the trial count from the optimization results (falling back to the
     configured default), then scales the trial count by the swarm-level cluster
@@ -651,7 +652,12 @@ def compute_strategy_dsr(
                 }
 
         with get_db() as conn:
-            bt = conn.execute(_LATEST_BACKTEST_SQL, (strategy_id,)).fetchone()
+            in_gauntlet = strat and normalize_stage(strat["stage"] or strat["status"]) == "gauntlet"
+            bt = workflow_confirmation(conn, strategy_id) if in_gauntlet else None
+            if bt is None:
+                bt = conn.execute(_LATEST_BACKTEST_SQL, (strategy_id,)).fetchone()
+            elif confirmation_metrics(bt) is None:
+                return _unavailable("confirmation_unavailable", with_reason)
             # ALL non-deleted optimization runs (newest first), not just the latest:
             # selection bias accumulates across re-optimizations (see
             # _cumulative_n_trials). The latest row still drives trial_sharpe_var.
