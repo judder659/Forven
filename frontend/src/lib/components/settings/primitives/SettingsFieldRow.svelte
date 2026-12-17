@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { dirtyFields, markField, originalValues } from '$lib/settings/dirty';
-	import { formatEffective } from '$lib/settings/effective';
+	import { formatEffective, type EffectiveRiskValue } from '$lib/settings/effective';
 	import { differsFromDefault } from '$lib/settings/values';
 	import { describeRange, numberBounds, outOfRange } from '$lib/settings/bounds';
 
@@ -22,7 +22,7 @@
 	export let configured: boolean = false;
 	// RISK-BOUND-1: when the engine replaces the saved value (e.g. a cap locked
 	// on mainnet), the value actually in force and why.
-	export let inForce: { effective: unknown; reason: string } | null = null;
+	export let inForce: EffectiveRiskValue | null = null;
 	// Changes what live orders do with real money.
 	export let realMoney = false;
 
@@ -290,8 +290,8 @@
 			class="flex flex-wrap items-baseline justify-between gap-2 rounded border border-[#e7b24a]/50 bg-[#e7b24a]/10 px-3 py-2"
 			data-testid="in-force-{id}"
 		>
-			<span class="text-xs text-sc-ink2">The engine uses <span class="text-sm font-semibold text-sc-ink">{formatEffective(inForce.effective)}{unit ? ` ${unit}` : ''}</span></span>
-			<span class="text-[11px] text-[#e7b24a]">{inForce.reason}. Your saved value is not used.</span>
+			<span class="text-xs text-sc-ink2">The engine uses <span class="text-sm font-semibold text-sc-ink">{formatEffective(inForce.effective)}{unit && !inForce.sharedSlots ? ` ${unit}` : ''}</span></span>
+			<span class="text-[11px] text-[#e7b24a]">{inForce.reason}{inForce.sharedSlots ? '' : '. Your saved value is not used.'}</span>
 		</div>
 	{/if}
 	{#if invalid}

@@ -119,4 +119,28 @@ describe('SettingsTrading section', () => {
 		expect(note?.textContent).toContain('Capped at 10 on mainnet');
 		expect(target.querySelector('[data-testid="in-force-risk.max_daily_loss_pct"]')).toBeNull();
 	});
+
+	it.each([5, 25])('distinguishes shared slots from the saved position limit of %i', async (saved) => {
+		target = document.createElement('div');
+		document.body.appendChild(target);
+		instance = mount(SettingsAreaView, {
+			target,
+			props: {
+				area: 'trading',
+				settings: {
+					max_concurrent_positions: saved,
+					risk_effective: {
+						on_mainnet: true, leverage_cap: 3, master_wallet_uses_slots: true,
+						locked: saved > 10 ? { max_concurrent_positions: { effective: 10, reason: 'Capped at 10 on mainnet' } } : {},
+					},
+				},
+			},
+		});
+		await flush();
+		const note = target.querySelector('[data-testid="in-force-risk.max_concurrent_positions"]')?.textContent;
+		expect(note).toContain('The engine uses shared slots');
+		expect(note).not.toContain('shared slots positions');
+		expect(note).toContain(saved > 10 ? 'Outside netting the limit is 10 positions' : 'saved position count applies outside netting');
+		expect(get(originalValues)['risk.max_concurrent_positions']).toBe(saved);
+	});
 });

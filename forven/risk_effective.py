@@ -36,13 +36,16 @@ def _as_float(value: object) -> float | None:
 def effective_risk_settings(saved: Mapping[str, Any]) -> dict[str, Any]:
     """Describe where the enforced risk values differ from ``saved``.
 
-    Returns ``{"on_mainnet", "leverage_cap", "locked": {key: {"effective",
-    "reason"}}}``. Never raises: a status read must not take Settings down.
+    The mainnet lock on the fixed position count remains relevant for orders
+    outside netting. Report the master wallet's actual admission mode separately.
     """
     from forven.exchange import risk
     from forven.exchange.hyperliquid import mainnet_leverage_cap
 
-    result: dict[str, Any] = {"on_mainnet": False, "leverage_cap": None, "locked": {}}
+    result: dict[str, Any] = {
+        "on_mainnet": False, "leverage_cap": None, "locked": {},
+        "master_wallet_uses_slots": risk._live_netting_on(),
+    }
     locked: dict[str, dict[str, Any]] = result["locked"]
 
     try:

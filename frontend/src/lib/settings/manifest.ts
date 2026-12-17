@@ -313,7 +313,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     backendSection: 'risk',
     backendPath: 'max_concurrent_positions',
     description:
-      'Hard cap on simultaneously open LIVE positions on the shared real wallet. Bounded so the roster can diversify while margin and portfolio-budget limits still apply. 0 = unlimited.',
+      'Limits simultaneous positions outside shared-coin netting. Zero removes the saved limit, subject to mainnet safeguards. With netting on, the main wallet uses slots and portfolio risk limits.',
     usedBy: ['forven.exchange.risk', 'forven.runtime_worker', 'forven.bot'],
     order: 4,
     realMoney: true,
@@ -1645,7 +1645,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     subsection: 'lab-pipeline-probation',
     backendSection: 'pipeline',
     backendPath: 'probation.max_strategies',
-    description: 'Most strategies in probation at the same time (0 = no limit). The account\'s own position cap and loss limits still apply.',
+    description: 'Most strategies allowed on probation at once. Zero means no headcount limit. With netting, only open trades use slots. Account risk limits still apply.',
     usedBy: ['forven.probation'],
   },
   {
