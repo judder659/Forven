@@ -343,11 +343,12 @@ class BatchTransitionBody(BaseModel):
     ids: list[str] = Field(max_length=500)
     stage: str
     reason: str = "batch transition from lab manager"
+    selected: dict[str, lifecycle.StageAtSelection] | None = Field(default=None, max_length=500)
 
 
 @router.post("/api/strategies/batch-transition")
 def batch_transition_strategies(body: BatchTransitionBody) -> dict:
-    return lifecycle.batch_transition_strategies(body.ids, body.stage, body.reason)
+    return lifecycle.batch_transition_strategies(body.ids, body.stage, body.reason, selected=body.selected)
 
 
 @router.post("/api/strategies/{strategy_id}/promote")
