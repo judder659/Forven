@@ -180,6 +180,21 @@ def _parse_bool(value) -> bool:
     return False
 
 
+def supervised_paper() -> bool:
+    """A separate paper trial cannot spend the original profile's held-back data."""
+    return _parse_bool(os.environ.get("FORVEN_SUPERVISED_PAPER"))
+
+
+def validate_supervised_paper() -> None:
+    """Reject a conflicting launch before starting workers or initializing storage."""
+    if supervised_paper() and (
+        get_execution_mode() != "paper"
+        or _parse_bool(os.environ.get("FORVEN_ALLOW_MAINNET"))
+        or _parse_bool(os.environ.get("FORVEN_ALLOW_PROPR_LIVE"))
+    ):
+        raise RuntimeError("Supervised paper requires paper execution and all real-money venues disarmed.")
+
+
 def is_beta_build() -> bool:
     """True when the app is running inside the packaged (Tauri) beta build.
 

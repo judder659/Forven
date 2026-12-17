@@ -18,6 +18,7 @@
 		fail: 'FAILED',
 		running: 'RUNNING',
 		review: 'OPERATOR REVIEW',
+		read_only: 'SEALED',
 		missing: 'NOT RUN YET',
 		exempt: 'EXEMPT',
 		budget_exhausted: 'WAITING FOR NEXT QUARTER',
@@ -137,6 +138,10 @@
 					{#each result.verdict_reasons as reason}<li>{reason}</li>{/each}
 				</ul>
 			{/if}
+		{:else if summary.state === 'read_only'}
+			<p class="mt-2 text-xs text-sc-ink2">
+				This supervised paper session keeps the test period sealed. Check prior usage in the original profile.
+			</p>
 		{:else if summary.state === 'review'}
 			<p class="mt-2 break-words text-xs text-sc-ink2">
 				{summary.reason ?? 'The original held-back result could not be verified.'}

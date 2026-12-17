@@ -2,6 +2,12 @@
 
 Start in paper mode. Paper is a simulated experiment. Probation already trades real money at a fraction of the usual size. Full live lets the strategy use its full authorized size. Any entry still needs room in the account and must pass the execution and risk checks.
 
+## Trying the pipeline in a separate paper profile
+
+For a supervised trial, use a clean profile with its own market data, results, strategy files and API port. Leave credentials out. Keep paper execution and local simulation enabled, promotions under manual review and both `FORVEN_ALLOW_MAINNET` and `FORVEN_ALLOW_PROPR_LIVE` at `0`. Set `FORVEN_SUPERVISED_PAPER=1` only in the trial environment and start the API and workers together. The API refuses to start if execution is live or a real-money venue is armed. Confirm the **Supervised paper** banner and check that `/api/health` reports `supervised_paper: true` and `mainnet_armed: false`.
+
+This flag leaves an idle Brain queue alone and blocks new held-back tests. The scanner can still run and explicit tasks remain available. A required test marked **Sealed** leaves advancement pending. The original profile retains its test history and any prior use of the family allowance. Check that history with the operator before any further decision. A clean trial grants no extra tests.
+
 ## Choose what to change
 
 Open **Settings → Strategy pipeline → Stance preset → Preview current counts**. The preview makes no changes. Each of these buttons stages a separate group of edits in the normal save bar. Review the complete list of pending edits before saving. Existing tighter values are preserved.

@@ -10,7 +10,7 @@ import time
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 
-from forven.config import FORVEN_HOME
+from forven.config import FORVEN_HOME, supervised_paper
 from forven.service_lock import ServiceLock
 
 log = logging.getLogger("forven.runtime_worker")
@@ -1417,6 +1417,10 @@ def ensure_brain_keepalive() -> bool:
     operator autonomy pause (won't auto-run the Brain when paused/manual).
     Returns True if a keepalive cycle was enqueued.
     """
+    # The scheduler and scanner need to run in a supervised paper installation.
+    # An empty AI queue there is intentional. Leave explicit tasks alone.
+    if supervised_paper():
+        return False
     try:
         from forven.db import create_pending_task, get_db
         from forven.system_pause import is_autonomy_paused

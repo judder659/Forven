@@ -1220,7 +1220,7 @@ export interface HoldoutSummary {
 	holdout_stage?: 'paper' | 'live';
 	established_at?: string | null;
 	max_family_shots?: number;
-	state: 'off' | 'exempt' | 'pass' | 'fail' | 'running' | 'missing' | 'budget_exhausted' | 'errored' | 'review';
+	state: 'off' | 'exempt' | 'pass' | 'fail' | 'running' | 'missing' | 'budget_exhausted' | 'errored' | 'review' | 'read_only';
 	reason?: string;
 	reasons?: string[];
 	family?: string;

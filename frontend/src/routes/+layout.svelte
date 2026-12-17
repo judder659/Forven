@@ -148,7 +148,8 @@
 		return DESCRIPTION_OVERRIDES[pathname] ?? 'Forven trading workspace.';
 	}
 
-	$: pageTitle = `${resolvePageTitle($page.url.pathname)} | Forven`;
+	let supervisedPaper = false;
+	$: pageTitle = `${resolvePageTitle($page.url.pathname)} | ${supervisedPaper ? 'Supervised paper | ' : ''}Forven`;
 	$: pageDescription = resolvePageDescription($page.url.pathname);
 	$: unreadChatCountLabel = $chatUnreadCount > 9 ? '9+' : String($chatUnreadCount);
 	let viewport = 1440;
@@ -220,8 +221,9 @@
 		if (healthRetryTimer !== null) clearTimeout(healthRetryTimer);
 		healthRetryTimer = null;
 		try {
-			await checkHealth();
+			const health = await checkHealth();
 			if (disposed || seq !== healthSequence) return;
+			supervisedPaper = health?.supervised_paper === true && health.mainnet_armed === false;
 			backendConnected.set(true);
 			if (settingsReadFailed) refreshSettings();
 			connectionStatus = 'connected';
@@ -332,6 +334,12 @@
 	<main class="flex-1 min-w-0 bg-sc-bg flex flex-col relative z-0">
 		<div class="shrink-0" bind:clientHeight={toolbarHeight}>
 			<div class="max-h-[25dvh] overflow-auto">
+				{#if supervisedPaper}
+					<div class="flex flex-wrap items-center gap-x-3 border-b border-sc-line2 bg-sc-panel2 px-3 py-1.5 text-xs text-sc-ink2" data-testid="supervised-paper">
+						<strong class="text-sc-accent">Supervised paper</strong>
+						<span>Simulated trades · Held-back tests stay sealed</span>
+					</div>
+				{/if}
 				{#if settingsReadFailed}
 					<div role="alert" class="flex flex-wrap items-center gap-2 px-3 py-2 text-xs text-amber-300">
 						<span>Setup and exchange status are unavailable. Check your connection before trading.</span>

@@ -285,6 +285,10 @@ def _initialize_local_storage() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    from forven.config import validate_supervised_paper
+
+    validate_supervised_paper()
+
     # Configure logging FIRST so every subsequent startup step, the scheduler
     # loop, and the agent workers emit observable log lines under any launcher.
     _configure_runtime_logging()

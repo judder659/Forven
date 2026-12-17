@@ -3561,16 +3561,24 @@ def _holdout_review_reason(record: dict, strategy: dict, cfg: dict) -> str | Non
     return None
 
 
+def _require_holdout_access() -> None:
+    from forven.config import supervised_paper
+
+    if supervised_paper():
+        raise HTTPException(409, "This supervised paper session cannot run a new held-back test.")
+
+
 def holdout_state(
     strategy_id: str, settings: dict | None = None, *, check_budget: bool = True
 ) -> dict:
     """Where a strategy stands with its held-back test, without changing anything.
 
     ``state`` is one of: off, exempt, pass, fail, running, missing,
-    budget_exhausted, errored, review. Set ``check_budget=False`` when the caller only
+    budget_exhausted, errored, review, read_only. Set ``check_budget=False`` when the caller only
     needs the strategy's own verdict (e.g. retirement sweeps) and does not care
     whether an unspent shot is blocked by the family budget.
     """
+    from forven.config import supervised_paper
     from forven.research_holdout import MAX_ATTEMPTS, current_cutoff, is_contaminated
 
     cfg = settings if settings is not None else holdout_settings()
@@ -3625,6 +3633,10 @@ def holdout_state(
     limit = int(cfg.get("max_family_shots") or 0)
     if check_budget and limit and holdout_family_shots(family, cutoff) >= limit:
         return {"state": "budget_exhausted", "family": family, "limit": limit}
+    # A clean trial has no record of draws made by the source installation.
+    # Keep real verdicts above visible and never interpret an empty ledger as permission.
+    if supervised_paper():
+        return {"state": "read_only", "family": family}
     return {"state": "missing", "family": family}
 
 
@@ -3746,6 +3758,7 @@ def _run_holdout_analysis(strategy_id: str, *, reservation: tuple | None = None)
     from forven.strategies.backtest import _hours_per_bar, load_backtest_candles, walk_forward
     from forven.strategies.registry import discover
 
+    _require_holdout_access()
     cfg = holdout_settings()
     cutoff = current_cutoff(cfg)
     if cutoff is None:
@@ -3826,6 +3839,7 @@ def run_holdout_submit(strategy_id: str, *, source: str = "system") -> dict:
     """
     from forven.research_holdout import HOLDOUT_RESULT_TYPE, current_cutoff
 
+    _require_holdout_access()
     row = _load_strategy_row(strategy_id)
     cutoff = current_cutoff(holdout_settings())
     if cutoff is None:
