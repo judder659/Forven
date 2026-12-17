@@ -23,8 +23,9 @@ wide door needs three things so paper stays useful:
   losing: ``retire_min_trades`` closed trades with a negative mean and a t-stat
   below ``retire_max_t_stat``; a forward drawdown of ``retire_max_drawdown_pct``;
   or a sequential live-evidence FAIL (forward contradicts its backtest).
-  Idle exits are recorded separately as insufficient observations. Live
-  strategies are never touched here.
+  Idle exits are recorded separately as insufficient observations. Ordinary
+  reviews wait for open positions to exit. Measured loss and drawdown stops
+  can still close managed paper trades. Live strategies are never touched here.
 
 A LEAF (no first-party imports): every database function takes the caller's
 connection, and the glue that needs the rest of Forven lives where that already
@@ -690,7 +691,7 @@ def expected_trade_gap_days(trades: float | None, span_days: float | None) -> fl
     return float(span_days) / float(trades)
 
 
-_LEDGER_OWNER = "(strategy_id = ? OR (strategy = ? AND COALESCE(strategy_id, '') = ''))"
+_LEDGER_OWNER = "(strategy_id = :sid OR (strategy = :sid AND COALESCE(strategy_id, '') = ''))"
 
 
 def retirement_settings(conn: sqlite3.Connection) -> tuple[dict, str]:
@@ -704,21 +705,24 @@ def retirement_settings(conn: sqlite3.Connection) -> tuple[dict, str]:
     return json.loads(pipeline or "{}"), hashlib.sha256(repr((pipeline, holdout)).encode()).hexdigest()
 
 
-def retirement_version(conn: sqlite3.Connection, row: sqlite3.Row, rules: str) -> str | None:
+def retirement_version(
+    conn: sqlite3.Connection, row: sqlite3.Row, rules: str, *, approved_since: datetime | None = None,
+) -> str | None:
     """Bind the paper stay and its ledger before reading any performance evidence.
 
     Repeat under the lifecycle writer. Read only this strategy's indexed
     rows, including opens from earlier stays. No artifact I/O or gate reruns.
     """
     from forven.multi_coin import kv_key
-    from forven.probation_rules import IN_PROBATION
+    from forven.probation_rules import STATE_DEMOTED
 
     sid = row["id"]
     if (str(row["stage"]).strip().lower() not in _PAPER_STAGES
+            or str(row["status"]).strip().lower() not in _PAPER_STAGES
             or str(row["owner"]).strip().lower() == "system"):
         return None
     probation = conn.execute("SELECT state FROM strategy_probation WHERE strategy_id=?", (sid,)).fetchone()
-    if probation and probation["state"] in IN_PROBATION:
+    if probation and probation["state"] != STATE_DEMOTED:
         return None
     digest = hashlib.sha256(rules.encode())
     digest.update(repr(tuple(row[key] for key in _PAPER_FIELDS)).encode())
@@ -727,8 +731,15 @@ def retirement_version(conn: sqlite3.Connection, row: sqlite3.Row, rules: str) -
         """SELECT id, approval_type, requested_status, status, owner, updated_at, decided_at
            FROM approvals WHERE target_type='strategy' AND target_id=? ORDER BY id""", (sid,),
     ):
-        if approval["status"] in {"pending_approval", "pending", "running"}:
+        status = str(approval["status"]).strip().lower()
+        if status in {"pending_approval", "pending", "running"}:
             return None
+        if approved_since and status == "approved" and approval["approval_type"] == "strategy_promotion_approval":
+            # Approval commits before its promotion does. The reader screens
+            # recent decisions and the writer catches any change to the row.
+            decision = parse_ts(approval["decided_at"] or approval["updated_at"])
+            if decision is None or decision >= approved_since:
+                return None
         digest.update(repr(tuple(approval)).encode())
     # A same-second re-entry can have identical fields but a different
     # admission. Also cover an in-place correction or a paper-only replay.
@@ -751,9 +762,9 @@ def retirement_version(conn: sqlite3.Connection, row: sqlite3.Row, rules: str) -
     for trade in conn.execute(
         f"""SELECT rowid, * FROM trades WHERE {_LEDGER_OWNER}
             AND LOWER(execution_type) LIKE 'paper%'
-            AND (UPPER(status)='OPEN' OR datetime(?) IS NULL OR datetime(closed_at) IS NULL
-                 OR datetime(closed_at)>=datetime(?) OR datetime(opened_at)>=datetime(?))
-            ORDER BY rowid""", (sid, sid, since, since, since),
+            AND (UPPER(status)='OPEN' OR datetime(:since) IS NULL OR datetime(closed_at) IS NULL
+                 OR datetime(closed_at)>=datetime(:since) OR datetime(opened_at)>=datetime(:since))
+            ORDER BY rowid""", {"sid": sid, "since": since},
     ):
         digest.update(repr(tuple(trade)).encode())
     return digest.hexdigest()
@@ -796,11 +807,48 @@ def retirement_current(conn: sqlite3.Connection, row: sqlite3.Row, evidence: dic
     _, rules = retirement_settings(conn)
     if not review.get("version") or review["version"] != retirement_version(conn, row, rules):
         return False
-    if evidence.get("reason_code") == "paper_retired:holdout_fail":
+    code = str(evidence.get("reason_code") or "").removeprefix("paper_retired:")
+    if retirement_position_held(conn, row["id"], code):
+        return False
+    if code == "idle" and idle_scan_held(conn, row["id"], row["stage_changed_at"]):
+        return False
+    if code == "holdout_fail":
         return review.get("holdout") == retirement_holdout_version(conn, row["id"])
     if "reference" in review:
         return review["reference"] == retirement_reference(conn, row["id"], result_id=review.get("result_id"))
     return True
+
+
+def retirement_position_held(conn: sqlite3.Connection, strategy_id: str, code: str) -> bool:
+    """Preserve normal exits and never strand a reservation or real position.
+
+    Only actual loss controls may use the terminal paper-close hook. Match
+    its exact supported ledger rows, including the legacy empty-ID fallback.
+    """
+    stop = code in {"losing", "drawdown"}
+    managed = "status='OPEN' AND LOWER(COALESCE(execution_type,'')) IN ('paper','paper_challenger')"
+    return conn.execute(
+        f"""SELECT 1 FROM trades WHERE {_LEDGER_OWNER} AND UPPER(TRIM(status))='OPEN'
+                AND NOT (:stop AND {managed})
+            UNION ALL
+            SELECT 1 FROM portfolio_positions p WHERE {_LEDGER_OWNER}
+                AND NOT (:stop AND LOWER(COALESCE(p.execution_type,'')) IN ('paper','paper_challenger')
+                        AND EXISTS (SELECT 1 FROM trades WHERE id=p.trade_id AND {_LEDGER_OWNER} AND {managed}))
+            LIMIT 1""",
+        {"sid": strategy_id, "stop": stop},
+    ).fetchone() is not None
+
+
+def idle_scan_held(conn: sqlite3.Connection, strategy_id: str, since: str | None) -> bool:
+    """A skipped evaluation cannot establish that an executable strategy was quiet."""
+    latest = conn.execute(
+        """SELECT ts, signal_type, block_reason FROM scanner_signal_results
+           WHERE strategy_id=? ORDER BY ts DESC, id DESC LIMIT 1""", (strategy_id,),
+    ).fetchone()
+    if not latest or latest["signal_type"] != "evaluate" or latest["block_reason"] in (None, "", "no_signal"):
+        return False
+    started, seen = parse_ts(since), parse_ts(latest["ts"])
+    return not started or not seen or seen >= started
 
 
 def trade_activity(conn: sqlite3.Connection, strategy_id: str, since: str | None) -> tuple[bool, str | None]:
@@ -809,22 +857,17 @@ def trade_activity(conn: sqlite3.Connection, strategy_id: str, since: str | None
 
     # Retain open positions even when they predate the current paper stint or
     # use the legacy empty-ID fallback. Only closed activity is windowed.
-    params: list[object] = [strategy_id, strategy_id]
     where_since = ""
     if since:
-        where_since = " AND datetime(COALESCE(closed_at, opened_at, created_at)) >= datetime(?)"
-        params.append(since)
+        where_since = " AND datetime(COALESCE(closed_at, opened_at, created_at)) >= datetime(:since)"
     row = conn.execute(
-        "SELECT SUM(CASE WHEN UPPER(COALESCE(status, '')) = 'OPEN' THEN 1 ELSE 0 END) AS open_count, "
-        "MAX(COALESCE(closed_at, opened_at, created_at)) AS last_at FROM trades "
+        "SELECT COALESCE(closed_at, opened_at, created_at) AS last_at FROM trades "
         f"WHERE {_LEDGER_OWNER} "
         "AND LOWER(COALESCE(execution_type, '')) LIKE 'paper%' "
-        f"AND (UPPER(status)='OPEN' OR ({PAPER_FORWARD_SQL}{where_since}))",
-        tuple(params),
+        f"AND {PAPER_FORWARD_SQL}{where_since} ORDER BY julianday(last_at) DESC, rowid DESC LIMIT 1",
+        {"sid": strategy_id, "since": since},
     ).fetchone()
-    if row is None:
-        return False, None
-    return bool(row["open_count"] or 0), row["last_at"]
+    return retirement_position_held(conn, strategy_id, "idle"), row["last_at"] if row else None
 
 
 def readmit_candidates(conn, *, days: int = 30, limit: int = 100) -> list[dict[str, Any]]:
