@@ -2458,6 +2458,7 @@ def requeue_retryable_blocked_steps(*, limit: int = 50) -> int:
         # Apply the mutation limit AFTER eligibility checks. Old permanent blocks,
         # exhausted retries, or long backoffs must not hide later runnable work.
         eligible = []
+        pool_full = None
         for row in rows:
             error = _loads(row["error_json"], {})
             if isinstance(error, dict) and error.get("retryable") is False:
@@ -2473,6 +2474,18 @@ def requeue_retryable_blocked_steps(*, limit: int = 50) -> int:
                 backoff = timedelta(minutes=_requeue_backoff_minutes(row["attempt_count"], reason_code))
                 if now_dt - blocked_at < backoff:
                     continue  # still inside the retry backoff window
+                if reason_code == "paper_queue_full" and now_dt - blocked_at < timedelta(days=1):
+                    # The hourly pool sweep picks up openings. While the
+                    # entire pool is full, one refresh per day preserves rank
+                    # without consuming worker slots every two hours.
+                    if pool_full is None:
+                        from forven import paper_pool
+
+                        stored = conn.execute("SELECT value FROM kv WHERE key='forven:pipeline_thresholds'").fetchone()
+                        cap = paper_pool.settings(_loads(stored[0], {}) if stored else {})["max_strategies"]
+                        pool_full = bool(cap and paper_pool.occupied_slots(conn) >= cap)
+                    if pool_full:
+                        continue
             eligible.append((row, exempt_from_attempts))
             if len(eligible) >= max(int(limit), 1):
                 break
