@@ -343,8 +343,14 @@ def _occupancy(
     """No metrics or result files under the writer lock."""
     markets: Counter[str] = Counter()
     families: Counter[str] = Counter()
-    if not (knobs["max_per_market"] or knobs["max_per_family"]):
-        return occupied_slots(conn), markets, families
+    # A full global pool rules out every incoming strategy. Reading and
+    # classifying all incumbent parameter blobs cannot change that decision.
+    if knobs["max_strategies"]:
+        occupied = occupied_slots(conn)
+        if occupied >= knobs["max_strategies"] or not (knobs["max_per_market"] or knobs["max_per_family"]):
+            return occupied, markets, families
+    elif not (knobs["max_per_market"] or knobs["max_per_family"]):
+        return 0, markets, families
     fields = "symbol, type, runtime_type, name, params" if knobs["max_per_family"] else "symbol"
     rows = conn.execute(
         f"SELECT {fields} FROM strategies WHERE LOWER(TRIM(COALESCE(stage, ''))) IN ('paper', 'paper_trading')"
@@ -370,7 +376,7 @@ def _saturated(
 
 def _queue_position(
     conn: sqlite3.Connection, strategy_id: str, score: float, market: str, family: str,
-    knobs: Mapping[str, Any], markets: Counter[str], families: Counter[str],
+    knobs: Mapping[str, Any], markets: Counter[str], families: Counter[str], *, full: bool,
 ) -> tuple[int, int, bool]:
     """Allocate the seats ahead of this applicant in displayed score and age order.
 
@@ -398,6 +404,11 @@ def _queue_position(
     position = waiting = 1
     offered_markets, offered_families = markets.copy(), families.copy()
     for entry in rows:
+        if full:
+            # Show raw queue rank until there is an actual seat to allocate.
+            waiting += 1
+            position += int(entry["ahead"])
+            continue
         m, f = entry["market"], entry["family"]
         if _saturated(knobs, markets, families, m, f):
             continue
@@ -524,7 +535,7 @@ def admission_reason(
             )
     if reason is None:
         position, waiting, reserved = _queue_position(
-            conn, strategy_id, score, market, family, knobs, markets, families,
+            conn, strategy_id, score, market, family, knobs, markets, families, full=bool(cap and occupied >= cap),
         )
         free = cap - occupied
         if cap and free <= 0:

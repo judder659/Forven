@@ -244,12 +244,13 @@ def test_automatic_slot_offer_only_revisits_a_workflow_waiting_on_capacity(
 
 @pytest.mark.parametrize("total", [0, 1])
 def test_diversity_waiters_regain_their_place_as_soon_as_a_slot_frees(forven_db: object, total: int) -> None:
-    cfg = _config(paper_pool={"max_strategies": total, "max_per_market": 1})
+    cfg = _config(paper_pool={"max_strategies": 0, "max_per_market": 1})
     with db.get_db() as conn:
         _insert_paper_strategy(conn, "P", symbol="BTC/USDT:USDT")
         _insert_gauntlet_strategy(conn, "EARLY", deflated_sharpe=0.9)
         _insert_gauntlet_strategy(conn, "LATE", deflated_sharpe=0.1)
     assert "diversity cap" in policy.paper_admission_reason("EARLY", cfg)
+    cfg["paper_pool"]["max_strategies"] = total
     with db.get_db() as conn:
         conn.execute("UPDATE strategies SET stage='archived' WHERE id='P'")
     assert "higher-ranked" in policy.paper_admission_reason("LATE", cfg, record=False)
@@ -328,3 +329,22 @@ def test_overfull_pool_skips_even_loading_the_wait_list(forven_db: object) -> No
         assert paper_pool.queue_offers(conn, paper_pool.settings(cfg), policy._paper_pool_family) == (0, [])
         conn.set_authorizer(None)
     assert len(policy.paper_queue_snapshot()) == 2
+
+
+def test_global_limit_stops_early_but_still_ranks_the_waiter(forven_db: object) -> None:
+    cfg = _ranked_waiters()
+    cfg["paper_pool"].update(max_per_family=1, max_per_market=1)
+    calls = []
+
+    def family(row: sqlite3.Row) -> str:
+        calls.append(row["id"])
+        return "first"
+
+    with db.get_db() as conn:
+        _insert_paper_strategy(conn, "P1")
+        _insert_gauntlet_strategy(conn, "NEW")
+        reason = paper_pool.admission_reason(conn, "NEW", paper_pool.settings(cfg),
+                                             family_of=family, score_of=lambda _: 0.0)
+        assert "position 3 of 3" in reason
+        assert calls == ["NEW"]
+        assert paper_pool.queue_snapshot(conn)[-1]["family"] == "first"
