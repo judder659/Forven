@@ -57,7 +57,8 @@ it('previews capacity without a save or an automatic read, including the seat ne
 	read.mockResolvedValue({ in_paper: 944, in_probation: 70, waiting: 9 });
 	button('Preview current counts').click();
 	await vi.waitFor(() => expect(target.textContent).toContain('745 must leave'));
-	expect(target.textContent).toContain('51 must leave');
+	expect(target.textContent).toContain('A long queue can pause new research');
+	expect(target.textContent).toContain('Probation has 70 strategies with no overall limit.');
 	expect(target.textContent).toContain('9 waiting');
 	expect(get(dirtyFields).size).toBe(0);
 	read.mockRejectedValue(new Error('offline'));
@@ -66,14 +67,21 @@ it('previews capacity without a save or an automatic read, including the seat ne
 	expect(target.textContent).not.toContain('944');
 });
 
-it('stages paper intake and progression separately and leaves automation and live size untouched', async () => {
+it('stages paper checks, capacity and progression separately and leaves automation and live size untouched', async () => {
 	show(settings());
 	await tick();
+	button('Stage paper checks').click();
+	await tick();
+	expect(patch()).toEqual({
+		paper_door: { min_trades: 30, min_oos_profit_factor: 1.1 },
+		paper_pool: { auto_port_max: 1 },
+	});
+	expect(button('Paper checks met').disabled).toBe(true);
 	button('Stage paper limits').click();
 	await tick();
 	const intake = {
 		paper_door: { min_trades: 30, min_oos_profit_factor: 1.1 },
-		paper_pool: { max_strategies: 200, max_per_market: 15, max_per_family: 40, auto_port_max: 1 },
+		paper_pool: { max_strategies: 200, max_per_market: 15, auto_port_max: 1 },
 	};
 	expect(patch()).toEqual(intake);
 	button('Stage progression limits').click();
@@ -81,7 +89,7 @@ it('stages paper intake and progression separately and leaves automation and liv
 	expect(patch()).toEqual({
 		...intake,
 		probation: {
-			max_strategies: 20, confirm_trades: 10, slow_confirm_trades: 5, slow_confirm_days: 30,
+			confirm_trades: 10, slow_confirm_trades: 5, slow_confirm_days: 30,
 			step_trades: 10, graduate_trades: 20, require_walk_forward: true,
 		},
 	});
@@ -90,10 +98,24 @@ it('stages paper intake and progression separately and leaves automation and liv
 	expect(read).not.toHaveBeenCalled();
 });
 
+it('can change paper capacity alone, even when the probation limit is unavailable', async () => {
+	const data = settings();
+	show({ ...data, probation: { ...data.probation, max_strategies: undefined } });
+	await tick();
+	read.mockResolvedValue({ in_paper: 35, in_probation: 12, waiting: 1 });
+	button('Preview current counts').click();
+	await vi.waitFor(() => expect(target.textContent).toContain('Probation has 12 strategies. Its limit is unavailable.'));
+	button('Stage paper limits').click();
+	await tick();
+	expect(patch()).toEqual({ paper_pool: { max_strategies: 200, max_per_market: 15 } });
+});
+
 it('keeps stricter unsaved edits, disabled copying and the selected strict door', async () => {
 	const data = settings();
 	data.paper_door.mode = 'strict';
 	data.paper_pool.max_strategies = 50;
+	data.paper_pool.max_per_family = 99;
+	data.probation.max_strategies = 100;
 	data.paper_pool.auto_port_max = 0;
 	data.probation.confirm_trades = 22;
 	data.probation.step_trades = 34;
@@ -103,14 +125,15 @@ it('keeps stricter unsaved edits, disabled copying and the selected strict door'
 	markField('pipeline.paper_pool.max_per_market', 7);
 	markField('pipeline.quick_screen.min_trades', 99);
 	await tick();
-	button('Stage paper limits').click();
+	expect(button('Paper limits met').disabled).toBe(true);
+	button('Stage paper checks').click();
 	button('Stage progression limits').click();
 	await tick();
 	expect(patch()).toEqual({
-		paper_pool: { max_per_market: 7, max_per_family: 40 },
+		paper_pool: { max_per_market: 7 },
 		gauntlet: { min_oos_profit_factor: 1.1 },
 		paper_trading: { live_require_breadth: true },
 		quick_screen: { min_trades: 99 },
-		probation: { max_strategies: 20, slow_confirm_trades: 5, slow_confirm_days: 30, require_walk_forward: true },
+		probation: { slow_confirm_trades: 5, slow_confirm_days: 30, require_walk_forward: true },
 	});
 });

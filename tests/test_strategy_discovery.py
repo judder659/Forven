@@ -238,7 +238,9 @@ def test_real_creation_records_assignments_and_preserves_outside_claims(
     assert {item["discovery"]["kind"] for item in internal} == {"explore", "challenge"}
     for item, row in zip(internal, rows):
         assert item["target_symbol"] != item["discovery"]["comparison_market"]
-        assert "After a paired preview, register only " + item["target_symbol"] in row["description"]
+        assert f"Register only the predeclared implementation on {item['target_symbol']}." in row["description"]
+        assert f"Treat {item['discovery']['comparison_market']} as a comparison only." in row["description"]
+        assert "keep the original assignment" in row["description"]
         assert "use another liquid market" not in row["description"]
     assert len(creation._previous_questions()) == 2
     challenge = next(row for row in rows if "Try to disprove" in row["description"])

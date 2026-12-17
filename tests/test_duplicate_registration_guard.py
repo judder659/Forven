@@ -153,3 +153,12 @@ def test_different_quote_is_not_a_duplicate(forven_db):
         _create(conn, symbol="ETH/USDC", stage="paper")
         sid2, _, _ = _create(conn, symbol="ETH/USDT", stage="paper")
         assert sid2
+
+
+def test_legacy_paper_alias_stops_an_exact_copy_but_permits_a_new_rule(forven_db: object) -> None:
+    with get_db() as conn:
+        sid, _, _ = _create(conn)
+        conn.execute("UPDATE strategies SET stage='paper_trading' WHERE id=?", (sid,))
+        with pytest.raises(ValueError, match="duplicate strategy"):
+            _create(conn, symbol="SOL/USDT")
+        assert _create(conn, params={**PARAMS, "period": 25})[0] != sid

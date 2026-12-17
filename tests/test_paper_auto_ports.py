@@ -163,3 +163,20 @@ def test_multi_coin_containers_are_not_ported(forven_db, breadth):
     assert kv_get("forven:paper_ports:P1") is None  # ported if multi-coin is turned off
 
     assert [m["strategy_id"] for m in paper_port_tick(_config())] == ["P1", "P2"]
+
+
+def test_unlimited_families_do_not_need_classification_to_explore_other_markets(
+    forven_db, breadth, monkeypatch,
+) -> None:
+    from forven.evolution import paper_port_tick
+
+    _paper_strategy()
+    breadth["P1"] = _state()
+
+    def unexpected(row: object) -> str:
+        raise AssertionError("No family cap is configured")
+
+    monkeypatch.setattr("forven.policy._paper_pool_family", unexpected)
+    made = paper_port_tick(_config(auto_port_max=1, max_per_family=0))
+    assert [p["coin"] for p in made[0]["ports"]] == ["ETH"]
+    assert _ports()[0]["stage"] == "quick_screen"

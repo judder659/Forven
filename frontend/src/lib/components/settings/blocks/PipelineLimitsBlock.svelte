@@ -38,16 +38,16 @@
 	}
 
 	const floorSection = $derived(current('paper_door.mode') === 'strict' ? 'gauntlet' : 'paper_door');
-	const paper = $derived(edits([
-		['paper_pool.max_strategies', 'cap', 200],
-		['paper_pool.max_per_market', 'cap', 15],
-		['paper_pool.max_per_family', 'cap', 40],
+	const intake = $derived(edits([
 		['paper_pool.auto_port_max', 'maximum', 1],
 		[floorSection + '.min_trades', 'minimum', 30],
 		[floorSection + '.min_oos_profit_factor', 'minimum', 1.1],
 	]));
+	const capacity = $derived(edits([
+		['paper_pool.max_strategies', 'cap', 200],
+		['paper_pool.max_per_market', 'cap', 15],
+	]));
 	const progression = $derived(edits([
-		['probation.max_strategies', 'cap', 20],
 		['probation.confirm_trades', 'minimum', 10],
 		['probation.slow_confirm_trades', 'minimum', 5],
 		['probation.slow_confirm_days', 'minimum', 30],
@@ -68,7 +68,10 @@
 
 	function occupancy(name: string, count: number, path: string, changes: Edit[] | null): string {
 		const proposed = changes?.find((change) => change.id === 'pipeline.' + path)?.value ?? current(path);
-		const cap = Number(proposed);
+		if (readByPath(settings, path) == null || typeof proposed !== 'number' || !Number.isFinite(proposed) || proposed < 0) {
+			return `${name} has ${count} strategies. Its limit is unavailable.`;
+		}
+		const cap = proposed;
 		if (!cap) return `${name} has ${count} strategies with no overall limit.`;
 		const needed = count - cap + 1;
 		return `${name} has ${count} strategies. With a cap of ${cap}, ` + (needed > 0
@@ -91,35 +94,47 @@
 	}
 </script>
 
-{#if paper || progression}
+{#if intake || capacity || progression}
 	<section class="mb-3 space-y-3 rounded border border-sc-line p-3 text-xs leading-relaxed" aria-label="Review pipeline limits">
 		<div class="flex flex-wrap items-center justify-between gap-2">
-			<h3 class="text-sm font-medium text-sc-ink">Limit the active pool</h3>
+			<h3 class="text-sm font-medium text-sc-ink">Review paper capacity and promotion checks</h3>
 			<button type="button" class="terminal-button" onclick={review} disabled={loading}>
 				{loading ? 'Reading counts…' : 'Preview current counts'}
 			</button>
 		</div>
 		<p class="text-sc-ink2">
 			These suggestions preserve tighter settings. Review staged edits before saving.
-			Caps stop new admissions. Existing strategies and open positions stay in place.
+			Existing strategies and open positions stay in place. Each button stages only its own changes.
 		</p>
 		<div aria-live="polite">
 			{#if error}
 				<p class="text-amber-300">Pool counts are unavailable. Retry to check the impact.</p>
 			{:else if counts}
-				{#if paper}<p>{occupancy('Paper', counts.in_paper, 'paper_pool.max_strategies', paper)} {counts.waiting} waiting.</p>{/if}
+				{#if capacity}<p>{occupancy('Paper', counts.in_paper, 'paper_pool.max_strategies', capacity)} {counts.waiting} waiting.</p>{/if}
 				{#if progression}<p>{occupancy('Probation', counts.in_probation, 'probation.max_strategies', progression)}</p>{/if}
 			{/if}
 		</div>
-		{#if paper}
+		{#if intake}
 			<div class="space-y-2 border-t border-sc-line pt-3">
 				<h4 class="font-medium text-sc-ink">Gauntlet to paper</h4>
 				<p class="text-sc-ink2">
-					Up to 200 total, 15 per market and 40 per family. Require at least 30 backtest trades
-					and a 1.10 out-of-sample profit factor. Limit automatic copies to one other market.
+					Require at least 30 backtest trades and a 1.10 out-of-sample profit factor. Limit automatic
+					copies to one other market. Keep the number of available paper places unchanged.
 				</p>
-				<button type="button" class="terminal-button" disabled={!paper.length || $savingSettings} onclick={() => stage(paper)}>
-					{paper.length ? 'Stage paper limits' : 'Paper limits met'}
+				<button type="button" class="terminal-button" disabled={!intake.length || $savingSettings} onclick={() => stage(intake)}>
+					{intake.length ? 'Stage paper checks' : 'Paper checks met'}
+				</button>
+			</div>
+		{/if}
+		{#if capacity}
+			<div class="space-y-2 border-t border-sc-line pt-3">
+				<h4 class="font-medium text-sc-ink">Optional paper capacity</h4>
+				<p class="text-sc-ink2">
+					Up to 200 total and 15 per market. Leave the family limit unchanged. At capacity,
+					new admissions wait in the Gauntlet. A long queue can pause new research.
+				</p>
+				<button type="button" class="terminal-button" disabled={!capacity.length || $savingSettings} onclick={() => stage(capacity)}>
+					{capacity.length ? 'Stage paper limits' : 'Paper limits met'}
 				</button>
 			</div>
 		{/if}
@@ -127,11 +142,12 @@
 			<div class="space-y-2 border-t border-sc-line pt-3">
 				<h4 class="font-medium text-sc-ink">Probation and full size</h4>
 				<p class="text-sc-ink2">
-					Probation uses real money. Limit it to 20 strategies. Require 10 matching paper trades,
+					Probation uses real money. Require 10 matching paper trades,
 					or 5 and 30 days for slow strategies. Require twice the trading costs in gross edge,
 					Deflated Sharpe, cost stress, parameter jitter, Monte Carlo and walk-forward checks.
 					Review the next size after 10 verified live trades and full size after 20 with evidence
-					on other markets. Position sizes and automation switches stay unchanged.
+					on other markets. Keep strategy counts, position sizes and automation switches unchanged.
+					With netting, each open position uses its share of a slot. A strategy waiting for a signal uses none.
 				</p>
 				<button type="button" class="terminal-button" disabled={!progression.length || $savingSettings} onclick={() => stage(progression)}>
 					{progression.length ? 'Stage progression limits' : 'Progression limits met'}
