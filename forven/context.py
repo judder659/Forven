@@ -497,7 +497,7 @@ def _format_portfolio_status() -> str:
     written by anything, so this section silently vanished from every Brain
     prompt while the ledger accrued real losses.
     """
-    from forven.portfolio_status import portfolio_status_snapshot
+    from forven.portfolio_status import portfolio_status_snapshot, position_book, risk_summary
 
     snapshot = portfolio_status_snapshot()
     if not snapshot["equity_available"] and not snapshot["daemon_running"]:
@@ -510,12 +510,7 @@ def _format_portfolio_status() -> str:
     if snapshot["daily_halt"]:
         lines.append("**DAILY LOSS HALT ACTIVE**")
 
-    equity = snapshot["account_equity"]
-    hwm = snapshot["high_water_mark"]
-    lines.append(
-        f"- Equity: ${equity:,.2f} | HWM: ${hwm:,.2f} | Drawdown: {snapshot['drawdown_pct']:.1f}%"
-    )
-    lines.append(f"- Daily PnL: {snapshot['daily_pnl_pct']:+.2f}% of equity")
+    lines.extend(f"- {line}" for line in risk_summary(snapshot).splitlines())
     lines.append(f"- Regime: {snapshot['regime']}")
 
     if snapshot["fear_greed"]:
@@ -524,10 +519,10 @@ def _format_portfolio_status() -> str:
 
     open_trades = get_open_trades(exclude_bots=True)
     if open_trades:
-        lines.append(f"- Open positions: {len(open_trades)}")
-        for t in open_trades:
-            lines.append(f"  - {t.get('asset')} {t.get('direction')} @ {t.get('entry_price')}")
-
+        live = [t for t in open_trades if position_book(t) == "live"]
+        lines.append(f"- Open trades include {len(live)} live and {len(open_trades) - len(live)} simulated.")
+        for t in live:
+            lines.append(f"  - Live {t.get('strategy_id')} {t.get('asset')} {t.get('direction')} @ {t.get('entry_price')}")
     return "\n".join(lines)
 
 

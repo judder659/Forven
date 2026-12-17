@@ -4857,55 +4857,26 @@ def assign_research_cycle():
     return result
 
 
-def assign_risk_audit():
-    """Kick off a risk audit cycle.
-
-    Assigns a task to risk-manager to review portfolio exposure,
-    drawdown levels, and strategy health. Called every 2 hours.
-    """
-    log.info("Starting risk audit cycle")
-
-    # Exclude Bot Factory paper trades — the live risk audit must not count them
-    # as portfolio exposure.
-    open_trades = get_open_trades(exclude_bots=True)
-    # Real risk snapshot (KV daemon_state) — the legacy "status" key was never
-    # written, so the audit prompt always claimed the kill switch was inactive.
-    from forven.portfolio_status import portfolio_status_snapshot
+def assign_risk_audit() -> None:
+    """Ask for a read-only review of the same account and guards as the risk engine."""
+    from forven.portfolio_status import portfolio_status_snapshot, position_book, risk_summary
 
     snapshot = portfolio_status_snapshot()
-    
-    settings = kv_get("forven:settings", {})
-    pipeline = kv_get("forven:pipeline_thresholds", {})
-    
-    max_dd = settings.get("max_drawdown_pct", 30)
-    daily_loss = settings.get("max_daily_loss", 500)
-    max_trade = settings.get("max_position_size_pct", 2)
-    
-    decay_config = pipeline.get("decay", {})
-    decay_threshold = decay_config.get("degradation_threshold", 0.30)
-    if decay_threshold > 1.0:
-        decay_threshold /= 100.0
-    decay_pct = int(decay_threshold * 100)
-    decay_window = decay_config.get("window_hours", 72)
-
+    open_trades = get_open_trades(exclude_bots=True)
+    live_count = sum(position_book(t) == "live" for t in open_trades)
     prompt = (
-        "RISK AUDIT ÃÂÃÂ¢ÃÂÃÂÃÂÃÂ Review portfolio health and exposure.\n\n"
-        f"Open positions: {len(open_trades)}\n"
-        f"Kill switch: {'ACTIVE' if snapshot['kill_switch_active'] else 'inactive'}\n"
-        f"Account equity: ${snapshot['account_equity']:,.2f}"
-        f" (HWM ${snapshot['high_water_mark']:,.2f},"
-        f" drawdown {snapshot['drawdown_pct']:.1f}%,"
-        f" daily PnL {snapshot['daily_pnl_pct']:+.2f}%)\n\n"
-        "Your tasks:\n"
-        "1. Review all open positions ÃÂÃÂ¢ÃÂÃÂÃÂÃÂ check if any are approaching stop-loss levels\n"
-        "2. Calculate total portfolio exposure and correlation between positions\n"
-        f"3. Check daily PnL against the ${daily_loss} daily loss limit\n"
-        f"4. Check overall drawdown against the {max_dd}% kill-switch threshold\n"
-        f"5. Run {decay_window}h strategy decay checks: compare live Sharpe vs baseline backtest Sharpe\n"
-        f"6. If live Sharpe degradation is >{decay_pct}%, halt and archive strategy immediately\n"
-        "7. Review strategy-level risk ÃÂÃÂ¢ÃÂÃÂÃÂÃÂ any single strategy over-concentrated?\n"
-        "8. Flag any concerns that need Brain's attention\n\n"
-        f"RULES: {max_dd}% max drawdown ÃÂÃÂ¢ÃÂÃÂÃÂÃÂ kill switch. ${daily_loss} daily loss ÃÂÃÂ¢ÃÂÃÂÃÂÃÂ stop trading. {max_trade}% max per trade."
+        "Review current live portfolio health and exposure. Refresh get_portfolio_status before reporting.\n"
+        f"Open trades include {live_count} live and {len(open_trades) - live_count} simulated. "
+        "Exclude all simulated trades from exchange risk.\n"
+        f"Kill switch is {'active' if snapshot['kill_switch_active'] else 'inactive'}. "
+        f"Daily halt is {'active' if snapshot['daily_halt'] else 'inactive'}.\n"
+        f"{risk_summary(snapshot)}\n"
+        "Use the effective limits and wallet admission rule. Account figures and limits are in percentage points. "
+        "Check strategy stops against fresh marks. Distinguish a local exit level from a confirmed exchange stop. "
+        "Report missing prices or incomplete protection evidence explicitly. Review net exposure, correlation "
+        "and concentration by asset and strategy. For decay, compare matching closed live trades with the "
+        "accepted baseline using the current decay policy. Separate insufficient evidence from measured failures. "
+        "Flag concerns for operator review. Leave orders, halts, promotions and retirement to the existing controls."
     )
 
     assign_task(

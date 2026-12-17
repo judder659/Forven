@@ -704,6 +704,26 @@ def test_probation_and_full_size_strategies_share_the_slots(ex):
     assert not ok and "all live slots are in use" in why
 
 
+def test_agent_reports_fractional_usage_without_writing_a_plan(ex: FakeExchange) -> None:
+    from forven.agents.tools_assistant import _tool_get_portfolio_status
+
+    for n in range(7):
+        sid = f"S{n}"
+        _strategy(sid)
+        _probation(sid, 25.0)
+        _row(f"T{n}", sid, "short", 0.2, 210.0, extra={"probation": {"size_pct": 25.0}})
+    kv_set(netting.SETTINGS_KV_KEY, {"live_netting_enabled": True, "live_netting_slots_override": 22})
+    kv_set("daemon_state", {"account_equity": 10000.0})
+    kv_set("forven:settings", {"max_concurrent_positions": 5})
+    before = netting.kv_get(netting.SLOTS_KV_KEY)
+    report = json.loads(_tool_get_portfolio_status())
+    cap = report["live_capacity"]
+    assert cap["mode"] == "netting_slots" and cap["available"]
+    assert (cap["slots"], cap["in_use"], cap["cohort_size"]) == (22, 1.75, 7)
+    assert "fixed position count does not apply" in cap["description"]
+    assert netting.kv_get(netting.SLOTS_KV_KEY) == before and not ex.orders
+
+
 def test_live_sizing_uses_a_slot_not_an_equal_share(ex):
     from forven.exchange import risk
 
