@@ -5,11 +5,13 @@
 export interface EffectiveRiskValue {
   effective: unknown;
   reason: string;
+  sharedSlots?: boolean;
 }
 
 export interface EffectiveRiskReport {
   on_mainnet: boolean;
   leverage_cap: number | null;
+  master_wallet_uses_slots?: boolean;
   locked: Record<string, EffectiveRiskValue>;
 }
 
@@ -20,7 +22,19 @@ export function effectiveRiskReport(settings: unknown): EffectiveRiskReport | nu
 }
 
 export function effectiveValueFor(settings: unknown, backendPath: string): EffectiveRiskValue | null {
-  return effectiveRiskReport(settings)?.locked?.[backendPath] ?? null;
+  const report = effectiveRiskReport(settings);
+  const lock = report?.locked?.[backendPath];
+  if (backendPath === 'max_concurrent_positions' && report?.master_wallet_uses_slots === true) {
+    const fallback = typeof lock?.effective === 'number'
+      ? `Outside netting the limit is ${lock.effective} positions.`
+      : 'The saved position count applies outside netting.';
+    return {
+      effective: 'shared slots',
+      sharedSlots: true,
+      reason: `The main wallet checks open trades against slot capacity and portfolio limits. ${fallback}`,
+    };
+  }
+  return lock ?? null;
 }
 
 export function formatEffective(value: unknown): string {

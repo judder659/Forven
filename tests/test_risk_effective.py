@@ -78,6 +78,20 @@ def test_settings_payload_carries_the_report(forven_db, on_mainnet):
     assert payload["risk_effective"]["locked"]["max_concurrent_positions"]["effective"] == MAINNET_MAX_CONCURRENT_POSITIONS
 
 
+@pytest.mark.parametrize("netting", [True, False])
+def test_master_wallet_reports_the_actual_slot_mode_without_altering_fallback_limits(
+    forven_db, on_mainnet, netting: bool,
+) -> None:
+    saved = _saved({"max_concurrent_positions": 25, "live_portfolio_budget_enabled": False})
+    with patch("forven.live_netting.enabled", return_value=netting), patch("forven.live_netting.slot_state") as plan:
+        report = effective_risk_settings(saved)
+    assert report["master_wallet_uses_slots"] is netting
+    assert report["locked"]["max_concurrent_positions"]["effective"] == MAINNET_MAX_CONCURRENT_POSITIONS
+    assert report["locked"]["live_portfolio_budget_enabled"]["effective"] is True
+    assert saved["max_concurrent_positions"] == 25
+    plan.assert_not_called()
+
+
 def test_leverage_setting_saves_and_only_lowers_the_cap(forven_db, on_mainnet):
     from fastapi import HTTPException
 
