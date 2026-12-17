@@ -27,6 +27,8 @@ from forven.gauntlet.legitimacy import (
     measurement_count,
     monte_carlo_tail_drawdown,
     validate_robustness_payload,
+    walk_forward_measurements,
+    walk_forward_sample,
 )
 from forven.gauntlet.models import REPAIRABLE_VALIDATION_STEPS, ROBUSTNESS_STEP_KEYS, normalize_step_key
 from forven.gauntlet.settings import (
@@ -762,6 +764,13 @@ def _normalize_pipeline_config(config: dict | None) -> dict:
     # in a stored config can never silently open (or close) the door.
     merged["paper_door"] = paper_door.normalize(merged.get("paper_door"))
 
+    # Older saves materialized require_walk_forward=False even on untouched
+    # profiles. Apply the same rule to the API, presets and writer-side reads.
+    # Preserve all independent operator choices, including stricter regime checks.
+    if not isinstance(merged.get("probation"), dict):
+        merged["probation"] = dict(probation_rules.DEFAULTS)
+    merged["probation"]["require_walk_forward"] = True
+
     # Guard: walk_forward is the core out-of-sample gate and must always be a
     # REQUIRED test. A config that drops it — e.g. a stale settings-save that
     # reverted to the soak-era required_tests=['monte_carlo'] — makes the strict
@@ -823,6 +832,8 @@ def _validate_pipeline_patch(updates: dict) -> None:
             if isinstance(default, bool):
                 if not isinstance(value, bool):
                     raise ValueError(f"{path} must be true or false")
+                if path == "probation.require_walk_forward" and not value:
+                    raise ValueError("Walk-forward consistency is required before real-money probation.")
             elif isinstance(default, (float, int)):
                 number = _coerce_optional_float(value)
                 if isinstance(value, bool) or number is None:
@@ -1965,21 +1976,26 @@ def _action_for_check(name: str) -> str | None:
 
 
 def check_paper_live_readiness(strategy_id: str, *, include_gate: bool = False) -> dict:
-    """Build a readiness checklist for promoting a strategy from paper to live.
+    """Preview reduced-size probation or return the optimizer's research checklist.
 
-    Returns the same shape as ``check_promotion_readiness``: ``{ready, steps, strategy_id}``.
-    Steps cover paper trading metrics (informational) and optimization gates (actionable).
-
-    The steps are an evidence checklist, not the gate: the real paper->live gate
-    also runs the strict robustness battery, the paper Sharpe t-stat and profit
-    factor, funding completeness and engine freshness. With ``include_gate`` the
-    report adds that gate as a dry run (``live_gate`` step). A passing checklist
-    still requires a separate probation entry decision, operator confirmation
-    and verified graduation. Read surfaces (the API endpoint, gate reports)
-    pass it. The
-    optimization driver and pipeline_explain, which run the gate themselves or
-    act only on actionable steps, keep the default.
+    Only the read surfaces request the gate. Keep the old ``live_gate`` key
+    for existing clients. The sequential live statistics are diagnostic and
+    do not decide whether a paper strategy can start probation.
     """
+    if include_gate:
+        step = _live_gate_step(strategy_id)
+        config = load_pipeline_config()
+        try:
+            diagnostic = evaluate_live_evidence(strategy_id, config)
+        except Exception as exc:  # noqa: BLE001 — the preview decision stands
+            diagnostic = {"error": str(exc)}
+        return {
+            "strategy_id": strategy_id, "target_stage": "probation",
+            "ready": step["status"] == "passed", "steps": [step],
+            "live_gate": live_evidence.settings(config), "live_evidence": diagnostic,
+            "live_evidence_role": "diagnostic",
+        }
+
     ps = _load_pipeline_settings()
     steps: list[dict] = []
 
@@ -2028,25 +2044,15 @@ def check_paper_live_readiness(strategy_id: str, *, include_gate: bool = False) 
                "paper_live_gate_confirmation_backtest_required",
                _check_confirmation_backtest, strategy_id)
 
-    if include_gate:
-        steps.append(_live_gate_step(strategy_id))
-
     ready = all(s["status"] in ("passed", "skipped", "warning") for s in steps)
-    report = {"ready": ready, "steps": steps, "strategy_id": strategy_id}
-    if include_gate:
-        # 2026-10 gate plan: the live gate's forward-evidence rule and where this
-        # strategy stands on it (read-only).
-        config = load_pipeline_config()
-        report["live_gate"] = live_evidence.settings(config)
-        try:
-            report["live_evidence"] = evaluate_live_evidence(strategy_id, config)
-        except Exception as exc:  # noqa: BLE001 — a report, never a blocker
-            report["live_evidence"] = {"error": str(exc)}
-    return report
+    return {"ready": ready, "steps": steps, "strategy_id": strategy_id}
 
 
 def _live_gate_step(strategy_id: str) -> dict:
-    """The paper->live gate as a readiness step (a dry run: no writes, no submits)."""
+    """Read the same probation preflight as a start without requesting a held-back test."""
+    from forven import probation
+    from forven.probation_feedback import classify_probation_check
+
     with get_db() as conn:
         row = conn.execute(
             "SELECT stage, status FROM strategies WHERE id = ?", (strategy_id,)
@@ -2057,19 +2063,33 @@ def _live_gate_step(strategy_id: str) -> dict:
     stage = normalize_stage(row["stage"] or row["status"])
     if stage != "paper":
         return {"name": "live_gate", "status": "failed",
-                "detail": f"Strategy is {stage}, not paper — the paper->live gate applies only to paper strategies",
+                "detail": f"Strategy is in {stage}. Probation starts from paper.",
                 "actionable": None, "reason_code": "wrong_stage"}
     try:
-        passed, reason = evaluate_promotion(
-            strategy_id, stage, "live_graduated", record_rejection=False, dry_run=True
+        report = probation.entry_check(strategy_id, submit_holdout=False)
+        checks = report["checks"]
+        failing = [check for check in checks if check["ok"] is not True]
+        verified = any(
+            item.get("key") == "robustness" and "walk_forward" in (item.get("passed_tests") or [])
+            for item in checks
         )
+        if (failing and report.get("eligible") is not False) or (
+            not failing and (report.get("eligible") is not True or not verified)
+        ):
+            raise ValueError("inconsistent probation checks")
+        step = {"name": "live_gate", "actionable": None, "extra": {"checks": checks}}
+        if failing:
+            kind, code, _ = classify_probation_check(failing[0])
+            return {
+                **step, "status": "failed", "kind": kind, "reason_code": code,
+                "detail": " · ".join(f"{c['label']} — {c['detail']}" for c in failing),
+            }
+        return {**step, "status": "passed", "detail": "All checks pass for reduced-size probation."}
     except Exception as exc:
-        passed, reason = False, f"Paper->live gate unavailable: {exc}"
-    step = {"name": "live_gate", "status": "passed" if passed else "failed",
-            "detail": str(reason), "actionable": None}
-    if not passed:
-        step["reason_code"], step["kind"] = classify_rejection_reason(reason)
-    return step
+        log.warning("Probation preview unavailable for %s: %s", strategy_id, exc)
+        return {"name": "live_gate", "status": "failed", "actionable": None,
+                "reason_code": "probation_unavailable", "kind": "evidence",
+                "detail": "Refresh the probation checks before considering live trading."}
 
 
 def _check_paper_duration(strategy_id: str) -> tuple:
@@ -2402,14 +2422,10 @@ def _wfa_fold_stats(splits: object, min_fold_trades: int) -> dict:
         if not isinstance(split, dict):
             invalid += 1
             continue
-        if "out_of_sample" in split or "oos" in split:
-            oos = split.get("out_of_sample", split.get("oos"))
-            if not isinstance(oos, dict):
-                invalid += 1
-                continue
-        else:
-            # Imported fold summaries can use flat oos_* fields.
-            oos = {key[4:]: value for key, value in split.items() if key.startswith("oos_")}
+        oos = walk_forward_sample(split)
+        if oos is None:
+            invalid += 1
+            continue
         reports_count = "total_trades" in oos or "trades" in oos
         if reports_count:
             reporting += 1
@@ -2901,32 +2917,37 @@ def _evaluate_source_divergence_gate(
             candidate = engine.get("source_reconciliation")
             if isinstance(candidate, dict):
                 cfg = candidate
-    if not cfg.get("enabled"):
+    if cfg.get("enabled", False) is False:
         return True, "source reconciliation disabled"
 
-    configured_block = bool(cfg.get("block_when_missing", True))
+    configured_block = cfg.get("block_when_missing", True)
+    minimum = measurement_count(cfg, "min_overlap_bars") if "min_overlap_bars" in cfg else 1
+    if cfg["enabled"] is not True or not isinstance(configured_block, bool) or not minimum:
+        return False, GateRejection(
+            "Verify the source reconciliation configuration.", reason_code="source_reconciliation_pending",
+        )
     block_when_missing = configured_block if block_when_missing is None else (configured_block and block_when_missing)
 
-    def _coerce(value: Any, fallback: float) -> float:
-        try:
-            return float(value)
-        except (TypeError, ValueError):
-            return fallback
-
-    max_threshold = _coerce(cfg.get("max_divergence_pct"), 2.0)
-    staleness_hours = _coerce(cfg.get("staleness_hours"), 24.0)
+    max_threshold = _first_observation(cfg.get("max_divergence_pct", 2.0))
+    staleness_hours = _first_observation(cfg.get("staleness_hours", 24.0))
+    if max_threshold is None or max_threshold < 0 or staleness_hours is None or staleness_hours <= 0:
+        return False, GateRejection(
+            "Verify the source reconciliation limits before promotion.", reason_code="source_reconciliation_pending",
+        )
 
     # Current symbol/timeframe (SELECT-only; safe inside the outer write txn).
-    with get_db() as conn:
+    with kv_read_scope() as conn:
         row = conn.execute(
             "SELECT symbol, timeframe FROM strategies WHERE id = ?", (strategy_id,)
         ).fetchone()
     symbol = str((row["symbol"] if row else "") or "").strip().upper()
     timeframe = str((row["timeframe"] if row else "") or "").strip().lower() or "1h"
     if not symbol or symbol == "GENERIC":
-        return True, "no symbol to reconcile"
+        return False, GateRejection(
+            "Verify the market for the venue price comparison.", reason_code="source_reconciliation_pending",
+        )
 
-    from forven.source_reconciliation import divergence_key
+    from forven.source_reconciliation import comparison_gap, divergence_key
 
     payload = kv_get(divergence_key(symbol, timeframe))
 
@@ -2941,37 +2962,29 @@ def _evaluate_source_divergence_gate(
 
     if not isinstance(payload, dict):
         return _missing("no data")
-    if str(payload.get("status") or "") != "ok":
-        return _missing(str(payload.get("status") or "not ok"))
-
-    checked_at = payload.get("checked_at")
-    if checked_at:
-        try:
-            stamped = datetime.fromisoformat(str(checked_at).replace("Z", "+00:00"))
-            if stamped.tzinfo is None:
-                stamped = stamped.replace(tzinfo=timezone.utc)
-            age_hours = (datetime.now(timezone.utc) - stamped).total_seconds() / 3600.0
-            if age_hours > staleness_hours:
-                return _missing(f"stale {age_hours:.0f}h")
-        except (TypeError, ValueError):
-            return _missing("unparseable timestamp")
-
-    max_div = _coerce(payload.get("max_divergence_pct"), -1.0)
-    if max_div < 0:
-        return _missing("unparseable divergence")
+    gap = comparison_gap(
+        payload, symbol, timeframe, now=datetime.now(timezone.utc), staleness_hours=staleness_hours,
+        min_overlap_bars=minimum, require_close=block_when_missing,
+    )
+    if gap:
+        return _missing(gap)
+    if payload.get("status") == "same_venue":
+        return True, "Research and live prices use the same venue."
+    max_div = payload["max_divergence_pct"]
     if max_div > max_threshold:
         backtest_source = payload.get("backtest_source", "backtest")
         live_venue = payload.get("live_venue", "live")
         overlap = payload.get("overlap_bars", 0)
-        mean_div = _coerce(payload.get("mean_divergence_pct"), 0.0)
+        mean_div = _first_observation(payload.get("mean_divergence_pct")) or 0.0
         log.info(
             "source-divergence gate BLOCK %s: max %.2f%% (mean %.2f%%) > %.2f%% (%s vs %s)",
             strategy_id, max_div, mean_div, max_threshold, backtest_source, live_venue,
         )
-        return False, (
+        return False, GateRejection(
             f"Source price divergence max {max_div:.2f}% (mean {mean_div:.2f}%) exceeds "
             f"{max_threshold:.2f}% ({backtest_source} vs {live_venue}, {overlap} bars) — "
-            f"re-validate on the trade venue's data before promotion"
+            f"re-validate on the trade venue's data before promotion",
+            reason_code="source_divergence_reject",
         )
     return True, f"source divergence {max_div:.2f}% within {max_threshold:.2f}%"
 
@@ -4549,7 +4562,8 @@ def _wfa_thresholds(gate: dict, floors: dict) -> dict:
         "min_oos_sharpe": float(gate.get("wfa_min_oos_sharpe", 0.3)),
         # F2 floor (wfa-min-folds-has-no-safety-floor): the only gauntlet threshold
         # that used to reach the gate UNCLAMPED. See _PAPER_GATE_FLOORS.
-        "min_folds": max(int(gate.get("wfa_min_folds", 2)), int(floors["wfa_min_folds"])),
+        "min_folds": max(int(gate.get("wfa_min_folds", 2)),
+                         int(floors.get("wfa_min_folds", _PAPER_GATE_FLOORS["wfa_min_folds"]))),
     }
 
 
@@ -4621,6 +4635,53 @@ def _wfa_consistency_reason(
                       criterion="walk_forward")
     if wfa_pass_rate < min_pass_rate:
         return f"S00552 REJECT: Walk-forward pass rate {wfa_pass_rate:.0%} below {min_pass_rate:.0%} minimum"
+    return None
+
+
+def probation_walk_forward_rejection(metrics: dict, payload: dict, config: dict) -> GateRejection | None:
+    """A research grade and the original result must both support taking risk."""
+    def pending(detail: str) -> GateRejection:
+        return GateRejection(detail, reason_code="missing_evidence", validation_steps=("walk_forward",))
+
+    observed, gap = walk_forward_measurements(metrics)
+    if gap:
+        return pending(gap)
+    payload = {**payload, **observed}
+    gate = config.get("gauntlet") or {}
+    floors = config.get("safety_floors") or {}
+    thresholds = config.get("robustness_thresholds") or {}
+    limits = _wfa_thresholds(gate, floors)
+    if payload.get("total_oos_trades", 0) < limits["min_oos_trades"]:
+        return GateRejection(
+            f"Walk-forward has {payload.get('total_oos_trades', 0)} out-of-sample trades. "
+            f"At least {limits['min_oos_trades']} are needed.",
+            reason_code="wfa_window_insufficient", validation_steps=("walk_forward",),
+        )
+    reason = _wfa_consistency_reason(payload, limits, thresholds, floors)
+    if reason:
+        if isinstance(reason, GateRejection):
+            return reason
+        return GateRejection(reason.removeprefix("S00552 REJECT: "), reason_code="wfa_reject")
+    if "avg_is_sharpe" in metrics:
+        training = _first_observation(observed.get("avg_is_sharpe", metrics["avg_is_sharpe"]))
+        if training is None:
+            return pending("Verify the in-sample Sharpe for the walk-forward test.")
+        if training <= 0:
+            return GateRejection("Walk-forward in-sample Sharpe must be positive.", reason_code="wfa_reject")
+
+    reason = measured_live_robustness_rejection({"walk_forward": payload}, config)
+    if reason:
+        return reason if isinstance(reason, GateRejection) else GateRejection(reason, reason_code="wfa_reject")
+    if _verdict_payload_failed(metrics) or metrics.get("robust") is False:
+        return GateRejection("The original walk-forward test failed.", reason_code="wfa_reject")
+
+    # The legacy grade checked only measured failures. When a live comparison
+    # is required, a missing or short baseline must wait for usable evidence.
+    block = payload.get("baseline_hurdle")
+    hurdle = evaluate_baseline_hurdle(block if isinstance(block, dict) else None, gate)
+    if hurdle["live_mode"] == "enforce" and hurdle["status"] != "pass":
+        detail = hurdle.get("insufficient_reason") or "verify the comparison with buy-and-hold and trend"
+        return pending(f"Walk-forward baseline incomplete. {detail}")
     return None
 
 

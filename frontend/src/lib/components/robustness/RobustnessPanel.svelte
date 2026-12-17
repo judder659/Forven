@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { get } from 'svelte/store';
-	import { alphaUncertainty, fmtNum, fmtPct, isNum } from '$lib/utils/strategyContainer/format';
+	import { alphaUncertainty, fmtFraction, fmtNum, fmtPct, isNum } from '$lib/utils/strategyContainer/format';
 	import { createEventDispatcher, onMount } from 'svelte';
 	import {
 		getResult,
@@ -551,8 +551,8 @@
 	}
 
 	function hurdleEnforcement(hurdle: WalkForwardBaselineHurdle): string {
-		const at = (mode: string | undefined) => (mode === 'enforce' ? 'blocks' : mode === 'observe' ? 'observed' : 'off');
-		return `->paper ${at(hurdle.paper_mode)} · ->live ${at(hurdle.live_mode)}`;
+		const at = (mode: string | undefined) => (mode === 'enforce' ? 'enforced' : mode === 'observe' ? 'observed' : mode === 'off' ? 'off' : 'unknown');
+		return `When tested · Paper ${at(hurdle.paper_mode)} · Probation ${at(hurdle.live_mode)}`;
 	}
 
 	function costDegradation(value: number | null): string {
@@ -1109,7 +1109,7 @@
 	// Reactive metric map — must be a $: binding (not a function call inside
 	// {#each}) so Svelte can track the dependency on each result variable.
 	$: scorecardMetrics = {
-		walk_forward: walkForwardResult ? `${(Number(walkForwardResult.degradation ?? 0) * 100).toFixed(0)}% deg · IS ${Number(walkForwardResult.avg_is_sharpe ?? 0).toFixed(2)} → OOS ${Number(walkForwardResult.avg_oos_sharpe ?? 0).toFixed(2)}` : '--',
+		walk_forward: walkForwardResult ? `${fmtFraction(walkForwardResult.degradation, 1, false)} deg · IS ${fmtNum(walkForwardResult.avg_is_sharpe)} → OOS ${fmtNum(walkForwardResult.avg_oos_sharpe)}` : '--',
 		monte_carlo: monteCarloResult ? `${monteCarloResult.prob_profitable ?? 0}% profitable · ${monteCarloResult.n_simulations ?? 0} sims` : '--',
 		param_jitter: paramJitterResult ? `${paramJitterResult.pct_positive_sharpe ?? 0}% +sharpe · μ ${Number(paramJitterResult.mean_sharpe ?? 0).toFixed(2)} ± ${Number(paramJitterResult.std_sharpe ?? 0).toFixed(2)}` : '--',
 		cost_stress: costStressResult ? `Degradation ${costDegradation(costStressResult.degradation_pct)} · ${costStressResult.fee_multiplier ?? '?'}× fee ${costStressResult.slippage_multiplier ?? '?'}× slip` : '--',
@@ -1421,11 +1421,16 @@
 			{/if}
 
 			{#if walkForwardResult}
+				{@const cap = walkForwardResult.verdict_thresholds?.max_degradation}
 				<div class="rounded-md mt-4 border border-sc-line bg-sc-panel2 p-3">
 					<div class="mb-3 flex items-center gap-2">
 						<span class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Results</span>
 						<span class={`border px-1.5 py-0.5 text-[10px] font-bold ${verdictBadge(String(walkForwardResult.verdict))}`}>{walkForwardResult.verdict}</span>
 					</div>
+					<p class="mb-3 text-[11px] text-sc-ink2">
+						Research paper can accept a failed grade with enough usable periods.
+						Probation requires a pass on the confirmation used for paper and rechecks the measurements against current limits.
+					</p>
 					{#if walkForwardResult.verdict_reasons?.length}
 						<div class="mb-3 border border-red-900 bg-red-500/5 px-2.5 py-2 text-[11px] text-red-400" data-testid="wf-verdict-reasons">
 							<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em]">Why it failed</div>
@@ -1437,15 +1442,18 @@
 					<div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
 						<div class="rounded-md border border-sc-line bg-sc-bg px-3 py-2">
 							<div class="text-[10px] text-sc-ink3">Avg IS Sharpe</div>
-							<div class="mt-1 font-mono text-sm text-sc-ink2">{Number(walkForwardResult.avg_is_sharpe || 0).toFixed(3)}</div>
+							<div class="mt-1 font-mono text-sm text-sc-ink2">{fmtNum(walkForwardResult.avg_is_sharpe, 3)}</div>
 						</div>
 						<div class="rounded-md border border-sc-line bg-sc-bg px-3 py-2">
 							<div class="text-[10px] text-sc-ink3">Avg OOS Sharpe</div>
-							<div class="mt-1 font-mono text-sm text-sc-ink2">{Number(walkForwardResult.avg_oos_sharpe || 0).toFixed(3)}</div>
+							<div class="mt-1 font-mono text-sm text-sc-ink2">{fmtNum(walkForwardResult.avg_oos_sharpe, 3)}</div>
 						</div>
 						<div class="rounded-md border border-sc-line bg-sc-bg px-3 py-2">
 							<div class="text-[10px] text-sc-ink3">Degradation</div>
-							<div class="mt-1 font-mono text-sm {Number(walkForwardResult.degradation || 0) > 0.5 ? 'text-red-400' : 'text-emerald-400'}">{(Number(walkForwardResult.degradation || 0) * 100).toFixed(1)}%</div>
+							<div data-testid="wf-degradation" class="mt-1 font-mono text-sm {isNum(cap) && isNum(walkForwardResult.degradation) && walkForwardResult.degradation > cap ? 'text-red-400' : 'text-sc-ink2'}">
+								{fmtFraction(walkForwardResult.degradation, 1, false)}
+							</div>
+							{#if isNum(cap)}<div class="text-[10px] text-sc-ink3">Limit at test {fmtFraction(cap, 1, false)}</div>{/if}
 						</div>
 						<div class="rounded-md border border-sc-line bg-sc-bg px-3 py-2">
 							<div class="text-[10px] text-sc-ink3">OOS Trades</div>
@@ -1465,7 +1473,7 @@
 								<div class="mt-2 grid grid-cols-2 gap-3 sm:grid-cols-4">
 									<div>
 										<div class="text-[10px] text-sc-ink3">Alpha / yr (t)</div>
-										<div class="mt-1 font-mono text-sm {Number(hurdle.alpha_pct) > 0 ? 'text-emerald-400' : 'text-red-400'}">
+										<div class="mt-1 font-mono text-sm text-sc-ink2">
 											{fmtPct(hurdle.alpha_pct)} ({fmtNum(hurdle.alpha_t)})
 										</div>
 									</div>
@@ -1498,6 +1506,12 @@
 							{/if}
 						</div>
 					{/if}
+					{#if !walkForwardResult.baseline_hurdle || !['pass', 'fail'].includes(walkForwardResult.baseline_hurdle.status ?? '')}
+						<p class="mt-2 text-[11px] text-yellow-400" data-testid="wf-baseline-pending">
+							This run lacks a usable comparison with buy-and-hold and the trend rule.
+							If the comparison is enforced, probation stays pending until there is enough valid evidence.
+						</p>
+					{/if}
 					{#if walkForwardResult.splits?.length > 0}
 						<table class="mt-3 w-full text-xs">
 							<thead class="bg-sc-panel2 text-sc-ink3">
@@ -1515,10 +1529,10 @@
 									<tr class="border-t border-sc-line">
 										<td class="px-2 py-1 font-mono text-sc-ink2">{split.split}</td>
 										<td class="px-2 py-1 text-right font-mono text-sc-ink2">{split.bars}</td>
-										<td class="px-2 py-1 text-right font-mono text-sc-ink2">{split.in_sample?.trades ?? 0}</td>
-										<td class="px-2 py-1 text-right font-mono text-sc-ink2">{Number(split.in_sample?.sharpe ?? 0).toFixed(2)}</td>
-										<td class="px-2 py-1 text-right font-mono text-sc-ink2">{split.out_of_sample?.trades ?? 0}</td>
-										<td class="px-2 py-1 text-right font-mono text-sc-ink2">{Number(split.out_of_sample?.sharpe ?? 0).toFixed(2)}</td>
+										<td class="px-2 py-1 text-right font-mono text-sc-ink2">{split.in_sample?.total_trades ?? split.in_sample?.trades ?? '—'}</td>
+										<td class="px-2 py-1 text-right font-mono text-sc-ink2">{fmtNum(split.in_sample?.sharpe)}</td>
+										<td class="px-2 py-1 text-right font-mono text-sc-ink2">{split.out_of_sample?.total_trades ?? split.out_of_sample?.trades ?? '—'}</td>
+										<td class="px-2 py-1 text-right font-mono text-sc-ink2">{fmtNum(split.out_of_sample?.sharpe)}</td>
 									</tr>
 								{/each}
 							</tbody>

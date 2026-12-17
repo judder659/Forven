@@ -204,6 +204,24 @@ describe('Gauntlet status evidence and approvals', () => {
 		expect(screen.getByTestId('gauntlet-test-verdict-walk_forward').className).not.toContain('emerald');
 	});
 
+	it('distinguishes a paper review based on fold rate from a full walk-forward pass', async () => {
+		api.status.mockResolvedValue({
+			...report,
+			tests: {
+				walk_forward: {
+					status: 'passed', verdict: 'PASS', rescued_by_fold_pass_rate: true, verdict_raw: 'FAIL', fold_pass_rate: 0.75,
+				},
+			},
+		});
+		card();
+		const warning = await screen.findByTestId('gauntlet-paper-only');
+		expect(warning.textContent).toContain('Walk-Forward returned FAIL');
+		expect(warning.textContent).toContain('75% of periods had positive out-of-sample Sharpe');
+		expect(warning.textContent).toContain('Probation still requires a full walk-forward pass');
+		expect(screen.getByTestId('gauntlet-test-verdict-walk_forward').textContent).toContain('PASS*');
+		expect(screen.getByLabelText('Walk-Forward paper review only').className).not.toContain('emerald');
+	});
+
 	it('polls a first running payload until the backend returns a current verdict', async () => {
 		api.status.mockResolvedValueOnce({ ...report, tests: { walk_forward: { status: 'running', verdict: null } } });
 		api.status.mockResolvedValueOnce({ ...report, tests: { walk_forward: { status: 'passed', verdict: 'PASS' } } });

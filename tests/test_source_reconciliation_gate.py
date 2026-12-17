@@ -220,6 +220,7 @@ def _seed_divergence(symbol, timeframe, *, status="ok", max_pct=0.3, checked_at=
             "mean_divergence_pct": max_pct / 3.0,
             "status": status,
             "checked_at": checked_at,
+            "last_common_close_at": checked_at,
             "lookback_bars": 500,
         },
     )
@@ -535,3 +536,48 @@ def test_sweep_plan_merges_symbol_spellings(forven_db):
 
     assert pairs == [("ETH/USDT", "15m"), ("SOL/USDT", "4h")]
     assert sorted(sr._coverage_gap_pairs()) == sorted(pairs)
+
+
+def test_only_distinct_valid_closed_candles_establish_overlap(monkeypatch: pytest.MonkeyPatch) -> None:
+    import forven.data as data
+
+    current = pd.Timestamp.now(tz="UTC").floor("h")
+    stamps = [current - pd.Timedelta(hours=i) for i in (6, 5, 4, 3, 2, 1, 0)]
+    lake = pd.DataFrame({"timestamp": stamps, "close": [100.0] * len(stamps)})
+    venue = pd.DataFrame({"timestamp": stamps, "close": [100.0, 100.1, float("inf"), 0, -1, 100.0, 200.0]})
+    monkeypatch.setattr(sr, "load_parquet", lambda *args: lake)
+    monkeypatch.setattr(sr, "get_dataset_source", lambda *args: "binance")
+    monkeypatch.setattr(data, "load_venue_frame", lambda *args: pd.concat([venue] * 4))
+    comparison = sr.reconcile_one("BTC/USDT", "1h", min_overlap_bars=4)
+    assert comparison["status"] == "insufficient_overlap"
+    assert comparison["overlap_bars"] == 3
+    assert comparison["max_divergence_pct"] == pytest.approx(.1)
+    assert pd.Timestamp(comparison["last_common_close_at"]) == current
+
+
+def test_unrepresentable_price_gap_waits_for_a_new_measurement(forven_db: object) -> None:
+    from forven.db import kv_get
+
+    _seed_strategy()
+    _seed_divergence("BTC/USDT", "1h")
+    key = sr.divergence_key("BTC", "1h")
+    kv_set(key, {**kv_get(key), "max_divergence_pct": 10**400})
+    ok, reason = _evaluate_source_divergence_gate("S-DIV", _settings(block_when_missing=True))
+    assert ok is False and reason.reason_code == "source_reconciliation_pending"
+
+
+@pytest.mark.parametrize("age", [None, 25, -1])
+def test_a_recent_worker_timestamp_cannot_refresh_old_prices(forven_db: object, age: int | None) -> None:
+    from forven.db import kv_get
+
+    _seed_strategy()
+    _seed_divergence("BTC/USDT", "1h")
+    key = sr.divergence_key("BTC", "1h")
+    observation = kv_get(key)
+    if age is None:
+        observation.pop("last_common_close_at")
+    else:
+        observation["last_common_close_at"] = (datetime.now(timezone.utc) - timedelta(hours=age)).isoformat()
+    kv_set(key, observation)
+    ok, reason = _evaluate_source_divergence_gate("S-DIV", _settings(block_when_missing=True))
+    assert ok is False and reason.reason_code == "source_reconciliation_pending"

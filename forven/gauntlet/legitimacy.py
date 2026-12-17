@@ -54,6 +54,96 @@ def measurement_count(payload: dict[str, Any], *keys: str) -> int | None:
     return int(value)
 
 
+def walk_forward_sample(split: dict[str, Any]) -> dict[str, Any] | None:
+    """Read native test periods and the flat fields in older reports."""
+    if "out_of_sample" in split or "oos" in split:
+        sample = split.get("out_of_sample", split.get("oos"))
+        return sample if isinstance(sample, dict) else None
+    return {key[4:]: value for key, value in split.items() if key.startswith("oos_")}
+
+
+def _walk_forward_leg(sample: dict[str, Any]) -> tuple[int, float] | None:
+    count = measurement_count(sample, "total_trades", "trades")
+    if count is None or ("trades" in sample and measurement_count(sample, "trades") != count):
+        return None
+    raw = sample.get("sharpe", sample.get("sharpe_ratio"))
+    score = _as_float(raw, math.nan)
+    if isinstance(raw, bool) or not math.isfinite(score) or (count == 0 and score != 0):
+        return None
+    return count, score
+
+
+def walk_forward_measurements(metrics: dict[str, Any]) -> tuple[dict[str, float], str | None]:
+    """Recover the unrounded observations and reconcile them before probation.
+
+    The robustness worker averages every leg, including inactive ones. The
+    minimum-trade filter is separate and applies only to the consistency vote.
+    Older flat reports have no training legs and retain their recorded decay.
+    """
+    from forven.strategies.execution_costs import confirmation_funding_complete, selection_funding_incomplete
+
+    splits = _as_list(metrics.get("splits"))
+    if len(splits) < 2 or any(
+        key in metrics and measurement_count(metrics, key) != len(splits)
+        for key in ("n_folds", "fold_count")
+    ):
+        return {}, "Restore the measured walk-forward periods and their matching count."
+    contract = metrics.get("execution_contract")
+    funding = isinstance(contract, dict) and contract.get("include_funding") is True
+    native = contract is not None or any(isinstance(s, dict) and "in_sample" in s for s in splits)
+    if selection_funding_incomplete(metrics):
+        return {}, "Backfill missing funding costs and recheck the same walk-forward periods."
+    total = 0
+    training: list[float] = []
+    testing: list[float] = []
+    for split in splits:
+        sample = walk_forward_sample(split) if isinstance(split, dict) else None
+        leg = _walk_forward_leg(sample) if sample else None
+        if not leg:
+            return {}, "Verify the out-of-sample trade count and Sharpe in each walk-forward period."
+        count, score = leg
+        if funding and count and not confirmation_funding_complete(sample):
+            return {}, "Verify funding costs for every active walk-forward test period."
+        total += count
+        testing.append(score)
+        if native:
+            train = split.get("in_sample")
+            leg = _walk_forward_leg(train) if isinstance(train, dict) else None
+            if not leg:
+                return {}, "Verify the trade count and Sharpe for each walk-forward training period."
+            if funding and leg[0] and not confirmation_funding_complete(train):
+                return {}, "Verify funding costs for every active walk-forward training period."
+            training.append(leg[1])
+    aggregate = metrics.get("aggregate_oos", {})
+    if not isinstance(aggregate, dict):
+        return {}, "Restore the walk-forward out-of-sample summary."
+    reported = [
+        measurement_count(source, field)
+        for source, fields in ((metrics, ("total_oos_trades", "oos_trades")), (aggregate, ("total_trades", "trades")))
+        for field in fields if field in source
+    ]
+    if not total or not reported or any(count != total for count in reported):
+        return {}, "Verify the total out-of-sample trade count against the walk-forward periods."
+    if funding and not confirmation_funding_complete(aggregate):
+        return {}, "Verify funding costs for the full walk-forward test."
+    try:
+        measured = {"avg_oos_sharpe": math.fsum(testing) / len(testing)}
+        if training:
+            avg_is = math.fsum(training) / len(training)
+            measured["avg_is_sharpe"] = avg_is
+            measured["degradation"] = 1 - measured["avg_oos_sharpe"] / avg_is if avg_is > 0 else 1.0
+    except OverflowError:
+        return {}, "Verify the Sharpe values in the walk-forward periods."
+    # The worker writes its averages and degradation to five decimal places.
+    for key, value in measured.items():
+        raw = metrics.get(key)
+        if isinstance(raw, bool) or not math.isclose(
+            value, _as_float(raw, math.nan), rel_tol=0, abs_tol=0.00000500001,
+        ):
+            return {}, "Reconcile the walk-forward averages and degradation with the measured periods."
+    return measured, None
+
+
 def jitter_retention_rate(payload: dict[str, Any]) -> float | None:
     """Read the share retaining the required Sharpe, preserving a measured zero."""
     # A positive Sharpe can still mean that nearly all of the edge vanished.

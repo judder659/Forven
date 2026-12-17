@@ -200,7 +200,7 @@
     "probation.require_monte_carlo": true,
     "probation.require_param_jitter": true,
     "probation.require_regime_split": false,
-    "probation.require_walk_forward": false,
+    "probation.require_walk_forward": true,
     "probation.slow_confirm_days": 21,
     "probation.slow_confirm_trades": 2,
     "probation.slow_pace_per_month": 3.0,

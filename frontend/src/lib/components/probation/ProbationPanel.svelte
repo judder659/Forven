@@ -289,7 +289,7 @@
 			<span class="font-semibold text-sc-ink">Live probation</span>
 			{#if permits.start}
 				<span class="rounded border border-emerald-600/60 bg-emerald-600/15 px-1.5 py-0.5 text-[10px] text-emerald-200">READY</span>
-				<span class="text-sc-ink2">Its paper trades match its backtest ({entry.confirmation.matched} confirmed).</span>
+				<span class="text-sc-ink2">Walk-forward passed and {entry.confirmation.matched} paper trades were confirmed.</span>
 			{:else if failing.length}
 				<span class="text-sc-ink2">{failing.length} check{failing.length === 1 ? '' : 's'} not met yet · {entry.confirmation.matched} paper trade{entry.confirmation.matched === 1 ? '' : 's'} confirmed</span>
 			{:else}
@@ -301,7 +301,7 @@
 				type="button"
 				class="rounded border px-2.5 py-1 text-[12px] font-semibold disabled:cursor-not-allowed {permits.start ? 'border-amber-500/60 bg-amber-500/20 text-amber-100 hover:bg-amber-500/30' : 'border-sc-line2 bg-sc-bg text-sc-ink2'}"
 				disabled={busy || !permits.start}
-				title={failing.length ? failing.map((c) => `${c.label}: ${c.detail}`).join('\n') : ''}
+				title={permits.entry.warning ?? failing.map((c) => `${c.label}: ${c.detail}`).join('\n')}
 				data-testid="probation-start"
 				on:click={() => { actionError = null; dialog = 'start'; }}
 			>{permits.start ? 'Start probation' : 'Start probation (blocked)'}</button>
@@ -311,6 +311,9 @@
 			{#if entry.need_days} · {entry.paper_days == null ? '—' : Math.floor(entry.paper_days)} days (minimum {entry.need_days}){/if}
 			· Net return {entry.paper_return_pct == null ? 'unknown' : pct(entry.paper_return_pct, 2, true)}. {automationSummary}
 		</p>
+		{#if permits.entry.warning}
+			<p class="text-xs text-amber-200" role="status">{permits.entry.warning}</p>
+		{/if}
 		{#if !showChecks}
 			{#each failing as block (block.key)}
 				<div class="text-xs text-amber-200">{block.label} — {block.detail}</div>
@@ -318,7 +321,7 @@
 		{/if}
 		{#if showChecks}
 			<div class="grid gap-0.5 text-[11px]">
-				{#each entry.checks as check (check.key)}
+				{#each entry.checks as check}
 					<div class="flex gap-2">
 						<span class={check.ok === true ? 'text-emerald-300' : check.ok === false ? 'text-red-300' : 'text-amber-300'}>{check.ok === true ? '✓' : check.ok === false ? '✗' : '…'}</span>
 						<span class="text-sc-ink2">{check.label}</span>
@@ -349,7 +352,7 @@
 		errorMessage={actionError}
 		on:cancel={closeDialog}
 		on:confirm={(event) => run(
-			() => startProbation(strategyId, { confirm: event.detail.phrase }),
+			() => startProbation(strategyId, { confirm: event.detail.phrase }, status ?? undefined),
 			() => (dialog = null),
 		)}
 	/>

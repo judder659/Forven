@@ -73,7 +73,7 @@ def test_settings_preset_preview_contains_only_controls_the_stance_actually_owns
     {"robustness_thresholds": {"param_jitter_deadline_seconds": 1081}},
     {"robustness_thresholds": {"min_deflated_sharpe": "nan"}},
     {"robustness_thresholds": {"min_deflated_sharpe": 1.1}},
-    {"probation": {"max_strategies": -1}},
+    {"probation": {"max_strategies": -1}}, {"probation": {"require_walk_forward": False}},
     {"probation": {"start_size_pct": 60}}, {"probation": {"step_trades": 11}},
     {"paper_door": {"min_oos_profit_factor": -1}}, {"paper_door": {"min_trades": 0}},
 ])

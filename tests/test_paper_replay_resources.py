@@ -223,3 +223,22 @@ def test_extra_replay_needs_cpu_and_free_memory(
     monkeypatch.setattr(queue.os, "cpu_count", lambda: cores)
     monkeypatch.setattr(queue.psutil, "virtual_memory", lambda: SimpleNamespace(available=available * 1024**3))
     assert queue._extra_replay_headroom() is expected
+
+
+def test_paper_receipt_preserves_the_measured_walk_forward_failure(forven_db: object) -> None:
+    from forven.db import get_db
+    from forven.gauntlet.store import create_or_get_workflow
+    from forven.paper_replay import _battery
+    from tests.gauntlet_artifact_fixtures import insert_gauntlet_artifacts
+    from tests.test_quick_screen_fair_sample import _insert_strategy, _slice
+
+    _insert_strategy("S-WFA", _slice(trades=30, sharpe=1.2))
+    workflow = create_or_get_workflow(strategy_id="S-WFA", created_by="pytest")
+    with get_db() as conn:
+        insert_gauntlet_artifacts(conn, "S-WFA", overrides={
+            "walk_forward": {"verdict": "FAIL", "degradation": .45, "robust": False},
+        })
+    report = _battery(workflow, {"walk_forward", "param_jitter"})["walk_forward"]
+    assert report["verdict"] == "PASS"  # The separate paper decision.
+    assert report["raw_verdict"] == "FAIL" and report["rescued_by_fold_pass_rate"]
+    assert report["folds"] == 5 and report["pass_rate"] == 1.0

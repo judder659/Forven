@@ -8,7 +8,7 @@ import pytest
 
 from forven import db, policy, probation
 from forven.gauntlet import deflated_sharpe
-from tests.test_probation import _strategy, _trade
+from tests.test_probation import _automation, _strategy, _trade
 from tests.test_probation import env as env, admission_env as admission_env
 
 pytestmark = [pytest.mark.dsr_gate_default, pytest.mark.gate_plan_defaults]
@@ -57,6 +57,7 @@ def test_unavailable_or_low_dsr_blocks_manual_and_watchdog_before_any_holdout_dr
     assert issue["required"] == .90
     if measurement == .899:
         assert issue["current"] == .899 and "0.899" in issue["detail"]
+    _automation(auto_entry=True)
     for actor, confirm, bypass in (("probation", None, False), ("api", "PROBATION", True)):
         with pytest.raises(probation.ProbationError, match="Deflated Sharpe"):
             probation.start("S1", actor=actor, confirm=confirm, bypass=bypass)
@@ -160,6 +161,7 @@ def test_probation_writer_rechecks_the_scored_ledger_before_authorizing_entries(
 ) -> None:
     from forven import brain
 
+    _automation(auto_entry=True)
     _ready()
     monkeypatch.setattr(brain, "verify_backtest_exists_for_stage_transition", lambda *a: (True, "ok"))
     monkeypatch.setattr("forven.strategies.registry.runtime_unloadable_reason", lambda *a: None)

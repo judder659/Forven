@@ -8,6 +8,9 @@ export const originalValues = writable<Record<string, unknown>>({});
 export const pendingValues = writable<Record<string, unknown>>({});
 export const savingSettings = writable(false);
 
+// An older preset may still include an obsolete switch for a mandatory rule.
+const requirements = new Set(SETTINGS_MANIFEST.filter((entry) => entry.type === 'requirement').map((entry) => entry.id));
+
 function equal(a: unknown, b: unknown): boolean {
   if (a === b) return true;
   if (a === null || b === null) return a === b;
@@ -17,6 +20,7 @@ function equal(a: unknown, b: unknown): boolean {
 }
 
 export function markField(id: string, value: unknown): void {
+  if (requirements.has(id)) return;
   const original = get(originalValues)[id];
   dirtyFields.update((set) => {
     const next = new Set(set);
@@ -126,7 +130,7 @@ export function groupDirtyByBackendSection(
   const manifestById = new Map(SETTINGS_MANIFEST.map((e) => [e.id, e]));
   for (const id of dirty) {
     const entry = manifestById.get(id);
-    if (!entry) continue;
+    if (!entry || entry.type === 'requirement') continue;
     const section = entry.backendSection;
     if (!grouped[section]) grouped[section] = {};
     const value = currentValues[id];

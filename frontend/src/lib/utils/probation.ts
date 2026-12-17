@@ -17,8 +17,23 @@ export function probationChecks(report?: Report | null) {
 	};
 }
 
+/** Older servers could report an eligible strategy without checking walk-forward. */
+function entryChecks(status: ProbationStatus | null) {
+	const report = status?.entry;
+	const review = probationChecks(report);
+	const tests = Array.isArray(report?.checks) ? report.checks.filter(c => c?.key === 'robustness') : [];
+	const passed = tests[0]?.passed_tests;
+	let warning: string | null = null;
+	if (report?.strategy_id !== undefined && report.strategy_id !== status?.strategy_id) {
+		warning = 'The entry review belongs to another strategy. Refresh its checks.';
+	} else if (review.ready && (tests.length !== 1 || !Array.isArray(passed) || !passed.includes('walk_forward'))) {
+		warning = 'The server has not verified a walk-forward pass for probation. Check the backend version and refresh the checks.';
+	}
+	return { ...review, ready: review.ready && !warning, warning };
+}
+
 export function probationPermissions(status: ProbationStatus | null) {
-	const entry = probationChecks(status?.entry);
+	const entry = entryChecks(status);
 	const graduation = probationChecks(status?.graduation);
 	const record = status?.record;
 	const paper = status?.stage === 'paper' || status?.stage === 'paper_trading';

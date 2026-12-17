@@ -2556,7 +2556,14 @@ def _transition_stage_impl(
             return hold
 
         if probation_entry:
-            from forven.probation import ProbationError, admission_version
+            from forven.probation import ACTOR as probation_actor, ProbationError, admission_version, automation_enabled
+
+            # The watchdog may have checked hundreds of strategies since it
+            # last read this setting. Respect a revocation up to this commit.
+            if actor.lower() == probation_actor and not automation_enabled("auto_entry", conn=conn):
+                return _record_blocked_transition(
+                    "Automatic probation entry is disabled or cannot be verified.", "probation_automation_disabled",
+                )
 
             try:
                 current_version = admission_version(commit_row, conn=conn)
@@ -2565,7 +2572,7 @@ def _transition_stage_impl(
             except Exception as exc:
                 log.warning("Cannot recheck admission evidence for %s: %s", strategy_id, exc)
                 return _record_blocked_transition("Cannot verify probation evidence.", "stale_validation")
-            if current_version != probation_context["version"]:
+            if not current_version or current_version != probation_context["version"]:
                 return _record_blocked_transition("Probation evidence changed. Refresh eligibility.", "stale_validation")
 
         # Another strategy may have taken the remaining wallet capacity after preflight.

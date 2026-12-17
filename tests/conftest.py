@@ -394,14 +394,22 @@ def forven_db(_isolate_forven_home: Path, _empty_db_image: bytes) -> Path:
 
 
 @pytest.fixture
-def probation_context(forven_db):
-    """Snapshot the paper row for tests that call the lifecycle writer directly."""
+def probation_context(forven_db, monkeypatch: pytest.MonkeyPatch):
+    """Supply consent and passing validation in isolated lifecycle-writer tests."""
     from forven import probation
     from forven.db import get_db
+    from tests.gauntlet_artifact_fixtures import seed_venue_comparison
 
-    def snapshot(sid):
+    probation.set_automation({"auto_entry": True}, actor="test", confirm="PROBATION")
+    monkeypatch.setattr(
+        probation, "robustness_verdicts",
+        lambda sid, tests, **kwargs: {name: {"status": "pass"} for name in tests},
+    )
+
+    def snapshot(sid: str) -> dict:
         with get_db() as conn:
             row = conn.execute("SELECT * FROM strategies WHERE id=?", (sid,)).fetchone()
+        seed_venue_comparison(row["symbol"], row["timeframe"] or "1h")
         return {"version": probation.admission_version(row), "size": probation.knobs()["start_size_pct"], "bypassed": []}
 
     return snapshot

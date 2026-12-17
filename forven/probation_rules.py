@@ -49,7 +49,9 @@ DEFAULTS: dict[str, Any] = {
     "require_cost_stress": True,
     "require_param_jitter": True,
     "require_monte_carlo": True,
-    "require_walk_forward": False,
+    # Retained in the settings contract for old profiles. Consistency on
+    # unseen periods is mandatory before taking the first real-money risk.
+    "require_walk_forward": True,
     "require_regime_split": False,
     # Size ladder: start_size_pct from the first live trade, step_size_pct once
     # step_trades live trades have closed, full size (graduation) at graduate_trades.
@@ -120,7 +122,9 @@ IN_PROBATION = frozenset({STATE_ACTIVE, STATE_PAUSED, STATE_DEMOTING})
 NO_NEW_ENTRIES = frozenset({STATE_PAUSED, STATE_DEMOTING})
 
 
-_BOOL_KEYS: frozenset[str] = frozenset(knob for _, knob, _ in ROBUSTNESS_TESTS)
+_BOOL_KEYS: frozenset[str] = frozenset(
+    knob for _, knob, _ in ROBUSTNESS_TESTS if knob != "require_walk_forward"
+)
 
 
 def _as_bool(value: Any, default: bool) -> bool:
@@ -157,7 +161,10 @@ def settings(config: Mapping[str, Any] | None) -> dict[str, Any]:
 
 def required_robustness_tests(knobs: Mapping[str, Any]) -> list[tuple[str, str]]:
     """(result_type, display_label) pairs for robustness tests required before probation."""
-    return [(test_type, label) for test_type, knob, label in ROBUSTNESS_TESTS if knobs.get(knob)]
+    return [
+        (test_type, label) for test_type, knob, label in ROBUSTNESS_TESTS
+        if test_type == "walk_forward" or knobs.get(knob)
+    ]
 
 
 def automation(raw: Mapping[str, Any] | None) -> dict[str, bool]:

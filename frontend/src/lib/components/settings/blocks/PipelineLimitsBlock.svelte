@@ -47,6 +47,7 @@
 		['paper_pool.max_strategies', 'cap', 200],
 		['paper_pool.max_per_market', 'cap', 15],
 	]));
+	const walkForwardRequired = $derived(readByPath(settings, 'probation.require_walk_forward') === true);
 	const progression = $derived(edits([
 		['probation.confirm_trades', 'minimum', 10],
 		['probation.slow_confirm_trades', 'minimum', 5],
@@ -55,7 +56,6 @@
 		['probation.require_cost_stress', 'require', true],
 		['probation.require_param_jitter', 'require', true],
 		['probation.require_monte_carlo', 'require', true],
-		['probation.require_walk_forward', 'require', true],
 		['probation.step_trades', 'minimum', 10],
 		['probation.graduate_trades', 'minimum', Math.max(20, Number(current('probation.step_trades')))],
 		['paper_trading.live_require_breadth', 'require', true],
@@ -144,14 +144,21 @@
 				<p class="text-sc-ink2">
 					Probation uses real money. Require 10 matching paper trades,
 					or 5 and 30 days for slow strategies. Require twice the trading costs in gross edge,
-					Deflated Sharpe, cost stress, parameter jitter, Monte Carlo and walk-forward checks.
+					Deflated Sharpe, cost stress, parameter jitter and Monte Carlo.
+					Walk-forward must already pass before probation. The market-regime setting stays unchanged.
 					Review the next size after 10 verified live trades and full size after 20 with evidence
 					on other markets. Keep strategy counts, position sizes and automation switches unchanged.
 					With netting, each open position uses its share of a slot. A strategy waiting for a signal uses none.
 				</p>
-				<button type="button" class="terminal-button" disabled={!progression.length || $savingSettings} onclick={() => stage(progression)}>
-					{progression.length ? 'Stage progression limits' : 'Progression limits met'}
-				</button>
+				{#if walkForwardRequired}
+					<button type="button" class="terminal-button" disabled={!progression.length || $savingSettings} onclick={() => stage(progression)}>
+						{progression.length ? 'Stage progression limits' : 'Progression limits met'}
+					</button>
+				{:else}
+					<p class="text-amber-300" role="status">
+						The server has not confirmed the walk-forward requirement. Check the backend version and refresh Settings.
+					</p>
+				{/if}
 			</div>
 		{/if}
 	</section>

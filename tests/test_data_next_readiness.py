@@ -608,7 +608,8 @@ def _reading(**overrides: Any) -> dict[str, Any]:
     payload = {
         "symbol": "BTC/USDT", "timeframe": "1h", "backtest_source": "binanceusdm", "live_venue": "hyperliquid",
         "overlap_bars": 480, "max_divergence_pct": 0.4, "mean_divergence_pct": 0.05,
-        "checked_at": pd.Timestamp.now(tz="UTC").isoformat(), "lookback_bars": 500, "status": "ok",
+        "checked_at": _now().isoformat(), "lookback_bars": 500, "status": "ok",
+        "last_common_close_at": _now().isoformat(),
     }
     payload.update(overrides)
     return payload
@@ -644,7 +645,11 @@ def test_divergence_mirrors_the_promotion_gate(lake_root):
     assert venue_divergence("BTC-USDT", "1h")["status"] == "warn"
 
     _set_reading(_reading(status="same_venue"))
+    assert venue_divergence("BTC-USDT", "1h")["status"] == "warn"
+    _set_reading(_reading(status="same_venue", backtest_source="hyperliquid"))
     assert venue_divergence("BTC-USDT", "1h")["status"] == "ok"
+    _set_reading(_reading(last_common_close_at=(_now() - 30 * H).isoformat()))
+    assert venue_divergence("BTC-USDT", "1h")["status"] == "warn"
 
 
 def test_divergence_disabled_gate_never_blocks(lake_root, monkeypatch):

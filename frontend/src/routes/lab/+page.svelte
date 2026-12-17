@@ -2170,7 +2170,7 @@
 		title={`Start live probation for ${probationBatch.length} strateg${probationBatch.length === 1 ? 'y' : 'ies'}?`}
 		phrase={PROBATION_CONFIRM_PHRASE}
 		confirmLabel="Start probation"
-		message={`Probation trades real money at the configured starting size on each home market. Review individual strategy pages for sizes and evidence. Enabled automation can increase size or graduate strategies without another confirmation. Each strategy is checked again before entry.`}
+		message={`Probation trades real money at the configured starting size on each home market. Review individual strategy pages for sizes and evidence. Enabled automation can increase size or graduate strategies without another confirmation. Each strategy needs a verified walk-forward pass and all other entry checks. Strategies that fail a check are skipped.`}
 		busy={probationBusy}
 		errorMessage={probationError}
 		on:cancel={() => { if (!probationBusy) probationBatch = null; }}

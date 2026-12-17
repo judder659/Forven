@@ -10,7 +10,7 @@ Open **Settings → Strategy pipeline → Stance preset → Preview current coun
 | --- | --- | --- |
 | Stage paper checks | At least 30 confirmation trades and 1.10 out-of-sample profit factor. Allow at most one automatic copy to another market. | Changes future intake without setting a headcount. A slow strategy may need a longer history. |
 | Stage paper limits | At most 200 in paper overall and 15 per market. | Optional workload limits. Existing strategies stay in place. If already full, admissions stop until there is room. |
-| Stage progression limits | Require 10 matching paper trades, or 5 and 30 days for slow strategies. Require twice the costs in gross edge, Deflated Sharpe, walk-forward, cost stress, parameter jitter and Monte Carlo. Review a size increase after 10 live closes and full size after 20 with breadth evidence. | Changes the evidence needed to progress. The approval and order controls still apply. |
+| Stage progression limits | Require 10 matching paper trades, or 5 and 30 days for slow strategies. Require twice the costs in gross edge, Deflated Sharpe, cost stress, parameter jitter and Monte Carlo. Review a size increase after 10 live closes and full size after 20 with breadth evidence. | Walk-forward testing is already mandatory for probation. Approval and order controls still apply. |
 
 These proposals are starting points for review. No study establishes an optimal cap. No button sets a family limit, a probation or live headcount, allocation size, netting override, automation switch or held-back test stage. Review existing custom limits separately. A value of zero disables a paper or probation headcount limit. Zero automatic copies disables copying.
 
@@ -27,6 +27,26 @@ These proposals are starting points for review. No study establishes an optimal 
 Manual probation entry requires `PROBATION` and manual graduation requires `GO LIVE`. Automatic entry and size steps are off by default, as is automatic graduation. Automatic demotion is on by default. Inspect **Settings → Automation → Probation** separately. A manually locked size stays locked for automatic increases. Raising the required counts does not resize an existing position.
 
 For diagnosis, a probation strategy can have the internal stage `live_graduated`. The matching probation record and its history control authorization. A display label, a generic forward-performance badge or a missing sizing record cannot establish eligibility.
+
+## What the walk-forward grade means
+
+The strategy keeps the same parameters while Forven divides later, unseen data into consecutive test periods. Two decisions use those results.
+
+- **Paper** can collect simulated trades under the research policy even if the strategy lost too much of its training performance. A paper receipt records the paper decision, the original test grade, the number of usable periods and the share with positive returns per unit of risk. Older receipts may contain only the paper decision.
+- **Probation** always requires an original walk-forward pass and enough positive periods under the current rules. The other default requirements include higher-cost trading, parameter changes and simulated trade sequences. A parameter test can be explicitly inapplicable if there are no parameters to vary. The overall market-regime grade is advisory by default. An operator who enabled it keeps that stricter rule.
+
+For example, with five trades needed per period, three usable periods required and a 60% consistency threshold, three positive periods out of five pass the consistency check. If two periods each have only one trade, the other three must include at least two positive periods. Too few active periods leave the test unresolved. Inactivity can still affect average performance. Review the configured total trade minimum, average test Sharpe, decline from training and benchmark requirements separately.
+
+The benchmark check estimates the return remaining after accounting for buy-and-hold and a simple trend rule over the same dates. In enforce mode a missing, invalid or too-short comparison waits for usable evidence. A measured result below the requirement fails. Even a positive estimate can be noise.
+
+Forven checks the actual periods, costs, trading direction, strategy code and market against the confirmation used for admission. Active legs need evidence of funding charges when the execution settings include funding. Changing the most recent test to pending or losing its proof cannot bring back an older passing result. A standalone test on different dates or settings can help diagnosis. Use the Gauntlet workflow for linked evidence. Keep protected test dates sealed.
+
+### Reading a blocked entry
+
+1. Open the strategy's probation section. The paper readiness checklist uses the same entry checks. Reading either view leaves the held-back test alone. In the CLI, use `python -m forven.agent probation STRATEGY_ID` with an ID from the active profile.
+2. For **missing evidence**, check the accepted confirmation, research dates, funding history and **Data → Source health**. With venue reconciliation enabled, the gate reads the scheduled comparison. It checks when the job ran and when both markets last supplied the same closed candle. Restore missing data before repeating the original comparison.
+3. For a **measured failure**, keep the record and review why it failed. A failed cost or performance test needs a genuinely different hypothesis or new independent evidence. A rejected or disputed held-back test stays on record.
+4. For a **passing review**, inspect current account limits, open exposure and the proposed size. Entry rechecks the evidence before the stage change. Automatic entry, automatic increases and automatic graduation recheck operator permission under the database write lock. Manual size locks remain in force.
 
 ## Why many strategies can share an account
 
@@ -80,6 +100,8 @@ To compare proposed admission rules with actual follow-through, run `python -m f
 
 Follow [the stopped-profile backup and rollback guide](UPGRADE.md). Engine 14 changes the research windows, marked returns, drawdown, funding and risk statistics. Retain the original reports and strategy sources. Verify the build on an isolated profile with independent market data, results and custom strategy directories. Do not start a second backend against a running profile.
 
+- Use matching versions of the dashboard and backend. The backend normalizes older optional walk-forward settings to required when it loads the profile. The dashboard requires explicit walk-forward evidence for both individual and bulk starts. A previous ready list expires. The first fresh venue comparison supplies the shared candle date missing from older records.
+- Verify paper mode, automation switches, the protected research cutoff and existing account exposure before starting normal workers. Check one new idea through confirmation and paper. Review pending funding or price data and confirm its paper closes refer to the accepted result. An upgrade by itself gives no strategy a new approval.
 - Review overlapping or unverifiable historical windows individually. Check **Operations → Paper rechecks** for unchanged-setting replays. Do not re-optimize a rule to rescue an old result.
 - A stale engine or unverified execution record can pause new entries. Where the old contract still matches the exact strategy, its validated controls remain available for exits. Review each affected live strategy under **Execution check** before resuming new entries. Verify position reconciliation and protective controls first.
 - Before using a profile with the new build, returning to the previous checkout is sufficient to undo the code change. After use, stop all writers and follow the rollback procedure with the matching build, profile, keys, sidecars, market data, local source and report files. Preserve and reconcile any later trades and open exposure. An older database alone cannot reverse exchange activity.

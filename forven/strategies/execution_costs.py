@@ -1,6 +1,15 @@
 """Shared two-leg execution costs for the trading kernel and research studies."""
 
 
+def confirmation_funding_complete(metrics: dict) -> bool:
+    """Verify charges on the full run and the portion used for admission."""
+    scored = metrics.get("out_of_sample", metrics)
+    return isinstance(scored, dict) and all(
+        proof.get("funding_applied") is True and proof.get("funding_complete") is True
+        for proof in (metrics, scored)
+    )
+
+
 def selection_funding_incomplete(metrics: dict) -> bool:
     """Detect unpriced exposure in a trial, saved optimizer result or walk-forward.
 

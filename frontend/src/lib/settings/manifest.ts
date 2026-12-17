@@ -64,7 +64,8 @@ export interface SettingsEntry {
    * checking `default` after the overlay is a tautology.
    */
   offlineDefault?: unknown;
-  type: 'number' | 'text' | 'toggle' | 'select' | 'secret' | 'csv';
+  /** A requirement reports a mandatory engine rule. Only the running server can confirm it. */
+  type: 'number' | 'text' | 'toggle' | 'select' | 'secret' | 'csv' | 'requirement';
   options?: Array<{ value: string; label: string; disabled?: boolean }>;
   area: SettingsAreaId;
   subsection: string;
@@ -129,17 +130,17 @@ export const SETTINGS_SUBSECTIONS: SettingsSubsection[] = [
   { id: 'hl-direction-books', area: 'hyperliquid', label: 'Long and short accounts', description: 'Most installs should leave this off. With it off, live trading runs on your main wallet and the shared-coin engine (Risk page) lets long and short strategies trade the same coin. Sub-accounts are the older way to hold both sides of a coin. Named wallets for bots are managed in Wallets & sub-accounts above.' },
 
   // Strategy pipeline, in the order a strategy meets each step.
-  { id: 'lab-pipeline-preset', area: 'lab', label: 'Stance preset', description: 'Pick a stance to set every gate below in one move, then fine-tune single fields (which switches the stance to Custom).' },
+  { id: 'lab-pipeline-preset', area: 'lab', label: 'Stance preset', description: 'Set a group of screening and validation thresholds. Independent probation settings stay unchanged. Editing an individual preset threshold switches the stance to Custom.' },
   { id: 'lab-pipeline-quick-screen', area: 'lab', label: 'Quick screen', description: 'The cheap first check every new strategy gets before the gauntlet.' },
   { id: 'lab-gauntlet-bars', area: 'lab', label: 'Gauntlet: pass bars', description: 'What a strategy must show in the gauntlet to move on.' },
-  { id: 'lab-gauntlet-walkforward', area: 'lab', label: 'Gauntlet: walk-forward', description: 'The backtest is split into folds; each fold trains on one part and tests on the next. These set how many folds and how many must profit.' },
+  { id: 'lab-gauntlet-walkforward', area: 'lab', label: 'Gauntlet: walk-forward', description: 'Each fold tests the strategy on a later period. Paper needs enough usable folds. Probation also requires a passing result and a sufficient share of periods with positive out-of-sample Sharpe.' },
   { id: 'lab-gauntlet-dsr', area: 'lab', label: 'Gauntlet: luck check', description: 'The Deflated Sharpe asks how likely the result is to be luck, given how many variants were tried to find it.' },
-  { id: 'lab-gauntlet-baseline', area: 'lab', label: 'Gauntlet: beat buy-and-hold', description: 'A strategy must earn more than holding the coin, or a simple trend rule, over the same days and costs.' },
+  { id: 'lab-gauntlet-baseline', area: 'lab', label: 'Gauntlet: beat buy-and-hold', description: 'Compare the strategy with holding the coin and following a simple trend rule over the same days and costs. Choose when this comparison blocks promotion.' },
   { id: 'lab-gauntlet-jitter', area: 'lab', label: 'Gauntlet: parameter jitter', description: 'Re-runs the strategy with its settings nudged a little. A real edge survives small changes.' },
   { id: 'lab-gauntlet-runtime', area: 'lab', label: 'Gauntlet: run limits', description: 'When a stuck gauntlet step is recovered.', advanced: true },
-  { id: 'lab-pipeline-paper-door', area: 'lab', label: 'Door into paper', description: 'Paper trading risks no capital, so the research door only stops strategies that are broken, leaky or clearly losing. Selection-bias checks are recorded here and enforced before live. Strict paper restores the old door, where every check blocks paper.' },
+  { id: 'lab-pipeline-paper-door', area: 'lab', label: 'Door into paper', description: 'Paper trading is simulated. Research mode records some test results for review before probation. Strict mode enforces those checks before paper.' },
   { id: 'lab-pipeline-paper-pool', area: 'lab', label: 'Paper pool & retirement', description: 'How many strategies paper-trade at once, multi-coin paper, and when a losing paper strategy retires. Strategies that pass the door while the pool is full wait in a queue, slower strategies first.' },
-  { id: 'lab-pipeline-probation', area: 'lab', label: 'Probation', description: 'The stage between paper and full live size: small real-money size first, growing as live trades match the backtest.' },
+  { id: 'lab-pipeline-probation', area: 'lab', label: 'Probation', description: 'Probation starts real-money trading at reduced size. Entry requires a walk-forward pass plus the configured checks below. Verified live trades can earn a size increase.' },
   { id: 'lab-pipeline-paper-live-gates', area: 'lab', label: 'Old paper-to-live gate (retired)', description: 'Paper now reaches live only through probation (above), so these no longer decide promotion. Probation still reuses the breadth test and the sequential-test strength and backtest weight; the rest are kept for reference.', advanced: true },
   { id: 'lab-pipeline-live-graduated', area: 'lab', label: 'Live strategies', description: 'Retiring live strategies that decay, and how long new paper strategies are protected from agent demotions.' },
   { id: 'lab-graduation-recommender', area: 'lab', label: 'Legacy probation recommendations', description: 'This daily scan only suggests paper strategies for review. Check each strategy before choosing Start probation. Turn off this legacy feature and save to retire these recommendations.', advanced: true },
@@ -1098,7 +1099,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     backendSection: 'pipeline',
     backendPath: 'paper_door.mode',
     description:
-      'Research door: a strategy reaches paper when it is not broken or clearly losing (20+ confirmation trades, non-negative return, OOS profit factor >= 1 and OOS Sharpe > 0, drawdown and tail-risk floors, no loss under 2x costs). Deflated Sharpe, walk-forward fold rate, regime split, jitter, robustness score and the held-back test are recorded and enforced at the paper-to-live gate. Strict paper: every one of those checks blocks paper, as before the 2026-10 gate plan.',
+      'Research mode checks confirmation results, drawdown, performance at double costs and usable robustness evidence. By default it records the walk-forward and market-regime grades for review. Probation requires a walk-forward pass. The market-regime grade is optional for probation unless enabled. Strict paper enforces the grades and moves the held-back check to paper entry.',
     usedBy: ['forven.paper_door', 'forven.policy', 'forven.gauntlet.tasks'],
     order: 1,
   },
@@ -1148,14 +1149,14 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     default: 'live',
     type: 'select',
     options: [
-      { value: 'live', label: 'Paper to live (default)' },
+      { value: 'live', label: 'Paper to probation (default)' },
       { value: 'paper', label: 'Gauntlet to paper' },
     ],
     area: 'lab',
     subsection: 'lab-pipeline-paper-door',
     backendSection: 'pipeline',
     backendPath: 'paper_door.holdout_stage',
-    description: 'Which promotion runs the one-shot held-back test under the research door. Strict paper always runs it before paper.',
+    description: 'When the held-back test is required, the default is to wait until other probation checks pass, including walk-forward. Strict paper moves the check to paper entry.',
     usedBy: ['forven.paper_door', 'forven.policy'],
     order: 5,
   },
@@ -1559,16 +1560,16 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
   },
   {
     id: 'pipeline.probation.require_walk_forward',
-    label: 'Probation: require walk-forward pass',
-    default: false,
-    type: 'toggle',
+    label: 'Walk-forward pass before probation',
+    default: true,
+    type: 'requirement',
     area: 'lab',
     subsection: 'lab-pipeline-probation',
     backendSection: 'pipeline',
     backendPath: 'probation.require_walk_forward',
-    description: 'Require the strategy\'s walk-forward test to pass before recommending probation (off by default: the quarterly held-back test already guards OOS performance).',
-    usedBy: ['forven.probation'],
-    advanced: true,
+    description: 'The walk-forward result must pass on the confirmation used for paper. Forven checks the share of periods with positive out-of-sample Sharpe, trade count, average Sharpe, performance deterioration and the configured baseline comparison before requesting a held-back test for probation.',
+    usedBy: ['forven.probation_rules', 'forven.probation'],
+    realMoney: true,
   },
   {
     id: 'pipeline.probation.require_regime_split',
@@ -1579,7 +1580,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     subsection: 'lab-pipeline-probation',
     backendSection: 'pipeline',
     backendPath: 'probation.require_regime_split',
-    description: 'Require the strategy\'s regime-split test to pass before recommending probation (off by default so single-regime specialists are not penalized).',
+    description: 'Off by default so a specialist can qualify for probation even if it only profits in certain market conditions. Turn on to require a passing regime-split grade as well.',
     usedBy: ['forven.probation'],
     advanced: true,
   },
@@ -2149,7 +2150,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     subsection: 'lab-gauntlet-walkforward',
     backendSection: 'pipeline',
     backendPath: 'gauntlet.wfa_min_folds',
-    description: 'Minimum number of walk-forward folds required at the gauntlet->paper gate.',
+    description: 'Minimum number of usable walk-forward periods required before paper and probation. Each needs enough trades to count. The higher of this value and the safety floor applies.',
     usedBy: ['forven.policy'],
     order: 1,
   },
@@ -2168,26 +2169,26 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     backendSection: 'pipeline',
     backendPath: 'gauntlet.wfa_baseline_hurdle_paper',
     description:
-      'Walk-forward out-of-sample alpha after removing what buy-and-hold of the same asset and a fixed trend-following rule made over the same days, with the same costs. A strategy that only beats zero may just be riding the market. OBSERVE (default) measures it on every walk-forward and shows it on the Robustness tab. ENFORCE blocks promotion to paper, and the gauntlet sweep then archives the strategy as a merit failure: the estimate is noisy (about ±13%/yr over two years of out-of-sample days), so enforcing here will archive some genuine strategies.',
+      'Observe records the comparison on the Robustness tab. Enforce also blocks paper when a measured result misses the target. An insufficient number of days alone does not block paper.',
     usedBy: ['forven.policy', 'forven.baseline_hurdle'],
     order: 1,
   },
   {
     id: 'pipeline.gauntlet.wfa_baseline_hurdle_live',
-    label: 'Must beat buy-and-hold before live',
+    label: 'Must beat buy-and-hold before probation',
     default: 'enforce',
     type: 'select',
     options: [
       { value: 'off', label: 'Off' },
       { value: 'observe', label: 'Observe (measure and show only)' },
-      { value: 'enforce', label: 'Enforce (block promotion to live)' },
+      { value: 'enforce', label: 'Enforce (block probation entry)' },
     ],
     area: 'lab',
     subsection: 'lab-gauntlet-baseline',
     backendSection: 'pipeline',
     backendPath: 'gauntlet.wfa_baseline_hurdle_live',
     description:
-      'ENFORCE (default) blocks paper->live promotion when the walk-forward out-of-sample alpha, net of buy-and-hold and the trend baseline, is not above the minimum. The strategy stays in paper; nothing is archived. Walk-forward results that predate the hurdle carry no measurement and are not judged until walk-forward re-runs.',
+      'Enforce requires an edge after accounting for buy-and-hold and a simple trend rule. A measured miss fails this check. Missing, invalid or insufficient evidence keeps probation pending. The separate walk-forward pass is always required.',
     usedBy: ['forven.policy', 'forven.baseline_hurdle'],
     order: 2,
   },
@@ -2216,7 +2217,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     backendSection: 'pipeline',
     backendPath: 'gauntlet.wfa_baseline_min_alpha_t',
     description:
-      'Optional significance floor on the alpha. 0 disables it. The t-stat uses plain regression errors, which overstate confidence for strategies that are flat on most days, so a floor above 0 is stricter on sparse strategies than it looks.',
+      'Optional minimum strength of evidence for the measured edge. Zero disables the extra threshold. Current tests use Newey–West standard errors to account for related daily returns.',
     usedBy: ['forven.baseline_hurdle'],
     advanced: true,
     order: 4,
@@ -2232,14 +2233,14 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     backendSection: 'pipeline',
     backendPath: 'gauntlet.wfa_baseline_min_oos_days',
     description:
-      'Fewer walk-forward out-of-sample days than this is insufficient evidence: the hurdle is reported but never blocks.',
+      'Minimum number of out-of-sample days for a baseline comparison. Fewer days leave probation pending when the comparison is enforced. Too few days alone do not block paper.',
     usedBy: ['forven.baseline_hurdle'],
     advanced: true,
     order: 5,
   },
   {
     id: 'pipeline.robustness_thresholds.wfa_fold_pass_rate_min',
-    label: 'Share of folds that must profit',
+    label: 'Share of folds with positive out-of-sample Sharpe',
     unit: '%',
     default: 33,
     type: 'number',
@@ -2248,7 +2249,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     backendSection: 'pipeline',
     backendPath: 'robustness_thresholds.wfa_fold_pass_rate_min',
     description:
-      'Fraction of walk-forward folds that must be OOS-positive to pass the gauntlet->paper gate. Clamped by the editable safety_floors.wfa_fold_pass_rate_min floor (default 20%) in the Safety floors panel; fires whenever walk-forward ran, regardless of the required-tests list.',
+      'Minimum percentage of usable walk-forward periods with a Sharpe ratio above zero on later data. The higher of this value and the safety floor applies. Required for probation and strict paper. Advisory by default for research paper.',
     usedBy: ['forven.policy'],
     order: 2,
   },
@@ -2478,7 +2479,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
   },
   {
     id: 'pipeline.paper_trading.live_strict_robustness_enabled',
-    label: 'Re-run the full robustness checks',
+    label: 'Legacy live robustness checks',
     default: true,
     type: 'toggle',
     area: 'lab',
@@ -2486,7 +2487,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     backendSection: 'pipeline',
     backendPath: 'paper_trading.live_strict_robustness_enabled',
     description:
-      'ON by default ("strict live"): enforce the full robustness battery (walk-forward degradation / absolute OOS Sharpe / OOS trades, Monte-Carlo percentile, cost-stress survival, regime consistency) at the paper->live capital gate. These are demoted to advisory at the gauntlet->paper gate ("achievable paper").',
+      'This switch belongs to the retired direct paper-to-live route. It cannot turn off the required walk-forward pass for probation. See Probation for the current requirements.',
     usedBy: ['forven.policy'],
     order: 7,
   },
@@ -2734,14 +2735,14 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
   },
   {
     id: 'pipeline.safety_floors.wfa_fold_pass_rate_min',
-    label: 'Floor: share of folds that profit',
+    label: 'Floor for folds with positive out-of-sample Sharpe',
     default: 0.2,
     type: 'number',
     area: 'lab',
     subsection: 'lab-pipeline-safety-floors',
     backendSection: 'pipeline',
     backendPath: 'safety_floors.wfa_fold_pass_rate_min',
-    description: 'Absolute walk-forward fold pass-rate floor (fraction 0-1) clamped onto the gauntlet->paper gate. 0.20 = 20% of folds OOS-positive.',
+    description: 'Minimum fraction of usable periods with positive out-of-sample Sharpe when the walk-forward rate is enforced, including probation. Enter 0.20 for 20%.',
     usedBy: ['forven.policy'],
     order: 4,
   },
@@ -2756,7 +2757,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     backendSection: 'pipeline',
     backendPath: 'safety_floors.wfa_min_folds',
     description:
-      'Absolute minimum judgeable walk-forward folds behind a gauntlet->paper promotion. wfa_min_folds was the only gauntlet threshold with no floor, so setting the gauntlet knob to 1 let a SINGLE lucky OOS window carry a promotion — the fold pass-RATE floor cannot help when there is only one fold to average (1/1 = 100%). Two is the minimum at which "consistent out of sample" means anything. Set 0 to remove the rail.',
+      'Lower bound on the number of usable walk-forward periods required before paper and probation. Raising this requires evidence from more periods.',
     usedBy: ['forven.policy'],
     order: 5,
   },

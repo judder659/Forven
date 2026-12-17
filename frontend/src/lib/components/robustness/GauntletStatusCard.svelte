@@ -306,8 +306,8 @@
 	function rescueTitle(key: GauntletTestKey, entry: GauntletTestEntry): string {
 		const raw = (entry.verdict_raw ?? 'FAIL').toUpperCase();
 		const r = entry.fold_pass_rate;
-		const folds = typeof r === 'number' && isFinite(r) ? ` (${Math.round(r * 100)}% of folds profitable)` : '';
-		return `${TEST_LABELS[key]}: fold-rescued — the overall walk-forward verdict was ${raw}, but the fold pass rate cleared the floor${folds}, so the strategy proceeds to the paper gate, which re-checks the fold floor. Not the same as passing WFA outright.`;
+		const folds = typeof r === 'number' && r >= 0 && r <= 1 ? ` (${Math.round(r * 100)}% of periods had positive out-of-sample Sharpe)` : '';
+		return `${TEST_LABELS[key]} returned ${raw}. The fold pass rate cleared the threshold for paper review${folds}. Probation still requires a full walk-forward pass.`;
 	}
 
 	function isCompleted(entry: GauntletTestEntry | null | undefined): boolean {
@@ -396,20 +396,21 @@
 			{/if}
 			<div class="flex flex-col gap-0.5 text-[11px]">
 				<div class="text-sc-ink2">
-					<span class="text-sc-ink font-medium">{displayTestsPassed}</span> / {status.tests_total} passed
+					<span class="text-sc-ink font-medium">{displayTestsPassed}</span> / {status.tests_total} passed in Gauntlet
 					<span class="text-sc-ink3">·</span>
 					<span class="text-sc-ink font-medium">{displayTestsCompleted}</span> / {status.tests_total} completed
 				</div>
 				{#if status.required_tests.length}
 					<div class="text-[10px] text-sc-ink3">
-						Required:
+						Gauntlet requirements
 						{#each status.required_tests as rt, i}
 							{@const reqMissing = displayMissingRequired.includes(rt)}
+							{@const paperOnly = !reqMissing && displayTests[rt]?.rescued_by_fold_pass_rate}
 							<span
-								class={reqMissing ? 'text-red-400' : 'text-emerald-400'}
-								aria-label={`${TEST_LABELS[rt] ?? rt} ${reqMissing ? 'pending' : 'passed'}`}
+								class={reqMissing ? 'text-red-400' : paperOnly ? 'text-yellow-400' : 'text-emerald-400'}
+								aria-label={`${TEST_LABELS[rt] ?? rt} ${reqMissing ? 'pending' : paperOnly ? 'paper review only' : 'passed'}`}
 							>
-								<span aria-hidden="true">{reqMissing ? '✗' : '✓'}</span>
+								<span aria-hidden="true">{reqMissing ? '✗' : paperOnly ? '*' : '✓'}</span>
 								{TEST_LABELS[rt] ?? rt}{i < status.required_tests.length - 1 ? ',' : ''}
 							</span>
 							{' '}
@@ -456,6 +457,12 @@
 				</button>
 			{/each}
 		</div>
+
+		{#if displayTests.walk_forward?.rescued_by_fold_pass_rate && isPassed(displayTests.walk_forward)}
+			<p class="text-[11px] text-yellow-400" data-testid="gauntlet-paper-only">
+				PASS* · {rescueTitle('walk_forward', displayTests.walk_forward)}
+			</p>
+		{/if}
 
 		{#if staleTests.length > 0}
 			<div data-testid="gauntlet-stale-warning" class="border border-yellow-900 bg-yellow-500/5 px-2.5 py-2 text-[11px] text-yellow-400">

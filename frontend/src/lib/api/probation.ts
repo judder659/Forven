@@ -2,6 +2,7 @@
 // trades confirm the backtest (forven/probation.py). Every automatic move has a
 // manual twin here.
 import { ApiError, fetchApi } from './core';
+import { probationPermissions } from '$lib/utils/probation';
 
 export const PROBATION_CONFIRM_PHRASE = 'PROBATION';
 export const GO_LIVE_CONFIRM_PHRASE = 'GO LIVE';
@@ -13,6 +14,8 @@ export interface ProbationCheck {
 	label: string;
 	ok: boolean | null;
 	detail: string;
+	/** Canonical test names measured against the confirmation used for admission. */
+	passed_tests?: string[];
 	/** Historical responses included this flag. All current checks are mandatory. */
 	bypassable?: boolean;
 	code?: string | null;
@@ -95,6 +98,7 @@ export interface MarketVolumeEvidence {
 }
 
 export interface ProbationEntryReport {
+	strategy_id?: string;
 	coin_volume?: MarketVolumeEvidence | null;
 	home_coin?: string;
 	paper_return_pct?: number | null;
@@ -229,8 +233,24 @@ export const reviewProbationCosts = (id: string, evidenceVersion: string) =>
 		timeoutMs: 120_000,
 	});
 
-export const startProbation = (id: string, body: { confirm: string; reason?: string }) =>
-	post<ProbationStatus>(strategyPath(id, 'start'), { confirm: body.confirm, reason: body.reason });
+/** Single starts use the displayed review. Bulk starts read each strategy before its own request.
+ * The server independently repeats the gate before moving any real funds. */
+export function startProbation(
+	id: string, body: { confirm: string; reason?: string }, reviewed?: ProbationStatus,
+): Promise<ProbationStatus> {
+	const path = strategyPath(id, 'start');
+	const submit = (status: ProbationStatus) => {
+		if (status?.strategy_id !== id || (status.record && status.record.strategy_id !== id)) {
+			throw new Error('The reply did not match this strategy. Refresh its checks.');
+		}
+		const { start, entry } = probationPermissions(status);
+		if (!start) {
+			throw new Error(status.entry_block || entry.warning || entry.failing[0]?.detail || 'Refresh probation checks before entry.');
+		}
+		return post<ProbationStatus>(path, { confirm: body.confirm, reason: body.reason });
+	};
+	return reviewed ? submit(reviewed) : getProbationStatus(id).then(submit);
+}
 
 /** null follows the ladder again; 100 graduates (needs GO LIVE). */
 export const setProbationSize = (id: string, sizePct: number | null, confirm?: string) =>

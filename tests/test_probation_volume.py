@@ -14,7 +14,7 @@ from forven.db import get_db, kv_get, kv_set
 from forven.exchange import liquidity
 from forven.pipeline_explain import explain_pipeline
 from tests.test_live_volume_availability import market as market
-from tests.test_probation import _strategy, _trade, admission_env as admission_env, env as env
+from tests.test_probation import _automation, _strategy, _trade, admission_env as admission_env, env as env
 
 
 def _eligible_paper(sid: str = "S1") -> None:
@@ -45,6 +45,7 @@ def test_offline_gate_is_pending_for_operator_watchdog_fleet_and_agent(
     [pending] = report["failing"]
     assert pending["ok"] is None and pending["key"] == "coin_volume"
     assert pending["code"] == "market_volume_unavailable" and pending["bypassable"] is False
+    _automation(auto_entry=True)
     for actor in ("api", "probation"):
         with pytest.raises(probation.ProbationError, match="volume"):
             probation.start("S1", actor=actor, confirm="PROBATION", bypass=True)
@@ -144,6 +145,7 @@ def test_old_snapshots_expire_and_market_recovers_without_waiting_for_the_watchd
 def test_market_rules_are_checked_again_in_the_admission_transaction(
     admission_env: dict, monkeypatch: pytest.MonkeyPatch, key: str, value: object,
 ) -> None:
+    _automation(auto_entry=True)
     monkeypatch.setattr(brain, "verify_backtest_exists_for_stage_transition", lambda *a: (True, "ok"))
     monkeypatch.setattr("forven.strategies.registry.runtime_unloadable_reason", lambda *a: None)
     _eligible_paper()

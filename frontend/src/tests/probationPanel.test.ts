@@ -8,6 +8,10 @@ const request = vi.hoisted(() => vi.fn());
 vi.mock('$lib/api/core', async (original) => ({ ...(await original<typeof import('$lib/api/core')>()), fetchApi: request }));
 
 const clear = { key: 'live_result', label: 'Live result', ok: true, detail: 'Measured' };
+const robust = {
+	key: 'robustness', label: 'Robustness tests', ok: true, detail: 'Walk-forward passed',
+	passed_tests: ['cost_stress', 'param_jitter', 'monte_carlo', 'walk_forward'],
+};
 const rejected = { key: 'deflated_sharpe', label: 'Deflated Sharpe', ok: false, detail: 'Below the required confidence', bypassable: true };
 const report = { eligible: true, checks: [clear], failing: [] };
 const base = {
@@ -16,7 +20,7 @@ const base = {
 };
 const paper = {
 	...base, stage: 'paper', in_probation: false,
-	entry: { ...report, need_trades: 4, confirmation: { matched: 4 }, notes: [] },
+	entry: { ...report, strategy_id: 'S1', checks: [clear, robust], need_trades: 4, confirmation: { matched: 4 }, notes: [] },
 };
 const active = {
 	...base, stage: 'live_graduated', in_probation: true, max_size_pct: 45, ladder_size_pct: 45,
@@ -80,6 +84,44 @@ describe('Probation safety and status', () => {
 		const screen = renderPanel({ ...paper, entry: { ...paper.entry, eligible: false, checks: [rejected], failing: [rejected] } });
 		expect((await screen.findByTestId('probation-entry')).textContent).toContain(rejected.detail);
 		expect(screen.container.textContent).not.toMatch(/override/i);
+	});
+
+	it.each([
+		[clear],
+		[{ ...robust, passed_tests: undefined }],
+		[{ ...robust, passed_tests: 'walk_forward' }],
+		[{ ...robust, passed_tests: ['cost_stress', 'param_jitter', 'monte_carlo'] }],
+		[{ ...robust, key: 'other' }],
+		[robust, { ...robust, passed_tests: [] }],
+	].map(checks => ({ checks })))('refuses a legacy ready label or ambiguous clearance and preserves diagnostics %#', async ({ checks }) => {
+		const screen = renderPanel({ ...paper, entry: { ...paper.entry, checks } });
+		const button = await screen.findByTestId('probation-start') as HTMLButtonElement;
+		expect(button.disabled).toBe(true);
+		expect(button.title).toContain('walk-forward pass');
+		expect(screen.container.textContent).toContain('Check the backend version');
+		expect(screen.container.textContent).not.toContain('READY');
+		await fireEvent.click(screen.getByRole('button', { name: 'Show checks' }));
+		expect(screen.container.textContent).toContain(checks[0].detail);
+		expect(screen.container.textContent).toContain('Check the backend version');
+		expect(request).toHaveBeenCalledOnce();
+		request.mockResolvedValueOnce(paper);
+		await fireEvent.click(screen.getByRole('button', { name: 'Refresh checks' }));
+		await waitFor(() => expect((screen.getByTestId('probation-start') as HTMLButtonElement).disabled).toBe(false));
+		expect(request.mock.calls.map(([path]) => path)).toEqual(Array(2).fill('/probation/strategies/S1'));
+	});
+
+	it.each([
+		{ ...paper, strategy_id: 'S2' },
+		{ ...paper, entry: { ...paper.entry, strategy_id: 'S2' } },
+		{ ...paper, entry: { ...paper.entry, checks: [clear] } },
+		{ ...paper, entry: { ...paper.entry, checks: [robust, rejected] } },
+		{ ...paper, entry: { ...paper.entry, checks: [robust, { ...rejected, ok: null }] } },
+		{ ...paper, entry_block: 'Paused' },
+		active,
+	])('checks each batch entry before posting and skips a blocked strategy %#', async (status) => {
+		request.mockResolvedValueOnce(status);
+		await expect(startProbation('S1', { confirm: 'PROBATION' })).rejects.toThrow();
+		expect(request).toHaveBeenCalledExactlyOnceWith('/probation/strategies/S1');
 	});
 
 	it.each([undefined, { eligible: false, checks: [rejected], failing: [rejected] }])('requires graduation checks while keeping risk reductions available %#', async graduation => {
@@ -181,9 +223,13 @@ describe('Probation safety and status', () => {
 
 	it('never forwards unreviewed bypass fields in direct wrapper calls', async () => {
 		const legacy = { confirm: 'PROBATION', bypass: true };
+		request.mockResolvedValueOnce(paper);
 		await startProbation('S1', legacy);
 		await graduateProbation('S1', { ...legacy, confirm: 'GO LIVE' });
-		expect(request.mock.calls.map(([, options]) => JSON.parse(options.body))).toEqual([
+		expect(request.mock.calls.map(([path]) => path)).toEqual([
+			'/probation/strategies/S1', '/probation/strategies/S1/start', '/probation/strategies/S1/graduate',
+		]);
+		expect(request.mock.calls.slice(1).map(([, options]) => JSON.parse(options.body))).toEqual([
 			{ confirm: 'PROBATION' }, { confirm: 'GO LIVE' }
 		]);
 	});

@@ -16,6 +16,10 @@ from tests.test_probation import admission_env as admission_env
 _real_robustness_verdicts = probation.robustness_verdicts
 
 
+def _walk_forward() -> dict:
+    return {**passing_payloads()["walk_forward"], "baseline_hurdle": {"n_days": 90, "alpha_pct": 2.0}}
+
+
 def _strategy() -> None:
     _paper_strategy()
     with get_db() as conn:
@@ -127,6 +131,8 @@ def test_unverified_robustness_never_submits_a_held_back_test(
     scores = passing_payloads()
     for kind in ("param_jitter", "monte_carlo"):
         _put(kind, scores[kind], kind=kind)
+    _put("wf", _walk_forward(), kind="walk_forward",
+         config={"request": {"start_date": "2024-01-01", "end_date": "2024-07-01"}})
     job = {"source": "user", "params_hash": params_fingerprint({})}
     if change == "other_baseline":
         job["baseline_result_id"] = "other"
@@ -180,7 +186,7 @@ def test_probation_uses_accepted_step_links_across_workflow_generations(forven_d
     _strategy()
     wid = create_or_get_workflow(strategy_id="S1")["id"]
     for kind in ("walk_forward", "cost_stress"):
-        _put(kind, passing_payloads()[kind], kind=kind)
+        _put(kind, _walk_forward() if kind == "walk_forward" else passing_payloads()[kind], kind=kind)
     with get_db() as conn:
         conn.execute("UPDATE backtest_results SET config_json='{}' WHERE result_type!='backtest'")
         conn.execute("UPDATE gauntlet_steps SET status='passed',result_id='validated' "
@@ -221,7 +227,7 @@ def test_tightening_a_measured_requirement_rechecks_existing_pass_before_probati
     assert rejected.get("detail")
 
 
-@pytest.mark.parametrize("change", ["none", "changed", "discarded", "newer_fail"])
+@pytest.mark.parametrize("change", ["none", "changed", "discarded", "newer_fail", "walk_forward", "fold_floor"])
 def test_commit_rechecks_required_robustness_evidence(
     admission_env: object, monkeypatch: pytest.MonkeyPatch, change: str,
 ) -> None:
@@ -233,6 +239,9 @@ def test_commit_rechecks_required_robustness_evidence(
         _trade("S1", tid=f"match-{i}")
     for kind in ("cost_stress", "param_jitter", "monte_carlo"):
         _put(kind, passing_payloads()[kind], kind=kind)
+    _put("wf", _walk_forward(), kind="walk_forward",
+         config={"request": {"start_date": "2024-01-01", "end_date": "2024-07-01"}})
+    probation.set_automation({"auto_entry": True}, actor="test", confirm="PROBATION")
     report = probation.entry_check("S1")
     assert report["eligible"], report["failing"]
     context = {"version": report["version"], "size": probation.knobs()["start_size_pct"], "bypassed": []}
@@ -243,6 +252,14 @@ def test_commit_rechecks_required_robustness_evidence(
         if change == "discarded":
             conn.execute("INSERT INTO backtest_result_trash (result_id, deleted_at) "
                          "VALUES ('cost_stress', datetime('now'))")
+        if change in {"walk_forward", "fold_floor"}:
+            changed = _walk_forward()
+            if change == "walk_forward":
+                changed["verdict"] = "FAIL"
+            else:
+                for period in changed["splits"][:4]:
+                    period["oos_sharpe"] = -0.1
+            conn.execute("UPDATE backtest_results SET metrics_json=? WHERE result_id='wf'", (json.dumps(changed),))
     if change == "newer_fail":
         _put("negative", {**passing_payloads()["cost_stress"], "verdict": "FAIL", "degradation_pct": 98}, ms=800)
     result = brain.transition_stage("S1", "live_graduated", actor="probation", probation_entry=True,
@@ -268,6 +285,7 @@ def test_stale_approval_and_ready_cache_expire_after_threshold_edits(
     _strategy()
     for i in range(5):
         _trade("S1", tid=f"proof-{i}")
+    probation.set_automation({"auto_entry": True}, actor="test", confirm="PROBATION")
     report = probation.entry_check("S1")
     assert report["eligible"], report["failing"]
     payload = probation._ready_payload([report], probation.knobs())
@@ -301,3 +319,119 @@ def test_no_holdout_is_spent_on_an_incomplete_manual_probation_review(
     ready = probation.entry_check("S1", cfg, submit_holdout=True)
     assert ready["eligible"] and ready["holdout_submitted"]
     assert submitted == [False, True]
+
+
+@pytest.mark.parametrize(("change", "expected"), [
+    ({"overlap_bars": 19}, "source_reconciliation_pending"),
+    ({"overlap_bars": -1}, "source_reconciliation_pending"),
+    ({"max_divergence_pct": float("nan")}, "source_reconciliation_pending"),
+    ({"max_divergence_pct": True}, "source_reconciliation_pending"),
+    ({"max_divergence_pct": -1}, "source_reconciliation_pending"),
+    ({"checked_at": "2999-01-01T00:00:00Z"}, "source_reconciliation_pending"),
+    ({"checked_at": "2020-01-01T00:00:00Z"}, "source_reconciliation_pending"),
+    ({"status": "same_venue"}, "source_reconciliation_pending"),
+    ({"timeframe": "1h"}, "source_reconciliation_pending"),
+    ({"symbol": "ETH/USDT"}, "source_reconciliation_pending"),
+    ({"live_venue": "other"}, "source_reconciliation_pending"),
+    ({"max_divergence_pct": 2.01}, "source_divergence_reject"),
+    ({"max_divergence_pct": 2.0, "overlap_bars": 20}, None),
+    ({"status": "same_venue", "backtest_source": "hyperliquid", "overlap_bars": 0}, None),
+])
+def test_capital_checks_use_current_cached_market_evidence_before_the_held_back_test(
+    admission_env: object, monkeypatch: pytest.MonkeyPatch, change: dict, expected: str | None,
+) -> None:
+    from forven import pipeline_explain
+    from forven.db import kv_get, kv_set
+    from forven.source_reconciliation import divergence_key
+
+    monkeypatch.setattr("forven.source_reconciliation.reconcile_one", lambda *a, **kw: pytest.fail("must be cache-only"))
+    submitted = []
+    monkeypatch.setattr(policy, "holdout_gate_reason",
+                        lambda sid, submit, stage: (submitted.append(submit), None)[1])
+    _strategy()
+    for i in range(5):
+        _trade("S1", tid=f"match-{i}")
+    key = divergence_key("BTC", "4h")
+    kv_set(key, {**kv_get(key), **change})
+    kv_set("forven:settings", {"data_engine_settings": {"source_reconciliation": {"enabled": True}}})
+    cfg = probation.config()
+    cfg["paper_door"]["mode"] = "research"
+    report = probation.entry_check("S1", cfg, submit_holdout=True)
+    check = next(c for c in report["checks"] if c["key"] == "source_reconciliation")
+    assert report["eligible"] is (expected is None)
+    assert submitted == [expected is None]
+    if expected:
+        assert report["version"] is None and check["code"] == expected
+        kind = "evidence" if expected == "source_reconciliation_pending" else "merit"
+        assert pipeline_explain.classify_probation_check(check)[:2] == (kind, expected)
+        assert check["ok"] is (None if kind == "evidence" else False)
+    else:
+        assert report["version"] and check["ok"] is True
+
+
+@pytest.mark.parametrize(("source", "allows_unknown"), [
+    ({}, False), ({"enabled": False}, True), ({"enabled": True, "block_when_missing": False}, True),
+    ({"enabled": None}, False), ({"enabled": True, "block_when_missing": 0}, False),
+    ({"min_overlap_bars": 0}, False), ({"max_divergence_pct": float("nan")}, False),
+])
+def test_fresh_defaults_and_explicit_source_controls(
+    admission_env: object, source: dict, allows_unknown: bool,
+) -> None:
+    from forven.db import kv_delete, kv_set
+    from forven.source_reconciliation import divergence_key
+
+    _strategy()
+    kv_delete(divergence_key("BTC", "4h"))
+    kv_set("forven:settings", {"data_engine_settings": {"source_reconciliation": source}} if source else {})
+    checks = probation._capital_data_checks("S1", {})
+    assert all(c["ok"] is True for c in checks) is allows_unknown
+
+
+@pytest.mark.parametrize("section", ["whole", "out_of_sample"])
+@pytest.mark.parametrize("field", ["funding_complete", "funding_applied"])
+def test_funding_on_the_full_window_cannot_replace_funding_on_scored_trades(
+    admission_env: object, section: str, field: str,
+) -> None:
+    _strategy()
+    contract = {"result_id": "validated", "include_funding": True}
+    complete = {"total_trades": 30, "funding_complete": True, "funding_applied": True}
+    metrics = {**complete, "out_of_sample": dict(complete)}
+
+    def update() -> dict:
+        with get_db() as conn:
+            conn.execute("UPDATE backtest_results SET metrics_json=? WHERE result_id='validated'", (json.dumps(metrics),))
+        return next(c for c in probation._capital_data_checks("S1", contract) if c["key"] == "funding")
+
+    assert update()["ok"] is True
+    target = metrics if section == "whole" else metrics[section]
+    target.pop(field)
+    block = update()
+    assert block["ok"] is None and block["code"] == "funding_incomplete"
+    target[field] = False
+    assert update()["ok"] is None
+
+
+@pytest.mark.parametrize("change", ["venue", "settings"])
+def test_final_writer_rechecks_the_venue_and_its_settings(
+    admission_env: object, monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    from forven.db import kv_set
+    from tests.gauntlet_artifact_fixtures import seed_venue_comparison
+
+    monkeypatch.setattr(brain, "verify_backtest_exists_for_stage_transition", lambda *a: (True, "ok"))
+    monkeypatch.setattr("forven.strategies.registry.runtime_unloadable_reason", lambda *a: None)
+    _strategy()
+    for i in range(5):
+        _trade("S1", tid=f"match-{i}")
+    probation.set_automation({"auto_entry": True}, actor="test", confirm="PROBATION")
+    report = probation.entry_check("S1")
+    assert report["eligible"], report["failing"]
+    context = {"version": report["version"], "size": probation.knobs()["start_size_pct"], "bypassed": []}
+    if change == "venue":
+        seed_venue_comparison("BTC", "4h", max_divergence_pct=2.01)
+    else:
+        kv_set("forven:settings", {"data_engine_settings": {"source_reconciliation": {"max_divergence_pct": 1.5}}})
+    result = brain.transition_stage("S1", "live_graduated", actor="probation", probation_entry=True,
+                                    probation_context=context)
+    assert "evidence changed" in result["blocked_reason"].lower()
+    assert probation.get_record("S1") is None

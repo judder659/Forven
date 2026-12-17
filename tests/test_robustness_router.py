@@ -529,7 +529,7 @@ def test_cost_stress_reruns_disable_strategy_state_sync(forven_db, monkeypatch):
 
 
 def test_recalculate_robustness_score_reconciles_gauntlet_to_paper(forven_db):
-    from tests.gauntlet_artifact_fixtures import bind_validation_steps
+    from tests.gauntlet_artifact_fixtures import bind_validation_steps, bound_walk_forward
 
     strategy_id = _create_strategy()
     measured = {
@@ -598,21 +598,19 @@ def test_recalculate_robustness_score_reconciles_gauntlet_to_paper(forven_db):
         result_id="confirmation-promotable",
         result_type="backtest",
         metrics=confirmation,
-        config={"status": "succeeded", "execution_contract": contract},
+        config={"status": "succeeded", "execution_contract": contract, "whole_window": True},
     )
-    _insert_result(
-        strategy_id,
-        result_id="wfa-promotable",
-        result_type="walk_forward",
-        metrics={
+    metrics, job = bound_walk_forward(
+        {
             "verdict": "PASS",
             "splits": [
                 {"out_of_sample": {"sharpe": 0.8}},
                 {"out_of_sample": {"sharpe": 0.9}},
             ],
         },
-        config={"status": "succeeded"},
+        contract=contract, baseline_result_id="confirmation-promotable", start="2024-01-01", end="2024-12-31",
     )
+    _insert_result(strategy_id, result_id="wfa-promotable", result_type="walk_forward", metrics=metrics, config=job)
     _insert_result(
         strategy_id,
         result_id="jitter-promotable",

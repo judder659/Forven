@@ -13,6 +13,8 @@ export function readByPath(obj: unknown, path: string): unknown {
 export function entryValue(settings: unknown, entry: SettingsEntry): unknown {
   if (entry.type === 'secret') return '';
   const v = readByPath(settings, entry.backendPath);
+  // An offline default cannot confirm that an older backend enforces a rule.
+  if (entry.type === 'requirement') return v;
   return v === undefined ? entry.default : v;
 }
 
@@ -65,7 +67,7 @@ function same(a: unknown, b: unknown): boolean {
  * owned by a custom block never count: their value is not shown as a field.
  */
 export function differsFromDefault(entry: SettingsEntry, value: unknown): boolean {
-  if (entry.type === 'secret' || entry.hidden) return false;
+  if (entry.type === 'secret' || entry.type === 'requirement' || entry.hidden) return false;
   if (value === undefined || value === null || value === '') {
     return !(entry.default === undefined || entry.default === null || entry.default === '');
   }
