@@ -222,6 +222,8 @@ def gate_message(state: Mapping[str, Any], *, stage: str = "paper") -> tuple[str
             "Check the original record or restore its backup. Do not repeat the test for these parameters.",
             "holdout_review",
         )
+    if kind == "read_only":
+        return "Held-back test pending. This supervised paper session keeps the test period sealed.", "holdout_pending"
     if kind == "budget_exhausted":
         return (
             f"Held-back test budget for the '{state.get('family')}' family is spent "

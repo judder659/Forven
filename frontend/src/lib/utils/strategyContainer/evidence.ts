@@ -187,6 +187,7 @@ export function readHeldBack(summary: HoldoutSummary | null | undefined): HeldBa
 		pass: ['Pass', 'Passed on the sealed data.'],
 		fail: ['Fail', 'The strategy failed on the sealed data.'],
 		review: ['Review needed', 'Keep this sample sealed. An operator must verify the original result and parameters.'],
+		read_only: ['Sealed', 'This supervised paper session cannot run a new held-back test.'],
 		budget_exhausted: ['Quota reached', 'Wait for the next held-back testing allowance for this strategy family.'],
 		errored: ['Check failed', 'Review the failed test in Diagnostics.'],
 		exempt: ['Exempt', 'The held-back requirement does not apply to this strategy.'],

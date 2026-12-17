@@ -9,7 +9,7 @@ from typing import Any
 from fastapi import HTTPException
 
 from forven import __version__, api_core as core
-from forven.config import get_execution_mode
+from forven.config import get_execution_mode, supervised_paper
 from forven.db import _now, get_db, kv_get, kv_read_scope
 from forven.circuit_breaker import hl_account_breaker, hl_price_breaker, hl_trade_breaker
 from forven.exchange.risk import get_risk_status, is_trading_allowed
@@ -287,6 +287,7 @@ def health_check() -> dict[str, object]:
         **summary,
         # After the splat on purpose: a future key in _runtime_health_summary()
         # must never be able to shadow the real-money arming flag.
+        "supervised_paper": supervised_paper(),
         "mainnet_armed": bool(arming.get("armed")),
         "mainnet_arming": arming,
     }

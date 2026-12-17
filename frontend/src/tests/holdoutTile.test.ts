@@ -44,6 +44,19 @@ describe('HoldoutTile', () => {
 		expect(target.querySelector('[data-testid="holdout-tile"]')).toBeNull();
 	});
 
+	it('keeps the test sealed in a supervised paper session', async () => {
+		api.getHoldoutSummary.mockResolvedValue({
+			enabled: true, cutoff: '2026-01-01', paper_mode: 'enforce', holdout_stage: 'live', state: 'read_only',
+		});
+		app = mount(HoldoutTile, { target, props: { strategyId: 'S1' } });
+		await settle();
+		expect(target.textContent).toContain('SEALED');
+		expect(target.textContent).toContain('before live trading');
+		expect(target.textContent).toContain('original profile');
+		expect(target.querySelector('[data-testid="holdout-run"]')).toBeNull();
+		expect(api.submitHoldout).not.toHaveBeenCalled();
+	});
+
 	it('shows a failed one-shot verdict with its reasons', async () => {
 		api.getHoldoutSummary.mockResolvedValue({
 			enabled: true,

@@ -8,6 +8,9 @@ non-callback cycle when the Brain has gone silent with nothing pending.
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
 
 from forven.db import get_db
 from forven import runtime_worker as rw
@@ -36,6 +39,16 @@ def test_keepalive_seeds_when_brain_silent(forven_db, monkeypatch):
     monkeypatch.setattr(system_pause, "is_autonomy_paused", lambda: False)
     # No brain cycle has ever run -> stranded -> re-seed.
     assert _nonterminal_brain_count() == 0
+    assert rw.ensure_brain_keepalive() is True
+    assert _nonterminal_brain_count() == 1
+
+
+def test_supervised_paper_leaves_an_idle_brain_alone(forven_db: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(system_pause, "is_autonomy_paused", lambda: False)
+    monkeypatch.setenv("FORVEN_SUPERVISED_PAPER", "1")
+    assert rw.ensure_brain_keepalive() is False
+    assert _nonterminal_brain_count() == 0
+    monkeypatch.setenv("FORVEN_SUPERVISED_PAPER", "0")
     assert rw.ensure_brain_keepalive() is True
     assert _nonterminal_brain_count() == 1
 

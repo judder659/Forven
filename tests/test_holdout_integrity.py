@@ -34,6 +34,48 @@ def _forbid_resubmission(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(engine, "run_holdout_submit", forbidden)
 
 
+def test_supervised_paper_is_a_pending_gate_even_with_an_empty_ledger(monkeypatch: pytest.MonkeyPatch) -> None:
+    _insert_strategy("S-H")
+    assert engine.holdout_state("S-H")["state"] == "missing"
+    monkeypatch.setenv("FORVEN_SUPERVISED_PAPER", "1")
+    state = engine.ensure_holdout("S-H", source="user")
+    assert state == {"state": "read_only", "family": "donchian"}
+    summary = engine.holdout_summary("S-H")
+    assert summary["state"] == "read_only" and summary["latest"] is None
+    for stage in ("paper", "live"):
+        message, code = engine.holdout_gate_reason("S-H", submit=True, stage=stage)
+        assert code == "holdout_pending" and "sealed" in message
+        assert policy._extract_reason_code(message) == code
+        assert _is_pending_evidence_gate_reason(message)
+    assert engine.holdout_family_shots("donchian", CUTOFF) == 0
+
+
+def test_supervised_paper_refuses_direct_submission_and_analysis(monkeypatch: pytest.MonkeyPatch) -> None:
+    _insert_strategy("S-H")
+    monkeypatch.setenv("FORVEN_SUPERVISED_PAPER", "1")
+    for run in (engine.run_holdout_submit, engine._run_holdout_analysis):
+        with pytest.raises(HTTPException) as refused:
+            run("S-H")
+        assert refused.value.status_code == 409
+        assert "supervised paper" in refused.value.detail
+    assert engine.holdout_rows("S-H") == []
+    assert engine.holdout_family_shots("donchian", CUTOFF) == 0
+
+
+@pytest.mark.parametrize("verdict", ["PASS", "FAIL"])
+def test_supervised_paper_preserves_prior_decisions_and_family_usage(
+    verdict: str, monkeypatch: pytest.MonkeyPatch, holdout_on: dict,
+) -> None:
+    _insert_holdout("S-H", status="succeeded", verdict=verdict, rid="held")
+    _insert_strategy("S-SIB")
+    holdout_on["max_family_shots"] = 1
+    monkeypatch.setenv("FORVEN_SUPERVISED_PAPER", "1")
+    assert engine.ensure_holdout("S-H")["state"] == verdict.lower()
+    assert engine.holdout_summary("S-H")["latest"]["result"]["verdict"] == verdict
+    assert engine.ensure_holdout("S-SIB")["state"] == "budget_exhausted"
+    assert engine.holdout_family_shots("donchian", CUTOFF) == 1
+
+
 @pytest.mark.parametrize("reason", [
     "soft_delete", "trash", "old_engine", "source", "data", "symbol", "timeframe", "ambiguous", "missing",
     "bad_json", "missing_config", "inconsistent", "contradicted", "empty_measurement", "invalid_measurement",
