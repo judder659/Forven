@@ -215,6 +215,47 @@ def test_verified_forward_does_not_discard_actual_losses_or_spend_older_trades(a
     assert policy.live_forward_pnls("S1", None) == record.observed
 
 
+def test_removing_a_coin_does_not_turn_a_fractional_loss_into_a_full_drawdown(accepted: str) -> None:
+    day = (datetime.fromisoformat(accepted) + timedelta(days=3)).replace(hour=0, minute=10, second=0, microsecond=0)
+    with get_db() as conn:
+        conn.execute("DELETE FROM trades WHERE id NOT IN ('t0','t1')")
+        for tid, asset, stamp in (("t0", "BTC", day.isoformat()),
+                                  ("t1", "ETH", (day - timedelta(hours=1)).replace(tzinfo=None).isoformat() + "-01:00")):
+            conn.execute(
+                """UPDATE trades SET asset=?, opened_at=?, closed_at=?, net_pnl_pct=-0.10,
+                   signal_data=json_set(signal_data,'$.container_coins',json_array('BTC','ETH'),
+                                        '$.container_weight',0.5) WHERE id=?""",
+                (asset, stamp, stamp, tid),
+            )
+    assert not policy.strategy_container_coins("S1")
+    record = policy.paper_forward_record("S1", accepted)
+    assert record.observed == pytest.approx([-0.10])
+    assert record.matched == pytest.approx([-0.05])
+    assert record.gate_metrics()["max_drawdown_pct"] == pytest.approx(0.10)
+    assert policy.live_forward_pnls("S1", None) == pytest.approx([-0.10])
+    assert not evolution.paper_retire_sweep(dry_run=True)
+
+
+@pytest.mark.parametrize("allocation", [
+    {"container_coins": ["BTC", "ETH"]},
+    {"container_coins": ["BTC", "ETH"], "container_weight": 1.0},
+    {"container_coins": ["BTC", "btc"], "container_weight": 0.5},
+    {"container_coins": ["ETH", "SOL"], "container_weight": 0.5},
+    {"container_weight": False}, {"container_weight": "nan"}, {"container_weight": -0.1},
+])
+def test_bad_allocation_cannot_prove_a_win_or_loss(accepted: str, allocation: dict) -> None:
+    with get_db() as conn:
+        conn.execute("UPDATE trades SET signal_data=json_patch(signal_data,?),net_pnl_pct=-0.45 WHERE id='t0'",
+                     (json.dumps(allocation),))
+    record = policy.paper_forward_record("S1", accepted)
+    assert record.error and record.unresolved_trades and not record.matched
+    assert not record.retirement_exposure_current("S1", accepted)
+    assert not policy.live_forward_pnls("S1", None)
+    assert not evolution.paper_retire_sweep(dry_run=True)
+    entry = probation.entry_check("S1")
+    assert entry["unresolved_trades"] == 1 and entry["paper_return_pct"] is None
+
+
 def test_multi_coin_forward_pools_verified_legs_per_utc_day(accepted: str, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(policy, "strategy_container_coins", lambda *a: ["BTC", "ETH"])
     day = (datetime.fromisoformat(accepted) + timedelta(days=3)).replace(hour=0, minute=10, second=0, microsecond=0)

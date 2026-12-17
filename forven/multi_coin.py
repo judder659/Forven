@@ -28,6 +28,7 @@ A LEAF (no first-party imports): callers read and write the KV state.
 from __future__ import annotations
 
 import math
+from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping
 
 KV_PREFIX = "forven:multi_coin:"
@@ -131,15 +132,41 @@ def coins_from_record(record: Mapping[str, Any] | None, home: str | None) -> lis
     return coins
 
 
-def leg_weight(signal_data: Mapping[str, Any] | None) -> float:
-    """The share of strategy equity a trade was sized on (1.0 for single-coin trades)."""
+def recorded_weight(signal_data: Mapping[str, Any] | None, asset: object = None) -> float | None:
+    """Use the allocation at entry, independent of later coin-list edits.
+
+    Untagged single-coin trades used all the equity. Older fractional receipts
+    may contain just the weight. If a basket was recorded, the scanner split
+    it equally and both fields must agree.
+    """
     if not isinstance(signal_data, Mapping):
         return 1.0
+    if "container_weight" not in signal_data:
+        return None if "container_coins" in signal_data else 1.0
+    raw = signal_data["container_weight"]
+    if isinstance(raw, bool):
+        return None
     try:
-        weight = float(signal_data.get("container_weight", 1.0))
-    except (TypeError, ValueError):
-        return 1.0
-    return weight if math.isfinite(weight) and 0 < weight <= 1 else 1.0
+        weight = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not 0 < weight <= 1:
+        return None
+    if "container_coins" in signal_data:
+        coins = signal_data["container_coins"]
+        if (not isinstance(coins, list) or len(coins) < 2
+                or not all(isinstance(c, str) and c.strip() for c in coins)):
+            return None
+        unique = {c.strip().upper() for c in coins}
+        if (len(unique) != len(coins) or (asset is not None and str(asset).strip().upper() not in unique)
+                or not math.isclose(weight, 1.0 / len(coins), rel_tol=1e-9)):
+            return None
+    return weight
+
+
+def leg_weight(signal_data: Mapping[str, Any] | None) -> float:
+    """Legacy display fallback. Evidence decisions use recorded_weight directly."""
+    return recorded_weight(signal_data) or 1.0
 
 
 def pool_by_day(rows: Iterable[tuple[object, object, object]]) -> list[float]:
@@ -147,8 +174,8 @@ def pool_by_day(rows: Iterable[tuple[object, object, object]]) -> list[float]:
 
     ``pnl`` is the trade's return on the equity it was sized on and ``weight`` that
     equity's share of the strategy (``leg_weight``), so a day's return on the whole
-    strategy is the weighted sum of its trades. ``closed_at`` is an ISO timestamp;
-    its first 10 characters name the day.
+    strategy is the weighted sum of its trades. Convert offset timestamps to
+    UTC before assigning the day. Native SQLite timestamps are already UTC.
     """
     days: dict[str, float] = {}
     for closed_at, pnl, weight in rows:
@@ -158,7 +185,11 @@ def pool_by_day(rows: Iterable[tuple[object, object, object]]) -> list[float]:
             continue
         if not math.isfinite(value):
             continue
-        day = str(closed_at or "")[:10]
+        try:
+            stamp = datetime.fromisoformat(str(closed_at).replace("Z", "+00:00"))
+            day = (stamp.astimezone(timezone.utc) if stamp.tzinfo else stamp).date().isoformat()
+        except (ValueError, OverflowError):
+            continue
         days[day] = days.get(day, 0.0) + value
     return [days[day] for day in sorted(days)]
 

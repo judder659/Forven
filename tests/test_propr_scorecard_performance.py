@@ -156,17 +156,18 @@ def test_failure_has_a_cooldown_then_allows_an_explicit_retry(
     assert sc.get_scorecard(force=True) == {"ok": True}
 
 
-@pytest.mark.parametrize("container", [False, True])
+@pytest.mark.parametrize(("container", "weighted"), [(False, False), (True, True), (False, True)])
 @pytest.mark.parametrize("since", [None, "2026-08-03T00:00:00Z"])
 def test_indexed_forward_lookup_matches_ledger_for_aliases_and_utc_ties(
-    forven_db: Path, monkeypatch: pytest.MonkeyPatch, container: bool, since: str | None,
+    forven_db: Path, monkeypatch: pytest.MonkeyPatch, container: bool, weighted: bool, since: str | None,
 ) -> None:
     monkeypatch.setattr(policy, "strategy_container_coins", lambda _: ["ETH", "BTC"] if container else None)
+    leg = {"container_weight": 0.5} if weighted else {}
     with db.get_db() as conn:
         for idx, (canonical, stage, stamp, metadata) in enumerate([
             (None, "paper", "2026-08-02T23:59:59Z", {}),
-            (None, "paper", "2026-08-03T00:00:00Z", {"container_weight": 0.5}),
-            ("S1", "paper_challenger", "2026-08-03T00:00:00Z", {"container_weight": 0.5}),
+            (None, "paper", "2026-08-03T00:00:00Z", leg),
+            ("S1", "paper_challenger", "2026-08-03T00:00:00Z", leg),
             ("", "paper", "2026-08-03T00:00:00Z", {}),
             ("S2", "paper", "2026-08-03T00:00:00Z", {}),
             ("S1", "live", "2026-08-03T00:00:00Z", {}),
@@ -192,7 +193,8 @@ def test_indexed_forward_lookup_matches_ledger_for_aliases_and_utc_ties(
     assert result == policy._forward_pnls("S1", old)
     # The empty legacy ID, like NULL, falls back to the named strategy. A
     # different nonempty ID must still win over the legacy name.
-    expected = [0.0065, 0.01] if container else [0.002, 0.003, 0.004, 0.01]
+    # Retiring a basket cannot change the size of its earlier fills.
+    expected = [0.0065, 0.01] if weighted else [0.002, 0.003, 0.004, 0.01]
     assert result == pytest.approx(expected if since else [0.001, *expected])
 
 

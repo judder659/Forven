@@ -422,6 +422,7 @@ def _allowed_sides(contract):
 
 def _paper_sample(rows: list[Any], since: str | None, contract: dict) -> dict:
     """One matched replay sample for confirmation, cost coverage and net return."""
+    recorded_weight = _mod("forven.multi_coin").recorded_weight
     sides = _allowed_sides(contract)
     result_id = contract.get("result_id")
     # Engine 14 records both fields on each kernel close. Historical
@@ -451,6 +452,7 @@ def _paper_sample(rows: list[Any], since: str | None, contract: dict) -> dict:
         if (not opened or not closed or closed < opened or closed > now or not row["timeframe"]
                 or (sd.get("validation_timeframe") and sd["validation_timeframe"] != row["timeframe"])
                 or (require_net and (row["net_pnl_pct"] is None or sd.get("funding_complete") is not True))
+                or recorded_weight(sd, row.get("asset")) is None
                 or sd.get("close_incomplete") or sd.get("funding_complete", True) is not True or value is None
                 or not _unique_trade(row, sd, seen)):
             unresolved += 1
