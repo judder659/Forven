@@ -68,6 +68,12 @@ export interface ProbationRecord {
 }
 
 export interface ProbationLiveRecord {
+	evidence_version?: string;
+	prior_live_trades?: number;
+	probation_return_pct?: number | null;
+	probation_net_usd?: number | null;
+	cost_reviews_pending?: number;
+	cost_reviews_verified?: number;
 	live_trades: number;
 	live_return_pct: number | null;
 	live_net_usd?: number | null;
@@ -113,6 +119,7 @@ export interface ProbationSkip {
 }
 
 export interface ProbationStatus {
+	cost_review?: { verified: number; held: string[] };
 	entry_block?: string | null;
 	strategy_id: string;
 	stage: string;
@@ -213,6 +220,9 @@ function strategyPath(id: string, action = '') {
 export const getProbationOverview = () => fetchApi<ProbationOverview>('/probation');
 export const getProbationBadges = () => fetchApi<ProbationBadges>('/probation/badges');
 export const getProbationStatus = (id: string) => fetchApi<ProbationStatus>(strategyPath(id));
+
+export const reviewProbationCosts = (id: string, evidenceVersion: string) =>
+	post<ProbationStatus>(strategyPath(id, 'reconcile-costs'), { evidence_version: evidenceVersion });
 
 export const startProbation = (id: string, body: { confirm: string; reason?: string }) =>
 	post<ProbationStatus>(strategyPath(id, 'start'), { confirm: body.confirm, reason: body.reason });

@@ -424,6 +424,9 @@ def _paper_sample(rows: list[Any], since: str | None, contract: dict) -> dict:
     """One matched replay sample for confirmation, cost coverage and net return."""
     sides = _allowed_sides(contract)
     result_id = contract.get("result_id")
+    # Engine 14 records both fields on each kernel close. Historical
+    # comparisons retain the old format, but a new approval needs both.
+    require_net = type(contract.get("engine_version")) is int and contract["engine_version"] >= 14
     started = _parse_ts(since)
     now = _now()
     matched, rejected, unresolved = [], 0, 0
@@ -447,6 +450,7 @@ def _paper_sample(rows: list[Any], since: str | None, contract: dict) -> dict:
         value = _finite(row["net_pnl_pct"] if row["net_pnl_pct"] is not None else row["pnl_pct"])
         if (not opened or not closed or closed < opened or closed > now or not row["timeframe"]
                 or (sd.get("validation_timeframe") and sd["validation_timeframe"] != row["timeframe"])
+                or (require_net and (row["net_pnl_pct"] is None or sd.get("funding_complete") is not True))
                 or sd.get("close_incomplete") or sd.get("funding_complete", True) is not True or value is None
                 or not _unique_trade(row, sd, seen)):
             unresolved += 1
@@ -558,6 +562,8 @@ def _live_inputs(
         if row is None:
             raise ProbationError("Strategy no longer exists")
         trades = live_trades(strategy_id, since, conn=conn)
+        if trades:
+            _mod("forven.probation_costs").attach(conn, strategy_id, trades)
         if cfg is None:
             # Under the writer lock compare the decision against the settings
             # currently in force. Do not persist normalization or start a job.
@@ -859,6 +865,7 @@ def live_record(strategy_id: str, rec: dict | None, cfg: dict | None = None) -> 
     all_dollars: list[float] = []
     current_returns: list[float] = []
     dollars: list[float] = []
+    costs = _mod("forven.probation_costs")
     prior = 0
     seen = set()
     now = _now()
@@ -877,7 +884,10 @@ def live_record(strategy_id: str, rec: dict | None, cfg: dict | None = None) -> 
             continue
         if trade.get("net_pnl_pct") is not None and _finite(trade["net_pnl_pct"]) is None:
             continue
-        net = _finite(trade.get("measured_net", cash))
+        # Price and modeled fees remain useful for monitoring when a
+        # shared fill lacks confirmed costs. They cannot earn a size step.
+        receipt = trade.get("verified_costs")
+        net = _finite(receipt["net_usd"] if receipt else trade.get("measured_net", cash))
         entry = _finite(trade.get("fill_entry_price") or trade.get("entry_price"))
         if net is None or not entry or entry <= 0:
             continue
@@ -898,7 +908,7 @@ def live_record(strategy_id: str, rec: dict | None, cfg: dict | None = None) -> 
             binding, previous = period[2], period[0] != periods[-1][0]
         result_id, timeframe = binding.get("result_id"), binding.get("timeframe")
         if (sd.get("kernel_managed") == 1 and result_id and sd.get("validation_result_id") == result_id
-                and sd.get("funding_complete", True) is True
+                and costs.costs_known(trade, sd, binding)
                 and (not sd.get("validation_timeframe") or sd["validation_timeframe"] == timeframe)
                 and coin and str(trade["asset"]).upper() == coin
                 and str(trade["direction"]).lower() in _allowed_sides(binding)
@@ -932,6 +942,8 @@ def live_record(strategy_id: str, rec: dict | None, cfg: dict | None = None) -> 
         "evidence_version": version,
         "live_trades": qualified,
         "prior_live_trades": prior,
+        "cost_reviews_pending": sum(bool(t.get("cost_source")) and "verified_costs" not in t for t in trades),
+        "cost_reviews_verified": sum("verified_costs" in t for t in trades),
         "probation_return_pct": _finite(math.fsum(live) * 100.0) if live and not unresolved else None,
         "probation_net_usd": _finite(math.fsum(all_dollars)) if all_dollars and not unresolved else None,
         "closed_trades": len(trades),

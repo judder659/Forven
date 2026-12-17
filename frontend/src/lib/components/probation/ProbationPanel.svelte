@@ -14,6 +14,7 @@
 		graduateProbation,
 		pauseProbation,
 		probationRefusal,
+		reviewProbationCosts,
 		setProbationSize,
 		startProbation,
 		type ProbationStatus,
@@ -100,6 +101,11 @@
 		}
 	}
 
+	function reviewCosts() {
+		const version = status?.live?.evidence_version;
+		if (version) void run(() => reviewProbationCosts(strategyId, version));
+	}
+
 	const closeDialog = () => { dialog = null; actionError = null; };
 
 	$: record = status?.record ?? null;
@@ -172,6 +178,30 @@
 			<div class="text-xs text-sc-ink2">{automationSummary}</div>
 			{#if live.unresolved_trades}
 				<div class="text-xs text-amber-200" role="status">{live.unresolved_trades} of {live.closed_trades} closed trades need reconciliation. Size increases and graduation are blocked.</div>
+			{/if}
+			{#if live.cost_reviews_pending && live.evidence_version && (status.record?.state === 'active' || status.record?.state === 'paused')}
+				<div class="flex flex-wrap items-center gap-2 text-xs text-sc-ink2">
+					<button class="rounded border border-sc-line px-2 py-1 text-sc-ink disabled:opacity-50" disabled={busy} on:click={reviewCosts}>
+						Check netted costs ({live.cost_reviews_pending})
+					</button>
+					<span class="min-w-48 flex-1">Match fills, fees and funding against wallet history. Verified results can count toward automatic size increases if enabled.</span>
+				</div>
+			{/if}
+			{#if status.cost_review}
+				<div role="status" class="text-xs text-sc-ink2">
+					Verified costs for {status.cost_review.verified} {status.cost_review.verified === 1 ? 'trade' : 'trades'}.
+					{#if status.cost_review.held.length}
+						{status.cost_review.held.length} still {status.cost_review.held.length === 1 ? 'needs' : 'need'} review. Check the recorded fills and funding for the shared position.
+					{/if}
+				</div>
+			{/if}
+			{#if live.prior_live_trades}
+				<div class="text-xs text-sc-ink2">
+					{live.prior_live_trades} earlier trades count toward loss limits. Only trades under the current approval earn larger positions.
+					{#if live.probation_net_usd != null}
+						Full probation result {pct(live.probation_return_pct, 2, true)} · {live.probation_net_usd.toLocaleString('en-US', { maximumFractionDigits: 6 })} USD net.
+					{/if}
+				</div>
 			{/if}
 			<div class="grid gap-1">
 				<div class="flex flex-wrap items-baseline justify-between gap-2 text-[12px] text-sc-ink2">
