@@ -90,7 +90,7 @@ _PROBATION_CHECKS = {
     "live_admission": ("contention", "live_admission", ("review_slot", "Another live strategy holds this coin, or the wallet is full")),
     # Losing paper is a wait, not a verdict: it recovers, or the paper retire
     # sweep archives it once enough trades prove the loss.
-    "paper_breakeven": ("evidence", "paper_losing", ("wait", "Paper is below breakeven — it waits until paper recovers or the retire sweep archives it")),
+    "paper_breakeven": ("evidence", "paper_losing", ("wait", "Wait for a positive net result on matching paper trades")),
     "edge_covers_costs": ("merit", "edge_below_costs", ("review_strategy", "The backtest's average trade is too thin for costs")),
     "robustness": ("merit", "robustness_failed", ("review_strategy", "Failed required robustness tests for probation")),
     "execution_verified": ("evidence", "execution_unverified", ("run_validation_suite", "Execution settings need fresh validation before live trading")),
@@ -823,7 +823,7 @@ def _probation_live(strategy_id: str) -> tuple[dict | None, str | None]:
         out["graduate_trades"] = int(probation.knobs(cfg)["graduate_trades"])
         record = probation.live_record(strategy_id, rec, cfg)
         out.update({key: record[key] for key in (
-            "live_trades", "unresolved_trades", "live_return_pct", "limits_unmeasured",
+            "live_trades", "unresolved_trades", "live_return_pct", "live_net_usd", "limits_unmeasured",
         )})
         out["graduation"] = probation.graduation_check(strategy_id, rec, cfg, record)
     except Exception as exc:  # keep probation visible even when its measurements fail

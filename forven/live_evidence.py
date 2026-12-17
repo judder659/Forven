@@ -98,7 +98,7 @@ def settings(config: Mapping[str, Any] | None) -> dict[str, Any]:
     return out
 
 
-def breadth_reason(state: Mapping[str, Any] | None) -> str | None:
+def breadth_reason(state: Mapping[str, Any] | None, *, require_support: bool = False) -> str | None:
     """Why the breadth test blocks going live, or None when it allows it.
 
     ``state`` is ``forven.breadth.get_breadth``'s result. The test must have
@@ -114,6 +114,8 @@ def breadth_reason(state: Mapping[str, Any] | None) -> str | None:
         return "Breadth test pending: the rule changed since it ran"
     summary = state.get("summary") if isinstance(state.get("summary"), Mapping) else {}
     verdict = str(summary.get("verdict") or "")
+    if require_support and verdict == "too_few":
+        return "Breadth test pending: too few other coins traded to support full size"
     if verdict in BREADTH_LIVE_OK:
         return None
     if verdict == "home_only":

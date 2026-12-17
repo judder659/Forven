@@ -2473,10 +2473,12 @@ def _transition_stage_impl(
             return hold
 
         if probation_entry:
-            from forven.probation import admission_version
+            from forven.probation import ProbationError, admission_version
 
             try:
                 current_version = admission_version(commit_row, conn=conn)
+            except ProbationError as exc:
+                return _record_blocked_transition(str(exc), "probation_capacity")
             except Exception as exc:
                 log.warning("Cannot recheck admission evidence for %s: %s", strategy_id, exc)
                 return _record_blocked_transition("Cannot verify probation evidence.", "stale_validation")

@@ -1033,98 +1033,6 @@ def _advance_gauntlet_readiness(
         continue
 
 
-def _advance_paper_live_readiness(
-    strategy_id: str,
-    strategy_type: str,
-    symbol: str,
-    timeframe: str,
-    params: dict,
-    drain: bool = True,
-    deadline: float | None = None,
-) -> dict:
-    """Drive optimization steps for a paper strategy preparing for live graduation.
-
-    Only executes the actionable optimization steps (run_optimization,
-    apply_best_params, run_confirmation_backtest).  Paper metric steps
-    (duration, trades, return, drawdown) are not actionable and are skipped.
-
-    Returns a dict describing what was done.
-    """
-    from forven.policy import check_paper_live_readiness
-
-    completed_steps: list[str] = []
-    last_blocking_step: str | None = None
-
-    while True:
-        if drain and deadline is not None and time.monotonic() > deadline:
-            return {"action": "drain_timeout",
-                    "detail": f"Paper-live drain budget expired after {len(completed_steps)} steps",
-                    "completed_steps": completed_steps}
-
-        readiness = check_paper_live_readiness(strategy_id)
-        if readiness.get("ready"):
-            detail = "All paper-live readiness checks passed"
-            if completed_steps:
-                detail += f" (completed {len(completed_steps)} steps: {', '.join(completed_steps)})"
-            return {"action": "ready", "detail": detail, "completed_steps": completed_steps}
-
-        steps = readiness.get("steps", [])
-        target_step = None
-        for step in steps:
-            if step["status"] == "failed":
-                # Paper metric steps are not actionable — if they fail, stop
-                if step["name"] in ("paper_duration", "paper_trades", "paper_return", "paper_drawdown"):
-                    return {"action": "paper_metrics_pending",
-                            "detail": f"Paper metric not met: {step['detail']}",
-                            "step": step["name"], "completed_steps": completed_steps}
-                target_step = step
-                break
-
-        if target_step is None:
-            return {"action": "ready", "detail": "No blocking failures remain",
-                    "completed_steps": completed_steps}
-
-        action = target_step.get("actionable")
-        step_name = target_step.get("name", "unknown")
-
-        if drain and last_blocking_step == step_name and completed_steps and completed_steps[-1] == action:
-            log.warning(
-                "Paper-live drain: step %r for %s made no progress — breaking",
-                step_name, strategy_id,
-            )
-            return {"action": "no_progress", "step": step_name,
-                    "detail": f"Step {step_name!r} succeeded but readiness unchanged",
-                    "completed_steps": completed_steps}
-
-        last_blocking_step = step_name
-        log.info("Paper-live readiness: advancing %s — step %r action %r",
-                 strategy_id, step_name, action)
-
-        step_result = _execute_gauntlet_step(
-            action=action,
-            strategy_id=strategy_id,
-            strategy_type=strategy_type,
-            symbol=symbol,
-            timeframe=timeframe,
-            params=params,
-            from_state="paper",
-        )
-
-        if step_result.get("error") or step_result.get("action") == "none":
-            step_result["completed_steps"] = completed_steps
-            return step_result
-
-        completed_steps.append(action)
-        log.info("Paper-live readiness: completed step %r for %s (completed=%d)",
-                 action, strategy_id, len(completed_steps))
-
-        if not drain:
-            step_result["completed_steps"] = completed_steps
-            return step_result
-
-        continue
-
-
 def _publish_matrix_metrics(
     candidate: dict, *, run_id: str, symbol: str, timeframe: str, metrics: dict, fitness: float,
 ) -> tuple[dict, dict] | None:
@@ -2625,81 +2533,18 @@ def _check_gauntlet_overflow_alert():
             kv_set(alert_key, None)
 
 
-def check_paper_graduation():
-    """Step 3: Check if paper-trading strategies are ready for deployment.
+def check_paper_graduation() -> dict[str, int]:
+    """Legacy schedule. Summarize the current probation review without retuning paper.
 
-    Two-phase check:
-    1. If evaluate_promotion passes (paper metrics + optimization gates), graduate.
-    2. If paper metrics are met but optimization is pending, drive optimization
-       automatically via _advance_paper_live_readiness.
+    The probation watchdog owns admission checks, held-back submissions, and
+    alerts. An independent optimization would invalidate the forward sample.
     """
-    log.info("Evolution: checking paper graduation")
+    from forven.probation import current_ready_entries
 
-    strategies = get_strategies()
-    paper_strategies = [s for s in strategies if _strategy_stage(s) == "paper"]
-
-    if not paper_strategies:
-        log.info("Evolution: no strategies in paper trading")
-        return
-
-    graduated = []
-    needs_more_time = []
-    optimizing = []
-
-    for s in paper_strategies:
-        strat_id = s["id"]
-        passed, gate_reason = evaluate_promotion(strat_id, "paper", "live_graduated")
-
-        if passed:
-            # PROBATION-ONLY: paper reaches live only through live probation
-            # (forven.probation), which lists ready strategies and starts them on
-            # the operator's word or its own automation switch. This job no
-            # longer asks for a full-size go-live.
-            log.info("Evolution: %s passes the full-size gate; paper goes live through probation", strat_id)
-        else:
-            # Check if paper metrics are met but optimization is pending
-            from forven.policy import check_paper_live_readiness
-            readiness = check_paper_live_readiness(strat_id)
-            paper_metric_steps = ("paper_duration", "paper_trades", "paper_return", "paper_drawdown")
-            paper_metrics_ok = all(
-                step["status"] in ("passed", "skipped", "warning")
-                for step in readiness.get("steps", [])
-                if step["name"] in paper_metric_steps
-            )
-            if paper_metrics_ok and not readiness.get("ready"):
-                # Paper metrics passed but optimization pending — drive it
-                log.info("Evolution: %s paper metrics met, driving optimization", strat_id)
-                from forven.api_core import resolve_execution_strategy_type
-
-                strategy_type = resolve_execution_strategy_type(s) or ""
-                symbol = s.get("symbol", s.get("asset", ""))
-                timeframe = s.get("timeframe", "1h")
-                params = {}
-                try:
-                    params = json.loads(s["params"]) if isinstance(s.get("params"), str) else (s.get("params") or {})
-                except Exception:
-                    pass
-                result = _advance_paper_live_readiness(
-                    strategy_id=strat_id,
-                    strategy_type=strategy_type,
-                    symbol=symbol,
-                    timeframe=timeframe,
-                    params=params,
-                    drain=True,
-                    deadline=time.monotonic() + 600,  # 10 min budget per strategy
-                )
-                optimizing.append(strat_id)
-                log.info("Evolution: paper-live readiness for %s: %s", strat_id, result.get("action"))
-            else:
-                needs_more_time.append(strat_id)
-                log.info("Evolution: %s not ready — %s", strat_id, gate_reason)
-
-    if graduated:
-        log_activity("info", "evolution", f"Paper graduation: live_graduated {', '.join(graduated)}")
-    if optimizing:
-        log_activity("info", "evolution", f"Paper-live optimization triggered: {', '.join(optimizing)}")
-    if needs_more_time:
-        log.info("Evolution: still incubating: %s", ", ".join(needs_more_time))
+    reviewed = current_ready_entries()
+    ready = sum(row.get("eligible") is True for row in reviewed)
+    log.info("Evolution: %d of %d current paper reviews are ready for probation", ready, len(reviewed))
+    return {"reviewed": len(reviewed), "ready": ready}
 
 
 def run_weekly_review():

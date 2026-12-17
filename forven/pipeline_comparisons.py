@@ -84,7 +84,7 @@ def probation_entry(report: dict[str, Any]) -> list[dict[str, Any]]:
     rows = [comparison("matched_trades", label, report["matched"], "gte", report["need_trades"], "trades")]
     if report["need_days"]:
         rows.append(comparison("paper_days", "Time in paper", report["paper_days"], "gte", report["need_days"], "days"))
-    rows.append(comparison("paper_return_pct", "Net paper return", report.get("paper_return_pct"), "gte", 0, "%"))
+    rows.append(comparison("paper_return_pct", "Net paper return", report.get("paper_return_pct"), "gt", 0, "%"))
     volume = report.get("coin_volume")
     if isinstance(volume, dict) and volume.get("required") is not None:
         label = f"{coin} 24h volume" if coin else "24h volume"
@@ -111,5 +111,6 @@ def graduation(report: dict[str, Any]) -> list[dict[str, Any]]:
         return []
     return [
         comparison("live_trades", "Verified live trades", report.get("live_trades"), "gte", report["graduate_trades"], "trades"),
-        comparison("live_return_pct", "Net live return", report.get("live_return_pct"), "gte", 0, "%"),
+        comparison("live_return_pct", "Net live return on margin", report.get("live_return_pct"), "gt", 0, "%"),
+        comparison("live_net_usd", "Live profit after costs", report.get("live_net_usd"), "gt", 0, "USD"),
     ]

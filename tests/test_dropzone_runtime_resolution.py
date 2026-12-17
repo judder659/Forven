@@ -149,30 +149,20 @@ def test_evolution_testing_step_executes_runtime_type(forven_db, monkeypatch):
     assert named == [candidate["type"]]
 
 
-def test_paper_graduation_drives_runtime_type(forven_db, monkeypatch):
-    import forven.evolution as evolution
-    import forven.policy as policy
+def test_graduation_schedule_preserves_the_imported_paper_rule(forven_db, monkeypatch) -> None:
+    from forven import evolution, probation
 
-    paper = {
-        "id": "S-DZPAPER", "stage": "paper", "status": "paper",
-        "type": "zz_dz_paper_s99996", "runtime_type": "imported__dropzone_zz_dz_paper_s99996_deadbeef0003",
-        "params": "{}", "symbol": "SOL/USDT", "timeframe": "4h",
-    }
-    driven: list[str] = []
-    monkeypatch.setattr(evolution, "get_strategies", lambda: [paper])
-    monkeypatch.setattr(evolution, "evaluate_promotion", lambda *args: (False, "not yet"))
-    monkeypatch.setattr(
-        policy, "check_paper_live_readiness",
-        lambda sid: {"ready": False, "steps": [{"name": "paper_trades", "status": "passed"}]},
-    )
-    monkeypatch.setattr(
-        evolution, "_advance_paper_live_readiness",
-        lambda **kwargs: driven.append(kwargs["strategy_type"]) or {"action": "none"},
-    )
+    monkeypatch.setattr(probation, "current_ready_entries", lambda: [
+        {"strategy_id": "S-DZPAPER", "eligible": False}, {"strategy_id": "S-READY", "eligible": True},
+    ])
 
-    evolution.check_paper_graduation()
+    def unexpected(*args, **kwargs) -> None:
+        raise AssertionError("The graduation schedule must not retune or promote paper strategies")
 
-    assert driven == [paper["runtime_type"]]
+    monkeypatch.setattr(evolution, "evaluate_promotion", unexpected)
+    monkeypatch.setattr(evolution, "transition_stage", unexpected)
+    monkeypatch.setattr(probation, "entry_check", unexpected)
+    assert evolution.check_paper_graduation() == {"reviewed": 2, "ready": 1}
 
 
 def test_optimizer_resolves_runtime_type_for_imported_rows(forven_db, monkeypatch):
