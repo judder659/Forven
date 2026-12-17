@@ -102,7 +102,8 @@ AUTONOMOUS_TASK_DESCRIPTION = "Write one new trading idea and build a strategy f
         "direction, exit, a comparable case where it should not work and a test on a second market. "
         "Prefer simple round settings, a small real parameter_space() and enough independent trades "
         "for the quick screen's minimum trade count. Include round-trip costs and funding.",
-        "Before any preview, call create_hypothesis once with the assigned market in target_assets. "
+        "Before any preview, call create_hypothesis once with the assigned market in target_assets "
+        "and the intended registration interval in target_timeframes. "
         "Keep the returned hypothesis.id for registration. Include disproof: the backtest or forward "
         "result that would show the idea is wrong. An idea that needs a second asset's series, "
         "a second timeframe, or an input with no local feed cannot be built yet; pick another.",
@@ -406,15 +407,28 @@ class DiscoveryPlan:
     study: dict
     hypothesis_id: str | None
     strategy_id: str | None
+    timeframes: tuple[str, ...] = ()
 
     @property
     def key(self) -> str:
         return f"forven:creation_plan:{self.task_id}"
 
 
+def _declaration_hash(idea: dict) -> str:
+    """Bind the written test without duplicating its text or locking unrelated operator notes."""
+    from forven.creation_trials import preview_fingerprint
+
+    fields = ("title", "market_thesis", "mechanism", "disproof", "target_assets", "target_timeframes")
+    digest = preview_fingerprint("discovery_declaration", {k: idea.get(k) for k in fields})
+    if not digest:
+        raise ValueError("Cannot verify the declared hypothesis.")
+    return digest
+
+
 def discovery_plan(task_display_id: str | None) -> DiscoveryPlan | None:
     """Only assigned system research has this protocol. Never adopt an ID from tool inputs."""
     from forven.db import kv_get, kv_read_scope
+    from forven.hypotheses import _fetch_hypothesis
 
     if not task_display_id:
         return None
@@ -432,11 +446,30 @@ def discovery_plan(task_display_id: str | None) -> DiscoveryPlan | None:
         if task["status"] != "running":
             raise ValueError("This discovery assignment is no longer running.")
         study, payload = assigned
-        identity = {**study, "target": target, "peer": payload["discovery"].get("comparison_market")}
+        question = payload["discovery"]
+        identity = {**study, "target": target, "peer": question.get("comparison_market")}
+        # Earlier plans bound the assignment and idea ID only. Retain those
+        # checks without claiming to know their pre-preview hypothesis text.
+        legacy = isinstance(frozen, dict) and "declaration_hash" not in frozen
+        if not legacy:
+            identity.update({k: question[k] for k in ("design", "timeframe", "fee_bps", "slippage_bps") if k in question})
         if frozen is not None and (not isinstance(frozen, dict) or frozen.get("study") != identity
                                    or not frozen.get("hypothesis_id")):
             raise ValueError("The discovery assignment changed after declaration. Review the original task.")
-        return DiscoveryPlan(task["id"], target, identity, (frozen or {}).get("hypothesis_id"), task["strategy_id"])
+        timeframes = ()
+        if frozen is not None and not legacy:
+            # An operator or a different task can edit a hypothesis in place.
+            # Check the original claim on the same connection as registration.
+            idea = _fetch_hypothesis(conn, frozen["hypothesis_id"])
+            if not idea or frozen.get("declaration_hash") != _declaration_hash(idea):
+                raise ValueError("The declared hypothesis changed. Review the original research question.")
+            timeframes = tuple(str(tf).strip().lower() for tf in idea["target_timeframes"])
+            if study["trials"]:
+                from forven.discovery import INTERVAL
+
+                timeframes = (INTERVAL,)
+        return DiscoveryPlan(task["id"], target, identity, (frozen or {}).get("hypothesis_id"),
+                             task["strategy_id"], timeframes)
 
 
 def declare_discovery_idea(ref: str, fields: dict) -> dict | None:
@@ -453,8 +486,14 @@ def declare_discovery_idea(ref: str, fields: dict) -> dict | None:
             raise ValueError(f"This task already declared its idea. Use hypothesis_id={plan.hypothesis_id}.")
         if not any(normalize_symbol(str(asset)).symbol == plan.market for asset in fields.get("target_assets", [])):
             raise ValueError(f"Include the assigned market {plan.market} in target_assets.")
+        if plan.study["trials"]:
+            from forven.discovery import INTERVAL
+
+            if INTERVAL not in {str(tf).strip().lower() for tf in fields.get("target_timeframes") or []}:
+                raise ValueError(f"Include the assigned {INTERVAL} challenge interval in target_timeframes.")
+            _advance_selection_end(plan.task_id, _selection_date(plan.study["end_exclusive"]))
         idea = create_hypothesis(**fields, connection=conn)
-        kv_set(plan.key, {"study": plan.study, "hypothesis_id": idea["id"]})
+        kv_set(plan.key, {"study": plan.study, "hypothesis_id": idea["id"], "declaration_hash": _declaration_hash(idea)})
         return idea
 
 
@@ -469,8 +508,14 @@ def require_declared_idea(ref: str | None) -> DiscoveryPlan | None:
     return plan
 
 
-def declared_registration_error(ref: str | None, hypothesis_id: str | None) -> str | None:
+def declared_registration_error(
+    ref: str | None, hypothesis_id: str | None, *, candidate: sqlite3.Row | None = None,
+) -> str | None:
     """Recheck inside the container write, before linking it to the running task."""
+    from forven.creation_trials import preview_fingerprint
+    from forven.db import kv_get
+    from forven.symbols import normalize_symbol
+
     try:
         plan = require_declared_idea(ref)
     except ValueError as exc:
@@ -480,6 +525,17 @@ def declared_registration_error(ref: str | None, hypothesis_id: str | None) -> s
             return f"Register only the predeclared idea for this task. Use hypothesis_id={plan.hypothesis_id}."
         if plan.strategy_id:
             return f"This task already registered {plan.strategy_id}. Report its result without trying a replacement."
+        if candidate is not None:
+            if normalize_symbol(candidate["symbol"]).symbol != plan.market:
+                return f"Register only the assigned market {plan.market}."
+            if plan.timeframes and str(candidate["timeframe"]).strip().lower() not in plan.timeframes:
+                return f"Register only a declared timeframe for this assignment ({', '.join(plan.timeframes)})."
+            if candidate["type"] == "rule_engine":
+                spec = json.loads(candidate["params"]).get("spec")
+                fingerprint = preview_fingerprint("paired_spec", spec)
+                frozen = kv_get(plan.key)
+                if fingerprint and fingerprint in frozen.get("controls", ()):
+                    return "Register the proposed rule. The paired control is for comparison only."
     return None
 
 
@@ -542,6 +598,29 @@ def _preview_ledger_key(study: dict) -> str:
     return f"forven:creation_trials:v{study['version']}:{study['task_id']}"
 
 
+def _record_comparison_control(plan: DiscoveryPlan, request: dict) -> None:
+    """Keep only digests of measured rules. Caller holds the preview ledger writer."""
+    from forven.creation_experiment import assigned_prototype, without_entry_filter
+    from forven.creation_trials import preview_fingerprint
+    from forven.db import kv_get, kv_set
+
+    spec = request.get("spec")
+    if "assigned_probe" in request:
+        spec = assigned_prototype(plan.study["mechanism_id"])["spec"]
+    if not isinstance(spec, dict):
+        raise ValueError("Cannot identify the proposed rule in the paired comparison.")
+    control, _ = without_entry_filter(spec)
+    frozen = kv_get(plan.key)
+    # Adding another filter in a planned sensitivity check can make the
+    # original proposal a control. Preserve that first proposal.
+    primary = frozen.setdefault("proposal", preview_fingerprint("paired_spec", spec))
+    digest = preview_fingerprint("paired_spec", control)
+    controls = frozen.setdefault("controls", [])
+    if digest and digest != primary and digest not in controls:
+        controls.append(digest)
+    kv_set(plan.key, frozen)
+
+
 def record_preview(*, kind: str, request: dict, trials: int = 1) -> bool:
     """Record a successful preview under the running task's own identity."""
     from forven.agents.context import _current_agent_id_var, _current_task_display_id_var, _current_tools_context_var
@@ -559,7 +638,19 @@ def record_preview(*, kind: str, request: dict, trials: int = 1) -> bool:
     # Check task ownership and status inside the writer lock, including on
     # retries. Parallel previews cannot drop a count or double-charge a retry.
     with kv_write_scope() as conn:
-        assignment = _discovery_assignment(_creation_task(conn, ref), running=True)
+        task = _creation_task(conn, ref)
+        assignment = _discovery_assignment(task, running=True)
+        if task is not None and kv_get(f"forven:creation_plan:{task['id']}") is not None:
+            try:
+                plan = require_declared_idea(ref)
+            except ValueError:
+                # The paired caller explicitly checks a failed write. The
+                # single-market tools rely on exceptions to withhold feedback.
+                if kind == "entry_filter":
+                    return False
+                raise
+        else:
+            plan = None
         if assignment is None:
             return False
         study, payload = assignment
@@ -577,6 +668,8 @@ def record_preview(*, kind: str, request: dict, trials: int = 1) -> bool:
                 from forven.gauntlet.history import _bar
 
                 _advance_selection_end(study["task_id"], _selection_date(request["last_open"]) + _bar(request["timeframe"]))
+                if plan and plan.hypothesis_id:
+                    _record_comparison_control(plan, request)
         key = _preview_ledger_key(study)
         counts = kv_get(key, {})
         if trials > counts.get(fingerprint, 0):
@@ -615,10 +708,24 @@ def discovery_provenance(task_display_id: str | None) -> dict[str, Any] | None:
     from forven.db import kv_get, kv_read_scope
 
     with kv_read_scope() as conn:
-        assignment = _discovery_assignment(_creation_task(conn, str(task_display_id)), running=False)
-        if assignment is None:
+        task = _creation_task(conn, str(task_display_id))
+        if task is None:
             return None
-        study, _ = assignment
+        # Optimizer submission may follow task completion or an edit. Account
+        # for the search that actually took place, even if the task changed.
+        frozen = kv_get(f"forven:creation_plan:{task['id']}")
+        if frozen is not None:
+            original = frozen.get("study") if isinstance(frozen, dict) else None
+            fields = ("task_id", "version", "mechanism_id", "end_exclusive", "trials")
+            if (not isinstance(original, dict) or original.get("task_id") != task["id"]
+                    or not all(k in original for k in fields)):
+                raise ValueError("Cannot verify the study attached to this discovery task.")
+            study = {k: original[k] for k in fields}
+        else:
+            assignment = _discovery_assignment(task, running=False)
+            if assignment is None:
+                return None
+            study, _ = assignment
         previews = sum(kv_get(_preview_ledger_key(study), {}).values())
     if previews:
         study["preview_trials"] = previews

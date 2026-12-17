@@ -700,7 +700,7 @@ def register_backtesting_strategy(
             with kv_read_scope(connection=conn):
                 if error := validate_agent_registration(agent, ref, symbol=row["symbol"]):
                     raise HTTPException(status_code=409, detail=error)
-                if error := declared_registration_error(ref, linked_hypothesis_id):
+                if error := declared_registration_error(ref, linked_hypothesis_id, candidate=row):
                     raise HTTPException(status_code=409, detail=error)
             conn.execute(
                 """UPDATE strategies SET origin_agent_id=?, origin_model=(
