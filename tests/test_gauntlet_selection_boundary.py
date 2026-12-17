@@ -165,8 +165,10 @@ def test_private_replay_can_only_repeat_the_pinned_window(
     monkeypatch.setattr(tasks, "_submit_backtest", confirm)
     from forven.gauntlet.deflated_sharpe import execution_profile_trials
 
-    workflow, rid, _ = paper_replay._confirmation(inputs, row, "opt", profile_trials=16)
+    workflow, rid, confirmed_contract, metrics = paper_replay._confirmation(inputs, row, "opt", profile_trials=16)
     assert rid == "check"
+    assert confirmed_contract == contract
+    assert metrics == {"total_trades": 50, "scored_window": "whole", "start_date": start, "end_date": end}
     with get_db() as conn:
         assert execution_profile_trials(conn, "sid", rid) == 16
         assert execution_profile_trials(conn, "sid", "unrelated") == 0
