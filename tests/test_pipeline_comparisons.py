@@ -80,6 +80,7 @@ def test_observation_is_local_and_does_not_turn_recorded_checks_into_blockers() 
     assert len(inner) == 1
     assert (inner[0]["current"], inner[0]["threshold"], inner[0]["passed"]) == (43, 40, False)
     by_key = {row["metric"]: row for row in outer}
+    assert not by_key["wfa_folds"].get("advisory")
     assert by_key["wfa_pass_rate"]["threshold"] == 40
     assert by_key["wfa_pass_rate"]["passed"] is False and by_key["wfa_pass_rate"]["advisory"] is True
     assert by_key["jitter_pass_rate"]["threshold"] == 60
@@ -115,6 +116,32 @@ def test_gauntlet_capture_uses_resolved_safety_floors_without_changing_the_outco
         assert "mc_dd_p95" not in comparisons
     else:
         assert comparisons["mc_dd_p95"]["passed"] is True
+
+
+@pytest.mark.parametrize(("enabled", "required"), [(True, True), (True, False), (False, False)])
+def test_interval_coverage_label_follows_the_gate_setting(
+    forven_db: Path, monkeypatch: pytest.MonkeyPatch, enabled: bool, required: bool,
+) -> None:
+    from tests.test_gauntlet_paper_bypass_fix import _PASS_METRICS, _cfg, _insert_gauntlet, _stub_prereqs
+
+    _stub_prereqs(monkeypatch, {})
+    monkeypatch.setattr(policy, "_load_pipeline_settings", lambda: {
+        "gate_multi_tf_sweep_enabled": enabled, "gate_multi_tf_sweep_required": required,
+        "gate_multi_tf_min_timeframes": 3, "gate_require_artifact_rows_enabled": False,
+    })
+    monkeypatch.setattr(policy, "timeframe_evidence", lambda sid: ({}, ["1h"], set()))
+    with get_db() as conn:
+        _insert_gauntlet(conn, "S-TF", _PASS_METRICS)
+    cfg = _cfg()
+    with facts.capture() as rows:
+        outcome = policy._evaluate_gauntlet_gate("S-TF", cfg, dry_run=True)
+    assert outcome == policy._evaluate_gauntlet_gate("S-TF", cfg, dry_run=True)
+    assert outcome[0] is (not required)
+    coverage = [row for row in rows if row["metric"] == "timeframe_count"]
+    assert len(coverage) == int(enabled)
+    if enabled:
+        assert coverage[0]["passed"] is False
+        assert bool(coverage[0].get("advisory")) is (not required)
 
 
 def test_unbounded_profit_factor_keeps_a_truthful_json_safe_observation(forven_db: Path) -> None:
