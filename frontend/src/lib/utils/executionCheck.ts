@@ -29,6 +29,12 @@ export function explainCheck(check: ExecutionCheck): CheckExplanation {
 		return { title, body: replay.message, fix: replay.action };
 	}
 	switch (check.kind) {
+		case 'protective_stop_missing':
+			return {
+				title,
+				body: 'The accepted settings provide no protective stop price for new live positions. Existing exits can still run.',
+				fix: 'Validate a fixed, trailing or ATR stop and review the updated strategy before resuming live entries.',
+			};
 		case 'params_changed':
 			return {
 				title,

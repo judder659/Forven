@@ -6304,6 +6304,15 @@ def _resolve_deployed_strategies(rows: list[sqlite3.Row], conn: sqlite3.Connecti
                 # Both dispatch paths check this before a new entry. Never
                 # promote a row simply to keep its existing position managed.
                 identity_error = "Live exits only. Reconcile the existing position and revalidate before new entries."
+            elif not identity_error and execution_contract and raw_stage in {"live_graduated", "deployed"}:
+                from forven.sim.clock import is_sim_active
+                from forven.strategies.sizing import LIVE_PROTECTIVE_STOP_HOLD, has_live_protective_stop
+
+                # Keep the binding for recorded closes and refreshes. A flat
+                # strategy also needs a visible hold before its next signal.
+                if (not has_live_protective_stop(execution_contract) and not is_sim_active()
+                        and not _paper_test_local_execution_for(row)):
+                    identity_error = LIVE_PROTECTIVE_STOP_HOLD
             merged[sid] = {
                 "manage_live_exits_only": exits_only,
                 "name": row.get("name", sid),
@@ -8119,6 +8128,16 @@ def _kernel_open_live_trade(strat_id: str, strat: dict, action, *, sizing_equity
         # stop there; each refresh then ratchets it with the kernel's extreme.
         _sgn = -1.0 if direction == "short" else 1.0
         stop_price = round(float(ref_price) * (1.0 - _sgn * float(kernel_trail_pct)), 8)
+    if stop_price is None:
+        # Mirror _execute_direct before reserving a trade or a risk slot. A
+        # signal exit or time limit cannot protect a resting live position.
+        from forven.sim.clock import is_sim_active
+
+        if not is_sim_active():
+            _why = "missing protective stop price. Verify and revalidate the execution settings."
+            log.warning("[%s] BLOCKED %s live open — %s", strat_id, asset, _why)
+            _notify_live_open_blocked(strat_id, asset, _why, "protective_stop_missing")
+            return f"BLOCKED {asset} live — {_why}"
     # Use the same trigger tick as the exchange when measuring loss at stop.
     # Rounding an outward stop after the risk clamp would exceed that clamp.
     from forven.exchange import hyperliquid as _hl

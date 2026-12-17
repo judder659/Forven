@@ -59,6 +59,11 @@ DEFAULT_PROFILE_RISK_PER_TRADE = 0.02
 DEFAULT_ATR_STOP_MULTIPLIER = 2.0
 DEFAULT_STOP_LOSS_PCT_FLOOR = 3.0
 
+LIVE_PROTECTIVE_STOP_HOLD = (
+    "The validated settings provide no protective stop price. Validate a fixed, trailing or ATR stop "
+    "before opening live positions. Paper trading and existing exits can continue."
+)
+
 
 def clamp01(value: float) -> float:
     """Clamp to [0, 1]; non-finite → 0. Mirrors backtest._clamp01."""
@@ -327,6 +332,27 @@ def default_controls(risk_per_trade: float = DEFAULT_RISK_PER_TRADE) -> dict:
         "atr_period": 14,
         "is_default": True,
     }
+
+
+def has_live_protective_stop(contract: dict) -> bool:
+    """Can the admitted kernel profile supply a protective price on entry?
+
+    Match run_strategy_execution's precedence. An active time exit or target
+    suppresses the default ATR profile without providing downside protection.
+    """
+    try:
+        controls = (
+            normalize_execution_controls(contract.get("execution_controls"))
+            or normalize_execution_controls(extract_execution_profile(contract.get("params")))
+            or default_controls()
+        )
+    except (OverflowError, ValueError, TypeError):
+        return False
+    return (
+        controls["sizing_mode"] == "atr"
+        or controls["stop_loss_pct"] is not None
+        or controls["trailing_stop_pct"] is not None
+    )
 
 
 def position_units(*, equity: float, size_fraction: float, leverage: float, entry_price: float) -> float:

@@ -68,6 +68,19 @@ describe('ExecutionCheckPanel', () => {
 	});
 	afterEach(() => cleanup());
 
+	it('distinguishes a missing stop from a report waiting for approval', async () => {
+		api.getExecutionCheck.mockResolvedValue(check({
+			kind: 'protective_stop_missing', changes: [], candidates: [],
+			actions: { accept_backtest: false, restore: false, gauntlet: false },
+		}));
+		render(ExecutionCheckPanel, { strategyId: 'S05665' });
+		const panel = await screen.findByTestId('execution-check');
+		expect(panel.textContent).toContain('no protective stop price');
+		expect(panel.textContent).toContain('Validate a fixed, trailing or ATR stop');
+		expect(screen.queryByTestId('execution-check-accept')).toBeNull();
+		expect(screen.queryByTestId('execution-check-restore')).toBeNull();
+	});
+
 	it('stays out of the way while the strategy can trade', async () => {
 		api.getExecutionCheck.mockResolvedValue(check({ executable: true, kind: 'ok', reason: null, changes: [], candidates: [] }));
 		render(ExecutionCheckPanel, { props: { strategyId: 'S05665' } });
