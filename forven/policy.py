@@ -4808,29 +4808,35 @@ def strategy_container_coins(strategy_id: str, symbol: str | None = None) -> lis
     return multi_coin.coins_from_record(record, home)
 
 
-def _forward_pnls(strategy_id: str, rows: list) -> list[float]:
-    """Forward PnL fractions from closed paper-trade rows, oldest first.
+def _forward_ledger(strategy_id: str, rows: list) -> tuple[list[float], bool]:
+    """Return observable exposure and whether its allocations can be verified.
 
-    A multi-coin container's trades are pooled per UTC day first
-    (multi_coin.pool_by_day): its coins move together, so the gates count days
-    of evidence, not correlated trades.
+    A removed basket still traded fractional legs. Count correlated closes
+    together even if the operator has since selected just the home market.
     """
-    if strategy_container_coins(strategy_id):
-        return multi_coin.pool_by_day(
-            (
-                row["closed_at"],
-                row["pnl_pct"],
-                multi_coin.leg_weight(_parse_json_blob(row["signal_data"], {})),
-            )
-            for row in rows
-            if row["pnl_pct"] is not None
-        )
-    out: list[float] = []
+    pooled = bool(strategy_container_coins(strategy_id))
+    complete = True
+    legs = []
     for row in rows:
+        sd = result_object(row["signal_data"]) or {}
+        weight = multi_coin.recorded_weight(sd, row["asset"] if "asset" in row.keys() else None)
+        if weight is None:
+            complete = False
+            continue
+        pooled = pooled or weight < 1
         value = _coerce_optional_float(row["pnl_pct"])
         if value is not None and math.isfinite(value):
-            out.append(float(value))
-    return out
+            legs.append((row["closed_at"], float(value), weight))
+    if pooled:
+        complete = complete and all(evidence_timestamp(stamp) for stamp, _, _ in legs)
+        return multi_coin.pool_by_day(legs), complete
+    return [value for _, value, _ in legs], complete
+
+
+def _forward_pnls(strategy_id: str, rows: list) -> list[float]:
+    """Do not credit a partial ledger to a promotion."""
+    values, complete = _forward_ledger(strategy_id, rows)
+    return values if complete else []
 
 
 def _observed_forward_rows(strategy_id: str, since: str | None) -> list[sqlite3.Row]:
@@ -4889,7 +4895,8 @@ class PaperForwardRecord:
                     or not probation._unique_trade(dict(row), signal, seen)):
                 return False
         # The backtest artifact read may have overlapped a trade correction.
-        return _forward_pnls(strategy_id, rows) == self.observed
+        values, complete = _forward_ledger(strategy_id, rows)
+        return complete and values == self.observed
 
     def retirement_edge(self, strategy_id: str, min_trades: int) -> dict | None:
         """Measure only a complete home sample, once enough trades justify reading the artifact."""
@@ -4916,7 +4923,10 @@ def paper_forward_record(
 ) -> PaperForwardRecord:
     """Bind the current stay to the same replay as probation, retaining all container legs."""
     if observed is None:
-        observed = _forward_pnls(strategy_id, _observed_forward_rows(strategy_id, since))
+        observed, complete = _forward_ledger(strategy_id, _observed_forward_rows(strategy_id, since))
+        if not complete:
+            return PaperForwardRecord([], observed, error="Verify paper allocation weights and close times",
+                                      unresolved_trades=True)
     if not since:
         # Historical reports explicitly ask for all paper stays.
         return PaperForwardRecord(observed, observed)
@@ -4962,7 +4972,8 @@ def paper_forward_record(
             [], observed, confirmation, "Reconcile incomplete or duplicate paper trades", unresolved_trades=True,
         )
     matched = _forward_pnls(strategy_id, [
-        {"closed_at": trade["closed_at"], "pnl_pct": trade["net"], "signal_data": trade["signal_data"]}
+        {"asset": trade["asset"], "closed_at": trade["closed_at"], "pnl_pct": trade["net"],
+         "signal_data": trade["signal_data"]}
         for trade in sample["rows"]
     ])
     home = tuple(trade for trade in sample["rows"] if str(trade["asset"]).upper() == coins[0])
