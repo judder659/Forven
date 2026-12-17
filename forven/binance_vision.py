@@ -5,6 +5,7 @@ All downloads are streaming (no temp files). 404s are silently skipped.
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import logging
 import re
@@ -666,6 +667,26 @@ class BinanceVisionClient:
 
         return rows_added
 
+    def verified_funding_month(self, bv_symbol: str, year: int, month: int) -> pd.DataFrame:
+        """For an internal repair, verify the exact monthly archive before merging."""
+        if not re.fullmatch(r"[A-Z0-9]+", bv_symbol):
+            raise ValueError("Invalid Binance funding symbol.")
+        url = self._monthly_funding_url(bv_symbol, year, month)
+        filename = url.rsplit("/", 1)[1]
+        payload = self._fetch_zip_csv(url)
+        if not payload:
+            raise ValueError(f"Missing funding archive {filename}.")
+        checksum = self._fetch_zip_csv(url + ".CHECKSUM")
+        if not checksum or checksum.split() != [hashlib.sha256(payload).hexdigest().encode(), filename.encode()]:
+            raise ValueError(f"Unverified funding archive {filename}.")
+        with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+            if archive.namelist() != [filename.removesuffix(".zip") + ".csv"]:
+                raise ValueError(f"Unexpected contents in {filename}.")
+        frame = self._parse_funding_csv(payload)
+        if frame is None or frame.empty:
+            raise ValueError(f"No funding observations in {filename}.")
+        return frame
+
     def backfill_funding(
         self,
         fs_symbol: str,
@@ -798,12 +819,16 @@ class BinanceVisionClient:
     @staticmethod
     def _merge_and_save_stream(new_df, path, stream, fs_symbol, save_fn, load_fn) -> int:
         from forven.data_manager import _get_stream_lock
-        lock = _get_stream_lock(f"{stream}::{fs_symbol}::{path.name}")
+        # FundingCollector and historical backfills must serialize the entire
+        # read/merge/replace, including a fresh tail that arrived during fetch.
+        key = f"funding::{fs_symbol}" if stream == "funding" else f"{stream}::{fs_symbol}::{path.name}"
+        lock = _get_stream_lock(key)
         with lock:
             existing = load_fn(path)
             if existing is not None and not existing.empty:
                 existing["timestamp"] = pd.to_datetime(existing["timestamp"], utc=True)
-                combined = pd.concat([new_df, existing], ignore_index=True)
+                parts = [existing, new_df] if stream == "funding" else [new_df, existing]
+                combined = pd.concat(parts, ignore_index=True)
             else:
                 combined = new_df
             combined = combined.drop_duplicates("timestamp").sort_values("timestamp").reset_index(drop=True)

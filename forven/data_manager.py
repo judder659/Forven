@@ -1958,6 +1958,39 @@ class DataManager:
                 out[f"ohlcv:{tf}_error"] = str(exc)
         return out
 
+    @staticmethod
+    def _repair_funding_gaps(fs_sym: str, bv_symbol: str, path: Path) -> dict:
+        """Check internal gaps on a history job, never during a strategy evaluation."""
+        from forven.funding_gaps import funding_gap_months, funding_gap_rows
+
+        now = datetime.now(timezone.utc)
+        months = funding_gap_months(_load_stream_parquet(path), now)
+        if not months:
+            return {}
+        added = 0
+        errors = []
+        for year, month in months:
+            try:
+                # Fetch outside the lock. A collector could have filled the
+                # hole or added a newer tail before the download completed.
+                archive = bv_client.verified_funding_month(bv_symbol, year, month)
+                with _get_stream_lock(f"funding::{fs_sym}"):
+                    current = _load_stream_parquet(path)
+                    if current is None or current.empty:
+                        raise ValueError("Funding history disappeared during repair.")
+                    missing = funding_gap_rows(current, archive, year, month)
+                    added += _combine_and_save(current, missing, path, stream="funding", symbol=fs_sym)
+            except Exception as exc:
+                errors.append(f"{year}-{month:02d} {exc}")
+        out: dict = {"funding_gap_rows": added}
+        remaining = funding_gap_months(_load_stream_parquet(path), now)
+        if remaining:
+            out["funding_gaps_remaining"] = [f"{y}-{m:02d}" for y, m in remaining]
+        if errors:
+            out["funding_error"] = ", ".join(errors)
+            log.warning("BV funding gap repair failed for %s: %s", fs_sym, out["funding_error"])
+        return out
+
     def _backfill_funding(self, fs_sym: str, bv_symbol: str) -> dict:
         out: dict = {}
         try:
@@ -1973,7 +2006,11 @@ class DataManager:
                 )
                 out["funding"] = added
                 log.info("BV backfill funding %s: +%d rows", fs_sym, added)
-            else:
+            gaps = self._repair_funding_gaps(fs_sym, bv_symbol, funding_path)
+            if gaps:
+                out.update(gaps)
+                out["funding"] = out.get("funding", 0) + gaps["funding_gap_rows"]
+            elif "funding" not in out:
                 probe = bv_client.probe_start_date(bv_symbol, "fundingRate")
                 skip_reason = "probe_none" if probe is None else "already_current"
                 out["funding_skip_reason"] = skip_reason
