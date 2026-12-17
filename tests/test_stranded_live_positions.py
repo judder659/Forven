@@ -95,6 +95,53 @@ def test_demotion_when_flat_or_paper_only_goes_through(forven_db, alerts):
     assert alerts == []
 
 
+@pytest.mark.parametrize("target", ["paper", "archived"])
+@pytest.mark.parametrize("kind", ["reservation", "pending", "failed_fill", "unverified_close"])
+def test_leaving_live_waits_for_settlement_even_without_an_open_trade(
+    forven_db: object, alerts: list[dict], target: str, kind: str,
+) -> None:
+    sid = "S-SETTLE"
+    _insert_strategy(sid, "live_graduated")
+    if kind == "reservation":
+        with get_db() as conn:
+            conn.execute(
+                """INSERT INTO portfolio_positions(trade_id,strategy_id,strategy,asset,direction,risk_pct)
+                   VALUES ('reserve','',?,'SOL','short',0.01)""", (sid,),
+            )
+    else:
+        _insert_open_trade("risk", sid)
+        with get_db() as conn:
+            conn.execute(
+                "UPDATE trades SET strategy_id='', status=?, fill_entry_price=?, signal_data=? WHERE id='risk'",
+                ({"pending": "PENDING", "failed_fill": "FAILED", "unverified_close": "CLOSED"}[kind],
+                 5 if kind == "failed_fill" else None, json.dumps({"pending_close_reconcile": kind == "unverified_close"})),
+            )
+    result = transition_stage(sid, target, reason="test", actor="user", force=True)
+    assert result["reason_code"] == "stage_change_blocked_unsettled_live"
+    assert _stage(sid) == "live_graduated"
+    assert len(alerts) == 1 and "Reconcile" in alerts[0]["title"]
+    with get_db() as conn:
+        conn.execute("DELETE FROM portfolio_positions WHERE trade_id='reserve'")
+        conn.execute("UPDATE trades SET status='CLOSED',signal_data='{}' WHERE id='risk'")
+    assert transition_stage(sid, target, reason="resolved", actor="user", force=True)["to"] == target
+
+
+@pytest.mark.parametrize("status", ["CANCELLED", "CANCELED", "FAILED"])
+def test_unfilled_terminal_orders_and_paper_reservations_do_not_orphan_a_demotion(
+    forven_db: object, alerts: list[dict], status: str,
+) -> None:
+    _insert_strategy("S-CLEAR", "live_graduated")
+    _insert_open_trade("clear", "S-CLEAR")
+    with get_db() as conn:
+        conn.execute("UPDATE trades SET status=? WHERE id='clear'", (status,))
+        conn.execute(
+            """INSERT INTO portfolio_positions(trade_id,strategy_id,strategy,asset,direction,risk_pct,execution_type)
+               VALUES ('reserve','S-CLEAR','S-CLEAR','SOL','short',0.01,'paper')""",
+        )
+    assert transition_stage("S-CLEAR", "paper", reason="flat", actor="user", force=True)["to"] == "paper"
+    assert not alerts
+
+
 def test_sweep_alerts_hourly_on_live_trade_with_no_live_strategy(forven_db, alerts):
     _insert_strategy("S-STR4", "gauntlet")
     _insert_open_trade("E-STR4", "S-STR4")

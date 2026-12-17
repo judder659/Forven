@@ -1360,7 +1360,8 @@ _TERMINAL_TASK_STAGES = {"archived", "rejected", "backtest_failed", "trash"}
 # live/deployed into live_graduated).
 _LIVE_MANAGED_STAGES = {"live_graduated"}
 _STAGE_CHANGE_BLOCKED_OPEN_LIVE = "stage_change_blocked_open_live_position"
-_OPEN_LIVE_BLOCK_MOTIONS = {"terminal_blocked_open_live_position", _STAGE_CHANGE_BLOCKED_OPEN_LIVE}
+_UNSETTLED_LIVE = "stage_change_blocked_unsettled_live"
+_OPEN_LIVE_BLOCK_MOTIONS = {"terminal_blocked_open_live_position", _STAGE_CHANGE_BLOCKED_OPEN_LIVE, _UNSETTLED_LIVE}
 _STRATEGY_TEXT_INFERENCE_TASK_HINTS = (
     "backtest",
     "gauntlet",
@@ -1574,7 +1575,9 @@ def _alert_stage_change_blocked_by_open_live(result: dict, actor: str) -> None:
             "risk_critical",
             severity="critical",
             source="lifecycle",
-            title=f"{strategy_id} is still live: close its open trades to move it to {requested}",
+            title=(f"Reconcile {strategy_id} before moving it to {requested}"
+                   if result.get("reason_code") == _UNSETTLED_LIVE else
+                   f"{strategy_id} is still live: close its open trades to move it to {requested}"),
             summary=str(result.get("blocked_reason") or ""),
             metadata={
                 "strategy_id": strategy_id,
@@ -1598,7 +1601,7 @@ def paper_return_review(conn: sqlite3.Connection, strategy_id: str) -> str | Non
     from forven.strategies.execution_contract import accepted_execution
 
     row = conn.execute("SELECT * FROM strategies WHERE id=?", (strategy_id,)).fetchone()
-    if not row or _paper_return_exposed(conn, strategy_id):
+    if not row or _unsettled_exposure(conn, strategy_id):
         return None
     _, rules = paper_pool.retirement_settings(conn)
     version = paper_pool.retirement_version(
@@ -1618,20 +1621,23 @@ def paper_return_review(conn: sqlite3.Connection, strategy_id: str) -> str | Non
     return hashlib.sha256(repr(inputs).encode()).hexdigest()
 
 
-def _paper_return_exposed(conn: sqlite3.Connection, strategy_id: str) -> bool:
-    """The Gauntlet runs no exits. Keep every open, reserved or unsettled fill in its current book."""
+def _unsettled_exposure(conn: sqlite3.Connection, strategy_id: str, *, live_only: bool = False) -> bool:
+    """Keep reservations and unsettled fills with their exit manager, even between ledger writes."""
+    owner = "(strategy_id=:id OR (strategy=:id AND NULLIF(TRIM(strategy_id),'') IS NULL))"
+    settled = "('CLOSED','FAILED')"
+    if live_only:
+        owner += " AND LOWER(TRIM(COALESCE(execution_type,''))) NOT IN ('paper','paper_challenger','simulation')"
+        settled = "('CLOSED','FAILED','CANCELED','CANCELLED')"
     return conn.execute(
-        """SELECT 1 FROM trades
-           WHERE (strategy_id=:id OR (strategy=:id AND NULLIF(TRIM(strategy_id),'') IS NULL))
-             AND (UPPER(TRIM(COALESCE(status,''))) NOT IN ('CLOSED','FAILED')
-                  OR (UPPER(TRIM(status))='FAILED' AND COALESCE(fill_entry_price,0)>0)
+        f"""SELECT 1 FROM trades WHERE {owner}
+             AND (UPPER(TRIM(COALESCE(status,''))) NOT IN {settled}
+                  OR (UPPER(TRIM(status))!='CLOSED' AND COALESCE(fill_entry_price,0)>0)
                   OR CASE WHEN json_valid(signal_data) THEN
                       json_extract(signal_data,'$.pending_open_reconcile') OR
                       json_extract(signal_data,'$.pending_close_reconcile') OR
                       json_extract(signal_data,'$.fill_persistence_failed') OR
                       json_extract(signal_data,'$.entry_finalization_state')='reconcile_required' END)
-           UNION ALL SELECT 1 FROM portfolio_positions
-           WHERE strategy_id=:id OR (strategy=:id AND NULLIF(TRIM(strategy_id),'') IS NULL)
+           UNION ALL SELECT 1 FROM portfolio_positions WHERE {owner}
            LIMIT 1""", {"id": strategy_id},
     ).fetchone() is not None
 
@@ -2741,11 +2747,31 @@ def _transition_stage_impl(
                     motion=motion,
                 )
 
+            if current_stage in _LIVE_MANAGED_STAGES and _unsettled_exposure(conn, strategy_id, live_only=True):
+                return _record_blocked_transition(
+                    "A live order, reservation or fill still needs reconciliation. Keep exits managed until it settles.",
+                    _UNSETTLED_LIVE,
+                )
+
+        if actor == "probation" and normalized_target == "archived":
+            # A second strike may be waiting for a paper exit or operator
+            # decision. A new stay, approval or fill cancels this attempt.
+            from forven.probation import demotion_archive_current
+
+            revision = evidence.get("demotion_revision") if isinstance(evidence, dict) else None
+            if (current_stage != "paper" or not demotion_archive_current(conn, commit_row, revision)
+                    or not paper_return_review(conn, strategy_id)):
+                return {
+                    "strategy_id": strategy_id, "from": current_stage, "to": current_stage,
+                    "blocked_reason": "Recheck this demotion, open positions and pending approvals before archival.",
+                    "reason_code": "stale_validation",
+                }
+
         if returning_from_paper:
             # Preserve the dedicated live-risk alert above. Recheck the paper
             # ledger here, under BEGIN IMMEDIATE, before changing the workflow.
             if not paper_review or paper_review != paper_return_review(conn, strategy_id):
-                if _paper_return_exposed(conn, strategy_id):
+                if _unsettled_exposure(conn, strategy_id):
                     return _record_blocked_transition(
                         "Reconcile open positions, reservations and pending fills before returning to the Gauntlet.",
                         "paper_position_held",

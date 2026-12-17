@@ -49,7 +49,7 @@ READY_KV_KEY = "forven:probation:ready"
 # Bump when entry_check's checks or their sizing change, so a ready list written
 # by older code is recomputed instead of shown (after #246 a pre-restart list
 # still sized every strategy at full size and read "no room live").
-READY_FORMAT = 13
+READY_FORMAT = 14
 # A list older than this is recomputed on read (the watchdog writes it hourly).
 READY_MAX_AGE_SECONDS = 2 * 3600
 # Held-back tests the hourly watchdog may start per run for strategies that pass
@@ -1086,6 +1086,11 @@ def _admission_sources(conn: Any, strategy_id: str, contract: dict) -> str:
     not recompute a DSR, read trade files or submit a held-back test there.
     """
     digest = hashlib.sha256()
+    demotion = conn.execute(
+        "SELECT state, demotion_count, last_demoted_at, updated_at FROM strategy_probation WHERE strategy_id=?",
+        (strategy_id,),
+    ).fetchone()
+    digest.update(repr(tuple(demotion) if demotion else None).encode())
     setting = conn.execute(
         "SELECT CASE WHEN json_valid(value) THEN json_extract(value, '$.research_settings.research_holdout', "
         "'$.live_min_daily_volume_usd', '$.live_liquidity_guard_enabled', '$.hyperliquid_testnet') "
@@ -1344,6 +1349,13 @@ def entry_check(
         ))
 
     rec = get_record(strategy_id)
+    if rec and stage in {"paper", "paper_trading"} and (
+        rec["state"] == rules.STATE_DEMOTING or (since and _archive_due(rec, k) == since)
+    ):
+        checks.append(_check(
+            "demotion_pending", "Previous probation decision", None,
+            "Finish the pending demotion or archive review before another live entry.",
+        ))
     if rec and rec.get("last_demoted_at"):
         demoted = _parse_ts(rec["last_demoted_at"])
         wait = int(k["reentry_cooldown_days"])
@@ -1915,9 +1927,12 @@ def demote(
         raise ProbationError(f"Strategy {strategy_id} not found")
     if _stage(row) != "live_graduated":
         raise ProbationError(f"{strategy_id} is not live")
-    if rec is None:
-        _save(strategy_id, state=rules.STATE_DEMOTING, size_pct=100.0, entered_at=None, entered_by=None)
-    _save(strategy_id, state=rules.STATE_DEMOTING, status_reason=reason,
+    if rec and rec["state"] == rules.STATE_DEMOTING:
+        # Repeated manual and liquidity requests must not rewrite whether
+        # this is a performance strike while the original exit is pending.
+        _finish_demotion(strategy_id)
+        return status(strategy_id)
+    _save(strategy_id, expected=rec, state=rules.STATE_DEMOTING, status_reason=reason,
           history_event={"event": "demotion_started", "actor": actor, "reason": reason,
                          "triggers": [t.get("key") for t in triggers or []], "strike": bool(strike)})
     _db().log_activity("warning", "probation", f"{strategy_id} demotion to paper started ({actor}): {reason}",
@@ -1927,6 +1942,49 @@ def demote(
             severity="warn", kind="demoting")
     _finish_demotion(strategy_id)
     return status(strategy_id)
+
+
+def _archive_due(rec: dict, k: dict) -> str | None:
+    """Only a newly recorded strike can schedule an archive, for a single paper stay."""
+    event = (rec.get("history") or [{}])[-1]
+    limit = int(k["archive_after_demotions"])
+    if (rec["state"] == rules.STATE_DEMOTED and limit and int(rec["demotion_count"]) >= limit
+            and isinstance(event, dict) and event.get("demotion_count") == rec["demotion_count"]
+            and event.get("event") == "demoted" and event.get("strike") is True):
+        return event.get("archive_paper_since")
+    return None
+
+
+def demotion_archive_current(conn: sqlite3.Connection, row: sqlite3.Row, revision: str | None) -> bool:
+    """Recheck the applicable strike, paper stay and operator limit inside the lifecycle writer."""
+    rec = _row_to_record(conn.execute(
+        "SELECT * FROM strategy_probation WHERE strategy_id=?", (row["id"],),
+    ).fetchone())
+    if not rec or not revision or revision != rec["updated_at"] or not row["stage_changed_at"]:
+        return False
+    stored = conn.execute("SELECT value FROM kv WHERE key='forven:pipeline_thresholds'").fetchone()
+    cfg = json.loads(stored[0]) if stored else {}
+    return _archive_due(rec, rules.settings(cfg)) == row["stage_changed_at"]
+
+
+def _archive_demotion(strategy_id: str, rec: dict, since: str) -> bool:
+    """A refused transition stays pending. Only a committed archive belongs in history."""
+    count = rec["demotion_count"]
+    try:
+        moved = _mod("forven.brain").transition_stage(
+            strategy_id, "archived", reason=f"Demoted from probation {count} times", actor=ACTOR, force=True,
+            evidence={"status_reason": f"probation_demoted:{count}", "expected_stage": "paper",
+                      "expected_stage_changed_at": since, "demotion_revision": rec["updated_at"]},
+        )
+    except Exception as exc:  # noqa: BLE001 — preserve the demotion for the next watchdog pass
+        log.warning("Archiving %s after %d probation demotions failed: %s", strategy_id, count, exc)
+        return False
+    if moved.get("to") != "archived" or moved.get("blocked_reason"):
+        return False
+    _save(strategy_id, expected=rec, history_event={"event": "archived", "demotion_count": count})
+    _notify(strategy_id, f"Archived: {_label(strategy_id)}",
+            f"Archived after {count} probation demotions.", severity="warn", kind="archived")
+    return True
 
 
 def _finish_demotion(strategy_id: str, cfg: dict | None = None) -> bool:
@@ -1940,32 +1998,34 @@ def _finish_demotion(strategy_id: str, cfg: dict | None = None) -> bool:
             return False
         moved = _mod("forven.brain").transition_stage(
             strategy_id, "paper", reason=f"Probation demotion: {rec.get('status_reason') or 'demoted'}",
-            actor=ACTOR, force=True,
+            actor=ACTOR, force=True, evidence={"expected_stage": "live_graduated",
+                                             "expected_stage_changed_at": row["stage_changed_at"]},
         )
-        if str(moved.get("to") or "") != "paper":
+        if moved.get("to") != "paper" or moved.get("blocked_reason"):
             log.warning("Probation demotion of %s blocked: %s", strategy_id, moved.get("blocked_reason"))
             return False
+        row = _strategy_row(strategy_id)
+    if row is None or _stage(row) not in {"paper", "paper_trading"}:
+        _save(strategy_id, expected=rec, state=rules.STATE_DEMOTED,
+              history_event={"event": "ended_outside_probation", "stage": _stage(row) if row else None})
+        return False
     started = next((h for h in reversed(rec.get("history") or []) if h.get("event") == "demotion_started"), {})
     strike = started.get("strike", True) is not False
     count = int(rec.get("demotion_count") or 0) + (1 if strike else 0)
-    _save(strategy_id, state=rules.STATE_DEMOTED, demotion_count=count,
-          last_demoted_at=_iso() if strike else rec.get("last_demoted_at"),
-          history_event={"event": "demoted", "reason": rec.get("status_reason"), "demotion_count": count,
-                         "strike": strike})
-    k = knobs(cfg)
-    limit = int(k["archive_after_demotions"])
+    event = {"event": "demoted", "reason": rec.get("status_reason"), "demotion_count": count, "strike": strike}
+    limit = int(knobs(cfg)["archive_after_demotions"])
     if strike and limit and count >= limit:
-        try:
-            _mod("forven.brain").transition_stage(
-                strategy_id, "archived", reason=f"Demoted from probation {count} times", actor=ACTOR, force=True,
-                evidence={"status_reason": f"probation_demoted:{count}"},
-            )
-            _save(strategy_id, history_event={"event": "archived", "demotion_count": count})
-        except Exception as exc:  # noqa: BLE001 — it stays in paper; retirement can still take it
-            log.warning("Archiving %s after %d probation demotions failed: %s", strategy_id, count, exc)
+        event["archive_paper_since"] = row["stage_changed_at"]
+    revision = _save(strategy_id, expected=rec, state=rules.STATE_DEMOTED, demotion_count=count,
+                     last_demoted_at=_iso() if strike else rec.get("last_demoted_at"), history_event=event)
+    pending = event.get("archive_paper_since")
+    if pending:
+        demoted = {**rec, "state": rules.STATE_DEMOTED, "updated_at": revision, "demotion_count": count}
+        if _archive_demotion(strategy_id, demoted, pending):
+            return True
     _notify(strategy_id, f"Back in paper: {_label(strategy_id)}",
             f"Demoted from probation: {rec.get('status_reason') or 'demoted'}."
-            + (f" Archived after {count} demotions." if strike and limit and count >= limit else ""),
+            + (" Archive pending. Check positions and approvals." if pending else ""),
             severity="warn", kind="demoted")
     return True
 
@@ -2234,6 +2294,11 @@ def _tick_one(sid: str, rec: dict, cfg: dict, k: dict, auto: dict, out: dict) ->
     if state == rules.STATE_DEMOTING:
         if _finish_demotion(sid, cfg):
             out["demoted"].append(sid)
+        return
+    if since := _archive_due(rec, k):
+        row = _strategy_row(sid)
+        if row and _stage(row) in {"paper", "paper_trading"} and row["stage_changed_at"] == since:
+            _archive_demotion(sid, rec, since)
         return
     if state not in rules.IN_PROBATION | {rules.STATE_GRADUATED}:
         return
