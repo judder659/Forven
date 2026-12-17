@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { dirtyFields, markField, originalValues } from '$lib/settings/dirty';
+	import type { SettingsEntry } from '$lib/settings/manifest';
 	import { formatEffective, type EffectiveRiskValue } from '$lib/settings/effective';
 	import { differsFromDefault } from '$lib/settings/values';
 	import { describeRange, numberBounds, outOfRange } from '$lib/settings/bounds';
@@ -13,7 +14,7 @@
 	export let valueHint: 'years' | undefined = undefined;
 	export let defaultValue: unknown;
 	export let value: unknown;
-	export let type: 'number' | 'text' | 'toggle' | 'select' | 'secret' | 'csv' = 'text';
+	export let type: SettingsEntry['type'] = 'text';
 	export let options: Array<{ value: string; label: string; disabled?: boolean }> = [];
 	// For `secret` fields: backend never returns the raw value, so the input
 	// always reads empty after reload. `configured` is a sibling boolean from
@@ -192,7 +193,7 @@
 		>
 			<p class="m-0 text-xs normal-case tracking-normal text-sc-ink2">{description}</p>
 			<p class="m-0 flex flex-wrap items-center gap-x-2 text-[10px] text-sc-ink3">
-				<span>Default: {defaultText}</span>
+				{#if type !== 'requirement'}<span>Default: {defaultText}</span>{/if}
 				{#if rangeText}<span>· Range: <span data-testid="range-{id}">{rangeText}{unit ? ` ${unit}` : ''}</span></span>{/if}
 			</p>
 		</div>
@@ -201,7 +202,11 @@
 			{#if inForce}
 				<span class="text-[10px] uppercase tracking-[0.08em] text-sc-ink3">Saved</span>
 			{/if}
-			{#if type === 'toggle'}
+			{#if type === 'requirement'}
+				<output {id} class={value === true ? 'text-xs text-sc-ink' : 'text-xs text-amber-300'}>
+					{value === true ? 'Required' : 'Unconfirmed by server. Check the backend version before trading.'}
+				</output>
+			{:else if type === 'toggle'}
 				<input {id} type="checkbox" checked={!!value} on:change={handleToggle} />
 			{:else if type === 'select'}
 				<select

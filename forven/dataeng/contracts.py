@@ -997,7 +997,7 @@ def venue_divergence(symbol: str, timeframe: str = "1h", *, compute: bool = True
     is no usable reading and ``compute`` is set, measures the stored HL venue
     series instead (``venue.hl_divergence``)."""
     from forven.db import kv_get
-    from forven.source_reconciliation import divergence_key
+    from forven.source_reconciliation import comparison_gap, divergence_key
 
     fs = fs_symbol(symbol)
     tf = _timeframe(timeframe)
@@ -1052,6 +1052,14 @@ def venue_divergence(symbol: str, timeframe: str = "1h", *, compute: bool = True
         checked_ts = None
     out["computed_at"] = checked_ts.strftime("%Y-%m-%dT%H:%M:%SZ") if checked_ts is not None else None
     out["overlap_bars"] = int(_num(reading.get("overlap_bars"), 0))
+    if source == "job" and raw_status in {"same_venue", "ok"}:
+        gap = comparison_gap(
+            reading, fs, tf, now=now_ts.to_pydatetime(), staleness_hours=stale_hours,
+            min_overlap_bars=min_overlap, require_close=bool(cfg.get("block_when_missing", True)),
+        )
+        if gap:
+            out.update(status="warn", detail=f"The venue comparison needs a refresh ({gap}).")
+            return out
     if raw_status == "same_venue":
         out.update(status="ok", detail="The research series is the execution venue's own data.")
         return out
@@ -1064,15 +1072,12 @@ def venue_divergence(symbol: str, timeframe: str = "1h", *, compute: bool = True
     out["max_close_divergence_pct"] = round(max_div, 4) if max_div >= 0 else None
     out["mean_abs_divergence_pct"] = round(mean_div, 4) if mean_div >= 0 else None
     measured = f"max {max_div:.2f}% (mean {mean_div:.2f}%) over {out['overlap_bars']} bars"
-    age_h = (now_ts - checked_ts).total_seconds() / 3600.0 if checked_ts is not None else None
     if max_div > limit:
         status, detail = "blocked", f"Closes differ by {measured}, beyond the {limit:.2f}% the promotion gate allows; re-validate on Hyperliquid data."
     elif raw_status == "insufficient_overlap":
         status, detail = "warn", f"Only {out['overlap_bars']} overlapping bars (the gate needs {min_overlap}); {measured}."
     elif source == "stored":
         status, detail = "warn", f"Measured from stored series: {measured}, within {limit:.2f}%; the promotion gate waits for the reconciliation job's reading."
-    elif age_h is not None and age_h > stale_hours:
-        status, detail = "warn", f"The last reading is {_ago(age_h * 3600)} old (the gate wants one within {stale_hours:.0f} h): {measured}."
     else:
         status, detail = "ok", f"Closes agree: {measured}, within the {limit:.2f}% limit."
     if not enabled and status == "blocked":

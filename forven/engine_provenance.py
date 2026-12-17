@@ -154,6 +154,7 @@ ENGINE_VERSION_LOG += ({
     "summary": "Reject custom runtime replacement and fuzzy family substitution; reject signed scalar Signal entries and record source identity. Prior results require validation against the exact implementation.",
 },)
 
+DATA_FINGERPRINT_KEY = "data_fingerprint"
 ENGINE_VERSION_KEY = "engine_version"
 
 ENGINE_VERSION_LOG += ({
@@ -224,6 +225,22 @@ def stamp_engine_version(config: dict | None) -> dict:
     return stamped
 
 
+def artifact_data_fingerprint(config: object) -> str | None:
+    """Extract the stamped fingerprint; None = pre-provenance (grandfathered).
+    Only a string is a stamp: the legacy dataset-identity dict that api_core
+    wrote under the same key reads as unstamped, never as a mismatch."""
+    blob = config
+    if isinstance(blob, (str, bytes, bytearray)):
+        try:
+            blob = json.loads(blob)
+        except Exception:
+            return None
+    if not isinstance(blob, dict):
+        return None
+    raw = blob.get(DATA_FINGERPRINT_KEY)
+    return raw if isinstance(raw, str) and raw else None
+
+
 def artifact_engine_version(config: object) -> int | None:
     """Extract the stamped engine version from a config dict or JSON text.
 
@@ -259,8 +276,10 @@ def is_stale_engine_artifact(config: object) -> bool:
 
 __all__ = [
     "BACKTEST_ENGINE_VERSION",
+    "DATA_FINGERPRINT_KEY",
     "ENGINE_VERSION_KEY",
     "ENGINE_VERSION_LOG",
+    "artifact_data_fingerprint",
     "artifact_engine_version",
     "is_stale_engine_artifact",
     "stamp_engine_version",

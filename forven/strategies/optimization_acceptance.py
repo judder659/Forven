@@ -55,6 +55,7 @@ from typing import Callable
 
 from forven.gauntlet.limits import MIN_COMPARISON_FOLDS, valid_optimization_windows
 from forven.strategies.execution_costs import selection_funding_incomplete
+from forven.transition_evidence import wfa_matches_comparison
 
 log = logging.getLogger("forven.strategies.optimization_acceptance")
 
@@ -101,29 +102,6 @@ class AcceptanceDecision:
 # ---------------------------------------------------------------------------
 # Precheck + material-change helpers
 # ---------------------------------------------------------------------------
-
-def wfa_matches_comparison(wfa: dict, comparison: dict) -> bool:
-    """Verify actual OOS folds stay inside the reserved comparison dates."""
-    from forven.transition_evidence import evidence_timestamp
-
-    start = evidence_timestamp(comparison.get("start"))
-    end = evidence_timestamp(comparison.get("end"))
-    splits = wfa.get("splits")
-    if not (start and end and isinstance(splits, list) and len(splits) == comparison.get("n_splits")):
-        return False
-    if evidence_timestamp(wfa.get("oos_start")) != start:
-        return False
-    previous = None
-    for split in splits:
-        dates = split.get("date_range") if isinstance(split, dict) else None
-        if not isinstance(dates, dict):
-            return False
-        first, last = evidence_timestamp(dates.get("split_at")), evidence_timestamp(dates.get("end"))
-        if not (first and last and start <= first < last <= end and (previous is None or previous < first)):
-            return False
-        previous = last
-    return previous == end
-
 
 def _precheck(optimization_metrics: dict, candidate_params: dict) -> tuple[bool, str]:
     """The cheap, necessary filter from the persisted optimizer result.

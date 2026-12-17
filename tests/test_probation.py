@@ -166,7 +166,9 @@ def _trade(sid, *, execution_type="paper", kernel=True, status="CLOSED", pnl_usd
 @pytest.fixture
 def admission_env(forven_db, monkeypatch, liquid_market):
     """Probation with the outside world stubbed: every entry check passes unless a test says otherwise."""
+    from tests.gauntlet_artifact_fixtures import seed_venue_comparison
 
+    seed_venue_comparison("BTC/USDT", "4h")
     state = {"transitions": [], "refusal": None, "executable": True, "pace": (6.0, 0.01)}
 
     monkeypatch.setattr(policy, "evaluate_live_evidence", lambda sid, cfg=None: {"state": "continue"})
@@ -289,6 +291,7 @@ def test_bypass_skips_neither_evidence_nor_account_checks(env):
 
 def test_watchdog_never_bypasses(env):
     _strategy("S1")
+    _automation(auto_entry=True)
     with pytest.raises(probation.ProbationError):
         probation.start("S1", actor="probation", bypass=True)
 
@@ -1212,6 +1215,11 @@ def _robustness_row(
     else:
         cfg_blob["baseline_result_id"] = "validated"
     metrics = {**passing_payloads()[result_type], "verdict": verdict}
+    if result_type == "walk_forward":
+        metrics["baseline_hurdle"] = {"n_days": 150, "alpha_pct": 1.0}
+    if result_type == "regime_split":
+        metrics["profitable_regime_share"] = 0.25 if verdict == "FAIL" else 0.75
+        metrics.pop("profitable_regime_pct")
     if verdict == "NOT_APPLICABLE":
         metrics = {"verdict": verdict, "not_applicable": True}
     if params_hash is not None:
@@ -1241,7 +1249,9 @@ def _robustness_row(
 
 def test_probation_requires_core_robustness_tests_and_saves_holdout_shots(forven_db, monkeypatch, liquid_market):
     import forven.policy as policy
+    from tests.gauntlet_artifact_fixtures import seed_venue_comparison
 
+    seed_venue_comparison("BTC/USDT", "4h")
     holdout_submits = []
     monkeypatch.setattr(policy, "_backtest_pace", lambda metrics: (6.0, 0.01))
     monkeypatch.setattr(policy, "_check_engine_artifact_freshness", lambda sid: (True, "fresh"))
@@ -1269,11 +1279,10 @@ def test_probation_requires_core_robustness_tests_and_saves_holdout_shots(forven
     assert "Cost stress" in check["detail"] and "Parameter jitter" in check["detail"] and "Monte Carlo" in check["detail"]
     assert holdout_submits == [False]
 
-    # Cost stress FAIL + others PASS -> blocked with robustness_failed, still no holdout shot spent.
+    # A measured failure on each required test stays visible.
     _robustness_row("S1", "cost_stress", verdict="FAIL", hours_ago=3)
     _robustness_row("S1", "param_jitter", verdict="NOT_APPLICABLE", hours_ago=3)
     _robustness_row("S1", "monte_carlo", verdict="PASS", hours_ago=3)
-    # Optional diagnostic tests failing do not block by default.
     _robustness_row("S1", "walk_forward", verdict="FAIL", hours_ago=3)
     _robustness_row("S1", "regime_split", verdict="FAIL", hours_ago=3)
 
@@ -1288,19 +1297,29 @@ def test_probation_requires_core_robustness_tests_and_saves_holdout_shots(forven
     assert probation.get_record("S1") is None
     assert holdout_submits == [False, False, False]
 
-    # Newer cost_stress PASS -> all 3 required tests pass (NOT_APPLICABLE jitter counts as pass), holdout shot fires!
+    # A saved false or an old client cannot waive a failed walk-forward.
     _robustness_row("S1", "cost_stress", verdict="PASS", hours_ago=1)
+    cfg = probation.config()
+    cfg["probation"]["require_walk_forward"] = False
+    report = probation.entry_check("S1", cfg, submit_holdout_when_clear=True)
+    assert report["eligible"] is False and report["version"] is None
+    assert report["failing"][0]["failed_tests"] == ["Walk-forward"]
+    assert holdout_submits == [False] * 4
+
+    # All four pass, including a legitimate jitter exemption. A specialist
+    # may qualify with a failed market-regime grade unless the operator opts in.
+    _robustness_row("S1", "walk_forward", verdict="PASS", hours_ago=1)
     report = probation.entry_check("S1", submit_holdout_when_clear=True)
     assert report["eligible"] is True
-    assert holdout_submits == [False, False, False, True]
+    cleared = next(c for c in report["checks"] if c["key"] == "robustness")
+    assert cleared["passed_tests"] == ["cost_stress", "param_jitter", "monte_carlo", "walk_forward"]
+    assert holdout_submits == [False] * 4 + [True]
 
-    # Toggling walk_forward on enforces it too.
-    cfg = probation.config()
-    cfg["probation"]["require_walk_forward"] = True
+    cfg["probation"]["require_regime_split"] = True
     strict_report = probation.entry_check("S1", cfg)
     assert not strict_report["eligible"]
     check = next(c for c in strict_report["failing"] if c["key"] == "robustness")
-    assert check["code"] == "robustness_failed" and "Walk-forward" in check["detail"]
+    assert check["code"] == "robustness_failed" and check["failed_tests"] == ["Regime split"]
 
 
 def test_robustness_verdicts_ignore_mismatched_params_and_stale_engine(forven_db):
@@ -1549,6 +1568,7 @@ def test_admission_rechecks_paper_evidence_at_commit(admission_env, monkeypatch,
     """Exercise the real writer after a correction to the already checked sample."""
     from forven import brain
 
+    _automation(auto_entry=True)
     monkeypatch.setattr(brain, "verify_backtest_exists_for_stage_transition", lambda *a: (True, "ok"))
     monkeypatch.setattr("forven.strategies.registry.runtime_unloadable_reason", lambda *a: None)
     _strategy()

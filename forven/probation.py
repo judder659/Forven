@@ -38,7 +38,7 @@ import time
 from collections.abc import Sequence
 from contextlib import nullcontext
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
 from forven import probation_rules as rules
 
@@ -49,7 +49,7 @@ READY_KV_KEY = "forven:probation:ready"
 # Bump when entry_check's checks or their sizing change, so a ready list written
 # by older code is recomputed instead of shown (after #246 a pre-restart list
 # still sized every strategy at full size and read "no room live").
-READY_FORMAT = 14
+READY_FORMAT = 15
 # A list older than this is recomputed on read (the watchdog writes it hourly).
 READY_MAX_AGE_SECONDS = 2 * 3600
 # Held-back tests the hourly watchdog may start per run for strategies that pass
@@ -136,6 +136,21 @@ def get_automation() -> dict[str, Any]:
     return out
 
 
+def automation_enabled(
+    switch: Literal["auto_entry", "auto_graduate"], *, conn: sqlite3.Connection | None = None,
+) -> bool:
+    """Require current operator consent for an automatic increase in exposure."""
+    try:
+        # A caller may still hold the read snapshot from a long fleet scan.
+        # Take a fresh read for preflight and the exact writer for commit.
+        with (nullcontext(conn) if conn is not None else _db().get_db()) as read_conn:
+            with _db().kv_read_scope(connection=read_conn):
+                return get_automation().get(switch) is True
+    except Exception as exc:  # noqa: BLE001 — unreadable consent cannot authorize a new risk.
+        log.warning("Cannot verify probation automation %s: %s", switch, exc)
+        return False
+
+
 def set_automation(changes: dict, *, actor: str, confirm: str | None = None) -> dict[str, Any]:
     """Change what Forven does on its own.
 
@@ -143,23 +158,26 @@ def set_automation(changes: dict, *, actor: str, confirm: str | None = None) -> 
     per-strategy click, and turning automatic demotion OFF removes a safety net:
     each needs the typed ``PROBATION`` confirmation.
     """
-    current = rules.automation(_db().kv_get(AUTOMATION_KV_KEY, None))
-    wanted = dict(current)
-    for key in rules.AUTOMATION_DEFAULTS:
-        if key in changes and changes[key] is not None:
-            wanted[key] = bool(changes[key])
-    riskier = (
-        (wanted["auto_entry"] and not current["auto_entry"])
-        or (wanted["auto_graduate"] and not current["auto_graduate"])
-        or (not wanted["auto_demote"] and current["auto_demote"])
-    )
-    if riskier and str(confirm or "").strip().upper() != rules.CONFIRM_PHRASE:
-        raise ProbationError(
-            f'Type {rules.CONFIRM_PHRASE} to confirm: this lets Forven move real money without asking each time',
-            needs_confirm=rules.CONFIRM_PHRASE,
+    # Serialize the read and patch. A simultaneous edit of a different switch
+    # must not restore permission the operator has just withdrawn.
+    with _db().kv_write_scope():
+        current = rules.automation(_db().kv_get(AUTOMATION_KV_KEY, None))
+        wanted = dict(current)
+        for key in rules.AUTOMATION_DEFAULTS:
+            if key in changes and changes[key] is not None:
+                wanted[key] = bool(changes[key])
+        riskier = (
+            (wanted["auto_entry"] and not current["auto_entry"])
+            or (wanted["auto_graduate"] and not current["auto_graduate"])
+            or (not wanted["auto_demote"] and current["auto_demote"])
         )
-    stored = {**wanted, "changed_by": actor, "changed_at": _iso()}
-    _db().kv_set(AUTOMATION_KV_KEY, stored)
+        if riskier and str(confirm or "").strip().upper() != rules.CONFIRM_PHRASE:
+            raise ProbationError(
+                f'Type {rules.CONFIRM_PHRASE} to confirm: this lets Forven move real money without asking each time',
+                needs_confirm=rules.CONFIRM_PHRASE,
+            )
+        stored = {**wanted, "changed_by": actor, "changed_at": _iso()}
+        _db().kv_set(AUTOMATION_KV_KEY, stored)
     _db().log_activity(
         "warning" if riskier else "info",
         "probation",
@@ -167,7 +185,7 @@ def set_automation(changes: dict, *, actor: str, confirm: str | None = None) -> 
         + ", ".join(f"{k}={'on' if v else 'off'}" for k, v in wanted.items()),
         {"automation": wanted, "actor": actor},
     )
-    return get_automation()
+    return stored
 
 
 # --- the record ----------------------------------------------------------------
@@ -219,7 +237,7 @@ def _allocation_block(strategy_id: str, size: float, *, conn: Any = None) -> str
 
 def _save(
     strategy_id: str, *, conn: Any = None, expected: dict | None = None,
-    evidence_version: str | None = None, **fields,
+    evidence_version: str | None = None, automatic: bool = False, **fields: Any,
 ) -> str:
     """Check the decision under the writer lock, append its event and return the new revision."""
     event = fields.pop("history_event", None)
@@ -239,6 +257,10 @@ def _save(
             )):
                 raise ProbationError("Probation changed during the check. Refresh and try again.")
             if fields.get("size_pct", current["size_pct"]) > current["size_pct"]:
+                if automatic:
+                    switch = "auto_graduate" if fields["size_pct"] == 100 else "auto_entry"
+                    if current["size_locked"] or not automation_enabled(switch, conn=conn):
+                        raise ProbationError("An automatic size increase is no longer authorized.")
                 blocked, _, _ = entry_permission(strategy_id, conn=conn)
                 if blocked or current["state"] != rules.STATE_ACTIVE:
                     raise ProbationError(blocked or "Probation is no longer active")
@@ -1093,7 +1115,8 @@ def _admission_sources(conn: Any, strategy_id: str, contract: dict) -> str:
     digest.update(repr(tuple(demotion) if demotion else None).encode())
     setting = conn.execute(
         "SELECT CASE WHEN json_valid(value) THEN json_extract(value, '$.research_settings.research_holdout', "
-        "'$.live_min_daily_volume_usd', '$.live_liquidity_guard_enabled', '$.hyperliquid_testnet') "
+        "'$.live_min_daily_volume_usd', '$.live_liquidity_guard_enabled', '$.hyperliquid_testnet', "
+        "'$.data_engine_settings.source_reconciliation') "
         "ELSE value END FROM kv WHERE key='forven:settings'"
     ).fetchone()
     digest.update(str(setting[0] if setting else None).encode())
@@ -1117,6 +1140,46 @@ def _admission_sources(conn: Any, strategy_id: str, contract: dict) -> str:
     return digest.hexdigest()
 
 
+def _capital_data_checks(strategy_id: str, contract: dict) -> list[dict[str, Any]]:
+    """Check the actual admitted costs and current venue evidence without fetching anything."""
+    checks: list[dict[str, Any]] = []
+    if contract.get("include_funding") is True:
+        baseline = _confirmation_reference(strategy_id, contract)
+        metrics = _json(baseline["metrics_json"], {}) if baseline is not None else {}
+        complete = _mod("forven.strategies.execution_costs").confirmation_funding_complete(metrics)
+        checks.append(_check(
+            "funding", "Confirmation funding costs", True if complete else None,
+            "Funding verified on the confirmation and its scored trades." if complete else
+            "Verify funding on the admitted confirmation. Backfill missing history before revalidation.",
+            code=None if complete else "funding_incomplete",
+        ))
+    policy = _mod("forven.policy")
+    try:
+        # A fresh profile may have saved only unrelated preferences. Use
+        # the same enabled-by-default comparison the settings screen shows.
+        engine = _db().kv_get("forven:settings", {}).get("data_engine_settings", {})
+        defaults = _mod("forven.dataeng.settings").default_data_engine_settings_payload()
+        source = {**defaults["source_reconciliation"], **engine.get("source_reconciliation", {})}
+        if source["enabled"] is False:
+            return checks
+        ok, detail = policy._evaluate_source_divergence_gate(
+            strategy_id, {"data_engine_settings": {"source_reconciliation": source}},
+        )
+    except Exception:
+        ok, detail = False, policy.GateRejection(
+            "Verify the saved source comparison and its settings.", reason_code="source_reconciliation_pending",
+        )
+    if not ok:
+        code, kind = policy.classify_rejection_reason(detail)
+        checks.append(_check(
+            "source_reconciliation", "Venue price comparison", None if kind == "evidence" else False,
+            str(detail), code=code,
+        ))
+    else:
+        checks.append(_check("source_reconciliation", "Venue price comparison", True, str(detail)))
+    return checks
+
+
 def _admission_inputs(cfg: dict, k: dict, verdicts: dict) -> dict:
     """Bind the verdicts and the rules that judged them to a paper-to-live decision."""
     return {
@@ -1125,7 +1188,7 @@ def _admission_inputs(cfg: dict, k: dict, verdicts: dict) -> dict:
     }
 
 
-def admission_version(row: Any, *, conn: Any = None) -> str:
+def admission_version(row: Any, *, conn: Any = None) -> str | None:
     """Recompute the preflight fingerprint without running jobs or writing normalized config."""
     policy = _mod("forven.policy")
     with _db().kv_read_scope(connection=conn) as conn:
@@ -1138,8 +1201,13 @@ def admission_version(row: Any, *, conn: Any = None) -> str:
         k = rules.settings(cfg)
         if k["max_strategies"] and _probation_count(conn) >= k["max_strategies"]:
             raise ProbationError("All probation slots are occupied. Keep collecting paper evidence.")
+        if any(check["ok"] is not True for check in _capital_data_checks(row["id"], contract)):
+            return None
         required = [test for test, _ in rules.required_robustness_tests(k)]
         verdicts = robustness_verdicts(row["id"], required, contract=contract, cfg=cfg) if required else {}
+        # Matching a fingerprint of a failed review cannot authorize entry.
+        if any(verdicts.get(test, {}).get("status") != "pass" for test in required):
+            return None
     return _evidence_version(row, contract, coin, rows, (_admission_inputs(cfg, k, verdicts), sources))
 
 
@@ -1181,6 +1249,7 @@ def entry_check(
     with _db().kv_read_scope() as conn:
         rows = _paper_rows(conn, strategy_id, coin)
         sources = _admission_sources(conn, strategy_id, contract)
+        checks.extend(_capital_data_checks(strategy_id, contract))
     sample = _paper_sample(rows, since, contract)
     confirmation = sample["confirmation"]
     pace, coverage, paper_edge = _edge_measurements(strategy_id, contract, coin, sample["rows"])
@@ -1386,6 +1455,7 @@ def entry_check(
                 label for t, label in required_tests if verdicts.get(t, {}).get("status") not in {"pass", "fail"}
             ]
             passed_labels = [label for t, label in required_tests if verdicts.get(t, {}).get("status") == "pass"]
+            passed_tests = [t for t, _ in required_tests if verdicts.get(t, {}).get("status") == "pass"]
             if failed_labels or missing_labels:
                 parts = []
                 if failed_labels:
@@ -1400,11 +1470,12 @@ def entry_check(
                 checks.append(_check(
                     "robustness", "Robustness tests", False if failed_labels else None, "; ".join(parts),
                     code=code, failed_tests=failed_labels or None, missing_tests=missing_labels or None,
+                    passed_tests=passed_tests,
                 ))
             else:
                 checks.append(_check(
                     "robustness", "Robustness tests", True,
-                    "passed " + ", ".join(passed_labels),
+                    "passed " + ", ".join(passed_labels), passed_tests=passed_tests,
                 ))
         except Exception as exc:  # noqa: BLE001 — fail closed before real money
             checks.append(_check(
@@ -1465,14 +1536,17 @@ def entry_check(
             f"Paper trades {len(coins)} coins; probation trades the home coin {coins[0]} only, "
             "and the other coins resume in paper if it is demoted"
         )
+    eligible = all(c["ok"] is True for c in checks)
     return {
         "strategy_id": strategy_id,
-        "eligible": all(c["ok"] is True for c in checks),
+        "eligible": eligible,
         "deflated_sharpe": comparison or None,
         "coin_volume": coin_volume,
         "checks": checks,
         "failing": [c for c in checks if c["ok"] is not True],
-        "version": _evidence_version(row, contract, coin, rows, (_admission_inputs(cfg, k, verdicts), sources)),
+        "version": _evidence_version(
+            row, contract, coin, rows, (_admission_inputs(cfg, k, verdicts), sources),
+        ) if eligible else None,
         "slow": slow,
         "trades_per_month": None if pace is None else round(pace, 2),
         "paper_days": paper_days,
@@ -1557,13 +1631,11 @@ def _review_robustness_result(name: str, metrics: dict, stored: dict, cfg: dict)
     absent = [field for field in needed.get(name, ()) if payload.get(field) is None]
     if absent:
         return "missing", f"Re-run validation for {', '.join(absent)}."
-    gate = cfg.get("gauntlet") or {}
     floors = cfg.get("safety_floors") or {}
     thresholds = cfg.get("robustness_thresholds") or {}
-    reason = None
     if name == "walk_forward":
-        reason = policy._wfa_consistency_reason(payload, policy._wfa_thresholds(gate, floors), thresholds, floors)
-    if not reason:
+        reason = policy.probation_walk_forward_rejection(metrics, payload, cfg)
+    else:
         reason = policy.measured_live_robustness_rejection({name: payload}, cfg)
     if not reason and name == "param_jitter":
         reason = policy._jitter_reason(payload, thresholds, floors)
@@ -1631,8 +1703,9 @@ def robustness_verdicts(
             name = policy._canonicalize_gauntlet_verdict_test(row["result_type"])
             if name in settled:
                 continue
-            stamp = evidence.result_object(row["config_json"])
-            if stamp is None or not binding.accepts(row, stamp):
+            stamp = evidence.result_object(row["config_json"]) or {}
+            metrics = binding.validated_metrics(row, stamp)
+            if metrics is None:
                 continue
             stamped = str(stamp.get("params_hash") or "").strip()
             if stamped and stamped != current:
@@ -1642,7 +1715,6 @@ def robustness_verdicts(
                 result.update(stale=True, detail="Re-run validation with the current engine, source and market data.")
                 settled.add(name)
                 continue
-            metrics = evidence.result_object(row["metrics_json"]) or {}
             status, detail = _review_robustness_result(name, metrics, stamp, cfg)
             # A pending or incomplete retry cannot erase a measured failure,
             # nor authorize a held-back run on the strength of an older pass.
@@ -1709,6 +1781,8 @@ def start(
     cfg = cfg if cfg is not None else config()
     k = rules.settings(cfg)
     operator = _is_operator(actor)
+    if not operator and not automation_enabled("auto_entry"):
+        raise ProbationError("Automatic probation entry is disabled or cannot be verified.")
     if operator and str(confirm or "").strip().upper() != rules.CONFIRM_PHRASE:
         raise ProbationError(
             f"Type {rules.CONFIRM_PHRASE} to confirm: this trades real money", needs_confirm=rules.CONFIRM_PHRASE
@@ -1814,6 +1888,8 @@ def set_size(strategy_id: str, size_pct: float | None, *, actor: str, confirm: s
         if size >= 100:
             raise ProbationError("Full size requires graduation")
         if size > rec["size_pct"]:
+            if not _is_operator(actor) and (rec["size_locked"] or not automation_enabled("auto_entry")):
+                raise ProbationError("An automatic size increase is no longer authorized.")
             if block := _size_increase_block(record, blocks_new_entries(strategy_id), k):
                 raise ProbationError(block)
             if size > earned:
@@ -1823,7 +1899,8 @@ def set_size(strategy_id: str, size_pct: float | None, *, actor: str, confirm: s
                 )
         version = record["evidence_version"]
     manual = size_pct is not None
-    _save(strategy_id, expected=rec, evidence_version=version, size_pct=size, size_locked=manual,
+    _save(strategy_id, expected=rec, evidence_version=version, automatic=not _is_operator(actor),
+          size_pct=size, size_locked=manual,
           history_event={"event": "size_set" if manual else "ladder_resumed", "actor": actor, "size_pct": size})
     _db().log_activity("info", "probation", f"{strategy_id} probation size set to {size:g}% by {actor}",
                        {"strategy_id": strategy_id, "size_pct": size})
@@ -1880,6 +1957,8 @@ def graduate(
     if blocked:
         raise ProbationError(blocked)
     operator = _is_operator(actor)
+    if not operator and (rec["size_locked"] or not automation_enabled("auto_graduate")):
+        raise ProbationError("Automatic graduation is locked, disabled or cannot be verified.")
     phrase = _mod("forven.exchange.risk").GO_LIVE_CONFIRM_PHRASE
     if operator and str(confirm or "").strip().upper() != phrase:
         raise ProbationError(f"Type {phrase} to confirm full size", needs_confirm=phrase)
@@ -1889,7 +1968,7 @@ def graduate(
             "Cannot graduate to full size: " + "; ".join(f"{c['label']}: {c['detail']}" for c in report["failing"]),
             checks=report["checks"],
         )
-    _save(strategy_id, expected=rec, evidence_version=report["evidence_version"],
+    _save(strategy_id, expected=rec, evidence_version=report["evidence_version"], automatic=not operator,
           state=rules.STATE_GRADUATED, size_pct=100.0, size_locked=False, status_reason=None,
           history_event={"event": "graduated", "actor": actor, "bypassed": []})
     _db().log_activity("warning", "probation", f"{strategy_id} graduated from probation to full size ({actor})",
@@ -2171,6 +2250,8 @@ def _ready_rules(k: dict, cfg: dict | None = None) -> str:
         inputs["liquidity"] = {key: settings.get(key) for key in (
             "live_min_daily_volume_usd", "live_liquidity_guard_enabled", "hyperliquid_testnet",
         )}
+        engine = settings.get("data_engine_settings")
+        inputs["source_reconciliation"] = engine.get("source_reconciliation") if isinstance(engine, dict) else None
     return hashlib.sha256(json.dumps(inputs, sort_keys=True, default=str).encode()).hexdigest()
 
 
@@ -2339,7 +2420,7 @@ def _tick_one(sid: str, rec: dict, cfg: dict, k: dict, auto: dict, out: dict) ->
     ladder = rules.ladder_size_pct(record["live_trades"], k)
     if ladder >= 100.0:
         report = graduation_check(sid, rec, cfg, record)
-        if report["eligible"] and auto["auto_graduate"]:
+        if report["eligible"] and auto["auto_graduate"] and automation_enabled("auto_graduate"):
             graduate(sid, actor=ACTOR, cfg=cfg)
             out["graduated"].append(sid)
             return
@@ -2349,8 +2430,9 @@ def _tick_one(sid: str, rec: dict, cfg: dict, k: dict, auto: dict, out: dict) ->
                     f"{record['live_trades']} live trades inside its backtest's range. Graduate it on its page.",
                     kind="graduation_ready")
         ladder = float(k["step_size_pct"])
-    if auto["auto_entry"] and not rec["size_locked"] and 100.0 > ladder > float(rec["size_pct"]):
-        _save(sid, expected=rec, evidence_version=record["evidence_version"], size_pct=ladder,
+    if (auto["auto_entry"] and 100.0 > ladder > float(rec["size_pct"])
+            and automation_enabled("auto_entry")):
+        _save(sid, expected=rec, evidence_version=record["evidence_version"], automatic=True, size_pct=ladder,
               history_event={"event": "size_step", "actor": ACTOR, "size_pct": ladder})
         _notify(sid, f"Probation size up: {_label(sid)}",
                 f"{record['live_trades']} live trades inside its backtest's range: now {ladder:g}% size.",
@@ -2480,7 +2562,7 @@ def _refresh_ready(cfg: dict, k: dict, auto: dict, out: dict) -> None:
     ready: list[dict[str, Any]] = []
     for entry in _ready_entries(cfg, holdout_submits=HOLDOUT_SUBMITS_PER_TICK):
         sid = entry["strategy_id"]
-        if entry["eligible"] and auto["auto_entry"]:
+        if entry["eligible"] and auto["auto_entry"] and automation_enabled("auto_entry"):
             try:
                 start(sid, actor=ACTOR, cfg=cfg)
                 out["started"].append(sid)

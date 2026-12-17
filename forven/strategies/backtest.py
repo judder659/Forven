@@ -6336,6 +6336,25 @@ def resolve_leverage(params: dict | None, explicit: float | None = None, *, sett
     return resolve_default_leverage(settings)
 
 
+def _execution_family(runtime_type: str) -> str:
+    """Keep exact registered variants such as funding_mean_reversion on their own implementation."""
+    from forven.strategies.registry import _TYPE_MAP
+
+    family = resolve_strategy_family(runtime_type)
+    uses_builtin = family in _VECTORIZABLE_TYPES and family not in {"funding", "funding_direction"}
+    if runtime_type in _TYPE_MAP and not uses_builtin:
+        return runtime_type
+    return family
+
+
+def _shared_kernel_trades(trades: list[dict]) -> bool:
+    """A legacy execution path can return plausible fills while ignoring sizing controls."""
+    return bool(trades) and all(
+        "equity_at_entry" in trade and "size_units" in trade and "size_fraction_raw" in trade
+        for trade in trades
+    )
+
+
 def backtest_strategy(
     strategy_id: str,
     asset: str,
@@ -6442,13 +6461,7 @@ def backtest_strategy(
 
     original_strategy_type = str(strategy_type or "").strip()
 
-    # Check if exact strategy type exists in registry - use it directly if so
-
-    # This prevents custom strategies like "funding_mean_reversion" from being
-
-    # incorrectly mapped to the "funding" family (which requires live funding data)
-
-    from forven.strategies.registry import _TYPE_MAP, discover
+    from forven.strategies.registry import discover
     from forven.strategies.sandbox_proxy import SandboxOnlyStrategy, is_sandbox_only_type
 
     # A sandbox-only type is resolved by its exact module in the worker.
@@ -6456,20 +6469,7 @@ def backtest_strategy(
     if not is_sandbox_only_type(original_strategy_type):
         discover()
 
-    resolved_family_type = resolve_strategy_family(original_strategy_type)
-    family_variant_uses_builtin = (
-        resolved_family_type in _VECTORIZABLE_TYPES
-        and resolved_family_type not in {"funding", "funding_direction"}
-    )
-    if original_strategy_type in _TYPE_MAP and (
-        resolved_family_type == original_strategy_type or not family_variant_uses_builtin
-    ):
-
-        family_strategy_type = original_strategy_type
-
-    else:
-
-        family_strategy_type = resolved_family_type
+    family_strategy_type = _execution_family(original_strategy_type)
 
     params, validation_error, risk_parity_warning = _validate_backtest_execution_parity(
         original_strategy_type,
@@ -7001,12 +7001,7 @@ def backtest_strategy(
     if execution_identity:
         metrics["execution_identity"] = execution_identity
     metrics["execution_contract"] = contract
-    # Legacy execution can return plausible trades while ignoring the profile.
-    # The shared kernel supplies entry-capital and concrete-unit evidence.
-    if not executed_trades or not all(
-        "equity_at_entry" in trade and "size_units" in trade and "size_fraction_raw" in trade
-        for trade in executed_trades
-    ):
+    if not _shared_kernel_trades(executed_trades):
         metrics["execution_contract"]["execution_model"] = "unverified"
     result = {
         "trades": oos_trades, # returns OOS trades for UI visualization
@@ -8019,6 +8014,7 @@ def walk_forward(
     initial_capital: float = 10000.0,
     as_of: str | None = None,
     oos_start: str | None = None,
+    confirmation_contract: dict | None = None,
 ) -> dict:
     """Chronological rolling-origin validation for a fixed parameter set.
 
@@ -8103,7 +8099,10 @@ def walk_forward(
 
     original_strategy_type = str(strategy_type or "").strip()
 
-    family_strategy_type = resolve_strategy_family(original_strategy_type)
+    family_strategy_type = (
+        _execution_family(original_strategy_type) if confirmation_contract is not None
+        else resolve_strategy_family(original_strategy_type)
+    )
 
     params, validation_error, risk_parity_warning = _validate_backtest_execution_parity(
         original_strategy_type,
@@ -8461,9 +8460,26 @@ def walk_forward(
 
         return {"error": f"Parameter lookback ({max_lookback}) exceeds or equals available bars per split ({split_size})"}
 
-    warmup = 210
+    from forven.strategies.execution_contract import EXECUTION_WARMUP, make_contract
+
+    warmup = EXECUTION_WARMUP
     # Validate the same signal/execution semantics deployed by the paper scanner.
     regime_gate = False
+    if confirmation_contract is not None:
+        from forven.strategies.identity import source_identity
+
+        # Measure the resolved settings sent to the worker. Merely copying
+        # the requested contract would conceal default or parameter drift.
+        execution = make_contract(
+            runtime_type=original_strategy_type, asset=asset, timeframe=resolved_timeframe,
+            params=params, identity=source_identity(original_strategy_type, strategy_cls),
+            leverage=float(leverage), fee_bps=resolved_fee_bps, slippage_bps=resolved_slippage_bps,
+            initial_capital=float(initial_capital), execution_controls=execution_controls,
+            trade_mode=resolved_trade_mode, regime_gate=regime_gate,
+            include_funding=resolved_include_funding, warmup=warmup,
+        )
+        if execution != confirmation_contract:
+            return {"error": "Walk-forward execution differs from the confirmation backtest.", "confirmation_mismatch": True}
 
     dataset_fingerprint = _walk_forward_frame_fingerprint(df)
 
@@ -8641,6 +8657,12 @@ def walk_forward(
     }
     if initial_train_bars_override is not None:
         result["oos_start"] = df.index[initial_train_bars_override].isoformat()
+    if confirmation_contract is not None:
+        if source_identity(original_strategy_type, strategy_cls) != execution["execution_identity"]:
+            return {"error": "Strategy source changed during the walk-forward.", "confirmation_mismatch": True}
+        if all_oos_trades and not _shared_kernel_trades(all_oos_trades):
+            return {"error": "Walk-forward trades are missing execution sizing evidence.", "confirmation_mismatch": True}
+        result["execution_contract"] = execution
 
     # Does the OOS edge beat buy-and-hold and a zero-search trend rule over the same
     # days and costs? Measured here, where the per-fold OOS curves and the candles

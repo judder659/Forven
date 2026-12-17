@@ -43,9 +43,10 @@ import math
 import time
 from typing import Any
 
+from forven.engine_provenance import DATA_FINGERPRINT_KEY, artifact_data_fingerprint
+
 log = logging.getLogger("forven.data_provenance")
 
-DATA_FINGERPRINT_KEY = "data_fingerprint"
 DATA_FINGERPRINT_DETAIL_KEY = "data_fingerprint_detail"
 # The dataset identity dict (checksum/rows/span/market/as_of) that api_core
 # stamps; it once lived under DATA_FINGERPRINT_KEY and shadowed the hash.
@@ -168,22 +169,6 @@ def stamp_data_fingerprint(config: dict | None, symbol: str, timeframe: str) -> 
     except Exception:
         log.debug("data fingerprint stamping failed for %s %s", symbol, timeframe, exc_info=True)
     return stamped
-
-
-def artifact_data_fingerprint(config: object) -> str | None:
-    """Extract the stamped fingerprint; None = pre-provenance (grandfathered).
-    Only a string is a stamp: the legacy dataset-identity dict that api_core
-    wrote under the same key reads as unstamped, never as a mismatch."""
-    blob = config
-    if isinstance(blob, (str, bytes, bytearray)):
-        try:
-            blob = json.loads(blob)
-        except Exception:
-            return None
-    if not isinstance(blob, dict):
-        return None
-    raw = blob.get(DATA_FINGERPRINT_KEY)
-    return raw if isinstance(raw, str) and raw else None
 
 
 def is_stale_data_artifact(config: object, symbol: str, timeframe: str) -> bool:

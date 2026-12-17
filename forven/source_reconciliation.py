@@ -23,6 +23,7 @@ sweep, and a momentary KV lock is swallowed (the value simply refreshes next run
 from __future__ import annotations
 
 import logging
+import sys
 from datetime import datetime, timezone
 from typing import Any
 
@@ -67,6 +68,48 @@ def canonical_symbol(symbol: str) -> str:
 def divergence_key(symbol: str, timeframe: str) -> str:
     """KV key for a series' pre-computed divergence (read cache-only by the gate)."""
     return f"forven:data:divergence:{canonical_symbol(symbol)}:{str(timeframe).strip().lower()}"
+
+
+def comparison_gap(
+    reading: dict, symbol: str, timeframe: str, *, now: datetime, staleness_hours: float,
+    min_overlap_bars: int, require_close: bool = True,
+) -> str | None:
+    """Shared by read-only admission and diagnostics. No network, file reads or writes."""
+    from forven.gauntlet.legitimacy import measurement_count
+    from forven.transition_evidence import evidence_timestamp
+
+    if (not isinstance(reading.get("symbol"), str)
+            or canonical_symbol(reading["symbol"]) != canonical_symbol(symbol)
+            or reading.get("timeframe") != timeframe):
+        return "different market or interval"
+    if (reading.get("live_venue") != _LIVE_VENUE or not isinstance(reading.get("backtest_source"), str)
+            or not reading["backtest_source"].strip()):
+        return "unverified sources"
+    checked = evidence_timestamp(reading.get("checked_at"))
+    if checked is None:
+        return "unparseable timestamp"
+    age = (now - checked).total_seconds() / 3600
+    if age < 0 or age > staleness_hours:
+        return f"stale reading, {age:.0f}h old" if age >= 0 else "future timestamp"
+    if reading.get("status") == "same_venue":
+        return None if reading["backtest_source"] == _LIVE_VENUE else "inconsistent venue evidence"
+    if reading.get("status") != "ok":
+        return str(reading.get("status") or "no comparison")
+    overlap = measurement_count(reading, "overlap_bars")
+    if overlap is None or overlap < min_overlap_bars:
+        return "insufficient overlap"
+    # The job can run successfully on old files. Timestamp the last candle
+    # that both venues actually supplied, separately from the job itself.
+    if require_close or "last_common_close_at" in reading:
+        close = evidence_timestamp(reading.get("last_common_close_at"))
+        if close is None or close > checked:
+            return "verify the latest shared closed candle"
+        if (now - close).total_seconds() > staleness_hours * 3600:
+            return "stale shared candles"
+    maximum = reading.get("max_divergence_pct")
+    if type(maximum) not in (float, int) or not 0 <= maximum <= sys.float_info.max:
+        return "unparseable divergence"
+    return None
 
 
 def _distinct_pairs(rows: list[Any]) -> list[tuple[str, str]]:
@@ -120,6 +163,9 @@ def _ts_close_frame(frame: pd.DataFrame | None) -> pd.DataFrame | None:
     df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True, errors="coerce")
     df["close"] = pd.to_numeric(df["close"], errors="coerce")
     df = df.dropna(subset=["timestamp", "close"])
+    df = df.loc[(df["close"] > 0) & (df["close"] < float("inf"))]
+    # A duplicate timestamp must never multiply the overlap in an inner join.
+    df = df.drop_duplicates("timestamp", keep="last").sort_values("timestamp")
     if df.empty:
         return None
     return df[["timestamp", "close"]]
@@ -227,9 +273,10 @@ def reconcile_one(
     """Compute (but do not persist) the divergence payload for one series.
 
     Returns the exact dict shape that gets written to KV. ``status`` is one of
-    ``ok`` | ``insufficient_overlap`` | ``fetch_error`` | ``same_venue``; the gate
-    treats anything other than ``ok`` as MISSING (fail-open by default).
+    ``ok`` | ``insufficient_overlap`` | ``fetch_error`` | ``same_venue``.
+    The gate separately checks the age of the job and of the compared data.
     """
+    from forven.data import _timeframe_to_ms
     from forven.market_data import fetch_hyperliquid_candles
 
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -282,10 +329,16 @@ def reconcile_one(
     if backtest_frame is None or live_frame is None:
         return {**base, "status": "fetch_error"}
 
+    duration = pd.Timedelta(milliseconds=_timeframe_to_ms(timeframe))
+    cutoff = pd.Timestamp(now_iso) - duration
+    backtest_frame = backtest_frame.loc[backtest_frame["timestamp"] <= cutoff]
+    live_frame = live_frame.loc[live_frame["timestamp"] <= cutoff].tail(int(lookback_bars))
     metrics = reconcile_close_prices(backtest_frame, live_frame)
     overlap = int(metrics.get("overlap_bars", 0))
+    common = live_frame.loc[live_frame["timestamp"].isin(backtest_frame["timestamp"]), "timestamp"]
     payload = {
         **base,
+        "last_common_close_at": (common.max() + duration).isoformat() if not common.empty else None,
         "overlap_bars": overlap,
         "max_divergence_pct": float(metrics.get("max_divergence_pct", 0.0)),
         "mean_divergence_pct": float(metrics.get("mean_divergence_pct", 0.0)),

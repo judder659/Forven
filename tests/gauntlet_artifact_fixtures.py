@@ -40,11 +40,27 @@ from forven.engine_provenance import BACKTEST_ENGINE_VERSION
 
 __all__ = [
     "artifact_config_json",
+    "bound_walk_forward",
     "passing_payloads",
     "insert_gauntlet_artifacts",
     "bind_validation_steps",
     "bind_adapter_confirmation",
+    "seed_venue_comparison",
 ]
+
+
+def seed_venue_comparison(symbol: str, timeframe: str, **overrides: object) -> None:
+    """Supply one fresh, cached market comparison without any network access."""
+    from forven.db import kv_set
+    from forven.source_reconciliation import canonical_symbol, divergence_key
+
+    kv_set(divergence_key(symbol, timeframe), {
+        "symbol": canonical_symbol(symbol), "timeframe": timeframe, "status": "ok",
+        "backtest_source": "binance", "live_venue": "hyperliquid",
+        "overlap_bars": 480, "max_divergence_pct": 0.4, "mean_divergence_pct": 0.03,
+        "last_common_close_at": (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(),
+        "checked_at": datetime.now(timezone.utc).isoformat(), **overrides,
+    })
 
 
 def artifact_config_json(**extra) -> str:
@@ -52,6 +68,59 @@ def artifact_config_json(**extra) -> str:
     config = {"engine_version": BACKTEST_ENGINE_VERSION}
     config.update(extra)
     return json.dumps(config)
+
+
+def bound_walk_forward(
+    metrics: dict, *, contract: dict, baseline_result_id: str, start: str, end: str,
+    as_of: str | None = None, params: dict | None = None, whole_window: bool = True,
+) -> tuple[dict, dict]:
+    """Attach a dated, confirmation-bound execution to a test's chosen fold scores."""
+    from forven.market_data import INTERVAL_TO_MS
+    from forven.transition_evidence import evidence_timestamp
+    from forven.util import params_fingerprint
+
+    symbol, timeframe = contract["asset"], contract["timeframe"]
+    bar = timedelta(milliseconds=INTERVAL_TO_MS[timeframe])
+    first, last = evidence_timestamp(start), evidence_timestamp(end)
+    assert first and last
+    if not whole_window:
+        first += contract["warmup"] * bar
+    prefix = first - 1000 * bar
+    splits = []
+    count = len(metrics["splits"])
+    width = ((last - first) // bar + 1) // count
+    assert width >= 2
+    funding = {"funding_applied": True, "funding_complete": True} if contract["include_funding"] else {}
+    for i, fold in enumerate(metrics["splits"]):
+        left = first + i * width * bar
+        right = last if i == count - 1 else left + (width - 1) * bar
+        ins = {**funding, "sharpe": 4 / 3, "total_trades": 24, **fold.get("in_sample", {})}
+        oos = {**funding, "sharpe": fold.get("oos_sharpe"), "total_trades": fold.get("oos_trades", 8),
+               **fold.get("out_of_sample", {})}
+        splits.append({
+            **fold, "split": i + 1, "date_range": {
+                "start": prefix.isoformat(), "train_end": (left - bar).isoformat(),
+                "split_at": left.isoformat(), "end": right.isoformat(),
+            },
+            "in_sample": {**ins, "start_date": prefix.isoformat(), "end_date": (left - bar).isoformat()},
+            "out_of_sample": {**oos, "start_date": left.isoformat(), "end_date": right.isoformat()},
+        })
+    avg_is = sum(fold["in_sample"]["sharpe"] for fold in splits) / count
+    avg_oos = sum(fold["out_of_sample"]["sharpe"] for fold in splits) / count
+    total = sum(fold["out_of_sample"]["total_trades"] for fold in splits)
+    aggregate = {**funding, "total_trades": total, "trades": total, **metrics.get("aggregate_oos", {})}
+    dates = {"start_date": prefix.isoformat(), "oos_start": first.isoformat(), "end_date": last.isoformat(),
+             "as_of": as_of, "symbol": symbol, "timeframe": timeframe}
+    return (
+        {"avg_is_sharpe": round(avg_is, 5), "avg_oos_sharpe": round(avg_oos, 5),
+         "degradation": round(1 - avg_oos / avg_is, 5) if avg_is > 0 else 1,
+         **metrics, **dates, "splits": splits, "execution_contract": contract, "trade_mode": contract["trade_mode"],
+         "aggregate_oos": aggregate},
+        {"engine_version": BACKTEST_ENGINE_VERSION, "status": "succeeded", "baseline_result_id": baseline_result_id,
+         "params_hash": params_fingerprint(contract["params"] if params is None else params),
+         "execution_identity": contract["execution_identity"],
+         "request": {**dates, "n_splits": count, "baseline_result_id": baseline_result_id}},
+    )
 
 
 def bind_adapter_confirmation(strategy_id: str, workflow_id: str) -> str:

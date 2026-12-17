@@ -14,6 +14,7 @@ from typing import Any
 
 from forven import engine_provenance
 from forven.strategies.execution_contract import _asset, _object, accepted_execution, contract_error, parameter_identity
+from forven.strategies.execution_costs import confirmation_funding_complete
 
 _LIVE_STAGES = {"live_graduated", "deployed", "live"}
 _OPERATOR_ACTORS = {"api", "ui", "manual", "user"}
@@ -289,16 +290,10 @@ def validated_contract(
     if "params" in config and (not isinstance(config["params"], dict) or
                                parameter_identity(contract["runtime_type"], config["params"]) != contract["params_hash"]):
         raise ValueError("The backtest parameters disagree with the execution evidence. Run a fresh backtest.")
-    if contract["include_funding"]:
-        # Funding is charged for held bars. Whole-window coverage is useful
-        # context but cannot stand in for actual charges on these trades.
-        measured = metrics.get("out_of_sample", metrics)
-        if (not isinstance(measured, dict)
-                or any(proof.get("funding_applied") is not True or proof.get("funding_complete") is not True
-                       for proof in (metrics, measured))):
-            raise FundingEvidenceError(
-                "Funding costs are incomplete. Backfill funding history in Data and rerun the saved settings."
-            )
+    if contract["include_funding"] and not confirmation_funding_complete(metrics):
+        raise FundingEvidenceError(
+            "Funding costs are incomplete. Backfill funding history in Data and rerun the saved settings."
+        )
     return contract
 
 

@@ -21,6 +21,7 @@ from forven.transition_evidence import (
     is_nonresult_validation_row,
     optimizer_market_matches,
     result_object,
+    walk_forward_matches_confirmation,
 )
 
 
@@ -204,6 +205,7 @@ def _reuse(
         CostStressBody, MonteCarloBody, ParamJitterBody, RegimeSplitBody, WalkForwardBody,
     )
     from forven.strategies.live_revalidation import validated_contract
+    from forven.symbols import normalize_symbol
 
     sid = strategy["id"]
     for baseline in origin.execute(
@@ -232,7 +234,8 @@ def _reuse(
     common = dict(strategy_id=sid, symbol=strategy["symbol"], timeframe=strategy["timeframe"], as_of=inputs["as_of"])
     expected = {
         "walk_forward": WalkForwardBody(
-            **common, n_splits=int(wf.get("n_folds") or 5), train_ratio=float(wf.get("in_sample_pct") or 0.7),
+            **common, baseline_result_id=rid, n_splits=int(wf.get("n_folds") or 5),
+            train_ratio=float(wf.get("in_sample_pct") or 0.7),
             start_date=optimizer["selection_window"]["start"], end_date=optimizer["validation_window"]["end"],
             oos_start=optimizer["validation_window"]["start"],
         ),
@@ -257,6 +260,15 @@ def _reuse(
                 or cfg.get("execution_identity") != contract["execution_identity"]
                 or not cfg.get("params_hash") or cfg["params_hash"] != _validation_params_hash(strategy["params"], kind)
                 or not artifact_data_fingerprint(cfg) or is_stale_data_artifact(cfg, record["symbol"], record["timeframe"])):
+            continue
+        if kind == "walk_forward" and (
+            cfg.get("baseline_result_id") != rid
+            or record["timeframe"] != baseline["timeframe"]
+            or normalize_symbol(record["symbol"]).symbol != normalize_symbol(baseline["symbol"]).symbol
+            or not walk_forward_matches_confirmation(
+                baseline, result_object(baseline["config_json"]) or {}, cfg["request"], metrics,
+            )
+        ):
             continue
         _insert(scratch, "backtest_results", dict(record))
         stamps[record["result_id"]] = _result_stamp(record)
@@ -509,6 +521,18 @@ def _battery(workflow: dict, required: set[str]) -> dict:
             "engine_version": cfg["engine_version"], "measured": True, "result_id": evidence["result_id"],
             "verdict": str(out.get("verdict") or "")[:32],
         }
+        if kind == "walk_forward":
+            # The paper decision may accept enough positive periods despite
+            # excessive deterioration. Preserve the actual grade before the
+            # temporary result disappears. This receipt remains paper-only.
+            from forven.policy import _validation_row_to_verdict_payload
+
+            vote = _validation_row_to_verdict_payload(kind, metrics, cfg)
+            measured[kind].update(
+                raw_verdict=str(metrics.get("verdict") or "").strip().upper()[:32],
+                rescued_by_fold_pass_rate=out.get("rescued_by_fold_pass_rate") is True,
+                folds=vote.get("folds"), pass_rate=vote.get("pass_rate"),
+            )
         # This disposable workflow does not dispatch the regular worker.
         # Bind the exact measured result here, including cached jobs whose
         # dispatch IDs belong to the original database.

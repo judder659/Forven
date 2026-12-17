@@ -638,6 +638,16 @@ def _update_result_row(
                 reason = "Gauntlet validation was cancelled or superseded. Review the current workflow."
             elif config.get("params_hash") != _validation_params_hash(row["params"], row["result_type"]):
                 reason = "Strategy parameters changed during validation. Re-run validation for the current strategy."
+            elif row["result_type"] == "walk_forward" and config.get("baseline_result_id"):
+                execution = (metrics or {}).get("execution_contract")
+                measured = execution.get("execution_identity") if isinstance(execution, dict) else None
+                captured = config.get("execution_identity")
+                if not measured or (captured and captured != measured):
+                    reason = "Strategy source changed during walk-forward validation."
+                else:
+                    # A cold registry can have no identity at submission.
+                    # The worker checked the loaded source against the confirmation.
+                    config["execution_identity"] = measured
 
         config.update(config_updates or {})
         config["status"] = status
@@ -776,7 +786,7 @@ def _result_context_from_detail(result_id: str) -> dict:
 
 def _rerun_options(
     context: dict,
-    body: ParamJitterBody | CostStressBody,
+    body: ParamJitterBody | CostStressBody | WalkForwardBody,
     strategy_type: str,
     params: dict,
 ) -> dict:
@@ -787,11 +797,12 @@ def _rerun_options(
 
     if context["strategy_id"] != body.strategy_id:
         raise HTTPException(409, "The selected baseline belongs to a different strategy.")
-    if isinstance(body, CostStressBody) and (
+    if isinstance(body, (CostStressBody, WalkForwardBody)) and (
         normalize_symbol(body.symbol).symbol != normalize_symbol(context["symbol"]).symbol
         or body.timeframe != context["timeframe"]
     ):
-        raise HTTPException(409, "The cost-stress market or timeframe differs from the selected baseline.")
+        study = "cost-stress" if isinstance(body, CostStressBody) else "walk-forward"
+        raise HTTPException(409, f"The {study} market or timeframe differs from the selected baseline.")
 
     config = context["config"]
     contract = context["contract"]
@@ -998,7 +1009,7 @@ def _prepare_walk_forward_context(body: WalkForwardBody) -> dict:
         "timeframe": body.timeframe,
         "start_date": body.start_date,
         "end_date": body.end_date,
-        "baseline_result_id": None,
+        "baseline_result_id": body.baseline_result_id,
     }
 
 
@@ -1057,29 +1068,63 @@ def _run_walk_forward_analysis(body: WalkForwardBody) -> dict:
     from forven.policy import load_pipeline_config
     from forven.strategies.backtest import walk_forward
     from forven.strategies.registry import discover
+    from forven.transition_evidence import walk_forward_matches_confirmation
 
     discover()
     row = _load_strategy_row(body.strategy_id)
     strategy_type, params = _extract_strategy_info(row)
-    walk_forward_params = dict(params)
-    walk_forward_params["timeframe"] = body.timeframe
+    options = {"as_of": body.as_of}
+    symbol = body.symbol
+    if body.baseline_result_id:
+        from forven.data_provenance import is_stale_data_artifact
+        from forven.db import get_db
+        from forven.strategies.execution_contract import contract_error
+        from forven.transition_evidence import walk_forward_plan
+
+        context = _result_context_from_detail(body.baseline_result_id)
+        options = _rerun_options(context, body, strategy_type, params)
+        contract = context["contract"]
+        if error := contract_error(dict(row), contract):
+            raise HTTPException(409, error)
+        if is_stale_data_artifact(context["config"], context["symbol"], context["timeframe"]):
+            raise HTTPException(409, "Market data semantics have changed since the confirmation.")
+        if options.pop("data_venue") not in (None, "", "canonical") or options.pop("regime_gate"):
+            raise HTTPException(409, "The walk-forward cannot reproduce this venue or regime gate.")
+        # A first/last trade timestamp is not the edge of a scored candle window.
+        context.update(result_id=context["detail"].get("result_id"), start_date=context["detail"].get("start"),
+                       end_date=context["detail"].get("end"))
+        request = body.model_dump(mode="json")
+        with get_db() as conn:
+            plan = walk_forward_plan(conn, body.strategy_id, body.baseline_result_id)
+        if not walk_forward_matches_confirmation(context, context["config"], request, plan=plan):
+            raise HTTPException(409, "Walk-forward requires the confirmation's full dated holdout and data snapshot.")
+        symbol = contract["asset"]
+        walk_forward_params = dict(contract["params"])
+        options.update(
+            timeframe=body.timeframe, fee_bps=context["fee_bps"], slippage_bps=context["slippage_bps"],
+            confirmation_contract=contract,
+        )
+    else:
+        walk_forward_params = {**params, "timeframe": body.timeframe}
     result = walk_forward(
         strategy_id=body.strategy_id,
-        asset=body.symbol,
+        asset=symbol,
         strategy_type=strategy_type,
         params=walk_forward_params,
         n_splits=body.n_splits,
         in_sample_pct=body.train_ratio,
         start_date=body.start_date,
         end_date=body.end_date,
-        as_of=body.as_of,
         oos_start=body.oos_start,
+        **options,
     )
     if not isinstance(result, dict):
         raise HTTPException(500, "Walk-forward analysis returned an invalid payload")
     error_detail = str(result.get("error") or "").strip()
     if error_detail:
-        raise HTTPException(400, error_detail)
+        raise HTTPException(409 if result.get("confirmation_mismatch") else 400, error_detail)
+    if body.baseline_result_id and not walk_forward_matches_confirmation(context, context["config"], request, result):
+        raise HTTPException(409, "Measured walk-forward dates or execution differ from the confirmation.")
     aggregate_oos = result.get("aggregate_oos") if isinstance(result.get("aggregate_oos"), dict) else {}
     aggregate_trade_count = int(
         _coerce_float(aggregate_oos.get("total_trades", aggregate_oos.get("trades")), 0.0) or 0

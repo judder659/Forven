@@ -244,7 +244,7 @@ def _insert_required_validation_results(strategy_id: str, *, failing: str | None
 
 def _bind_confirmation_backtest(strategy_id: str) -> None:
     """Attach the exact execution evidence required by a paper promotion."""
-    from tests.gauntlet_artifact_fixtures import bind_validation_steps
+    from tests.gauntlet_artifact_fixtures import bind_validation_steps, bound_walk_forward, passing_payloads
 
     contract = make_contract(
         runtime_type="rsi_momentum", asset="ETH", timeframe="1m", params={},
@@ -254,15 +254,27 @@ def _bind_confirmation_backtest(strategy_id: str) -> None:
         include_funding=False, warmup=EXECUTION_WARMUP,
     )
     result_id = f"confirmation-{strategy_id}"
+    start, end = "2025-01-01", "2025-07-01"
     _insert_backtest_result(
         strategy_id, result_type="backtest", result_id=result_id,
         metrics={"total_trades": 42, "sharpe": 1.2, "profit_factor": 1.5, "max_drawdown_pct": 0.10,
                  "total_return_pct": 0.08, "win_rate": 0.52},
-        config={"status": "succeeded", "execution_contract": contract},
+        config={"status": "succeeded", "execution_contract": contract, "whole_window": True},
     )
     workflow = create_or_get_workflow(strategy_id=strategy_id, settings_snapshot={})
     _insert_required_validation_results(strategy_id)
+    scores, job = bound_walk_forward(
+        passing_payloads()["walk_forward"], contract=contract, baseline_result_id=result_id, start=start, end=end,
+    )
     with get_db() as conn:
+        conn.execute(
+            "UPDATE backtest_results SET symbol='ETH', timeframe='1m', start_date=?, end_date=? WHERE strategy_id=?",
+            (start, end, strategy_id),
+        )
+        conn.execute(
+            "UPDATE backtest_results SET metrics_json=?, config_json=? WHERE strategy_id=? AND result_type='walk_forward'",
+            (json.dumps(scores), json.dumps(job), strategy_id),
+        )
         bind_validation_steps(conn, workflow["id"])
         conn.execute(
             "UPDATE gauntlet_steps SET status='passed', result_id=? "

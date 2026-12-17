@@ -135,6 +135,8 @@ def test_paper_to_live_graduated_triggers_positive_closure(env, monkeypatch, pro
     )
     _seed_skill("regime-trend-rsi", confidence=0.6)
     _seed_strategy("S00203", stage="paper")
+    with forven_db.get_db() as conn:
+        conn.execute("UPDATE strategies SET symbol='BTC/USDT', timeframe='4h' WHERE id='S00203'")
     _seed_task_with_citations("S00203", ["regime-trend-rsi"])
 
     result = transition_stage(

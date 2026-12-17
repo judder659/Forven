@@ -66,6 +66,39 @@ describe('Settings Backtesting area', () => {
 	});
 });
 
+describe('Walk-forward requirement for probation', () => {
+	const id = 'pipeline.probation.require_walk_forward';
+	async function show(probation: Record<string, unknown>) {
+		target = document.createElement('div');
+		document.body.appendChild(target);
+		instance = mount(SettingsAreaView, {
+			target, props: { area: 'lab', settings: { probation }, visibleSubsections: ['lab-pipeline-probation'] },
+		});
+		await flush();
+	}
+
+	it('shows the enforced walk-forward pass without an opt-out and leaves regime grading optional', async () => {
+		await show({ require_walk_forward: true });
+		const rule = target.querySelector(`output[id="${id}"]`)!;
+		expect(rule.textContent).toContain('Required');
+		expect(rule.closest('details')).toBeNull();
+		expect(target.querySelector(`input[id="${id}"]`)).toBeNull();
+		const regime = target.querySelector<HTMLInputElement>('[id="pipeline.probation.require_regime_split"]')!;
+		expect(regime.checked).toBe(false);
+		regime.click();
+		await flush();
+		expect(get(pendingValues)).toEqual({ 'pipeline.probation.require_regime_split': true });
+	});
+
+	it.each([false, undefined, 'true'])('warns on unconfirmed server value %s without offering reset', async (value) => {
+		await show({ require_walk_forward: value, require_regime_split: true });
+		expect(target.querySelector(`output[id="${id}"]`)?.textContent).toContain('Unconfirmed by server');
+		expect(target.querySelector(`[data-testid="reset-${id}"]`)).toBeNull();
+		expect(target.querySelector<HTMLInputElement>('[id="pipeline.probation.require_regime_split"]')?.checked).toBe(true);
+		expect(get(dirtyFields).size).toBe(0);
+	});
+});
+
 describe('Legacy probation recommendations', () => {
 	async function show(settings: Record<string, unknown>) {
 		target = document.createElement('div');

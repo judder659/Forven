@@ -21,7 +21,10 @@ from forven.robustness.engine import holdout_settings, holdout_state
 from forven.strategies import registry
 from forven.strategies.execution_contract import capture_confirmation
 from forven.util import params_fingerprint
-from tests.gauntlet_artifact_fixtures import bind_validation_steps, insert_gauntlet_artifacts
+from tests.gauntlet_artifact_fixtures import (
+    bind_validation_steps, bound_walk_forward, insert_gauntlet_artifacts, passing_payloads,
+    seed_venue_comparison,
+)
 from tests.test_promotion_execution_contract import _contract
 
 pytestmark = [pytest.mark.dsr_gate_default, pytest.mark.gate_plan_defaults]
@@ -55,6 +58,7 @@ def offline(forven_db: object, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
         }},
     })
     db.kv_set("daemon_state", {"account_equity": 50_000, "exchange_account": {"account_equity": 50_000}})
+    seed_venue_comparison("ETH/USDT", "1h")
     return contacts
 
 
@@ -69,6 +73,7 @@ def _paper_candidate(sid: str, *, slow: bool, narrow_returns: bool = False) -> N
                "sharpe": 1.3, "profit_factor": 1.8, "avg_trade_pct": sum(returns) / len(returns)}
     cutoff = research_holdout.current_cutoff(holdout_settings())
     assert cutoff is not None
+    start, end = (cutoff - timedelta(days=180)).isoformat(), (cutoff - timedelta(hours=1)).isoformat()
     cfg: dict[str, Any] = {"engine_version": BACKTEST_ENGINE_VERSION, "status": "succeeded"}
     with db.get_db() as conn:
         conn.execute(
@@ -80,7 +85,7 @@ def _paper_candidate(sid: str, *, slow: bool, narrow_returns: bool = False) -> N
             (sid, sid, json.dumps(metrics), since, rid, since, since),
         )
         for result_id, kind, scores, meta in (
-            (rid, "backtest", metrics, {**cfg, "params": {}, "execution_contract": _contract()}),
+            (rid, "backtest", metrics, {**cfg, "params": {}, "whole_window": True, "execution_contract": _contract()}),
             ("search-" + sid, "optimization", {"n_trials": 100}, cfg),
             ("sealed-" + sid, "holdout", {"verdict": "PASS", "cutoff": cutoff.isoformat(),
                                           "out_of_sample": {"total_trades": 20, "total_return_pct": .063}},
@@ -92,7 +97,14 @@ def _paper_candidate(sid: str, *, slow: bool, narrow_returns: bool = False) -> N
                 VALUES (?, ?, ?, 'ETH/USDT', '1h', ?, ?, ?)""",
                 (result_id, sid, kind, json.dumps(scores), json.dumps(meta), since),
             )
-        insert_gauntlet_artifacts(conn, sid, symbol="ETH/USDT", created_at=since)
+        conn.execute("UPDATE backtest_results SET start_date=?, end_date=? WHERE result_id=?", (start, end, rid))
+        measured, job = bound_walk_forward(
+            {**passing_payloads()["walk_forward"], "baseline_hurdle": {"n_days": 180, "alpha_pct": 3.0}},
+            contract=_contract(), baseline_result_id=rid, start=start, end=end,
+        )
+        insert_gauntlet_artifacts(conn, sid, symbol="ETH/USDT", created_at=since, overrides={"walk_forward": measured})
+        conn.execute("UPDATE backtest_results SET config_json=? WHERE result_id=?",
+                     (json.dumps(job), f"{sid}-walk_forward"))
 
     trades = []
     for i, net in enumerate(returns):
@@ -234,4 +246,50 @@ def test_a_qualified_candidate_cannot_duplicate_live_coin_risk(offline: list[str
     with pytest.raises(probation.ProbationError, match="already trades ETH long live"):
         probation.start(sid, actor="api", confirm="PROBATION")
     assert not probation.get_record(sid) and probation.order_scale(sid)[0] == 0
+    assert not offline
+
+
+@pytest.mark.parametrize(("change", "code"), [
+    ("grade", "robustness_failed"), ("unpriced", "robustness_missing"), ("dates", "robustness_missing"),
+])
+def test_paper_preview_and_both_start_paths_agree_without_touching_protected_evidence(
+    offline: list[str], change: str, code: str,
+) -> None:
+    from fastapi import HTTPException
+
+    from forven.routers import lifecycle
+    from forven.routers import probation as routes
+
+    sid = "S-REVIEW"
+    _paper_candidate(sid, slow=False)
+    initial = lifecycle.read_paper_live_readiness(sid)
+    assert initial["ready"] and initial["target_stage"] == "probation"
+    original = holdout_state(sid)
+    with db.get_db() as conn:
+        rid = f"{sid}-walk_forward"
+        metrics = json.loads(conn.execute(
+            "SELECT metrics_json FROM backtest_results WHERE result_id=?", (rid,),
+        ).fetchone()[0])
+        if change == "grade":
+            metrics.update(verdict="FAIL", robust=False)
+        elif change == "unpriced":
+            metrics["splits"][1]["out_of_sample"]["funding_complete"] = False
+        else:
+            metrics["splits"][0]["date_range"]["train_end"] = metrics["splits"][0]["date_range"]["split_at"]
+        conn.execute("UPDATE backtest_results SET metrics_json=? WHERE result_id=?", (json.dumps(metrics), rid))
+    preview = lifecycle.read_paper_live_readiness(sid)
+    assert not preview["ready"] and preview["steps"][0]["reason_code"] == code
+    entry = routes.read_strategy_probation(sid)["entry"]
+    assert entry["eligible"] is False and entry["version"] is None
+    assert [c["code"] for c in entry["failing"]] == [code]
+    with pytest.raises(HTTPException) as refusal:
+        routes.start_strategy_probation(sid, routes.ProbationStartBody(confirm="PROBATION", bypass=True))
+    assert refusal.value.status_code == 400 and "Walk-forward" in refusal.value.detail["message"]
+    probation.set_automation({"auto_entry": True}, actor="test", confirm="PROBATION")
+    probation.tick()
+    assert probation.get_record(sid) is None and probation.order_scale(sid)[0] == 0
+    assert holdout_state(sid) == original
+    with db.get_db() as conn:
+        assert conn.execute("SELECT stage FROM strategies WHERE id=?", (sid,)).fetchone()[0] == "paper"
+        assert conn.execute("SELECT COUNT(*) FROM backtest_results WHERE result_type='holdout'").fetchone()[0] == 1
     assert not offline

@@ -3106,6 +3106,7 @@ def run_walk_forward(workflow: dict[str, Any], step: dict[str, Any]) -> dict[str
     settings = _workflow_settings(workflow)
     wf_cfg = settings.get("walk_forward") if isinstance(settings.get("walk_forward"), dict) else {}
     selection_window, validation_window = _workflow_optimization_windows(workflow)
+    confirmation_id = None
     if workflow.get("created_at") and workflow.get("id"):
         optimization = _latest_step_output(workflow["id"], "validation_optimization")
         payload = _load_result_payload(optimization.get("result_id"))
@@ -3115,6 +3116,10 @@ def run_walk_forward(workflow: dict[str, Any], step: dict[str, Any]) -> dict[str
         if (selection_window != config["selection_window"]
                 or any(validation_window.get(k) != config["validation_window"].get(k) for k in ("start", "end"))):
             return _calendar_hold("The walk-forward dates no longer match this workflow's optimizer.")
+        baseline = _workflow_baseline(workflow)
+        if not baseline:
+            return _calendar_hold("Walk-forward needs this workflow's completed confirmation backtest.")
+        confirmation_id = baseline["result_id"]
     tf = str(row.get("timeframe") or "1h")
     n_splits = int(wf_cfg.get("n_folds") or 5)
     train_ratio = float(wf_cfg.get("in_sample_pct") or 0.7)
@@ -3164,9 +3169,12 @@ def run_walk_forward(workflow: dict[str, Any], step: dict[str, Any]) -> dict[str
                 end_date=end_date,
                 as_of=_workflow_as_of(workflow),
                 oos_start=oos_start,
+                baseline_result_id=confirmation_id,
             )
         )
     except Exception as exc:
+        if confirmation_id and getattr(exc, "status_code", None) == 409:
+            return _calendar_hold(str(exc.detail))
         skip = _non_required_skip("walk_forward", workflow, str(getattr(exc, "detail", exc)))
         if skip is not None:
             return skip

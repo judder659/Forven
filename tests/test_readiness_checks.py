@@ -7,7 +7,7 @@ import asyncio
 import pytest
 
 import forven.policy as policy
-from forven import research_holdout
+from forven import probation, research_holdout
 from forven.db import get_db, kv_get, kv_set
 from forven.readiness_checks import READINESS_CHECKS_MIGRATION_KEY
 from forven.readiness_checks import apply_readiness_checks as _apply
@@ -100,26 +100,52 @@ def _insert(sid: str, stage: str) -> None:
         )
 
 
-def test_paper_live_readiness_includes_the_real_gate(forven_db, monkeypatch):
+@pytest.mark.parametrize(("ok", "expected_code"), [
+    (None, "robustness_missing"), (False, "robustness_failed"), (True, None),
+])
+def test_paper_live_readiness_includes_the_real_gate(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch, ok: bool | None, expected_code: str | None,
+) -> None:
     _insert("S-PL", "paper")
     calls = []
 
-    def fake_gate(sid, from_stage, to_stage, **kwargs):
-        calls.append((sid, from_stage, to_stage, kwargs))
-        return False, "Paper Sharpe t-stat 0.40 below 1.00"
+    def fake_gate(sid: str, **kwargs: object) -> dict:
+        calls.append((sid, kwargs))
+        check = {"key": "robustness", "label": "Robustness", "detail": "Walk-forward", "ok": ok,
+                 "code": expected_code, "passed_tests": ["walk_forward"] if ok else []}
+        return {"eligible": ok is True, "checks": [check], "failing": [] if ok else [check]}
 
-    monkeypatch.setattr(policy, "evaluate_promotion", fake_gate)
+    monkeypatch.setattr(probation, "entry_check", fake_gate)
+    monkeypatch.setattr(policy, "evaluate_promotion", lambda *a, **kw: pytest.fail("obsolete direct live gate"))
 
     without = policy.check_paper_live_readiness("S-PL")
     assert not any(step["name"] == "live_gate" for step in without["steps"])
     assert calls == []
 
     report = policy.check_paper_live_readiness("S-PL", include_gate=True)
-    gate = report["steps"][-1]
-    assert gate["name"] == "live_gate" and gate["status"] == "failed"
-    assert "t-stat" in gate["detail"] and gate.get("reason_code")
-    assert report["ready"] is False
-    assert calls == [("S-PL", "paper", "live_graduated", {"record_rejection": False, "dry_run": True})]
+    gate, = report["steps"]
+    assert report["target_stage"] == "probation"
+    assert gate["name"] == "live_gate" and gate["status"] == ("passed" if ok else "failed")
+    assert gate.get("reason_code") == expected_code
+    if not ok:
+        assert "Walk-forward" in gate["detail"]
+        assert gate["kind"] == ("merit" if ok is False else "evidence")
+    assert report["ready"] is (ok is True)
+    assert calls == [("S-PL", {"submit_holdout": False})]
+
+
+@pytest.mark.parametrize("response", [
+    None, {"eligible": True, "checks": []},
+    {"eligible": True, "checks": [{"key": "robustness", "ok": True}]},
+    {"eligible": True, "checks": [{"key": "robustness", "ok": None}]},
+])
+def test_incomplete_reports_cannot_display_ready(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch, response: dict | None,
+) -> None:
+    _insert("S-PL", "paper")
+    monkeypatch.setattr(probation, "entry_check", lambda *a, **kw: response)
+    step = policy._live_gate_step("S-PL")
+    assert step["status"] == "failed" and step["reason_code"] == "probation_unavailable"
 
 
 def test_live_gate_step_refuses_non_paper_strategies(forven_db):

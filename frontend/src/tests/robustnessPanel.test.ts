@@ -286,6 +286,41 @@ describe('RobustnessPanel', () => {
 		expect(backtestingMocks.getRobustnessResult).toHaveBeenCalledWith('WF-HISTORY');
 		expect(target.textContent).toContain('PASS');
 		expect(target.textContent).toContain('0.910');
+		expect(target.querySelector('[data-testid="wf-baseline-pending"]')?.textContent).toContain('probation stays pending');
+	});
+
+	it.each([
+		[null, '—', false],
+		[0, '0.0%', false],
+		[0.35, '35.0%', false],
+		[0.4, '40.0%', true],
+	] as const)('uses the recorded walk-forward degradation limit and keeps missing values distinct (%s)', async (loss, display, failed) => {
+		const persisted = buildPersistedWalkForwardResult('WF-CAP');
+		persisted.payload = {
+			verdict: failed ? 'FAIL' : 'PASS',
+			avg_is_sharpe: null,
+			degradation: loss,
+			verdict_thresholds: { max_degradation: 0.35 },
+			baseline_hurdle: { status: 'insufficient_evidence', live_mode: 'enforce' },
+			splits: [{ split: 1, bars: 100, out_of_sample: { total_trades: 17 } }],
+		};
+		backtestingMocks.getRobustnessResult.mockResolvedValue(persisted);
+		app = mount(RobustnessPanel, {
+			target,
+			props: {
+				strategyId: 'S0001', backtestHistory: [buildBacktestHistoryItem()],
+				validationHistory: [buildValidationHistoryItem('WF-CAP', 'succeeded')],
+				defaultSymbol: 'BTC/USDT', defaultTimeframe: '1h', symbolSuggestions: ['BTC/USDT'],
+			},
+		});
+		await waitForCondition(() => target.querySelector('[data-testid="wf-degradation"]') !== null);
+		const degradation = target.querySelector('[data-testid="wf-degradation"]')!;
+		expect(degradation.textContent?.trim()).toBe(display);
+		expect(degradation.classList.contains('text-red-400')).toBe(failed);
+		expect(target.textContent).toContain('Limit at test 35.0%');
+		expect(target.querySelector('[data-testid="wf-baseline-pending"]')?.textContent).toContain('probation stays pending');
+		const row = target.querySelector('[data-testid="runner-body-walk_forward"] tbody tr')!;
+		expect([...row.querySelectorAll('td')].map(cell => cell.textContent)).toEqual(['1', '100', '—', '—', '17', '—']);
 	});
 
 	it('shows the out-of-sample baseline hurdle next to a walk-forward result', async () => {
@@ -325,7 +360,8 @@ describe('RobustnessPanel', () => {
 		expect(panel).toContain('−6.4%');
 		expect(panel).toContain('Newey–West standard error 5.3%/yr · 5 daily lags');
 		expect(panel).toContain('does not adjust for other strategies');
-		expect(panel).toContain('->paper observed · ->live blocks');
+		expect(panel).toContain('When tested · Paper observed · Probation enforced');
+		expect(target.querySelector('[data-testid="wf-baseline-pending"]')).toBeNull();
 		expect(panel).toContain('310 OOS days');
 	});
 

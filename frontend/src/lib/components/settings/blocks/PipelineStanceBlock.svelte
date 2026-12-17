@@ -12,7 +12,7 @@
 	const PRESET_ID = 'pipeline.pipeline_preset';
 	const presetEntry = SETTINGS_MANIFEST.find((e) => e.id === PRESET_ID);
 	const pipelineEntries = SETTINGS_MANIFEST.filter(
-		(e) => e.backendSection === 'pipeline' && e.id !== PRESET_ID,
+		(e) => e.backendSection === 'pipeline' && e.id !== PRESET_ID && !e.backendPath.startsWith('probation.'),
 	);
 	const presetBundles = $derived(
 		(settings.pipeline_presets ?? {}) as Record<string, Record<string, unknown>>,

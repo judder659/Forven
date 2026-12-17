@@ -23,6 +23,9 @@ class WalkForwardBody(BaseModel):
     # Dated OOS boundary: bars before it are in-sample, bars from it to
     # end_date are split into the OOS folds (see strategies.backtest.walk_forward).
     oos_start: str | None = None
+    # A standalone study may use the current settings. Promotion evidence
+    # must identify the confirmation whose actual execution it reproduces.
+    baseline_result_id: str | None = None
 
 
 class MonteCarloBody(BaseModel):

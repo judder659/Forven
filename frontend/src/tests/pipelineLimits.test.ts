@@ -18,7 +18,7 @@ const settings = () => ({
 	robustness_thresholds: { deflated_sharpe_gate_enabled: true },
 	probation: {
 		confirm_trades: 5, slow_confirm_trades: 2, slow_confirm_days: 21, min_cost_coverage: 2,
-		graduate_trades: 10, step_trades: 5, max_strategies: 0, require_walk_forward: false,
+		graduate_trades: 10, step_trades: 5, max_strategies: 0, require_walk_forward: true,
 		require_param_jitter: true, require_cost_stress: true, require_monte_carlo: true,
 	},
 });
@@ -90,12 +90,44 @@ it('stages paper checks, capacity and progression separately and leaves automati
 		...intake,
 		probation: {
 			confirm_trades: 10, slow_confirm_trades: 5, slow_confirm_days: 30,
-			step_trades: 10, graduate_trades: 20, require_walk_forward: true,
+			step_trades: 10, graduate_trades: 20,
 		},
 	});
 	expect(button('Paper limits met').disabled).toBe(true);
 	expect(button('Progression limits met').disabled).toBe(true);
 	expect(read).not.toHaveBeenCalled();
+});
+
+it.each([false, undefined, 'true'])('does not claim progression is ready with an unconfirmed requirement (%s)', async (raw) => {
+	const data = settings();
+	show({ ...data, probation: { ...data.probation, require_walk_forward: raw } });
+	await tick();
+	expect(target.textContent).toContain('server has not confirmed the walk-forward requirement');
+	expect(target.textContent).not.toMatch(/Stage progression limits|Progression limits met/);
+	expect(button('Stage paper checks').disabled).toBe(false);
+	expect(get(dirtyFields).size).toBe(0);
+});
+
+it('ignores an obsolete opt-out in a legacy preset and leaves stricter regime checks alone', async () => {
+	const data = settings();
+	show({
+		...data, probation: { ...data.probation, require_regime_split: true },
+		pipeline_presets: { strict: { probation: { require_walk_forward: false, require_regime_split: false } } },
+	});
+	await tick();
+	const picker = target.querySelector('select')!;
+	picker.value = 'strict';
+	picker.dispatchEvent(new Event('change', { bubbles: true }));
+	markField('pipeline.probation.require_walk_forward', false);
+	await tick();
+	expect(patch()).toEqual({ pipeline_preset: 'strict' });
+	button('Stage progression limits').click();
+	await tick();
+	expect(patch()).toEqual({
+		pipeline_preset: 'strict',
+		probation: { confirm_trades: 10, slow_confirm_trades: 5, slow_confirm_days: 30, step_trades: 10, graduate_trades: 20 },
+	});
+	expect(get(pendingValues)['pipeline.probation.require_walk_forward']).toBeUndefined();
 });
 
 it('can change paper capacity alone, even when the probation limit is unavailable', async () => {
@@ -134,6 +166,6 @@ it('keeps stricter unsaved edits, disabled copying and the selected strict door'
 		gauntlet: { min_oos_profit_factor: 1.1 },
 		paper_trading: { live_require_breadth: true },
 		quick_screen: { min_trades: 99 },
-		probation: { slow_confirm_trades: 5, slow_confirm_days: 30, require_walk_forward: true },
+		probation: { slow_confirm_trades: 5, slow_confirm_days: 30 },
 	});
 });
