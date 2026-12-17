@@ -149,7 +149,26 @@
 	}
 
 	let supervisedPaper = false;
-	$: pageTitle = `${resolvePageTitle($page.url.pathname)} | ${supervisedPaper ? 'Supervised paper | ' : ''}Forven`;
+	$: pageTitle = `${resolvePageTitle($page.url.pathname)} | Forven`;
+
+	// A route can replace the layout title after its data loads. Keep the mode
+	// visible even in narrow tabs, for exactly as long as the paper banner exists.
+	function labelPaperTab(node: HTMLElement) {
+		const doc = node.ownerDocument;
+		const prefix = 'Supervised paper | ';
+		const refresh = () => {
+			if (!doc.title.startsWith(prefix)) doc.title = prefix + (doc.title || 'Forven');
+		};
+		const observer = new MutationObserver(refresh);
+		observer.observe(doc.head, { childList: true, subtree: true, characterData: true });
+		refresh();
+		return {
+			destroy() {
+				observer.disconnect();
+				if (doc.title.startsWith(prefix)) doc.title = doc.title.slice(prefix.length);
+			},
+		};
+	}
 	$: pageDescription = resolvePageDescription($page.url.pathname);
 	$: unreadChatCountLabel = $chatUnreadCount > 9 ? '9+' : String($chatUnreadCount);
 	let viewport = 1440;
@@ -335,7 +354,7 @@
 		<div class="shrink-0" bind:clientHeight={toolbarHeight}>
 			<div class="max-h-[25dvh] overflow-auto">
 				{#if supervisedPaper}
-					<div class="flex flex-wrap items-center gap-x-3 border-b border-sc-line2 bg-sc-panel2 px-3 py-1.5 text-xs text-sc-ink2" data-testid="supervised-paper">
+					<div use:labelPaperTab class="flex flex-wrap items-center gap-x-3 border-b border-sc-line2 bg-sc-panel2 px-3 py-1.5 text-xs text-sc-ink2" data-testid="supervised-paper">
 						<strong class="text-sc-accent">Supervised paper</strong>
 						<span>Simulated trades · Held-back tests stay sealed</span>
 					</div>

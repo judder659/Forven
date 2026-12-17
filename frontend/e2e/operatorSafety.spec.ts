@@ -10,6 +10,24 @@ test.beforeEach(async ({ page, request }) => {
 
 test.afterEach(async ({ page }) => page.unrouteAll({ behavior: 'wait' }));
 
+test('only a disarmed supervised installation labels the tab through late title changes', async ({ page }) => {
+	let armed = false;
+	await page.route(/\/api\/health(?:\?.*)?$/, r => r.fulfill({
+		json: { status: 'ok', supervised_paper: true, mainnet_armed: armed },
+	}));
+	await page.goto('/paper-trades');
+	await expect(page.getByTestId('supervised-paper')).toBeVisible();
+	await expect(page).toHaveTitle(/^Supervised paper \| Paper Trades/);
+	await page.evaluate(() => { document.title = 'Late strategy name · Lab'; });
+	await expect(page).toHaveTitle('Supervised paper | Late strategy name · Lab');
+	armed = true;
+	const checked = page.waitForResponse(/\/api\/health(?:\?.*)?$/);
+	await page.reload();
+	await checked;
+	await expect(page.getByTestId('supervised-paper')).toHaveCount(0);
+	await expect(page).not.toHaveTitle(/Supervised paper/);
+});
+
 async function shell(page: Page, options: { failed?: boolean; paused?: boolean; withCap?: boolean } = {}) {
 	const account = {
 		network: 'mainnet', account_scope: 'a'.repeat(64), source: 'exchange',
