@@ -102,6 +102,130 @@ def _engine_hold() -> tuple[str, str]:
     return sid, original_id
 
 
+def _assert_report_blocked(sid: str, original: str, reason: str) -> None:
+    from forven.strategies import live_revalidation
+    from forven.strategies.execution_check import accept_backtest, execution_check
+
+    check = execution_check(sid)
+    assert not check["executable"] and not check["actions"]["accept_backtest"]
+    assert not check["candidates"] and reason in check["candidate_block"]
+    # Even a current digest is not permission to bypass eligibility on the write path.
+    with get_db() as conn:
+        row = dict(conn.execute("SELECT * FROM strategies WHERE id=?", (sid,)).fetchone())
+        result = conn.execute("SELECT * FROM backtest_results WHERE result_id='fresh'").fetchone()
+        accepted = live_revalidation.accepted_live_baseline(conn, row)
+        context = live_revalidation.review_context(conn, row, accepted)
+        digest = live_revalidation.backtest_review_id(context, result)
+    with pytest.raises(ValueError, match=reason):
+        accept_backtest(sid, "fresh", reason="Review engine repair", review_id=digest)
+    assert execution_check(sid)["accepted"]["result_id"] == original
+
+
+@pytest.mark.parametrize("field,value", [
+    ("leverage", 5), ("fee_bps", 0), ("slippage_bps", 0), ("initial_capital", 50000),
+    ("trade_mode", "both"), ("regime_gate", True), ("warmup", 100),
+    ("execution_controls", {"sizing_mode": "fixed", "fixed_size": 500, "stop_loss_pct": 5}),
+    ("include_funding", False),
+])
+def test_engine_repair_cannot_change_accepted_execution(
+    forven_db: object, field: str, value: object,
+) -> None:
+    sid, original = _engine_hold()
+    with get_db() as conn:
+        if field == "include_funding":
+            conn.execute(
+                "UPDATE strategy_events SET details_json=json_set(details_json,"
+                "'$.execution_validation.contract.include_funding',json('true')) WHERE from_state=to_state",
+            )
+        conn.execute(
+            "UPDATE backtest_results SET config_json=json_set(config_json,?,json(?)) WHERE result_id='fresh'",
+            ("$.execution_contract." + field, json.dumps(value)),
+        )
+    _assert_report_blocked(sid, original, field)
+
+
+@pytest.mark.parametrize("change,reason", [
+    ("UPDATE backtest_results SET start_date=NULL WHERE result_id='fresh'", "window"),
+    ("UPDATE backtest_results SET end_date='2024-01-01' WHERE result_id='fresh'", "window"),
+    ("UPDATE backtest_results SET metrics_json=json_set(metrics_json,'$.out_of_sample.total_trades',0)"
+     " WHERE result_id='fresh'", "scored trades"),
+    ("UPDATE backtest_results SET metrics_json=json_set(metrics_json,'$.out_of_sample.total_trades',12,"
+     "'$.out_of_sample.total_return_pct',-0.1) WHERE result_id='fresh'", "total_return_pct"),
+    ("UPDATE backtest_results SET metrics_json=json_set(metrics_json,'$.out_of_sample.total_trades',12,"
+     "'$.out_of_sample.start_date','2024-12-31','$.out_of_sample.end_date','2025-12-31') "
+     "WHERE result_id='fresh'", "window"),
+    ("UPDATE backtest_results SET config_json=json_set(config_json,'$.fee_bps',0) WHERE result_id='fresh'",
+     "fee_bps"),
+    ("UPDATE backtest_results SET config_json=json_set(config_json,'$.scope','selection_only') "
+     "WHERE result_id='fresh'", "selection"),
+    ("UPDATE backtest_results SET metrics_json=json_set(metrics_json,'$.scope','paper_only') "
+     "WHERE result_id='fresh'", "paper"),
+    ("UPDATE gauntlet_steps SET result_id='fresh' WHERE step_key='quick_screen'", "selection"),
+    ("INSERT INTO strategy_events(strategy_id,from_state,to_state,actor,details_json) "
+     "SELECT id,'paper','paper','paper_engine_revalidation',json_object('event','paper_engine_revalidation',"
+     "'execution_validation',json_object('scope','paper_only','result_id','fresh')) FROM strategies", "paper"),
+])
+def test_engine_review_rejects_contradictory_or_restricted_evidence(
+    forven_db: object, change: str, reason: str,
+) -> None:
+    sid, original = _engine_hold()
+    with get_db() as conn:
+        assert conn.execute(change).rowcount == 1
+    _assert_report_blocked(sid, original, reason)
+
+
+def test_engine_review_distinguishes_a_new_period_from_overlapping_samples(forven_db: object) -> None:
+    from forven.strategies.execution_check import execution_check
+
+    sid, original = _engine_hold()
+    report = {
+        "scored_window": "split", "total_trades": 12,
+        "in_sample": {"start_date": "2025-01-01", "end_date": "2025-10-01"},
+        "out_of_sample": {"start_date": "2025-10-01", "end_date": "2025-12-31", "total_trades": 12},
+    }
+    with get_db() as conn:
+        conn.execute("UPDATE backtest_results SET metrics_json=? WHERE result_id='fresh'", (json.dumps(report),))
+    _assert_report_blocked(sid, original, "window")
+    report["in_sample"]["end_date"] = "2025-09-30T23:00:00Z"
+    with get_db() as conn:
+        conn.execute("UPDATE backtest_results SET metrics_json=? WHERE result_id='fresh'", (json.dumps(report),))
+    check = execution_check(sid)
+    assert [c["evaluation_start"] for c in check["candidates"]] == ["2025-10-01"]
+    assert not check["executable"] and check["accepted"]["result_id"] == original
+
+
+@pytest.mark.parametrize("path", ["$.execution_contract.params._asset", "$.params._asset"])
+def test_asset_excluded_from_parameter_hash_must_still_match_the_live_market(forven_db: object, path: str) -> None:
+    from forven.strategies.execution_check import execution_check
+
+    sid, original = _engine_hold()
+    with get_db() as conn:
+        conn.execute("UPDATE backtest_results SET config_json=json_set(config_json,?,'BTC') "
+                     "WHERE result_id='fresh'", (path,))
+    _assert_report_blocked(sid, original, "asset")
+    with get_db() as conn:
+        conn.execute("UPDATE backtest_results SET config_json=json_set(config_json,?,'ETH/USDT') "
+                     "WHERE result_id='fresh'", (path,))
+    assert [c["result_id"] for c in execution_check(sid)["candidates"]] == ["fresh"]
+
+
+def test_direct_replacement_after_review_cannot_bypass_unchanged_settings(forven_db: object) -> None:
+    from forven.strategies.execution_check import accept_backtest, execution_check
+    from tests.test_execution_check import _persist_backtest
+
+    sid, _ = _engine_hold()
+    review = execution_check(sid)
+    approved = accept_backtest(sid, "fresh", reason="Review", review_id=review["candidates"][0]["review_id"])
+    assert approved["executable"]
+    _persist_backtest(sid, "override", approved["current_params"])
+    with get_db() as conn:
+        conn.execute("UPDATE backtest_results SET config_json=json_set(config_json,"
+                     "'$.execution_contract.leverage',10) WHERE result_id='override'")
+    with pytest.raises(ValueError, match="leverage"):
+        accept_backtest(sid, "override", reason="Replace current report")
+    assert execution_check(sid)["accepted"]["result_id"] == "fresh"
+
+
 def test_fresh_engine_repair_requires_a_current_operator_review(forven_db: object) -> None:
     from fastapi.testclient import TestClient
 
