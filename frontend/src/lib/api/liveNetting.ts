@@ -73,6 +73,13 @@ export interface NettingStatus {
 	enabled: boolean;
 	active: boolean;
 	books_on: boolean;
+	/** Snapshot of the scanner's restrictions. Presence or absence never authorizes orders. */
+	entry_holds?: {
+		scanned_at: string;
+		stale: boolean;
+		cohort_size: number;
+		strategies: { strategy_id: string; engine_changed: boolean; has_position: boolean }[];
+	} | null;
 	settings: {
 		live_netting_enabled: boolean;
 		live_netting_slot_coverage_pct: number;

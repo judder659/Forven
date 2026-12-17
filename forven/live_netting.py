@@ -2018,6 +2018,42 @@ def slot_admission(strategy_id: str, equity: float | None) -> tuple[bool, str]:
 # --- status ----------------------------------------------------------------------
 
 
+def _entry_holds(plan: dict | None, rows: list[dict]) -> dict | None:
+    """Existing-position-only decisions from one execution scan, never order authority."""
+    if plan:
+        members = set(plan.get("weights") or {})
+    else:
+        from forven.exchange.risk import live_cohort_ids
+
+        members = set(live_cohort_ids() or ())
+    if not members:
+        return None
+    state = kv_get("scanner_state", {})
+    if not isinstance(state, dict) or state.get("requested_execution") is not True:
+        return None
+    scan = _parse_ts(state.get("last_scan"))
+    diagnostics = state.get("diagnostics")
+    # A later signal-only scan can retain the previous execution timestamp.
+    if (not scan or scan > _now() or scan != _parse_ts(state.get("last_execution_scan"))
+            or not isinstance(diagnostics, dict)):
+        return None
+    open_ids = {row["strategy_id"] for row in rows}
+    held = []
+    for sid in sorted(members, key=lambda s: (s not in open_ids, s)):
+        item = diagnostics.get(sid)
+        if (not isinstance(item, dict) or item.get("strategy_id") != sid
+                or item.get("execution_decision") != "manage_existing_only"):
+            continue
+        engine = str(item.get("blocked_reason") or "").endswith("engine changed; revalidation required")
+        held.append({"strategy_id": sid, "engine_changed": engine, "has_position": sid in open_ids})
+    if not held:
+        return None
+    return {
+        "scanned_at": scan.isoformat(), "stale": _now() - scan > timedelta(minutes=20),
+        "cohort_size": len(members), "strategies": held,
+    }
+
+
 def status() -> dict:
     cfg = settings()
     out: dict = {
@@ -2089,6 +2125,11 @@ def status() -> dict:
                 out["slots"]["history_review"] = slot_history_review(plan)
             except Exception as exc:  # noqa: BLE001 — a diagnostic must never hide the active book
                 log.debug("Slot history review unavailable: %s", exc)
+        if out["active"]:
+            try:
+                out["entry_holds"] = _entry_holds(plan, rows)
+            except Exception as exc:  # noqa: BLE001 — slot status must survive missing scanner diagnostics
+                log.debug("Live entry holds unavailable: %s", exc)
     except Exception as exc:  # noqa: BLE001 - status must always answer
         out["error"] = str(exc)
     return out

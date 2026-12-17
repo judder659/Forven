@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
 	import { ApiError } from '$lib/api/core';
+	import LiveEntryHolds from './LiveEntryHolds.svelte';
 	import {
 		NETTING_OFF_PHRASE,
 		checkLiveNetting,
@@ -235,6 +236,7 @@
 				</div>
 			{/if}
 
+			<LiveEntryHolds report={status.entry_holds} />
 			<div class="rounded-md flex flex-wrap items-end gap-6 border border-sc-line bg-sc-panel px-3 py-2">
 				<div>
 					<span class="block font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Slots in use</span>
