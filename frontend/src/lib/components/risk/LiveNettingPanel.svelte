@@ -267,12 +267,28 @@
 					</button>
 				</div>
 			</div>
-			<p class="text-[10px] text-sc-ink3">
-				A slot is one full-size position, and a probation trade takes its share of one. The count covers
-				{num(status.settings.live_netting_slot_coverage_pct, 1)}% of the time these strategies have been in a trade
-				together, plus one spare, and never more than this account's balance can carry at the exchange's $10 minimum
-				order. When every slot is in use, a new entry waits.
+			<p class="text-[11px] text-sc-ink3">
+				A strategy watching for a signal uses no slot. Each open trade counts separately, even when trades
+				offset on the exchange. Four positions at 25% use one full slot. Automatic sizing targets
+				{num(status.settings.live_netting_slot_coverage_pct, 1)}% of historical time plus a spare, subject
+				to account and order limits. If there is no room, that entry is skipped.
 			</p>
+			{#if slots?.history_review && slots.history_review.other_market_paper > 0}
+				{@const review = slots.history_review}
+				<div class="rounded border border-sc-line px-3 py-2 text-[12px] leading-relaxed text-sc-ink2" data-testid="slot-history-review">
+					<b>What went into the slot estimate</b>
+					<p>
+						Of {review.intervals} trade periods, {review.live_intervals} were live and
+						{review.other_market_paper} were paper trades outside the strategies’ home markets.
+					</p>
+					{#if review.without_other_markets != null}
+						<p>Excluding those paper trades gives an estimate of {review.without_other_markets} slots before
+							the balance limit. This comparison leaves sizing unchanged. Fewer slots would mean more capital per slot.</p>
+					{:else}
+						<p>There is no remaining history for a comparison. Sizing is unchanged.</p>
+					{/if}
+				</div>
+			{/if}
 
 			{#if status.coins.length}
 				<div class="overflow-x-auto">

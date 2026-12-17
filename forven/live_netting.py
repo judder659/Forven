@@ -2083,6 +2083,12 @@ def status() -> dict:
                 )},
                 "in_use": used,
             }
+            try:
+                from forven.netting_shadow import slot_history_review
+
+                out["slots"]["history_review"] = slot_history_review(plan)
+            except Exception as exc:  # noqa: BLE001 — a diagnostic must never hide the active book
+                log.debug("Slot history review unavailable: %s", exc)
     except Exception as exc:  # noqa: BLE001 - status must always answer
         out["error"] = str(exc)
     return out

@@ -49,6 +49,12 @@ export interface NettingCoin {
 }
 
 export interface NettingSlots {
+	history_review?: {
+		intervals: number;
+		live_intervals: number;
+		other_market_paper: number;
+		without_other_markets: number | null;
+	} | null;
 	slots: number;
 	slots_wanted: number | null;
 	slots_capital_cap: number | null;

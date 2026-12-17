@@ -28,6 +28,7 @@ import logging
 import math
 import time
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 
 from forven.db import get_db, kv_get, kv_set
 
@@ -141,6 +142,10 @@ def level_covering(intervals: list[tuple], share: float) -> float:
     return max(seconds)
 
 
+def _slots_wanted(intervals: list[tuple], coverage_pct: float) -> int:
+    return math.ceil(level_covering(intervals, min(max(coverage_pct, 0.0), 100.0) / 100.0) - 1e-9) + 1
+
+
 def slot_plan(
     equity_usd: float,
     intervals: list[tuple],
@@ -162,7 +167,7 @@ def slot_plan(
     """
     order_per_slot_dollar = max(leverage, 0.0) * max(smallest_size_pct, 0.0) / 100.0
     capital_cap = int(equity_usd * order_per_slot_dollar // MIN_ORDER_USD) if equity_usd > 0 else 0
-    wanted = math.ceil(level_covering(intervals, min(max(coverage_pct, 0.0), 100.0) / 100.0) - 1e-9) + 1
+    wanted = _slots_wanted(intervals, coverage_pct)
     slots = max(min(wanted, capital_cap), 1)
     return {
         "slots": slots,
@@ -170,6 +175,71 @@ def slot_plan(
         "slots_capital_cap": capital_cap,
         "capital_bound": wanted > capital_cap,
         "slot_usd": round(equity_usd / slots, 4) if equity_usd > 0 else 0.0,
+    }
+
+
+def slot_history_review(plan: dict) -> dict | None:
+    """Explain the saved plan without changing the slot count or order sizes.
+
+    Only the status page calls this. Reconstruct at the plan timestamp so a
+    later close cannot lengthen a historical interval. The aggregate is
+    cached for that exact profile and plan and contains no trade identifiers.
+    """
+    from forven.db import FORVEN_DB
+
+    end = _parse_ts(plan.get("computed_at"))
+    weights = plan.get("weights")
+    if not end or not isinstance(weights, dict) or not weights:
+        return None
+    report = _review_intervals(
+        str(FORVEN_DB), end, tuple(sorted(weights.items())), float(plan["coverage_pct"]), int(plan["slots_wanted"]),
+    )
+    return dict(report) if report else None
+
+
+@lru_cache(maxsize=4)
+def _review_intervals(
+    profile: str, end: datetime, members: tuple[tuple[str, float], ...], coverage: float, expected: int,
+) -> dict | None:
+    from forven.multi_coin import coin_key
+
+    weights = dict(members)
+    with get_db() as conn:
+        # Same legacy id fallback as live_netting._history_intervals. Seek the
+        # small cohort on the strategy indexes, without fetching trades' payloads.
+        rows = conn.execute(
+            """SELECT COALESCE(t.strategy_id,t.strategy) AS sid, t.opened_at, t.closed_at,
+                      t.status, t.execution_type, t.asset, s.symbol
+               FROM trades t LEFT JOIN strategies s ON s.id=COALESCE(t.strategy_id,t.strategy)
+               WHERE t.opened_at >= :start AND
+                 (t.strategy_id IN (SELECT value FROM json_each(:members)) OR
+                 (t.strategy_id IS NULL AND t.strategy IN (SELECT value FROM json_each(:members))))""",
+            {"start": (end - timedelta(days=HISTORY_DAYS)).isoformat(), "members": json.dumps(list(weights))},
+        ).fetchall()
+    history, comparison = [], []
+    live_count = 0
+    for row in rows:
+        start = _parse_ts(row["opened_at"])
+        close = end if str(row["status"]).upper() == "OPEN" else _parse_ts(row["closed_at"])
+        if start is None or close is None or min(close, end) <= start:
+            continue
+        interval = (start, min(close, end), weights[row["sid"]])
+        history.append(interval)
+        kind = str(row["execution_type"] or "").lower()
+        if kind == "live":
+            live_count += 1
+        if kind in {"paper", "paper_challenger"}:
+            home, actual = coin_key(row["symbol"]), coin_key(row["asset"])
+            if home and actual and actual != home:
+                continue
+        comparison.append(interval)
+    if not history or _slots_wanted(history, coverage) != expected:
+        # The underlying ledger changed or the cached inputs cannot be
+        # reproduced. A new plan will have its own review.
+        return None
+    return {
+        "intervals": len(history), "live_intervals": live_count, "other_market_paper": len(history) - len(comparison),
+        "without_other_markets": _slots_wanted(comparison, coverage) if comparison else None,
     }
 
 
