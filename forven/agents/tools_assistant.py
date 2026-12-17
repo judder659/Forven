@@ -42,30 +42,11 @@ _PORTFOLIO_SCOPE_NOTE = (
     "percentages of that account's equity. Paper strategies and paper bots are "
     "simulations, each on its own notional book: their profit and loss is never part of "
     "the daily-loss or drawdown guard, and their position sizes are not live exposure. "
-    "Judge live risk from the positions whose book is 'live'."
+    "Judge live risk from the positions whose book is 'live'. Use live_capacity for the master wallet. "
+    "Price return is the signed price move from entry before leverage, fees and funding. "
+    "Distance to stop is the adverse move from the mark in percent, zero or negative at or beyond the stop. "
+    "A recorded strategy stop does not confirm a resting exchange order. Null means unavailable."
 )
-
-
-def _open_position_book(trade: dict) -> str:
-    """live, paper or bot_paper: which book an open position belongs to."""
-    if str(trade.get("execution_type") or "paper").strip().lower() == "live":
-        return "live"
-    return "bot_paper" if str(trade.get("source") or "").startswith("bot:") else "paper"
-
-
-def _effective_risk_limits_pct() -> dict | None:
-    """The limits the live guards enforce right now, as percentages of live equity."""
-    try:
-        from forven.exchange import risk
-
-        limits = risk._get_risk_limits()
-        return {
-            "max_risk_per_trade_pct": round(float(limits["max_risk_per_trade"]) * 100.0, 4),
-            "max_daily_loss_pct": round(float(limits["daily_loss_limit"]) * 100.0, 4),
-            "max_drawdown_pct": round(float(limits["max_drawdown"]) * 100.0, 4),
-        }
-    except Exception:
-        return None
 
 
 @register_tool(
@@ -84,7 +65,7 @@ def _effective_risk_limits_pct() -> dict | None:
 )
 def _tool_get_portfolio_status() -> str:
     from forven.db import get_open_trades
-    from forven.portfolio_status import portfolio_status_snapshot
+    from forven.portfolio_status import live_trade_marks, portfolio_status_snapshot, position_book
 
     # Reads the daemon's REAL risk-tick snapshot (KV daemon_state) — the same
     # numbers the kill-switch and daily-loss guard act on. The previous source
@@ -99,7 +80,7 @@ def _tool_get_portfolio_status() -> str:
     by_book: dict[str, int] = {"live": 0, "paper": 0, "bot_paper": 0}
     rows = []
     for trade in open_trades:
-        book = _open_position_book(trade)
+        book = position_book(trade)
         by_book[book] += 1
         rows.append((book, trade))
     rows.sort(key=lambda item: 0 if item[0] == "live" else 1)
@@ -114,7 +95,9 @@ def _tool_get_portfolio_status() -> str:
         "high_water_mark": snapshot["high_water_mark"],
         "drawdown_pct": snapshot["drawdown_pct"],
         "daily_pnl_pct": snapshot["daily_pnl_pct"],
-        "risk_limits": _effective_risk_limits_pct(),
+        "risk_limits": snapshot["risk_limits"],
+        "live_capacity": snapshot["live_capacity"],
+        "mark_time_unix": snapshot["mark_time_unix"],
         "regime": snapshot["regime"],
         "fear_greed": snapshot["fear_greed"],
         "synced_at": snapshot["synced_at"],
@@ -124,6 +107,8 @@ def _tool_get_portfolio_status() -> str:
         "open_positions": [
             {
                 "book": book,
+                "trade_id": t.get("id"),
+                **(live_trade_marks(t, snapshot["prices"]) if book == "live" else {}),
                 "asset": t.get("asset"),
                 "direction": t.get("direction"),
                 "entry_price": t.get("entry_price"),
@@ -493,16 +478,18 @@ def _tool_get_recent_trades(
 )
 def _tool_get_settings_overview() -> str:
     from forven.api_core import get_settings
+    from forven.portfolio_status import portfolio_status_snapshot
 
     sensitive = ("key", "token", "secret", "webhook", "password", "private", "wallet", "address")
     settings = get_settings() or {}
-    out = {}
+    snapshot = portfolio_status_snapshot()
+    out = {"live_capacity": snapshot["live_capacity"], "effective_risk_limits_pct": snapshot["risk_limits"]}
     for k, v in settings.items():
         kl = str(k).lower()
         # Booleans like hyperliquid_has_key / *_configured are safe and useful.
         if any(s in kl for s in sensitive) and not isinstance(v, bool):
             continue
-        out[k] = v
+        out.setdefault(k, v)
     blob = _json.dumps(out, indent=2, default=str)
     if len(blob) > 20000:
         blob = blob[:20000] + "\n… (truncated)"
@@ -545,6 +532,8 @@ def _tool_get_ops_overview() -> str:
             "equity_available": snapshot["equity_available"],
             "daily_pnl_pct": snapshot["daily_pnl_pct"],
             "drawdown_pct": snapshot["drawdown_pct"],
+            "risk_limits": snapshot["risk_limits"],
+            "live_capacity": snapshot["live_capacity"],
         }
     except Exception as exc:
         out["risk_error"] = str(exc)

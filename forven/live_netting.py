@@ -1904,11 +1904,12 @@ def _history_intervals(weights: dict[str, float]) -> list[tuple]:
     return out
 
 
-def slot_state(equity: float | None, *, refresh: bool = False) -> dict | None:
+def slot_state(equity: float | None, *, refresh: bool = False, store_cache: bool = True) -> dict | None:
     """The slot plan for this install's balance. None when it cannot be worked out.
 
     The count is recalculated when the live cohort or a strategy's size changes,
     at most hourly otherwise. It never resizes a trade that is already open.
+    Read-only reports pass store_cache=False to leave the admission cache alone.
     """
     from forven.netting_shadow import slot_plan
 
@@ -1944,10 +1945,11 @@ def slot_state(equity: float | None, *, refresh: bool = False) -> dict | None:
             computed_ts=time.time(), computed_at=_iso(), equity_usd=round(eq, 2),
             cohort_size=len(weights), smallest_size_pct=round(smallest * 100.0, 2),
         )
-        try:
-            kv_set(SLOTS_KV_KEY, plan)
-        except Exception:  # noqa: BLE001
-            pass
+        if store_cache:
+            try:
+                kv_set(SLOTS_KV_KEY, plan)
+            except Exception:  # noqa: BLE001
+                pass
     override = int(cfg["live_netting_slots_override"] or 0)
     if override > 0:
         plan["slots_calculated"] = plan["slots"]
