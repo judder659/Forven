@@ -91,3 +91,152 @@ def test_explicit_losing_profit_factor_still_fails_on_merit(
     assert not passed
     assert isinstance(reason, policy.GateRejection)
     assert policy.classify_rejection_reason(reason) == ("profit_factor_reject", "merit")
+
+
+def _bound_workflow(monkeypatch: pytest.MonkeyPatch, screen: dict, confirmation: dict) -> str:
+    from forven.gauntlet.store import create_or_get_workflow
+
+    _stub_prereqs(monkeypatch, {})
+    with get_db() as conn:
+        _insert_gauntlet(conn, "bound", screen)
+        conn.execute("UPDATE strategies SET symbol='ETH/USDT', timeframe='1h' WHERE id='bound'")
+    workflow = create_or_get_workflow(strategy_id="bound", settings_snapshot={})
+    with get_db() as conn:
+        for rid, metrics in (("confirmed", confirmation), ("unrelated-later", screen)):
+            conn.execute(
+                "INSERT INTO backtest_results(result_id, strategy_id, result_type, metrics_json, config_json) "
+                "VALUES (?, 'bound', 'backtest', ?, '{}')", (rid, json.dumps(metrics)),
+            )
+        conn.execute(
+            "UPDATE gauntlet_steps SET status='passed', result_id='confirmed' "
+            "WHERE workflow_id=? AND step_key='confirmation_backtest'", (workflow["id"],),
+        )
+    return workflow["id"]
+
+
+@pytest.mark.parametrize("mode", ["strict", "research"])
+@pytest.mark.parametrize("losing_confirmation", [True, False])
+def test_paper_gate_scores_the_bound_result_instead_of_screen_or_latest(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch, mode: str, losing_confirmation: bool,
+) -> None:
+    win = copy.deepcopy(_PASS_METRICS)
+    win["out_of_sample"]["total_return_pct"] = 0.0768
+    loss = copy.deepcopy(win)
+    loss["out_of_sample"]["total_return_pct"] = -0.08596
+    screen, confirmed = (win, loss) if losing_confirmation else (loss, win)
+    _bound_workflow(monkeypatch, screen, confirmed)
+    policy.save_pipeline_config({"paper_door": {"mode": mode}})
+    with pipeline_comparisons.capture() as comparisons:
+        passed, reason = policy.evaluate_promotion("bound", "gauntlet", "paper", dry_run=True)
+    assert passed is not losing_confirmation, reason
+    if losing_confirmation:
+        assert policy.classify_rejection_reason(reason) == ("return_reject", "merit")
+    measured = next(c for c in comparisons if c["metric"] == "return_pct")
+    assert measured["current"] == pytest.approx(-8.596 if losing_confirmation else 7.68)
+    with get_db() as conn:
+        assert json.loads(conn.execute("SELECT metrics FROM strategies WHERE id='bound'").fetchone()[0]) == screen
+        assert not conn.execute("SELECT 1 FROM gate_rejections WHERE strategy_id='bound'").fetchone()
+
+
+@pytest.mark.parametrize("change", [
+    "UPDATE gauntlet_steps SET status='running' WHERE step_key='confirmation_backtest'",
+    "UPDATE gauntlet_steps SET result_id=NULL WHERE step_key='confirmation_backtest'",
+    "UPDATE backtest_results SET deleted_at=datetime('now') WHERE result_id='confirmed'",
+    "INSERT INTO backtest_result_trash VALUES ('confirmed', datetime('now'))",
+    "UPDATE backtest_results SET config_json='{\"what_if\":true}' WHERE result_id='confirmed'",
+    "UPDATE backtest_results SET config_json='{\"offline_example\":true}' WHERE result_id='confirmed'",
+    "UPDATE backtest_results SET config_json='{\"status\":\"pending\"}' WHERE result_id='confirmed'",
+    "UPDATE backtest_results SET config_json='{\"engine_version\":1}' WHERE result_id='confirmed'",
+    "UPDATE backtest_results SET metrics_json='broken' WHERE result_id='confirmed'",
+    "UPDATE backtest_results SET metrics_json='{}' WHERE result_id='confirmed'",
+    "UPDATE backtest_results SET result_type='optimization' WHERE result_id='confirmed'",
+    "UPDATE backtest_results SET strategy_id='other' WHERE result_id='confirmed'",
+])
+def test_unusable_workflow_confirmation_cannot_borrow_screen_scores(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    _bound_workflow(monkeypatch, _PASS_METRICS, _PASS_METRICS)
+    with get_db() as conn:
+        _insert_gauntlet(conn, "other", _PASS_METRICS)
+        conn.execute(change)
+    passed, reason = policy.evaluate_promotion("bound", "gauntlet", "paper", dry_run=True)
+    assert not passed, reason
+    assert policy.classify_rejection_reason(reason)[1] == "evidence"
+    assert "confirmation" in reason.lower()
+
+
+def test_confirmation_edit_before_stage_commit_invalidates_the_pass(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven import brain, db
+    from forven.strategies import registry
+
+    _bound_workflow(monkeypatch, _PASS_METRICS, _PASS_METRICS)
+    monkeypatch.setattr(registry, "runtime_unloadable_reason", lambda *a: None)
+    monkeypatch.setattr(db, "find_duplicate_trading_strategy", lambda *a, **kw: None)
+    monkeypatch.setattr(brain, "_requires_operator_promotion_approval", lambda *a: True)
+
+    def change_after_gate(*args: object, **kwargs: object) -> tuple[bool, str]:
+        passed, reason = policy.evaluate_promotion("bound", "gauntlet", "paper", dry_run=True)
+        assert passed, reason
+        with get_db() as conn:
+            conn.execute("UPDATE backtest_results SET metrics_json='{}' WHERE result_id='confirmed'")
+        return passed, reason
+
+    monkeypatch.setattr(brain, "evaluate_promotion", change_after_gate)
+    result = brain.transition_stage("bound", "paper", actor="system")
+    assert result["to"] == "gauntlet" and result["reason_code"] == "stale_validation", result
+    assert "confirmation" in result["blocked_reason"].lower()
+    with get_db() as conn:
+        assert not conn.execute("SELECT 1 FROM approvals WHERE target_id='bound'").fetchone()
+
+
+def test_dsr_uses_the_same_confirmation_even_after_a_new_backtest(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven.gauntlet.deflated_sharpe import compute_strategy_dsr
+
+    _bound_workflow(monkeypatch, _PASS_METRICS, _PASS_METRICS)
+    reads: list[str] = []
+
+    def read(result_id: str, *, remote_skip: bool) -> dict:
+        reads.append(result_id)
+        return {"trades": []}
+
+    monkeypatch.setattr("forven.api_core.get_backtest_result", read)
+    compute_strategy_dsr("bound", dry_run=True)
+    assert reads == ["confirmed"]
+
+
+def test_rejection_and_review_quote_the_graded_confirmation(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven import brain
+
+    confirmed = copy.deepcopy(_PASS_METRICS)
+    confirmed["in_sample"] = {"total_trades": 25}
+    confirmed["out_of_sample"].update(total_return_pct=-0.04, total_trades=15, sharpe=-0.23)
+    _bound_workflow(monkeypatch, _PASS_METRICS, confirmed)
+    passed, reason = policy.evaluate_promotion("bound", "gauntlet", "paper")
+    assert not passed and reason.reason_code == "return_reject"
+    with get_db() as conn:
+        snapshot = brain._strategy_approval_snapshot(conn, "bound")["backtest"]
+        logged = json.loads(conn.execute(
+            "SELECT metrics_snapshot FROM gate_rejections WHERE strategy_id='bound' AND gate='gauntlet'"
+        ).fetchone()[0])
+    assert logged["total_trades"] == snapshot["trades"] == 40
+    assert logged["sharpe"] == snapshot["sharpe"] == -0.23
+    assert logged["total_return_pct"] == snapshot["total_return"] == -0.04
+
+
+def test_new_workflow_cannot_inherit_a_previous_confirmation(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven.gauntlet.store import create_or_get_workflow
+
+    old = _bound_workflow(monkeypatch, _PASS_METRICS, _PASS_METRICS)
+    with get_db() as conn:
+        conn.execute("UPDATE gauntlet_workflows SET definition_version=1, created_at='2099-01-01' WHERE id=?", (old,))
+    assert create_or_get_workflow(strategy_id="bound")["id"] != old
+    passed, reason = policy.evaluate_promotion("bound", "gauntlet", "paper", dry_run=True)
+    assert not passed and policy.classify_rejection_reason(reason)[1] == "evidence"

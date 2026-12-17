@@ -29,6 +29,7 @@ from forven.gauntlet.settings import (
 )
 from forven.transition_evidence import (
     JOB_SUMMARY_SQL, PAPER_FORWARD_SQL, VALIDATION_PENDING_STATUSES, VISIBLE_BASELINE_SQL, VISIBLE_EVIDENCE_SQL,
+    confirmation_metrics, workflow_confirmation,
     evidence_timestamp, is_nonresult_validation_row, result_object, validation_artifacts, validation_job_status, validation_placeholder_current,
 )
 from forven.transition_evidence import is_errored_validation_row as is_errored_validation_row
@@ -3318,15 +3319,31 @@ def classify_rejection_reason(reason: str) -> tuple[str, str]:
     return code, kind
 
 
-def _load_metrics_snapshot_for_rejection(strategy_id: str) -> dict | None:
+def _paper_confirmation_metrics(strategy_id: str, row: sqlite3.Row) -> dict | None:
+    with kv_read_scope() as conn:
+        result = workflow_confirmation(conn, strategy_id)
+    # Keep legacy, workflow-less diagnostics readable. Actual admission also
+    # requires capture_confirmation to verify the execution contract.
+    return _load_metrics_blob(row) if result is None else confirmation_metrics(result)
+
+
+def confirmation_summary(metrics: dict) -> dict:
+    """Use the same performance slice and sample size as the paper gate."""
+    _, oos = quick_screen_rule.explicit_slices(metrics)
+    return {**(oos or _unwrap_metrics_dict(metrics)), "total_trades": _resolve_full_sample_trade_count(metrics)}
+
+
+def _load_metrics_snapshot_for_rejection(strategy_id: str, gate: str) -> dict | None:
     """Load a compact metrics snapshot for rejection logging."""
     try:
         row = _load_strategy_row_for_gate(strategy_id)
         if not row:
             return None
-        metrics = _load_metrics_blob(row)
+        metrics = _paper_confirmation_metrics(strategy_id, row) if gate == "gauntlet" else _load_metrics_blob(row)
         if not metrics:
             return None
+        if gate == "gauntlet":
+            metrics = confirmation_summary(metrics)
         # Return compact subset
         return {
             k: metrics.get(k)
@@ -3348,7 +3365,7 @@ def _log_gate_rejection_record(strategy_id: str, gate: str, reason_text: str, co
     # Prefer the structural code carried by a GateRejection (exempt-class rejections
     # never re-parse prose); fall back to text matching for plain strings.
     reason_code = _resolve_reason_code(reason_text)
-    metrics_snapshot = _load_metrics_snapshot_for_rejection(strategy_id)
+    metrics_snapshot = _load_metrics_snapshot_for_rejection(strategy_id, gate)
     # Provenance: which engine produced the numbers this rejection judged. Lets
     # triage distinguish "rejected by the current engine" from "rejected on
     # since-fixed math" without archaeology.
@@ -4642,15 +4659,16 @@ def _paper_evidence_score(row) -> float:
     """The paper-queue rank from what the door recorded (paper_pool.evidence_score)."""
     keys = set(row.keys()) if hasattr(row, "keys") else set()
     try:
-        metrics = _load_metrics_blob(row) or {}
+        summary = _load_metrics_blob(row) or {}
+        metrics = _paper_confirmation_metrics(row["id"], row) if "id" in keys else summary
+        metrics = metrics or {}
     except Exception:  # noqa: BLE001 — an unreadable blob ranks last, never blocks
-        metrics = {}
-    oos = _unwrap_metrics_dict(metrics.get("out_of_sample", metrics)) if metrics else {}
-    oos = oos if isinstance(oos, dict) else {}
+        summary = metrics = {}
+    oos = confirmation_summary(metrics)
     pace, avg_trade = _backtest_pace(metrics)
     return paper_pool.evidence_score(
         row["deflated_sharpe"] if "deflated_sharpe" in keys else None,
-        _resolve_robustness_points(metrics) if metrics else None,
+        _resolve_robustness_points(summary) if metrics else None,
         oos.get("sharpe_ratio", oos.get("sharpe")),
         _breadth_verdict(str(row["id"])) if "id" in keys else None,
         trades_per_month=pace,
@@ -5094,10 +5112,11 @@ def _evaluate_gauntlet_gate(strategy_id: str, config: dict, *, dry_run: bool = F
     if not engine_ok:
         return False, engine_msg
 
-    metrics = _load_metrics_blob(row)
+    metrics = _paper_confirmation_metrics(strategy_id, row)
     if not metrics:
         return False, GateRejection(
-            "No gauntlet metrics available", reason_code="no_metrics_error"
+            "No usable current confirmation backtest. Verify the workflow and rerun confirmation.",
+            reason_code="no_metrics_error",
         )
 
     _, out_of_sample = quick_screen_rule.explicit_slices(metrics)

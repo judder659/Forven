@@ -33,6 +33,7 @@ from forven.db import (
     log_pipeline_container_transition,
 )
 from forven.hypotheses import require_hypothesis
+from forven.transition_evidence import confirmation_metrics, workflow_confirmation
 from forven.workspace import (
     append_workspace,
     today_memory_path,
@@ -657,10 +658,16 @@ def _strategy_approval_snapshot(conn, strategy_id: str) -> dict | None:
             return None
 
         metrics = _parse_metrics_blob(row["metrics"])
+        if _normalize_stage(row["stage"]) == "gauntlet":
+            from forven.policy import confirmation_summary
+
+            confirmation = workflow_confirmation(conn, strategy_id)
+            if confirmation is not None:
+                metrics = confirmation_summary(confirmation_metrics(confirmation) or {})
         _, sharpe = _metric_with_key(metrics, "sharpe", "sharpe_ratio")
         _, total_return = _metric_with_key(metrics, "total_return", "total_return_pct", "return_pct")
         _, max_drawdown = _metric_with_key(metrics, "max_drawdown", "max_drawdown_pct", "max_dd")
-        _, trades = _metric_with_key(metrics, "trades", "num_trades", "total_trades", "trade_count")
+        _, trades = _metric_with_key(metrics, "total_trades", "trades", "num_trades", "trade_count")
 
         cutoff = (
             datetime.now(timezone.utc) - timedelta(days=_SNAPSHOT_FORWARD_WINDOW_DAYS)
@@ -2173,6 +2180,10 @@ def _transition_stage_impl(
                         "gauntlet_guardrails",
                     )
 
+        paper_admission = (current_stage, normalized_target) == ("gauntlet", "paper")
+        # The gate runs outside the writer lock. Keep the result ID and both
+        # payloads so a replacement or in-place edit cannot inherit this pass.
+        confirmation = workflow_confirmation(conn, strategy_id) if paper_admission else None
         deferral: dict[str, Any] = {}
         # Direct API moves must pass the same Quick Screen policy as the
         # workflow. Re-check it read-only to avoid charging a duplicate strike.
@@ -2216,7 +2227,6 @@ def _transition_stage_impl(
             and not probation_entry
         )
 
-        paper_admission = (current_stage, normalized_target) == ("gauntlet", "paper")
         if paper_admission and not approval_required:
             from forven.policy import prepare_paper_rank
 
@@ -2338,6 +2348,12 @@ def _transition_stage_impl(
                 "stale_validation",
             )
 
+        if paper_admission and confirmation != workflow_confirmation(conn, strategy_id):
+            return _record_blocked_transition(
+                "The confirmation backtest changed during promotion. Recheck the current evidence.",
+                "stale_validation",
+            )
+
         # Distinct candidates can both pass preflight before either one is
         # visible as trading. Serialize the final local check with the claim.
         if check_duplicate and (hold := _duplicate_hold(commit_row)):
@@ -2438,6 +2454,19 @@ def _transition_stage_impl(
         new_owner = STAGE_TO_AGENT.get(normalized_target)
         new_display = update_display_id(conn, strategy_id, normalized_target, row["base_id"])
         transition_metrics_raw = row["metrics"]
+        if paper_admission and confirmation is not None and (confirmed := confirmation_metrics(confirmation)):
+            # Freeze the admitted performance for subsequent paper readers.
+            # Carry only the separate validation and execution-profile metadata.
+            from forven.backtest_publication import metrics_for_new_run
+
+            previous = _parse_metrics_blob(transition_metrics_raw)
+            admitted = metrics_for_new_run(confirmed, previous)
+            for key in ("gauntlet_selected_execution_profile", "composite_robustness_score",
+                        "robustness_tests_passed", "robustness_tests_total", "robustness_avg_margin",
+                        "robustness_score", "robustness"):
+                if key in previous:
+                    admitted[key] = previous[key]
+            transition_metrics_raw = json.dumps(admitted)
         event_reason = str(reason or "").strip()
         failure_transition = untestable_reason is None and _is_failure_transition(
             current_stage=current_stage,
@@ -2624,7 +2653,7 @@ def _transition_stage_impl(
                 owner = ?,
                 stage_changed_at = ?,
                 notes = ?,
-                metrics = CASE WHEN ? THEN NULL ELSE metrics END,
+                metrics = CASE WHEN ? THEN NULL WHEN ? THEN ? ELSE metrics END,
                 verdict = CASE WHEN ? THEN NULL ELSE verdict END,
                 status_reason = CASE WHEN ? THEN NULL WHEN ? IS NOT NULL THEN ? ELSE status_reason END,
                 updated_at = ?
@@ -2637,6 +2666,8 @@ def _transition_stage_impl(
                 now,
                 final_notes,
                 int(reset_terminal_metrics),
+                int(paper_admission),
+                transition_metrics_raw if paper_admission else None,
                 int(reset_terminal_metrics),
                 int(reset_terminal_metrics),
                 untestable_reason or archive_status_reason,

@@ -184,16 +184,10 @@ def paper_initial_capital(conn: sqlite3.Connection, strategy_id: str) -> float:
 
 def capture_confirmation(conn: sqlite3.Connection, row: dict[str, Any]) -> dict[str, Any]:
     """Snapshot the current workflow's confirmation inside the promotion commit."""
-    result = conn.execute(
-        "SELECT b.result_id, b.config_json FROM gauntlet_steps s "
-        "JOIN backtest_results b ON b.result_id=s.result_id "
-        "WHERE s.workflow_id=(SELECT id FROM gauntlet_workflows WHERE strategy_id=? "
-        "ORDER BY created_at DESC LIMIT 1) AND s.step_key='confirmation_backtest' "
-        "AND s.status='passed' AND b.strategy_id=? AND b.result_type='backtest' "
-        "AND (b.deleted_at IS NULL OR b.deleted_at='')",
-        (row["id"], row["id"]),
-    ).fetchone()
-    if not result:
+    from forven.transition_evidence import confirmation_metrics, workflow_confirmation
+
+    result = workflow_confirmation(conn, row["id"])
+    if result is None or confirmation_metrics(result) is None:
         return {"verified": False, "reason": "No workflow confirmation is bound to this promotion"}
     contract = _object(_object(result["config_json"]).get("execution_contract"))
     error = contract_error(row, contract)

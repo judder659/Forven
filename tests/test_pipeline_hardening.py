@@ -251,7 +251,8 @@ def _bind_confirmation_backtest(strategy_id: str) -> None:
     result_id = f"confirmation-{strategy_id}"
     _insert_backtest_result(
         strategy_id, result_type="backtest", result_id=result_id,
-        metrics={"total_trades": 42},
+        metrics={"total_trades": 42, "sharpe": 1.2, "profit_factor": 1.5, "max_drawdown_pct": 0.10,
+                 "total_return_pct": 0.08, "win_rate": 0.52},
         config={"status": "succeeded", "execution_contract": contract},
     )
     workflow = create_or_get_workflow(strategy_id=strategy_id, settings_snapshot={})
@@ -1354,12 +1355,16 @@ def test_testing_step_auto_promotes_with_existing_pass_metrics(forven_db):
 
     with get_db() as conn:
         row = conn.execute(
-            "SELECT stage, status FROM strategies WHERE id = ?",
+            "SELECT stage, status, metrics FROM strategies WHERE id = ?",
             ("s-existing-pass",),
         ).fetchone()
 
     assert row["stage"] == "paper"
     assert row["status"] == "paper"
+    admitted = json.loads(row["metrics"])
+    assert admitted["total_trades"] == 42 and admitted["total_return_pct"] == 0.08
+    assert "total_return" not in admitted
+    assert admitted["robustness_score"] == 85
 
 
 def test_testing_step_skips_when_previous_invocation_is_running():
