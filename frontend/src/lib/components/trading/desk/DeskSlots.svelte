@@ -64,7 +64,7 @@
 	$: free = Math.max(total - used, 0);
 	$: coins = (status?.coins ?? []).filter((coin) => coin.trades.length || coin.mismatch);
 	$: segments = coins.flatMap((coin) => coin.trades.map((trade): Segment => ({ trade, coin: coin.coin, share: share(trade) })));
-	$: full = total > 0 && free < 0.25;
+	$: full = total > 0 && free + 1e-9 < (slots?.smallest_size_pct ?? 100) / 100;
 	$: paused = coins.filter((coin) => coin.mismatch?.confirmed);
 </script>
 
@@ -94,6 +94,9 @@
 					<span class="whitespace-nowrap text-[20px] font-medium tracking-tight text-sc-ink" data-testid="desk-slots-count">
 						{trim(free)}<small class="ml-1 text-[12px] font-normal text-sc-ink3">free of {total}</small>
 					</span>
+					{#if slots.cohort_size != null}
+						<span class="text-[12px] text-sc-ink3">{slots.cohort_size} strategies sharing slots</span>
+					{/if}
 					<span class="text-[12px] text-sc-ink3">In use <b class="font-medium text-sc-ink2">{trim(used)}</b></span>
 					<span class="text-[12px] text-sc-ink3">One slot <b class="font-medium text-sc-ink2">{fmtUsd(slots.slot_usd)}</b></span>
 					<span class="text-[12px] text-sc-ink3">
@@ -104,7 +107,7 @@
 							<b class={`font-medium ${slots.capital_bound ? 'text-yellow-500' : 'text-sc-ink2'}`}>{slots.slots_capital_cap ?? '—'}</b>
 						{/if}
 					</span>
-					{#if full}<span class="text-[12px] text-yellow-500">Full: a new full-size entry waits for a slot.</span>{/if}
+					{#if full}<span class="text-[12px] text-yellow-500">No current strategy fits. New entries are skipped until capacity frees up.</span>{/if}
 				{:else}
 					<span class="text-[12px] text-sc-ink3">Slots appear once the account balance has synced.</span>
 				{/if}
