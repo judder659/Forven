@@ -17,6 +17,7 @@ export interface PaperRevalidation {
 	next_attempt_at: string | null;
 	updated_at: string;
 	result_id: string | null;
+	retry_token?: string | null;
 }
 
 export interface PaperRevalidationOverview {
@@ -31,6 +32,13 @@ export function getPaperRevalidation(limit = 50, offset = 0, status?: PaperReval
 	const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
 	if (status) params.set('status', status);
 	return fetchApi(`/paper/revalidation?${params}`);
+}
+
+export function retryPaperRevalidation(strategyId: string, retryToken: string): Promise<{ ok: true; status: 'queued' }> {
+	return fetchApi(`/paper/revalidation/${encodeURIComponent(strategyId)}/retry`, {
+		method: 'POST',
+		body: JSON.stringify({ retry_token: retryToken }),
+	});
 }
 
 interface PositionReconciliation {

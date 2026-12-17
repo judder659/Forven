@@ -489,6 +489,26 @@ def _battery(workflow: dict, required: set[str]) -> dict:
     return measured
 
 
+def _blocked_by_baseline_funding(strategy_id: str, reason: object, tests: dict, config: dict) -> bool:
+    """Only the exact enforced measurement failure is a repairable data hold."""
+    if (getattr(reason, "reason_code", None) != "missing_evidence"
+            or getattr(reason, "validation_steps", None) != ("walk_forward",)):
+        return False
+    from forven.baseline_hurdle import baseline_hurdle_gate_reason
+    from forven.gauntlet.tasks import _load_result_payload
+
+    record = _load_result_payload((tests.get("walk_forward") or {}).get("result_id"))
+    if record.get("strategy_id") != strategy_id or record.get("result_type") != "walk_forward":
+        return False
+    metrics = record.get("metrics") or {}
+    baseline = metrics.get("baseline_hurdle")
+    return (
+        isinstance(baseline, dict)
+        and baseline.get("measurement_error") == "incomplete funding for scored trend baseline holds"
+        and baseline_hurdle_gate_reason(metrics, config.get("gauntlet"), stage="paper") == str(reason)
+    )
+
+
 def replay(inputs: dict, source: Path, results: Path) -> dict:
     from forven import policy
     from forven.config import FORVEN_DB, repo_results_dir
@@ -536,6 +556,8 @@ def replay(inputs: dict, source: Path, results: Path) -> dict:
         )
     if not ok:
         code = str(getattr(reason, "reason_code", ""))
+        if _blocked_by_baseline_funding(row["id"], reason, tests, config):
+            raise _Hold("missing_data")
         if code.startswith("holdout"):
             raise _Hold("holdout_review")
         if "source" in code or "divergence" in code:

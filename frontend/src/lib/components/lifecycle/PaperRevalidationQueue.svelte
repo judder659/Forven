@@ -1,6 +1,9 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { getPaperRevalidation, type PaperRevalidation, type PaperRevalidationOverview } from '$lib/api/paper';
+	import {
+		getPaperRevalidation, retryPaperRevalidation,
+		type PaperRevalidation, type PaperRevalidationOverview,
+	} from '$lib/api/paper';
 	import { createPoller } from '$lib/utils/polling';
 
 	type Status = PaperRevalidation['status'];
@@ -16,6 +19,9 @@
 	let offset = 0;
 	let busy = false;
 	let revision = 0;
+	let retrying = '';
+	let retryMessage = '';
+	let retryError = '';
 	$: count = snapshot?.filtered_total ?? snapshot?.total ?? 0;
 
 	async function refresh(status = filter, pageOffset = offset): Promise<void> {
@@ -41,6 +47,29 @@
 		}
 	}
 
+	async function retry(item: PaperRevalidation): Promise<void> {
+		if (busy || retrying || item.status !== 'held' || !item.retry_token) return;
+		const mine = ++revision;
+		retrying = item.strategy_id;
+		retryError = '';
+		retryMessage = '';
+		try {
+			const response = await retryPaperRevalidation(item.strategy_id, item.retry_token);
+			if (mine !== revision) return;
+			if (response?.ok !== true || response.status !== 'queued') throw new Error('The queue did not confirm the request.');
+			retryMessage = `Queued another paper check for ${item.strategy_id}.`;
+		} catch (cause) {
+			if (mine !== revision) return;
+			retryError = `${item.strategy_id} — ${cause instanceof Error ? cause.message : 'Check the queue before trying again.'}`;
+		} finally {
+			if (mine === revision) {
+				retrying = '';
+				// Re-read even on a lost response. Never resubmit the mutation automatically.
+				await refresh();
+			}
+		}
+	}
+
 	function choose(status: Status | undefined): void {
 		if (expanded && filter === status) {
 			expanded = false;
@@ -53,12 +82,14 @@
 	}
 
 	onMount(() => {
-		const poller = createPoller(() => { if (!busy) return refresh(); }, 30_000);
+		const poller = createPoller(() => { if (!busy && !retrying) return refresh(); }, 30_000);
 		poller.start();
 		return () => { revision++; poller.stop(); };
 	});
 </script>
 
+{#if retryMessage}<p role="status" class="text-[12px] text-sc-ink2">{retryMessage}</p>{/if}
+{#if retryError}<p role="alert" class="text-[12px] text-sc-ink">{retryError}</p>{/if}
 {#if error}
 	<div role="alert" class="flex flex-wrap gap-3 text-[12px] text-sc-ink2">
 		{error}
@@ -72,16 +103,16 @@
 				<span class="text-sc-ink3">Engine {snapshot.engine_version}</span>
 			</div>
 			<div class="flex gap-3">
-				<button type="button" class="text-sc-accent underline" disabled={busy} on:click={() => choose(undefined)} aria-expanded={expanded && !filter}>
+				<button type="button" class="text-sc-accent underline" disabled={busy || !!retrying} on:click={() => choose(undefined)} aria-expanded={expanded && !filter}>
 					{expanded && !filter ? 'Hide details' : `View all (${snapshot.total.toLocaleString()})`}
 				</button>
-				<button type="button" class="underline" disabled={busy} on:click={() => refresh()}>{busy ? 'Updating…' : 'Refresh rechecks'}</button>
+				<button type="button" class="underline" disabled={busy || !!retrying} on:click={() => refresh()}>{busy ? 'Updating…' : 'Refresh rechecks'}</button>
 			</div>
 		</div>
 		<p class="mt-1">After an engine update, new paper entries wait for the original settings to pass again. Open positions keep their exits. Live strategies require separate review.</p>
 		<div class="mt-3 grid grid-cols-2 gap-1 sm:grid-cols-5">
 			{#each states as status}
-				<button type="button" disabled={busy} class="flex flex-wrap items-baseline justify-between gap-x-2 rounded border px-2 py-1.5 hover:bg-sc-raise {expanded && filter === status ? 'border-sc-accent bg-sc-panel2' : 'border-sc-line'}" aria-pressed={expanded && filter === status} on:click={() => choose(status)}>
+				<button type="button" disabled={busy || !!retrying} class="flex flex-wrap items-baseline justify-between gap-x-2 rounded border px-2 py-1.5 hover:bg-sc-raise {expanded && filter === status ? 'border-sc-accent bg-sc-panel2' : 'border-sc-line'}" aria-pressed={expanded && filter === status} on:click={() => choose(status)}>
 					<span>{names[status]}</span>
 					<span class="font-plex-mono text-[14px] font-medium text-sc-ink">{snapshot.counts[status].toLocaleString()}</span>
 				</button>
@@ -95,6 +126,9 @@
 			{#if busy}
 				<p class="py-2" role="status">Updating rechecks…</p>
 			{:else}
+				{#if snapshot.items.some(item => item.status === 'held' && item.retry_token)}
+					<p class="mt-2">After fixing a data or runtime issue, recheck the saved settings. A pass can resume paper entries. Probation still requires a separate review.</p>
+				{/if}
 				<ul class="mt-1 divide-y divide-sc-line">
 					{#each snapshot.items as item (item.strategy_id)}
 						<li class="grid gap-1 py-2 [overflow-wrap:anywhere] sm:grid-cols-[7rem_8rem_1fr]">
@@ -103,6 +137,13 @@
 							<div>
 								<p class="text-sc-ink">{item.message}</p>
 								<p>{item.action}</p>
+								{#if item.status === 'held' && item.retry_token}
+									<button type="button" class="mt-1 text-sc-accent underline disabled:opacity-50"
+										aria-label={`Recheck saved settings for ${item.strategy_id}`}
+										disabled={!!retrying} on:click={() => retry(item)}>
+										{retrying === item.strategy_id ? 'Queuing…' : 'Recheck saved settings'}
+									</button>
+								{/if}
 								{#if item.next_attempt_at && Number.isFinite(Date.parse(item.next_attempt_at))}
 									<span class="text-sc-ink3">Next attempt {new Date(item.next_attempt_at).toLocaleString()}</span>
 								{/if}
@@ -115,8 +156,8 @@
 				{#if count > pageSize}
 					<div class="mt-1 flex flex-wrap items-center justify-end gap-3 tabular-nums">
 						<span>{offset + 1}–{Math.min(offset + pageSize, count)} of {count.toLocaleString()}</span>
-						<button class="underline disabled:no-underline disabled:opacity-50" type="button" disabled={offset === 0} on:click={() => refresh(filter, offset - pageSize)}>Previous</button>
-						<button class="underline disabled:no-underline disabled:opacity-50" type="button" disabled={offset + pageSize >= count} on:click={() => refresh(filter, offset + pageSize)}>Next</button>
+						<button class="underline disabled:no-underline disabled:opacity-50" type="button" disabled={!!retrying || offset === 0} on:click={() => refresh(filter, offset - pageSize)}>Previous</button>
+						<button class="underline disabled:no-underline disabled:opacity-50" type="button" disabled={!!retrying || offset + pageSize >= count} on:click={() => refresh(filter, offset + pageSize)}>Next</button>
 					</div>
 				{/if}
 			{/if}
