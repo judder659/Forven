@@ -113,3 +113,34 @@ def test_paper_return_preserves_unresolved_workflows(forven_db: object, hold: st
     result = strategy_lifecycle.batch_transition_strategies([_SID], "gauntlet", "Review admission")
     assert not result["ok"] and result["failed"]
     assert _snapshot() == before
+
+
+@pytest.mark.parametrize("defect", ["missing", "stage", "date", "gone"])
+def test_a_forge_selection_cannot_move_a_different_paper_stay(forven_db: object, defect: str) -> None:
+    from forven.routers.strategies import BatchTransitionBody, batch_transition_strategies
+
+    _paper()
+    original, _ = _snapshot()
+    date = original["stage_changed_at"]
+    stage = "gauntlet" if defect == "stage" else "paper"
+    sid = "absent" if defect == "gone" else _SID
+    selected = {} if defect == "missing" else {
+        sid: {"stage": stage, "stage_changed_at": "2006-01-01" if defect == "date" else date},
+    }
+    result = batch_transition_strategies(BatchTransitionBody(ids=[sid], stage="backtesting", selected=selected))
+    assert not result["transitioned"] and result["failed"][0]["reason_code"] == "stale_evidence"
+    assert _snapshot()[0]["stage"] == "paper"
+
+
+def test_a_forge_batch_preserves_mixed_results_and_stage_aliases(forven_db: object) -> None:
+    from forven.routers.strategies import BatchTransitionBody, batch_transition_strategies
+
+    _paper()
+    date = _snapshot()[0]["stage_changed_at"]
+    seen = {"stage": "paper_trading", "stage_changed_at": date}
+    result = batch_transition_strategies(BatchTransitionBody(
+        ids=["absent", _SID], stage="backtesting", selected={"absent": seen, _SID: seen},
+    ))
+    assert not result["ok"] and result["transitioned"] == [_SID]
+    assert result["failed"][0]["id"] == "absent" and len(result["failed"]) == 1
+    assert _snapshot()[0]["stage"] == "gauntlet"

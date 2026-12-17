@@ -223,6 +223,36 @@ describe('/lab — the Forge', () => {
 		}
 		target.remove();
 		vi.clearAllMocks();
+		vi.unstubAllGlobals();
+	});
+
+	it('sends one reviewed Gauntlet batch and reports the held paper stay', async () => {
+		apiMocks.getForvenStrategiesQuery.mockImplementation(async ({ status }: { status: string }) =>
+			status === 'paper' ? [strategyRow('S1', status), strategyRow('S2', status)] : []);
+		apiMocks.batchTransitionStrategies.mockResolvedValueOnce({
+			ok: false, transitioned: ['S1'], failed: [{ id: 'S2', error: 'The selected stage changed.' }],
+		});
+		const confirm = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);
+		vi.stubGlobal('confirm', confirm);
+		app = mount(LabPage, { target });
+		await flush();
+		target.querySelector<HTMLInputElement>('input[aria-label="Select all matching strategies"]')!.click();
+		await flush();
+		const menu = target.querySelector<HTMLSelectElement>('select[aria-label="Move selected strategies to stage"]')!;
+		for (const proceed of [false, true]) {
+			menu.value = 'backtesting';
+			menu.dispatchEvent(new Event('change', { bubbles: true }));
+			await flush();
+			expect(apiMocks.batchTransitionStrategies).toHaveBeenCalledTimes(proceed ? 1 : 0);
+		}
+		expect(confirm.mock.calls[0][0]).toContain('restarts validation');
+		const stay = { stage: 'paper', stage_changed_at: '2026-09-08T21:46:34+00:00' };
+		expect(apiMocks.batchTransitionStrategies).toHaveBeenCalledWith(
+			expect.arrayContaining(['S1', 'S2']), 'backtesting', expect.any(String), { S1: stay, S2: stay },
+		);
+		expect(apiMocks.transitionStage).not.toHaveBeenCalled();
+		await vi.waitFor(() => expect(target.textContent).toContain('Confirmed 1 of 2'));
+		expect(target.textContent).toContain('S2 · The selected stage changed.');
 	});
 
 	it('shows backtest performance next to realized results and sorts missing values last in both directions', async () => {

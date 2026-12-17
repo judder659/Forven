@@ -1577,10 +1577,11 @@ export async function batchTransitionStrategies(
 	ids: string[],
 	stage: string,
 	reason = 'batch transition from lab manager',
+	selected?: Record<string, { stage: string; stage_changed_at: string | null }>,
 ): Promise<BatchTransitionResult> {
 	return fetchApi('/strategies/batch-transition', {
 		method: 'POST',
-		body: JSON.stringify({ ids, stage, reason }),
+		body: JSON.stringify({ ids, stage, reason, selected }),
 	});
 }
 

@@ -63,6 +63,11 @@ class StrategyPromoteBody(BaseModel):
     live_notional_ceiling_usd: LivePositionCap | None = None
 
 
+class StageAtSelection(BaseModel):
+    stage: str = Field(min_length=1, max_length=64)
+    stage_changed_at: str | None = Field(max_length=128)
+
+
 class LifecycleTransitionBody(BaseModel):
     strategy_id: str = Field(min_length=1, max_length=128)
     to_state: str = Field(min_length=1, max_length=64)
@@ -1146,7 +1151,9 @@ def _transition_options(
     return {"force": _administrative_move(current, target, actor), "evidence": options}
 
 
-def batch_transition_strategies(ids: list[str], stage: str, reason: str) -> dict:
+def batch_transition_strategies(
+    ids: list[str], stage: str, reason: str, *, selected: dict[str, StageAtSelection] | None = None,
+) -> dict:
     """Submit each move independently. Check the direction against current stages."""
     from forven.brain import transition_stage
 
@@ -1156,7 +1163,7 @@ def batch_transition_strategies(ids: list[str], stage: str, reason: str) -> dict
             {"id": sid, "error": "Select an active lifecycle stage.", "reason_code": "invalid_stage"} for sid in ids
         ]}
     reviewed = {}
-    if ids and target in {"gauntlet", "paper"}:
+    if ids and (selected is not None or target in {"gauntlet", "paper"}):
         # Capture every source before the first write. Reviewing each item
         # later could silently move a different paper stay in a long batch.
         placeholders = ",".join("?" for _ in ids)
@@ -1168,6 +1175,14 @@ def batch_transition_strategies(ids: list[str], stage: str, reason: str) -> dict
     succeeded, failed = [], []
     for sid in ids:
         try:
+            if selected is not None:
+                seen = selected.get(sid)
+                captured = reviewed.get(sid, {}).get("evidence", {})
+                if (not seen or requested_stage(seen.stage) != captured.get("expected_stage")
+                        or not captured or seen.stage_changed_at != captured.get("expected_stage_changed_at")):
+                    failed.append({"id": sid, "error": "The selected stage changed. Refresh and review it again.",
+                                   "reason_code": "stale_evidence"})
+                    continue
             options = reviewed.get(sid) or {"force": _administrative_move("", target, "ui")}
             source = options.get("evidence", {}).get("expected_stage", "")
             result = transition_stage(

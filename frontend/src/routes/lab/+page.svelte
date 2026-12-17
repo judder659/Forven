@@ -836,8 +836,61 @@
 		}
 	}
 
+	let movingStage = false;
+	let moveReport: { summary: string; failures: string[] } | null = null;
+
+	// Freeze the displayed stay for every selection before starting the first
+	// request. A refresh while an earlier group runs must not retarget a move.
+	async function moveReviewed(rows: ManagerRow[], stage: string, bulk = false) {
+		if (movingStage || !rows.length) return;
+		const selected = rows.map(({ id, stage, stage_changed_at }) => ({ id, stage, stage_changed_at }));
+		const label = stageLabel(normalizeStage(stage));
+		const returns = normalizeStage(stage) === 'gauntlet' && selected.some(s => normalizeStage(s.stage) === 'paper');
+		const note = returns ? ' Returning from paper restarts validation. Open positions and unresolved approvals stay in paper.' : '';
+		if ((returns || bulk) && !confirm(`Move ${rows.length === 1 ? rows[0].id : rows.length + ' strategies'} to ${label}?${note}`)) return;
+
+		const failures: string[] = [];
+		let moved = 0;
+		movingStage = true;
+		moveReport = null;
+		actionMsg = null;
+		error = null;
+		try {
+			for (let i = 0; i < selected.length; i += 50) {
+				const group = selected.slice(i, i + 50);
+				const snapshot = Object.fromEntries(group.map(({ id, ...stay }) => [id, stay]));
+				const result = await batchTransitionStrategies(
+					group.map(row => row.id), stage, `Reviewed move to ${label} from the Forge`, snapshot,
+				);
+				moved += result.transitioned.length;
+				for (const item of result.failed) {
+					failures.push(`${item.id} · ${item.error}${item.approval_id ? ' (approval #' + item.approval_id + ')' : ''}`);
+				}
+			}
+		} catch (e) {
+			const reason = e instanceof Error ? e.message : 'The move was interrupted.';
+			failures.push(`${reason} Check the current stages before retrying.`);
+		} finally {
+			try {
+				await afterMutation();
+				clearSelection();
+			} finally {
+				movingStage = false;
+				const summary = `Confirmed ${moved} of ${rows.length} moves to ${label}.`;
+				if (failures.length) moveReport = { summary, failures };
+				else actionMsg = summary;
+			}
+		}
+	}
+
 	async function moveOneToStage(id: string, stage: string) {
 		if (!stage) return;
+		if (['gauntlet', 'paper'].includes(normalizeStage(stage))) {
+			const row = rowById.get(id);
+			if (row) await moveReviewed([row], stage);
+			else error = 'Refresh the strategy before moving it.';
+			return;
+		}
 		try {
 			await transitionStage(id, stage, `User manually moved to ${stage} from Lab Manager`, 'manual');
 			actionMsg = `Container moved to ${stageLabel(normalizeStage(stage)).toLowerCase()}.`;
@@ -896,8 +949,13 @@
 	async function moveBatchToStage(stage: string, selectEl: HTMLSelectElement) {
 		if (!stage) return;
 		selectEl.value = ''; // Reset select
-		const ids = rowsInView.map((row) => row.id).filter((id) => selectedIds.has(id));
+		const rows = rowsInView.filter(row => selectedIds.has(row.id));
+		const ids = rows.map(row => row.id);
 		if (ids.length === 0) return;
+		if (['gauntlet', 'paper'].includes(normalizeStage(stage))) {
+			await moveReviewed(rows, stage, true);
+			return;
+		}
 		if (stage === 'probation') {
 			probationError = null;
 			probationBatch = ids;
@@ -1659,6 +1717,7 @@
 						{#if bucket === 'active'}
 							<select
 								aria-label="Move selected strategies to stage"
+								disabled={movingStage}
 								class="cursor-pointer rounded-md border border-sc-line2 bg-sc-panel2 px-2 py-1 text-[12px] text-sc-ink2 outline-none"
 								on:change={(e) => moveBatchToStage(e.currentTarget.value, e.currentTarget)}
 							>
@@ -1682,6 +1741,20 @@
 			{/if}
 		</div>
 
+		{#if moveReport}
+			<div role="status" class="mt-3 flex items-start gap-3 rounded-md border border-amber-500/40 bg-amber-500/5 px-3 py-2 text-[12px] text-amber-200">
+				<div class="min-w-0 flex-1">
+					<p>{moveReport.summary}</p>
+					<details open={moveReport.failures.length <= 3}>
+						<summary class="cursor-pointer">Review pending or blocked moves ({moveReport.failures.length})</summary>
+						<ul class="mt-1 max-h-52 space-y-1 overflow-y-auto break-words">
+							{#each moveReport.failures as failure}<li>{failure}</li>{/each}
+						</ul>
+					</details>
+				</div>
+				<button type="button" aria-label="Dismiss move report" on:click={() => (moveReport = null)}>×</button>
+			</div>
+		{/if}
 		{#if actionMsg}
 			<div role="status" aria-live="polite" class="mt-3 flex items-start gap-2 rounded-md border border-[#3cc48f]/40 bg-[#3cc48f]/5 px-3 py-2 text-[12px] text-[#3cc48f]">
 				<span class="flex-1">{actionMsg}</span>
