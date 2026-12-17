@@ -2386,6 +2386,20 @@ def _transition_stage_impl(
 
             paper_rank = prepare_paper_rank(conn, strategy_id)
 
+        # A reviewed Forge batch asks to move only runnable returns. An
+        # explicit administrative exit can still park a held workflow. The
+        # screen itself enforces the same history rule for every caller.
+        return_calendar = None
+        if (returning_from_paper and paper_review and isinstance(evidence, dict)
+                and evidence.get("require_fresh_window") is True):
+            from forven.gauntlet.tasks import plan_paper_return
+
+            planned_at = datetime.now(timezone.utc).isoformat()
+            try:
+                return_calendar = plan_paper_return(dict(row), requeue_settings, planned_at)
+            except ValueError as exc:
+                return _record_blocked_transition(str(exc), "paper_window_unavailable")
+
         # Gates above deliberately run without a held writer lock because several
         # open their own DB connections. Serialize only the short commit section,
         # then revalidate the lifecycle version before the first write. Without
@@ -2827,11 +2841,26 @@ def _transition_stage_impl(
 
             if any(commit_row[key] != row[key] for key in row.keys()):
                 raise ValueError("The strategy changed during re-queue. Review its current state before retrying.")
+            if return_calendar is not None:
+                if planned_at[:10] != now[:10]:
+                    return _record_blocked_transition(
+                        "The research day changed. Refresh the strategy before retrying.", "stale_validation",
+                    )
+                conn.execute("SAVEPOINT paper_window")
             requeued_workflow = _restart_workflow_in_transaction(
                 conn, strategy_id, created_by=actor, settings=requeue_settings, now=now,
                 requeue_source="paper" if returning_from_paper else "archive",
                 reason="operator re-queue: fresh run under current settings",
             )
+            if return_calendar is not None:
+                from forven.gauntlet.tasks import paper_return_hold
+
+                hold = paper_return_hold(conn, requeued_workflow, return_calendar)
+                if hold:
+                    conn.execute("ROLLBACK TO paper_window")
+                conn.execute("RELEASE paper_window")
+                if hold:
+                    return _record_blocked_transition(hold["message"], hold["reason_code"])
             reset_metrics = json.dumps({REQUEUE_STALE_METRICS_KEY: now})
 
         # An engine upgrade can only revive the same failed workflow that

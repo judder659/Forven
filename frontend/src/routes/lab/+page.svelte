@@ -846,7 +846,7 @@
 		const selected = rows.map(({ id, stage, stage_changed_at }) => ({ id, stage, stage_changed_at }));
 		const label = stageLabel(normalizeStage(stage));
 		const returns = normalizeStage(stage) === 'gauntlet' && selected.some(s => normalizeStage(s.stage) === 'paper');
-		const note = returns ? ' Returning from paper restarts validation. Open positions and unresolved approvals stay in paper.' : '';
+		const note = returns ? ' Returning from paper restarts validation. Strategies stay in paper if they have open positions, unresolved approvals or no fresh confirmation dates. Gauntlet needs room for each return.' : '';
 		if ((returns || bulk) && !confirm(`Move ${rows.length === 1 ? rows[0].id : rows.length + ' strategies'} to ${label}?${note}`)) return;
 
 		const failures: string[] = [];
@@ -860,7 +860,7 @@
 				const group = selected.slice(i, i + 50);
 				const snapshot = Object.fromEntries(group.map(({ id, ...stay }) => [id, stay]));
 				const result = await batchTransitionStrategies(
-					group.map(row => row.id), stage, `Reviewed move to ${label} from the Forge`, snapshot,
+					group.map(row => row.id), stage, `Reviewed move to ${label} from the Forge`, snapshot, returns,
 				);
 				moved += result.transitioned.length;
 				for (const item of result.failed) {

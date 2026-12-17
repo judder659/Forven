@@ -1661,7 +1661,9 @@ def _restart_workflow_in_transaction(
         return str(created["id"])
     workflow_id = str(current["id"])
     previous = artifact_engine_version(current["settings_snapshot_json"])
-    fresh = 0 < (previous or 0) < _SEPARATED_SCREEN_VERSION
+    # Paper returns start a new review today, including on the same engine.
+    # The reset event retains the previous observations for the overlap check.
+    fresh = requeue_source == "paper" or 0 < (previous or 0) < _SEPARATED_SCREEN_VERSION
     _reset_workflow_to_pending(conn, workflow_id, now, reason=reason)
     conn.execute(
         "UPDATE gauntlet_workflows SET settings_snapshot_json=?, created_at=? WHERE id=?",

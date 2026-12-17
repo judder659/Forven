@@ -1578,10 +1578,11 @@ export async function batchTransitionStrategies(
 	stage: string,
 	reason = 'batch transition from lab manager',
 	selected?: Record<string, { stage: string; stage_changed_at: string | null }>,
+	requireFreshWindow?: boolean,
 ): Promise<BatchTransitionResult> {
 	return fetchApi('/strategies/batch-transition', {
 		method: 'POST',
-		body: JSON.stringify({ ids, stage, reason, selected }),
+		body: JSON.stringify({ ids, stage, reason, selected, require_fresh_window: requireFreshWindow }),
 	});
 }
 
