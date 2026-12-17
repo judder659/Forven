@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pytest
 
-from forven import brain, db, evolution, paper_pool
+from forven import brain, db, evolution, paper_pool, policy
 from tests.test_gate_plan import _insert_forward_trades, _insert_paper_strategy
 from tests.test_probation import _trade
 
@@ -136,6 +137,12 @@ def test_current_losses_with_an_existing_position_still_retire_after_unrelated_w
     loser: list[str], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _trade("book", tid="position", status="OPEN")
+    with db.get_db() as conn:
+        # A matched reservation does not disarm the paper drawdown stop,
+        # even inside the sequential comparison's warm-up period.
+        conn.execute("UPDATE strategies SET stage_changed_at=datetime('now','-10 days')")
+        conn.execute("""INSERT INTO portfolio_positions(trade_id, asset, direction, strategy, risk_pct, execution_type)
+                        VALUES ('position','BTC','long','book',1,'paper')""")
     original = evolution.transition_stage
 
     def other_book(*args: Any, **kwargs: Any) -> dict:
@@ -147,6 +154,182 @@ def test_current_losses_with_an_existing_position_still_retire_after_unrelated_w
     [entry] = evolution.paper_retire_sweep()
     assert entry["code"] == "drawdown" and entry["result"] == "archived"
     assert loser == ["book"]
+
+
+@pytest.mark.parametrize("exposure", ["paper", "paper_challenger", "live", "legacy", "reservation"])
+def test_open_exposure_defers_retirement_until_the_next_flat_review(
+    loser: list[str], monkeypatch: pytest.MonkeyPatch, exposure: str,
+) -> None:
+    # A thin backtest or failed holdout is not a drawdown/loss stop.
+    if exposure in {"paper", "paper_challenger", "legacy"}:
+        with db.get_db() as conn:
+            conn.execute("DELETE FROM trades")
+        monkeypatch.setattr("forven.robustness.engine.holdout_state", lambda *a, **kw: {"state": "fail"})
+        expected = "holdout_fail"
+    else:
+        expected = "drawdown"
+    if exposure == "reservation":
+        with db.get_db() as conn:
+            conn.execute("""INSERT INTO portfolio_positions(trade_id, asset, direction, strategy, risk_pct)
+                            VALUES ('position','BTC','long','book',1)""")
+    else:
+        _trade("book", tid="position", status="OPEN", execution_type="paper" if exposure == "legacy" else exposure)
+        if exposure == "legacy":
+            with db.get_db() as conn:
+                conn.execute("UPDATE trades SET strategy_id='' WHERE id='position'")
+
+    [candidate] = evolution.paper_retire_sweep(dry_run=True)
+    assert candidate["code"] == expected and candidate["deferred_reason"] == "open_position"
+    [held] = evolution.paper_retire_sweep()
+    assert held["result"].startswith("blocked:")
+    assert not loser
+    with db.get_db() as conn:
+        assert conn.execute("SELECT stage FROM strategies WHERE id='book'").fetchone()[0] == "paper"
+        assert not conn.execute("SELECT 1 FROM strategy_events WHERE to_state='archived'").fetchone()
+        if exposure == "reservation":
+            conn.execute("DELETE FROM portfolio_positions WHERE trade_id='position'")
+        else:
+            conn.execute("UPDATE trades SET status='CLOSED', closed_at=opened_at WHERE id='position'")
+    [retry] = evolution.paper_retire_sweep()
+    assert retry["code"] == expected and retry["result"] == "archived"
+    assert loser == ["book"]
+
+
+@pytest.mark.parametrize("hold", ["status", "probation", "approval"])
+def test_a_conflicting_status_or_inflight_promotion_defers_retirement(loser: list[str], hold: str) -> None:
+    with db.get_db() as conn:
+        if hold == "status":
+            conn.execute("UPDATE strategies SET status='live_graduated' WHERE id='book'")
+        elif hold == "probation":
+            conn.execute("INSERT INTO strategy_probation(strategy_id,state,size_pct) VALUES ('book','graduated',100)")
+        else:
+            conn.execute("""INSERT INTO approvals(approval_type,target_id,requested_status,status,created_at,updated_at)
+                            VALUES ('strategy_promotion_approval','book','live_graduated','approved',
+                                    datetime('now'),datetime('now'))""")
+    assert evolution.paper_retire_sweep() == []
+    assert not loser
+    if hold == "approval":
+        with db.get_db() as conn:
+            conn.execute("UPDATE approvals SET updated_at=datetime('now','-1 day')")
+        [entry] = evolution.paper_retire_sweep()
+        assert entry["result"] == "archived"
+
+
+@pytest.mark.parametrize("duration", ["columns", "months"])
+def test_idle_limit_uses_confirmation_duration_even_when_metric_dates_are_absent(
+    loser: list[str], monkeypatch: pytest.MonkeyPatch, duration: str,
+) -> None:
+    # Six trades per year. Three normal gaps are much longer than 100 days.
+    metrics = {"total_trades": 6}
+    start, end = "2024-01-01", "2025-01-01"
+    if duration == "months":
+        metrics["backtest_months"] = 12
+        start = end = None
+    with db.get_db() as conn:
+        conn.execute("DELETE FROM trades")
+        conn.execute("""INSERT INTO backtest_results(result_id,strategy_id,result_type,metrics_json,config_json,
+                                                     start_date,end_date)
+                        VALUES ('report','book','backtest',?,'{}',?,?)""", (json.dumps(metrics), start, end))
+    monkeypatch.setattr("forven.probation._binding", lambda row: (
+        {"result_id": "report", "timeframe": "1h", "trade_mode": "both"}, None,
+    ))
+    assert evolution.paper_retire_sweep() == []
+    assert not loser
+    with db.get_db() as conn:
+        conn.execute("UPDATE strategies SET stage_changed_at=? WHERE id='book'",
+                     ((datetime.now(timezone.utc) - timedelta(days=190)).isoformat(),))
+    [entry] = evolution.paper_retire_sweep()
+    assert entry["code"] == "idle" and entry["result"] == "archived"
+
+
+@pytest.mark.parametrize("at_writer", [False, True])
+def test_an_explicit_scan_failure_is_not_a_quiet_market(
+    loser: list[str], monkeypatch: pytest.MonkeyPatch, at_writer: bool,
+) -> None:
+    with db.get_db() as conn:
+        conn.execute("DELETE FROM trades")
+    original = evolution.transition_stage
+
+    def scan(reason: str) -> None:
+        with db.get_db() as conn:
+            conn.execute("""INSERT INTO scanner_signal_results(strategy_id,symbol,signal_type,block_reason)
+                            VALUES ('book','ETH','evaluate',?)""", (reason,))
+
+    def interrupted(*args: Any, **kwargs: Any) -> dict:
+        scan("market data unavailable")
+        return original(*args, **kwargs)
+
+    if at_writer:
+        monkeypatch.setattr(evolution, "transition_stage", interrupted)
+        [entry] = evolution.paper_retire_sweep()
+        assert entry["result"].startswith("blocked:")
+        monkeypatch.setattr(evolution, "transition_stage", original)
+    else:
+        scan("market data unavailable")
+    assert evolution.paper_retire_sweep() == []
+    assert not loser
+    scan("no_signal")
+    [entry] = evolution.paper_retire_sweep()
+    assert entry["code"] == "idle" and entry["result"] == "archived"
+
+
+def test_creation_time_cannot_establish_a_paper_stay(loser: list[str]) -> None:
+    with db.get_db() as conn:
+        conn.execute("DELETE FROM trades")
+        conn.execute("UPDATE strategies SET stage_changed_at=NULL WHERE id='book'")
+    assert evolution.paper_retire_sweep() == []
+    assert not loser
+
+
+def test_last_activity_uses_time_order_across_legacy_formats(loser: list[str]) -> None:
+    with db.get_db() as conn:
+        _insert_forward_trades(conn, "other", [0.01])
+        conn.execute("""UPDATE trades SET strategy_id='book',strategy='book',closed_at=
+                        CASE id WHEN 't-book-0' THEN '2026-01-01T00:15:00Z' ELSE '2026-01-01 23:00:00' END""")
+        assert paper_pool.trade_activity(conn, "book", None) == (False, "2026-01-01 23:00:00")
+
+
+def test_provisional_failure_during_warmup_is_not_a_retirement(
+    loser: list[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with db.get_db() as conn:
+        conn.execute("DELETE FROM trades")
+        _insert_forward_trades(conn, "book", [0.011, -0.01] * 10)
+        conn.execute("UPDATE strategies SET stage_changed_at=datetime('now','-10 days')")
+    monkeypatch.setattr("forven.gauntlet.deflated_sharpe.load_backtest_trade_returns",
+                        lambda *a, **kw: ([0.03, -0.001] * 100, {}))
+    config = {"paper_trading": {"live_min_paper_days": 30, "live_min_forward_trades": 20}}
+    evidence = policy.evaluate_live_evidence("book", config)
+    assert evidence["state"] == "collecting" and evidence["decision_if_old_enough"] == "fail"
+    assert evolution.paper_retire_sweep(config) == []
+    assert not loser
+    with db.get_db() as conn:
+        conn.execute("UPDATE strategies SET stage_changed_at=datetime('now','-31 days')")
+    [entry] = evolution.paper_retire_sweep(config)
+    assert entry["code"] == "sequential_fail" and entry["result"] == "archived"
+    assert "Sharpe" in entry["detail"]
+
+
+def test_reservation_arriving_under_review_blocks_the_writer_and_is_not_counted(
+    loser: list[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = evolution.transition_stage
+
+    def reserve(*args: Any, **kwargs: Any) -> dict:
+        with db.get_db() as conn:
+            conn.execute("""INSERT INTO portfolio_positions(trade_id, asset, direction, strategy, risk_pct)
+                            VALUES ('position','BTC','long','book',1)""")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(evolution, "transition_stage", reserve)
+    monkeypatch.setattr(evolution, "paper_breadth_tick", lambda: None)
+    monkeypatch.setattr(evolution, "paper_multi_coin_tick", lambda cfg: [])
+    monkeypatch.setattr(evolution, "paper_port_tick", lambda cfg: [])
+    monkeypatch.setattr(evolution, "paper_live_recheck", lambda cfg: [])
+    result = evolution.paper_pool_tick({})
+    assert not result["retired"] and not loser
+    [entry] = result["deferred"]
+    assert entry["code"] == "drawdown" and entry["result"].startswith("blocked:")
 
 
 @pytest.mark.parametrize("change", ["verdict", "settings", "none"])
@@ -223,12 +406,16 @@ def test_retirement_version_uses_strategy_indexes_and_read_only_queries(loser: l
         assert paper_pool.retirement_version(conn, book, rules)
         paper_pool.retirement_holdout_version(conn, book["id"])
         paper_pool.retirement_reference(conn, book["id"])
+        paper_pool.retirement_position_held(conn, book["id"], "drawdown")
+        paper_pool.idle_scan_held(conn, book["id"], book["stage_changed_at"])
         conn.set_trace_callback(None)
         assert not conn.in_transaction
         assert all(query.strip().startswith("SELECT") for query in statements)
         plans = [item[-1] for query in statements for item in conn.execute("EXPLAIN QUERY PLAN " + query)]
         assert any("idx_trades_strategy_id " in step for step in plans)
         assert any("idx_trades_strategy " in step for step in plans)
+        assert any("idx_portfolio_positions_strategy_id " in step for step in plans)
+        assert any("idx_signal_results_strategy_ts " in step for step in plans)
         assert sum("idx_backtest_results_strategy_id" in step for step in plans) >= 2
         assert not any(step.startswith("SCAN trades") for step in plans)
 

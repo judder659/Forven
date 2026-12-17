@@ -2678,7 +2678,9 @@ def get_evolution_status() -> dict:
 # scheduled side: forward retirement and filling free slots from the queue.
 
 
-def _backtest_trade_gap_days(raw_metrics: object) -> float | None:
+def _backtest_trade_gap_days(
+    raw_metrics: object, *, start_date: object = None, end_date: object = None,
+) -> float | None:
     """Average days between trades in a strategy's stored backtest, or None."""
     from forven import paper_pool, quick_screen_rule
 
@@ -2688,14 +2690,23 @@ def _backtest_trade_gap_days(raw_metrics: object) -> float | None:
         return None
     if not isinstance(metrics, dict):
         return None
-    return paper_pool.expected_trade_gap_days(
-        quick_screen_rule.whole_window_trades(metrics), quick_screen_rule.window_span_days(metrics)
+    # Some confirmation rows keep the window in dedicated columns, others
+    # only report elapsed months. Never borrow duration from a different run.
+    span = quick_screen_rule.window_span_days(metrics) or quick_screen_rule.window_span_days(
+        {"start_date": start_date, "end_date": end_date}
     )
+    if not span:
+        from forven.policy import _backtest_pace
+
+        pace, _ = _backtest_pace(metrics)
+        return 30.44 / pace if pace and pace > 0 else None
+    return paper_pool.expected_trade_gap_days(quick_screen_rule.whole_window_trades(metrics), span)
 
 
 def paper_retire_sweep(config: dict | None = None, *, dry_run: bool = False) -> list[dict]:
     """Archive paper strategies whose forward record retires them. Returns what it did."""
     from forven import live_evidence, paper_pool
+    from forven.brain import _APPROVED_PROMOTION_INFLIGHT_MINUTES
     from forven.policy import _normalize_pipeline_config, evaluate_live_evidence, live_pool_size, paper_forward_record
 
     with get_db() as conn:
@@ -2712,6 +2723,7 @@ def paper_retire_sweep(config: dict | None = None, *, dry_run: bool = False) -> 
 
         holdout_cfg = holdout_settings()
     now = datetime.now(timezone.utc)
+    approved_since = now - timedelta(minutes=_APPROVED_PROMOTION_INFLIGHT_MINUTES)
     out: list[dict] = []
     with get_db() as conn:
         for row in paper_pool.paper_rows(conn):
@@ -2721,17 +2733,27 @@ def paper_retire_sweep(config: dict | None = None, *, dry_run: bool = False) -> 
                 # Reuse a reader without caching values or holding a transaction.
                 # Leave the scope before asking the lifecycle writer to commit.
                 with kv_read_scope(connection=conn):
-                    version = paper_pool.retirement_version(conn, row, rules)
+                    version = paper_pool.retirement_version(conn, row, rules, approved_since=approved_since)
                     if not version:
                         continue
                     has_open, last_at = paper_pool.trade_activity(conn, strategy_id, since)
                     record = paper_forward_record(strategy_id, since)
                     # Off-profile exposure still counts for loss and drawdown controls.
                     pnls = record.observed
-                    metrics = record.confirmation["metrics_json"] if record.confirmation is not None else row["metrics"]
-                    expected_gap = _backtest_trade_gap_days(metrics)
-                    reference = paper_pool.parse_ts(last_at) or paper_pool.parse_ts(since)
-                    days_idle = (now - reference).total_seconds() / 86400.0 if reference and not record.error else None
+                    started = paper_pool.parse_ts(row["stage_changed_at"])
+                    days_idle = expected_gap = None
+                    if started and not has_open and not record.error and knobs["retire_idle_days"]:
+                        reference = max(paper_pool.parse_ts(last_at) or started, started)
+                        elapsed = (now - reference).total_seconds() / 86400.0
+                        if elapsed >= knobs["retire_idle_days"] and not paper_pool.idle_scan_held(conn, strategy_id, since):
+                            days_idle = elapsed
+                            report = record.confirmation
+                            if report is not None:
+                                expected_gap = _backtest_trade_gap_days(
+                                    report["metrics_json"], start_date=report["start_date"], end_date=report["end_date"],
+                                )
+                            else:
+                                expected_gap = _backtest_trade_gap_days(row["metrics"])
                     seq_state, seq_reason, legacy_report = None, "", None
                     if knobs["retire_on_sequential_fail"] and len(record.matched) >= live_knobs["live_min_forward_trades"]:
                         if pool_size is None:
@@ -2739,7 +2761,9 @@ def paper_retire_sweep(config: dict | None = None, *, dry_run: bool = False) -> 
                         if not dry_run and record.confirmation is None:
                             legacy_report = paper_pool.retirement_reference(conn, strategy_id)
                         evidence = evaluate_live_evidence(strategy_id, config, forward=record, pool_size=pool_size)
-                        seq_state = evidence.get("decision_if_old_enough") or evidence.get("state")
+                        # A provisional comparison during warm-up is not a
+                        # failure. Independent loss and drawdown stops still run.
+                        seq_state = evidence.get("state")
                         seq_reason = str(evidence.get("reason") or "")
                     verdict = paper_pool.retirement_reason(
                         pnls,
@@ -2762,6 +2786,7 @@ def paper_retire_sweep(config: dict | None = None, *, dry_run: bool = False) -> 
                         verdict = _paper_verdict_beyond_forward(
                             strategy_id, record, knobs, config, since=since, holdout_cfg=holdout_cfg
                         )
+                    deferred = verdict and has_open and paper_pool.retirement_position_held(conn, strategy_id, verdict[0])
             except Exception as exc:  # noqa: BLE001 — one unreadable strategy never stops the sweep
                 log.warning("Paper retirement check failed for %s: %s", strategy_id, exc)
                 continue
@@ -2769,7 +2794,11 @@ def paper_retire_sweep(config: dict | None = None, *, dry_run: bool = False) -> 
                 continue
             code, detail = verdict
             entry = {"strategy_id": strategy_id, "code": code, "detail": detail, "trades": len(pnls)}
-            if not dry_run:
+            if deferred:
+                entry["deferred_reason"] = "open_position"
+                if not dry_run:
+                    entry["result"] = "blocked: waiting for open exposure to clear"
+            elif not dry_run:
                 review = {"version": version}
                 if code == "holdout_fail":
                     review["holdout"] = held_back
@@ -2901,9 +2930,13 @@ def paper_pool_tick(config: dict | None = None) -> dict:
     from forven.paper_pool import LIVE_RECHECK_KEY
     from forven.policy import load_pipeline_config
 
-    retired = paper_retire_sweep(config)
+    reviewed = paper_retire_sweep(config)
     config = config if config is not None else load_pipeline_config()
-    out: dict = {"retired": retired, "admitted": paper_admit_from_queue(config)}
+    out: dict = {
+        "retired": [row for row in reviewed if row["result"] == "archived"],
+        "deferred": [row for row in reviewed if row["result"] != "archived"],
+        "admitted": paper_admit_from_queue(config),
+    }
     try:
         out["breadth_started"] = paper_breadth_tick()
     except Exception as exc:  # noqa: BLE001
