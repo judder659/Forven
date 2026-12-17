@@ -10,6 +10,7 @@ import logging
 import re
 import sqlite3
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any, Callable, Literal
 
@@ -629,7 +630,7 @@ def _find_active_promotion_approval(conn, strategy_id: str, requested_status: st
           AND LOWER(COALESCE(target_id, '')) = LOWER(?)
           AND LOWER(COALESCE(requested_status, '')) = LOWER(?)
           AND (
-            status = 'pending_approval'
+            status IN ('pending_approval', 'pending')
             OR (status = 'approved' AND COALESCE(decided_at, updated_at, '') >= ?)
           )
         ORDER BY id DESC
@@ -1508,6 +1509,15 @@ def _dethrone_protected_task_block(
         return None
 
 
+@dataclass(frozen=True)
+class _ArchiveRequeue:
+    """Identity read by the operator requeue route before the lifecycle checks."""
+
+    strategy_id: str
+    stage: str
+    stage_changed_at: str | None
+
+
 def transition_stage(
     strategy_id: str,
     target_stage: str,
@@ -1519,6 +1529,8 @@ def transition_stage(
     evidence: dict | None = None,
     probation_entry: bool = False,
     probation_context: dict | None = None,
+    *,
+    _archive_requeue: _ArchiveRequeue | None = None,
 ) -> dict[str, Any]:
     """Move a strategy between lifecycle stages in one atomic update path.
 
@@ -1537,6 +1549,7 @@ def transition_stage(
         evidence=evidence,
         probation_entry=probation_entry,
         probation_context=probation_context,
+        _archive_requeue=_archive_requeue,
     )
     # Emitted here, after the write transaction closed: emit_notification opens
     # its own connection and would contend with the held WAL writer lock.
@@ -1580,10 +1593,12 @@ def _reviewed_gauntlet_archive_is_current(
     conn: sqlite3.Connection, strategy_id: str, review: dict,
 ) -> bool:
     """Validate the exact failed or untestable step under the lifecycle writer lock."""
+    from forven.gauntlet.queries import CANDIDATE_SQL, NO_OPERATOR_HOLD_SQL
+
     return conn.execute(
-        """SELECT 1 FROM gauntlet_steps st JOIN gauntlet_workflows w ON w.id=st.workflow_id
+        f"""SELECT 1 FROM gauntlet_steps st JOIN gauntlet_workflows w ON w.id=st.workflow_id
            JOIN strategies s ON s.id=w.strategy_id
-           WHERE s.id=? AND s.stage IN ('quick_screen','gauntlet') AND s.stage_changed_at IS ?
+           WHERE s.id=? AND {CANDIDATE_SQL} AND {NO_OPERATOR_HOLD_SQL} AND s.stage_changed_at IS ?
              AND w.id=? AND w.status IN ('failed_gate','blocked_data')
              AND st.step_key=? AND st.status=? AND st.updated_at IS ? AND st.error_json IS ?
              AND (st.status=w.status OR (st.status='failed' AND w.status='failed_gate'))
@@ -1632,6 +1647,8 @@ def _transition_stage_impl(
     evidence: dict | None = None,
     probation_entry: bool = False,
     probation_context: dict | None = None,
+    *,
+    _archive_requeue: _ArchiveRequeue | None = None,
 ) -> dict[str, Any]:
     normalized_target = requested_stage(target_stage)
     probation_entry = bool(probation_entry) and normalized_target == "live_graduated"
@@ -1653,6 +1670,41 @@ def _transition_stage_impl(
 
         current_stage = _normalize_stage(row["stage"] or row["status"]) or "quick_screen"
 
+        # Only the in-process archive action can request a fresh settings
+        # snapshot. Never infer this intent from an API evidence field.
+        requeue_settings = None
+        if _archive_requeue is not None:
+            if (not isinstance(_archive_requeue, _ArchiveRequeue)
+                    or actor not in {"api", "triage-cli", "manual", "operator", "user", "ui"}
+                    or normalized_target != "quick_screen" or current_stage not in _TERMINAL_TASK_STAGES
+                    or _archive_requeue != _ArchiveRequeue(strategy_id, row["stage"], row["stage_changed_at"])
+                    or force or skip_approval_gate or evidence is not None):
+                raise ValueError("Archive re-queue requires an unchanged terminal strategy and an operator request.")
+            from forven.gauntlet.settings import build_settings_snapshot
+            from forven.gauntlet.store import _ensure_schema
+
+            _ensure_schema()  # executescript must not commit the lifecycle writer
+            requeue_settings = build_settings_snapshot()
+            if not isinstance(requeue_settings, dict) or not requeue_settings:
+                raise ValueError("Cannot restart without a current workflow settings snapshot.")
+
+        retirement = actor.lower() == "paper_retirement"
+        if retirement and (current_stage != "paper" or normalized_target != "archived"
+                           or not isinstance(evidence, dict) or not isinstance(evidence.get("retirement_review"), dict)):
+            return {
+                "strategy_id": strategy_id, "from": current_stage, "to": current_stage,
+                "blocked_reason": "Paper retirement requires a review of the current paper stay.",
+                "reason_code": "stale_validation",
+            }
+        cleanup = evidence.get("cleanup_review") if isinstance(evidence, dict) else None
+        if cleanup is not None and (
+            current_stage not in {"quick_screen", "gauntlet"} or normalized_target not in {"quick_screen", "archived"}
+        ):
+            return {
+                "strategy_id": strategy_id, "from": current_stage, "to": current_stage,
+                "blocked_reason": "The cleanup no longer applies to this strategy.",
+                "reason_code": "lifecycle_conflict",
+            }
         gauntlet_review = evidence.get("gauntlet_review") if isinstance(evidence, dict) else None
         if gauntlet_review is not None and (
             not isinstance(gauntlet_review, dict)
@@ -1878,7 +1930,46 @@ def _transition_stage_impl(
                 )
             return None
 
-        if external_promotion and (hold := _agent_promotion_hold()):
+        def _promotion_hold() -> dict[str, Any] | None:
+            if actor in {"evolution", "validation_reconciliation"} and (current_stage, normalized_target) in {
+                ("quick_screen", "gauntlet"), ("gauntlet", "paper"),
+            }:
+                from forven.candidate_review import fallback_promotion_token
+
+                token = evidence.get("fallback_promotion") if isinstance(evidence, dict) else None
+                if not token or token != fallback_promotion_token(conn, strategy_id, current_stage):
+                    return _record_blocked_transition(
+                        "The candidate or workflow changed, or an operator review is pending.",
+                        "workflow_owns_transition",
+                    )
+                return None
+            if external_promotion:
+                return _agent_promotion_hold()
+            if (current_stage, normalized_target) != ("gauntlet", "paper"):
+                return None
+            from forven.gauntlet.store import latest_workflow_status
+
+            if latest_workflow_status(strategy_id, conn=conn) != "blocked_operator":
+                return None
+            if skip_approval_gate:
+                # finish_approved_paper_gate must bind this exact held request.
+                claim = evidence["promotion_approval"]
+                if isinstance(claim.get("payload"), dict) and claim["payload"].get("trigger_actor") == "gauntlet_workflow":
+                    return None
+            request = _find_active_promotion_approval(conn, strategy_id, "paper")
+            if request and request["status"] in {"pending_approval", "pending"}:
+                return {
+                    **_record_blocked_transition(
+                        f"Review existing paper approval #{request['id']}.", "operator_promotion_approval_required",
+                    ),
+                    "approval_id": str(request["id"]),
+                }
+            return _record_blocked_transition(
+                "Review the operator hold in the Gauntlet. Retry the paper step there to request a new decision.",
+                "workflow_owns_transition",
+            )
+
+        if hold := _promotion_hold():
             return hold
 
         if probation_entry and (
@@ -2285,7 +2376,29 @@ def _transition_stage_impl(
                 "reason_code": "lifecycle_conflict",
             }
 
-        if external_promotion and (hold := _agent_promotion_hold()):
+        if retirement:
+            from forven import paper_pool
+
+            if not paper_pool.retirement_current(conn, commit_row, evidence):
+                return {
+                    "strategy_id": strategy_id, "from": current_stage, "to": current_stage,
+                    "blocked_reason": "The paper book, approval or retirement evidence changed. Review deferred.",
+                    "reason_code": "stale_validation",
+                }
+
+        if cleanup is not None:
+            from forven.candidate_review import still_unclaimed
+
+            if not still_unclaimed(conn, commit_row, cleanup):
+                # Don't add a "blocked" event. That would restart the idle
+                # clock each time a background sweep passed an active task.
+                return {
+                    "strategy_id": strategy_id, "from": current_stage, "to": current_stage,
+                    "blocked_reason": "The candidate changed or has outstanding work. Cleanup deferred.",
+                    "reason_code": "stale_validation",
+                }
+
+        if hold := _promotion_hold():
             return hold
 
         # The last slot can be claimed, or its configured cap reduced, while
@@ -2381,6 +2494,10 @@ def _transition_stage_impl(
             if refusal:
                 return _record_blocked_transition(f"Live admission: {refusal}", "live_admission")
 
+        if paper_admission and not skip_approval_gate and confirmation is not None and not approval_required:
+            from forven.gauntlet.engine import paper_review_renewal_required
+
+            approval_required = paper_review_renewal_required(conn, confirmation)
         if approval_required:
             approval_id, reused = _queue_promotion_approval(
                 conn,
@@ -2452,7 +2569,6 @@ def _transition_stage_impl(
 
         now = datetime.now(timezone.utc).isoformat()
         new_owner = STAGE_TO_AGENT.get(normalized_target)
-        new_display = update_display_id(conn, strategy_id, normalized_target, row["base_id"])
         transition_metrics_raw = row["metrics"]
         if paper_admission and confirmation is not None and (confirmed := confirmation_metrics(confirmation)):
             # Freeze the admitted performance for subsequent paper readers.
@@ -2557,7 +2673,13 @@ def _transition_stage_impl(
         # exempt: it records that no fair test was possible, so missing metrics are
         # expected rather than a sign of a ghost container.
         if normalized_target == "archived" and not force and untestable_reason is None and not reviewed_failure:
-            can_archive, error_msg = verify_fitness_before_archive(strategy_id)
+            if cleanup is not None and actor in {"pipeline_sweep", "evolution_terminal_archive", "auto_archive"}:
+                # Like a direct gate rejection, a measured loss can precede
+                # fitness publication. Still require real performance and the
+                # exact reviewed snapshot under the write lock above.
+                can_archive, error_msg = verify_evidence_before_reject(strategy_id)
+            else:
+                can_archive, error_msg = verify_fitness_before_archive(strategy_id)
             if not can_archive:
                 return _record_blocked_transition(
                     block_reason=error_msg,
@@ -2617,6 +2739,20 @@ def _transition_stage_impl(
             and normalized_target == "quick_screen"
         )
 
+        requeued_workflow = None
+        reset_metrics = None
+        if requeue_settings is not None:
+            from forven.evolution import REQUEUE_STALE_METRICS_KEY
+            from forven.gauntlet.engine import _restart_workflow_in_transaction
+
+            if any(commit_row[key] != row[key] for key in row.keys()):
+                raise ValueError("The strategy changed during re-queue. Review the current archive before retrying.")
+            requeued_workflow = _restart_workflow_in_transaction(
+                conn, strategy_id, created_by=actor, settings=requeue_settings, now=now, from_archive=True,
+                reason="operator re-queue: fresh run under current settings",
+            )
+            reset_metrics = json.dumps({REQUEUE_STALE_METRICS_KEY: now})
+
         # An engine upgrade can only revive the same failed workflow that
         # was checked. Cancellation, a newer verdict or an in-flight step
         # during the probes must prevent both the reset and the stage change.
@@ -2636,6 +2772,9 @@ def _transition_stage_impl(
         # only now that every gate/guardrail/approval check has passed and the
         # transition is actually happening. Engine revalidation may have
         # reset the workflow already within this same transaction.
+        # Even a display-id repair allocates a base id on historical rows.
+        # A blocked request should only record the refusal.
+        new_display = update_display_id(conn, strategy_id, normalized_target, row["base_id"])
         log_pipeline_container_transition(
             container_id=strategy_id,
             strategy_id=strategy_id,
@@ -2653,7 +2792,7 @@ def _transition_stage_impl(
                 owner = ?,
                 stage_changed_at = ?,
                 notes = ?,
-                metrics = CASE WHEN ? THEN NULL WHEN ? THEN ? ELSE metrics END,
+                metrics = CASE WHEN ? THEN ? WHEN ? THEN ? ELSE metrics END,
                 verdict = CASE WHEN ? THEN NULL ELSE verdict END,
                 status_reason = CASE WHEN ? THEN NULL WHEN ? IS NOT NULL THEN ? ELSE status_reason END,
                 updated_at = ?
@@ -2666,6 +2805,7 @@ def _transition_stage_impl(
                 now,
                 final_notes,
                 int(reset_terminal_metrics),
+                reset_metrics,
                 int(paper_admission),
                 transition_metrics_raw if paper_admission else None,
                 int(reset_terminal_metrics),
@@ -2823,9 +2963,9 @@ def _transition_stage_impl(
         # ``create_or_get_workflow`` returns the dead row). Reset the current-version
         # workflow to a fresh ``pending`` run and retire any older-version
         # ``failed_gate`` rows to ``cancelled`` so the demote sweep cannot match them.
-        # Done on the SAME conn (no nested get_db) so the reset commits atomically
-        # with the stage change; best-effort so it never blocks the restore itself.
-        if normalized_target in ("quick_screen", "gauntlet"):
+        # The operator requeue already restarted its workflow under this lock.
+        # For other restores, never discard dates or commit a partial reset.
+        if normalized_target in ("quick_screen", "gauntlet") and requeued_workflow is None:
             try:
                 from forven.gauntlet.store import WORKFLOW_DEFINITION_VERSION
 
@@ -2848,38 +2988,27 @@ def _transition_stage_impl(
                     except (TypeError, ValueError):
                         same_version = False
                     if same_version:
-                        conn.execute(
-                            """UPDATE gauntlet_steps
-                               SET status = 'pending', attempt_count = 0,
-                                   error_json = NULL, output_json = '{}', result_id = NULL,
-                                   started_at = NULL, completed_at = NULL, updated_at = ?
-                               WHERE workflow_id = ?""",
-                            (now, stale["id"]),
-                        )
-                        conn.execute(
-                            """UPDATE gauntlet_workflows
-                               SET status = 'pending', current_step_key = NULL,
-                                   error_json = NULL, completed_at = NULL,
-                                   cancelled_at = NULL, updated_at = ?
-                               WHERE id = ?""",
-                            (now, stale["id"]),
-                        )
-                        conn.execute(
-                            """INSERT INTO gauntlet_events
-                                   (workflow_id, event_type, message, payload_json, created_at)
-                               VALUES (?, 'workflow_reset', ?, ?, ?)""",
-                            (
-                                stale["id"],
-                                f"Workflow reset to pending: strategy re-entered {normalized_target} by {actor}",
-                                json.dumps({"actor": actor, "previous_status": stale["status"], "target_stage": normalized_target}),
-                                now,
-                            ),
+                        from forven.gauntlet.engine import _reset_workflow_to_pending
+
+                        _reset_workflow_to_pending(
+                            conn, stale["id"], now,
+                            reason=f"Workflow reset to pending: strategy re-entered {normalized_target} by {actor}",
+                            details={"actor": actor, "previous_status": stale["status"], "target_stage": normalized_target},
                         )
                         log.info(
                             "Reset stale %s gauntlet workflow %s for %s re-entering %s",
                             stale["status"], stale["id"], strategy_id, normalized_target,
                         )
-                    elif str(stale["status"]) == "failed_gate":
+                    else:
+                        if reset_terminal_metrics and actor != "engine_rebaseline":
+                            from forven.gauntlet.engine import _record_workflow_reset
+
+                            _record_workflow_reset(
+                                conn, stale["id"], now, reason="Prior workflow replaced on restore",
+                                replaced_definition=True,
+                            )
+                        if stale["status"] != "failed_gate":
+                            continue
                         # Old-version workflow: cannot be meaningfully re-run, but must
                         # not keep matching the demote sweep — retire it terminally.
                         conn.execute(
@@ -2895,6 +3024,10 @@ def _transition_stage_impl(
                             (now, now, now, stale["id"]),
                         )
             except Exception:
+                if reset_terminal_metrics and conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='gauntlet_workflows'"
+                ).fetchone():
+                    raise  # roll back the restore including any partially reset steps
                 log.warning(
                     "Failed to reset stale gauntlet workflow(s) for %s entering quick_screen",
                     strategy_id,
@@ -3116,6 +3249,7 @@ def _transition_stage_impl(
         "display_id": new_display,
         "owner": new_owner,
         "post_mortem_task": post_mortem_task_display_id,
+        **({"workflow_id": requeued_workflow} if requeued_workflow else {}),
         **deferral,
     }
 
@@ -4505,41 +4639,11 @@ def promote_strategy(strategy_id: str, new_status: str) -> tuple[bool, str]:
         return False, f"Exception: {e}"
 
 
-def run_strategy_review():
-    """Brain reviews all strategies, promotes/retires based on fitness.
-
-    Called by the orchestrator loop or manually.
-    """
+def run_strategy_review() -> dict:
+    """Report fitness to legacy scheduled callers without changing lifecycle state."""
     from forven.strategies.fitness import get_promotion_candidates
 
-    candidates = get_promotion_candidates()
-
-    actions = []
-
-    for s in candidates.get("promote_to_paper", []):
-        ok, msg = promote_strategy(s["id"], "paper")
-        if ok:
-            actions.append(f"Promoted {s['id']} to paper (fitness={s['fitness']})")
-        else:
-            log.info("Skipped promoting %s to paper: %s", s["id"], msg)
-
-    # PROBATION-ONLY: paper reaches live only through live probation
-    # (forven.probation); fitness no longer requests full-size go-lives.
-    for s in candidates.get("promote_to_deploy", []):
-        log.info("Not promoting %s to live on fitness: paper goes live through probation", s["id"])
-
-    for s in candidates.get("retire", []):
-        ok, msg = promote_strategy(s["id"], "retired")
-        if ok:
-            actions.append(f"Retired {s['id']} (fitness={s['fitness']})")
-        else:
-            log.info("Skipped retiring %s: %s", s["id"], msg)
-
-    if actions:
-        log.info("Strategy review: %s", "; ".join(actions))
-        log_activity("info", "brain", f"Strategy review: {'; '.join(actions)}")
-
-    return {"actions": actions, "candidates": candidates}
+    return {"actions": [], "candidates": get_promotion_candidates()}
 
 
 def assign_research_cycle():
@@ -4819,6 +4923,7 @@ def archive_untestable(
     actor: str,
     force: bool = False,
     gauntlet_review: dict | None = None,
+    cleanup_review: dict | None = None,
 ) -> dict[str, str | None]:
     """Move a strategy that could not be fairly tested into the graveyard.
 
@@ -4836,5 +4941,6 @@ def archive_untestable(
         evidence={
             "merit": False, "reason_code": f"untestable:{code}", "status_reason": status_reason,
             **({"gauntlet_review": gauntlet_review} if gauntlet_review is not None else {}),
+            **({"cleanup_review": cleanup_review} if cleanup_review is not None else {}),
         },
     )

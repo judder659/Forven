@@ -190,3 +190,98 @@ def test_repair_cannot_clear_an_attempt_completed_after_the_gate_read(forven_db:
     detail = store.get_workflow_detail(workflow["id"])
     step = next(step for step in detail["steps"] if step["step_key"] == "walk_forward")
     assert step["status"] == "passed" and step["result_id"] == ("new-result" if field == "result_id" else "WF-R1")
+
+
+@pytest.mark.parametrize("verdict", ["PASS", "FAIL"])
+def test_changed_data_supplies_neither_a_pass_nor_a_failure(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch, verdict: str,
+) -> None:
+    from forven.robustness.engine import _collect_succeeded_validation_types, compute_composite_robustness_score
+
+    sid = _rescued_walk_forward_setup({})
+    workflow = store.get_latest_workflow_for_strategy(sid)
+    with get_db() as conn:
+        conn.execute(
+            """UPDATE backtest_results SET config_json=json_set(config_json, '$.data_fingerprint', 'old'),
+                   metrics_json=json_set(metrics_json, '$.verdict', ?) WHERE result_id='WF-R1'""", (verdict,),
+        )
+    monkeypatch.setattr("forven.data_provenance.data_fingerprint", lambda *_: ("current", {}))
+    current = status.get_strategy_gauntlet_status(sid)
+    assert current["tests"]["walk_forward"]["stale_data"] is True
+    assert current["tests_passed"] == 0 and "walk_forward" in current["missing_required"]
+    assert not _collect_succeeded_validation_types(sid)
+    assert compute_composite_robustness_score(sid)["measured_total"] == 0
+    action = tasks.run_paper_promotion_gate(workflow, {})
+    assert action["status"] == "blocked_runtime" and action["merit"] is False
+    assert action["reason_code"] == "stale_data_artifacts"
+    assert action["validation_reruns"] == {"walk_forward": "scheduled"}
+
+
+@pytest.mark.parametrize("conflict", ["approval", "held", "owner", "status"])
+def test_repair_cannot_take_a_held_candidate_after_the_gate_read(forven_db: object, conflict: str) -> None:
+    sid = _rescued_walk_forward_setup({})
+    workflow = store.get_latest_workflow_for_strategy(sid)
+    with get_db() as conn:
+        if conflict == "approval":
+            conn.execute("""INSERT INTO approvals(approval_type,target_id,created_at,updated_at)
+                            VALUES('promotion',?,datetime('now'),datetime('now'))""", (sid,))
+        elif conflict == "held":
+            conn.execute("""UPDATE gauntlet_steps SET status='blocked_operator'
+                            WHERE workflow_id=? AND step_key='cost_stress'""", (workflow["id"],))
+        elif conflict == "owner":
+            conn.execute("UPDATE strategies SET owner='system' WHERE id=?", (sid,))
+        else:
+            conn.execute("UPDATE strategies SET status='live' WHERE id=?", (sid,))
+    before = store.get_workflow_detail(workflow["id"])
+    assert tasks._rearm_validation(workflow, "walk_forward") == "unavailable"
+    assert store.get_workflow_detail(workflow["id"]) == before
+
+
+def test_operator_rechecks_the_gate_only_after_recovering_removed_evidence(forven_db: object) -> None:
+    from forven.routers.gauntlet import retry_gauntlet_step
+
+    sid = _rescued_walk_forward_setup({})
+    workflow = store.get_latest_workflow_for_strategy(sid)
+    with get_db() as conn:
+        conn.execute("INSERT INTO backtest_result_trash VALUES ('WF-R1', datetime('now'))")
+        conn.execute("""UPDATE gauntlet_steps SET status='passed' WHERE workflow_id=?
+                        AND step_key<>'paper_promotion_gate'""", (workflow["id"],))
+    gate = engine.claim_next_step(workflow["id"])
+    action = tasks.run_paper_promotion_gate(workflow, gate)
+    assert action["validation_reruns"] == {"walk_forward": "removed"}
+    engine.block_step(gate["id"], "blocked_operator", message=action["message"], payload=action)
+    recovery = status.get_strategy_gauntlet_status(sid)["operator_recovery"]
+    assert recovery["action"] is None and recovery["message"] == action["message"]
+    with pytest.raises(ValueError, match="Restore"):
+        engine.retry_step(gate["id"], actor="api")
+    with get_db() as conn:
+        conn.execute("DELETE FROM backtest_result_trash WHERE result_id='WF-R1'")
+    recovery = status.get_strategy_gauntlet_status(sid)["operator_recovery"]
+    assert recovery["action"] == "retry_gate"
+    with pytest.raises(ValueError, match="not retryable"):
+        engine.retry_step(gate["id"])
+    retried = retry_gauntlet_step(gate["id"], expected_updated_at=recovery["updated_at"])["step"]
+    assert retried["status"] == "queued" and retried["step_key"] == "paper_promotion_gate"
+    with get_db() as conn:
+        assert conn.execute("SELECT stage FROM strategies WHERE id=?", (sid,)).fetchone()[0] == "gauntlet"
+        assert conn.execute("SELECT count(*) FROM backtest_results WHERE result_type='holdout'").fetchone()[0] == 0
+
+
+def test_retry_is_bound_to_the_hold_the_operator_reviewed(forven_db: object) -> None:
+    from tests.test_gauntlet_separation_upgrade import _old_workflow
+
+    workflow, steps = _old_workflow(None)
+    sid = workflow["strategy_id"]
+    step_id = steps["timeframe_sweep"]["id"]
+    engine.block_step(step_id, "blocked_operator", message="Wait for new dates.",
+                      payload={"reason_code": "prior_research_overlap"})
+    recovery = status.get_strategy_gauntlet_status(sid)["operator_recovery"]
+    assert recovery["step_id"] == step_id and recovery["action"] == "restart_screen"
+    assert recovery["message"] == "Wait for new dates."
+    engine.block_step(step_id, "blocked_operator", message="Review the held-back test.",
+                      payload={"reason_code": "holdout_review"})
+    assert status.get_strategy_gauntlet_status(sid)["operator_recovery"] is None
+    with pytest.raises(ValueError, match="held step has changed"):
+        engine.retry_step(step_id, actor="api", expected_updated_at=recovery["updated_at"])
+    with pytest.raises(ValueError, match="not retryable"):
+        engine.retry_step(step_id, actor="api")

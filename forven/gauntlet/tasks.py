@@ -4,12 +4,16 @@ import json
 import logging
 import math
 import sqlite3
+from datetime import datetime, timedelta
 from typing import Any
 
 from fastapi import HTTPException
 
 from forven import quick_screen_rule
-from forven.gauntlet.engine import RETRYABLE_BLOCK_REASON_CODES
+from forven.engine_provenance import artifact_engine_version
+from forven.gauntlet.engine import RETRYABLE_BLOCK_REASON_CODES, _SEPARATED_SCREEN_VERSION
+from forven.gauntlet.history import ResearchCalendar, _bar
+from forven.gauntlet.preview import selection_calendar, unsupported_quote_reason
 from forven.gauntlet.settings import minimum_fold_trades
 from forven.transition_evidence import VISIBLE_BASELINE_SQL, evidence_timestamp
 from forven.work_budget import check_work_budget
@@ -212,7 +216,7 @@ def _load_result_payload(result_id: str | None) -> dict[str, Any]:
 
     with get_db() as conn:
         row = conn.execute(
-            """SELECT r.result_id, r.strategy_id, r.result_type, r.timeframe, r.metrics_json, r.config_json,
+            """SELECT r.result_id, r.strategy_id, r.result_type, r.symbol, r.timeframe, r.metrics_json, r.config_json,
                       r.created_at, COALESCE(NULLIF(TRIM(r.deleted_at), ''), t.deleted_at) AS deleted_at
                FROM backtest_results r LEFT JOIN backtest_result_trash t ON t.result_id = r.result_id
                WHERE r.result_id = ?""",
@@ -229,6 +233,7 @@ def _load_result_payload(result_id: str | None) -> dict[str, Any]:
         "_stored_config": row["config_json"],
         "result_id": row["result_id"],
         "strategy_id": row["strategy_id"],
+        "symbol": row["symbol"],
         "timeframe": row["timeframe"],
         "result_type": row["result_type"],
         "metrics": metrics if isinstance(metrics, dict) else {},
@@ -499,14 +504,15 @@ class _ReplacedCandidate(RuntimeError):
 
 def _may_write_candidate(conn: sqlite3.Connection, strategy_id: str, expected: dict[str, Any] | None) -> bool:
     """Check dispatch and candidate identity in the short strategy write transaction."""
+    from forven.gauntlet.queries import CANDIDATE_SQL
     from forven.gauntlet.worker import attempt_is_current, current_attempt
 
     claim = current_attempt()
     if claim and not attempt_is_current(conn, claim, strategy_id):
         return False
+    current = conn.execute(f"SELECT s.* FROM strategies s WHERE s.id=? AND {CANDIDATE_SQL}", (strategy_id,)).fetchone()
     if not expected:
-        return True
-    current = conn.execute("SELECT * FROM strategies WHERE id=?", (strategy_id,)).fetchone()
+        return current is not None
     keys = ("params", "symbol", "timeframe", "metrics", "type", "runtime_type", "stage", "status",
             "stage_changed_at", "definition_json", "pinned_backtest_id")
     return current is not None and all(current[key] == expected[key] for key in keys if key in expected)
@@ -555,10 +561,220 @@ def _persist_strategy_symbol(
     return False
 
 
+def _plan_screen(
+    workflow: dict[str, Any], symbol: str, timeframe: str, days: int,
+) -> ResearchCalendar | None:
+    """Freeze the screen before recording its first trade, even on a widened run."""
+    created = workflow.get("created_at")
+    if not created:  # Undated direct diagnostics have no persisted workflow.
+        return None
+    return selection_calendar(
+        symbol, timeframe, created_at=created, settings=_workflow_settings(workflow), screen_days=days,
+    )
+
+
+def _screen_calendar(workflow: dict[str, Any], output: dict | None = None) -> ResearchCalendar | None:
+    """Recover the exact reserve from the screen, independent of subsequent settings changes."""
+    if output is None:
+        if not workflow.get("id") or not workflow.get("created_at"):
+            return None
+        output = _latest_step_output(workflow["id"], "quick_screen")
+    if "research_calendar" not in output:
+        return None
+    return ResearchCalendar.from_dict(output["research_calendar"])
+
+
+def _history_days(days: int, calendar: ResearchCalendar | None) -> int:
+    """Coverage is requested relative to today, including the age of a dated screen."""
+    from datetime import datetime, timezone
+
+    if not calendar:
+        return days
+    age = datetime.now(timezone.utc) - calendar.validation_not_before
+    return days + max(0, math.ceil(age.total_seconds() / 86400))
+
+
+def _calendar_hold(message: str) -> dict[str, Any]:
+    return {
+        "status": "blocked_operator", "retryable": False, "merit": False,
+        "reason_code": "missing_evidence", "message": message,
+    }
+
+
+def _prior_research_end(workflow: dict[str, Any]) -> tuple[datetime | None, bool]:
+    """Return the latest old bar close and whether any old evidence is unverifiable.
+
+    Replacing a verdict or hiding its result does not undo an earlier look at
+    those dates. Only read this candidate's research, never the sealed test.
+    """
+    from forven.db import get_db
+    from forven.strategy_creation import observed_selection_end
+    from forven.transition_evidence import is_nonresult_validation_row, result_object
+
+    latest = None
+    unverified = False
+    with get_db() as conn:
+        # The historical preview cutoff must survive market-data backfills,
+        # settings changes and task completion. A fresh plan alone is no
+        # proof that the creator had not already inspected the same dates.
+        origin = conn.execute(
+            "SELECT origin_task_id FROM strategies WHERE id=?", (workflow["strategy_id"],),
+        ).fetchone()
+        if origin and origin[0]:
+            try:
+                latest = observed_selection_end(origin[0])
+            except ValueError:
+                unverified = True
+        prior_ids = set()
+        for event in conn.execute(
+            """SELECT e.payload_json FROM gauntlet_events e
+               JOIN gauntlet_workflows w ON w.id=e.workflow_id
+               WHERE w.strategy_id=? AND e.event_type='workflow_reset'""", (workflow["strategy_id"],),
+        ):
+            payload = result_object(event[0]) or {}
+            if "prior_screen_id" in payload:
+                prior_ids.add(str(payload["prior_screen_id"] or ""))
+            if "prior_observed_close" in payload:
+                close = evidence_timestamp(payload["prior_observed_close"])
+                if close is None:
+                    unverified = True
+                else:
+                    latest = max(close, latest) if latest else close
+        rows = conn.execute(
+            """SELECT result_id, result_type, timeframe, end_date, config_json, metrics_json FROM backtest_results
+               WHERE strategy_id=? AND result_type IN ('backtest','timeframe_coverage','optimization','walk_forward')
+                 AND json_valid(config_json)
+                 AND CAST(json_extract(config_json,'$.engine_version') AS INTEGER) BETWEEN 1 AND ?""",
+            (workflow["strategy_id"], _SEPARATED_SCREEN_VERSION - 1),
+        )
+        for row in rows:
+            config = result_object(row["config_json"]) or {}
+            metrics = result_object(row["metrics_json"])
+            if is_nonresult_validation_row(metrics, config):
+                continue
+            prior_ids.discard(row["result_id"])
+            ends = [row["end_date"], (metrics or {}).get("end_date")]
+            if isinstance(config.get("selection_window"), dict):
+                ends.append(config["selection_window"].get("end"))
+            # Before separate calendars, the optimizer itself ran walk-forward
+            # on the validation window. A verdict (including FAIL) or dataset
+            # fingerprint shows it ran. A reserved window alone does not.
+            if row["result_type"] == "optimization" and (
+                config.get("validation_dataset_fingerprint") or any(
+                    str(blob.get("wfa_verdict") or "").strip().upper() in {"PASS", "FAIL"}
+                    for blob in (config, metrics or {})
+                )
+            ):
+                validation_end = (result_object(config.get("validation_window")) or {}).get("end")
+                if not validation_end and not row["end_date"]:
+                    unverified = True
+                ends.append(validation_end)
+            try:
+                interval = _bar(row["timeframe"])
+                if not any(ends):
+                    unverified = True
+                for end in filter(None, ends):
+                    stamp = evidence_timestamp(end)
+                    if stamp is None:
+                        unverified = True
+                        continue
+                    # Day-only history does not identify the last intraday bar.
+                    width = max(interval, timedelta(days=1)) if len(str(end).strip()) == 10 else interval
+                    close = stamp + width
+                    latest = max(close, latest) if latest else close
+            except (TypeError, ValueError, OverflowError):
+                unverified = True
+    return latest, unverified or bool(prior_ids)
+
+
+def _prior_window_issue(
+    workflow: dict[str, Any], calendar: ResearchCalendar | None = None,
+) -> dict[str, Any] | None:
+    """Changing the split cannot make already inspected bars independent."""
+    # Standalone diagnostics do not own a persisted workflow or its reset history.
+    if "settings_snapshot_json" not in workflow or not workflow.get("id") or not workflow.get("strategy_id"):
+        return None
+    last, unknown = _prior_research_end(workflow)
+    legacy = 0 < (artifact_engine_version(_workflow_settings(workflow)) or 0) < _SEPARATED_SCREEN_VERSION
+    if not (last or unknown or legacy):
+        return None
+    if calendar is None:
+        try:
+            calendar = _screen_calendar(workflow)
+        except ValueError:
+            pass
+    if last and calendar and last > calendar.validation_not_before:
+        message = (
+            f"Earlier research used bars through {last.isoformat()}. Wait for a confirmation window "
+            "starting at or after that close, then retry to restart the full screen."
+        )
+        return {**_calendar_hold(message), "reason_code": "prior_research_overlap"}
+    if unknown or calendar is None:
+        message = ("Cannot verify prior research dates. Check the original screen and restore missing results."
+                   if unknown else "The prior screen has no verified confirmation calendar.")
+        message += " Retry to restart the full screen when separate confirmation dates are available."
+        return {**_calendar_hold(message), "reason_code": "prior_research_unverified"}
+    return None
+
+
+def _market_hold(row: dict[str, Any]) -> dict[str, Any] | None:
+    if reason := unsupported_quote_reason(row.get("symbol")):
+        return {**_calendar_hold(reason), "reason_code": "unsupported_market"}
+    return None
+
+
+def _independent_window_issue(
+    workflow: dict[str, Any], row: dict[str, Any], optimizer: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Check the completed optimizer, including when the strategy retained its defaults."""
+    from forven.research_contract import research_read_cutoff
+    from forven.symbols import normalize_symbol
+    from forven.transition_evidence import is_nonresult_validation_row
+
+    if issue := _market_hold(row):
+        return issue
+    try:
+        calendar = _screen_calendar(workflow)
+    except ValueError as exc:
+        return _calendar_hold(str(exc))
+    config = optimizer.get("config") or {}
+    if (calendar is None and not config.get("validation_not_before")
+            and not (workflow.get("created_at") and workflow.get("id"))):
+        return None  # Direct, undated diagnostics without a persisted workflow.
+    market = normalize_symbol(row.get("symbol")).symbol
+    if (optimizer.get("strategy_id") != row.get("id") or optimizer.get("result_type") != "optimization"
+            or not market or normalize_symbol(optimizer.get("symbol")).symbol != market
+            or (config.get("symbol") and normalize_symbol(config["symbol"]).symbol != market)
+            or not optimizer.get("metrics")
+            or is_nonresult_validation_row(optimizer.get("metrics"), config)
+            or config.get("what_if") or config.get("offline_example")):
+        return _calendar_hold("Cannot verify the optimizer for this strategy and market.")
+    if calendar is None:
+        # Private replay verifies the already admitted intervals independently.
+        # Its exact proof lives only in memory and never authorizes selection.
+        pinned = workflow.get("_paper_replay_windows")
+        if pinned and pinned == (optimizer.get("result_id"), config.get("selection_window"), config.get("validation_window")):
+            return None
+        if issue := _prior_window_issue(workflow):
+            return issue
+        return _calendar_hold("The optimizer has no verified screen dates. Review the workflow.")
+    if issue := _prior_window_issue(workflow, calendar):
+        return issue
+    if (optimizer.get("timeframe") != row.get("timeframe")
+            or (config.get("timeframe") and config["timeframe"] != row.get("timeframe"))
+            or not calendar.permits_confirmation(config, row["timeframe"], research_read_cutoff())):
+        return _calendar_hold(
+            "Cannot verify separate screening, optimization and confirmation dates. Review the workflow history."
+        )
+    return None
+
+
 def run_quick_screen(workflow: dict[str, Any], step: dict[str, Any]) -> dict[str, Any]:
     row = _strategy_row(str(workflow.get("strategy_id") or ""))
     if not row:
         return {"status": "blocked_runtime", "message": "strategy not found", "retryable": True}
+    if issue := _market_hold(row):
+        return issue
 
     params = _loads(row.get("params"), {})
     if not isinstance(params, dict):
@@ -576,9 +792,16 @@ def run_quick_screen(workflow: dict[str, Any], step: dict[str, Any]) -> dict[str
         # screen window. A genuinely-missing series triggers an async backfill and the
         # step defers (awaiting_data_backfill — drain-exempt) until the data lands, so a
         # strategy is never rejected for "too few trades" on a stunted or empty window.
-        from forven.dataeng.coverage import ensure_coverage
+        from forven.dataeng.coverage import canonical_market_symbol, ensure_coverage
 
-        coverage = ensure_coverage(raw_symbol, timeframe, required_days)
+        calendar = _plan_screen(
+            workflow, canonical_market_symbol(raw_symbol) or raw_symbol,
+            str(params.get("_timeframe") or timeframe), required_days,
+        )
+        if issue := _prior_window_issue(workflow, calendar):
+            return issue
+        window = calendar.screen_window(timeframe, required_days) if calendar else {}
+        coverage = ensure_coverage(raw_symbol, timeframe, _history_days(required_days, calendar))
         if coverage.get("status") == "backfilling" or coverage.get("backfill_error"):
             return {
                 "status": "blocked_data",
@@ -611,7 +834,7 @@ def run_quick_screen(workflow: dict[str, Any], step: dict[str, Any]) -> dict[str
         # Coverage says "enough history exists" — the quality gate additionally
         # refuses to SCORE on a defective series (gap inside the eval window,
         # incomplete, stale). Fail closed; self-healing repair retries the step.
-        quality_block = _data_quality_block(symbol, timeframe, required_days)
+        quality_block = _data_quality_block(symbol, timeframe, required_days, **window)
         if quality_block is not None:
             return quality_block
 
@@ -624,6 +847,7 @@ def run_quick_screen(workflow: dict[str, Any], step: dict[str, Any]) -> dict[str
                 params=params,
                 duration_days=required_days,
                 as_of=_workflow_as_of(workflow),
+                **window,
             ),
             skip_auto_trash=True,
         )
@@ -638,16 +862,19 @@ def run_quick_screen(workflow: dict[str, Any], step: dict[str, Any]) -> dict[str
         }
     widened = _widen_quick_screen_window(
         workflow, row, symbol=symbol, timeframe=timeframe, params=params,
-        base_days=required_days, result_id=result_id, metrics=metrics,
+        base_days=required_days, result_id=result_id, metrics=metrics, calendar=calendar,
     )
     if widened.get("status"):
         return widened
+    if calendar and not calendar.contains_screen(timeframe, widened["metrics"].get("end_date")):
+        return _calendar_hold("The measured quick screen has no verified end before the reserved dates.")
     return {
         "status": "passed",
         "result_id": widened["result_id"],
         "metrics": widened["metrics"],
         "window_days": widened["window_days"],
         "windows_tried": widened["windows_tried"],
+        **({"research_calendar": calendar.as_dict()} if calendar else {}),
         "message": widened["message"],
     }
 
@@ -683,6 +910,7 @@ def _widen_quick_screen_window(
     result_id: str,
     metrics: dict[str, Any],
     wait_for_backfill: bool = True,
+    calendar: ResearchCalendar | None = None,
 ) -> dict[str, Any]:
     """Widen the quick-screen window until it holds the trade floor (2026-10 gate plan).
 
@@ -715,7 +943,7 @@ def _widen_quick_screen_window(
     from forven.dataeng.coverage import coverage_days, ensure_coverage
 
     coverage = (
-        ensure_coverage(symbol, timeframe, ladder[-1], require_request_evidence=True)
+        ensure_coverage(symbol, timeframe, _history_days(ladder[-1], calendar), require_request_evidence=True)
         if wait_for_backfill else {}
     )
     if coverage.get("status") == "backfilling":
@@ -736,7 +964,8 @@ def _widen_quick_screen_window(
         available = coverage_days(symbol, timeframe)
         if 0 < available < span + _WIDEN_MIN_EXTRA_DAYS:
             break  # no older history to widen into
-        if _data_quality_block(symbol, timeframe, days) is not None:
+        window = calendar.screen_window(timeframe, days) if calendar else {}
+        if _data_quality_block(symbol, timeframe, days, **window) is not None:
             break  # the older stretch has a defect: keep the verdict on clean data
         check_work_budget()
         try:
@@ -749,6 +978,7 @@ def _widen_quick_screen_window(
                     params=params,
                     duration_days=days,
                     as_of=_workflow_as_of(workflow),
+                    **window,
                 ),
                 skip_auto_trash=True,
             )
@@ -799,6 +1029,8 @@ def _declared_tf_metrics_for_judgment(
     params: dict[str, Any] | None,
     since: str | None,
     as_of: str | None,
+    calendar: ResearchCalendar | None = None,
+    result_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     """Newest current-artifact backtest metrics at the DECLARED timeframe, for the
     quick-screen gate to JUDGE (never persist) when the sweep selector returned the
@@ -822,11 +1054,14 @@ def _declared_tf_metrics_for_judgment(
             (strategy_id, str(timeframe or "").strip().lower()),
         ).fetchall()
     for row in rows:
+        if result_ids is not None and row["result_id"] not in result_ids:
+            continue
         if params is not None and not _current_sweep_artifact(
             row,
             params=params,
             since=since,
             as_of=as_of,
+            calendar=calendar,
         ):
             continue
         metrics = _loads(row["metrics_json"], {})
@@ -868,7 +1103,7 @@ def _screen_evidence_wait(
                   AND br.result_id=? AND {VISIBLE_BASELINE_SQL} AND br.timeframe=?
                   AND UPPER(TRIM(br.symbol))=UPPER(TRIM(?))
                   AND NOT EXISTS (SELECT 1 FROM approvals a WHERE a.target_type='strategy'
-                                  AND a.target_id=w.strategy_id AND a.status='pending_approval')
+                                  AND a.target_id=w.strategy_id AND a.status IN ('pending_approval','pending'))
                   AND NOT EXISTS (SELECT 1 FROM gauntlet_workflows newer
                                   WHERE newer.strategy_id=w.strategy_id AND newer.definition_version>w.definition_version)
                   AND NOT EXISTS (SELECT 1 FROM gauntlet_steps later WHERE later.workflow_id=w.id
@@ -903,6 +1138,10 @@ def run_quick_screen_gate(workflow: dict[str, Any], step: dict[str, Any]) -> dic
     detail = _detail_for_workflow(str(workflow.get("id") or ""))
     quick_output = _step_output(detail, "quick_screen")
     screen_metrics = quick_output.get("metrics") if isinstance(quick_output.get("metrics"), dict) else {}
+    try:
+        calendar = _screen_calendar(workflow, quick_output)
+    except ValueError as exc:
+        return _calendar_hold(str(exc))
 
     # Best-of-N timeframe selection (definition v3): timeframe_sweep now runs BEFORE
     # this gate, so judge the strategy on the timeframe where its edge actually lives
@@ -916,13 +1155,25 @@ def run_quick_screen_gate(workflow: dict[str, Any], step: dict[str, Any]) -> dic
     metrics = screen_metrics
     row = None
     winner = None
+    fallback_tf = ""
     judged_id = quick_output.get("result_id")
     try:
         row = _strategy_row(strategy_id)
+        if row and (issue := _market_hold(row)):
+            return issue
         fallback_tf = str(row.get("timeframe") or "") if row else ""
         row_params = _loads((row or {}).get("params"), {})
         since = str(workflow.get("created_at") or "").strip() or None
         as_of = _workflow_as_of(workflow)
+        # Dated workflows know the exact submissions. A concurrent manual
+        # backtest can share the params and cutoff but use different costs,
+        # dates or a different market. It must never enter this comparison.
+        result_ids = None
+        if calendar:
+            sweep = _step_output(detail, "timeframe_sweep").get("result_ids")
+            result_ids = {str(judged_id)} if judged_id else set()
+            if isinstance(sweep, dict):
+                result_ids.update(str(value) for value in sweep.values() if value)
         best_tf, _best_result_id, best_metrics = _best_sweep_result(
             strategy_id,
             fallback_tf or "1h",
@@ -930,6 +1181,10 @@ def run_quick_screen_gate(workflow: dict[str, Any], step: dict[str, Any]) -> dic
             since=since,
             as_of=as_of,
             fair_sample=not quick_screen_rule.is_strict(quick_cfg),
+            calendar=calendar,
+            result_ids=result_ids,
+            expected_symbol=(row or {}).get("symbol"),
+            min_trades=_quick_screen_trade_floor(quick_cfg),
         )
         if best_metrics:
             metrics = best_metrics
@@ -948,6 +1203,8 @@ def run_quick_screen_gate(workflow: dict[str, Any], step: dict[str, Any]) -> dic
                 params=row_params if isinstance(row_params, dict) else {},
                 since=since,
                 as_of=as_of,
+                calendar=calendar,
+                result_ids=result_ids,
             )
             if declared_metrics:
                 # Judge the declared slice WITHOUT persisting it: it missed the
@@ -960,6 +1217,7 @@ def run_quick_screen_gate(workflow: dict[str, Any], step: dict[str, Any]) -> dic
                 try:
                     from forven.api_core import BacktestSubmitBody, stage_backtest_duration_days
 
+                    days = calendar.sweep_days if calendar else stage_backtest_duration_days("timeframe_sweep")
                     _submit_backtest(
                         BacktestSubmitBody(
                             strategy_id=str(row["id"]) if row else strategy_id,
@@ -967,8 +1225,9 @@ def run_quick_screen_gate(workflow: dict[str, Any], step: dict[str, Any]) -> dic
                             symbol=(row or {}).get("symbol") or "BTC/USDT",
                             timeframe=str(best_tf),
                             params=row_params if isinstance(row_params, dict) else {},
-                            duration_days=stage_backtest_duration_days("timeframe_sweep"),
+                            duration_days=days,
                             as_of=as_of,
+                            **(calendar.screen_window(best_tf, days) if calendar else {}),
                         ),
                         skip_auto_trash=True,
                     )
@@ -983,6 +1242,9 @@ def run_quick_screen_gate(workflow: dict[str, Any], step: dict[str, Any]) -> dic
                     "retryable": True,
                 }
     except Exception as exc:  # noqa: BLE001 - enhancement must never break the gate
+        if calendar:
+            log.warning("Could not verify dated screen for %s", strategy_id, exc_info=True)
+            return _calendar_hold("Could not verify the dated quick screen. Check the selection history.")
         log.warning(
             "quick_screen_gate: best-of-N selection failed for %s, using quick_screen result: %s",
             strategy_id, exc,
@@ -1150,6 +1412,7 @@ def run_quick_screen_gate(workflow: dict[str, Any], step: dict[str, Any]) -> dic
     return {
         "status": "passed",
         "metrics": metrics,
+        "selection_timeframe": winner or fallback_tf or "1h",
         "transition": transition,
         "message": deferred_note or transition.get("gate_reason") or "Quick-screen gate passed",
         **({"profitability_deferred": True,
@@ -1164,6 +1427,7 @@ def _current_sweep_artifact(
     params: dict[str, Any],
     since: str | None,
     as_of: str | None,
+    calendar: ResearchCalendar | None = None,
 ) -> bool:
     from datetime import datetime, timezone
 
@@ -1184,6 +1448,19 @@ def _current_sweep_artifact(
         return False
     if as_of and str(config.get("as_of") or "").strip() != str(as_of).strip():
         return False
+    if calendar:
+        # Field-matched manual reruns and previously completed confirmation
+        # jobs can be newer than this screen. Neither may supply its winner.
+        metrics = _loads(row["metrics_json"], {})
+        tf = str(row["timeframe"] or "")
+        try:
+            if not calendar.contains_screen(tf, config.get("end")):
+                return False
+            for block in (metrics, metrics.get("in_sample"), metrics.get("out_of_sample")):
+                if isinstance(block, dict) and block.get("end_date") and not calendar.contains_screen(tf, block["end_date"]):
+                    return False
+        except (ValueError, OverflowError):
+            return False
     if since:
         try:
             created = datetime.fromisoformat(str(row["created_at"]).replace("Z", "+00:00"))
@@ -1217,13 +1494,15 @@ def _existing_backtest_timeframes(
     params: dict[str, Any],
     since: str | None = None,
     as_of: str | None = None,
+    calendar: ResearchCalendar | None = None,
+    result_id: str | None = None,
 ) -> set[str]:
     from forven.db import get_db
 
     with get_db() as conn:
         rows = conn.execute(
             f"""
-            SELECT timeframe, metrics_json, config_json, created_at
+            SELECT result_id, timeframe, metrics_json, config_json, created_at
             FROM backtest_results br
             WHERE strategy_id = ?
               AND {VISIBLE_BASELINE_SQL}
@@ -1234,7 +1513,8 @@ def _existing_backtest_timeframes(
         str(row["timeframe"] or "").strip().lower()
         for row in rows
         if str(row["timeframe"] or "").strip()
-        and _current_sweep_artifact(row, params=params, since=since, as_of=as_of)
+        and (result_id is None or row["result_id"] == result_id)
+        and _current_sweep_artifact(row, params=params, since=since, as_of=as_of, calendar=calendar)
     }
 
 
@@ -1252,6 +1532,8 @@ def _complete_timeframe_coverage(
     from forven.market_data import INTERVAL_TO_MS
     from forven.policy import _check_multi_tf_backtests, _load_pipeline_settings
 
+    if issue := _market_hold(row):
+        return issue
     settings = _load_pipeline_settings()
     if not settings.get("gate_multi_tf_sweep_enabled", True) or not settings.get("gate_multi_tf_sweep_required", True):
         return {"status": "passed", "skipped": True}
@@ -1272,8 +1554,11 @@ def _complete_timeframe_coverage(
             "status": "blocked_operator", "reason_code": "missing_evidence", "merit": False, "retryable": False,
             "message": f"{reason} Select at least {required} supported timeframes in Settings, then retry.",
         }
+    # Legacy replay optimizers may have used another interval. Its approved
+    # scored dates are already expressed in the strategy's own candle opens.
+    window = workflow.get("_paper_replay_coverage_window") or window
     start, end = str(window.get("start") or "").strip(), str(window.get("end") or "").strip()
-    from datetime import datetime, timezone
+    from datetime import datetime, timedelta, timezone
 
     try:
         begin = datetime.fromisoformat(start)
@@ -1282,7 +1567,10 @@ def _complete_timeframe_coverage(
         finish = finish if finish.tzinfo else finish.replace(tzinfo=timezone.utc)
         if finish <= begin:
             raise ValueError("Reversed confirmation window")
-    except ValueError:
+        # The source's final open covers one full candle. Include the smaller
+        # bars inside it but never a larger one that closes after this stop.
+        stop = finish + timedelta(milliseconds=INTERVAL_TO_MS[selection])
+    except (ValueError, OverflowError):
         return {
             "status": "blocked_operator", "reason_code": "missing_evidence", "merit": False, "retryable": False,
             "message": f"{reason} Restart validation to establish an independent confirmation window.",
@@ -1298,7 +1586,12 @@ def _complete_timeframe_coverage(
     incompatible: list[str] = []
     for tf in intervals:
         check_work_budget()
-        issue = _data_quality_block(symbol, tf, duration, start=start, end=end)
+        target_step = timedelta(milliseconds=INTERVAL_TO_MS[tf])
+        if stop - begin < target_step:
+            errors[tf] = "No complete candle fits inside the confirmation period."
+            continue
+        target_end = (stop - target_step).isoformat()
+        issue = _data_quality_block(symbol, tf, duration, start=start, end=target_end)
         if issue:
             needs_data.append(tf)
             errors[tf] = str(issue["message"])
@@ -1306,7 +1599,7 @@ def _complete_timeframe_coverage(
         try:
             post_backtest_submit(BacktestSubmitBody(
                 strategy_id=sid, strategy_name=row.get("name"), symbol=symbol, timeframe=tf, params=params,
-                start=start, end=end, whole_window=True, as_of=_workflow_as_of(workflow),
+                start=start, end=target_end, whole_window=True, as_of=_workflow_as_of(workflow),
             ), skip_auto_trash=True, timeframe_coverage=True)
         except Exception as exc:
             failure = _classify_exception(exc)
@@ -1359,6 +1652,8 @@ def run_timeframe_sweep(workflow: dict[str, Any], step: dict[str, Any]) -> dict[
     row = _strategy_row(str(workflow.get("strategy_id") or ""))
     if not row:
         return {"status": "blocked_runtime", "message": "strategy not found", "retryable": True}
+    if issue := _market_hold(row):
+        return issue
     if workflow.get("id"):
         # A drain-exempt data wait resets attempt_count. Only a previously
         # completed confirmation distinguishes coverage from initial selection.
@@ -1380,11 +1675,17 @@ def run_timeframe_sweep(workflow: dict[str, Any], step: dict[str, Any]) -> dict[
         # A declared timeframe is a contract (see _best_sweep_result): no other
         # timeframe can be judged, so no backtests are spent on them.
         sweep_timeframes = [declared_timeframe]
+    try:
+        calendar = _screen_calendar(workflow)
+    except ValueError as exc:
+        return _calendar_hold(str(exc))
     existing = _existing_backtest_timeframes(
         str(row["id"]),
         params=params,
         since=str(workflow.get("created_at") or "").strip() or None,
         as_of=_workflow_as_of(workflow),
+        calendar=calendar,
+        result_id=str(_latest_step_output(workflow["id"], "quick_screen").get("result_id") or "") if calendar else None,
     )
     submitted: list[str] = []
     skipped: list[str] = []
@@ -1393,9 +1694,10 @@ def run_timeframe_sweep(workflow: dict[str, Any], step: dict[str, Any]) -> dict[
     from forven.api_core import BacktestSubmitBody, stage_backtest_duration_days
     from forven.policy import is_nonresult_validation_row
 
-    sweep_duration_days = stage_backtest_duration_days("timeframe_sweep")
+    sweep_duration_days = calendar.sweep_days if calendar else stage_backtest_duration_days("timeframe_sweep")
     sweep_symbol = str(row.get("symbol") or "BTC/USDT")
     widened_windows: dict[str, int] = {}
+    result_ids: dict[str, str] = {}
 
     for timeframe in sweep_timeframes:
         check_work_budget()
@@ -1406,6 +1708,10 @@ def run_timeframe_sweep(workflow: dict[str, Any], step: dict[str, Any]) -> dict[
             skipped.append(tf)
             continue
         try:
+            window = calendar.screen_window(tf, sweep_duration_days) if calendar else {}
+            if calendar and (issue := _data_quality_block(sweep_symbol, tf, sweep_duration_days, **window)):
+                errors.append({"timeframe": tf, "error": issue["message"]})
+                continue
             response = _submit_backtest(
                 BacktestSubmitBody(
                     strategy_id=row["id"],
@@ -1415,6 +1721,7 @@ def run_timeframe_sweep(workflow: dict[str, Any], step: dict[str, Any]) -> dict[
                     params=params,
                     duration_days=sweep_duration_days,
                     as_of=_workflow_as_of(workflow),
+                    **window,
                 ),
                 skip_auto_trash=True,
             )
@@ -1435,10 +1742,11 @@ def run_timeframe_sweep(workflow: dict[str, Any], step: dict[str, Any]) -> dict[
             widened = _widen_quick_screen_window(
                 workflow, row, symbol=sweep_symbol, timeframe=tf, params=params,
                 base_days=sweep_duration_days, result_id=str(result_id), metrics=metrics,
-                wait_for_backfill=False,
+                wait_for_backfill=False, calendar=calendar,
             )
             if widened.get("window_days", sweep_duration_days) != sweep_duration_days:
                 widened_windows[tf] = int(widened["window_days"])
+            result_ids[tf] = str(widened.get("result_id") or result_id)
         except Exception as exc:
             errors.append({"timeframe": tf, "error": str(getattr(exc, "detail", exc))})
 
@@ -1453,6 +1761,7 @@ def run_timeframe_sweep(workflow: dict[str, Any], step: dict[str, Any]) -> dict[
     return {
         "status": "passed",
         "submitted": submitted,
+        "result_ids": result_ids,
         "skipped": skipped,
         "errors": errors,
         "total_timeframes": len(sweep_timeframes),
@@ -1503,6 +1812,10 @@ def _best_sweep_result(
     since: str | None = None,
     as_of: str | None = None,
     fair_sample: bool = False,
+    calendar: ResearchCalendar | None = None,
+    result_ids: set[str] | None = None,
+    expected_symbol: str | None = None,
+    min_trades: int = 0,
 ) -> tuple[str, str | None, dict[str, Any]]:
     """Return ``(best_timeframe, best_result_id, best_metrics)`` across all persisted
     plain backtests for the strategy, scored sharpe-first with tie-breaks on trade
@@ -1571,10 +1884,18 @@ def _best_sweep_result(
     # most-traded context, never crowned by a lucky 4-trade slice.
     fb_tf, fb_result_id, fb_metrics, fb_trades = best_tf, None, {}, -1.0
     from forven.policy import is_degenerate_backtest_metrics
+    from forven.strategies.execution_costs import selection_funding_incomplete
+    from forven.symbols import normalize_symbol
+
+    market = normalize_symbol(expected_symbol).symbol if expected_symbol else None
     eligible = [
         row for row in rows
-        if _usable_sweep_artifact(row)
-        and (params is None or _current_sweep_artifact(row, params=params, since=since, as_of=as_of))
+        if (result_ids is None or row["result_id"] in result_ids)
+        and (not market or normalize_symbol(row["symbol"]).symbol == market)
+        and _usable_sweep_artifact(row)
+        and (params is None or _current_sweep_artifact(
+            row, params=params, since=since, as_of=as_of, calendar=calendar,
+        ))
     ]
     if fair_sample:
         eligible = _widest_window_rows(eligible)
@@ -1596,6 +1917,12 @@ def _best_sweep_result(
             total_return = _metric(metrics, "total_return_pct", "total_return", default=0.0)
         tf = str(row["timeframe"] or best_tf).strip() or best_tf
         rid = str(row["result_id"]) if row["result_id"] else None
+        if tf.lower() != declared_tf:
+            # A thin or unpriced alternative cannot displace the author's
+            # interval. Its own evidence still follows normal screen policy.
+            count = trades if fair_sample else _quick_screen_trade_count(metrics)
+            if (count is None or count < min_trades or selection_funding_incomplete(metrics)):
+                continue
         if float(trades) > fb_trades:
             fb_tf, fb_result_id, fb_metrics, fb_trades = tf, rid, metrics, float(trades)
         # Validity floor: a too-few-trade / zero-in-sample-trade slice yields a lucky
@@ -1786,6 +2113,8 @@ def run_validation_optimization(workflow: dict[str, Any], step: dict[str, Any]) 
     row = _strategy_row(str(workflow.get("strategy_id") or ""))
     if not row:
         return {"status": "blocked_runtime", "message": "strategy not found", "retryable": True}
+    if issue := _market_hold(row):
+        return issue
 
     current_output = _loads(step.get("output_json"), {})
     if not isinstance(current_output, dict):
@@ -1881,14 +2210,26 @@ def run_validation_optimization(workflow: dict[str, Any], step: dict[str, Any]) 
     params = _loads(row.get("params"), {})
     if not isinstance(params, dict):
         params = {}
-    timeframe = _best_sweep_timeframe(
-        str(row["id"]),
-        str(row.get("timeframe") or "1h"),
-        params=params,
-        since=str(workflow.get("created_at") or "").strip() or None,
-        as_of=_workflow_as_of(workflow),
-        fair_sample=not quick_screen_rule.is_strict(_workflow_settings(workflow).get("quick_screen")),
-    )
+    try:
+        calendar = _screen_calendar(workflow)
+    except ValueError as exc:
+        return _calendar_hold(str(exc))
+    if calendar:
+        # Do not pick a second winner from a database that may now also
+        # contain later manual runs. Use exactly what the screen gate saw.
+        screen = _latest_step_output(workflow["id"], "quick_screen_gate")
+        timeframe = str(screen.get("selection_timeframe") or "")
+        if not timeframe or timeframe != row.get("timeframe") or not isinstance(screen.get("metrics"), dict):
+            return _calendar_hold("The chosen screen interval or measurements changed before optimization.")
+    else:
+        timeframe = _best_sweep_timeframe(
+            str(row["id"]),
+            str(row.get("timeframe") or "1h"),
+            params=params,
+            since=str(workflow.get("created_at") or "").strip() or None,
+            as_of=_workflow_as_of(workflow),
+            fair_sample=not quick_screen_rule.is_strict(_workflow_settings(workflow).get("quick_screen")),
+        )
 
     try:
         from forven.api_core import OptimizationSubmitBody, stage_backtest_duration_days
@@ -1898,22 +2239,34 @@ def run_validation_optimization(workflow: dict[str, Any], step: dict[str, Any]) 
         history = optimization_history_requirements(
             str(row["id"]), timeframe, stage_backtest_duration_days("optimization"),
             _workflow_settings(workflow),
+            **({"calendar": calendar, "screen_metrics": screen["metrics"]} if calendar else {}),
         )
+        if history.get("insufficient_reserve"):
+            return {
+                "status": "blocked_data", "retryable": False, "merit": False,
+                "reason_code": "insufficient_evidence", "history_requirements": history,
+                "message": "The selected interval needs more independent history than the screen reserved.",
+            }
         if history["exceeds_validation_capacity"]:
             return {
                 "status": "blocked_data", "retryable": False, "merit": False,
                 "reason_code": "insufficient_evidence", "history_requirements": history,
                 "message": "Required independent validation history exceeds the supported 50,000-bar window",
             }
-        end = str(workflow.get("created_at") or "").strip() or datetime.now(timezone.utc).isoformat()
-        start = (datetime.fromisoformat(end.replace("Z", "+00:00")) - timedelta(days=history["duration_days"])).isoformat()
+        if calendar:
+            window = calendar.optimizer_window(history)
+        else:
+            end = str(workflow.get("created_at") or "").strip() or datetime.now(timezone.utc).isoformat()
+            start = datetime.fromisoformat(end.replace("Z", "+00:00")) - timedelta(days=history["duration_days"])
+            window = {"start": start.isoformat(), "end": end}
 
         from forven.dataeng.coverage import ensure_coverage
 
         # Request the full pre-selection window, including the age of this
         # workflow. A completed incremental refresh is not evidence that older
         # history was requested and found unavailable.
-        required_days = max(history["duration_days"], int((datetime.now(timezone.utc) - datetime.fromisoformat(start)).total_seconds() / 86400) + 1)
+        start_time = evidence_timestamp(window["start"])
+        required_days = max(history["duration_days"], int((datetime.now(timezone.utc) - start_time).total_seconds() / 86400) + 1)
         coverage = ensure_coverage(
             row.get("symbol") or "BTC/USDT", timeframe, required_days,
             require_request_evidence=True,
@@ -1948,9 +2301,8 @@ def run_validation_optimization(workflow: dict[str, Any], step: dict[str, Any]) 
                 timeframe=timeframe,
                 duration_days=history["duration_days"],
                 minimum_validation_bars=history["minimum_validation_bars"],
-                start=start,
-                end=end,
                 as_of=_workflow_as_of(workflow),
+                **window,
             )
         )
     except Exception as exc:
@@ -2018,6 +2370,8 @@ def run_apply_optimized_defaults(workflow: dict[str, Any], step: dict[str, Any])
     row = _strategy_row(strategy_id)
     if not row:
         return {"status": "blocked_runtime", "message": "strategy not found", "retryable": True}
+    if issue := _market_hold(row):
+        return issue
 
     # Operator-owned (paper/live) strategies have their stored default params and
     # metrics FROZEN against automated writers. Skip the optimized-defaults apply
@@ -2070,6 +2424,8 @@ def run_apply_optimized_defaults(workflow: dict[str, Any], step: dict[str, Any])
             _m = _payload.get("metrics") if isinstance(_payload.get("metrics"), dict) else {}
             _c = _payload.get("config") if isinstance(_payload.get("config"), dict) else {}
             optimization_metrics = {**_m, **_c}
+    if issue := _independent_window_issue(workflow, row, _payload if result_id else {}):
+        return issue
 
     from forven.db import get_db_immediate
     from forven.gauntlet.store import add_artifact
@@ -2169,6 +2525,14 @@ def run_confirmation_backtest(workflow: dict[str, Any], step: dict[str, Any]) ->
     # Direct diagnostic callers that bypass workflow ordering do not trigger an
     # expensive/mutating selection sweep.
     apply_output = _latest_step_output(str(workflow.get("id") or ""), "apply_optimized_defaults")
+    if workflow.get("created_at") and workflow.get("id"):
+        optimization = _latest_step_output(workflow["id"], "validation_optimization")
+        payload = _load_result_payload(optimization.get("result_id"))
+        if issue := _independent_window_issue(workflow, row, payload):
+            return issue
+        expected = (payload.get("config") or {}).get("validation_window") if _screen_calendar(workflow) else None
+    else:
+        expected = None
     profile_selection: dict[str, Any] = {"skipped": True, "reason": "apply step not completed"}
     if apply_output:
         try:
@@ -2186,6 +2550,8 @@ def run_confirmation_backtest(workflow: dict[str, Any], step: dict[str, Any]) ->
     if not isinstance(params, dict):
         params = {}
     _selection_window, validation_window = _workflow_optimization_windows(workflow)
+    if expected and any(expected.get(key) != validation_window.get(key) for key in ("start", "end")):
+        return _calendar_hold("The independent window changed during execution profile selection.")
 
     try:
         from forven.api_core import BacktestSubmitBody, stage_backtest_duration_days
@@ -2224,6 +2590,15 @@ def run_confirmation_backtest(workflow: dict[str, Any], step: dict[str, Any]) ->
     )
     if not response.get("result_id") or not confirmation_metrics:
         return {"status": "blocked_runtime", "message": "Confirmation backtest returned no result or metrics", "retryable": True}
+    if expected and (
+        confirmation_metrics.get("scored_window") != "whole"
+        or any(evidence_timestamp(confirmation_metrics.get(f"{key}_date")) != evidence_timestamp(expected[key])
+               for key in ("start", "end"))
+    ):
+        return {
+            **_calendar_hold("The confirmation did not score the full reserved period. Check data coverage."),
+            "result_id": response["result_id"],
+        }
     # Backfill an empty display summary for the declared-timeframe path. The
     # paper gate reads the completed step's persisted result directly, even
     # when this summary still describes the winning quick screen.
@@ -2327,25 +2702,36 @@ def _baseline_backtest_result(strategy_id: str) -> dict[str, Any] | None:
 def _workflow_baseline(workflow: dict[str, Any]) -> dict[str, Any] | None:
     """Use this workflow's confirmation, never an earlier pinned configuration."""
     from forven.db import get_db
+    from forven.transition_evidence import confirmation_metrics, workflow_confirmation
 
     workflow_id = str(workflow.get("id") or "")
     strategy_id = str(workflow.get("strategy_id") or "")
-    try:
-        output = _latest_step_output(workflow_id, "confirmation_backtest") if workflow_id else {}
-    except ValueError:
-        # Direct diagnostic callers may supply a context without a persisted workflow.
-        output = {}
-    result_id = str(output.get("result_id") or "").strip()
-    if not result_id:
-        return _baseline_backtest_result(strategy_id)
     with get_db() as conn:
-        row = conn.execute(
-            f"""SELECT result_id, symbol, timeframe, start_date, end_date
-               FROM backtest_results br WHERE result_id = ? AND strategy_id = ?
-               AND {VISIBLE_BASELINE_SQL}""",
-            (result_id, strategy_id),
-        ).fetchone()
-    return dict(row) if row else None
+        try:
+            row = workflow_confirmation(conn, strategy_id)
+        except sqlite3.OperationalError as exc:
+            if "no such table: gauntlet_workflows" not in str(exc):
+                raise
+            # A direct diagnostic can precede schema setup.
+            return _baseline_backtest_result(strategy_id)
+        if row is None:
+            if workflow_id and conn.execute("SELECT 1 FROM gauntlet_workflows WHERE id=?", (workflow_id,)).fetchone():
+                return None
+            # Direct diagnostics on a strategy without any saved workflow.
+            return _baseline_backtest_result(strategy_id)
+        if workflow_id and row["workflow_id"] != workflow_id:
+            return None
+        if not row["step_result_id"] and row["output_result_id"]:
+            # An older passed step may have recorded the ID only in its
+            # output. Permit that exact rerun, never promotion from it.
+            row = conn.execute(
+                f"""SELECT result_id, symbol, timeframe, start_date, end_date, metrics_json, config_json
+                    FROM backtest_results br WHERE result_id=? AND strategy_id=? AND {VISIBLE_BASELINE_SQL}""",
+                (row["output_result_id"], strategy_id),
+            ).fetchone()
+        if row is None or confirmation_metrics(row) is None:
+            return None
+        return {key: row[key] for key in ("result_id", "symbol", "timeframe", "start_date", "end_date")}
 
 
 # ARCH-03: these call the robustness ENGINE directly. They used to import the
@@ -2589,7 +2975,8 @@ def _window_span_bars(start: str, end: str, timeframe: str) -> int | None:
         s = datetime.fromisoformat(str(start).replace("Z", "+00:00"))
         e = datetime.fromisoformat(str(end).replace("Z", "+00:00"))
         minutes_per_bar = max(_timeframe_to_minutes(str(timeframe or "1h")), 1)
-        return int((e - s).total_seconds() / 60.0 / minutes_per_bar)
+        # Both dates are included bar openings.
+        return math.floor((e - s).total_seconds() / 60.0 / minutes_per_bar) + 1
     except Exception:  # noqa: BLE001
         return None
 
@@ -2692,6 +3079,15 @@ def run_walk_forward(workflow: dict[str, Any], step: dict[str, Any]) -> dict[str
     settings = _workflow_settings(workflow)
     wf_cfg = settings.get("walk_forward") if isinstance(settings.get("walk_forward"), dict) else {}
     selection_window, validation_window = _workflow_optimization_windows(workflow)
+    if workflow.get("created_at") and workflow.get("id"):
+        optimization = _latest_step_output(workflow["id"], "validation_optimization")
+        payload = _load_result_payload(optimization.get("result_id"))
+        if issue := _independent_window_issue(workflow, row, payload):
+            return issue
+        config = payload["config"]
+        if (selection_window != config["selection_window"]
+                or any(validation_window.get(k) != config["validation_window"].get(k) for k in ("start", "end"))):
+            return _calendar_hold("The walk-forward dates no longer match this workflow's optimizer.")
     tf = str(row.get("timeframe") or "1h")
     n_splits = int(wf_cfg.get("n_folds") or 5)
     train_ratio = float(wf_cfg.get("in_sample_pct") or 0.7)
@@ -2906,6 +3302,7 @@ def _select_and_persist_execution_profile(workflow: dict[str, Any], strategy_id:
     from forven.db import get_db_immediate
     from forven.strategies.execution_selection import select_execution_profile
     from forven.strategies.sizing import normalize_execution_controls
+    from forven.util import params_fingerprint
 
     row = _strategy_row(strategy_id)
     if not row:
@@ -2913,16 +3310,20 @@ def _select_and_persist_execution_profile(workflow: dict[str, Any], strategy_id:
     params = _loads(row.get("params"), {})
     if not isinstance(params, dict):
         params = {}
+    # A retry after selection must retain the measured search count even
+    # when the shared default won. An unrelated profile carries no estimate.
+    metrics = _loads(row.get("metrics"), {})
+    prior = metrics.get("gauntlet_selected_execution_profile") if isinstance(metrics, dict) else None
+    if (isinstance(prior, dict) and prior.get("workflow_id") == workflow.get("id")
+            and prior.get("params_hash") == params_fingerprint(params)):
+        return {"skipped": True, "reason": "execution profile already selected", "selection": prior}
     if isinstance(params.get("execution_profile"), dict) and params["execution_profile"]:
         return {"skipped": True, "reason": "execution_profile already present"}
     # Idempotency must also cover the case where the DEFAULT engine wins (chosen=None):
     # no execution_profile is written then, so guarding only on params would re-run the
     # full ~15-20-backtest sweep on EVERY gate retry (e.g. while waiting for a paper
     # capital slot). The selection always records a marker, so honor that too.
-    _existing_metrics = _loads(row.get("metrics"), {})
-    if isinstance(_existing_metrics, dict) and isinstance(
-        _existing_metrics.get("gauntlet_selected_execution_profile"), dict
-    ):
+    if isinstance(prior, dict):
         return {"skipped": True, "reason": "execution profile already selected"}
 
     # Constrain the sizing grid to the ACTIVE per-trade risk cap. The stamped
@@ -2938,7 +3339,14 @@ def _select_and_persist_execution_profile(workflow: dict[str, Any], strategy_id:
     except Exception:
         risk_cap = 0.02
 
-    selection_window, _validation_window = _workflow_optimization_windows(workflow)
+    selection_window, validation_window = _workflow_optimization_windows(workflow)
+    if not _selection_precedes_holdout(selection_window, validation_window):
+        # An unbounded sweep could select sizing and stops on the same candles
+        # used by confirmation. Keep the shared default and record no winner.
+        return {
+            "skipped": True, "reason_code": "insufficient_evidence",
+            "reason": "No disjoint optimizer selection window for execution profiles",
+        }
     selection = select_execution_profile(
         strategy_id=strategy_id,
         asset=str(row.get("symbol") or "BTC"),
@@ -2948,27 +3356,32 @@ def _select_and_persist_execution_profile(workflow: dict[str, Any], strategy_id:
         regime_gate=False,  # match the paper scanner's kernel call (the parity reference)
         max_risk=risk_cap,
         lean=True,          # bounded grid for promotion-time latency
+        bars=selection_window.get("bars"),
         as_of=_workflow_as_of(workflow),
-        start_date=str(selection_window.get("start") or "").strip() or None,
-        end_date=str(selection_window.get("end") or "").strip() or None,
+        start_date=str(selection_window["start"]).strip(),
+        end_date=str(selection_window["end"]).strip(),
     )
 
-    metrics = _loads(row.get("metrics"), {})
     if not isinstance(metrics, dict):
         metrics = {}
     chosen = selection.get("chosen")
     marker = {
+        "status": selection.get("status"),
         "objective": selection.get("objective"),
         "chosen_label": selection.get("chosen_label"),
         "chosen_score": selection.get("chosen_score"),
         "n_candidates": selection.get("n_candidates"),
         "n_eligible": selection.get("n_eligible"),
     }
+    if "n_alternatives" in selection:
+        marker["n_alternatives"] = selection["n_alternatives"]
     new_params = dict(params)
     if isinstance(chosen, dict) and chosen:
         normalized = normalize_execution_controls(chosen) or chosen
         new_params["execution_profile"] = normalized
         marker["profile"] = normalized
+    marker["workflow_id"] = workflow.get("id")
+    marker["params_hash"] = params_fingerprint(new_params)
     metrics["gauntlet_selected_execution_profile"] = marker
 
     with get_db_immediate() as conn:
@@ -3002,6 +3415,7 @@ def _rearm_validation(
 
     from forven.db import get_db_immediate
     from forven.gauntlet.models import REPAIRABLE_VALIDATION_STEPS, normalize_step_key
+    from forven.gauntlet.queries import ACTIVE_WORKFLOW_SQL
 
     workflow_id = str(workflow.get("id") or "").strip()
     key = normalize_step_key(key)
@@ -3010,7 +3424,7 @@ def _rearm_validation(
     try:
         with get_db_immediate() as conn:
             row = conn.execute(
-                """SELECT st.id, st.status, st.attempt_count, st.max_attempts, st.updated_at,
+                f"""SELECT st.id, st.status, st.attempt_count, st.max_attempts, st.updated_at,
                           COALESCE(NULLIF(st.result_id, ''), CASE WHEN json_valid(st.output_json)
                               THEN json_extract(st.output_json, '$.result_id') END) AS result_id,
                           (NULLIF(TRIM(br.deleted_at), '') IS NOT NULL
@@ -3027,10 +3441,8 @@ def _rearm_validation(
                         AND br.result_id=COALESCE(NULLIF(st.result_id, ''), CASE WHEN json_valid(st.output_json)
                             THEN json_extract(st.output_json, '$.result_id') END)
                    WHERE st.workflow_id=? AND st.step_key=? AND s.id=?
-                     AND s.stage IN ('quick_screen','gauntlet')
                      AND w.status IN ('pending','running','blocked_runtime')
-                     AND NOT EXISTS (SELECT 1 FROM gauntlet_workflows newer
-                                     WHERE newer.strategy_id=s.id AND newer.definition_version>w.definition_version)""",
+                     AND {ACTIVE_WORKFLOW_SQL}""",
                 (workflow_id, key, workflow.get("strategy_id")),
             ).fetchone()
             if not row:
@@ -3109,6 +3521,10 @@ def run_paper_promotion_gate(workflow: dict[str, Any], step: dict[str, Any]) -> 
     from forven.strategies.execution_contract import _asset
 
     row = _strategy_row(strategy_id)
+    if row and (issue := _market_hold(row)):
+        return issue
+    if issue := _prior_window_issue(workflow):
+        return issue
     params = _loads((row or {}).get("params"), {})
     if isinstance(params, dict) and params.get("_asset") and row and _asset(params["_asset"]) != _asset(row.get("symbol")):
         return {
@@ -3140,6 +3556,7 @@ def run_paper_promotion_gate(workflow: dict[str, Any], step: dict[str, Any]) -> 
         tests_map = status.get("tests") if isinstance(status.get("tests"), dict) else {}
         merit_missing: list[str] = []
         stale_engine_missing: list[str] = []
+        stale_data_missing: list[str] = []
         absent_missing: list[str] = []
         rerun: list[str] = []
         for item in missing:
@@ -3148,6 +3565,9 @@ def run_paper_promotion_gate(workflow: dict[str, Any], step: dict[str, Any]) -> 
             state = str(payload.get("status") or "").strip().lower()
             if payload.get("stale_engine"):
                 stale_engine_missing.append(str(item))
+            elif payload.get("stale_data") and state not in {"pending", "queued", "running"}:
+                stale_data_missing.append(str(item))
+                rerun.append(str(item))
             elif (
                 payload.get("stale") or payload.get("stale_source") or payload.get("error")
                 or state in {
@@ -3185,7 +3605,8 @@ def run_paper_promotion_gate(workflow: dict[str, Any], step: dict[str, Any]) -> 
     if missing:
         reason_code = (
             "stale_engine_artifacts"
-            if stale_engine_missing and not absent_missing
+            if stale_engine_missing and not absent_missing and not stale_data_missing
+            else "stale_data_artifacts" if stale_data_missing and not absent_missing
             else "artifacts_pending"
         )
         return _validation_wait(
@@ -3219,7 +3640,9 @@ def run_paper_promotion_gate(workflow: dict[str, Any], step: dict[str, Any]) -> 
         actor="gauntlet_workflow",
         force=False,
     )
-    target = str(transition.get("to") or transition.get("target_stage") or "").strip().lower()
+    # Only the recorded destination certifies a move. A requested target
+    # can accompany a conflict or a decision awaiting operator review.
+    target = str(transition.get("to") or "").strip().lower()
     if target == "paper" and not (transition.get("blocked_reason") or transition.get("approval_id")):
         return {"status": "passed", "transition": transition, "gauntlet_status": status, "execution_profile_selection": profile_selection}
     reason_code = str(transition.get("reason_code") or "").strip()
@@ -3270,13 +3693,24 @@ def run_paper_promotion_gate(workflow: dict[str, Any], step: dict[str, Any]) -> 
         return _validation_wait(
             workflow, _retryable_code, message, keys, transition=transition, gauntlet_status=status,
         )
-    code = str(transition.get("gate_reason_code") or reason_code or "gate_failure")
+    from forven.policy import GateRejection, classify_rejection_reason
+
+    raw_code = str(transition.get("gate_reason_code") or reason_code or "").strip().lower()
+    code, kind = classify_rejection_reason(GateRejection(
+        message, None if raw_code in {"", "gate_failure", "gate_reject"} else raw_code,
+    ))
     outcome = {
         "status": "failed_gate", "message": message, "reason_code": code,
         "transition": transition, "gauntlet_status": status,
     }
-    if code in {"zero_trade", "insufficient_trades", "data_quality_hold", "invalid_strategy_code"}:
+    if code in {"zero_trade", "insufficient_trades", "data_quality_hold", "invalid_strategy_code",
+                "no_signal", "dead_market"}:
         outcome.update(merit=False, retryable=False)
+    elif (kind == "evidence" or code == "gate_reject"
+          or not (code.endswith("_reject") or code == "overfitting_guardrails")):
+        # An unrecognised transition refusal carries no quality verdict.
+        # Keep it visible for review instead of converting it to an archive.
+        outcome.update(status="blocked_operator", merit=False, retryable=False)
     return outcome
 
 
@@ -3301,6 +3735,10 @@ def _run_step_inline(workflow: dict[str, Any], step: dict[str, Any]) -> dict[str
     step_key = str(step.get("step_key") or "")
     if step_key == "quick_screen":
         return run_quick_screen(workflow, step)
+    if ((step_key in {"quick_screen_gate", "timeframe_sweep", "validation_optimization"}
+            or 0 < (artifact_engine_version(_workflow_settings(workflow)) or 0) < _SEPARATED_SCREEN_VERSION)
+            and (issue := _prior_window_issue(workflow))):
+        return issue
     if step_key == "quick_screen_gate":
         return run_quick_screen_gate(workflow, step)
     if step_key == "timeframe_sweep":
@@ -3316,6 +3754,12 @@ def _run_step_inline(workflow: dict[str, Any], step: dict[str, Any]) -> dict[str
         return run_confirmation_backtest(workflow, step)
     if step_key == "walk_forward":
         return run_walk_forward(workflow, step)
+    # A legacy workflow can resume directly into a robustness test, bypassing
+    # both the initial screen and confirmation market guards.
+    if step_key in {"monte_carlo", "parameter_jitter", "cost_stress", "regime_split"}:
+        row = _strategy_row(str(workflow.get("strategy_id") or ""))
+        if row and (issue := _market_hold(row)):
+            return issue
     if step_key == "monte_carlo":
         return run_monte_carlo(workflow, step)
     if step_key == "parameter_jitter":

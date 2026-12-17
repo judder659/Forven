@@ -685,3 +685,11 @@ def test_stale_validation_is_pending_evidence_for_unpromotable_backstop():
     assert _is_pending_evidence_gate_reason(
         "Stale validation tests (run before latest optimization): walk_forward"
     )
+
+
+@pytest.mark.parametrize("status", ["error", "invalid_evidence"])
+def test_invalid_held_back_comparison_needs_review_without_a_repeat(status: str) -> None:
+    split = {"out_of_sample": {"total_trades": 20, "total_return_pct": 0.03}}
+    assert rh.verdict(split, {"status": status}, 5)[0] == "REVIEW"
+    split["out_of_sample"]["total_return_pct"] = -0.01
+    assert rh.verdict(split, {"status": status}, 5)[0] == "FAIL"

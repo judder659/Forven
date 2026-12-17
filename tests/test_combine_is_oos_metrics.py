@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 
+from forven import quick_screen_rule
 from forven.strategy_lifecycle import combine_is_oos_metrics, _normalize_history_metrics
 
 
@@ -217,3 +218,27 @@ def test_normalize_history_metrics_overwrites_legacy_oos_scalars_with_combined()
     assert normalized["max_drawdown_is_approximation"] is True
     # Dedicated combined block is available:
     assert normalized["combined"]["total_trades"] == 80
+
+
+def test_missing_exact_window_risk_cannot_become_a_legacy_pass() -> None:
+    first = _is_block(sharpe=1.1, total_return_pct=.04, max_drawdown_pct=.175)
+    later = _oos_block(max_drawdown_pct=.18)
+    report = {"in_sample": first, "out_of_sample": later, "sharpe": .5, "max_drawdown_pct": .18}
+    config = {"max_drawdown_pct": .30}
+    # Legacy runs have neither a stored full path nor a key for it.
+    assert quick_screen_rule.fair_sample_assessment(report, config) == ([], None)
+    assert _normalize_history_metrics(report)["max_drawdown_is_approximation"]
+    measured = quick_screen_rule.window_risk(first, later, {"sharpe": .7, "max_drawdown_pct": .3235})
+    failures, missing = quick_screen_rule.fair_sample_assessment({**report, "window_risk": measured}, config)
+    assert not missing and any("32.35%" in failure for failure in failures)
+    for invalid in (None, {}, False, []):
+        damaged = {**report, "window_risk": invalid}
+        failures, missing = quick_screen_rule.fair_sample_assessment(damaged, config)
+        assert failures == [] and missing and "drawdown" in missing and "Sharpe" in missing
+        for view in (quick_screen_rule.whole_window(damaged), _normalize_history_metrics(damaged)):
+            assert view["sharpe"] is None and view["max_drawdown_pct"] is None
+            assert not view["sharpe_is_approximation"] and not view["max_drawdown_is_approximation"]
+            assert not view["sharpe_is_reliable"]
+        history = _normalize_history_metrics(damaged)
+        assert history["sharpe_ratio"] is None and history["max_drawdown"] is None
+        assert history["out_of_sample_sharpe"] == later["sharpe"]

@@ -345,7 +345,8 @@ def _insert_stale_verdict(strategy_id, *, result_id, verdict="FAIL"):
         start_date=None,
         end_date=None,
         metrics={"status": "succeeded", "verdict": verdict},
-        config={"status": "succeeded", "engine_version": _STALE_VERSION},
+        config={"status": "succeeded", "engine_version": _STALE_VERSION,
+                "request": {"start_date": "2025-01-01", "end_date": "2026-01-01"}},
     )
 
 
@@ -354,11 +355,13 @@ def _make_failed_gate_archive(name):
     exactly the shape the revival sweep would otherwise un-archive."""
     from forven.gauntlet.settings import build_settings_snapshot
     from forven.gauntlet.store import create_or_get_workflow
+    from tests.gauntlet_artifact_fixtures import bind_adapter_confirmation
 
     strategy_id = _revival_strategy(stage="archived", name=name)
     workflow = create_or_get_workflow(
         strategy_id=strategy_id, created_by="pytest", settings_snapshot=build_settings_snapshot()
     )
+    bind_adapter_confirmation(strategy_id, workflow["id"])
     with get_db() as conn:
         conn.execute(
             "UPDATE gauntlet_workflows SET status = 'failed_gate' WHERE id = ?", (workflow["id"],)

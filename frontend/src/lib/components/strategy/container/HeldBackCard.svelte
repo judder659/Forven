@@ -59,6 +59,9 @@
 						</tr>
 					</tbody>
 				</table>
+				{#if base.uncertainty}
+					<p class="px-2.5 py-1.5 text-xs text-sc-ink3">{base.uncertainty}</p>
+				{/if}
 			</div>
 		{/if}
 	{/if}

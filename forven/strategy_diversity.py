@@ -1,18 +1,30 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
 import re
-from collections import Counter
+import sqlite3
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
 
-from forven.db import get_db
+from forven import probation, probation_rules
+from forven.db import get_db, kv_get, kv_read_scope
+from forven.strategies.execution_contract import parameter_identity
+from forven.transition_evidence import evidence_timestamp, result_object
 
 
+log = logging.getLogger(__name__)
 DEFAULT_RECENT_LIMIT = 80
 DEFAULT_SATURATION_THRESHOLD = 0.35
 DEFAULT_HARD_SATURATION_THRESHOLD = 0.55
 DEFAULT_OUTCOME_WINDOW_DAYS = 90
-DEAD_FAMILY_MIN_ATTEMPTS = 8
+_MAX_CANDIDATES = 5000
+_MAX_CLOSES_PER_STAY = 2048
+_MEASURED = {"survivors", "losses", "mixed"}
+_OUTCOME_KEYS = ("attempts", "measured", "survivors", "losses", "mixed",
+                 "pending", "insufficient", "unverified", "untestable")
 
 FAMILY_LABELS = {
     "rsi": "RSI / oscillator momentum",
@@ -96,25 +108,11 @@ def infer_strategy_family(*values: Any) -> str:
     return "other"
 
 
-def _row_family(row: Any) -> str:
-    if hasattr(row, "get"):
-        getter = row.get
-    else:
-        keys = set(row.keys())
-
-        def getter(key: str, default: Any = None) -> Any:
-            return row[key] if key in keys else default
-
-    return infer_strategy_family(
-        getter("type"),
-        getter("runtime_type"),
-        getter("name"),
-        getter("display_id"),
-        getter("id"),
-        getter("params"),
-        getter("metrics"),
-        getter("notes"),
-    )
+def _row_family(row: sqlite3.Row) -> str:
+    # Strategy identity precedes editable prose. Results and notes frequently
+    # mention other indicators, and change after the candidate was registered.
+    family = infer_strategy_family(row["type"], row["runtime_type"])
+    return infer_strategy_family(row["name"]) if family == "other" else family
 
 
 def recent_strategy_family_counts(limit: int = DEFAULT_RECENT_LIMIT) -> dict[str, Any]:
@@ -123,9 +121,9 @@ def recent_strategy_family_counts(limit: int = DEFAULT_RECENT_LIMIT) -> dict[str
         with get_db() as conn:
             rows = conn.execute(
                 """
-                SELECT id, display_id, name, type, runtime_type, params, metrics, notes, created_at, updated_at
+                SELECT name, type, runtime_type
                 FROM strategies
-                ORDER BY datetime(COALESCE(updated_at, created_at, '1970-01-01T00:00:00+00:00')) DESC, id DESC
+                ORDER BY datetime(created_at) DESC, id DESC
                 LIMIT ?
                 """,
                 (normalized_limit,),
@@ -174,51 +172,271 @@ def saturated_strategy_families(
     return saturated
 
 
-def family_outcome_stats(days: int = DEFAULT_OUTCOME_WINDOW_DAYS) -> dict[str, dict[str, int]]:
-    """Per-family generation outcomes over a recent window.
+def _cohort(
+    conn: sqlite3.Connection, since: datetime, now: datetime, *, by_mechanism: bool,
+) -> list[sqlite3.Row]:
+    """Recent registrations plus active and recently exited stays, including retirees."""
+    # Registration records the task display ID, including second and later
+    # variants that agent_tasks.strategy_id (the first registration) misses.
+    assignments = """
+        JOIN (
+            SELECT display_id, json_extract(input_data, '$.discovery.mechanism_id') AS mechanism
+            FROM agent_tasks
+            WHERE type='generate_strategies' AND display_id IN (SELECT origin_task_id FROM candidates)
+              AND CASE WHEN json_valid(input_data) THEN
+                json_extract(input_data, '$.origin_mode') = 'autonomous_creation'
+                AND COALESCE(json_extract(input_data, '$.outside_idea'), 0) = 0
+                AND json_type(input_data, '$.discovery.mechanism_id') = 'text'
+            END
+            GROUP BY display_id HAVING COUNT(*) = 1
+        ) assignments ON assignments.display_id = s.origin_task_id
+    """ if by_mechanism else ""
+    return conn.execute(
+        f"""
+        WITH exits AS (
+            SELECT DISTINCT strategy_id FROM strategy_events
+            WHERE from_state IN ('paper','paper_trading') AND to_state NOT IN ('paper','paper_trading')
+              AND datetime(created_at) BETWEEN datetime(:since) AND datetime(:now)
+        ), candidates AS (
+            SELECT id, name, type, runtime_type, symbol, timeframe, params, stage, stage_changed_at,
+                   status_reason, hypothesis_id, origin_task_id
+            FROM strategies LEFT JOIN exits ON exits.strategy_id = strategies.id
+            WHERE datetime(created_at) BETWEEN datetime(:since) AND datetime(:now)
+               OR stage IN ('paper', 'paper_trading') OR exits.strategy_id IS NOT NULL
+            -- New registrations must not push prior forward outcomes out of the bounded sample.
+            ORDER BY (stage IN ('paper','paper_trading') OR exits.strategy_id IS NOT NULL) DESC,
+                     datetime(COALESCE(stage_changed_at, created_at)) DESC, id DESC
+            LIMIT :cap
+        )
+        SELECT s.*, {"assignments.mechanism," if by_mechanism else ""} h.derived_from_hypothesis_id,
+               a.created_at AS admitted, a.details_json, x.created_at AS exited
+        FROM candidates s
+        {assignments}
+        LEFT JOIN hypotheses h ON h.id = s.hypothesis_id
+        LEFT JOIN strategy_events a ON a.id = (
+            SELECT id FROM strategy_events WHERE strategy_id = s.id
+              AND to_state IN ('paper','paper_trading') AND from_state NOT IN ('paper','paper_trading')
+            ORDER BY id DESC LIMIT 1
+        )
+        LEFT JOIN strategy_events x ON x.id = (
+            SELECT id FROM strategy_events WHERE strategy_id = s.id AND id > a.id
+              AND from_state IN ('paper','paper_trading') AND to_state NOT IN ('paper','paper_trading')
+            ORDER BY id LIMIT 1
+        )
+        """,
+        {"since": since.isoformat(), "now": now.isoformat(), "cap": _MAX_CANDIDATES},
+    ).fetchall()
 
-    attempts = strategies created in the window; survivors = those whose closed
-    paper trades made money. Reaching paper is not survival: gate passes did
-    not predict forward results (68 of 83 strategies that traded in paper lost
-    money by Sept 2026), so steering by them taught agents to fit the gates.
 
-    Untestable archives (broken code, missing data, never trading) are not
-    attempts: they say nothing about the family, and counting them punished
-    families the generator merely implemented badly.
+def _paper_outcome(
+    conn: sqlite3.Connection, row: sqlite3.Row, contract: dict[str, Any],
+    since: datetime, now: datetime, minimum: int,
+) -> str:
+    """Count only home-market net equity returns from one verified paper stay."""
+    if _normalize_text(row["status_reason"]).lower().startswith("untestable:"):
+        return "untestable"
+    active = row["stage"] in {"paper", "paper_trading"}
+    start = evidence_timestamp(row["admitted"])
+    end = evidence_timestamp(row["exited"])
+    if not start:
+        return "unverified" if active or row["stage"] in {"archived", "rejected"} else "pending"
+    if (not all(isinstance(contract.get(k), str) and contract[k].strip()
+                for k in ("asset", "timeframe", "runtime_type", "result_id"))
+            or contract.get("trade_mode") not in ("both", "long_only", "short_only")):
+        return "unverified"
+    if active:
+        symbol = _normalize_text(row["symbol"]).upper().replace("-", "/").split("/")[0]
+        if (row["exited"] or start != evidence_timestamp(row["stage_changed_at"])
+                or symbol != contract.get("asset") or row["timeframe"] != contract.get("timeframe")
+                or (row["runtime_type"] or row["type"]) != contract.get("runtime_type")):
+            return "unverified"
+        if "params_hash" in contract:
+            params = result_object(row["params"])
+            try:
+                if params is None or parameter_identity(contract["runtime_type"], params) != contract["params_hash"]:
+                    return "unverified"
+            except (ValueError, TypeError, OverflowError):
+                return "unverified"
+        end = now
+    if not end or end > now or end < start or end < since:
+        return "unverified"
+
+    # Both ID indexes support this lookup. Scanner kernel rows have NULL source.
+    # Supply only actual net returns to the shared matcher, with no gross fallback.
+    rows = conn.execute(
+        """
+        SELECT id, asset, direction, timeframe, opened_at, closed_at, signal_data,
+               net_pnl_pct, NULL AS pnl_pct, entry_price, exit_price, fill_entry_price, fill_exit_price
+        FROM trades WHERE (strategy_id = :id OR strategy = :id)
+          AND COALESCE(NULLIF(strategy_id, ''), strategy) = :id AND +status = 'CLOSED'
+          AND execution_type = 'paper' AND COALESCE(source, 'paper') = 'paper'
+          AND UPPER(asset) = :coin AND (datetime(closed_at) >= datetime(:since) OR datetime(closed_at) IS NULL)
+        LIMIT :cap
+        """,
+        {"id": row["id"], "coin": contract["asset"], "since": since.isoformat(), "cap": _MAX_CLOSES_PER_STAY + 1},
+    ).fetchall()
+    if len(rows) > _MAX_CLOSES_PER_STAY:
+        return "unverified"  # A truncated sample could reverse the sign.
+    rows = [t for t in rows if since <= (evidence_timestamp(t["closed_at"]) or since) <= end]
+    sample = probation._paper_sample(rows, row["admitted"], contract)
+    if sample["unresolved"] or (rows and not sample["rows"]):
+        return "unverified"
+    if not sample["rows"]:
+        return "pending"
+    if len(sample["rows"]) < minimum:
+        return "insufficient"
+    net = sample["return_pct"]
+    if net is None:
+        return "unverified"
+    return "survivors" if net > 0 else "losses" if net < 0 else "mixed"
+
+
+def _rule_design(spec: dict) -> str:
+    """Identify the signal logic, ignoring names, display data and numeric tuning.
+
+    The source file for every declarative rule is the same interpreter. Its
+    actual logic is in the admission snapshot. Normalize operand aliases and
+    unordered groups so cosmetic variants cannot create independent votes.
     """
-    window = -abs(int(days or DEFAULT_OUTCOME_WINDOW_DAYS))
+    from forven.strategies.builtin.rule_engine import validate_rule_spec
+    from forven.strategies.indicators import REGISTRY
+
+    if validate_rule_spec(spec):
+        raise ValueError("Incomplete rule definition")
+    outputs: dict[str, tuple[str, tuple[float, ...]]] = {}
+    for ind in spec.get("indicators") or []:
+        kind = ind["kind"].lower()
+        definition = REGISTRY[kind]
+        settings = tuple(definition.resolve_params(ind.get("params")).values())
+        for pos, name in enumerate(definition.outputs(ind["id"].strip())):
+            outputs[name] = (f"{kind}:{pos}", settings)
+
+    def operand(value: object) -> tuple[str, tuple[float, ...]]:
+        if isinstance(value, dict):
+            if "param" in value or "const" in value:
+                return "number", ()
+            value = value.get("indicator") or value.get("series")
+        name = str(value).strip()
+        if name in outputs:
+            return outputs[name]
+        try:
+            float(name)
+        except ValueError:
+            return name, ()
+        return "number", ()
+
+    reverse = {"<": ">", ">": "<", "<=": ">=", ">=": "<=",
+               "crosses_above": "crosses_below", "crosses_below": "crosses_above"}
+
+    def group(tree: dict | None) -> tuple:
+        if not tree or not tree.get("conditions"):
+            return ()
+        logic = "or" if str(tree.get("logic")).strip().lower() == "or" else "and"
+        terms = set()
+        for term in tree["conditions"]:
+            if "conditions" in term:
+                child = group(term)
+                if child and child[0] == logic:
+                    terms.update(child[1])
+                else:
+                    terms.add(child)
+                continue
+            left, right, op = operand(term["left"]), operand(term["right"]), term["op"].strip()
+            # Settings only break ties between indicators of the same kind.
+            # Keep fast-over-slow distinct from slow-over-fast across sweeps.
+            if left > right:
+                left, right, op = right, left, reverse.get(op, op)
+            terms.add(("test", left[0], op, right[0]))
+        return next(iter(terms)) if len(terms) == 1 else (logic, tuple(sorted(terms)))
+
+    tree = [(side, group(spec["entry_" + side]), group(spec.get("exit_" + side)))
+            for side in ("long", "short") if (spec.get("entry_" + side) or {}).get("conditions")]
+    return hashlib.sha256(json.dumps(tree, separators=(",", ":")).encode()).hexdigest()
+
+
+def _code_key(contract: dict) -> str | None:
+    if contract.get("runtime_type") == "rule_engine":
+        try:
+            return "rule:" + _rule_design(contract["params"]["spec"])
+        except (AttributeError, KeyError, TypeError, ValueError, RecursionError, OverflowError):
+            # Never split legacy or malformed admissions using today's editable rules.
+            pass
+    identity = result_object(contract.get("execution_identity")) or {}
+    return identity.get("source_sha256")
+
+
+def _outcome_stats(days: int, *, by_mechanism: bool) -> dict[str, dict[str, int]]:
+    """Only measured ideas enter forward comparisons.
+
+    A hypothesis, its refinements, co-registered variants and identical code
+    or declarative designs share one vote. Conflicting signs are mixed.
+    The historical promotion snapshot survives retirement and later code edits.
+    No backtest performance, held-back results or current strategy notes enter.
+    """
+    now = datetime.now(timezone.utc)
+    since = now - timedelta(days=max(1, min(3650, abs(int(days)))))
+    groups: dict[tuple[str, str], set[str]] = defaultdict(set)
+    aliases: dict[tuple[str, str], str] = {}
+
+    def root(family: str, key: str) -> str:
+        while (family, key) in aliases:
+            key = aliases[family, key]
+        return key
+
     try:
-        with get_db() as conn:
-            rows = conn.execute(
-                """
-                SELECT s.id, s.display_id, s.name, s.type, s.runtime_type,
-                       s.params, s.metrics, s.notes,
-                       CASE WHEN COALESCE(p.paper_pnl, 0) > 0 THEN 1 ELSE 0 END AS survived
-                FROM strategies s
-                LEFT JOIN (
-                    SELECT strategy_id, SUM(net_pnl_pct) AS paper_pnl
-                    FROM trades
-                    WHERE status = 'CLOSED' AND execution_type = 'paper' AND source = 'paper'
-                      AND net_pnl_pct IS NOT NULL
-                    GROUP BY strategy_id
-                ) p ON p.strategy_id = s.id
-                WHERE datetime(COALESCE(s.created_at, '1970-01-01T00:00:00+00:00'))
-                      > datetime('now', ? || ' days')
-                  AND LOWER(TRIM(COALESCE(s.status_reason, ''))) NOT LIKE 'untestable:%'
-                """,
-                (str(window),),
-            ).fetchall()
-    except Exception:
+        with get_db() as conn, kv_read_scope(connection=conn):
+            settings = probation_rules.settings(kv_get("forven:pipeline_thresholds"))
+            minimum = max(2, int(settings["confirm_trades"]))
+            for row in _cohort(conn, since, now, by_mechanism=by_mechanism):
+                family = row["mechanism"] if by_mechanism else _row_family(row)
+                if by_mechanism and not re.fullmatch(r"[a-z][a-z0-9_]{0,47}", family):
+                    continue
+                details = result_object(row["details_json"]) or {}
+                evidence = result_object(details.get("execution_validation")) or {}
+                contract = result_object(evidence.get("contract")) or {}
+                if evidence.get("verified") is True and evidence.get("scope") != "paper_only":
+                    contract["result_id"] = evidence.get("result_id")
+                else:
+                    contract = {}
+                keys = [f"{kind}:{value}" for kind, value in (
+                    ("idea", row["derived_from_hypothesis_id"]), ("idea", row["hypothesis_id"]),
+                    ("task", row["origin_task_id"]), ("code", _code_key(contract)),
+                ) if value]
+                if not keys:
+                    keys = [f"runtime:{row['runtime_type'] or row['type'] or row['id']}"]
+                primary = root(family, keys[0])
+                for key in keys[1:]:
+                    linked = root(family, key)
+                    if linked != primary:
+                        aliases[family, linked] = primary
+                        groups[family, primary].update(groups.pop((family, linked), ()))
+                groups[family, primary].add(_paper_outcome(conn, row, contract, since, now, minimum))
+    except (sqlite3.Error, ValueError, TypeError, RuntimeError):
+        log.warning("Discovery feedback unavailable", exc_info=True)
         return {}
 
     stats: dict[str, dict[str, int]] = {}
-    for row in rows:
-        family = _row_family(row)
-        entry = stats.setdefault(family, {"attempts": 0, "survivors": 0})
-        entry["attempts"] += 1
-        if row["survived"]:
-            entry["survivors"] += 1
+    for (family, _), outcomes in groups.items():
+        entry = stats.setdefault(family, dict.fromkeys(_OUTCOME_KEYS, 0))
+        measured = outcomes & _MEASURED
+        if measured:
+            outcome = next(iter(measured)) if len(measured) == 1 else "mixed"
+            entry["measured"] += 1
+        else:
+            outcome = next(k for k in ("insufficient", "unverified", "pending", "untestable") if k in outcomes)
+        entry["attempts"] += int(outcome != "untestable")
+        entry[outcome] += 1
     return stats
+
+
+def family_outcome_stats(days: int = DEFAULT_OUTCOME_WINDOW_DAYS) -> dict[str, dict[str, int]]:
+    """Counts by inferred family. Use measured, not registrations, as the return denominator."""
+    return _outcome_stats(days, by_mechanism=False)
+
+
+def mechanism_outcome_stats(days: int = DEFAULT_OUTCOME_WINDOW_DAYS) -> dict[str, dict[str, int]]:
+    """Same counts by the assigned internal discovery task's mechanism ID."""
+    return _outcome_stats(days, by_mechanism=True)
 
 
 def render_strategy_diversity_guard(
@@ -230,98 +448,66 @@ def render_strategy_diversity_guard(
 ) -> str:
     saturated = saturated_strategy_families(limit=limit, threshold=threshold)
     outcomes = family_outcome_stats(days=outcome_window_days)
-    dead = sorted(
-        (
-            (family, stats)
-            for family, stats in outcomes.items()
-            if family != "other"
-            and stats["attempts"] >= DEAD_FAMILY_MIN_ATTEMPTS
-            and stats["survivors"] == 0
-        ),
-        key=lambda item: item[1]["attempts"],
-        reverse=True,
-    )
-    alive = sorted(
-        ((family, stats) for family, stats in outcomes.items() if stats["survivors"] > 0),
-        key=lambda item: item[1]["survivors"],
-        reverse=True,
-    )
-    if not saturated and not dead and not alive:
+    if not saturated and not outcomes:
         return ""
-
     lines = ["# STRATEGY DIVERSITY GUARD"]
     if saturated:
-        lines.append(
-            "Recent strategy memory is family-skewed. Treat saturated families as overrepresented prior art, not inspiration."
-        )
+        lines.append("Prefer families outside the saturated set when choosing a new mechanism.")
         for item in saturated[:4]:
             pct = round(float(item["share"]) * 100)
-            lines.append(f"- {item['label']}: {item['count']}/{item['total']} recent strategies ({pct}%).")
-
-        # Family-agnostic guidance: steer away from whichever families are saturated on
-        # THIS instance. (The old RSI-specific carve-out was a fossil from a past RSI
-        # flood and unfairly singled out one family — removed so every family is treated
-        # the same, driven purely by this instance's own saturation.)
-        labels = [str(item["label"]) for item in saturated[:3]]
-        lines.append("- Prefer families outside the saturated set: " + ", ".join(labels) + ".")
-
-    # Outcome steering: frequency alone can't distinguish an over-mined dead
-    # region from a productive one, so surface where recent attempts actually
-    # made money in paper vs where nothing has.
-    if dead:
+            lines.append(f"- {item['label']}: {item['count']}/{item['total']} recent registrations ({pct}%).")
+    if outcomes:
         lines.append(
-            f"Dead regions (last {int(outcome_window_days)}d, ≥{DEAD_FAMILY_MIN_ATTEMPTS} attempts, none made money in paper):"
+            f"Matched paper closes over {int(outcome_window_days)} days, grouped by idea. "
+            "Positive and negative refer to compounded net returns. Mixed includes flat results "
+            "and conflicting variants. Small samples are uncertain. Missing evidence is not a loss."
         )
-        for family, stats in dead[:4]:
-            label = FAMILY_LABELS.get(family, family.replace("_", " "))
+        for family, counts in sorted(outcomes.items(), key=lambda item: (-item[1]["measured"], item[0]))[:8]:
             lines.append(
-                f"- {label}: {stats['attempts']} candidates, 0 survivors. "
-                "Do not propose more of these without a structurally different mechanism."
+                f"- {FAMILY_LABELS[family]}: {counts['measured']} measured "
+                f"({counts['survivors']} positive, {counts['losses']} negative, {counts['mixed']} mixed), "
+                f"{counts['pending']} pending, {counts['insufficient']} insufficient, "
+                f"{counts['unverified']} unverified, {counts['untestable']} untestable."
             )
-    if alive:
-        parts = [
-            f"{FAMILY_LABELS.get(family, family.replace('_', ' '))} ({stats['survivors']}/{stats['attempts']} made money in paper)"
-            for family, stats in alive[:4]
-        ]
-        lines.append("Families with strategies that made money in paper: " + ", ".join(parts) + ".")
-
-    if _normalize_text(task_description):
-        lines.append(f"- Apply this guard while working on: {_normalize_text(task_description)[:240]}")
-
     return "\n".join(lines)
 
 
+# Unknown or operational codes lack affirmative evidence of a measured failure.
+_MEASURED_GATE_FAILURES = frozenset({
+    "source_divergence_reject", "overfit_reject", "s00552_reject", "s00152_reject", "sharpe_reject",
+    "drawdown_reject", "return_reject", "win_rate_reject", "profit_factor_reject", "robustness_reject",
+    "wfa_reject", "wfa_degradation", "monte_carlo_reject", "baseline_hurdle_reject", "live_evidence_fail",
+})
+
+
+def _taxonomy_token(value: Any, default: str) -> str:
+    token = _normalize_text(value).lower()
+    return token if re.fullmatch(r"[a-z][a-z0-9_]{0,47}", token) else default
+
+
 def render_failure_taxonomy(*, days: int = 30, limit: int = 8) -> str:
-    """Render the structured gate-rejection taxonomy for generation steering.
+    """Separate measured screening failures from evidence or operational gaps."""
+    from forven.db import query_failure_taxonomy
 
-    Surfaces the top (family × gate × reason × regime) rejection clusters from
-    `gate_rejections` so ideation designs away from regions the pipeline has
-    already rejected instead of re-mining them.
-    """
-    try:
-        from forven.db import query_failure_taxonomy
-
-        rows = query_failure_taxonomy(days=days)
-    except Exception:
-        return ""
+    rows = query_failure_taxonomy(days=days, summary_limit=max(1, min(limit, 24)))
     if not rows:
         return ""
-
-    lines = [
-        f"# FAILURE TAXONOMY (last {int(days)}d)",
-        "Top structured rejection patterns from the promotion gates. Treat each as a disproven region: "
-        "do not re-propose the same family/mechanism into the same failure mode without explicitly addressing it.",
-    ]
-    for row in rows[:limit]:
-        gate = _normalize_text(row.get("gate")) or "?"
-        reason = _normalize_text(row.get("reason_code")) or "unspecified"
-        strategy_type = _normalize_text(row.get("strategy_type")) or "unknown family"
-        regime = _normalize_text(row.get("regime_context")) or "any regime"
-        try:
-            count = int(row.get("count") or 0)
-        except (TypeError, ValueError):
-            count = 0
-        lines.append(f"- {strategy_type} @ {gate}: {reason} ×{count} ({regime})")
+    lines = [f"# FAILURE TAXONOMY (last {int(days)}d)"]
+    for measured, title in (
+        (True, "Measured gate failures. Address the failure mode when revisiting a mechanism."),
+        (False, "Evidence gaps, operational constraints or unclassified checks. No inference about edge."),
+    ):
+        items = []
+        for row in rows:
+            reason = _taxonomy_token(row.get("reason_code"), "unspecified")
+            if (reason in _MEASURED_GATE_FAILURES) != measured:
+                continue
+            gate = _taxonomy_token(row.get("gate"), "unknown")
+            strategy_type = _taxonomy_token(row.get("strategy_type"), "unknown family")
+            regime = _taxonomy_token(row.get("regime_context"), "any regime")
+            items.append(f"- {strategy_type} @ {gate}: {reason} ×{row['count']} ({regime})")
+        if items:
+            lines.extend([title, *items])
     return "\n".join(lines)
 
 

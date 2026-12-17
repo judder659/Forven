@@ -22,7 +22,7 @@ def engine(monkeypatch):
 
     def _fake_backtest_strategy(**kwargs):
         calls.append(kwargs)
-        return dict(reply)
+        return {"end_date": kwargs["end_date"], **reply}
 
     monkeypatch.setattr("forven.strategies.backtest.backtest_strategy", _fake_backtest_strategy)
     return calls, reply
@@ -44,7 +44,7 @@ def test_check_mirrors_the_quick_screen_run_and_counts_whole_window_trades(forve
     assert calls[0]["strategy_type"] == "imported__dropzone_btc_idea_abc"
     assert calls[0]["timeframe"] == "4h"
     assert calls[0]["bars"] == _bars_for_validation_timeframe("4h")
-    assert calls[0]["regime_gate"] is True
+    assert calls[0]["regime_gate"] is False
     assert calls[0]["persist_legacy_run"] is False
     assert calls[0]["leverage"] == 2.0
 
@@ -59,6 +59,20 @@ def test_check_flags_a_candidate_below_the_quick_screen_floor(forven_db, engine)
     check = check_candidate_trades("S-C2")
 
     assert (check.status, check.trades) == ("too_few_trades", 5)
+
+
+@pytest.mark.parametrize("count", [None, -1, 1.5, False, "bad", float("inf")])
+def test_missing_counts_do_not_withdraw_a_candidate(
+    forven_db: object, engine: tuple, count: object,
+) -> None:
+    from forven.strategies.candidate_checks import check_candidate_trades
+
+    _calls, reply = engine
+    _strategy("S-missing")
+    reply["metrics"] = {} if count is None else {"total_trades": count}
+    assert check_candidate_trades("S-missing").status == "unavailable"
+    reply["metrics"] = {"total_trades": 0}
+    assert check_candidate_trades("S-missing").status == "too_few_trades"
 
 
 def test_check_passes_a_candidate_whose_slices_together_reach_the_floor(forven_db, engine):

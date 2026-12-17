@@ -64,11 +64,25 @@ def _insert_result(
     created_at: str | None = None,
 ) -> None:
     from forven.api_core import _persist_backtest_result_row
+    from forven.transition_evidence import workflow_confirmation
+    from tests.gauntlet_artifact_fixtures import bind_adapter_confirmation
 
     config: dict = {"status": status}
+    if result_type in {"walk_forward", "param_jitter", "parameter_jitter"}:
+        with get_db() as conn:
+            baseline = workflow_confirmation(conn, strategy_id)
+        if baseline is not None:
+            # The sweep and gate must compare versions on the same confirmation.
+            bound_id = baseline["result_id"] or bind_adapter_confirmation(strategy_id, baseline["workflow_id"])
+            if result_type == "walk_forward":
+                config["request"] = {"start_date": "2025-01-01", "end_date": "2026-01-01"}
+            else:
+                config["baseline_result_id"] = bound_id
     if engine_version is not None:
         config["engine_version"] = engine_version
     metrics = {"status": status, "verdict": verdict}
+    if result_type == "walk_forward":
+        metrics["splits"] = [{"oos_sharpe": -1. if verdict == "FAIL" else 1., "oos_trades": 8}] * 5
     _persist_backtest_result_row(
         result_id=result_id,
         strategy_id=strategy_id,

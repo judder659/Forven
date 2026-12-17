@@ -92,7 +92,7 @@ def _stub_oos(monkeypatch) -> None:
     oos = _normalize_trade_rows(_normalize_trade_artifact_rows(_trades(_OOS)))
     monkeypatch.setattr(
         "forven.api_core.get_backtest_result",
-        lambda result_id, remote_skip=True: {"trades": oos},
+        lambda result_id, remote_skip=True, trades_only=False: {"trades": oos},
     )
 
 
@@ -192,6 +192,71 @@ def test_confirmation_window_with_no_in_sample_trades_needs_no_artifact(forven_d
     assert out["trade_scope"] == "confirmation_window"
     assert "trade_scope_fallback" not in out
     assert out["n_obs"] == len(_OOS)
+
+
+@pytest.mark.parametrize("part", ["in_sample", "out_of_sample"])
+@pytest.mark.parametrize("problem", ["estimate", "invalid", "truncated"])
+def test_dsr_rejects_the_whole_sample_if_any_leg_loses_measurements(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch, part: str, problem: str,
+) -> None:
+    sid = "S-incomplete"
+    _seed(sid)
+    _seed_confirmation(sid, is_trades=len(_IS), write_is_artifact=False)
+    is_rows = _trades(_IS)
+    oos_rows = _trades(_OOS)
+    rows = is_rows if part == "in_sample" else oos_rows
+    if problem == "estimate":
+        rows[1]["return_estimated"] = True
+    elif problem == "invalid":
+        rows[1]["pnl_pct"] = float("nan")
+    else:
+        rows.pop(1)  # drop one loss
+    monkeypatch.setattr("forven.api_core.get_backtest_result", lambda *a, **kw: {"trades": oos_rows})
+    monkeypatch.setattr("forven.backtest_api.load_in_sample_trades", lambda *a, **kw: is_rows)
+    _config(monkeypatch)
+    result = ds.compute_strategy_dsr(sid, dry_run=True, with_reason=True)
+    assert result["dsr"] is None and result["unavailable"]
+    assert "incomplete" in result["reason"]
+    returns, info = ds.load_backtest_trade_returns(sid)
+    assert returns == [] and info["reason"] == result["reason"]
+
+
+def test_dsr_keeps_explicit_net_zero_before_dollar_fallback() -> None:
+    assert ds._extract_trade_returns([{"return_pct": 0.0, "pnl": 500.0}, {"return_pct": 2.0}]) == [0.0, 2.0]
+
+
+@pytest.mark.parametrize("part", ["in_sample", "out_of_sample"])
+def test_modern_dsr_requires_verifiable_sample_sizes(part: str) -> None:
+    from forven.engine_provenance import BACKTEST_ENGINE_VERSION
+
+    metrics = {"in_sample": {"total_trades": len(_IS)}, "out_of_sample": {"total_trades": len(_OOS)}}
+    if part == "out_of_sample":
+        metrics["out_of_sample"].clear()
+    returns, info = ds._trade_return_sample(
+        "bt-missing", {"engine_version": BACKTEST_ENGINE_VERSION}, metrics,
+        _trades(_OOS), ds.TRADE_SCOPE_CONFIRMATION_WINDOW,
+    )
+    assert not returns and info["reason"] == f"incomplete_{part}_trade_returns"
+
+
+@pytest.mark.parametrize(("reported", "count"), [(False, 0), (True, 0), (False, 1)])
+def test_modern_unsplit_confirmation_accepts_only_an_empty_unreported_leg(
+    monkeypatch: pytest.MonkeyPatch, reported: bool, count: int,
+) -> None:
+    from forven.engine_provenance import BACKTEST_ENGINE_VERSION
+
+    metrics = {"total_trades": len(_OOS)}
+    if reported:
+        metrics["in_sample"] = {}
+    monkeypatch.setattr(ds, "_load_confirmation_in_sample_trades", lambda *args: (_trades(_IS[:count]), None))
+    returns, info = ds._trade_return_sample(
+        "bt-unsplit", {"engine_version": BACKTEST_ENGINE_VERSION}, metrics,
+        _trades(_OOS), ds.TRADE_SCOPE_CONFIRMATION_WINDOW,
+    )
+    if reported or count:
+        assert not returns and info["reason"] == "incomplete_in_sample_trade_returns"
+    else:
+        assert len(returns) == len(_OOS) and info["n_in_sample"] == 0
 
 
 def test_dry_run_still_writes_nothing(forven_db, monkeypatch):
@@ -323,3 +388,158 @@ def test_compute_strategy_dsr_reports_swarm_scope(forven_db, monkeypatch):
     note = ds.describe_dsr_scope(same)
     assert "swarm scope same_origin (dropzone)" in note
     assert "2 other-origin failures excluded" in note
+
+
+def test_discovery_counts_discarded_comparisons_once_in_both_scopes(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven.db import get_db
+
+    _seed_mixed_origin_cluster()
+    result_id = _seed_confirmation("S-dz", is_trades=len(_IS), write_is_artifact=True)
+    _stub_oos(monkeypatch)
+    _config(monkeypatch)
+    with get_db() as conn:
+        conn.execute(
+            "INSERT INTO backtest_results (result_id, strategy_id, result_type, metrics_json)"
+            " VALUES ('opt-again', 'S-dz', 'optimization', ?)", (json.dumps({"n_trials": 3}),),
+        )
+    before = ds.compute_strategy_dsr("S-dz", dry_run=True)
+    assert before["n_trials"] == 26
+    assert "discovery_trials" not in before
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE backtest_results SET config_json=? WHERE strategy_id='S-dz' AND result_type='optimization'",
+            (json.dumps({"discovery": {"trials": 18, "task_id": 4}}),),
+        )
+    after = ds.compute_strategy_dsr("S-dz", dry_run=True)
+    live = ds.compute_live_dsr("S-dz", _OOS, confirmation_result_id=result_id)
+    for info in (after, live):
+        assert info["n_optimization_runs"] == 2 and info["n_trials_base"] == 13
+        assert info["discovery_trials"] == 18 and info["n_trials"] == 26 + 17
+        assert "18 discovery comparisons" in ds.describe_dsr_scope(info)
+    assert after["trials_source"] == "optimization_result+swarm+discovery"
+    assert after["dsr"] <= before["dsr"]
+
+
+@pytest.mark.parametrize("comparisons", [0, 18])
+def test_preview_search_counts_once_across_optimizer_snapshots_and_swarm(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch, comparisons: int,
+) -> None:
+    from forven.db import get_db
+
+    _seed_mixed_origin_cluster()
+    result_id = _seed_confirmation("S-dz", is_trades=len(_IS), write_is_artifact=True)
+    _stub_oos(monkeypatch)
+    _config(monkeypatch)
+    with get_db() as conn:
+        for i in range(2):
+            conn.execute(
+                "INSERT INTO backtest_results(result_id, strategy_id, result_type, metrics_json) "
+                "VALUES (?, 'S-dz', 'optimization', ?)", (f"opt-{i}", json.dumps({"n_trials": 3})),
+            )
+    before = ds.compute_strategy_dsr("S-dz", dry_run=True)
+    assert before["n_trials"] == 32 and "preview_trials" not in before
+    with get_db() as conn:
+        for rid, count in (("opt-S-dz", 3), ("opt-0", 7), ("opt-1", 7)):
+            study = {"task_id": 4, "trials": comparisons, "preview_trials": count}
+            conn.execute("UPDATE backtest_results SET config_json=? WHERE result_id=?",
+                         (json.dumps({"discovery": study}), rid))
+    after = ds.compute_strategy_dsr("S-dz", dry_run=True)
+    live = ds.compute_live_dsr("S-dz", _OOS, confirmation_result_id=result_id)
+    for info in (after, live):
+        assert info["n_trials_base"] == 16 and info["swarm_cluster_attempts"] == 1
+        assert info["preview_trials"] == 7 and info["n_trials"] == 32 + max(0, comparisons - 1) + 7
+        assert "7 prior preview trials counted once" in ds.describe_dsr_scope(info)
+    assert after["trials_source"].endswith("+previews")
+    assert after["dsr"] <= before["dsr"]
+
+
+def _profile_step(sid: str, rid: str, generation: int, selection: dict) -> None:
+    from forven.db import get_db
+
+    output = {"result_id": rid, "execution_profile_selection": {"selection": selection}}
+    workflow = f"wf-{sid}-{generation}"
+    with get_db() as conn:
+        conn.execute(
+            """INSERT INTO gauntlet_workflows(id,strategy_id,definition_version,created_at,updated_at)
+               VALUES (?,?,?,datetime('now'),datetime('now'))""", (workflow, sid, generation),
+        )
+        conn.execute(
+            """INSERT INTO gauntlet_steps(id,workflow_id,step_key,order_index,status,result_id,output_json,updated_at)
+               VALUES (?,?,'confirmation_backtest',5,'passed',?,?,datetime('now'))""",
+            (f"step-{workflow}", workflow, rid, json.dumps(output)),
+        )
+
+
+def test_profile_comparisons_count_once_for_the_scored_confirmation_only(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven.db import get_db
+
+    _seed_mixed_origin_cluster()
+    sid = "S-dz"
+    rid = _seed_confirmation(sid, is_trades=len(_IS), write_is_artifact=True)
+    _stub_oos(monkeypatch)
+    _config(monkeypatch)
+    with get_db() as conn:
+        conn.execute("UPDATE backtest_results SET config_json=? WHERE result_id='opt-S-dz'",
+                     (json.dumps({"discovery": {"trials": 18, "preview_trials": 2}}),))
+    before = ds.compute_strategy_dsr(sid, dry_run=True)
+    assert before["n_trials"] == 20 + 17 + 2 and "execution_profile_trials" not in before
+
+    _profile_step(sid, "unrelated", 1, {"n_candidates": 900})
+    _profile_step(sid, rid, 2, {"status": "selected", "n_candidates": 17, "n_eligible": 2})
+    _profile_step(sid, rid, 3, {"n_alternatives": 16, "n_candidates": 17})
+    after = ds.compute_strategy_dsr(sid, dry_run=True)
+    live = ds.compute_live_dsr(sid, _OOS, confirmation_result_id=rid)
+    unpinned = ds.compute_live_dsr(sid, _OOS)
+    for info in (after, live, unpinned):
+        assert info["execution_profile_trials"] == 16
+        assert info["n_trials"] == 20 + 17 + 2 + 16
+        assert "16 alternative execution profiles counted once" in ds.describe_dsr_scope(info)
+    assert after["trials_source"].endswith("+execution_profiles")
+    assert after["dsr"] <= before["dsr"]
+
+    # A later workflow on another confirmation may have different costs
+    # and evidence. It cannot change the result accepted by probation.
+    _profile_step(sid, "later", 4, {"n_candidates": 4})
+    assert ds.compute_live_dsr(sid, _OOS, confirmation_result_id=rid)["execution_profile_trials"] == 16
+
+
+@pytest.mark.parametrize("selection", [
+    {"n_candidates": -1}, {"n_candidates": 3.5}, {"n_candidates": True},
+    {"n_candidates": 3, "n_alternatives": 3}, {"n_candidates": 2, "n_eligible": 4},
+    {"n_candidates": 0, "status": "selected"}, {"n_alternatives": None},
+    {"n_candidates": 17, "workflow_id": "foreign-step"},
+])
+def test_corrupt_profile_count_cannot_authorize_paper_or_probation(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch, selection: dict,
+) -> None:
+    _seed("S-corrupt")
+    rid = _seed_confirmation("S-corrupt", is_trades=len(_IS), write_is_artifact=True)
+    _profile_step("S-corrupt", rid, 1, selection)
+    _stub_oos(monkeypatch)
+    _config(monkeypatch)
+    for result in (
+        ds.compute_strategy_dsr("S-corrupt", dry_run=True, with_reason=True),
+        ds.compute_live_dsr("S-corrupt", _OOS, confirmation_result_id=rid),
+    ):
+        assert result["dsr"] is None and result["unavailable"]
+        assert result["reason"] == "invalid_execution_profile_trials"
+
+
+def test_profile_history_does_not_guess_untracked_counts_or_ignore_conflicts(forven_db: object) -> None:
+    from forven.db import get_db
+
+    _seed("S-history")
+    _profile_step("S-history", "untracked", 1, {"chosen_label": "default"})
+    _profile_step("S-history", "missing-reference", 2, {
+        "status": "baseline_unavailable", "n_candidates": 3, "n_alternatives": 3,
+    })
+    _profile_step("S-history", "conflict", 3, {"n_candidates": 17})
+    _profile_step("S-history", "conflict", 4, {"n_candidates": 8})
+    with get_db() as conn:
+        assert ds.execution_profile_trials(conn, "S-history", "untracked") == 0
+        assert ds.execution_profile_trials(conn, "S-history", "missing-reference") == 3
+        assert ds.execution_profile_trials(conn, "S-history", "conflict") is None

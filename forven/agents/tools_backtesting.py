@@ -10,6 +10,7 @@ from uuid import uuid4
 import httpx
 
 from forven.db import get_db, parent_strategy_lineage_error
+from forven.strategy_creation import declared_registration_error, require_declared_idea
 from forven.verdict_engine import build_strategy_verdict_blob, get_overall_verdict
 
 from forven.agents.context import _current_agent_id_var, _current_strategy_id_var, _current_task_display_id_var
@@ -182,6 +183,7 @@ def _candidate_trade_gate(strategy_id: str, *, started_at: float, untestable_rea
         reject_unfit_candidate,
         withdraw_no_signal_candidate,
     )
+    from forven.strategy_creation import paired_registration_error
 
     task_display_id = str(_current_task_display_id_var.get() or "").strip()
     if not strategy_id or not current_task_is_creation_task(task_display_id):
@@ -191,6 +193,12 @@ def _candidate_trade_gate(strategy_id: str, *, started_at: float, untestable_rea
             conn.execute(
                 "UPDATE agent_tasks SET strategy_id = NULL WHERE display_id = ? AND strategy_id = ?",
                 (task_display_id, strategy_id),
+            )
+        if restriction := paired_registration_error(task_display_id):
+            return (
+                f"Error: candidate {strategy_id} was archived at intake as {untestable_reason}. "
+                f"{restriction} Correct an implementation error using the declared idea, or report why "
+                "the assigned market could not be tested."
             )
         fix = (
             "move it to a market whose data is current (list_local_datasets lists them)"
@@ -211,11 +219,16 @@ def _candidate_trade_gate(strategy_id: str, *, started_at: float, untestable_rea
     if check.status == "ok":
         note = (
             f" Trade check: {check.trades} trades on {check.symbol} {check.timeframe} over the "
-            f"quick-screen window (minimum {check.min_trades})."
+            f"registration preview (minimum {check.min_trades})."
         )
         if check.screen:
             note += f" Quick-screen preview on that window: {check.screen}."
         if check.screen_failures:
+            if restriction := paired_registration_error(task_display_id):
+                return (
+                    note + " It would most likely FAIL the quick screen: " + "; ".join(check.screen_failures)
+                    + f". {restriction} Keep this result and report which test failed. Do not register another variant."
+                )
             note += (
                 " It would most likely FAIL the quick screen: " + "; ".join(check.screen_failures)
                 + ". Revise the idea (another market, side, timeframe or slower settings) and register "
@@ -257,6 +270,7 @@ def _persist_agent_backtest(
     params: dict,
     result: dict,
     fitness: float,
+    generation_preview: bool = False,
 ) -> tuple[bool, str | None]:
     strategy_row, _strategy_metrics = _load_strategy_context(strategy_id)
     if not strategy_row:
@@ -285,6 +299,8 @@ def _persist_agent_backtest(
         "source": "agent_tool",
         "tool": "run_backtest",
     }
+    if generation_preview:
+        config_payload["what_if"] = True
 
     from forven.api_core import _persist_backtest_result_row, _write_backtest_result_artifacts
     _persist_backtest_result_row(
@@ -435,9 +451,14 @@ def _sandbox_runtime_type_for(strategy_type: str) -> str:
         "a pre-built param family or a custom class registered under "
         "forven/strategies/custom/. A family with no registered class is rejected as "
         "an orphan (it would silently produce zero signals) — register the class "
-        "first, or compose from known param families. Without bars or dates it tests the quick "
-        "screen's own window. Returns metrics (Sharpe, win rate, profit factor, max drawdown, "
-        "fitness score) and a quick-screen preview listing the checks it would fail."
+        "first, or compose from known param families. Assigned researchers call create_hypothesis "
+        "before this tool. Generation previews end before confirmation. Returns metrics "
+        "(Sharpe, win rate, profit factor, max drawdown, "
+        "fitness score) and a quick-screen preview listing the checks it would fail. "
+        "For a new rule without a registered class, use strategy_type=rule_engine with params.spec. "
+        "A spec has indicators [{id, kind, params}], entry_long and exit_long (or short) groups "
+        "with logic='and' or 'or' and conditions [{left, op, right}]. Operands are price, volume, "
+        "indicator names or numbers. Use operators such as >, <, crosses_above or crosses_below."
     ),
     input_schema={
         "type": "object",
@@ -453,7 +474,19 @@ def _sandbox_runtime_type_for(strategy_type: str) -> str:
                 ),
             },
             "params": {"type": "object", "description": "Strategy parameters dict — any params your strategy needs"},
-            "bars": {"type": "integer", "description": "Number of bars to backtest against. Omit it (and the dates) to test the quick screen's own window."},
+            "compare_entry_filter": {
+                "type": "boolean",
+                "description": (
+                    "For an internal two-market research assignment only. For an assigned discovery "
+                    "challenge, use rule_engine on 4h with params={\"assigned_probe\":true} to replay "
+                    "the assigned signal exactly. For a new filter, supply only params.spec. "
+                    "The control removes the last condition of each active AND entry group "
+                    "for the control. Test both versions at regular and doubled costs on the assigned "
+                    "dates and markets. Omit bars, dates and as_of. Only the assigned primary market "
+                    "can be registered, regardless of the result."
+                ),
+            },
+            "bars": {"type": "integer", "description": "Number of bars to test. Defaults to the quick screen duration. Strategy creation excludes the independent confirmation period."},
             "start_date": {"type": "string", "description": "Optional inclusive UTC window start."},
             "end_date": {"type": "string", "description": "Optional inclusive UTC window end."},
             "as_of": {"type": "string", "description": "Optional point-in-time data cutoff."},
@@ -465,6 +498,7 @@ def _tool_run_backtest(params: dict) -> str:
     """Run a strategy backtest."""
     try:
         from forven.strategies.backtest import backtest_strategy
+        from forven.strategies.candidate_checks import candidate_window, creation_preview_time
         from forven.strategies.fitness import score_strategy
 
         if not isinstance(params, dict):
@@ -490,31 +524,91 @@ def _tool_run_backtest(params: dict) -> str:
         if not sid:
             sid = _current_agent_id_var.get() or "agent-backtest"
 
-        timeframe = str(params.get("timeframe") or "1h")
+        timeframe = str(params.get("timeframe") or "1h").strip() or "1h"
         bars = params.get("bars")
-        if not bars and not params.get("start_date") and not params.get("end_date"):
+        options = {"bars": bars, "start_date": params.get("start_date"), "end_date": params.get("end_date")}
+        created = creation_preview_time()
+        if created:
+            try:
+                require_declared_idea(_current_task_display_id_var.get())
+            except ValueError as exc:
+                return f"Backtest error: {exc}"
+        as_of = params.get("as_of")
+        if strategy_type == "rule_engine" and "assigned_probe" in backtest_params and not params.get("compare_entry_filter"):
+            return "Backtest error: an assigned probe requires compare_entry_filter=true."
+        if params.get("compare_entry_filter"):
+            from forven.agents.context import _current_tools_context_var
+            from forven.strategies.candidate_checks import compare_entry_filter
+            from forven.strategy_creation import CREATION_AGENT_ID, paired_assignment, record_preview
+
+            assignment = paired_assignment(str(_current_task_display_id_var.get() or "").strip())
+            if (not created or not assignment or assignment[0] != symbol_check.symbol
+                    or _current_agent_id_var.get() != CREATION_AGENT_ID
+                    or _current_tools_context_var.get() != "develop"):
+                return "Backtest error: comparison requires the assigned market in an internal two-market task."
+            target, peer, lead = assignment
+            replay = set(backtest_params) == {"assigned_probe"} and backtest_params["assigned_probe"] is True
+            if replay and not lead["trials"]:
+                return "Backtest error: this task has no assigned discovery challenge."
+            if (strategy_type != "rule_engine" or (not replay and set(backtest_params) != {"spec"}) or as_of is not None
+                    or any(value is not None for value in options.values())):
+                return "Backtest error: supply only a rule_engine spec or the assigned probe and omit dates, bars and as_of."
+            spec = backtest_params.get("spec")
+            study = compare_entry_filter(
+                spec, target=target, peer=peer, timeframe=timeframe, created=created,
+                assigned=lead if replay else None,
+            )
+            if any("normal" in observations for observations in study["markets"].values()):
+                if not record_preview(kind="entry_filter", trials=2, request={
+                    **({"assigned_probe": lead} if replay else {}),
+                    "spec": spec, "target": target, "peer": peer, "timeframe": timeframe,
+                    "start": study["start"], "last_open": study["last_open"],
+                }):
+                    return "Backtest error: cannot verify the original assignment for this comparison."
+            # The worker caps each output line separately. A single long
+            # JSON line lost the second market and the replay parameters.
+            return json.dumps(study, allow_nan=False, indent=1)
+        if created:
+            from forven.dataeng.coverage import canonical_market_symbol
+            from forven.transition_evidence import evidence_timestamp
+
+            asset = canonical_market_symbol(str(asset)) or asset
+            options = candidate_window(asset, timeframe, created_at=created, **options)
+            if as_of is not None:
+                pin, requested = evidence_timestamp(created), evidence_timestamp(as_of)
+                if not pin or not requested:
+                    return "Backtest error: invalid preview timestamp"
+                as_of = min(pin, requested).isoformat()
+            else:
+                as_of = created
+        elif not bars and not params.get("start_date") and not params.get("end_date"):
             # No window asked for: test the quick screen's own window, so the
             # preview below matches what the pipeline will judge.
             from forven.evolution import _bars_for_validation_timeframe
 
-            bars = _bars_for_validation_timeframe(timeframe)
+            options["bars"] = _bars_for_validation_timeframe(timeframe)
         result = backtest_strategy(
             strategy_id=sid,
             asset=asset,
             strategy_type=strategy_type,
             params=backtest_params,
-            bars=bars,
             timeframe=timeframe,
             persist_legacy_run=False,
             regime_gate=False,
             sync_strategy_state=False,
-            start_date=params.get("start_date"),
-            end_date=params.get("end_date"),
-            as_of=params.get("as_of"),
+            as_of=as_of,
+            **options,
         )
 
         if result.get("error"):
             return f"Backtest error: {result['error']}"
+        if created:
+            from forven.strategy_creation import record_backtest_preview
+
+            record_backtest_preview(kind="run_backtest", result=result, request={
+                "asset": asset, "strategy_type": strategy_type, "params": backtest_params,
+                "timeframe": timeframe, "as_of": as_of, **options,
+            })
 
         metrics = result.get("metrics", {})
         fitness = score_strategy(metrics)
@@ -529,11 +623,12 @@ def _tool_run_backtest(params: dict) -> str:
                 params=backtest_params,
                 result=result,
                 fitness=fitness,
+                generation_preview=bool(created),
             )
         except Exception as exc:
             log.warning("Agent backtest persistence failed for %s: %s", sid, exc)
 
-        from forven.strategies.candidate_checks import quick_screen_preview
+        from forven.strategies.candidate_checks import _effective_trades, quick_screen_preview
 
         screen, screen_failures = quick_screen_preview(metrics)
         return json.dumps({
@@ -542,7 +637,10 @@ def _tool_run_backtest(params: dict) -> str:
             "window": f"{result.get('start_date') or '?'} to {result.get('end_date') or '?'}",
             "quick_screen_preview": screen,
             "quick_screen_failures": screen_failures,
-            "total_trades": metrics.get("total_trades", 0),
+            # A split backtest reports its OOS leg at the top level. A
+            # fair-sample registration counts both legs on these same dates.
+            **({"quick_screen_trades": _effective_trades(metrics)} if created and metrics else {}),
+            "total_trades": metrics.get("total_trades", None if created else 0),
             "win_rate": f"{metrics.get('win_rate', 0):.1%}",
             "sharpe": metrics.get("sharpe", 0),
             "profit_factor": metrics.get("profit_factor", 0),
@@ -678,12 +776,13 @@ def _tool_run_code(code: str) -> str:
         output += f"\nExit code: {result['returncode']}"
     return output or "(no output)"
 
-def _agent_registration_error() -> str | None:
+def _agent_registration_error(*, symbol: object = None) -> str | None:
     from forven.strategies.candidate_checks import validate_agent_registration
 
     reason = validate_agent_registration(
         str(_current_agent_id_var.get() or "").strip(),
         str(_current_task_display_id_var.get() or "").strip(),
+        symbol=symbol,
     )
     return f"Error: {reason}" if reason else None
 
@@ -712,7 +811,10 @@ def _resolve_idea_for_registration(raw_hypothesis_id: object) -> tuple[str | Non
             return None, _MISSING_IDEA_ERROR
         return None, None
     try:
-        return str(require_hypothesis(requested)["id"]), None
+        hypothesis_id = str(require_hypothesis(requested)["id"])
+        if error := declared_registration_error(_current_task_display_id_var.get(), hypothesis_id):
+            return None, f"Error: {error}"
+        return hypothesis_id, None
     except ValueError as exc:
         return None, f"Error: {exc}"
 
@@ -752,6 +854,10 @@ def _idea_suffix(hypothesis_id: str | None) -> str:
 )
 def _tool_register_strategy(params: dict) -> str:
     """Validate, save to custom/ directory, and register a new strategy type."""
+    from pathlib import Path
+
+    from forven.strategy_creation import PairedMarketError
+
     started_at = time.monotonic()
     code = params.get("code", "")
     type_name = params.get("type_name", "")
@@ -870,6 +976,13 @@ def _tool_register_strategy(params: dict) -> str:
             f"Strategy type '{type_name}' registered successfully{_idea_suffix(hypothesis_id)}, "
             "but no strategy container id was returned."
         )
+    except PairedMarketError as exc:
+        # Intake restores a refused module. Remove this call's unchanged draft
+        # so automatic intake cannot later register it without its task link.
+        draft = Path(filepath)
+        if draft.is_file() and not draft.is_symlink() and draft.read_text(encoding="utf-8") == final_code:
+            draft.unlink()
+        return f"Error: {exc}"
     except Exception as e:
         return f"File saved but registry reload failed: {e}. The strategy may still work on next restart."
 
@@ -916,15 +1029,32 @@ def _tool_lint_code(code: str) -> str:
 )
 def _tool_optimize_strategy(params: dict) -> str:
     """Run parameter optimization on a strategy."""
+    from forven.strategies.candidate_checks import candidate_window, creation_preview_time
     from forven.strategies.optimizer import optimize_strategy
+
+    options = {}
+    try:
+        if created := creation_preview_time():
+            require_declared_idea(_current_task_display_id_var.get())
+            row, _ = _load_strategy_context(params["strategy_id"])
+            # The optimizer resolves both fields from the strategy if either is absent.
+            market = params.get("asset") if params.get("strategy_type") and params.get("asset") else row.get("symbol")
+            if not market:
+                return "Optimization error: a known market is required for a generation preview"
+            timeframe = str(row.get("timeframe") or "1h")
+            options = candidate_window(market, timeframe, created_at=created)
+            options.update(timeframe=timeframe, as_of=created)
+    except Exception as exc:
+        return f"Optimization error: {exc}"
     result = optimize_strategy(
         strategy_id=params["strategy_id"],
         asset=params.get("asset"),
         strategy_type=params.get("strategy_type"),
+        **options,
     )
     if result.get("error"):
         return f"Optimization error: {result['error']}"
-    return json.dumps({
+    feedback = json.dumps({
         "best_params": result["best_params"],
         "best_fitness": result["best_fitness"],
         "wfa_verdict": result["wfa_verdict"],
@@ -934,6 +1064,18 @@ def _tool_optimize_strategy(params: dict) -> str:
             for r in result.get("top_results", [])
         ],
     }, indent=2)
+    if created:
+        from forven.strategy_creation import record_preview, record_selection_end
+        from forven.transition_evidence import is_nonresult_validation_row
+
+        # Unlike forven_run_optimization, this local grid has no result row.
+        if result.get("ok") is not False and not is_nonresult_validation_row(result.get("best_metrics"), result):
+            record_selection_end(timeframe, options["end_date"])
+            record_preview(kind="optimize_strategy", trials=result.get("n_trials") or 1, request={
+                "strategy_id": params["strategy_id"], "asset": result.get("asset") or market,
+                "strategy_type": result.get("strategy_type") or params.get("strategy_type"), **options,
+            })
+    return feedback
 
 
 # Forven availability cache — avoid repeated health checks that waste time
@@ -1062,6 +1204,44 @@ def _http_error_hint(tool_name: str, status_code: object, params: dict) -> str:
     return ""
 
 
+def _generation_dataset_window(params: dict, options: dict, created_at: str) -> tuple[str, str, dict]:
+    """Match the route's dataset and interval precedence before choosing a reserve."""
+    from forven.api_core import _get_strategy_row_by_id
+    from forven.backtest_dataset_ids import resolve_backtest_dataset
+    from forven.strategies.candidate_checks import candidate_window
+
+    dataset = resolve_backtest_dataset(params["dataset_id"])
+    if dataset.error:
+        raise ValueError(dataset.error)
+    timeframe = str(params.get("timeframe") or "").strip() or dataset.timeframe
+    if not timeframe:
+        strategy = _get_strategy_row_by_id(params["strategy_id"]) or {}
+        timeframe = str(strategy.get("timeframe") or "1h")
+    window = candidate_window(
+        dataset.symbol, timeframe, created_at=created_at, bars=options.get("bars"),
+        start_date=options.get("start_date"), end_date=options.get("end_date"),
+    )
+    return dataset.symbol, timeframe, window
+
+
+def _check_generation_result(result_id: str, created_at: str) -> str:
+    """A result lookup or verdict cannot become an undated preview."""
+    from forven.gauntlet.preview import generation_calendar
+    from forven.strategy_creation import record_selection_end
+
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT symbol, timeframe, end_date, result_type FROM backtest_results "
+            "WHERE result_id=? AND deleted_at IS NULL", (result_id,),
+        ).fetchone()
+    if row and row["result_type"] in ("backtest", "optimization") and row["symbol"]:
+        calendar = generation_calendar(row["symbol"], row["timeframe"], created_at=created_at)
+        if calendar.contains_screen(row["timeframe"], row["end_date"]):
+            record_selection_end(row["timeframe"], row["end_date"])
+            return row["end_date"]
+    raise ValueError("This task can only review results ending before independent confirmation")
+
+
 def _tool_backtesting(tool_name: str, params: dict) -> str:
     """Execute a Forven Backtesting tool. Routes to the backtesting client."""
     from forven.backtesting import get_client
@@ -1077,11 +1257,16 @@ def _tool_backtesting(tool_name: str, params: dict) -> str:
     client = get_client()
 
     try:
+        from forven.strategies.candidate_checks import creation_preview_time
+
+        created = creation_preview_time() if tool_name != "forven_create_strategy" else None
+        if created:
+            require_declared_idea(_current_task_display_id_var.get())
         if tool_name == "forven_create_strategy":
             started_at = time.monotonic()
             strategy_type = params.get("strategy_type") or params.get("type", "backtest")
             strategy_name = params.get("name", "")
-            registration_error = _agent_registration_error()
+            registration_error = _agent_registration_error(symbol=params.get("symbol") or "")
             if registration_error:
                 return json.dumps({"error": registration_error})
             hypothesis_id, idea_error = _resolve_idea_for_registration(params.get("hypothesis_id"))
@@ -1132,13 +1317,30 @@ def _tool_backtesting(tool_name: str, params: dict) -> str:
                 # runner only counts a creation task as successful once linked.
                 cited_skills = params.get("cited_skills")
                 _persist_task_strategy_link(created_id, cited_skills if isinstance(cited_skills, list) else [])
-                trade_note = _candidate_trade_gate(created_id, started_at=started_at)
+                reason = result.get("untestable_reason")
+                if reason and require_declared_idea(_current_task_display_id_var.get()):
+                    trade_note = _candidate_trade_gate(created_id, started_at=started_at, untestable_reason=reason)
+                else:
+                    trade_note = _candidate_trade_gate(created_id, started_at=started_at)
                 if trade_note.startswith("Error:"):
                     return json.dumps({"error": trade_note})
                 if trade_note:
                     result["trade_check"] = trade_note.strip()
         elif tool_name == "forven_run_backtest":
             overrides, run_options = _split_backtest_run_options(params)
+            timeframe = params.get("timeframe")
+            if created:
+                from forven.api_core import get_settings
+                from forven.db import kv_get
+
+                # The remote compatibility route currently discards the requested dates.
+                if kv_get("forven:settings", {}).get("remote_engine_enabled"):
+                    return "Use run_backtest for a dated local preview during strategy creation."
+                _, timeframe, window = _generation_dataset_window(params, run_options, created)
+                run_options.update(window)
+                settings = get_settings()
+                run_options.setdefault("fee_bps", settings.get("backtest_fee_bps", 4.5))
+                run_options.setdefault("slippage_bps", settings.get("backtest_slippage_bps", 2.0))
             result = client.run_backtest(
                 strategy_id=params["strategy_id"],
                 dataset_id=params["dataset_id"],
@@ -1150,22 +1352,38 @@ def _tool_backtesting(tool_name: str, params: dict) -> str:
                 bars=run_options.get("bars"),
                 # No "1h" default: a sent timeframe beats the dataset id's, so an
                 # omitted one must stay None for the route to resolve it.
-                timeframe=params.get("timeframe"),
+                timeframe=timeframe,
                 request_source="agent_tool",
                 origin_agent_id=str(_current_agent_id_var.get() or "").strip() or None,
                 origin_task_id=str(_current_task_display_id_var.get() or "").strip() or None,
             )
-            result = _summarize_backtest_payload(result)
+            if created and isinstance(result, dict) and not result.get("error"):
+                from forven.strategy_creation import record_backtest_preview
+
+                record_backtest_preview(kind=tool_name, result=result, request={
+                    "strategy_id": params["strategy_id"], "dataset_id": params["dataset_id"],
+                    "parameters": overrides, "timeframe": timeframe, **run_options,
+                })
+            result = _summarize_backtest_payload(result, creation=bool(created))
         elif tool_name == "forven_run_optimization":
             parameter_ranges = params.get("parameter_ranges")
             if not isinstance(parameter_ranges, dict):
                 parameter_ranges = {}
+            options = {}
+            if created:
+                from forven.strategy_creation import record_selection_end
+
+                market, timeframe, window = _generation_dataset_window(params, params, created)
+                options = dict(symbol=market, timeframe=timeframe, start=window["start_date"], end=window["end_date"])
+                # The worker can finish after this task. Reserve the dates at submission.
+                record_selection_end(timeframe, window["end_date"])
             result = client.run_optimization(
                 strategy_id=params["strategy_id"],
                 dataset_id=params["dataset_id"],
                 parameter_ranges=parameter_ranges,
                 objective=params.get("objective", "sharpe_ratio"),
                 n_trials=params.get("n_trials", 50),
+                **options,
             )
         elif tool_name == "forven_run_verdict":
             result = client.run_verdict(
@@ -1173,8 +1391,12 @@ def _tool_backtesting(tool_name: str, params: dict) -> str:
                 dataset_id=params["dataset_id"],
                 tests=params.get("tests"),
             )
+            if created:
+                _check_generation_result((result.get("summary") or {}).get("resolved_result_id"), created)
             try:
-                persisted = _persist_agent_verdict(
+                # A selection-only preview cannot replace a saved strategy's
+                # measured verdict, even when its own dates were verified.
+                persisted = not created and _persist_agent_verdict(
                     str(params["strategy_id"]),
                     result if isinstance(result, dict) else {},
                 )
@@ -1187,11 +1409,18 @@ def _tool_backtesting(tool_name: str, params: dict) -> str:
                     exc,
                 )
         elif tool_name == "forven_get_results":
+            if created:
+                from forven.gauntlet.preview import verify_preview_end
+
+                permitted_end = _check_generation_result(params["result_id"], created)
             result = client.get_results(
                 result_id=params["result_id"],
                 include_trades=params.get("include_trades", False),
                 include_equity_curve=params.get("include_equity_curve", False),
             )
+            if created:
+                # Remote result lookup may return a different run with the same ID.
+                verify_preview_end({**result, "end_date": result.get("end") or result.get("end_date")}, permitted_end)
         else:
             return f"Unknown backtesting tool: {tool_name}"
 
@@ -1253,7 +1482,7 @@ def _split_backtest_run_options(params: dict) -> tuple[dict | None, dict]:
     return (overrides or None), options
 
 
-def _summarize_backtest_payload(result: object) -> object:
+def _summarize_backtest_payload(result: object, *, creation: bool = False) -> object:
     """Put a backtest's metrics first and keep only its last few trades.
 
     The full trade list came first and agents read only the first 5,000
@@ -1266,8 +1495,10 @@ def _summarize_backtest_payload(result: object) -> object:
     metrics = result.get("metrics")
     summary: dict = {}
     if isinstance(metrics, dict):
-        from forven.strategies.candidate_checks import quick_screen_preview
+        from forven.strategies.candidate_checks import _effective_trades, quick_screen_preview
 
+        if creation:
+            summary["quick_screen_trades"] = _effective_trades(metrics)
         summary["metrics"] = metrics
         screen, screen_failures = quick_screen_preview(metrics)
         if screen:

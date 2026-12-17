@@ -22,7 +22,8 @@ from forven.strategies.backtest import (
     backtest_strategy,
     walk_forward,
 )
-from forven.strategies.fitness import score_strategy
+from forven.strategies.execution_costs import selection_funding_incomplete
+from forven.strategies.fitness import score_strategy, selection_support
 
 log = logging.getLogger("forven.strategies.optimizer")
 
@@ -149,9 +150,11 @@ def _finite_metric(metrics: dict, *keys: str, default: float = float("-inf")) ->
         return default
     for key in keys:
         raw = metrics.get(key)
+        if isinstance(raw, bool):
+            continue
         try:
             value = float(raw)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
         if math.isfinite(value):
             return value
@@ -423,6 +426,7 @@ def grid_search(
     slippage_bps: float | None = None,
     initial_capital: float | None = None,
     as_of: str | None = None,
+    allow_partial_on_timeout: bool = True,
 ) -> list[dict]:
     """Exhaustive grid search over parameter ranges.
 
@@ -436,7 +440,7 @@ def grid_search(
         timeframe: Candle interval (e.g. '1h', '1d')
 
     Returns:
-        Top N results sorted by fitness, each with params, metrics, fitness.
+        Top N trials by objective, fully priced first. Sharpe support is diagnostic.
     """
     # Generate all parameter/execution combinations. Strategy params are merged
     # over the current persisted params for every trial; execution ranges are
@@ -445,6 +449,7 @@ def grid_search(
     param_space = {name: spec for name, spec in param_space.items() if name not in _EXECUTION_ONLY_PARAM_AXES}
     execution_param_space = execution_param_space if isinstance(execution_param_space, dict) else {}
     base_params = dict(base_params or {})
+    timeframe = str(timeframe or base_params.get("timeframe") or base_params.get("_timeframe") or "1h")
     base_execution_controls = dict(execution_controls or {})
     normalized_objective = _normalize_objective(objective)
 
@@ -524,16 +529,15 @@ def grid_search(
     try:
         from forven.strategies.backtest import load_backtest_candles
         _prefetch_bars = bars if bars else 720
-        _resolved_tf = timeframe or "1h"
         shared_candles = load_backtest_candles(
             asset=asset,
             bars=_prefetch_bars,
-            timeframe=_resolved_tf,
+            timeframe=timeframe,
             start_date=start_date,
             end_date=end_date,
             as_of=as_of,
         )
-        log.info("Grid search pre-loaded %d candles for %s @ %s", len(shared_candles), asset, _resolved_tf)
+        log.info("Grid search pre-loaded %d candles for %s @ %s", len(shared_candles), asset, timeframe)
     except Exception as exc:
         log.warning("Grid search candle pre-load failed for %s: %s — each combo will fetch independently", asset, exc)
 
@@ -568,6 +572,7 @@ def grid_search(
                 end_date=end_date,
                 candles_df=shared_candles,  # noqa: F821 (closure var; `del` below confuses ruff)
                 persist_legacy_run=False,
+                sync_strategy_state=False,
                 regime_gate=regime_gate,
                 fee_bps=fee_bps,
                 slippage_bps=slippage_bps,
@@ -578,15 +583,23 @@ def grid_search(
             if bt.get("error"):
                 return None
             metrics = bt.get("metrics", {})
-            fitness = score_strategy(metrics)
             objective_score = _objective_value(metrics, normalized_objective)
+            if not math.isfinite(objective_score):
+                return None
+            fitness = objective_score if normalized_objective == "fitness" else score_strategy(metrics)
+            if not math.isfinite(fitness):
+                return None
             from forven.gauntlet.deflated_sharpe import per_trade_sharpe
 
+            unpriced = selection_funding_incomplete(metrics)
             return {
+                "_trial_index": i,
+                "funding_incomplete": unpriced,
                 "params": param_overrides,
                 "full_params": params,
                 "execution_controls": execution_overrides,
                 "full_execution_controls": trial_execution_controls,
+                "leverage": trial_leverage,
                 "metrics": metrics,
                 "fitness": fitness,
                 "objective": normalized_objective,
@@ -596,7 +609,7 @@ def grid_search(
                 # cross-trial dispersion the Deflated Sharpe Ratio needs (see
                 # _stamp_trial_sharpe_stats). Computed here because the trade list
                 # is discarded with the backtest payload.
-                "trade_sharpe": per_trade_sharpe(bt.get("trades") or []),
+                "trade_sharpe": None if unpriced else per_trade_sharpe(bt.get("trades") or []),
             }
         except Exception as e:
             log.debug("Grid search combo %d failed: %s", i, e)
@@ -646,9 +659,16 @@ def grid_search(
     del shared_candles
     gc.collect()
 
-    # Sort by the selected optimization objective; fitness is still retained as
-    # a secondary reported score for continuity with older runs.
-    results.sort(key=lambda x: x.get("objective_value", x["fitness"]), reverse=True)
+    # The kernel rounds Sharpe, and exact ties are common on neighboring
+    # parameters. Keep the current parameters on a tie, then use sampling order
+    # so thread completion order never decides which trial gets validated.
+    def _rank(trial: dict) -> tuple[bool, float, bool, int]:
+        unchanged = (
+            trial["full_params"] == base_params and trial["full_execution_controls"] == base_execution_controls
+        )
+        return not trial["funding_incomplete"], trial["objective_value"], unchanged, -trial["_trial_index"]
+
+    results.sort(key=_rank, reverse=True)
 
     log.info(
         "Grid search %s complete: %d/%d valid (%d timed out, %d failed), best objective=%.4f (%.1fs)",
@@ -657,10 +677,14 @@ def grid_search(
         time.monotonic() - grid_start,
     )
 
-    if overall_timeout_message and not results:
+    if overall_timeout_message and (not allow_partial_on_timeout or not results):
+        # On a bounded Gauntlet, execution speed must not choose the winner
+        # by eliminating the trials which happened to finish later.
         raise TimeoutError(overall_timeout_message)
     if overall_timeout_message:
         log.warning("Grid search %s returning partial results after timeout: %s", strategy_id, overall_timeout_message)
+    if timed_out and not allow_partial_on_timeout:
+        raise TimeoutError(f"Grid search timed out on {timed_out} trials")
 
     # Record the ACTUAL number of param combinations evaluated (after feasibility cap /
     # LHS sampling). This is the true selection breadth the Deflated-Sharpe deflation
@@ -668,9 +692,13 @@ def grid_search(
     # it and inflates the DSR.
     for r in results:
         if isinstance(r, dict):
+            r.pop("_trial_index")
             r["trials_evaluated"] = len(combos)
     _stamp_trial_sharpe_stats(results)
 
+    if normalized_objective == "sharpe_ratio":
+        for trial in results[:TOP_N]:
+            trial["selection_support"] = selection_support(trial["metrics"]).name.lower()
     return results[:TOP_N]
 
 
@@ -724,22 +752,21 @@ def optimize_strategy(
     leverage: float | None = None,
     as_of: str | None = None,
     minimum_validation_bars: int | None = None,
+    validation_not_before: str | None = None,
 ) -> dict:
     """Optimize a strategy: grid search + WFA validation on best params.
 
     If asset/strategy_type not provided, looks them up from the DB or registry.
     Returns the best validated parameter set.
     """
-    from forven.api_core import get_settings
+    from forven.api_core import _timeframe_to_minutes, get_settings
+    from forven.strategies.backtest import resolve_leverage
+
     settings = get_settings()
 
     from datetime import datetime, timezone
 
     as_of = as_of or datetime.now(timezone.utc).isoformat()
-
-    if bars is None:
-        duration_days = int(settings["backtest_duration_days"])
-        bars = duration_days * 24 # assume 1h for now
 
     caller_base_params = dict(base_params) if isinstance(base_params, dict) else None
 
@@ -759,6 +786,16 @@ def optimize_strategy(
                 base_params = resolved_base_params
             except Exception:
                 base_params = {}
+
+    # Resolve the same market and sizing context once for split, grid and WFA.
+    timeframe = str(
+        timeframe or base_params.get("timeframe") or base_params.get("_timeframe")
+        or settings.get("backtest_timeframe") or "1h"
+    )
+    if bars is None:
+        duration_days = int(settings.get("backtest_duration_days", 730))
+        bars = max(1, math.ceil(duration_days * 1440 / max(1, _timeframe_to_minutes(timeframe))))
+    grid_leverage = resolve_leverage(base_params, explicit=leverage, settings=settings)
 
     # Respect explicit tool-provided ranges before falling back to registry/defaults.
     resolved_param_space = _normalize_explicit_param_space(param_space)
@@ -831,10 +868,10 @@ def optimize_strategy(
     slippage_bps = float(slippage_bps if slippage_bps is not None else settings.get("backtest_slippage_bps", 2.0))
     initial_capital = float(initial_capital if initial_capital is not None else 10000.0)
 
-    # Keep parameter selection and the final decision evidence disjoint. For a
-    # sufficiently long window, the grid sees the chronological first 70% and WFA
-    # sees only the untouched final 30%. Short windows remain exploratory and
-    # cannot produce a validated optimization.
+    # Reserve confirmation first. The Gauntlet makes *every* parameter decision,
+    # including a possible switch back to the baseline, inside the earlier
+    # selection window. Standalone searches keep a single grid / WFA split.
+    gauntlet = bool(minimum_validation_bars) or validation_not_before is not None
     selection_bars = int(bars)
     selection_start = start_date
     selection_end = end_date
@@ -842,6 +879,8 @@ def optimize_strategy(
     validation_start = start_date
     validation_end = end_date
     holdout_applied = False
+    grid_window = None
+    optimizer_validation_window = None
     if int(bars) >= 840:
         try:
             from forven.strategies.backtest import load_backtest_candles
@@ -854,9 +893,13 @@ def optimize_strategy(
                 end_date=end_date,
                 as_of=as_of,
             )
+            # Dated loads include indicator warmup before the requested start.
+            # It cannot count toward either evidence minimum or shift the split.
+            context_rows = int(split_frame.attrs.get("forven_context_rows", 0))
+            split_frame = split_frame.iloc[context_rows:]
             if len(split_frame) >= 840:
                 holdout_bars = max(420, int(len(split_frame) * 0.30), int(minimum_validation_bars or 0))
-                if minimum_validation_bars and len(split_frame) < holdout_bars + 420:
+                if gauntlet and len(split_frame) < holdout_bars + 420:
                     return {
                         "error": "Insufficient history for independent validation and parameter selection",
                         "reason_code": "insufficient_evidence",
@@ -871,35 +914,59 @@ def optimize_strategy(
                 selection_end = split_frame.index[split_at - 1].isoformat()
                 validation_start = split_frame.index[split_at].isoformat()
                 validation_end = split_frame.index[-1].isoformat()
+                if validation_not_before is not None:
+                    from forven.transition_evidence import evidence_timestamp
+
+                    boundary = evidence_timestamp(validation_not_before)
+                    first = evidence_timestamp(validation_start)
+                    if boundary is None or first is None or first < boundary:
+                        return {
+                            "error": "Independent validation would overlap the screening window or its cutoff is invalid",
+                            "reason_code": "insufficient_evidence",
+                            "validation_not_before": validation_not_before,
+                            "validation_start": validation_start,
+                        }
+                if gauntlet:
+                    grid_bars = int(selection_bars * .70)
+                    grid_window = {
+                        "start": selection_start, "end": split_frame.index[grid_bars - 1].isoformat(),
+                        "bars": grid_bars,
+                    }
+                    optimizer_validation_window = {
+                        "start": split_frame.index[grid_bars].isoformat(), "end": selection_end,
+                        "bars": selection_bars - grid_bars,
+                    }
                 holdout_applied = True
         except Exception as exc:
             log.warning("Optimization holdout split unavailable for %s: %s", strategy_id, exc)
 
-    if minimum_validation_bars and not holdout_applied:
+    if gauntlet and not holdout_applied:
         return {
             "error": "Independent validation history unavailable before parameter selection",
             "reason_code": "insufficient_evidence",
-            "required_bars": int(minimum_validation_bars) + 420,
+            "required_bars": int(minimum_validation_bars or 420) + 420,
         }
 
     # Step 1: Grid search on selection data only.
     try:
         grid_results = grid_search(
-            strategy_id, asset, strategy_type, resolved_param_space, bars=selection_bars,
+            strategy_id, asset, strategy_type, resolved_param_space,
+            bars=grid_window["bars"] if grid_window else selection_bars,
             timeframe=timeframe,
             regime_gate=False,
             objective=normalized_objective,
             max_trials=n_trials,
             start_date=selection_start,
-            end_date=selection_end,
+            end_date=grid_window["end"] if grid_window else selection_end,
             base_params=base_params,
             execution_controls=exec_controls,
             execution_param_space=resolved_execution_param_space,
             fee_bps=fee_bps,
             slippage_bps=slippage_bps,
             initial_capital=initial_capital,
-            leverage=leverage,
+            leverage=grid_leverage,
             as_of=as_of,
+            allow_partial_on_timeout=not gauntlet,
         )
     except TimeoutError as exc:
         detail = str(exc).strip() or "Grid search timed out"
@@ -918,20 +985,21 @@ def optimize_strategy(
         best.get("execution_controls") or {},
     )
 
-    # Step 2: WFA validation on the untouched chronological holdout.
-    wfa_bars = validation_bars if minimum_validation_bars else min(validation_bars, 1440)
+    # Step 2: the grid winner gets exactly one validation attempt. For the
+    # Gauntlet the grid is the training prefix and only the remainder of
+    # selection is OOS. No optimizer leg may score the confirmation window.
+    wfa_bars = selection_bars if gauntlet else min(validation_bars, 1440)
     best_full_params = best.get("full_params") if isinstance(best.get("full_params"), dict) else best["params"]
     best_execution_controls = best.get("full_execution_controls") if isinstance(best.get("full_execution_controls"), dict) else exec_controls
-    # Size the fold count so each in-sample slice clears the worker's warmup+min-eval
-    # floor (split_size * in_sample_pct >= warmup(210)+min_eval(20)). The default 5 folds
-    # over 1440 bars give 288-bar windows → 201-bar IS slices < 230 → EVERY fold is
-    # skipped and the WFA mis-reports a robustness FAIL, which then rejected every
-    # optimization candidate at the acceptance precheck. >= 2 folds required for a valid WFA.
-    _WFA_MIN_WINDOW = 330  # ceil((210 + 20) / 0.7)
+    # Keep the historical fold budget. At the 420-bar minimum there are
+    # 294 training bars and 126 unseen bars for two folds, before purge/gaps.
+    _WFA_MIN_WINDOW = 330
     wfa_folds = max(2, min(5, wfa_bars // _WFA_MIN_WINDOW))
-    from forven.strategies.backtest import resolve_leverage as _resolve_leverage
-
-    wfa_leverage = _resolve_leverage(best_full_params, explicit=leverage)
+    if optimizer_validation_window:
+        optimizer_validation_window["n_splits"] = wfa_folds
+    # A searched leverage axis overrides the submitted starting value. Validate
+    # the winning trial at the leverage it actually used.
+    wfa_leverage = resolve_leverage(best_full_params, explicit=best.get("leverage", leverage), settings=settings)
     try:
         wfa_result = walk_forward(
             strategy_id=f"{strategy_id}-opt-best",
@@ -941,8 +1009,9 @@ def optimize_strategy(
             total_bars=wfa_bars,
             n_splits=wfa_folds,
             timeframe=timeframe,
-            start_date=validation_start,
-            end_date=validation_end,
+            start_date=selection_start if gauntlet else validation_start,
+            end_date=selection_end if gauntlet else validation_end,
+            oos_start=optimizer_validation_window["start"] if optimizer_validation_window else None,
             leverage=wfa_leverage,
             fee_bps=fee_bps,
             slippage_bps=slippage_bps,
@@ -955,21 +1024,30 @@ def optimize_strategy(
         return {"error": detail}
 
     wfa_pass = wfa_result.get("verdict") == "PASS"
-    independently_validated = bool(wfa_pass and holdout_applied and wfa_result.get("dataset_fingerprint"))
+    unpriced = selection_funding_incomplete(best["metrics"]) or selection_funding_incomplete(wfa_result)
+    independently_validated = bool(
+        not unpriced and wfa_pass and holdout_applied and wfa_result.get("dataset_fingerprint")
+    )
+    if independently_validated and optimizer_validation_window:
+        from forven.strategies.optimization_acceptance import wfa_matches_comparison
 
-    # Step 3: Feed the quant-skills learning loop
-    try:
-        from forven.quant_skills_extractor import record_backtest_for_learning
-        record_backtest_for_learning(
-            strategy_id=f"{strategy_id}-optimized",
-            asset=asset,
-            strategy_type=strategy_type,
-            params=best["params"],
-            metrics=best["metrics"],
-            fitness=best["fitness"],
-        )
-    except Exception:
-        pass
+        independently_validated = wfa_matches_comparison(wfa_result, optimizer_validation_window)
+
+    # Partial coverage is diagnostic. Keep the complete trial count for DSR,
+    # but never teach workers that this was a measured win.
+    if not unpriced:
+        try:
+            from forven.quant_skills_extractor import record_backtest_for_learning
+            record_backtest_for_learning(
+                strategy_id=f"{strategy_id}-optimized",
+                asset=asset,
+                strategy_type=strategy_type,
+                params=best["params"],
+                metrics=best["metrics"],
+                fitness=best["fitness"],
+            )
+        except Exception:
+            pass
 
     result = {
         "strategy_id": strategy_id,
@@ -993,7 +1071,9 @@ def optimize_strategy(
         "wfa_verdict": wfa_result.get("verdict", "N/A"),
         "wfa_degradation": wfa_result.get("degradation", None),
         "validated": independently_validated,
-        "validation_status": "validated" if independently_validated else "insufficient_evidence",
+        "validation_status": (
+            "funding_incomplete" if unpriced else "validated" if independently_validated else "insufficient_evidence"
+        ),
         # The genuine selection breadth = combos actually evaluated (for the DSR
         # deflation), falling back to the caller's requested budget.
         "n_trials": int(best.get("trials_evaluated") or 0) or n_trials,
@@ -1007,18 +1087,24 @@ def optimize_strategy(
         "top_results": grid_results[:3],
         "holdout_applied": holdout_applied,
         "minimum_validation_bars": minimum_validation_bars,
+        "validation_not_before": validation_not_before,
+        "grid_window": grid_window,
+        "optimizer_validation_window": optimizer_validation_window,
         "selection_window": {"start": selection_start, "end": selection_end, "bars": selection_bars},
-        "validation_window": {"start": validation_start, "end": validation_end, "bars": wfa_bars},
+        "validation_window": {
+            "start": validation_start, "end": validation_end, "bars": validation_bars if gauntlet else wfa_bars,
+        },
         "validation_dataset_fingerprint": wfa_result.get("dataset_fingerprint"),
         "as_of": as_of,
         "fee_bps": fee_bps,
         "slippage_bps": slippage_bps,
         "initial_capital": initial_capital,
+        "leverage": wfa_leverage,
     }
 
     log.info(
         "Optimization %s: fitness=%.1f, WFA=%s, validated=%s",
-        strategy_id, best["fitness"], wfa_result.get("verdict"), wfa_pass,
+        strategy_id, best["fitness"], wfa_result.get("verdict"), independently_validated,
     )
 
     return result

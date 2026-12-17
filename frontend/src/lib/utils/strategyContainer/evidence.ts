@@ -10,7 +10,7 @@
 
 import { getRobustnessResult, getHoldoutSummary, type HoldoutSummary, type PersistedRobustnessResult } from '$lib/api/backtesting';
 import { explainStrategy, getGauntletStatus, type GauntletStatus, type GauntletTestEntry, type GauntletTestKey } from '$lib/api/lifecycle';
-import { fmtDateUtc, isNum, toNumber } from './format';
+import { alphaUncertainty, fmtDateUtc, isNum, toNumber } from './format';
 import { backtestConfidence } from './confidence';
 
 type Bag = Record<string, unknown>;
@@ -74,6 +74,7 @@ export interface Fold {
 export interface Baseline {
 	alphaPct: number | null;
 	alphaT: number | null;
+	uncertainty: string | null;
 	sharpe: { strategy: number | null; buyHold: number | null; trend: number | null };
 	/** Percent points. */
 	returns: { strategy: number | null; buyHold: number | null; trend: number | null };
@@ -89,6 +90,7 @@ export function readBaseline(value: unknown): Baseline | null {
 	return {
 		alphaPct: toNumber(bag.alpha_pct),
 		alphaT: toNumber(bag.alpha_t),
+		uncertainty: alphaUncertainty(bag.standard_error, bag.alpha_se_pct, bag.hac_lags),
 		sharpe: { strategy: toNumber(sharpe.strategy), buyHold: toNumber(sharpe.buy_hold), trend: toNumber(sharpe.trend) },
 		returns: { strategy: toNumber(returns.strategy), buyHold: toNumber(returns.buy_hold), trend: toNumber(returns.trend) },
 		status: typeof bag.status === 'string' ? bag.status : null,
@@ -402,7 +404,7 @@ export function buildStressRows(evidence: ContainerEvidence, limits: StressLimit
 			key: 'cost_stress',
 			label: 'Cost stress',
 			question: `Does it survive ${toNumber(cost.fee_multiplier) ?? 2}× fees and slippage?`,
-			value: stressedSharpe === null ? '—' : `Sharpe ${numText(stressedSharpe)}${degradation === null ? '' : ` (−${pctText(degradation, 1)})`}`,
+			value: stressedSharpe === null ? '—' : `Sharpe ${numText(stressedSharpe)}${degradation === null ? '' : ` (${degradation > 0 ? '−' : degradation < 0 ? '+' : ''}${pctText(Math.abs(degradation), 1)})`}`,
 			bullet: stressedSharpe === null || minSharpe === null ? null : { min: Math.min(0, stressedSharpe), max: top, value: stressedSharpe, threshold: minSharpe, direction: 'ge' },
 			thresholdText: [minSharpe === null ? null : `stressed Sharpe ≥ ${numText(minSharpe)}`, maxLoss === null ? null : `guide ≤ ${pctText(maxLoss)} lost`].filter(Boolean).join(' · '),
 			verdict,
@@ -494,10 +496,10 @@ export function buildStressRows(evidence: ContainerEvidence, limits: StressLimit
 			question: 'Is the return more than market or trend exposure?',
 			value: baseline && isNum(baseline.alphaPct) ? `alpha ${baseline.alphaPct >= 0 ? '+' : '−'}${Math.abs(baseline.alphaPct).toFixed(1)}%/yr · t ${t === null ? '—' : numText(t)}` : '—',
 			bullet: t === null ? null : { min: -1, max: 4, value: t, threshold: ALPHA_T_BAR, direction: 'ge' },
-			thresholdText: `t ≥ ${ALPHA_T_BAR} for significance`,
+			thresholdText: `t ≥ ${ALPHA_T_BAR} guide for one run`,
 			verdict,
 			tone: toneFor(verdict, weak, false),
-			evidence: heldBaseline && isNum(heldBaseline.alphaT) ? `held-back alpha t ${numText(heldBaseline.alphaT)}` : 'walk-forward days only',
+			evidence: [baseline?.uncertainty, heldBaseline && isNum(heldBaseline.alphaT) ? `held-back alpha t ${numText(heldBaseline.alphaT)}` : 'walk-forward days only'].filter(Boolean).join(' · '),
 			weak,
 			stale: false,
 			resultId: null,

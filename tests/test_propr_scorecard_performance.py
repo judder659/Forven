@@ -158,7 +158,7 @@ def test_failure_has_a_cooldown_then_allows_an_explicit_retry(
 
 @pytest.mark.parametrize("container", [False, True])
 @pytest.mark.parametrize("since", [None, "2026-08-03T00:00:00Z"])
-def test_indexed_forward_lookup_matches_old_sql_for_aliases_and_utc_ties(
+def test_indexed_forward_lookup_matches_ledger_for_aliases_and_utc_ties(
     forven_db: Path, monkeypatch: pytest.MonkeyPatch, container: bool, since: str | None,
 ) -> None:
     monkeypatch.setattr(policy, "strategy_container_coins", lambda _: ["ETH", "BTC"] if container else None)
@@ -183,14 +183,16 @@ def test_indexed_forward_lookup_matches_old_sql_for_aliases_and_utc_ties(
             )
         old = conn.execute(
             "SELECT COALESCE(net_pnl_pct,pnl_pct) AS pnl_pct,closed_at,signal_data FROM trades "
-            "WHERE COALESCE(strategy_id,strategy)=? AND status='CLOSED' AND pnl_pct IS NOT NULL "
+            "WHERE COALESCE(NULLIF(strategy_id,''),strategy)=? AND status='CLOSED' AND pnl_pct IS NOT NULL "
             "AND LOWER(COALESCE(execution_type,'')) LIKE 'paper%'" + policy._PARITY_PNL_FILTER
             + (" AND datetime(closed_at)>=datetime(?)" if since else "") + " ORDER BY datetime(closed_at)",
             ("S1", since) if since else ("S1",),
         ).fetchall()
     result = policy.live_forward_pnls("S1", since)
     assert result == policy._forward_pnls("S1", old)
-    expected = [0.0025, 0.01] if container else [0.002, 0.003, 0.01]
+    # The empty legacy ID, like NULL, falls back to the named strategy. A
+    # different nonempty ID must still win over the legacy name.
+    expected = [0.0065, 0.01] if container else [0.002, 0.003, 0.004, 0.01]
     assert result == pytest.approx(expected if since else [0.001, *expected])
 
 

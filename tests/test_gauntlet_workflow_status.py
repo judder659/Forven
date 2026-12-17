@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from forven.db import create_strategy_container, get_db, kv_set
 from forven.gauntlet.settings import build_settings_snapshot
 from forven.gauntlet.status import get_strategy_gauntlet_status
 from forven.gauntlet.store import create_or_get_workflow, get_workflow_detail, update_step_status
+from tests.gauntlet_artifact_fixtures import bind_adapter_confirmation, passing_payloads
 
 
 def _create_strategy() -> str:
@@ -57,6 +60,7 @@ def test_strategy_gauntlet_status_unifies_workflow_steps_and_robustness_results(
             "gauntlet": {"required_tests": ["walk_forward", "parameter_generator"], "min_robustness_score": 60}
         },
     )
+    bind_adapter_confirmation(strategy_id, workflow["id"])
     detail = get_workflow_detail(workflow["id"])
     jitter_step = next(step for step in detail["steps"] if step["step_key"] == "parameter_jitter")
     update_step_status(jitter_step["id"], "passed", output={"result_id": "PJ-1"}, result_id="PJ-1")
@@ -73,7 +77,7 @@ def test_strategy_gauntlet_status_unifies_workflow_steps_and_robustness_results(
                 "PJ-1",
                 strategy_id,
                 "param_jitter",
-                json.dumps({"verdict": "PASS", "pass_rate": 0.85}),
+                json.dumps({**passing_payloads()["param_jitter"], "pass_rate": 0.85}),
                 json.dumps({"status": "succeeded"}),
             ),
         )
@@ -117,6 +121,7 @@ def test_newer_failed_artifact_overrides_older_passed_workflow_step(forven_db):
         created_by="pytest",
         settings_snapshot={"gauntlet": {"required_tests": ["walk_forward"]}},
     )
+    bind_adapter_confirmation(strategy_id, workflow["id"])
     detail = get_workflow_detail(workflow["id"])
     wf_step = next(step for step in detail["steps"] if step["step_key"] == "walk_forward")
     update_step_status(
@@ -137,15 +142,17 @@ def test_newer_failed_artifact_overrides_older_passed_workflow_step(forven_db):
                 (
                     "WF-OLD",
                     strategy_id,
-                    json.dumps({"verdict": "PASS"}),
+                    json.dumps(passing_payloads()["walk_forward"]),
                     json.dumps({"status": "succeeded"}),
                     "2026-07-04T00:00:00+00:00",
                 ),
                 (
                     "WF-NEW",
                     strategy_id,
-                    json.dumps({"verdict": "FAIL"}),
-                    json.dumps({"status": "succeeded"}),
+                    json.dumps({"verdict": "FAIL", "splits": [{"oos_sharpe": -1., "oos_trades": 8}] * 5}),
+                    json.dumps({"status": "succeeded", "request": {
+                        "start_date": "2025-01-01", "end_date": "2026-01-01",
+                    }}),
                     "2026-07-05T00:00:00+00:00",
                 ),
             ],
@@ -187,7 +194,7 @@ def test_strategy_gauntlet_status_is_strict_json_serializable_with_nonfinite_met
                 "WF-INF",
                 strategy_id,
                 "walk_forward",
-                '{"verdict":"PASS","profit_factor":Infinity}',
+                json.dumps({**passing_payloads()["walk_forward"], "profit_factor": float("inf")}),
                 json.dumps({"status": "succeeded"}),
             ),
         )
@@ -287,6 +294,7 @@ def _rescued_walk_forward_setup(step_output: dict) -> str:
         created_by="pytest",
         settings_snapshot={"gauntlet": {"required_tests": ["walk_forward"]}},
     )
+    bind_adapter_confirmation(strategy_id, workflow["id"])
     detail = get_workflow_detail(workflow["id"])
     wf_step = next(step for step in detail["steps"] if step["step_key"] == "walk_forward")
     update_step_status(wf_step["id"], "passed", output=step_output, result_id="WF-R1")
@@ -301,7 +309,9 @@ def _rescued_walk_forward_setup(step_output: dict) -> str:
             (
                 "WF-R1",
                 strategy_id,
-                json.dumps({"verdict": "FAIL"}),
+                json.dumps({"verdict": "FAIL", "splits": [
+                    {"oos_sharpe": sharpe, "oos_trades": 8} for sharpe in (1., 1., -1., -1., -1.)
+                ]}),
                 json.dumps({"status": "succeeded"}),
             ),
         )
@@ -388,3 +398,39 @@ def test_gauntlet_status_rescales_legacy_fraction_composite(forven_db):
         )
     status = get_strategy_gauntlet_status(strategy_id)
     assert status["composite_robustness_score"] == 64.0
+
+
+@pytest.mark.parametrize("test", list(passing_payloads()))
+@pytest.mark.parametrize("verdict", ["PASS", "FAIL"])
+def test_verdict_and_submitted_plan_are_never_measurements(forven_db: object, test: str, verdict: str) -> None:
+    from forven import policy
+    from forven.gauntlet import tasks
+
+    sid = _create_strategy()
+    key = "parameter_jitter" if test == "param_jitter" else test
+    workflow = create_or_get_workflow(
+        strategy_id=sid, created_by="pytest", settings_snapshot={"gauntlet": {"required_tests": [key]}},
+    )
+    bind_adapter_confirmation(sid, workflow["id"])
+    with get_db() as conn:
+        conn.execute("UPDATE strategies SET stage='gauntlet',status='gauntlet' WHERE id=?", (sid,))
+        conn.execute(
+            """UPDATE gauntlet_steps SET status='passed', result_id='empty' WHERE workflow_id=? AND step_key=?""",
+            (workflow["id"], key),
+        )
+        # Even a full plan in config must never substitute for missing results.
+        conn.execute(
+            """INSERT INTO backtest_results
+                 (result_id,strategy_id,result_type,symbol,timeframe,metrics_json,config_json,created_at)
+               VALUES ('empty',?,?,'BTC/USDT','1h',?,?,'2026-07-04T00:00:00+00:00')""",
+            (sid, test, json.dumps({"verdict": verdict}), json.dumps(passing_payloads()[test])),
+        )
+    policy.save_pipeline_config({"paper_door": {"mode": "strict"}})
+    result = get_strategy_gauntlet_status(sid)
+    chip = result["tests"][key]
+    assert chip["result_id"] == "empty"
+    assert chip["status"] == "blocked_runtime" and chip["verdict"] is None and chip["error"]
+    assert key in result["missing_required"]
+    outcome = tasks.run_paper_promotion_gate(workflow, {})
+    assert outcome["status"] == "blocked_runtime" and outcome["merit"] is False
+    assert outcome["validation_reruns"] == {key: "scheduled"}

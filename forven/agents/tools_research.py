@@ -51,7 +51,7 @@ from forven.hypotheses import (
     record_data_gap,
     update_hypothesis,
 )
-from forven.strategy_creation import OPERATOR_ORIGIN
+from forven.strategy_creation import CREATION_AGENT_ID, OPERATOR_ORIGIN, declare_discovery_idea, discovery_plan
 from forven.strategy_extrapolation import extrapolate_strategy_spec, record_extrapolation_gaps
 
 # What the idea needs from the strategy runtime. A backtest evaluates one
@@ -519,6 +519,16 @@ def _tool_create_hypothesis(params: dict) -> str:
     blocked = _hypothesis_creation_blocker_for_current_task()
     if blocked is not None:
         return json.dumps(blocked)
+    ref = _current_task_display_id_var.get() if _current_agent_id_var.get() == CREATION_AGENT_ID else None
+    try:
+        plan = discovery_plan(ref)
+    except ValueError as exc:
+        return json.dumps({"ok": False, "error": str(exc)})
+    if plan and plan.hypothesis_id:
+        return json.dumps({
+            "ok": False, "hypothesis_id": plan.hypothesis_id,
+            "error": "This assignment already declared one idea. Use this hypothesis_id for registration.",
+        })
 
     # An operator-submitted idea runs in every mode and may repeat an earlier one.
     operator_task = _current_task_origin() == OPERATOR_ORIGIN
@@ -633,7 +643,7 @@ def _tool_create_hypothesis(params: dict) -> str:
             "error": "disproof is required: state the backtest or forward result that would show the idea is wrong.",
         })
     try:
-        hypothesis = create_hypothesis(
+        fields = dict(
             title=params["title"],
             market_thesis=params["market_thesis"],
             mechanism=params["mechanism"],
@@ -654,12 +664,24 @@ def _tool_create_hypothesis(params: dict) -> str:
             derived_from_hypothesis_id=params.get("derived_from_hypothesis_id"),
             feasibility=params.get("feasibility") if isinstance(params.get("feasibility"), dict) else None,
         )
+        if plan:
+            hypothesis = declare_discovery_idea(ref, fields)
+            if not hypothesis:
+                raise ValueError("Cannot verify the original assignment. Review the running task.")
+        else:
+            hypothesis = create_hypothesis(**fields)
     except ValueError as exc:
         return json.dumps({"ok": False, "error": str(exc)})
     if operator_task:
         _attach_operator_source(str(hypothesis["id"]))
     elif outside_source is not None:
         _attach_outside_source(str(hypothesis["id"]), outside_source)
+    if plan:
+        # Worker responses have a per-line cap. Always return the canonical ID
+        # even if a long free-text explanation filled the input budget.
+        return json.dumps({"ok": True, "hypothesis_id": hypothesis["id"], "hypothesis": {
+            "id": hypothesis["id"], "display_id": hypothesis["display_id"],
+        }})
     return json.dumps({"ok": True, "hypothesis": hypothesis})
 
 
@@ -829,6 +851,8 @@ def _tool_attach_hypothesis_artifact(params: dict) -> str:
 )
 def _tool_update_hypothesis_fields(params: dict) -> str:
     try:
+        if _current_agent_id_var.get() == CREATION_AGENT_ID and discovery_plan(_current_task_display_id_var.get()):
+            raise ValueError("Assigned discovery tasks must keep their declared hypothesis unchanged.")
         updated = update_hypothesis(
             str(params["hypothesis_id"]),
             title=params.get("title"),

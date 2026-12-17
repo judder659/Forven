@@ -185,7 +185,7 @@ def create_or_get_workflow(
             current = conn.execute(
                 "SELECT stage, symbol, timeframe, params, owner, stage_changed_at FROM strategies "
                 "WHERE id=? AND stage='quick_screen' AND NOT EXISTS ("
-                "SELECT 1 FROM approvals WHERE target_type='strategy' AND target_id=? AND status='pending_approval')",
+                "SELECT 1 FROM approvals WHERE target_type='strategy' AND target_id=? AND status IN ('pending_approval','pending'))",
                 (clean_strategy_id, clean_strategy_id),
             ).fetchone()
             if not current or dict(current) != expected_candidate:
@@ -219,58 +219,69 @@ def create_or_get_workflow(
         if not strategy:
             raise ValueError(f"strategy {clean_strategy_id!r} not found")
 
-        now = _now()
-        workflow_id = f"gw_{uuid4().hex}"
-        first_step = ordered_steps()[0]
+        return _insert_workflow(
+            conn, strategy_id=clean_strategy_id, created_by=created_by, settings_snapshot=settings_snapshot,
+        )
+
+
+def _insert_workflow(
+    conn: sqlite3.Connection, *, strategy_id: str, created_by: str, settings_snapshot: dict[str, Any],
+) -> dict[str, Any]:
+    """Insert a missing workflow inside the caller's serialized creation or re-entry transaction."""
+    if not conn.in_transaction:
+        raise RuntimeError("Workflow creation requires a writer transaction")
+    now = _now()
+    workflow_id = f"gw_{uuid4().hex}"
+    first_step = ordered_steps()[0]
+    conn.execute(
+        """
+        INSERT INTO gauntlet_workflows (
+            id, strategy_id, definition_version, status, current_step_key,
+            settings_snapshot_json, created_by, created_at, updated_at
+        )
+        VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?)
+        """,
+        (
+            workflow_id,
+            strategy_id,
+            WORKFLOW_DEFINITION_VERSION,
+            first_step.step_key,
+            _json_dumps(settings_snapshot or {}),
+            str(created_by or "system"),
+            now,
+            now,
+        ),
+    )
+    for index, definition in enumerate(ordered_steps()):
         conn.execute(
             """
-            INSERT INTO gauntlet_workflows (
-                id, strategy_id, definition_version, status, current_step_key,
-                settings_snapshot_json, created_by, created_at, updated_at
+            INSERT INTO gauntlet_steps (
+                id, workflow_id, step_key, order_index, status, required,
+                depends_on_json, max_attempts, updated_at
             )
-            VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
+                f"gws_{uuid4().hex}",
                 workflow_id,
-                clean_strategy_id,
-                WORKFLOW_DEFINITION_VERSION,
-                first_step.step_key,
-                _json_dumps(settings_snapshot or {}),
-                str(created_by or "system"),
-                now,
+                definition.step_key,
+                index,
+                "queued" if index == 0 else "pending",
+                1 if definition.required else 0,
+                json.dumps(list(definition.depends_on)),
+                int(definition.max_attempts),
                 now,
             ),
         )
-        for index, definition in enumerate(ordered_steps()):
-            conn.execute(
-                """
-                INSERT INTO gauntlet_steps (
-                    id, workflow_id, step_key, order_index, status, required,
-                    depends_on_json, max_attempts, updated_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    f"gws_{uuid4().hex}",
-                    workflow_id,
-                    definition.step_key,
-                    index,
-                    "queued" if index == 0 else "pending",
-                    1 if definition.required else 0,
-                    json.dumps(list(definition.depends_on)),
-                    int(definition.max_attempts),
-                    now,
-                ),
-            )
-        _insert_event(
-            conn,
-            workflow_id=workflow_id,
-            event_type="workflow_created",
-            message="Gauntlet workflow created",
-            payload={"definition_version": WORKFLOW_DEFINITION_VERSION},
-        )
-        created = conn.execute("SELECT * FROM gauntlet_workflows WHERE id = ?", (workflow_id,)).fetchone()
-        return dict(created)
+    _insert_event(
+        conn,
+        workflow_id=workflow_id,
+        event_type="workflow_created",
+        message="Gauntlet workflow created",
+        payload={"definition_version": WORKFLOW_DEFINITION_VERSION},
+    )
+    created = conn.execute("SELECT * FROM gauntlet_workflows WHERE id = ?", (workflow_id,)).fetchone()
+    return dict(created)
 
 
 def get_latest_workflow_for_strategy(strategy_id: str) -> dict[str, Any] | None:

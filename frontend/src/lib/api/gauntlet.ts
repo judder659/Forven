@@ -32,8 +32,9 @@ export async function resumeGauntletWorkflow(workflowId: string, maxSteps = 1): 
 	});
 }
 
-export async function retryGauntletStep(stepId: string): Promise<Record<string, unknown>> {
-	return fetchApi(`/gauntlet/steps/${encodeURIComponent(stepId)}/retry`, {
+export async function retryGauntletStep(stepId: string, updatedAt?: string): Promise<Record<string, unknown>> {
+	const query = updatedAt ? `?expected_updated_at=${encodeURIComponent(updatedAt)}` : '';
+	return fetchApi(`/gauntlet/steps/${encodeURIComponent(stepId)}/retry${query}`, {
 		method: 'POST',
 	});
 }

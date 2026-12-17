@@ -113,6 +113,8 @@ def test_upgrade_scale_discovery_is_fair_idempotent_and_never_claims_live() -> N
 
 
 def test_proof_appends_paper_only_event_without_rewriting_prior_admission() -> None:
+    from forven.probation import _binding
+
     with get_db() as c:
         claim, inputs = _claim(c)
         row = dict(c.execute("SELECT * FROM strategies WHERE id='S01'").fetchone())
@@ -130,12 +132,54 @@ def test_proof_appends_paper_only_event_without_rewriting_prior_admission() -> N
         assert c.execute("SELECT count(*) FROM strategy_probation").fetchone()[0] == 0
         bound, error = execution_binding(row, read_conn=c)
         assert not error and bound["paper_only"] and bound["result_id"] == "private-confirmation"
+        promoted, error = _binding(row)
+        assert not promoted and error and "paper only" in error
         assert execution_binding({**row, "stage": "live_graduated"}, read_conn=c) == (
             {}, "Live execution settings are unverified; validate the existing live configuration before new entries",
         )
         c.execute("UPDATE strategies SET stage_changed_at='2026-02-20' WHERE id='S01'")
         assert "engine changed" in execution_binding(row, read_conn=c)[1]
         assert not queue.state_by_strategy(c)
+
+
+@pytest.mark.parametrize(("mutation", "expected"), [
+    ("UPDATE backtest_results SET metrics_json='{\"n_trials\":99}' WHERE result_id='search'", "policy_changed"),
+    ("UPDATE backtest_results SET config_json=json_set(config_json,'$.n_trials',99) "
+     "WHERE result_id='search'", "policy_changed"),
+    ("UPDATE backtest_results SET config_json=json_set(config_json,'$.discovery.trials',99) "
+     "WHERE result_id='search'", "policy_changed"),
+    ("UPDATE backtest_results SET config_json=json_set(config_json,'$.discovery.preview_trials',99) "
+     "WHERE result_id='search'", "policy_changed"),
+    ("UPDATE gauntlet_steps SET output_json='{}' WHERE id='matched'", "policy_changed"),
+    ("UPDATE gauntlet_steps SET output_json='{}' WHERE id='other'", "passed"),
+    ("UPDATE gauntlet_steps SET output_json='invalid' WHERE id='matched'", "missing_history"),
+])
+def test_paper_proof_binds_search_counts_and_only_the_confirmed_profile(mutation: str, expected: str) -> None:
+    with get_db() as c:
+        claim, initial = _claim(c)
+        c.execute(
+            """INSERT INTO backtest_results(result_id,strategy_id,result_type,metrics_json,config_json)
+               VALUES('search','S01','optimization','{"n_trials":48}',
+                      '{"n_trials":50,"discovery":{"trials":18,"preview_trials":3}}')""",
+        )
+        for version, workflow, rid in [(1, "matched", initial["result_id"]), (2, "other", "different")]:
+            c.execute(
+                """INSERT INTO gauntlet_workflows(id,strategy_id,definition_version,status,created_at,updated_at)
+                   VALUES (?,'S01',?,'passed','2026-01-01','2026-01-01')""", (workflow, version),
+            )
+            c.execute(
+                """INSERT INTO gauntlet_steps(id,workflow_id,step_key,order_index,status,result_id,output_json,updated_at)
+                   VALUES (?,?,'confirmation_backtest',1,'passed',?,
+                           '{"execution_profile_selection":{"selection":{"n_candidates":17}}}','2026-01-01')""",
+                (workflow, workflow, rid),
+            )
+        inputs, code = queue._inputs(c, claim, divergence_key)
+        assert code is None
+        assert queue._selection_history(c, "S01", initial["result_id"]) == (inputs["selection_digest"], 16)
+        c.execute(mutation)
+        c.commit()
+        assert queue.finish(c, claim, inputs, _reply(inputs), divergence_key, required_paper_tests) == expected
+        assert c.execute("SELECT count(*) FROM strategy_events").fetchone()[0] == (2 if expected == "passed" else 1)
 
 
 @pytest.mark.parametrize(("mutation", "code"), [
@@ -146,6 +190,7 @@ def test_proof_appends_paper_only_event_without_rewriting_prior_admission() -> N
     ("UPDATE backtest_results SET config_json=json_set(config_json,'$.what_if',1)", "missing_history"),
     ("UPDATE backtest_results SET config_json=json_set(config_json,'$.offline_example',1)", "missing_history"),
     ("INSERT INTO backtest_result_trash VALUES('confirmed-S01','today')", "missing_history"),
+    ("DROP TABLE gauntlet_steps", "missing_history"),
     ("INSERT OR REPLACE INTO kv(key,value) VALUES('forven:pipeline_thresholds','{\"preset\":\"strict\"}')", "policy_changed"),
     ("INSERT INTO strategy_probation(strategy_id,state,size_pct) VALUES('S01','active',10)", "operator_review"),
     ("INSERT INTO approvals(approval_type,target_id,created_at,updated_at) VALUES('promotion','S01','now','now')",

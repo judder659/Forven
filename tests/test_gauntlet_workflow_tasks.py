@@ -4,8 +4,9 @@ from forven.db import get_db, kv_set
 from forven.gauntlet.engine import resume_workflow
 from forven.gauntlet.settings import build_settings_snapshot
 from forven.gauntlet.status import get_strategy_gauntlet_status
-from forven.gauntlet.store import create_or_get_workflow, get_workflow_detail, update_step_status
+from forven.gauntlet.store import create_or_get_workflow, get_workflow_detail
 from forven.strategy_lifecycle import LifecycleCreateBody, create_lifecycle_strategy
+from tests.gauntlet_artifact_fixtures import bind_adapter_confirmation
 
 
 def test_lifecycle_strategy_creation_starts_quick_screen_workflow(forven_db):
@@ -143,6 +144,8 @@ def test_quick_screen_pass_advances_to_gate(forven_db, monkeypatch):
             "metrics": {
                 # Above the quick-screen trade floor (20), matching the 40-trade row.
                 "total_trades": 40,
+                "start_date": body.start,
+                "end_date": body.end,
                 "total_return_pct": 8.0,
                 "max_drawdown_pct": 0.05,
                 "sharpe_ratio": 1.2,
@@ -365,16 +368,13 @@ def test_quick_screen_gate_rescues_strategy_on_best_timeframe(forven_db):
 
 
 def test_apply_optimized_defaults_updates_strategy_params_and_records_artifact(forven_db, monkeypatch):
+    from tests.test_gauntlet_research_calendar import seed_selection_history
+
     strategy_id = _created_strategy_for_workflow()
     workflow = create_or_get_workflow(strategy_id=strategy_id, created_by="pytest", settings_snapshot=build_settings_snapshot())
     detail = get_workflow_detail(workflow["id"])
-    opt_step = next(step for step in detail["steps"] if step["step_key"] == "validation_optimization")
     apply_step = next(step for step in detail["steps"] if step["step_key"] == "apply_optimized_defaults")
-    update_step_status(
-        opt_step["id"],
-        "passed",
-        output={"result_id": "OPT-1", "timeframe": "4h", "best_params": {"rsi_period": 21, "rsi_entry": 35}},
-    )
+    seed_selection_history(workflow, monkeypatch)
 
     # Apply is now gated by the optimization-acceptance chokepoint (the gate's
     # accept/reject logic is covered by test_optimization_acceptance.py). Force a
@@ -412,10 +412,13 @@ def test_apply_optimized_defaults_updates_strategy_params_and_records_artifact(f
 
 
 def test_confirmation_backtest_uses_applied_defaults(forven_db, monkeypatch):
+    from tests.test_gauntlet_research_calendar import seed_selection_history
+
     strategy_id = _created_strategy_for_workflow()
     workflow = create_or_get_workflow(strategy_id=strategy_id, created_by="pytest", settings_snapshot=build_settings_snapshot())
     detail = get_workflow_detail(workflow["id"])
     confirm_step = next(step for step in detail["steps"] if step["step_key"] == "confirmation_backtest")
+    seed_selection_history(workflow, monkeypatch)
     with get_db() as conn:
         conn.execute("UPDATE strategies SET params = ? WHERE id = ?", ('{"rsi_period": 21}', strategy_id))
 
@@ -423,7 +426,10 @@ def test_confirmation_backtest_uses_applied_defaults(forven_db, monkeypatch):
 
     def _fake_submit(body, skip_auto_trash=True):
         seen_params.update(body.params or {})
-        return {"result_id": "B-confirm", "metrics": {"total_trades": 20, "sharpe_ratio": 1.3}}
+        return {"result_id": "B-confirm", "metrics": {
+            "total_trades": 20, "sharpe_ratio": 1.3, "scored_window": "whole",
+            "start_date": body.start, "end_date": body.end,
+        }}
 
     monkeypatch.setattr("forven.gauntlet.tasks._submit_backtest", _fake_submit)
 
@@ -441,16 +447,7 @@ def test_regime_split_adapter_rejects_vacuous_pass_payload(forven_db, monkeypatc
     workflow = create_or_get_workflow(strategy_id=strategy_id, created_by="pytest", settings_snapshot=build_settings_snapshot())
     detail = get_workflow_detail(workflow["id"])
     regime_step = next(step for step in detail["steps"] if step["step_key"] == "regime_split")
-    with get_db() as conn:
-        conn.execute(
-            """
-            INSERT INTO backtest_results (
-                result_id, strategy_id, result_type, symbol, timeframe, metrics_json, config_json, created_at
-            )
-            VALUES ('B-confirm', ?, 'backtest', 'BTC/USDT', '1h', '{"total_trades": 25}', '{}', '2026-04-23T00:00:00+00:00')
-            """,
-            (strategy_id,),
-        )
+    bind_adapter_confirmation(strategy_id, workflow["id"])
 
     monkeypatch.setattr(
         "forven.gauntlet.tasks._run_regime_split",
@@ -484,16 +481,7 @@ def test_non_required_test_failure_does_not_fail_the_gate(forven_db, monkeypatch
     )
     detail = get_workflow_detail(workflow["id"])
     regime_step = next(step for step in detail["steps"] if step["step_key"] == "regime_split")
-    with get_db() as conn:
-        conn.execute(
-            """
-            INSERT INTO backtest_results (
-                result_id, strategy_id, result_type, symbol, timeframe, metrics_json, config_json, created_at
-            )
-            VALUES ('B-confirm', ?, 'backtest', 'BTC/USDT', '1h', '{"total_trades": 25}', '{}', '2026-04-23T00:00:00+00:00')
-            """,
-            (strategy_id,),
-        )
+    bind_adapter_confirmation(strategy_id, workflow["id"])
 
     # A genuine multi-regime result with a FAIL verdict (the strategy lost in some regimes).
     monkeypatch.setattr(
@@ -512,7 +500,7 @@ def test_non_required_test_failure_does_not_fail_the_gate(forven_db, monkeypatch
 
 
 def test_paper_promotion_gate_uses_unified_status_and_transition(forven_db, monkeypatch):
-    from tests.gauntlet_artifact_fixtures import insert_gauntlet_artifacts
+    from tests.gauntlet_artifact_fixtures import bind_validation_steps, insert_gauntlet_artifacts
 
     strategy_id = _created_strategy_for_workflow()
     workflow = create_or_get_workflow(
@@ -526,11 +514,10 @@ def test_paper_promotion_gate_uses_unified_status_and_transition(forven_db, monk
         },
     )
     detail = get_workflow_detail(workflow["id"])
-    for key in ("walk_forward", "monte_carlo", "parameter_jitter", "cost_stress", "regime_split"):
-        step = next(item for item in detail["steps"] if item["step_key"] == key)
-        update_step_status(step["id"], "passed", output={"verdict": "PASS", "result_id": f"{key}-1"})
+    bind_adapter_confirmation(strategy_id, workflow["id"])
     with get_db() as conn:
-        insert_gauntlet_artifacts(conn, strategy_id)
+        insert_gauntlet_artifacts(conn, strategy_id, created_at="2026-04-23T01:00:00+00:00")
+        bind_validation_steps(conn, workflow["id"])
         conn.execute(
             "UPDATE strategies SET stage = 'gauntlet', status = 'gauntlet', metrics = ? WHERE id = ?",
             ('{"composite_robustness_score": 80}', strategy_id),

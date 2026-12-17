@@ -750,6 +750,11 @@ def register_imported_strategy_file(
         existing_id = str(existing_strategy.get("id") or "").strip() or "<unknown>"
         raise ValueError(f"strategy is already registered as {existing_id}")
     asset = str(meta.get("asset") or "BTC").strip() or "BTC"
+    if source == "agent_register" and _origin_task_id:
+        from forven.strategy_creation import PairedMarketError, paired_registration_error
+
+        if error := paired_registration_error(_origin_task_id, asset):
+            raise PairedMarketError(error)
     certified = bool(meta.get("certified"))
     cert_error = meta.get("cert_error")
     lookahead_blocked = bool(meta.get("lookahead_blocked"))
@@ -851,6 +856,15 @@ def register_imported_strategy_file(
                 (container_type, runtime_type, strategy_id),
             )
         if _origin_task_id:
+            if source == "agent_register":
+                from forven.db import kv_read_scope
+                from forven.strategy_creation import declared_registration_error
+
+                # The container insert holds the writer lock. Concurrent calls
+                # must not both register a variant for the same declaration.
+                with kv_read_scope(connection=conn):
+                    if error := declared_registration_error(_origin_task_id, _hypothesis_id):
+                        raise PairedMarketError(error)
             # Persist both directions of task provenance in the same commit.
             # A crash or tool-reporting error after intake must not leave a real
             # candidate mislabeled as "no registered strategy" by its worker.

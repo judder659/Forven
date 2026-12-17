@@ -5,9 +5,9 @@ Left to choose, the creation agents built nearly every strategy on BTC (289 of
 symbols that are not markets at all ("CRYPTO", "PERP"). Each autonomous
 creation task is now assigned one coin from the liquid universe: the liquid
 majors in ``CANDIDATE_BASES`` that this install stores with at least
-``MIN_HISTORY_DAYS`` of current 1h or 4h history, least-used first by the
-agent strategies of the last ``BALANCE_DAYS`` days. An install with none of
-them stored assigns nothing and the agent chooses as before.
+``MIN_HISTORY_DAYS`` of current 1h or 4h history, least-used first by agent
+registrations and outstanding or fruitless assignments over ``BALANCE_DAYS``
+days. An install with none stored leaves the choice to the agent.
 
 ``non_market_reason`` names symbols that are not a tradable market, which
 intake archives as untestable and the create tools refuse.
@@ -108,15 +108,36 @@ def liquid_universe(datasets: Iterable[Mapping[str, Any]] | None = None) -> list
 
 
 def recent_agent_counts(days: int = BALANCE_DAYS) -> dict[str, int]:
-    """Agent-registered strategies per base coin over the last ``days`` days."""
+    """Count registrations and give each internal task without one a single turn.
+
+    Otherwise a string of abstentions sends every free slot back to the same
+    first market. A registered strategy already counts, including its variants.
+    """
     since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
     get_db = importlib.import_module("forven.db").get_db
+    creation = importlib.import_module("forven.strategy_creation")
     counts: dict[str, int] = {}
     with get_db() as conn:
         rows = conn.execute(
-            "SELECT symbol, COUNT(*) AS n FROM strategies WHERE origin_task_id IS NOT NULL "
-            "AND TRIM(origin_task_id) <> '' AND created_at >= ? GROUP BY symbol",
-            (since,),
+            """WITH registered AS (
+                   SELECT symbol, TRIM(origin_task_id) AS ref FROM strategies
+                   WHERE TRIM(origin_task_id) <> '' AND datetime(created_at) >= datetime(:since)
+               ), turns AS (
+                   SELECT symbol FROM registered
+                   UNION ALL
+                   SELECT json_extract(input_data, '$.target_symbol') FROM agent_tasks
+                   WHERE type=:type AND agent_id=:agent AND source='system'
+                     AND datetime(created_at) >= datetime(:since)
+                     AND COALESCE(display_id, '') NOT IN (SELECT ref FROM registered)
+                     AND CAST(id AS TEXT) NOT IN (SELECT ref FROM registered)
+                     AND CASE WHEN json_valid(input_data) THEN
+                         json_extract(input_data, '$.origin_mode')=:origin
+                         AND COALESCE(json_extract(input_data, '$.outside_idea'), 0)=0
+                         AND json_type(input_data, '$.target_symbol')='text' END
+               )
+               SELECT symbol, COUNT(*) AS n FROM turns GROUP BY symbol""",
+            {"since": since, "type": creation.CREATION_TASK_TYPE, "agent": creation.CREATION_AGENT_ID,
+             "origin": creation.AUTONOMOUS_ORIGIN},
         ).fetchall()
     for row in rows:
         base = _base(row["symbol"])
@@ -149,8 +170,17 @@ def pick_creation_markets(count: int, *, universe: list[str] | None = None) -> l
     return picks
 
 
-def market_assignment_text(market: str, universe: list[str]) -> str:
+def market_assignment_text(
+    market: str, universe: list[str], *, comparison: str | None = None, assigned_only: bool = False,
+) -> str:
     """Task-description paragraph assigning ``market`` to a creation task."""
+    if comparison or assigned_only:
+        peer = f"Treat {comparison} as a comparison only. " if comparison else ""
+        return (
+            f"Market: build this strategy on {market} (set its asset to {market}). "
+            f"{peer}Register only the predeclared implementation on {market}. "
+            "If the primary result is weak or unavailable, report it and keep the original assignment."
+        )
     others = ", ".join(m for m in universe if m != market)
     return (
         f"Market: build this strategy on {market} (set its asset to {market}). Markets are "

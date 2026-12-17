@@ -20,7 +20,8 @@ The contract:
   refuses it), the promotion gate blocks with the counter-exempt
   ``stale_engine_artifacts`` reason code, and the gauntlet sweep
   (engine.requeue_stale_engine_artifacts) automatically re-queues the strategy
-  for re-validation — including reviving strategies the old engine archived;
+  for re-validation. The switch to separated v14 windows holds overlapping
+  research for review and leaves earlier archives in place;
 * artifacts WITHOUT a stamp (written before this module shipped) are
   grandfathered as current — the operator's last manual re-baseline is the
   baseline for pre-provenance history. Staleness only ever fires on an explicit
@@ -46,7 +47,7 @@ import json
 # data-substrate rebuild that invalidates comparisons against prior verdicts
 # (verdicts are only evidence relative to the data they were scored on) — and
 # add a matching ENGINE_VERSION_LOG entry (test-enforced).
-BACKTEST_ENGINE_VERSION = 13
+BACKTEST_ENGINE_VERSION = 14
 
 # Append-only changelog: one entry per version, newest last. The unit test
 # asserts the newest entry matches BACKTEST_ENGINE_VERSION so a bump can never
@@ -191,6 +192,22 @@ ENGINE_VERSION_LOG += ({
         "Only a continuous minute path can establish target-before-stop ordering. "
         "Split and score requested date windows without counting the pre-window indicator history. "
         "Keep price exits active when Strategy Creator entry feeds are unavailable."
+    ),
+},)
+
+
+ENGINE_VERSION_LOG += ({
+    "version": 14,
+    "date": "2026-12-17",
+    "summary": (
+        "Separate screening, optimizer selection and confirmation periods. "
+        "Score stress and jitter on the pinned baseline window, classify regimes before entry, "
+        "and require measured net trade returns for simulation and deflated Sharpe. "
+        "Combine partial walk-forward days, use calendar-lag Newey-West alpha uncertainty, "
+        "exclude warmup from fold metrics, include the first marked bar in risk ratios, "
+        "measure full-window Sharpe and drawdown on the complete ledger and annualize supported intervals correctly. "
+        "Mark hedges at a shared price and include final-bar exposure, entry costs and accrued funding. "
+        "Integrate observed funding over held intervals using previous cadence without carrying rates across gaps."
     ),
 },)
 

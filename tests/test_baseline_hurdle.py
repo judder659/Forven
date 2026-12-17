@@ -342,3 +342,91 @@ def test_walk_forward_analysis_stamps_the_hurdle_without_changing_the_verdict(fo
     assert result["baseline_hurdle"]["status"] == "fail"
     assert result["baseline_hurdle"]["live_mode"] == "enforce"
     assert result["baseline_hurdle"]["paper_mode"] == "observe"
+
+
+@pytest.mark.parametrize("with_gap", [False, True])
+def test_alpha_error_matches_full_calendar_sandwich(with_gap: bool) -> None:
+    from forven.baseline_hurdle import _ols
+
+    # Independent dense reference. A purge removes calendar days, not time.
+    days = pd.date_range("2023-08-01", periods=130, tz="UTC")
+    if with_gap:
+        days = days.delete(slice(40, 46))
+    n = len(days)
+    rng = np.random.default_rng(81)
+    x = rng.normal(0, 0.01, (n, 2))
+    noise = rng.normal(0, 0.001, n)
+    for i in range(1, n):
+        noise[i] += 0.85 * noise[i - 1]
+    y = 0.0007 + x @ [0.7, -0.25] + noise
+    design = np.column_stack((np.ones(n), x))
+    bread = np.linalg.inv(design.T @ design)
+    coef = bread @ design.T @ y
+    residuals = y - design @ coef
+    scores = design * residuals[:, None]
+    indices = (days - days[0]).days.to_numpy()
+    distance = np.abs(indices[:, None] - indices[None, :])
+    lags = int(4 * (n / 100) ** (2 / 9))
+    weights = np.maximum(1 - distance / (lags + 1), 0)
+    cov = bread @ (scores.T @ weights @ scores) @ bread * n / (n - 3)
+    expected = np.sqrt(cov[0, 0])
+    naive = np.sqrt(bread[0, 0] * residuals.dot(residuals) / (n - 3))
+
+    alpha, t, slopes, se = _ols(y, x, days)
+    assert [alpha, *slopes] == pytest.approx(coef)
+    assert se == pytest.approx(expected)
+    assert t == pytest.approx(alpha / expected)
+    assert se > naive * 1.4
+
+
+def test_intraday_fold_reset_keeps_both_parts_of_a_day() -> None:
+    candles = _daily_candles().resample("6h").ffill()
+    days = candles.index[-401:-1]
+    middle = 202
+    # Finish one fold up 10%, start a new one down 20% on the same UTC day.
+    assert days[middle - 1].date() == days[middle].date()
+    first = [{"timestamp": t, "equity": 100.0, "initial_equity": 100.0} for t in days[:middle]]
+    first[-1]["equity"] = 110.0
+    second = [{"timestamp": t, "equity": 80.0, "initial_equity": 100.0} for t in days[middle:]]
+    block = compute_baseline_hurdle(
+        oos_curves=[first, second], candles=candles, trade_mode="both",
+        fee_bps=4.5, slippage_bps=2.0, timeframe_hours=6.0,
+    )
+    assert block["total_return_pct"]["strategy"] == pytest.approx(-12.0)
+    assert block["standard_error"] == "newey_west"
+    assert block["hac_lags"] == 4
+    assert block["alpha_t"] == pytest.approx(block["alpha_pct"] / block["alpha_se_pct"])
+
+
+def test_partial_day_excludes_later_prices_and_funding() -> None:
+    candles = _daily_candles().resample("6h").ffill()
+    candles["funding_rate"] = 0.0001
+    curve = [
+        {"timestamp": t, "equity": 100.0 + i / 10, "initial_equity": 100.0}
+        for i, t in enumerate(candles.index[-406:-3])
+    ]
+    args = dict(oos_curves=[curve], trade_mode="both", fee_bps=4.5, slippage_bps=2.0, timeframe_hours=6.0)
+    before = compute_baseline_hurdle(candles=candles, **args)
+    assert before["n_days"] >= 100 and "alpha_pct" in before
+    candles.loc[candles.index[-3:], ["close", "funding_rate"]] = [50000.0, 0.99]
+    assert compute_baseline_hurdle(candles=candles, **args) == before
+
+
+@pytest.mark.parametrize("defect", ["overlap", "missing_equity", "missing_price", "unordered"])
+def test_bad_alignment_does_not_turn_into_a_pass(defect: str) -> None:
+    candles = _daily_candles()
+    curves = _oos_curves(candles, _market(candles) + 0.0005)
+    if defect == "overlap":
+        curves[1][0]["timestamp"] = curves[0][-1]["timestamp"]
+    if defect == "missing_equity":
+        del curves[0][2]["equity"]
+    if defect == "missing_price":
+        candles = candles.drop(candles.index[-5])
+    if defect == "unordered":
+        curves[1].reverse()
+
+    block = compute_baseline_hurdle(
+        oos_curves=curves, candles=candles, trade_mode="both",
+        fee_bps=4.5, slippage_bps=2.0, timeframe_hours=24.0,
+    )
+    assert evaluate_baseline_hurdle(block, {})["status"] == "invalid_evidence"

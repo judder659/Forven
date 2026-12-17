@@ -18,6 +18,8 @@ from uuid import uuid4
 
 import psutil
 
+from forven.gauntlet.queries import ACTIVE_STEP_SQL, ACTIVE_WORKFLOW_SQL
+
 log = logging.getLogger(__name__)
 STEP_BUDGET_SECONDS = 1200.0  # below the 30-minute stale lease; worker sublimits remain
 _lock = threading.Lock()
@@ -35,6 +37,7 @@ def validation_attempt(step: dict[str, Any], job_id: str | None = None) -> Itera
     """Carry the exact dispatch through threaded and synchronous validation adapters."""
     token = _attempt.set({
         "step_id": step["id"], "attempt": step["attempt_count"], "background_job_id": job_id,
+        "step_key": step.get("step_key"),
         # Poll heartbeats move started_at for background jobs. Those have a
         # unique job ID; inline runs must also bind their dispatch timestamp.
         "started_at": None if job_id else step.get("started_at"),
@@ -52,13 +55,12 @@ def current_attempt() -> dict[str, Any] | None:
 def attempt_is_current(conn: sqlite3.Connection, claim: dict[str, Any], strategy_id: str) -> bool:
     """Check inside the result's write transaction so cancellation cannot slip in."""
     return conn.execute(
-        """SELECT 1 FROM gauntlet_steps s JOIN gauntlet_workflows w ON w.id=s.workflow_id
-           WHERE s.id=? AND s.status='running' AND s.attempt_count=?
-             AND json_valid(s.output_json) AND json_extract(s.output_json, '$.background_job_id') IS ?
-             AND w.strategy_id=? AND w.status='running'
-             AND (? IS NULL OR s.started_at IS ?)
-             AND NOT EXISTS (SELECT 1 FROM gauntlet_workflows newer
-                             WHERE newer.strategy_id=w.strategy_id AND newer.definition_version>w.definition_version)""",
+        f"""SELECT 1 FROM gauntlet_steps st JOIN gauntlet_workflows w ON w.id=st.workflow_id
+            JOIN strategies s ON s.id=w.strategy_id
+            WHERE st.id=? AND st.status='running' AND st.attempt_count=?
+              AND json_valid(st.output_json) AND json_extract(st.output_json, '$.background_job_id') IS ?
+              AND w.strategy_id=? AND w.status='running'
+              AND (? IS NULL OR st.started_at IS ?) AND {ACTIVE_WORKFLOW_SQL}""",
         (claim.get("step_id"), claim.get("attempt"), claim.get("background_job_id"), strategy_id,
          claim.get("started_at"), claim.get("started_at")),
     ).fetchone() is not None
@@ -179,6 +181,11 @@ def _execute(
             # Setup can fail too. It must release capacity and publish a retryable outcome.
             importlib.import_module("forven.cpu_priority").lower_thread_priority("gauntlet")
             with work_budget(time.monotonic() + STEP_BUDGET_SECONDS), validation_attempt(step, job_id):
+                # An operator can move a strategy while this job waits for a
+                # thread. Recheck before invoking even the first adapter.
+                with importlib.import_module("forven.db").get_db() as conn:
+                    if not attempt_is_current(conn, current_attempt() or {}, workflow["strategy_id"]):
+                        return
                 outcome = adapter(workflow, step)
         except Exception as exc:
             outcome = {
@@ -191,11 +198,12 @@ def _execute(
         # publish an outcome. Cancellation/retry must invalidate late writers.
         with importlib.import_module("forven.db").get_db() as conn:
             conn.execute(
-                """INSERT INTO gauntlet_artifacts
+                f"""INSERT INTO gauntlet_artifacts
                    (workflow_id, step_id, artifact_type, artifact_key, payload_json, created_at)
                    SELECT workflow_id, id, 'background_outcome', ?, ?, datetime('now')
                    FROM gauntlet_steps WHERE id=? AND status='running' AND attempt_count=?
-                   AND json_valid(output_json) AND json_extract(output_json, '$.background_job_id')=?""",
+                   AND json_valid(output_json) AND json_extract(output_json, '$.background_job_id')=?
+                   AND {ACTIVE_STEP_SQL}""",
                 (job_id, importlib.import_module("forven.gauntlet.store")._json_dumps(outcome), step["id"], step["attempt_count"], job_id),
             )
     except Exception:
@@ -258,8 +266,8 @@ def run_or_poll(
         # same claim, and a fast worker always has a durable owner to check.
         with get_db() as conn:
             saved = conn.execute(
-                """UPDATE gauntlet_steps SET output_json=? WHERE id=? AND status='running'
-                   AND attempt_count=? AND started_at IS ? AND output_json IS ?""",
+                f"""UPDATE gauntlet_steps SET output_json=? WHERE id=? AND status='running'
+                   AND attempt_count=? AND started_at IS ? AND output_json IS ? AND {ACTIVE_STEP_SQL}""",
                 (_json_dumps(outcome), step["id"], step["attempt_count"], step.get("started_at"), step.get("output_json")),
             )
             if not saved.rowcount:

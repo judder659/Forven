@@ -159,7 +159,7 @@ def _trade(sid, *, execution_type="paper", kernel=True, status="CLOSED", pnl_usd
             "VALUES (?, ?, ?, 'BTC', 'long', 100, 101, 1, 1, ?, 0.01, ?, ?, ?, ?, ?, '4h')",
             (tid or f"T{n}", sid, sid, pnl_usd, status, execution_type, json.dumps(sd),
              opened.isoformat(),
-             None if status == "OPEN" else (opened + timedelta(seconds=1)).isoformat()),
+             None if status == "OPEN" else min(opened + timedelta(seconds=1), datetime.now(timezone.utc)).isoformat()),
         )
 
 
@@ -177,15 +177,15 @@ def admission_env(forven_db, monkeypatch, liquid_market):
     monkeypatch.setattr(policy, "strategy_container_coins", lambda sid, symbol=None: None)
     monkeypatch.setattr(
         "forven.strategies.execution_contract.execution_binding",
-        lambda row: ({"result_id": "validated", "timeframe": "4h", "trade_mode": "both"}, None)
+        lambda row, **kw: ({"result_id": "validated", "timeframe": "4h", "trade_mode": "both"}, None)
         if state["executable"] else ({}, "settings changed"),
     )
     monkeypatch.setattr("forven.exchange.risk.go_live_refusal", lambda conn, sid, candidate_weight=None: state["refusal"])
-    monkeypatch.setattr(probation, "backtest_returns", lambda sid, cfg: (list(BACKTEST), {}))
+    monkeypatch.setattr(probation, "backtest_returns", lambda sid, cfg, **kw: (list(BACKTEST), {}))
     monkeypatch.setattr(
         probation,
         "robustness_verdicts",
-        lambda sid, test_types=None: {
+        lambda sid, test_types=None, **kwargs: {
             t: {"status": "pass", "verdict": "PASS", "stale": False}
             for t in (test_types or [x[0] for x in rules.ROBUSTNESS_TESTS])
         },
@@ -862,7 +862,7 @@ def test_missing_backtest_trades_blocks_probation_entry_and_ready_list(env, monk
     monkeypatch.setattr("forven.paper_door.holdout_at_paper", lambda cfg=None: False)
     monkeypatch.setattr(probation, "_holdout_missing", lambda sid: True)
     monkeypatch.setattr(policy, "holdout_gate_reason", lambda sid, submit=False, stage="paper": (holdout_calls.append(submit), None)[1])
-    monkeypatch.setattr(probation, "backtest_returns", lambda sid, cfg: ([], {"reason": "no_backtest_trades", "unmeasured": True}))
+    monkeypatch.setattr(probation, "backtest_returns", lambda sid, cfg, **kw: ([], {"reason": "no_backtest_trades", "unmeasured": True}))
 
     report = probation.entry_check("S1", submit_holdout_when_clear=True)
     assert not report["eligible"]
@@ -877,7 +877,7 @@ def test_missing_backtest_trades_blocks_probation_entry_and_ready_list(env, monk
     assert "Backtest trades for limits" in str(exc.value)
 
     # Fewer than MIN_BACKTEST_TRADES also blocks.
-    monkeypatch.setattr(probation, "backtest_returns", lambda sid, cfg: ([0.01] * (rules.MIN_BACKTEST_TRADES - 1), {}))
+    monkeypatch.setattr(probation, "backtest_returns", lambda sid, cfg, **kw: ([0.01] * (rules.MIN_BACKTEST_TRADES - 1), {}))
     thin = probation.entry_check("S1")
     assert not thin["eligible"]
     assert [c["key"] for c in thin["failing"]] == ["backtest_trades"]
@@ -886,7 +886,7 @@ def test_missing_backtest_trades_blocks_probation_entry_and_ready_list(env, monk
 def test_missing_backtest_trades_blocks_graduation_even_with_bypass(env, monkeypatch):
     monkeypatch.setattr("forven.policy.strategy_breadth", lambda sid: {"status": "done", "summary": {"verdict": "general"}})
     _in_probation(env, "S1", trades=10, pnl=2.0)
-    monkeypatch.setattr(probation, "backtest_returns", lambda sid, cfg: ([], {"reason": "no_backtest_trades", "unmeasured": True}))
+    monkeypatch.setattr(probation, "backtest_returns", lambda sid, cfg, **kw: ([], {"reason": "no_backtest_trades", "unmeasured": True}))
 
     rec = probation.get_record("S1")
     report = probation.graduation_check("S1", rec)
@@ -931,7 +931,7 @@ def _missing_trades_setup(monkeypatch):
     monkeypatch.setattr("forven.paper_door.holdout_at_paper", lambda cfg=None: False)
     monkeypatch.setattr(probation, "_holdout_missing", lambda sid: False)
     monkeypatch.setattr(policy, "holdout_gate_reason", lambda sid, submit=False, stage="paper": None)
-    monkeypatch.setattr(probation, "backtest_returns", lambda sid, cfg: ([], {"reason": "no_backtest_trades", "unmeasured": True}))
+    monkeypatch.setattr(probation, "backtest_returns", lambda sid, cfg, **kw: ([], {"reason": "no_backtest_trades", "unmeasured": True}))
 
 
 def test_missing_backtest_trades_are_rebuilt_automatically_then_give_up(env, monkeypatch):
@@ -970,7 +970,7 @@ def test_rebuild_record_clears_once_trades_are_back(env, monkeypatch):
     probation.rebuild_missing_backtests({"S1": probation.entry_check("S1")})
     assert "S1" in kv_get(probation.BACKTEST_REBUILD_KV_KEY)
 
-    monkeypatch.setattr(probation, "backtest_returns", lambda sid, cfg: ([0.01] * 10, {}))
+    monkeypatch.setattr(probation, "backtest_returns", lambda sid, cfg, **kw: ([0.01] * 10, {}))
     probation.rebuild_missing_backtests({"S1": probation.entry_check("S1")})
     assert "S1" not in kv_get(probation.BACKTEST_REBUILD_KV_KEY)
 
@@ -985,7 +985,7 @@ def test_rebuild_stops_when_the_backtest_queue_is_full_and_skips_too_few_trades(
     assert not kv_get(probation.BACKTEST_REBUILD_KV_KEY)  # nothing counted as a try
 
     # A backtest that ran but made too few trades would only do it again.
-    monkeypatch.setattr(probation, "backtest_returns", lambda sid, cfg: ([0.01], {}))
+    monkeypatch.setattr(probation, "backtest_returns", lambda sid, cfg, **kw: ([0.01], {}))
     monkeypatch.setattr(probation, "_submit_backtest_rebuild", lambda sid: pytest.fail("should not rebuild"))
     check = next(c for c in probation.entry_check("S1")["failing"] if c["key"] == "backtest_trades")
     assert check["code"] == "backtest_too_few_trades"
@@ -1095,7 +1095,7 @@ def test_edge_is_judged_on_the_current_params_backtest_not_stale_metrics(env, mo
     with get_db() as conn:
         conn.execute("UPDATE strategies SET params = ? WHERE id = 'S1'", (json.dumps({"entry_window": 24, "exit_window": 8}),))
     _edge_backtest_row("S1", "old-20-10", params={"entry_window": 20, "exit_window": 10}, oos_trades=50, avg_trade=0.00116)
-    _edge_backtest_row("S1", "cur-24-8", params={"entry_window": 24, "exit_window": 8}, oos_trades=30, avg_trade=0.00309)
+    _edge_backtest_row("S1", "validated", params={"entry_window": 24, "exit_window": 8}, oos_trades=30, avg_trade=0.00309)
     # 20% sized trades: equity return 0.31% but the price moves 1.55% a trade.
     trades = [{"entry_price": 100.0, "exit_price": 98.45, "direction": "short"}] * 30
     seen = []
@@ -1106,7 +1106,7 @@ def test_edge_is_judged_on_the_current_params_backtest_not_stale_metrics(env, mo
 
     monkeypatch.setattr("forven.api_core.get_backtest_result", fake_detail)
     edge = next(c for c in probation.entry_check("S1")["checks"] if c["key"] == "edge_covers_costs")
-    assert seen == [("cur-24-8", True, True)]  # the old-params run is never the reference
+    assert seen == [("validated", True, True)]  # the old-params run is never the reference
     assert edge["ok"] is True and "11.9x" in edge["detail"]
 
 
@@ -1115,7 +1115,7 @@ def test_edge_falls_back_to_metrics_when_trades_are_missing(env, monkeypatch):
 
     probation.invalidate_reference_cache()
     _strategy("S1")
-    _edge_backtest_row("S1", "r1", params={}, oos_trades=30, avg_trade=0.0003)
+    _edge_backtest_row("S1", "validated", params={}, oos_trades=30, avg_trade=0.0003)
     monkeypatch.setattr("forven.policy._backtest_pace", lambda metrics: (3.0, 0.0003))
     monkeypatch.setattr("forven.api_core.get_backtest_result", lambda rid, **kwargs: {"trades": []})
     edge = next(c for c in probation.entry_check("S1")["checks"] if c["key"] == "edge_covers_costs")
@@ -1125,23 +1125,41 @@ def test_edge_falls_back_to_metrics_when_trades_are_missing(env, monkeypatch):
 # --- robustness tests before probation ----------------------------------------
 
 
-def _robustness_row(sid, result_type, *, verdict="PASS", params_hash=None, engine_version=None, hours_ago=1):
+def _robustness_row(
+    sid: str, result_type: str, *, verdict: str = "PASS", params_hash: str | None = None,
+    engine_version: int | None = None, hours_ago: int = 1,
+) -> None:
     from forven.engine_provenance import BACKTEST_ENGINE_VERSION
+    from tests.gauntlet_artifact_fixtures import passing_payloads
 
     cfg_blob: dict = {"engine_version": BACKTEST_ENGINE_VERSION if engine_version is None else engine_version}
+    if result_type == "walk_forward":
+        cfg_blob["request"] = {"start_date": "2024-01-01", "end_date": "2024-07-01"}
+    else:
+        cfg_blob["baseline_result_id"] = "validated"
+    metrics = {**passing_payloads()[result_type], "verdict": verdict}
+    if verdict == "NOT_APPLICABLE":
+        metrics = {"verdict": verdict, "not_applicable": True}
     if params_hash is not None:
         cfg_blob["params_hash"] = params_hash
     with get_db() as conn:
+        conn.execute(
+            """INSERT OR IGNORE INTO backtest_results
+               (result_id, strategy_id, result_type, symbol, timeframe, metrics_json, config_json,
+                start_date, end_date, created_at)
+               VALUES ('validated', ?, 'backtest', 'BTC/USDT','4h','{"total_trades":60}','{}',
+                       '2024-01-01','2024-07-01',?)""", (sid, (NOW - timedelta(days=30)).isoformat()),
+        )
         n = conn.execute("SELECT COUNT(*) AS n FROM backtest_results").fetchone()["n"]
         conn.execute(
-            "INSERT INTO backtest_results (result_id, strategy_id, result_type, config_json, metrics_json, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO backtest_results (result_id, strategy_id, result_type, symbol, timeframe, config_json, metrics_json, created_at) "
+            "VALUES (?, ?, ?, 'BTC/USDT', '4h', ?, ?, ?)",
             (
                 f"rob-{n}-{result_type}",
                 sid,
                 result_type,
                 json.dumps(cfg_blob),
-                json.dumps({"verdict": verdict, "status": "succeeded"}),
+                json.dumps(metrics),
                 (NOW - timedelta(hours=hours_ago)).isoformat(),
             ),
         )
@@ -1155,7 +1173,7 @@ def test_probation_requires_core_robustness_tests_and_saves_holdout_shots(forven
     monkeypatch.setattr(policy, "_check_engine_artifact_freshness", lambda sid: (True, "fresh"))
     monkeypatch.setattr(policy, "strategy_container_coins", lambda sid, symbol=None: None)
     monkeypatch.setattr("forven.strategies.execution_contract.execution_binding",
-                        lambda row: ({"result_id": "validated", "timeframe": "4h", "trade_mode": "both"}, None))
+                        lambda row, **kw: ({"result_id": "validated", "timeframe": "4h", "trade_mode": "both"}, None))
     monkeypatch.setattr("forven.exchange.risk.go_live_refusal", lambda conn, sid, candidate_weight=None: None)
     monkeypatch.setattr("forven.paper_door.holdout_at_paper", lambda cfg=None: False)
     monkeypatch.setattr(probation, "_holdout_missing", lambda sid: True)
@@ -1163,7 +1181,7 @@ def test_probation_requires_core_robustness_tests_and_saves_holdout_shots(forven
         policy, "holdout_gate_reason",
         lambda sid, submit=False, stage="paper": (holdout_submits.append(submit), None)[1],
     )
-    monkeypatch.setattr(probation, "backtest_returns", lambda sid, cfg: (list(BACKTEST), {}))
+    monkeypatch.setattr(probation, "backtest_returns", lambda sid, cfg, **kw: (list(BACKTEST), {}))
 
     _strategy("S1")
     for _ in range(5):
@@ -1225,7 +1243,9 @@ def test_robustness_verdicts_ignore_mismatched_params_and_stale_engine(forven_db
     _robustness_row("S1", "param_jitter", verdict="PASS", params_hash=cur_hash, engine_version=1, hours_ago=1)
     _robustness_row("S1", "monte_carlo", verdict="PASS", params_hash=cur_hash, hours_ago=1)
 
-    verdicts = probation.robustness_verdicts("S1", ["cost_stress", "param_jitter", "monte_carlo"])
+    verdicts = probation.robustness_verdicts(
+        "S1", ["cost_stress", "param_jitter", "monte_carlo"], contract={"result_id": "validated"},
+    )
     assert verdicts["cost_stress"]["status"] == "missing"
     assert verdicts["param_jitter"]["status"] == "missing" and verdicts["param_jitter"]["stale"] is True
     assert verdicts["monte_carlo"]["status"] == "pass"
@@ -1334,7 +1354,7 @@ def test_custom_confirmation_and_period_reset(env, monkeypatch):
     _strategy()
     custom = {"probation": {"confirm_trades": 2}}
     monkeypatch.setattr("forven.strategies.execution_contract.execution_binding",
-                        lambda row: ({"result_id": "validated", "timeframe": "4h", "trade_mode": "long_only"}, None))
+                        lambda row, **kw: ({"result_id": "validated", "timeframe": "4h", "trade_mode": "long_only"}, None))
     # With only probation overrides the production DSR default is enabled.
     # Use a measured, variable confirmation series and two distinct paper returns.
     with get_db() as conn:
@@ -1393,7 +1413,7 @@ def ready_to_graduate(env, monkeypatch):
     monkeypatch.setattr("forven.policy.strategy_breadth", lambda sid: {"status": "done", "summary": {"verdict": "general"}})
     monkeypatch.setattr(
         "forven.strategies.execution_contract.execution_binding",
-        lambda row: ({"result_id": "validated", "timeframe": "4h", "trade_mode": "long_only"}, None),
+        lambda row, **kw: ({"result_id": "validated", "timeframe": "4h", "trade_mode": "long_only"}, None),
     )
     _in_probation(env, trades=10)
     with get_db() as conn:
@@ -1710,7 +1730,7 @@ def test_pipeline_records_a_missing_rebuild_as_repairable_evidence(env, monkeypa
     _strategy()
     for _ in range(5):
         _trade("S1")
-    monkeypatch.setattr(probation, "backtest_returns", lambda sid, cfg: ([], {}))
+    monkeypatch.setattr(probation, "backtest_returns", lambda sid, cfg, **kw: ([], {}))
     monkeypatch.setattr(probation, "backtest_rebuild_state", lambda sid: {"state": "failed", "attempts": 2})
     report = explain_strategy("S1")["strategy"]
     assert report["status"] == "waiting_evidence"
@@ -1850,7 +1870,10 @@ def test_simulated_trades_cannot_supply_the_last_confirmation_or_cost_coverage(
     check = probation.entry_check("S1")
     assert not check["eligible"] and check["confirmation"]["matched"] == 4
     assert check["version"] != first["version"]
-    assert probation._paper_cost_coverage("S1", None, "BTC", 0.001)["trades"] == 4
+    from forven.policy import paper_forward_record
+    record = paper_forward_record("S1", probation._strategy_row("S1")["stage_changed_at"])
+    assert record.retirement_edge("S1", 4)["trades"] == 4
+    assert record.retirement_edge("S1", 5) is None
     _trade("S1", execution_type="paper_challenger", tid="T-REAL")
     recovered = probation.entry_check("S1")
     assert recovered["eligible"] and recovered["confirmation"]["matched"] == 5

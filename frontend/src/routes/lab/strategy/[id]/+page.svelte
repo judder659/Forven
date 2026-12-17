@@ -5724,7 +5724,7 @@
 														<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Fitness</div>
 														<div class="mt-1 font-mono text-sm text-sc-ink2">{numOrDash(readMetricOptional(item, 'best_fitness', 'fitness'))}</div>
 													</div>
-													<div class="border-l border-sc-line2 bg-sc-bg/40 px-3 py-2" title="Full window (in-sample + out-of-sample) of the best candidate; approximate — a month-weighted average of the two halves.">
+													<div class="border-l border-sc-line2 bg-sc-bg/40 px-3 py-2" title={readFlag(item, 'sharpe_is_approximation') ? 'Estimated from the Sharpe ratios of the two periods.' : 'Sharpe over the full window of the best candidate.'}>
 														<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Sharpe · IS+OOS</div>
 														<div class={`mt-1 font-mono text-sm ${isSharpeReliable(item) ? 'text-sc-ink2' : 'text-sc-ink3'}`} title={isSharpeReliable(item) ? undefined : 'Low trade count (<20) — Sharpe may be noisy'}>{formatSharpe(item)}</div>
 													</div>
@@ -5986,9 +5986,8 @@
 							<p class="mt-2 text-[11px] leading-relaxed text-sc-ink3">
 								The left columns cover the <span class="text-sc-ink2">full window</span>. The
 								<span class="text-sc-ink2">OOS</span> columns on the right are out-of-sample only.
-								<span class="text-sc-ink2">ⓘ</span>/<span class="text-sc-ink2">~</span> marks an approximation
-								(e.g. Sharpe is a month-weighted average and Max DD is the max of the IS/OOS halves, not recomputed
-								from the combined stream). Hover any header for details.
+								<span class="text-sc-ink2">~</span> marks older estimates from the two periods.
+								New runs measure Sharpe and drawdown over the full equity curve. Hover a header for details.
 							</p>
 							<div class="rounded-md mt-4 overflow-hidden border border-sc-line bg-sc-panel2">
 								<div class="max-h-[620px] overflow-auto">
@@ -6004,8 +6003,8 @@
 												<th class="px-3 py-2 text-left">Window</th>
 												<th class="px-3 py-2 text-left">Params</th>
 												<th class="px-3 py-2 text-right cursor-pointer select-none hover:text-sc-ink2" on:click={() => toggleHistorySort('cagr')} title="Full-window CAGR (annualized over IS + OOS). Short windows are shown with muted styling.">CAGR{historySortIndicator('cagr')}</th>
-												<th class="px-3 py-2 text-right cursor-pointer select-none hover:text-sc-ink2" on:click={() => toggleHistorySort('sharpe')} title="Full-window Sharpe (approximate: month-weighted average of IS and OOS Sharpe, not recomputed from the combined return stream). Low-trade samples are shown with muted styling.">Sharpe ⓘ{historySortIndicator('sharpe')}</th>
-												<th class="px-3 py-2 text-right cursor-pointer select-none hover:text-sc-ink2" on:click={() => toggleHistorySort('max_drawdown')} title="Full-window max drawdown (approximate: max of IS and OOS max drawdowns; a drawdown that straddles the IS/OOS boundary is understated).">Max DD ⓘ{historySortIndicator('max_drawdown')}</th>
+												<th class="px-3 py-2 text-right cursor-pointer select-none hover:text-sc-ink2" on:click={() => toggleHistorySort('sharpe')} title="Annualized Sharpe over the full window. A tilde marks a weighted estimate from the two periods. Muted values have fewer than 20 trades.">Sharpe ⓘ{historySortIndicator('sharpe')}</th>
+												<th class="px-3 py-2 text-right cursor-pointer select-none hover:text-sc-ink2" on:click={() => toggleHistorySort('max_drawdown')} title="Largest peak-to-trough decline. A tilde marks an older estimate that can miss losses across the split.">Max DD ⓘ{historySortIndicator('max_drawdown')}</th>
 												<th class="px-3 py-2 text-right cursor-pointer select-none hover:text-sc-ink2" on:click={() => toggleHistorySort('win_rate')} title="Full-window win rate = combined wins / combined closed trades.">Win%{historySortIndicator('win_rate')}</th>
 												<th class="px-3 py-2 text-right cursor-pointer select-none hover:text-sc-ink2" on:click={() => toggleHistorySort('trades')} title="Total completed trades across IS + OOS.">Trades{historySortIndicator('trades')}</th>
 												<th class="px-3 py-2 text-right cursor-pointer select-none hover:text-sc-ink2" on:click={() => toggleHistorySort('profit_factor')} title="Full-window profit factor = combined gross profit / combined gross loss. ∞ if no losing trades.">PF{historySortIndicator('profit_factor')}</th>
@@ -6096,10 +6095,10 @@
 														{formatCagr(item)}
 													</td>
 													<td class={`px-3 py-2 text-right ${isSharpeReliable(item) ? 'text-sc-ink2' : 'text-sc-ink3'}`}
-														title={isSharpeReliable(item) ? 'Full-window Sharpe (approximate: month-weighted avg of IS and OOS)' : `Low trade count (<20) — Sharpe may be noisy`}>
+														title={!isSharpeReliable(item) ? 'Fewer than 20 trades. Sharpe may be noisy.' : readFlag(item, 'sharpe_is_approximation') ? 'Estimated from the two periods' : 'Sharpe over the full equity curve'}>
 														{formatSharpe(item)}{readFlag(item, 'sharpe_is_approximation') === true ? ' ~' : ''}
 													</td>
-													<td class="px-3 py-2 text-right text-red-400" title={readFlag(item, 'max_drawdown_is_approximation') === true ? 'Full-window max DD (approximate: max of IS and OOS halves)' : 'Maximum peak-to-trough drawdown'}>{pct(readDrawdownPercentMetric(item, 'max_drawdown_pct', 'max_drawdown'))}{readFlag(item, 'max_drawdown_is_approximation') === true ? ' ~' : ''}</td>
+													<td class="px-3 py-2 text-right text-red-400" title={readFlag(item, 'max_drawdown_is_approximation') === true ? 'Larger of the two periods’ drawdowns' : 'Maximum peak-to-trough drawdown'}>{pct(readDrawdownPercentMetric(item, 'max_drawdown_pct', 'max_drawdown'))}{readFlag(item, 'max_drawdown_is_approximation') === true ? ' ~' : ''}</td>
 													<td class="px-3 py-2 text-right text-sc-ink2">{pct(readPercentMetric(item, 'win_rate', 'win_rate_pct'))}</td>
 													<td class="px-3 py-2 text-right text-sc-ink2">{historyTradesCount(item)}</td>
 													<td class="px-3 py-2 text-right text-sc-ink2"

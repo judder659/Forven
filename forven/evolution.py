@@ -6,10 +6,8 @@ Each step assigns work through the Brain (hub-and-spoke), never directly
 to agents. The evolution engine runs on a schedule and manages strategy
 state transitions in the database.
 
-Promotion criteria:
-- backtesting → paper: fitness >= 60, WFA degradation < 30%, PF > 1.5, DD < 15%
-- paper → deployed: 7+ days in paper, fitness >= 70, PF > 1.5
-- deployed → retired: fitness < 40, or max DD > 15%
+Policy and the selected paper door own the effective thresholds. Workflow
+verdicts, approval holds and protected stages take precedence over cleanup.
 """
 
 import asyncio
@@ -17,12 +15,14 @@ import concurrent.futures
 import importlib
 import json
 import logging
+import math
 import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
 
-from forven.brain import assign_task, transition_stage
+from forven.brain import archive_untestable, assign_task, transition_stage
+from forven.candidate_review import REVIEW_COLUMNS, fallback_promotion_token, owns_verdict, review, still_unclaimed
 from forven.db import (
     append_strategy_event,
     block_cross_asset_symbol_rehome,
@@ -31,13 +31,14 @@ from forven.db import (
     get_db,
     get_strategies,
     kv_get,
+    kv_read_scope,
     kv_set,
     log_activity,
     normalize_strategy_symbol_strict,
 )
 from forven.util import normalize_stage
 from forven.policy import (
-    GateRejection, check_promotion_readiness, classify_rejection_reason,
+    GateRejection, PaperForwardRecord, check_promotion_readiness, classify_rejection_reason,
     compute_live_metrics, evaluate_promotion, score_strategy,
 )
 
@@ -145,32 +146,33 @@ def _archive_terminal_quick_screen_gate_failure(
     gate_reason: object,
     *,
     actor: str = "evolution_terminal_archive",
+    cleanup_review: dict | None = None,
 ) -> bool:
-    # M-13 (2026-06-09 audit): actor='system' was silently downgraded by
-    # brain.transition_stage (not in _USER_ACTORS/_SYSTEM_FORCE_ACTORS), which
-    # re-enabled ghost protection and blocked the intended terminal archive 323x
-    # in 7 days. 'evolution_terminal_archive' is a dedicated _SYSTEM_FORCE_ACTORS
-    # member: the archive of a hard "(reject)" verdict actually happens, the
-    # canonical guard still blocks, and skill-outcome closure still records
-    # (deliberately NOT a _USER_ACTOR).
+    """Retire a reviewed candidate only while its state and work are unchanged."""
     reason = _normalize_gate_failure_text(gate_reason)
     if not _is_terminal_quick_screen_gate_failure(reason):
         return False
-    from forven.gauntlet.store import has_active_workflow_for_strategy
-
-    # The testing cycle checks for a running workflow before its validation matrix,
-    # which takes ~40s; a workflow started meanwhile owns the verdict, and archiving
-    # here would cancel it mid-run (S20039, 2026-10-22).
-    if has_active_workflow_for_strategy(strategy_id):
-        log.info("Terminal quick-screen archive of %s deferred to its running workflow", strategy_id)
+    if cleanup_review is None:
+        with get_db() as conn:
+            row = conn.execute(
+                f"SELECT {REVIEW_COLUMNS} FROM strategies s WHERE s.id=? AND s.stage='quick_screen'",
+                (strategy_id,),
+            ).fetchone()
+            if not row:
+                return False
+            cleanup_review = review(row)
+    code, kind = classify_rejection_reason(gate_reason)
+    if code in {"zero_trade", "insufficient_trades", "no_signal", "invalid_strategy_code"}:
+        transition = archive_untestable(
+            strategy_id, code=code, detail=reason, actor=actor, cleanup_review=cleanup_review,
+        )
+    elif kind == "evidence":
         return False
-    transition = transition_stage(
-        strategy_id,
-        "archived",
-        reason=f"Terminal quick-screen gate failure: {reason}",
-        actor=actor,
-        force=True,
-    )
+    else:
+        transition = transition_stage(
+            strategy_id, "archived", reason=f"Terminal quick-screen gate failure: {reason}",
+            actor=actor, evidence={"cleanup_review": cleanup_review},
+        )
     actual_target = normalize_stage(transition.get("to")) or str(transition.get("to") or "").strip().lower()
     return actual_target == "archived"
 
@@ -467,6 +469,15 @@ def _attempt_stage_promotion(
     record_failure_event: bool = True,
 ) -> tuple[bool, str]:
     """Evaluate and apply a stage transition when eligible."""
+    # Even the first gate read can initiate work or record a strike. Verify
+    # ownership before that read and again in the lifecycle writer.
+    with get_db() as conn:
+        conn.execute("BEGIN")
+        token = fallback_promotion_token(conn, strategy_id, from_stage)
+    if token is None:
+        return False, GateRejection(
+            "The candidate changed or is waiting for its review or workflow.", reason_code="workflow_owns_transition",
+        )
     passed, gate_reason = evaluate_promotion(strategy_id, from_stage, to_stage)
     if not passed:
         if record_failure_event:
@@ -477,7 +488,8 @@ def _attempt_stage_promotion(
                 actor="system",
                 reason=f"Gate failure: {gate_reason}",
                 details={"requested_stage": to_stage, "motion": "gate_failure",
-                         "gate_reason_code": classify_rejection_reason(gate_reason)[0]},
+                         "gate_reason_code": classify_rejection_reason(gate_reason)[0],
+                         "gate_evidence_id": getattr(gate_reason, "evidence_id", None)},
             )
         return False, gate_reason
 
@@ -485,7 +497,8 @@ def _attempt_stage_promotion(
         strategy_id,
         to_stage,
         reason=reason,
-        actor="system",
+        actor="evolution",
+        evidence={"expected_stage": from_stage, "fallback_promotion": token},
     )
     normalized_target = normalize_stage(to_stage) or str(to_stage).strip().lower()
     actual_target = normalize_stage(transition.get("to")) or str(transition.get("to") or "").strip().lower()
@@ -1114,7 +1127,7 @@ def _advance_paper_live_readiness(
 
 def _publish_matrix_metrics(
     candidate: dict, *, run_id: str, symbol: str, timeframe: str, metrics: dict, fitness: float,
-) -> dict | None:
+) -> tuple[dict, dict] | None:
     """Only the unchanged, still eligible candidate may receive this run's observations."""
     from forven.backtest_publication import matrix_run_metrics, metrics_for_new_run, strategy_snapshot
     from forven.gauntlet.store import WORKFLOW_TERMINAL_STATUSES, latest_workflow_status
@@ -1157,7 +1170,7 @@ def _publish_matrix_metrics(
         ):
             return None
         if conn.execute(
-            "SELECT 1 FROM approvals WHERE target_type='strategy' AND target_id=? AND status='pending_approval'",
+            "SELECT 1 FROM approvals WHERE target_type='strategy' AND target_id=? AND status IN ('pending_approval','pending')",
             (strategy_id,),
         ).fetchone():
             return None
@@ -1169,7 +1182,12 @@ def _publish_matrix_metrics(
             "UPDATE strategies SET metrics=?, symbol=?, timeframe=?, name=?, updated_at=? WHERE id=?",
             (data, symbol, timeframe, name, datetime.now(timezone.utc).isoformat(), strategy_id),
         )
-    return observed
+        # Carry the exact state we just published into any later archive.
+        # A re-read after the promotion attempt could bind a different run.
+        published = conn.execute(
+            f"SELECT {REVIEW_COLUMNS} FROM strategies s WHERE s.id=?", (strategy_id,),
+        ).fetchone()
+        return observed, review(published)
 
 
 def _load_recent_execution_metrics(
@@ -1451,23 +1469,28 @@ def _is_pending_evidence_gate_reason(reason: str) -> bool:
 
 
 def _merit_attempts(strategy_id: str, threshold: int) -> int:
-    """Count measured failures in this stage tenure, once per UTC date and message."""
+    """Repeatedly observing the same failure, even across days, is one attempt."""
     attempts: set[tuple[str, str]] = set()
     with get_db() as conn:
         events = conn.execute(
-            """SELECT DATE(se.created_at) AS day, se.reason,
+            """SELECT se.reason,
                       CASE WHEN json_valid(se.details_json)
-                           THEN json_extract(se.details_json, '$.gate_reason_code') END AS code
+                           THEN json_extract(se.details_json, '$.gate_reason_code') END AS code,
+                      CASE WHEN json_valid(se.details_json)
+                           THEN json_extract(se.details_json, '$.gate_evidence_id') END AS observation
                FROM strategy_events se JOIN strategies s ON s.id=se.strategy_id
                WHERE se.strategy_id=? AND (se.reason LIKE 'Gate failure:%'
                                             OR se.reason LIKE '%gauntlet blocked: Gate%')
                  AND se.reason NOT LIKE '%canonical backtest%'
-                 AND se.created_at >= COALESCE(s.stage_changed_at, '1970-01-01')""", (strategy_id,),
+                 AND julianday(se.created_at) >= julianday(COALESCE(NULLIF(s.stage_changed_at,''), '1970-01-01'))""",
+            (strategy_id,),
         )
         for event in events:
-            if not event["day"] or _is_pending_evidence_gate_reason(GateRejection(event["reason"], event["code"])):
+            reason = _normalize_gate_failure_text(event["reason"])
+            failure = GateRejection(reason, event["code"])
+            if _is_pending_evidence_gate_reason(failure):
                 continue
-            attempts.add((event["day"], event["reason"][:300]))
+            attempts.add((classify_rejection_reason(failure)[0], str(event["observation"] or reason[:300])))
             if len(attempts) >= threshold:
                 break
     return len(attempts)
@@ -1493,18 +1516,12 @@ def _runtime_unloadable_reason(strategy_type: object, runtime_type: object) -> s
 
 
 def _sweep_unloadable_runtimes(now: datetime) -> int:
-    """Archive active-stage strategies whose runtime cannot load.
-
-    Returns the number of strategies archived. Strategies inside the grace
-    window are logged but left alone.
-    """
+    """Separate a broken runtime from a measured failure. Paper remains operator-owned."""
     archived = 0
     try:
         with get_db() as conn:
             rows = conn.execute(
-                """SELECT id, stage, type, runtime_type, stage_changed_at
-                   FROM strategies
-                   WHERE LOWER(TRIM(stage)) IN ('gauntlet', 'paper')"""
+                f"SELECT {REVIEW_COLUMNS} FROM strategies s WHERE LOWER(TRIM(s.stage)) IN ('gauntlet', 'paper')"
             ).fetchall()
     except Exception as exc:
         log.warning("Runtime hygiene sweep could not list strategies: %s", exc)
@@ -1524,21 +1541,18 @@ def _sweep_unloadable_runtimes(now: datetime) -> int:
         except Exception:
             age_hours = 0.0
 
-        if age_hours < _RUNTIME_UNLOADABLE_MIN_AGE_HOURS:
-            log.warning(
-                "Strategy %s in %s has an unloadable runtime (%s); demoting after %.0fh grace period",
-                row["id"], stage, reason, _RUNTIME_UNLOADABLE_MIN_AGE_HOURS,
-            )
+        if (stage == "paper" or age_hours < _RUNTIME_UNLOADABLE_MIN_AGE_HOURS
+                or reason.startswith("runtime resolution error")):
+            log.warning("The %s strategy %s needs runtime review: %s", stage, row["id"], reason)
             continue
 
         try:
-            transition_stage(
-                row["id"],
-                "archived",
-                reason=f"Pipeline hygiene: runtime unloadable in {stage}: {reason}",
-                actor="pipeline_sweep",
-                force=True,
+            result = archive_untestable(
+                row["id"], code="runtime_unloadable", detail=reason, actor="pipeline_sweep",
+                cleanup_review=review(row),
             )
+            if result.get("to") != "archived" or result.get("reason_code"):
+                continue
             archived += 1
             log_activity(
                 "error",
@@ -1733,7 +1747,7 @@ def _sweep_pipeline_hygiene() -> dict[str, int]:
     try:
         with get_db() as conn:
             rows = conn.execute(
-                """SELECT s.id, s.stage, s.metrics, s.stage_changed_at, s.created_at,
+                f"""SELECT {REVIEW_COLUMNS}, s.created_at,
                           (
                             SELECT json_object('reason', se.reason, 'code',
                                 CASE WHEN json_valid(se.details_json)
@@ -1761,6 +1775,9 @@ def _sweep_pipeline_hygiene() -> dict[str, int]:
                    WHERE LOWER(TRIM(s.stage)) IN ('gauntlet', 'quick_screen')"""
             ).fetchall()
 
+            from forven.pipeline_activity import current_workflows
+
+            workflows = current_workflows(conn, [row["id"] for row in rows], details=True)
         # Promotion-gate config + evaluator for the un-promotable backstop (Rule 6).
         # _evaluate_gauntlet_gate is the pure, read-only gauntlet->paper gate (no
         # slot-contention wrapper, no rejection-record side effects), so evaluating
@@ -1781,18 +1798,18 @@ def _sweep_pipeline_hygiene() -> dict[str, int]:
             queued_ids = set()
         low_quality_sharpe = 0.3 if paper_door.is_strict(pipeline_config) else 0.0
         from forven import quick_screen_rule
-        from forven.gauntlet.store import has_active_workflow_for_strategy
+        from forven.transition_evidence import result_object
 
         fair_sample = not quick_screen_rule.is_strict(pipeline_config.get("quick_screen"))
 
         for row in rows:
             strat_id = row["id"]
             stage = str(row["stage"]).strip().lower()
-            metrics = {}
-            try:
-                metrics = json.loads(row["metrics"]) if row["metrics"] else {}
-            except Exception:
-                pass
+            if owns_verdict(workflows.get(strat_id)):
+                continue
+            metrics = result_object(row["metrics"])
+            if metrics is None:
+                continue  # A bad payload must not poison the sweep or become a zero-trade verdict.
 
             # Compute age in days
             try:
@@ -1806,40 +1823,40 @@ def _sweep_pipeline_hygiene() -> dict[str, int]:
             # The top-level numbers are the out-of-sample slice. Under the fair-sample
             # rule the quick screen judges the whole window, so the sweep reads the same
             # whole-window view instead of overruling the gate on the 30% tail alone.
-            judged = quick_screen_rule.whole_window(metrics) if fair_sample else metrics
-            sharpe = float(judged.get("sharpe_ratio") or judged.get("sharpe") or 0)
-            total_trades = int(judged.get("total_trades") or 0)
-            fitness = metrics.get("fitness")
-            cagr = judged.get("cagr") or judged.get("total_return") or judged.get("total_return_pct")
-            # A re-queued strategy's metrics are not a quick-screen verdict until its
-            # fresh quick screen writes them (dropping the stamp): until then the
-            # quick-screen rules judge its age, not those numbers.
-            judge_metrics = not metrics.get(REQUEUE_STALE_METRICS_KEY)
-
-            reason = None
-
-            if stage == "gauntlet" and strat_id in queued_ids:
-                pass  # waiting for a paper slot (capacity, not merit)
-            elif stage == "gauntlet":
-                # Rule 1: Zero trades + stale → broken strategy
-                if total_trades == 0 and age_days > _GAUNTLET_ZERO_TRADE_DAYS:
-                    reason = f"Zero trades after {age_days:.0f}d in gauntlet (broken strategy)"
-
-                # Rule 2: Negative sharpe with enough trades → proven loser
-                elif sharpe < 0 and total_trades >= 5:
-                    reason = f"Negative sharpe ({sharpe:.3f}) with {total_trades} trades"
-
-                # Rule 3: Stale with no fitness → never completing pipeline
-                elif age_days > _GAUNTLET_STALE_DAYS and fitness is None:
+            if metrics.get(REQUEUE_STALE_METRICS_KEY) or strat_id in queued_ids:
+                continue
+            event = result_object(row["latest_gate_reason"]) or {}
+            latest_gate_reason = GateRejection(event.get("reason") or "", event.get("code"))
+            if latest_gate_reason and _is_pending_evidence_gate_reason(latest_gate_reason):
+                continue
+            try:
+                judged = quick_screen_rule.whole_window(metrics) if fair_sample and stage == "quick_screen" else metrics
+                count = judged.get("total_trades")
+                sample = _to_float(count, default=math.nan)
+                if count is not None and (isinstance(count, bool) or not sample.is_integer() or sample < 0):
+                    continue
+                sharpe = _to_float(judged.get("sharpe_ratio", judged.get("sharpe")), default=math.nan)
+                net = _to_float(judged.get("total_return_pct", judged.get("total_return", judged.get("cagr"))),
+                                default=math.nan)
+            except (ValueError, TypeError, OverflowError):
+                continue
+            if not math.isfinite(sharpe):
+                sharpe = math.nan
+            reason = untestable = None
+            if stage == "gauntlet":
+                if sample == 0 and age_days > _GAUNTLET_ZERO_TRADE_DAYS:
+                    reason = f"No trades after {age_days:.0f}d in gauntlet"
+                    untestable = "no_signal"
+                elif sharpe < 0 and sample >= 5:
+                    reason = f"Negative sharpe ({sharpe:.3f}) with {int(sample)} trades"
+                elif age_days > _GAUNTLET_STALE_DAYS and metrics.get("fitness") is None:
                     reason = f"No fitness after {age_days:.0f}d in gauntlet"
-
-                # Rule 4: Below quality bar + stale
-                elif sharpe < low_quality_sharpe and age_days > _GAUNTLET_LOW_QUALITY_DAYS and total_trades > 0:
+                    untestable = "missing_evidence"
+                elif sharpe < low_quality_sharpe and age_days > _GAUNTLET_LOW_QUALITY_DAYS and sample > 0:
                     reason = f"Low sharpe ({sharpe:.3f}) after {age_days:.0f}d in gauntlet"
-
-                # Rule 5: Insufficient trades + stale
-                elif total_trades < 10 and total_trades > 0 and age_days > _GAUNTLET_LOW_TRADE_DAYS:
-                    reason = f"Only {total_trades} trades after {age_days:.0f}d in gauntlet"
+                elif 0 < sample < 10 and age_days > _GAUNTLET_LOW_TRADE_DAYS:
+                    reason = f"Only {int(sample)} trades after {age_days:.0f}d in gauntlet"
+                    untestable = "no_signal"
 
                 # Rule 6: Persistently un-promotable (the blind-spot backstop). A
                 # strategy that LOOKS alive (positive sharpe, enough trades, fitness
@@ -1853,7 +1870,7 @@ def _sweep_pipeline_hygiene() -> dict[str, int]:
                 # evaluate_promotion wrapper, which we deliberately bypass here).
                 elif age_days > _GAUNTLET_UNPROMOTABLE_DAYS:
                     try:
-                        _gate_ok, _gate_reason = _evaluate_gauntlet_gate(strat_id, pipeline_config)
+                        _gate_ok, _gate_reason = _evaluate_gauntlet_gate(strat_id, pipeline_config, dry_run=True)
                     except Exception as gate_exc:
                         _gate_ok, _gate_reason = True, f"gate eval errored: {gate_exc}"
                     # Only archive a genuinely TESTED-AND-FAILED strategy; a "no
@@ -1867,49 +1884,32 @@ def _sweep_pipeline_hygiene() -> dict[str, int]:
                         )
 
             elif stage == "quick_screen":
-                event = json.loads(row["latest_gate_reason"] or "{}")
-                latest_gate_reason = GateRejection(event.get("reason") or "", event.get("code"))
-
-                # A prior evidence hold can quote a failed metric without issuing a verdict.
-                if latest_gate_reason and _is_pending_evidence_gate_reason(latest_gate_reason):
-                    continue
                 if _is_terminal_quick_screen_gate_failure(latest_gate_reason):
                     reason = f"Terminal gate failure: {_normalize_gate_failure_text(latest_gate_reason)}"
-
-                # Rule 2: Stale untested
                 elif age_days > _QUICK_SCREEN_STALE_DAYS and not metrics:
                     reason = f"Untested after {age_days:.0f}d in quick_screen"
-
-                # Rule 3: Tested garbage
-                elif judge_metrics and total_trades > 0 and sharpe < 0 and cagr is not None and float(cagr) < 0:
+                    untestable = "missing_evidence"
+                elif sample > 0 and sharpe < 0 and math.isfinite(net) and net < 0:
                     reason = f"Negative sharpe ({sharpe:.3f}) and negative return"
-
-                # Rule 4: Tested zero trades
-                elif judge_metrics and metrics and total_trades == 0 and age_days > _GAUNTLET_ZERO_TRADE_DAYS:
-                    reason = "Zero trades after testing (broken strategy)"
+                elif sample == 0 and age_days > _GAUNTLET_ZERO_TRADE_DAYS:
+                    reason = "No trades after testing"
+                    untestable = "no_signal"
 
             if reason:
-                # A running gauntlet workflow owns the verdict: its timeframe sweep,
-                # window widening and quick-screen gate have not finished, and archiving
-                # here cancels it mid-run (1,213 workflows in 2026-10 alone).
                 try:
-                    if has_active_workflow_for_strategy(strat_id):
-                        log.debug("Pipeline sweep deferred %s to its running workflow: %s", strat_id, reason)
-                        reason = None
-                except Exception as exc:  # noqa: BLE001 - unknown means do not archive
-                    log.warning("Pipeline sweep workflow check failed for %s: %s", strat_id, exc)
-                    reason = None
-            if reason:
-                try:
-                    transition_stage(
-                        strat_id,
-                        "archived",
-                        reason=f"Pipeline hygiene: {reason}",
-                        actor="pipeline_sweep",
-                        force=True,  # bypass fitness guard — these are explicitly dead
-                    )
-                    archived[stage] = archived.get(stage, 0) + 1
-                    log.info("Pipeline sweep archived %s: %s", strat_id, reason)
+                    if untestable:
+                        result = archive_untestable(
+                            strat_id, code=untestable, detail=reason, actor="pipeline_sweep",
+                            cleanup_review=review(row),
+                        )
+                    else:
+                        result = transition_stage(
+                            strat_id, "archived", reason=f"Pipeline hygiene: {reason}", actor="pipeline_sweep",
+                            evidence={"cleanup_review": review(row)},
+                        )
+                    if result.get("to") == "archived" and not result.get("reason_code"):
+                        archived[stage] += 1
+                        log.info("Pipeline sweep archived %s: %s", strat_id, reason)
                 except Exception as exc:
                     log.warning("Pipeline sweep failed to archive %s: %s", strat_id, exc)
 
@@ -2015,6 +2015,22 @@ def _run_testing_step_impl(code_first: bool = True) -> dict:
         outcome["reason"] = "no_testing_candidates"
         return outcome
 
+    # Registration precedes the bounded Gauntlet backfill. During that gap an
+    # undated test could select a market or parameters on the confirmation bars.
+    # One creation task may register several strategies, all linked by display ID.
+    origin_ids = {s["origin_task_id"] for s in candidates if s.get("origin_task_id")}
+    autonomous_origins: set[str] = set()
+    if origin_ids:
+        from forven.strategy_creation import AUTONOMOUS_ORIGIN, CREATION_TASK_TYPE
+
+        with get_db() as conn:
+            autonomous_origins = {row[0] for row in conn.execute(
+                """SELECT display_id FROM agent_tasks
+                   WHERE type=? AND display_id IN (SELECT value FROM json_each(?))
+                     AND CASE WHEN json_valid(input_data) THEN json_extract(input_data, '$.origin_mode')=? END""",
+                (CREATION_TASK_TYPE, json.dumps(sorted(origin_ids)), AUTONOMOUS_ORIGIN),
+            )}
+
     # Pick the first untested candidate
     for candidate in candidates:
         # Respect drain time budget across all strategies
@@ -2056,7 +2072,7 @@ def _run_testing_step_impl(code_first: bool = True) -> dict:
             # at 02:57 off the same artifacts). Once a workflow has reached a
             # terminal non-passed state, promotion ownership stays with the
             # workflow system: a fresh workflow run is the only path to paper.
-            # quick_screen-stage candidates are unaffected (no workflow yet).
+            # The transactional fallback check also covers Quick Screen.
             if stage_name == "gauntlet":
                 latest_workflow = get_latest_workflow_for_strategy(strat_id)
                 workflow_status = str((latest_workflow or {}).get("status") or "").strip().lower()
@@ -2070,41 +2086,28 @@ def _run_testing_step_impl(code_first: bool = True) -> dict:
                     )
                     continue
                 if workflow_status == "passed":
-                    # A PASSED workflow that predates the strategy's CURRENT
-                    # gauntlet entry is STALE evidence: the operator demoted it
-                    # back to gauntlet precisely to re-run the full suite, and a
-                    # fast-path promotion off the old artifacts silently defeats
-                    # that re-run (S05198/S05407/S04925/S03151, 2026-07-06
-                    # audit — re-promoted within minutes of a bulk demote-to-
-                    # rerun). The workflow backfill resets terminal workflows
-                    # to pending on its next tick; defer to that fresh run.
-                    completed_at = str(
-                        (latest_workflow or {}).get("completed_at")
-                        or (latest_workflow or {}).get("created_at")
-                        or ""
-                    )
-                    stage_changed_at = ""
-                    try:
-                        with get_db() as conn:
-                            row = conn.execute(
-                                "SELECT stage_changed_at FROM strategies WHERE id = ?",
-                                (strat_id,),
-                            ).fetchone()
-                            stage_changed_at = str((row["stage_changed_at"] if row else "") or "")
-                    except Exception:
-                        stage_changed_at = ""
-                    if completed_at and stage_changed_at and completed_at < stage_changed_at:
-                        stale_ids = list(outcome.get("workflow_stale_blocked_ids") or [])
-                        stale_ids.append(strat_id)
-                        outcome["workflow_stale_blocked_ids"] = stale_ids
-                        log.debug(
-                            "Evolution: %s blocked from fast-path promotion "
-                            "(passed workflow predates gauntlet re-entry)",
-                            strat_id,
-                        )
+                    # Compare UTC dates even on older profiles with a mix of
+                    # SQLite and ISO strings. The writer checks the stay again.
+                    completed_at = latest_workflow.get("completed_at") or latest_workflow.get("created_at")
+                    with get_db() as conn:
+                        current = conn.execute(
+                            """SELECT julianday(?) >= julianday(COALESCE(NULLIF(stage_changed_at,''),'1970-01-01'))
+                               FROM strategies WHERE id=?""", (completed_at, strat_id),
+                        ).fetchone()
+                    if not current or not current[0]:
+                        outcome.setdefault("workflow_stale_blocked_ids", []).append(strat_id)
                         continue
         except Exception as exc:
             log.warning("Evolution: workflow-deferral check failed for %s: %s", strat_id, exc)
+            outcome.setdefault("workflow_deferred_ids", []).append(strat_id)
+            continue
+
+        # Only Gauntlet may start or resume these tests, including after a pause.
+        if candidate.get("origin_task_id") in autonomous_origins:
+            deferred_ids = list(outcome.get("workflow_deferred_ids") or [])
+            deferred_ids.append(strat_id)
+            outcome["workflow_deferred_ids"] = deferred_ids
+            continue
 
         strat_type = candidate.get("type", "")
         # Execution resolves a dropzone/imported row's runtime_type; the bare
@@ -2155,6 +2158,11 @@ def _run_testing_step_impl(code_first: bool = True) -> dict:
             gate_results = list(outcome.get("gate_results") or [])
             gate_results.append({"strategy_id": strat_id, "passed": promoted, "reason": gate_reason})
             outcome["gate_results"] = gate_results
+            if getattr(gate_reason, "reason_code", "") in {
+                "workflow_owns_transition", "operator_promotion_approval_required", "lifecycle_conflict", "approval_required",
+            }:
+                outcome.setdefault("workflow_deferred_ids", []).append(strat_id)
+                continue
             if promoted:
                 promoted_count = int(outcome.get("promoted_count") or 0) + 1
                 promoted_ids = list(outcome.get("promoted_ids") or [])
@@ -2175,6 +2183,8 @@ def _run_testing_step_impl(code_first: bool = True) -> dict:
                 continue
         except Exception as exc:
             log.warning("Evolution promotion check failed for %s: %s", strat_id, exc)
+            outcome.setdefault("workflow_deferred_ids", []).append(strat_id)
+            continue
 
         # ── Gauntlet pipeline orchestration ──────────────────────────
         # With drain mode, drive each strategy through ALL readiness steps
@@ -2272,17 +2282,18 @@ def _run_testing_step_impl(code_first: bool = True) -> dict:
                 selected_timeframe = _normalize_timeframe(str(best_validation.get("timeframe") or timeframe).strip(), timeframe)
                 metrics = best_validation.get("metrics") if isinstance(best_validation.get("metrics"), dict) else {}
                 context_fitness = _to_float(best_validation.get("fitness"), 0.0)
-                observed = _publish_matrix_metrics(
+                publication = _publish_matrix_metrics(
                     candidate, run_id=best_validation["run_id"], symbol=selected_symbol, timeframe=selected_timeframe,
                     metrics=metrics, fitness=context_fitness,
                 )
-                if observed is None:
+                if publication is None:
                     superseded = list(outcome.get("validation_superseded_ids") or [])
                     superseded.append(strat_id)
                     outcome["validation_superseded_ids"] = superseded
                     outcome["reason"] = outcome.get("reason") or "validation_superseded"
                     continue
 
+                observed, cleanup_review = publication
                 promoted_now = False
                 gate_reason = "No gate evaluation recorded"
                 try:
@@ -2350,7 +2361,9 @@ def _run_testing_step_impl(code_first: bool = True) -> dict:
                         and _is_terminal_quick_screen_gate_failure(gate_reason)
                     ):
                         try:
-                            if _archive_terminal_quick_screen_gate_failure(strat_id, gate_reason):
+                            if _archive_terminal_quick_screen_gate_failure(
+                                strat_id, gate_reason, cleanup_review=cleanup_review,
+                            ):
                                 archived_count = int(outcome.get("archived_count") or 0) + 1
                                 archived_ids = list(outcome.get("archived_ids") or [])
                                 archived_ids.append(strat_id)
@@ -2376,14 +2389,13 @@ def _run_testing_step_impl(code_first: bool = True) -> dict:
                             base_attempts = _pipeline_gate_failure_archive_attempts()
                             archive_attempts = min(2, base_attempts) if stage_name == "gauntlet" else base_attempts
                             _attempt_count = _merit_attempts(strat_id, archive_attempts)
-                            from forven.gauntlet.store import has_active_workflow_for_strategy
-
-                            if _attempt_count >= archive_attempts and not has_active_workflow_for_strategy(strat_id):
+                            if _attempt_count >= archive_attempts:
                                 transition_stage(
                                     strat_id,
                                     "archived",
                                     reason=f"Auto-archived after {_attempt_count} gate failures (threshold: {archive_attempts}): {gate_reason}",
                                     actor="system",
+                                    evidence={"cleanup_review": cleanup_review},
                                 )
                             else:
                                 log.info(
@@ -2504,70 +2516,78 @@ def _run_testing_step_impl(code_first: bool = True) -> dict:
     return outcome
 
 
-def _run_stale_cleanup():
-    """Clean up stale containers: gauntlet without backtest >48h, quick_screen no activity >7d."""
-    from forven.brain import transition_stage
-    now = datetime.now(timezone.utc)
-    cutoff_48h = (now - timedelta(hours=48)).isoformat()
-    cutoff_7d = (now - timedelta(days=7)).isoformat()
+def triage_candidates(*, days: int | None = None) -> list[dict]:
+    """Shared CLI and scheduler inventory. With no age, check missing implementations."""
+    from forven.strategies.params import is_known_runtime_type
 
+    if days is not None and days < 1:
+        raise ValueError("A stale screen needs at least one full day without activity")
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat() if days is not None else None
+    where = ("s.stage='quick_screen' AND julianday(s.stage_changed_at)<julianday(?)"
+             if cutoff else "s.stage IN ('quick_screen','gauntlet')")
+    output = []
     with get_db() as conn:
-        # Gauntlet + no canonical backtest + stage_changed_at > 48h → demote to quick_screen
-        stale_gauntlet = conn.execute(
-            """
-            SELECT s.id FROM strategies s
-            WHERE LOWER(TRIM(s.stage)) = 'gauntlet'
-              AND s.stage_changed_at < ?
-              AND NOT EXISTS (
-                  SELECT 1 FROM backtest_results br
-                  LEFT JOIN backtest_result_trash bt ON bt.result_id = br.result_id
-                  WHERE br.strategy_id = s.id
-                    AND bt.result_id IS NULL
-                    AND br.deleted_at IS NULL
-              )
-            """,
-            (cutoff_48h,),
+        rows = conn.execute(
+            f"""SELECT {REVIEW_COLUMNS},s.name FROM strategies s WHERE {where}
+                ORDER BY s.stage_changed_at,s.id""", (cutoff,) if cutoff else (),
         ).fetchall()
+        for row in rows:
+            runtime = str(row["runtime_type"] or row["type"] or "").strip()
+            if not cutoff:
+                if not runtime or is_known_runtime_type(runtime):
+                    continue
+                issue = _runtime_unloadable_reason(row["type"], row["runtime_type"])
+                if not issue or issue.startswith("runtime resolution error"):
+                    continue
+            token = review(row, idle_since=cutoff)
+            if not still_unclaimed(conn, row, token):
+                continue
+            output.append({
+                "id": row["id"], "type": runtime, "stage": row["stage"], "name": row["name"],
+                "stage_changed_at": row["stage_changed_at"], "review": token,
+                "code": "inactive_screen" if cutoff else "broken_code",
+                "detail": (f"No quick-screen activity for {days} days" if cutoff else
+                           f"orphan runtime type '{runtime}': no registered class and not a known param family"),
+            })
+    return output
 
-        for row in stale_gauntlet:
-            try:
-                transition_stage(
-                    strategy_id=row["id"],
-                    target_stage="quick_screen",
-                    reason="Stale gauntlet: no canonical backtest after 48h",
-                    actor="system",
-                )
-                log.info("Stale cleanup: demoted %s from gauntlet (no backtest >48h)", row["id"])
-            except Exception as exc:
-                log.warning("Stale cleanup failed for %s: %s", row["id"], exc)
 
-        # quick_screen + no strategy_events for 7 days → archive
-        stale_qs = conn.execute(
-            """
-            SELECT s.id FROM strategies s
-            WHERE LOWER(TRIM(s.stage)) = 'quick_screen'
-              AND s.stage_changed_at < ?
-              AND NOT EXISTS (
-                  SELECT 1 FROM strategy_events se
-                  WHERE se.strategy_id = s.id
-                    AND se.created_at > ?
-              )
-            """,
-            (cutoff_7d, cutoff_7d),
+def apply_triage(candidate: dict, *, actor: str) -> bool:
+    """A candidate can leave the queue during the scan. Count only committed archives."""
+    result = archive_untestable(
+        candidate["id"], code=candidate["code"], detail=candidate["detail"],
+        actor=actor, cleanup_review=candidate["review"],
+    )
+    return result.get("to") == "archived" and not result.get("reason_code")
+
+
+def _run_stale_cleanup() -> None:
+    """Clean up idle orphans only. A quiet event log can hide an active workflow."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=48)).isoformat()
+    with get_db() as conn:
+        rows = conn.execute(
+            f"""SELECT {REVIEW_COLUMNS} FROM strategies s
+                WHERE s.stage='gauntlet' AND julianday(s.stage_changed_at)<julianday(?)
+                  AND NOT EXISTS (SELECT 1 FROM backtest_results br
+                       LEFT JOIN backtest_result_trash trash ON trash.result_id=br.result_id
+                       WHERE br.strategy_id=s.id AND trash.result_id IS NULL AND br.deleted_at IS NULL)""",
+            (cutoff,),
         ).fetchall()
-
-    for row in stale_qs:
+    for row in rows:
         try:
             transition_stage(
-                strategy_id=row["id"],
-                target_stage="archived",
-                reason="Stale quick_screen: no activity for 7 days",
-                actor="api",
-                force=True,
+                strategy_id=row["id"], target_stage="quick_screen",
+                reason="Stale gauntlet: no canonical backtest after 48h", actor="system",
+                evidence={"cleanup_review": review(row, no_history=True)},
             )
-            log.info("Stale cleanup: archived %s from quick_screen (no activity >7d)", row["id"])
         except Exception as exc:
             log.warning("Stale cleanup failed for %s: %s", row["id"], exc)
+
+    for candidate in triage_candidates(days=7):
+        try:
+            apply_triage(candidate, actor="pipeline_sweep")
+        except Exception as exc:
+            log.warning("Stale cleanup failed for %s: %s", candidate["id"], exc)
 
 
 def _check_gauntlet_overflow_alert():
@@ -2831,68 +2851,100 @@ def _backtest_trade_gap_days(raw_metrics: object) -> float | None:
 def paper_retire_sweep(config: dict | None = None, *, dry_run: bool = False) -> list[dict]:
     """Archive paper strategies whose forward record retires them. Returns what it did."""
     from forven import live_evidence, paper_pool
-    from forven.policy import evaluate_live_evidence, live_forward_pnls, load_pipeline_config
+    from forven.policy import _normalize_pipeline_config, evaluate_live_evidence, live_pool_size, paper_forward_record
 
-    config = config if config is not None else load_pipeline_config()
+    with get_db() as conn:
+        stored, rules = paper_pool.retirement_settings(conn)
+    config = config if config is not None else _normalize_pipeline_config(stored)
     knobs = paper_pool.settings(config)
     if not knobs["retire_enabled"]:
         return []
     live_knobs = live_evidence.settings(config)
+    pool_size = None  # One cohort for the whole sweep, including strategies retired during this pass.
     holdout_cfg = None
     if knobs.get("retire_on_holdout_fail"):
         from forven.robustness.engine import holdout_settings
 
         holdout_cfg = holdout_settings()
-    with get_db() as conn:
-        candidates = []
-        for row in paper_pool.paper_rows(conn):
-            since = str(row["stage_changed_at"] or "").strip() or str(row["created_at"] or "").strip() or None
-            has_open, last_at = paper_pool.trade_activity(conn, str(row["id"]), since)
-            candidates.append((str(row["id"]), since, has_open, last_at, _backtest_trade_gap_days(row["metrics"])))
     now = datetime.now(timezone.utc)
     out: list[dict] = []
-    for strategy_id, since, has_open, last_at, expected_gap in candidates:
-        try:
-            pnls = live_forward_pnls(strategy_id, since)
-            reference = paper_pool.parse_ts(last_at) or paper_pool.parse_ts(since)
-            days_idle = (now - reference).total_seconds() / 86400.0 if reference else None
-            seq_state, seq_reason = None, ""
-            if knobs["retire_on_sequential_fail"] and len(pnls) >= live_knobs["live_min_forward_trades"]:
-                evidence = evaluate_live_evidence(strategy_id, config, forward=pnls)
-                seq_state = evidence.get("decision_if_old_enough") or evidence.get("state")
-                seq_reason = str(evidence.get("reason") or "")
-            verdict = paper_pool.retirement_reason(
-                pnls,
-                knobs=knobs,
-                days_idle=days_idle,
-                has_open_trade=has_open,
-                sequential_state=seq_state,
-                sequential_reason=seq_reason,
-                expected_gap_days=expected_gap,
-            )
+    with get_db() as conn:
+        for row in paper_pool.paper_rows(conn):
+            strategy_id = str(row["id"])
+            since = str(row["stage_changed_at"] or "").strip() or str(row["created_at"] or "").strip() or None
+            try:
+                # Reuse a reader without caching values or holding a transaction.
+                # Leave the scope before asking the lifecycle writer to commit.
+                with kv_read_scope(connection=conn):
+                    version = paper_pool.retirement_version(conn, row, rules)
+                    if not version:
+                        continue
+                    has_open, last_at = paper_pool.trade_activity(conn, strategy_id, since)
+                    record = paper_forward_record(strategy_id, since)
+                    # Off-profile exposure still counts for loss and drawdown controls.
+                    pnls = record.observed
+                    metrics = record.confirmation["metrics_json"] if record.confirmation is not None else row["metrics"]
+                    expected_gap = _backtest_trade_gap_days(metrics)
+                    reference = paper_pool.parse_ts(last_at) or paper_pool.parse_ts(since)
+                    days_idle = (now - reference).total_seconds() / 86400.0 if reference and not record.error else None
+                    seq_state, seq_reason, legacy_report = None, "", None
+                    if knobs["retire_on_sequential_fail"] and len(record.matched) >= live_knobs["live_min_forward_trades"]:
+                        if pool_size is None:
+                            pool_size = live_pool_size(live_knobs["live_pool_lookback_days"], now=now)
+                        if not dry_run and record.confirmation is None:
+                            legacy_report = paper_pool.retirement_reference(conn, strategy_id)
+                        evidence = evaluate_live_evidence(strategy_id, config, forward=record, pool_size=pool_size)
+                        seq_state = evidence.get("decision_if_old_enough") or evidence.get("state")
+                        seq_reason = str(evidence.get("reason") or "")
+                    verdict = paper_pool.retirement_reason(
+                        pnls,
+                        knobs=knobs,
+                        days_idle=days_idle,
+                        has_open_trade=has_open,
+                        sequential_state=seq_state,
+                        sequential_reason=seq_reason,
+                        expected_gap_days=expected_gap,
+                    )
+                    if verdict and not record.retirement_exposure_current(strategy_id, since):
+                        # Keep the loss controls active. Unreconciled exposure
+                        # cannot supply a merit verdict or erase a separate
+                        # measured failure of the original held-back test.
+                        verdict = None
+                    held_back = None
+                    if verdict is None:
+                        if not dry_run and knobs.get("retire_on_holdout_fail"):
+                            held_back = paper_pool.retirement_holdout_version(conn, strategy_id)
+                        verdict = _paper_verdict_beyond_forward(
+                            strategy_id, record, knobs, config, since=since, holdout_cfg=holdout_cfg
+                        )
+            except Exception as exc:  # noqa: BLE001 — one unreadable strategy never stops the sweep
+                log.warning("Paper retirement check failed for %s: %s", strategy_id, exc)
+                continue
             if verdict is None:
-                verdict = _paper_verdict_beyond_forward(
-                    strategy_id, since, knobs, config, holdout_cfg=holdout_cfg
-                )
-        except Exception as exc:  # noqa: BLE001 — one unreadable strategy never stops the sweep
-            log.warning("Paper retirement check failed for %s: %s", strategy_id, exc)
-            continue
-        if verdict is None:
-            continue
-        code, detail = verdict
-        entry = {"strategy_id": strategy_id, "code": code, "detail": detail, "trades": len(pnls)}
-        if not dry_run:
-            entry["result"] = _retire_paper_strategy(strategy_id, code, detail)
-        out.append(entry)
+                continue
+            code, detail = verdict
+            entry = {"strategy_id": strategy_id, "code": code, "detail": detail, "trades": len(pnls)}
+            if not dry_run:
+                review = {"version": version}
+                if code == "holdout_fail":
+                    review["holdout"] = held_back
+                elif code in {"idle", "edge_below_costs", "sequential_fail"} and record.confirmation is not None:
+                    review["result_id"] = record.confirmation["result_id"]
+                    review["reference"] = paper_pool.retirement_reference(conn, strategy_id, measured=record.confirmation)
+                elif code == "sequential_fail":
+                    review["reference"] = legacy_report
+                entry["result"] = _retire_paper_strategy(strategy_id, code, detail, review=review)
+            out.append(entry)
     return out
 
 
 def _paper_verdict_beyond_forward(
     strategy_id: str,
-    since: str | None,
+    record: PaperForwardRecord,
     knobs: dict,
     config: dict,
     *,
+    since: str | None,
     holdout_cfg: dict | None = None,
 ) -> tuple[str, str] | None:
     """Retirements that need more than the forward P&L: a failed held-back test,
@@ -2915,36 +2967,20 @@ def _paper_verdict_beyond_forward(
     min_edge_trades = int(knobs.get("retire_edge_min_trades") or 0)
     if min_edge_trades:
         from forven import probation, probation_rules
-        from forven.paper_pool import DEFAULT_ROUND_TRIP_COST, cost_coverage
-        from forven.policy import _backtest_pace
 
-        with get_db() as conn:
-            row = conn.execute("SELECT symbol, metrics FROM strategies WHERE id = ?", (strategy_id,)).fetchone()
-        if row is None:
-            return None
-        try:
-            metrics = json.loads(row["metrics"]) if isinstance(row["metrics"], str) else (row["metrics"] or {})
-        except (TypeError, ValueError):
-            metrics = {}
-        _pace, avg_trade = _backtest_pace(metrics if isinstance(metrics, dict) else {})
         want = float(probation_rules.settings(config)["min_cost_coverage"])
-        backtest_cov = cost_coverage(avg_trade)
-        if backtest_cov is not None and backtest_cov >= want:
-            return None
-        from forven import policy
-
-        coin = probation._home_coin(policy, strategy_id, row["symbol"])
-        paper = probation._paper_cost_coverage(strategy_id, since, coin, DEFAULT_ROUND_TRIP_COST)
-        if paper["trades"] >= min_edge_trades and paper["coverage"] is not None and paper["coverage"] < want:
-            backtest_txt = "unmeasured" if backtest_cov is None else f"{probation._floor_tenth(backtest_cov):.1f}x"
+        edge = record.retirement_edge(strategy_id, min_edge_trades)
+        if (edge and edge["backtest_coverage"] < want and edge["coverage"] < want
+                and record.retirement_exposure_current(strategy_id, since)):
             return "edge_below_costs", (
-                f"edge under {want:g}x the round-trip cost in the backtest ({backtest_txt}) and in "
-                f"{paper['trades']} paper trades on {coin} ({probation._floor_tenth(paper['coverage']):.1f}x)"
+                f"edge under {want:g}x the round-trip cost in the backtest "
+                f"({probation._floor_tenth(edge['backtest_coverage']):.1f}x) and in "
+                f"{edge['trades']} paper trades on {edge['coin']} ({probation._floor_tenth(edge['coverage']):.1f}x)"
             )
     return None
 
 
-def _retire_paper_strategy(strategy_id: str, code: str, detail: str) -> str:
+def _retire_paper_strategy(strategy_id: str, code: str, detail: str, *, review: dict) -> str:
     from forven.paper_pool import RETIREMENT_ACTOR
 
     try:
@@ -2956,6 +2992,8 @@ def _retire_paper_strategy(strategy_id: str, code: str, detail: str) -> str:
             force=True,
             evidence={
                 "merit": True,
+                "expected_stage": "paper",
+                "retirement_review": review,
                 "reason_code": f"paper_retired:{code}",
                 "status_reason": f"paper_retired:{code}: {detail}",
             },
@@ -2964,8 +3002,10 @@ def _retire_paper_strategy(strategy_id: str, code: str, detail: str) -> str:
         log.warning("Paper retirement of %s failed: %s", strategy_id, exc)
         return f"error: {exc}"
     to_stage = str((result or {}).get("to") or "")
-    if to_stage != "archived":
+    if to_stage != "archived" or (result or {}).get("blocked_reason"):
         return f"blocked: {(result or {}).get('blocked_reason') or to_stage}"
+    if result.get("reason_code") == "concurrent_idempotent":
+        return "blocked: already archived by another transition"
     log.info("Paper retirement: %s archived (%s) — %s", strategy_id, code, detail)
     return to_stage
 
@@ -3015,8 +3055,9 @@ def paper_pool_tick(config: dict | None = None) -> dict:
     from forven.paper_pool import LIVE_RECHECK_KEY
     from forven.policy import load_pipeline_config
 
+    retired = paper_retire_sweep(config)
     config = config if config is not None else load_pipeline_config()
-    out: dict = {"retired": paper_retire_sweep(config), "admitted": paper_admit_from_queue(config)}
+    out: dict = {"retired": retired, "admitted": paper_admit_from_queue(config)}
     try:
         out["breadth_started"] = paper_breadth_tick()
     except Exception as exc:  # noqa: BLE001
@@ -3251,19 +3292,6 @@ _REQUEUE_FROM_STAGES = frozenset({"archived", "rejected", "backtest_failed"})
 REQUEUE_STALE_METRICS_KEY = "_stale_since_requeue"
 
 
-def _mark_metrics_stale(strategy_id: str) -> None:
-    with get_db() as conn:
-        row = conn.execute("SELECT metrics FROM strategies WHERE id = ?", (strategy_id,)).fetchone()
-        try:
-            metrics = json.loads(row["metrics"]) if row and row["metrics"] else {}
-        except (TypeError, ValueError):
-            metrics = {}
-        if not isinstance(metrics, dict):
-            metrics = {}
-        metrics[REQUEUE_STALE_METRICS_KEY] = datetime.now(timezone.utc).isoformat()
-        conn.execute("UPDATE strategies SET metrics = ? WHERE id = ?", (json.dumps(metrics), strategy_id))
-
-
 def paper_requeue(strategy_ids: list[str], *, actor: str = "triage-cli") -> list[dict]:
     """Operator action: send listed archives back through the pipeline under today's rules.
 
@@ -3271,7 +3299,7 @@ def paper_requeue(strategy_ids: list[str], *, actor: str = "triage-cli") -> list
     and gets a fresh gauntlet run under the CURRENT settings, so the paper door it
     meets at the end is today's door, not the one it originally failed.
     """
-    from forven.gauntlet.engine import restart_workflow_with_current_settings
+    from forven.brain import _ArchiveRequeue
 
     out: list[dict] = []
     for raw_id in strategy_ids:
@@ -3279,7 +3307,9 @@ def paper_requeue(strategy_ids: list[str], *, actor: str = "triage-cli") -> list
         entry: dict = {"strategy_id": strategy_id}
         try:
             with get_db() as conn:
-                row = conn.execute("SELECT stage FROM strategies WHERE id = ?", (strategy_id,)).fetchone()
+                row = conn.execute(
+                    "SELECT stage, stage_changed_at FROM strategies WHERE id=?", (strategy_id,),
+                ).fetchone()
             if not row:
                 entry["error"] = "strategy not found"
             elif str(row["stage"] or "").strip().lower() not in _REQUEUE_FROM_STAGES:
@@ -3291,15 +3321,11 @@ def paper_requeue(strategy_ids: list[str], *, actor: str = "triage-cli") -> list
                     "quick_screen",
                     reason="Re-queued for the research paper door (2026-10 gate plan)",
                     actor=actor,
+                    _archive_requeue=_ArchiveRequeue(strategy_id, row["stage"], row["stage_changed_at"]),
                 )
                 entry["stage"] = moved.get("to") or row["stage"]
-                if moved.get("to") == "quick_screen":
-                    _mark_metrics_stale(strategy_id)
-                    entry["workflow_id"] = restart_workflow_with_current_settings(
-                        strategy_id,
-                        created_by=actor,
-                        reason="operator re-queue: fresh run under current settings",
-                    )
+                if moved.get("to") == "quick_screen" and moved.get("workflow_id"):
+                    entry["workflow_id"] = moved["workflow_id"]
                     entry["detail"] = "re-running the quick screen and gauntlet under current settings"
                 else:
                     entry["detail"] = moved.get("blocked_reason") or "re-queue was blocked"

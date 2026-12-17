@@ -1548,23 +1548,13 @@ async def run_job(job: dict) -> tuple[str, str | None]:
             )
             return "ok", None
 
-        # Fitness evaluation — score strategies and auto-promote/retire
+        # Legacy fitness jobs are research diagnostics. Stage changes are
+        # processed by the workflow and forward-evidence jobs.
         if kind == "fitness_eval":
             from forven.brain import run_strategy_review
+
             result = await _run_sync_job(run_strategy_review)
-            actions = result.get("actions", [])
-            if actions:
-                log.info("Fitness eval: %s", "; ".join(actions))
-                # Post promotions/retirements to Discord
-                try:
-                    from forven.bot import send_sync
-                    await _run_sync_job(
-                        send_sync,
-                        "research",
-                        "Strategy Fitness Review:\n" + "\n".join(f"- {a}" for a in actions),
-                    )
-                except Exception:
-                    pass
+            log.info("Reviewed research fitness for %d candidates", len(result["candidates"]["all"]))
             return "ok", None
 
         # Post-market daily learning review
@@ -1700,52 +1690,29 @@ async def run_job(job: dict) -> tuple[str, str | None]:
                 log.warning("decay_tracker: drift snapshot refresh failed: %s", exc)
             return "ok", None
 
-        # Stale quick-screen triage — daily janitor (mirrors `forven strategies triage-stale`)
-        if kind == "stale_triage":
-            days = int(payload.get("days", 7))
-            from forven.brain import transition_stage
-            import datetime as _dt
+        if kind in {"stale_triage", "orphan_type_scan"}:
+            from forven.evolution import apply_triage, triage_candidates
 
-            cutoff = (_dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(days=days)).isoformat()
-            with get_db() as conn:
-                rows = conn.execute(
-                    """
-                    SELECT id FROM strategies
-                    WHERE LOWER(TRIM(stage)) = 'quick_screen'
-                      AND stage_changed_at IS NOT NULL
-                      AND stage_changed_at < ?
-                      AND id NOT IN (
-                          SELECT strategy_id FROM agent_tasks
-                          WHERE strategy_id IS NOT NULL AND created_at >= ?
-                      )
-                    """,
-                    (cutoff, cutoff),
-                ).fetchall()
-            archived = 0
-            failed = 0
-            for row in rows:
-                try:
-                    # actor="triage-cli" must be in brain._USER_ACTORS for force=True to
-                    # bypass verify_fitness_before_archive (stale quick_screen strategies
-                    # legitimately have no metrics and would otherwise be blocked).
-                    await _run_sync_job(
-                        transition_stage,
-                        row["id"],
-                        "archived",
-                        reason=f"stale: no activity in {days}d",
-                        actor="triage-cli",
-                        force=True,
-                    )
-                    archived += 1
-                except Exception as exc:
-                    failed += 1
-                    log.warning("stale_triage failed for %s: %s", row["id"], exc)
-            log.info(
-                "stale_triage: archived=%d failed=%d cutoff=%s",
-                archived,
-                failed,
-                cutoff,
-            )
+            stale = kind == "stale_triage"
+            days = int(payload.get("days", 7)) if stale else None
+            candidates = await _run_sync_job(triage_candidates, days=days)
+            apply = stale or payload.get("auto_demote") is True
+            archived = failed = 0
+            if apply:
+                for candidate in candidates:
+                    try:
+                        changed = await _run_sync_job(apply_triage, candidate, actor="pipeline_sweep")
+                        archived += int(changed)
+                    except Exception as exc:
+                        failed += 1
+                        log.warning("%s failed for %s: %s", kind, candidate["id"], exc)
+            if not stale and candidates:
+                by_type: dict[str, int] = {}
+                for candidate in candidates:
+                    runtime = candidate["type"]
+                    by_type[runtime] = by_type.get(runtime, 0) + 1
+                log.warning("orphan_type_scan: unclaimed candidates by runtime type %s", by_type)
+            log.info("%s: candidates=%d apply=%s archived=%d failed=%d", kind, len(candidates), apply, archived, failed)
             return "ok", None
 
         # Auto-intake — periodically register recently-modified custom strategy
@@ -1832,70 +1799,6 @@ async def run_job(job: dict) -> tuple[str, str | None]:
                     len(result.get("retired") or []),
                     len(result.get("admitted") or []),
                 )
-            return "ok", None
-
-        # Orphan runtime-type scan — detect strategies whose `type` has no
-        # registered class and no known param family. These cannot optimize,
-        # cannot trade, and clog pipeline WIP caps.
-        if kind == "orphan_type_scan":
-            from forven.strategies.params import is_known_runtime_type
-            from forven.brain import archive_untestable
-
-            auto_demote = bool(payload.get("auto_demote", False))
-            with get_db() as conn:
-                rows = conn.execute(
-                    """
-                    SELECT id, type, stage FROM strategies
-                    WHERE stage NOT IN ('archived', 'rejected', 'backtest_failed')
-                    """,
-                ).fetchall()
-
-            orphans: list[dict] = []
-            for row in rows:
-                stype = str(row["type"] or "").strip()
-                if not stype:
-                    continue
-                if is_known_runtime_type(stype):
-                    continue
-                orphans.append({"id": row["id"], "type": stype, "stage": row["stage"]})
-
-            if orphans:
-                log.warning(
-                    "orphan_type_scan: found %d orphan strategies with unregistered runtime types",
-                    len(orphans),
-                )
-                # Group by type for a compact summary.
-                by_type: dict[str, int] = {}
-                for o in orphans:
-                    by_type[o["type"]] = by_type.get(o["type"], 0) + 1
-                for type_name, count in sorted(by_type.items(), key=lambda kv: -kv[1]):
-                    log.warning("  orphan type '%s': %d strategies", type_name, count)
-
-                if auto_demote:
-                    demoted = 0
-                    for o in orphans:
-                        try:
-                            await _run_sync_job(
-                                archive_untestable,
-                                o["id"],
-                                code="broken_code",
-                                detail=(
-                                    f"orphan runtime type '{o['type']}': "
-                                    "no registered class and not a known param family"
-                                ),
-                                actor="triage-cli",
-                                force=True,
-                            )
-                            demoted += 1
-                        except Exception as exc:
-                            log.warning(
-                                "orphan_type_scan: could not archive %s: %s",
-                                o["id"],
-                                exc,
-                            )
-                    log.info("orphan_type_scan: archived %d/%d orphans as untestable", demoted, len(orphans))
-            else:
-                log.info("orphan_type_scan: no orphan strategies found")
             return "ok", None
 
         # Slippage monitor — audit signal vs fill quality

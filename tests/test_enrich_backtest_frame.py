@@ -390,8 +390,10 @@ def test_load_backtest_candles_falls_back_to_oi_lake_when_market_join_has_none(t
 
     assert "open_interest" in frame.columns
     assert frame["open_interest"].iloc[-1] == 2000.0
-    # Funding still comes from the market-data join, never the per-8h lake.
-    assert (frame["funding_rate"] == 0.0001).all()
+    # Only this settlement came from the market-data join. Neither a second
+    # rate from the OI fallback nor an expired rate can fill the rest.
+    assert frame["funding_rate"].iloc[:8].eq(0.0001).all()
+    assert frame["funding_rate"].iloc[8:].isna().all()
 
 
 def test_load_backtest_candles_market_join_oi_is_not_replaced_by_lake(tmp_path, monkeypatch):

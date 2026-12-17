@@ -35,6 +35,7 @@ import numpy as np
 import pandas as pd
 
 from forven.regime import RANGE_BOUND
+from forven.strategies.execution_costs import round_trip_drag as round_trip_drag, trade_drag as _trade_drag
 from forven.strategies import sizing as _sizing
 from forven.strategies.base import DirectionalSignals  # noqa: F401  (re-exported for callers)
 
@@ -43,15 +44,17 @@ from forven.strategies.base import DirectionalSignals  # noqa: F401  (re-exporte
 class FundingContext:
     """Per-bar perp funding series threaded into :func:`simulate` (opt-in).
 
-    ``rates`` is a numpy array aligned 1:1 with the simulated frame's bars (the merged
-    ``funding_rate`` column; NaN where a bar had no rate). ``hours_per_bar`` scales the
-    per-bar rate to the bar's holding interval (funding accrues hourly). Supplied only by
+    ``rates`` is aligned 1:1 with the simulated bars. Set ``hours_per_bar`` to 1
+    for integrated interval charges, or to the actual duration for raw hourly
+    rates. Optional ``covered`` flags distinguish partial accrual from a fully
+    observed bar, even when both have zero net funding. Supplied only by
     the backtest funding path; the scanner and every parity test leave it None so the
     kernel stays byte-identically price-only and funding is owned by the post-walk pass.
     """
 
     rates: "np.ndarray"
     hours_per_bar: float
+    covered: "np.ndarray | None" = None
 
 
 def _trade_direction_sign(direction: str) -> float:
@@ -70,33 +73,6 @@ def _compute_atr_series(df: "pd.DataFrame", period: int = 14) -> "pd.Series":
     ).max(axis=1)
     atr = true_range.ewm(alpha=1.0 / max(int(period), 1), adjust=False, min_periods=1).mean()
     return atr.bfill().fillna(0.0)
-
-
-def round_trip_drag(fee_bps: float, slippage_bps: float, leverage: float) -> float:
-    """Round-trip cost at unchanged price, as a fraction of account equity.
-
-    This remains the public cost-rate helper.  At trade finalization the exit leg is
-    scaled by ``exit_price / entry_price`` so costs are charged on the actual exit
-    notional rather than assuming both legs have the entry notional.
-    """
-    return (
-        2.0
-        * (max(float(fee_bps or 0.0), 0.0) + max(float(slippage_bps or 0.0), 0.0))
-        / 10000.0
-        * max(float(leverage), 0.0)
-    )
-
-
-def _trade_drag(round_trip_cost_at_entry: float, entry_price: float, exit_price: float) -> float:
-    """Return exact two-leg drag for a fixed-unit position.
-
-    Half of ``round_trip_cost_at_entry`` is the entry leg.  The other half is the
-    exit leg and changes with the position's notional value.
-    """
-    if entry_price <= 0:
-        return max(float(round_trip_cost_at_entry or 0.0), 0.0)
-    exit_notional_ratio = max(float(exit_price or 0.0), 0.0) / entry_price
-    return max(float(round_trip_cost_at_entry or 0.0), 0.0) * 0.5 * (1.0 + exit_notional_ratio)
 
 
 def cost_breakdown_usd(
@@ -189,7 +165,9 @@ class KernelResult:
     exit_signals: dict[str, list[str]] = field(default_factory=dict)
 
 
-def funding_window(rates: np.ndarray, entry_bar: int, exit_idx: int) -> tuple[float, bool]:
+def funding_window(
+    rates: np.ndarray, entry_bar: int, exit_idx: int, covered: np.ndarray | None = None,
+) -> tuple[float, bool]:
     """Sum observed rates in [entry_bar, exit_idx) and report full coverage."""
     if entry_bar == exit_idx:
         return 0.0, True
@@ -200,6 +178,8 @@ def funding_window(rates: np.ndarray, entry_bar: int, exit_idx: int) -> tuple[fl
     window = rates[max(0, entry_bar):max(0, exit_idx)]
     valid = np.isfinite(window)
     complete = len(window) == exit_idx - entry_bar and bool(valid.all())
+    if covered is not None and complete:
+        complete = len(covered) >= exit_idx and bool(covered[entry_bar:exit_idx].all())
     return float(np.sum(window, where=valid)), complete
 
 
@@ -224,7 +204,7 @@ def _accrue_funding_gross(
     """
     if funding is None:
         return None, True
-    funding_sum, complete = funding_window(funding.rates, int(entry_bar), int(exit_idx))
+    funding_sum, complete = funding_window(funding.rates, int(entry_bar), int(exit_idx), funding.covered)
     sign = _trade_direction_sign(direction)
     funding_gross = -sign * funding_sum * funding.hours_per_bar * max(float(leverage), 0.0)
     return funding_gross, complete
@@ -294,6 +274,7 @@ def finalize(
         "size_fraction_raw": size_fraction,
         "leverage": float(leverage),
         "cost_drag_pct": round(float(drag * size_fraction), 8),
+        "entry_drag_pct_raw": max(float(round_trip_drag), 0.0) * 0.5 * size_fraction,
         "exit_reason": exit_reason,
     }
     if "equity_at_entry" in at:

@@ -664,3 +664,45 @@ def test_fill_now_mark_uses_latest_1m_close_not_snapshot(monkeypatch):
 def test_fill_now_mark_falls_back_to_last_close_without_1m(monkeypatch):
     monkeypatch.setattr(sc, "fetch_candles", lambda a, bars=2, interval="1m", max_cache_age_seconds=None: None)
     assert sc._fill_now_mark("BTC", last_close=58497.65) == 58497.65
+
+
+def test_late_fill_only_pays_for_the_portion_actually_held() -> None:
+    frame = _funding_df([
+        ("2026-06-27 12:00:00+00:00", .002), ("2026-06-27 13:00:00+00:00", -.001),
+    ])
+    net, covered = sc._late_trade_funding(
+        frame, "long", "2026-06-27 12:30Z", "2026-06-27 13:15Z", 4., .5, "1h",
+    )
+    assert covered
+    assert net == pytest.approx(-.0015)
+
+
+def test_integrated_and_partial_paper_fills_use_each_print(monkeypatch: pytest.MonkeyPatch) -> None:
+    from forven.strategies.funding import align_funding
+
+    stamps = pd.date_range("2026-06-27T12:00Z", periods=5, freq="1h")
+    values = pd.Series([-.0001, .0002, .0002, .0002, .01], index=stamps)
+    candles = align_funding(stamps[::4], values, pd.Timedelta(hours=1))
+    amount, complete = sc._late_trade_funding(candles, "short", stamps[0], stamps[-1], 1., 1., "4h")
+    assert complete and amount == pytest.approx(.0005)
+    records = [(t.value // 1_000_000, value) for t, value in values.items()]
+    monkeypatch.setattr("forven.strategies.backtest._offline_example_series",
+                        lambda *_: (records, [], pd.Timedelta(hours=1)))
+    amount, complete = sc._late_trade_funding(
+        candles, "short", stamps[0] + pd.Timedelta(minutes=30), stamps[-1], 1., 1., "4h", asset="BTC",
+    )
+    assert complete and amount == pytest.approx(.00055)
+    records.pop(2)
+    amount, complete = sc._late_trade_funding(
+        candles, "short", stamps[0] + pd.Timedelta(minutes=30), stamps[-1], 1., 1., "4h", asset="BTC",
+    )
+    assert not complete and amount == pytest.approx(.00035)
+
+
+def test_unpriced_holding_can_close_but_cannot_certify_net_result(forven_db: object) -> None:
+    tid, row = _open_late(forven_db)
+    trade = {"exit_price": 1500., "exit_time": "2026-06-27 16:00:00+00:00", "exit_reason": "signal"}
+    sc._kernel_close_recorded("S-LATE", STRAT, row, trade, "short")
+    with get_db() as conn:
+        status, data = conn.execute("SELECT status, signal_data FROM trades WHERE id=?", (tid,)).fetchone()
+    assert status == "CLOSED" and json.loads(data)["funding_complete"] is False

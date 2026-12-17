@@ -104,6 +104,10 @@ _HOLDOUT_BUDGET_WAIT = (
     ("wait", "Its strategy type has used this quarter's held-back tests — it waits for the next quarter, best paper record first"),
 )
 _BACKTEST_TRADE_CASES = {
+    "confirmation_unavailable": (
+        "evidence", "confirmation_unavailable",
+        ("run_validation_suite", "Restore the accepted confirmation trades or revalidate through Gauntlet"),
+    ),
     "backtest_rebuilding": (
         "evidence", "backtest_rebuilding",
         ("wait", "Its backtest trades file is missing — Forven is re-running the backtest automatically"),
@@ -502,7 +506,7 @@ def _fleet_pending_approvals(conn: sqlite3.Connection) -> dict[str, dict]:
     rows = conn.execute(
         """SELECT target_id, id, approval_type, requested_status, reason, created_at
            FROM approvals
-           WHERE target_type = 'strategy' AND status = 'pending_approval'
+           WHERE target_type = 'strategy' AND status IN ('pending_approval','pending')
            ORDER BY datetime(created_at) DESC, id DESC"""
     ).fetchall()
     out: dict[str, dict] = {}

@@ -261,7 +261,9 @@ def _normalize_trade_rows(value) -> list[dict]:
         xp = _coerce_legacy_metadata_float(exit_price)
         raw_pnl = row.get("pnl", row.get("pnl_usd", None))
         stored_pnl = _coerce_legacy_metadata_float(raw_pnl, 0.0)
-        raw_pnl_pct = row.get("pnl_pct")
+        raw_pnl_pct = row.get("pnl_pct_raw")
+        if raw_pnl_pct in (None, ""):
+            raw_pnl_pct = row.get("pnl_pct")
         raw_return_pct = row.get("return_pct")
         raw_return = row.get("return")
         stored_return_pct = _coerce_legacy_metadata_float(raw_return_pct, 0.0)
@@ -321,6 +323,11 @@ def _normalize_trade_rows(value) -> list[dict]:
             "pnl": dollar_pnl,
             "return_pct": display_return_pct,
         }
+        # Price-only fallbacks are useful in the viewer but lack actual
+        # leverage, sizing, fees and funding. They cannot attest to net edge.
+        recorded = next((v for v in (raw_pnl_pct, raw_return_pct, raw_return) if v not in (None, "")), None)
+        if row.get("return_estimated") or _history_number(recorded) is None:
+            trade["return_estimated"] = True
         equity = max(0.0, equity * (1.0 + ratio))
         if row.get("mae") not in (None, ""):
             trade["mae"] = _coerce_legacy_metadata_float(row.get("mae"))
@@ -2162,14 +2169,15 @@ def _normalize_trade_artifact_rows(raw_rows: object) -> list[dict]:
     for row in raw_rows:
         if not isinstance(row, dict):
             continue
-        # Engine emits `pnl_pct` as a ratio (0.0132 = +1.32%). Prefer the raw
-        # ratio when present; treat a pre-existing `return_pct` field as the
-        # same ratio shape for back-compat.
-        ratio = _coerce_legacy_metadata_float(row.get("pnl_pct"), None)
-        if ratio is None:
-            ratio = _coerce_legacy_metadata_float(row.get("return_pct"), None)
-        if ratio is None:
-            ratio = 0.0
+        # pnl_pct_raw is the kernel's full-precision net account return.
+        # The five-decimal display field can erase a small win or loss.
+        # Legacy callers of this writer supplied return_pct as a ratio.
+        raw_ratio = next(
+            (row[key] for key in ("pnl_pct_raw", "pnl_pct", "return_pct") if row.get(key) not in (None, "")),
+            None,
+        )
+        measured = _history_number(raw_ratio)
+        ratio = measured if measured is not None else 0.0
         pnl_raw = _coerce_legacy_metadata_float(row.get("pnl"), None)
         if pnl_raw is None:
             pnl_raw = equity * ratio
@@ -2183,8 +2191,10 @@ def _normalize_trade_artifact_rows(raw_rows: object) -> list[dict]:
             "return_pct": _coerce_legacy_metadata_float(ratio * 100.0, 0.0),
             # Preserve the raw engine ratio so the read-side normalizer keeps the
             # exact per-trade return rather than re-deriving it from price.
-            "pnl_pct": _coerce_legacy_metadata_float(row.get("pnl_pct"), ratio),
+            "pnl_pct": ratio,
         }
+        if row.get("return_estimated") or measured is None:
+            trade_row["return_estimated"] = True
         # Carry through descriptive fields (only when present) so the result
         # viewer can show direction / hold time / MAE-MFE and the manual
         # backtester's exit reason + position size_fraction. `regime` is the

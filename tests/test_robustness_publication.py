@@ -159,3 +159,78 @@ def test_a_manual_validation_cannot_promote_past_an_open_or_cancelled_workflow(
     monkeypatch.setattr(brain, "transition_stage", lambda **kwargs: attempts.append(kwargs) or {})
     engine._reconcile_stage_after_validation(workflow["strategy_id"])
     assert not attempts
+
+
+@pytest.mark.parametrize("when", ["pending", "pending_approval", "before_gate", "before_write"])
+def test_validation_reconciliation_respects_reviews_and_only_the_lifecycle_runs_the_gate(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch, when: str,
+) -> None:
+    from forven import policy
+
+    sid = _strategy()
+    with get_db() as conn:
+        conn.execute("""UPDATE strategies SET stage='gauntlet',status='gauntlet',
+                        metrics='{"total_trades":42}' WHERE id=?""", (sid,))
+
+    def hold() -> None:
+        with get_db() as conn:
+            conn.execute("""INSERT INTO approvals(approval_type,target_id,status,created_at,updated_at)
+                            VALUES ('promote',?,?,datetime('now'),datetime('now'))""",
+                         (sid, "pending_approval" if when == "pending_approval" else "pending"))
+
+    def ready(_: str) -> bool:
+        if when == "before_gate":
+            hold()
+        return True
+
+    evaluations = []
+
+    def gate(*args: Any, **kwargs: Any) -> tuple[bool, str]:
+        evaluations.append(args)
+        if when == "before_write":
+            hold()
+        return True, ""
+
+    if when.startswith("pending"):
+        hold()
+    monkeypatch.setattr(engine, "_has_paper_readiness_artifacts", ready)
+    monkeypatch.setattr(engine, "_collect_succeeded_validation_types", lambda _: set())
+    monkeypatch.setattr(policy, "load_pipeline_config", lambda: {"gauntlet": {"required_tests": []}})
+    monkeypatch.setattr(policy, "evaluate_promotion", gate)
+    monkeypatch.setattr(brain, "evaluate_promotion", gate, raising=False)
+    engine._reconcile_stage_after_validation(sid)
+    assert len(evaluations) == int(when == "before_write")
+    with get_db() as conn:
+        assert conn.execute("SELECT stage FROM strategies WHERE id=?", (sid,)).fetchone()[0] == "gauntlet"
+        assert conn.execute("SELECT COUNT(*) FROM approvals WHERE target_id=?", (sid,)).fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("change", ["owner", "metrics", "stage", "approval", "workflow", "none"])
+def test_late_score_sync_preserves_the_current_candidate(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    from forven.gauntlet.store import create_or_get_workflow
+
+    sid = _strategy()
+
+    def compute(_: str) -> dict:
+        if change == "workflow":
+            create_or_get_workflow(strategy_id=sid, settings_snapshot={})
+        elif change != "none":
+            with get_db() as conn:
+                conn.execute({
+                    "owner": "UPDATE strategies SET owner='new-owner' WHERE id=?",
+                    "metrics": """UPDATE strategies SET metrics='{"edited":true}' WHERE id=?""",
+                    "stage": "UPDATE strategies SET stage='live' WHERE id=?",
+                    "approval": """INSERT INTO approvals(approval_type,target_id,status,created_at,updated_at)
+                                   VALUES ('promote',?,'pending',datetime('now'),datetime('now'))""",
+                }[change], (sid,))
+        return {"score": 50, "passed": 1, "canonical_total": 2, "avg_margin": 0, "measured_total": 1}
+
+    monkeypatch.setattr(engine, "compute_composite_robustness_score", compute)
+    engine._recalculate_robustness_score(sid)
+    with get_db() as conn:
+        metrics = json.loads(conn.execute("SELECT metrics FROM strategies WHERE id=?", (sid,)).fetchone()[0] or "{}")
+    assert ("composite_robustness_score" in metrics) == (change == "none")
+    if change == "metrics":
+        assert metrics == {"edited": True}

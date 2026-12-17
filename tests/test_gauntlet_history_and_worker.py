@@ -91,9 +91,13 @@ def test_optimizer_reserves_actual_required_history_before_grid(
     result = optimize_strategy("S-test", asset="BTC", strategy_type="rsi_momentum", base_params={},
                                timeframe="1h", bars=10000, minimum_validation_bars=8000, param_space={"period": [5]})
     if available:
-        assert calls["grid"]["bars"] == 2000
-        assert calls["wfa"]["total_bars"] == 8000
-        assert pd.Timestamp(calls["grid"]["end_date"]) < pd.Timestamp(calls["wfa"]["start_date"])
+        # Both the initial ranking and the baseline comparison are selection.
+        # Reserve all 8,000 confirmation bars until after parameters are frozen.
+        assert calls["grid"]["bars"] == 1400
+        assert calls["wfa"]["total_bars"] == 2000
+        assert pd.Timestamp(calls["grid"]["end_date"]) < pd.Timestamp(calls["wfa"]["oos_start"])
+        assert pd.Timestamp(calls["wfa"]["end_date"]) < pd.Timestamp(result["validation_window"]["start"])
+        assert result["optimizer_validation_window"]["bars"] == 600
         assert result["validation_window"]["bars"] == 8000
     else:
         assert calls == {}

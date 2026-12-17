@@ -56,6 +56,10 @@ def test_optimizer_cannot_overwrite_concurrent_user_edits_or_superseded_attempts
 ) -> None:
     w = _workflow()
     sid = w["strategy_id"]
+    if kind == "optimized_defaults":
+        from tests.test_gauntlet_research_calendar import seed_selection_history
+
+        seed_selection_history(w, monkeypatch)
     step = engine.claim_next_step(w["id"])
     assert step
     reviewed = []
@@ -71,9 +75,11 @@ def test_optimizer_cannot_overwrite_concurrent_user_edits_or_superseded_attempts
         return {"applied": True}
 
     monkeypatch.setattr(tasks, "_execution_profile_selection_enabled", lambda: True)
+    monkeypatch.setattr(tasks, "_workflow_optimization_windows", lambda _: (
+        {"start": "2025-01-01", "end": "2025-05-01"}, {"start": "2025-05-02", "end": "2025-10-01"},
+    ))
     monkeypatch.setattr("forven.strategies.execution_selection.select_execution_profile", select)
     monkeypatch.setattr("forven.strategies.optimization_acceptance.apply_optimized_params_if_accepted", apply)
-    monkeypatch.setattr(tasks, "_latest_step_output", lambda *a: {"best_params": {"period": 5}})
     with worker.validation_attempt(step), pytest.raises(RuntimeError, match="changed|superseded"):
         if kind == "selection":
             tasks._select_and_persist_execution_profile(w, sid)

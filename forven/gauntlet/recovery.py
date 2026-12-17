@@ -7,6 +7,8 @@ import importlib
 import logging
 from typing import Any
 
+from forven.gauntlet.queries import ACTIVE_WORKFLOW_SQL
+
 log = logging.getLogger(__name__)
 
 
@@ -19,15 +21,14 @@ def resolve_evidence_blocks(*, limit: int = 50) -> dict[str, int]:
     summary = {"history_requeued": 0, "archived_untestable": 0}
     with get_db() as conn:
         rows = conn.execute(
-            """SELECT st.id, st.step_key, st.workflow_id, st.status, st.updated_at, st.error_json,
+            f"""SELECT st.id, st.step_key, st.workflow_id, st.status, st.updated_at, st.error_json,
                       w.strategy_id, s.stage_changed_at
                FROM gauntlet_steps st
                JOIN gauntlet_workflows w ON w.id=st.workflow_id
                JOIN strategies s ON s.id=w.strategy_id
                WHERE st.status='blocked_data'
                  AND w.status='blocked_data' AND s.stage IN ('quick_screen','gauntlet')
-                 AND NOT EXISTS (SELECT 1 FROM gauntlet_workflows newer
-                                 WHERE newer.strategy_id=s.id AND newer.definition_version>w.definition_version)
+                 AND {ACTIVE_WORKFLOW_SQL}
                  AND json_valid(st.error_json)
                  AND json_extract(st.error_json,'$.reason_code')='insufficient_evidence'
                  AND json_extract(st.error_json,'$.retryable')=0
@@ -98,7 +99,7 @@ def resolve_dead_market_blocks(*, limit: int = 50) -> dict[str, int]:
     with get_db() as conn:
         rows = conn.execute(
             # The gate records the series it checked; fall back to the strategy's own.
-            """SELECT w.id AS workflow_id, w.strategy_id, s.stage_changed_at, st.step_key,
+            f"""SELECT w.id AS workflow_id, w.strategy_id, s.stage_changed_at, st.step_key,
                       st.status, st.updated_at, st.error_json,
                       COALESCE(json_extract(st.error_json,'$.quality.details.symbol'), s.symbol) AS symbol,
                       COALESCE(json_extract(st.error_json,'$.quality.details.timeframe'), s.timeframe) AS timeframe
@@ -107,8 +108,7 @@ def resolve_dead_market_blocks(*, limit: int = 50) -> dict[str, int]:
                JOIN strategies s ON s.id=w.strategy_id
                WHERE st.status='blocked_data'
                  AND w.status='blocked_data' AND s.stage IN ('quick_screen','gauntlet')
-                 AND NOT EXISTS (SELECT 1 FROM gauntlet_workflows newer
-                                 WHERE newer.strategy_id=s.id AND newer.definition_version>w.definition_version)
+                 AND {ACTIVE_WORKFLOW_SQL}
                  AND json_valid(st.error_json)
                  AND json_extract(st.error_json,'$.reason_code')='awaiting_data_backfill'
                ORDER BY st.updated_at, st.id""",

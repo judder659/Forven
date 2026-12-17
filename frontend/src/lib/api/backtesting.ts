@@ -793,11 +793,15 @@ export interface WalkForwardSplit {
 
 /** OOS alpha net of buy-and-hold and a zero-search trend rule (forven/baseline_hurdle.py). */
 export interface WalkForwardBaselineHurdle {
-	status?: 'pass' | 'fail' | 'insufficient_evidence' | 'error';
+	status?: 'pass' | 'fail' | 'insufficient_evidence' | 'invalid_evidence' | 'error';
 	n_days?: number;
 	active_day_pct?: number;
 	alpha_pct?: number;
-	alpha_t?: number;
+	alpha_t?: number | null;
+	alpha_se_pct?: number | null;
+	standard_error?: string;
+	hac_lags?: number;
+	measurement_error?: string;
 	beta_market?: number;
 	beta_trend?: number;
 	alpha_vs_market_pct?: number;
@@ -892,7 +896,7 @@ export interface CostStressRobustnessResult {
 	base_slippage_bps: number;
 	original: CostStressSnapshot;
 	stressed: CostStressSnapshot;
-	degradation_pct: number;
+	degradation_pct: number | null;
 	verdict: string;
 	job_id?: string;
 	persisted_result_id?: string;

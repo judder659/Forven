@@ -56,7 +56,7 @@ def test_engine_error_or_missing_result_reference_blocks_runtime(payload: dict[s
 def test_valid_required_failure_still_rejects() -> None:
     outcome = tasks._robustness_outcome(
         "monte_carlo",
-        {"result_id": "MC-1", "verdict": "FAIL", "n_simulations": 1000, "n_trades": 25},
+        {"result_id": "MC-1", "verdict": "FAIL", "n_simulations": 1000, "n_trades": 25, "max_dd_p95_ratio": 0.61},
     )
     assert outcome["status"] == "failed_gate"
 

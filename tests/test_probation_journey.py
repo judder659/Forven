@@ -21,7 +21,7 @@ from forven.robustness.engine import holdout_settings, holdout_state
 from forven.strategies import registry
 from forven.strategies.execution_contract import capture_confirmation
 from forven.util import params_fingerprint
-from tests.gauntlet_artifact_fixtures import insert_gauntlet_artifacts
+from tests.gauntlet_artifact_fixtures import bind_validation_steps, insert_gauntlet_artifacts
 from tests.test_promotion_execution_contract import _contract
 
 pytestmark = [pytest.mark.dsr_gate_default, pytest.mark.gate_plan_defaults]
@@ -106,6 +106,7 @@ def _paper_candidate(sid: str, *, slow: bool, narrow_returns: bool = False) -> N
         conn.execute("UPDATE gauntlet_steps SET status='passed' WHERE workflow_id=?", (workflow["id"],))
         conn.execute("UPDATE gauntlet_steps SET result_id=? WHERE workflow_id=? AND step_key='confirmation_backtest'",
                      (rid, workflow["id"]))
+        bind_validation_steps(conn, workflow["id"])
         conn.execute("UPDATE gauntlet_workflows SET status='passed' WHERE id=?", (workflow["id"],))
         row = dict(conn.execute("SELECT * FROM strategies WHERE id=?", (sid,)).fetchone())
         validation = capture_confirmation(conn, row)

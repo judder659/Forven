@@ -111,4 +111,6 @@ def strategy_source_identity(strategy_id: str) -> dict:
 
 def stale_source_identity(config: dict) -> bool:
     captured = config.get("execution_identity")
+    if not isinstance(captured, dict):
+        return captured is not None
     return bool(captured and captured != source_identity(str(captured.get("runtime_type") or "")))

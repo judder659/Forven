@@ -32,8 +32,8 @@ from forven.gauntlet.worker import owner_is_alive, process_owner, spare_slot
 from forven.strategies.execution_contract import contract_error
 from forven.transition_evidence import (
     VALIDATION_PENDING_STATUSES, VISIBLE_BASELINE_SQL, VISIBLE_EVIDENCE_SQL,
-    evidence_timestamp, is_nonresult_validation_row, result_object, validation_artifacts, validation_job_status,
-    validation_placeholder_current,
+    evidence_timestamp, execution_profile_trials, is_nonresult_validation_row, result_object, validation_artifacts,
+    validation_job_status, validation_placeholder_current,
 )
 
 log = logging.getLogger(__name__)
@@ -378,6 +378,28 @@ def _post_admission_cleanup(
     return False
 
 
+def _selection_history(
+    conn: sqlite3.Connection, strategy_id: str, confirmation_result_id: str,
+) -> tuple[str, int] | None:
+    """Bind the replay to the trial counts visible on the same read snapshot."""
+    profiles = execution_profile_trials(conn, strategy_id, confirmation_result_id)
+    if profiles is None:
+        return None
+    digest = hashlib.sha256(json.dumps(profiles).encode())
+    for row in conn.execute(
+        """SELECT result_id, created_at,
+                  CASE WHEN json_valid(metrics_json)
+                       THEN json_extract(metrics_json, '$.n_trials') ELSE metrics_json END,
+                  CASE WHEN json_valid(config_json)
+                       THEN json_extract(config_json, '$.n_trials', '$.discovery.trials',
+                                         '$.discovery.preview_trials') ELSE config_json END
+           FROM backtest_results WHERE strategy_id=? AND LOWER(TRIM(result_type))='optimization'
+             AND NULLIF(TRIM(deleted_at),'') IS NULL ORDER BY rowid""", (strategy_id,),
+    ):
+        digest.update(json.dumps(tuple(row), default=str, separators=(",", ":")).encode())
+    return digest.hexdigest(), profiles
+
+
 def _inputs(conn: sqlite3.Connection, claim: dict, divergence_key: _Key) -> tuple[dict, str | None]:
     """A read-only preflight, repeated in the compare-and-append transaction."""
     sid = claim["strategy_id"]
@@ -423,21 +445,27 @@ def _inputs(conn: sqlite3.Connection, claim: dict, divergence_key: _Key) -> tupl
         policy = _policy(conn, key)
     except (ValueError, AttributeError):
         return {}, "operator_review"
-    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='gauntlet_workflows'").fetchone():
-        workflow = conn.execute(
-            "SELECT id,strategy_id,status,error_json,cancelled_at FROM gauntlet_workflows "
-            "WHERE strategy_id=? ORDER BY definition_version DESC LIMIT 1",
-            (sid,),
-        ).fetchone()
-        if workflow and workflow["status"] != "passed" and not _post_admission_cleanup(conn, workflow, validation):
-            if workflow["status"] in {"failed_gate", "cancelled", "blocked_operator"}:
-                return {}, "operator_review"
-            return {}, "validation_pending"
+    if conn.execute(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('gauntlet_workflows','gauntlet_steps')",
+    ).fetchone()[0] != 2:
+        return {}, "missing_history"
+    workflow = conn.execute(
+        "SELECT id,strategy_id,status,error_json,cancelled_at FROM gauntlet_workflows "
+        "WHERE strategy_id=? ORDER BY definition_version DESC LIMIT 1",
+        (sid,),
+    ).fetchone()
+    if workflow and workflow["status"] != "passed" and not _post_admission_cleanup(conn, workflow, validation):
+        if workflow["status"] in {"failed_gate", "cancelled", "blocked_operator"}:
+            return {}, "operator_review"
+        return {}, "validation_pending"
     for artifact, job in validation_artifacts(conn, sid, None, summary_only=True):
         if (validation_job_status(result_object(artifact["metrics_json"]), job) in VALIDATION_PENDING_STATUSES
                 and validation_placeholder_current(artifact["created_at"], policy.get("forven:pipeline_thresholds"))):
             return {}, "validation_pending"
-    # Read only the selected artifact and the latest optimizer/holdout identities.
+    # Row counts alone cannot detect corrections to a completed search.
+    history = _selection_history(conn, sid, original["result_id"])
+    if history is None:
+        return {}, "missing_history"
     # All expensive reads and computation happen after the transaction closes.
     latest = conn.execute(
         """SELECT result_type, MAX(rowid) AS rid, COUNT(*) AS n FROM backtest_results
@@ -459,6 +487,7 @@ def _inputs(conn: sqlite3.Connection, claim: dict, divergence_key: _Key) -> tupl
         "oos_start": out.get("start_date"), "oos_end": out.get("end_date"),
         "is_start": ins.get("start_date"), "is_end": ins.get("end_date"),
         "result_id": original["result_id"], "contract": old, "policy": policy,
+        "selection_digest": history[0],
         "historical": [tuple(r) for r in latest], "start": original["start_date"], "end": original["end_date"],
         "as_of": cfg.get("as_of"), "whole_window": cfg.get("whole_window") is True,
     }, None

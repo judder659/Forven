@@ -17,7 +17,10 @@ of the trend rule both score ~0. The trend baseline is zero-search: Carver's
 published EWMAC speeds and forecast scalars on daily closes, clipped to the
 strategy's trade mode (long/flat, short/flat or long/short), vol-targeted,
 charged the strategy's fee + slippage on every position change, and charged
-funding when the candles carry a funding rate.
+funding when the candles carry a funding rate. The intercept standard error
+uses Bartlett-weighted Newey-West covariance at actual calendar-day lags.
+This estimates uncertainty within a run. It does not correct for the number
+of strategies or parameter choices tried.
 
 Computation lives here. ``backtest.walk_forward`` attaches the measured block,
 ``robustness.engine`` classifies it against the operator's thresholds, and the
@@ -32,7 +35,9 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-HURDLE_VERSION = 1
+from forven.strategies.funding import funding_intervals
+
+HURDLE_VERSION = 2
 HURDLE_MODES = ("off", "observe", "enforce")
 
 # Carver, "Systematic Trading": EWMAC fast spans (slow = 4x fast) and the forecast
@@ -93,7 +98,7 @@ def trend_baseline_positions(daily_close: pd.Series, trade_mode: str) -> pd.Seri
         forecast = forecast.clip(lower=0.0)
     elif mode in {"short_only", "short"}:
         forecast = forecast.clip(upper=0.0)
-    ann_vol = daily_close.pct_change().ewm(span=_VOL_SPAN_DAYS, min_periods=_VOL_SPAN_DAYS).std() * math.sqrt(
+    ann_vol = daily_close.pct_change(fill_method=None).ewm(span=_VOL_SPAN_DAYS, min_periods=_VOL_SPAN_DAYS).std() * math.sqrt(
         _DAYS_PER_YEAR
     )
     position = (forecast / 10.0) * (_TARGET_VOL / ann_vol.replace(0.0, np.nan))
@@ -106,6 +111,8 @@ def trend_baseline_daily_returns(
     *,
     cost_bps: float,
     daily_funding: pd.Series | None = None,
+    scored_returns: pd.Series | None = None,
+    scored_closes: pd.DatetimeIndex | None = None,
 ) -> tuple[pd.Series, pd.Series]:
     """Net daily returns of the trend baseline, plus a mask of days it had a forecast.
 
@@ -115,79 +122,102 @@ def trend_baseline_daily_returns(
     position = trend_baseline_positions(daily_close, trade_mode)
     live = position.notna()
     held = position.fillna(0.0)
-    gross = held.shift(1).fillna(0.0) * daily_close.pct_change().fillna(0.0)
+    # On partial OOS days use only the marked bars. A position change at
+    # the daily close incurs costs only if that close was actually scored.
+    market = daily_close.pct_change(fill_method=None) if scored_returns is None else scored_returns.reindex(held.index)
+    gross = held.shift(1).fillna(0.0) * market.fillna(0.0)
     costs = held.diff().abs().fillna(held.abs()) * (float(cost_bps) / 1e4)
+    if scored_closes is not None:
+        costs = costs.where(costs.index.isin(scored_closes), 0.0)
     net = gross - costs
     if daily_funding is not None and not daily_funding.empty:
-        funding = daily_funding.reindex(net.index).fillna(0.0)
-        net = net - held.shift(1).fillna(0.0) * funding
-    return net, live.shift(1).fillna(False).astype(bool)
+        # No scored hold on a day is free. A missing funding interval
+        # while the benchmark has exposure is an unmeasured return.
+        funding = daily_funding.reindex(net.index, fill_value=0.0)
+        exposure = held.shift(1).fillna(0.0)
+        net = net - exposure * funding.where(exposure != 0, 0.0)
+    return net, live.shift(1, fill_value=False)
 
 
-def _daily_funding(candles: pd.DataFrame, timeframe_hours: float) -> pd.Series | None:
-    """Per-day funding rate from the candles' per-hour ``funding_rate`` column."""
+def _daily_funding(
+    candles: pd.DataFrame, timeframe_hours: float, hold_starts: pd.DatetimeIndex,
+) -> pd.Series | None:
+    """Integrate each scored [open, next open) interval before grouping by day."""
     if "funding_rate" not in candles.columns:
         return None
-    rate = pd.to_numeric(candles["funding_rate"], errors="coerce")
-    rate.index = _utc_index(candles.index)
-    rate = rate[~rate.index.isna()].dropna()
-    if rate.empty:
-        return None
-    return (rate * float(timeframe_hours)).groupby(rate.index.floor("D")).sum()
+    charges, covered = funding_intervals(candles, timeframe_hours)
+    rates = pd.Series(np.where(covered, charges, np.nan), index=_utc_index(candles.index))
+    scored = rates.reindex(hold_starts)
+    daily = scored.groupby(scored.index.floor("D"))
+    return daily.sum().where(daily.count() == daily.size())
 
 
-def _strategy_daily_returns(oos_curves: list[list[dict]]) -> pd.Series:
-    """Daily OOS returns from the per-fold mark-to-market equity curves."""
+def _strategy_bar_returns(oos_curves: list[list[dict]]) -> pd.Series:
+    """Reset capital at each fold. Compound UTC days only after joining the bars."""
     pieces: list[pd.Series] = []
     for curve in oos_curves or []:
-        if not isinstance(curve, list) or not curve:
+        if not curve:
             continue
         stamps = _utc_index([point.get("timestamp") for point in curve])
-        equity = pd.Series([float(point.get("equity") or 0.0) for point in curve], index=stamps)
-        equity = equity[~equity.index.isna()]
-        equity = equity[~equity.index.duplicated(keep="last")].sort_index()
-        if equity.empty:
-            continue
-        start = float(curve[0].get("initial_equity") or equity.iloc[0] or 0.0)
-        if start <= 0:
-            continue
+        equity = pd.Series([_observation(point.get("equity")) for point in curve], index=stamps, dtype=float)
+        if stamps.hasnans or not stamps.is_monotonic_increasing or not np.isfinite(equity).all():
+            raise ValueError("Missing or unordered walk-forward equity measurements")
+        start = _observation(curve[0].get("initial_equity", equity.iloc[0]))
+        if start is None or start <= 0:
+            raise ValueError("Missing starting equity in a walk-forward fold")
         prev = equity.shift(1)
         prev.iloc[0] = start
-        # A fold that is wiped out keeps its -100% bar and earns nothing after it;
-        # dropping it would hide exactly the folds the hurdle most needs to see.
-        bar_returns = (equity / prev - 1.0).where(prev > 0, 0.0)
-        pieces.append(_daily_compound(bar_returns))
+        # Retain a wipeout and the flat bars after it.
+        pieces.append((equity / prev - 1.0).where(prev > 0, 0.0))
     if not pieces:
         return pd.Series(dtype=float)
-    daily = pd.concat(pieces)
-    # Folds never overlap; keep the first reading if a boundary day repeats.
-    return daily[~daily.index.duplicated(keep="first")].sort_index()
+    combined = pd.concat(pieces)
+    if not combined.index.is_unique or not combined.index.is_monotonic_increasing:
+        raise ValueError("Overlapping walk-forward bars")
+    return combined
 
 
-def _ols(y: np.ndarray, x: np.ndarray) -> tuple[float, float, list[float]]:
-    """Intercept, its t-stat, and the slopes of y on [1, x].
+def _hac_lags(n: int) -> int:
+    """Bartlett bandwidth for n daily observations."""
+    return min(n - 1, math.floor(4 * (n / 100) ** (2 / 9)))
 
-    Regressors with no variance over the sample are dropped (their slope is
-    reported as 0). Plain OLS standard errors: a strategy that is flat on most
-    days has many exact-zero returns, which makes this t-stat optimistic. That
-    is harmless while the t floor is 0; a positive floor needs a sturdier SE.
+
+def _ols(
+    y: np.ndarray, x: np.ndarray, days: pd.DatetimeIndex,
+) -> tuple[float, float, list[float], float | None]:
+    """Daily OLS intercept, Newey-West t-statistic, slopes and intercept standard error.
+
+    Compute only the intercept element of the sandwich covariance. Serial
+    dependence is measured at actual calendar lags, so a purge gap never
+    turns two distant observations into consecutive days.
     """
     n = len(y)
     keep = [j for j in range(x.shape[1]) if np.std(x[:, j]) > 1e-12]
     design = np.column_stack([np.ones(n)] + [x[:, j] for j in keep])
-    coef, *_ = np.linalg.lstsq(design, y, rcond=None)
-    resid = y - design @ coef
-    dof = n - design.shape[1]
-    t_stat = 0.0
-    if dof > 0:
-        s2 = float(resid @ resid) / dof
-        var = s2 * np.linalg.pinv(design.T @ design)[0, 0]
-        if var > 1e-30:
-            t_stat = float(coef[0] / math.sqrt(var))
+    coef, _, rank, _ = np.linalg.lstsq(design, y, rcond=None)
+    # Exactly replicating a benchmark must not pass a zero alpha floor
+    # because of floating-point noise in the equity curve.
+    alpha = float(coef[0]) if abs(coef[0]) > 1e-14 else 0.0
+    residuals = y - design @ coef
     slopes = [0.0] * x.shape[1]
     for pos, j in enumerate(keep):
         slopes[j] = float(coef[pos + 1])
-    return float(coef[0]), max(min(t_stat, 99.0), -99.0), slopes
+    if n <= rank:
+        return alpha, 0.0, slopes, None
+    influence = np.linalg.pinv(design)[0] * residuals
+    variance = float(influence @ influence)
+    lags = _hac_lags(n)
+    for lag in range(1, lags + 1):
+        prior = days.get_indexer(days - pd.Timedelta(days=lag))
+        matched = prior >= 0
+        covariance = influence[matched] @ influence[prior[matched]]
+        variance += 2 * (1 - lag / (lags + 1)) * float(covariance)
+    variance *= n / (n - rank)
+    if not math.isfinite(variance) or variance <= 1e-30:
+        # No residual variation is not a claim of infinite confidence.
+        return alpha, 0.0, slopes, None
+    se = math.sqrt(variance)
+    return alpha, max(min(alpha / se, 99.0), -99.0), slopes, se
 
 
 def _sharpe(values: np.ndarray) -> float:
@@ -207,30 +237,43 @@ def compute_baseline_hurdle(
     fee_bps: float,
     slippage_bps: float,
     timeframe_hours: float = 1.0,
+    include_funding: bool = True,
 ) -> dict[str, Any]:
     """Measure OOS alpha against buy-and-hold and the trend baseline.
 
     Returns the measured block only; ``evaluate_baseline_hurdle`` classifies it.
     """
     base: dict[str, Any] = {"version": HURDLE_VERSION, "method": "ols_daily_vs_buy_hold_and_ewmac_trend"}
-    strategy = _strategy_daily_returns(oos_curves)
-    if strategy.empty:
+    try:
+        strategy_bars = _strategy_bar_returns(oos_curves)
+    except (ValueError, TypeError, AttributeError):
+        return {**base, "n_days": 0, "measurement_error": "invalid or overlapping equity curves"}
+    if strategy_bars.empty:
         return {**base, "n_days": 0, "insufficient_reason": "no out-of-sample equity to measure"}
 
+    strategy = _daily_compound(strategy_bars)
+    stamps = strategy_bars.index
     close = _close_series(candles)
-    bar_returns = close.pct_change()
-    oos_stamps = pd.DatetimeIndex(
-        sorted({stamp for curve in oos_curves or [] for stamp in _utc_index([p.get("timestamp") for p in curve])})
-    ).dropna()
-    market = _daily_compound(bar_returns.reindex(oos_stamps).fillna(0.0))
+    if (not stamps.isin(close.index).all() or not np.isfinite(close).all() or (close <= 0).any()
+            or not math.isfinite(timeframe_hours) or timeframe_hours <= 0):
+        return {**base, "n_days": 0, "measurement_error": "invalid or missing benchmark prices"}
+    bar_returns = close.pct_change(fill_method=None)
+    market = _daily_compound(bar_returns.reindex(stamps).fillna(0.0))
 
     daily_close = close.groupby(close.index.floor("D")).last()
+    day = stamps.floor("D")
+    closes = day[stamps + pd.Timedelta(hours=timeframe_hours) >= day + pd.Timedelta(days=1)]
     cost_bps = float(fee_bps or 0.0) + float(slippage_bps or 0.0)
+    # Like the strategy, settle through the last open of each fold. Do
+    # not charge a hold across a fold boundary, purge or embargo.
+    hold_starts = stamps.delete(np.cumsum([len(curve) for curve in oos_curves if curve]) - 1)
     trend, trend_live = trend_baseline_daily_returns(
         daily_close,
         trade_mode,
         cost_bps=cost_bps,
-        daily_funding=_daily_funding(candles, timeframe_hours),
+        daily_funding=_daily_funding(candles, timeframe_hours, hold_starts) if include_funding else None,
+        scored_returns=market,
+        scored_closes=closes,
     )
 
     days = strategy.index.intersection(market.index).intersection(trend.index)
@@ -263,12 +306,17 @@ def compute_baseline_hurdle(
     y = strategy.reindex(days).to_numpy(float)
     m = market.reindex(days).to_numpy(float)
     b = trend.reindex(days).to_numpy(float)
-    alpha, alpha_t, (beta_market, beta_trend) = _ols(y, np.column_stack([m, b]))
-    alpha_mkt, alpha_mkt_t, _ = _ols(y, m.reshape(-1, 1))
+    if not np.isfinite(b).all():
+        return {**measured, "measurement_error": "incomplete funding for scored trend baseline holds"}
+    alpha, alpha_t, (beta_market, beta_trend), se = _ols(y, np.column_stack([m, b]), days)
+    alpha_mkt, alpha_mkt_t, _, _ = _ols(y, m.reshape(-1, 1), days)
     measured.update(
         {
-            "alpha_pct": round(alpha * _DAYS_PER_YEAR * 100.0, 3),
-            "alpha_t": round(alpha_t, 3),
+            "alpha_pct": alpha * _DAYS_PER_YEAR * 100.0,
+            "alpha_t": alpha_t,
+            "alpha_se_pct": se * _DAYS_PER_YEAR * 100.0 if se is not None else None,
+            "standard_error": "newey_west",
+            "hac_lags": _hac_lags(n_days),
             "beta_market": round(beta_market, 4),
             "beta_trend": round(beta_trend, 4),
             "alpha_vs_market_pct": round(alpha_mkt * _DAYS_PER_YEAR * 100.0, 3),
@@ -335,6 +383,9 @@ def evaluate_baseline_hurdle(block: dict | None, gauntlet_cfg: dict | None) -> d
     out["thresholds"] = {k: thresholds[k] for k in ("min_alpha_pct", "min_alpha_t", "min_oos_days")}
     out["paper_mode"] = thresholds["paper_mode"]
     out["live_mode"] = thresholds["live_mode"]
+    if out.get("measurement_error"):
+        out.update(status="invalid_evidence", invalid_fields=["baseline inputs"])
+        return out
     if out.get("error"):
         out["status"] = "error"
         return out

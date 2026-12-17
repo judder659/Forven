@@ -12,6 +12,8 @@ import hashlib
 import json
 import logging
 import re
+import sqlite3
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import uuid4
@@ -260,6 +262,7 @@ def create_hypothesis(
     novelty_score: float = 0.0,
     derived_from_hypothesis_id: str | None = None,
     feasibility: dict[str, Any] | None = None,
+    connection: sqlite3.Connection | None = None,
 ) -> dict[str, Any]:
     now_iso = _now()
     declared_feasibility = normalize_feasibility(feasibility)
@@ -282,7 +285,8 @@ def create_hypothesis(
         "derived_from_hypothesis_id": _clean_text(derived_from_hypothesis_id),
     }
 
-    with get_db() as conn:
+    # A discovery worker binds the new idea to its task in this same transaction.
+    with (get_db() if connection is None else nullcontext(connection)) as conn:
         payload["display_id"] = next_container_id(conn, "H")
         if payload["derived_from_hypothesis_id"] is not None:
             _require_existing_hypothesis(conn, payload["derived_from_hypothesis_id"])

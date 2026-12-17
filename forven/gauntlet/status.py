@@ -111,7 +111,7 @@ def _latest_robustness_results(
     strategy_id: str, current_hash: str | None = None, *, policy: dict | None = None,
 ) -> dict[str, dict[str, Any]]:
     from forven.db import get_db
-    from forven.policy import is_nonresult_wfa_row
+    from forven.policy import is_nonresult_wfa_row, measured_validation_payload, validation_staleness
 
     with get_db() as conn:
         rows = validation_artifacts(conn, strategy_id, current_hash, show_stale=True)
@@ -149,20 +149,18 @@ def _latest_robustness_results(
         # PASS/FAIL verdict is noise either way: surface it as retryable absence
         # (blocked_runtime) so run_paper_promotion_gate buckets it as
         # absent_missing (re-queue) instead of merit failed_gate or a pass.
-        insufficient_wfa = False
-        if step_key == "walk_forward" and not pending:
-            try:
-                from forven.policy import wfa_insufficient_fold_evidence
-
-                insufficient_wfa = wfa_insufficient_fold_evidence(metrics)
-            except Exception:
-                insufficient_wfa = False
+        measured = {} if pending else measured_validation_payload(result_type, metrics, config, pipeline=policy)
+        insufficient_wfa = bool(measured.get("insufficient_fold_evidence"))
+        error = measured.get("error") or config.get("error")
+        if error:
+            verdict = None
+            not_applicable = False
         latest[step_key] = {
             "result_id": row["result_id"],
             "result_type": result_type,
             "status": (
                 "blocked_runtime"
-                if insufficient_wfa
+                if insufficient_wfa or error
                 else _result_status_to_step_status(run_status, "PASS" if not_applicable else verdict)
             ),
             "verdict": "INSUFFICIENT" if insufficient_wfa else ("PASS" if not_applicable else (str(verdict).upper() if verdict else None)),
@@ -171,7 +169,7 @@ def _latest_robustness_results(
             "submitted_at": config.get("submitted_at") if isinstance(config, dict) else None,
             "completed_at": config.get("completed_at") if isinstance(config, dict) else None,
             "created_at": row["created_at"],
-            "error": config.get("error") if isinstance(config, dict) else None,
+            "error": error,
             # Fingerprint of the params this validation ran against (stamped at
             # submission by the robustness router; absent on legacy rows).
             "params_hash": config.get("params_hash") if isinstance(config, dict) else None,
@@ -179,6 +177,7 @@ def _latest_robustness_results(
             # on pre-provenance rows).
             "engine_version": config.get("engine_version") if isinstance(config, dict) else None,
             "execution_identity": config.get("execution_identity") if isinstance(config, dict) else None,
+            **validation_staleness(row, config),
         }
     return latest
 
@@ -332,30 +331,12 @@ def get_strategy_gauntlet_status(strategy_id: str, *, dry_run: bool = True) -> d
         # stale=True only when BOTH hashes are known and differ; legacy rows
         # without a stamped hash stay None ("unknown") rather than crying wolf.
         stored_hash = payload.get("params_hash")
-        from forven.strategies.identity import stale_source_identity
-
-        payload["stale_source"] = stale_source_identity(payload)
-        payload["stale"] = (
-            (stored_hash != current_params_hash) if (stored_hash and current_params_hash) else None
-        )
-        if payload["stale_source"]:
+        payload["stale"] = (stored_hash != current_params_hash) if (stored_hash and current_params_hash) else None
+        payload.setdefault("stale_source", False)
+        payload.setdefault("stale_engine", None)
+        payload.setdefault("stale_data", False)
+        if payload["stale_source"] or payload["stale_engine"] or payload["stale_data"]:
             payload["stale"] = True
-        # Engine-version staleness follows the same convention: only an explicit
-        # stamp from a different BACKTEST_ENGINE_VERSION marks the verdict stale
-        # (unstamped legacy rows stay "unknown"). A stale-engine verdict is
-        # awaiting automatic re-validation and must not be read as current.
-        stored_engine = payload.get("engine_version")
-        if stored_engine is not None:
-            from forven.engine_provenance import BACKTEST_ENGINE_VERSION
-
-            try:
-                payload["stale_engine"] = int(stored_engine) != BACKTEST_ENGINE_VERSION
-            except (TypeError, ValueError):
-                payload["stale_engine"] = None
-            if payload["stale_engine"]:
-                payload["stale"] = True
-        else:
-            payload["stale_engine"] = None
         if payload["status"] in STEP_TERMINAL_STATUSES:
             completed_tests += 1
         if payload["status"] == "passed" and payload.get("verdict") == "PASS" and not payload.get("stale"):
@@ -437,6 +418,17 @@ def get_strategy_gauntlet_status(strategy_id: str, *, dry_run: bool = True) -> d
     ready_for_paper = False
     promotion_reason: str | None = None
     pending_paper_approval_id = None
+    review_retry = None
+    recovery = None
+    operator_hold = workflow_status == "blocked_operator" or any(
+        step.get("status") == "blocked_operator" for step in steps
+    )
+    if operator_hold and strategy.get("stage") in {"quick_screen", "gauntlet"}:
+        from forven.db import get_db
+        from forven.gauntlet.engine import operator_recovery
+
+        with get_db() as conn:
+            recovery = operator_recovery(conn, clean_strategy_id)
     if normalize_stage(strategy.get("stage")) == "gauntlet":
         pending_paper_approval_id = strategy.get("pending_paper_approval_id")
         try:
@@ -447,7 +439,7 @@ def get_strategy_gauntlet_status(strategy_id: str, *, dry_run: bool = True) -> d
                 "gauntlet",
                 "paper",
                 record_rejection=False,
-                dry_run=dry_run,
+                dry_run=dry_run or operator_hold or pending_paper_approval_id is not None,
             )
         except Exception as exc:
             from forven.policy import GateRejection
@@ -464,6 +456,31 @@ def get_strategy_gauntlet_status(strategy_id: str, *, dry_run: bool = True) -> d
                 review, reason_code="operator_promotion_approval_required",
                 validation_steps=getattr(promotion_reason, "validation_steps", ()),
             )
+        elif operator_hold:
+            from forven.db import get_db
+            from forven.gauntlet.engine import ended_paper_review
+            from forven.policy import GateRejection
+
+            with get_db() as conn:
+                review_retry = ended_paper_review(conn, clean_strategy_id)
+            reason = "Review the operator hold in the Gauntlet before requesting paper promotion."
+            if review_retry:
+                reason = (
+                    f"Paper approval #{review_retry['approval_id']} was {review_retry['decision']}. "
+                    "Retry the promotion gate to request a new decision on the same evidence."
+                )
+            if not ready_for_paper and promotion_reason:
+                reason += f" Current check: {promotion_reason}"
+            ready_for_paper = False
+            promotion_reason = GateRejection(reason, reason_code="workflow_owns_transition")
+        elif workflow_status in {"pending", "running"} and current_step == "paper_promotion_gate":
+            from forven.policy import GateRejection
+
+            if ready_for_paper:
+                ready_for_paper = False
+                promotion_reason = GateRejection(
+                    "The workflow is checking the promotion gate.", reason_code="validation_in_flight",
+                )
 
     return sanitize_non_finite({
         "ok": True,
@@ -487,6 +504,8 @@ def get_strategy_gauntlet_status(strategy_id: str, *, dry_run: bool = True) -> d
         "missing_required": missing_required,
         "ready_for_paper": ready_for_paper,
         "pending_paper_approval_id": pending_paper_approval_id,
+        "paper_review_retry": review_retry,
+        "operator_recovery": recovery,
         "promotion_reason": promotion_reason,
         "promotion_reason_code": getattr(promotion_reason, "reason_code", None),
         "validation_steps": list(getattr(promotion_reason, "validation_steps", ())),

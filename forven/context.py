@@ -335,6 +335,9 @@ def build_agent_context(
         task_description: Current task description (used for the diversity guard)
         include_daily_memory: Include today's and yesterday's agent chat logs
     """
+    from forven.agents.context import _current_tools_context_var
+
+    developing = _current_tools_context_var.get() == "develop"
     parts = []
 
     # Agent's own role definition
@@ -373,7 +376,7 @@ def build_agent_context(
     if agent_mem:
         parts.append(f"# YOUR MEMORY\n{_capped_agent_memory(agent_mem, agent_id)}")
 
-    if include_daily_memory:
+    if include_daily_memory and not developing:
         today = _utc_today().isoformat()
         yesterday = _utc_yesterday().isoformat()
 
@@ -385,13 +388,21 @@ def build_agent_context(
         if yesterday_mem:
             parts.append(f"# YESTERDAY'S LOG\n{_capped_daily_log(yesterday_mem)}")
 
-    recent_task_context = _get_recent_task_context(agent_id)
+    # Runner summaries and daily logs include post-mortems and retain no
+    # scored dates. Keep curated memory and the bounded family history below.
+    recent_task_context = "" if developing else _get_recent_task_context(agent_id)
     if recent_task_context:
         parts.append(recent_task_context)
 
     diversity_guard = render_strategy_diversity_guard(task_description=task_description)
     if diversity_guard:
         parts.append(diversity_guard)
+
+    if developing:
+        # Historical skills do not say which validation dates they learned
+        # from. The gate taxonomy also includes confirmation and WFA outcomes.
+        # Both remain available to diagnostics and other non-authoring tasks.
+        return "\n\n---\n\n".join(parts)
 
     # Structured failure taxonomy — gate_rejections aggregated by family × gate ×
     # reason × regime. Written on every gate failure but never read back into any

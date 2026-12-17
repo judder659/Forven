@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { get } from 'svelte/store';
+	import { alphaUncertainty, fmtNum, fmtPct, isNum } from '$lib/utils/strategyContainer/format';
 	import { createEventDispatcher, onMount } from 'svelte';
 	import {
 		getResult,
@@ -543,7 +544,8 @@
 
 	function hurdleLabel(status: string | undefined): string {
 		if (status === 'pass') return 'BEATS BASELINES';
-		if (status === 'fail') return 'NO ALPHA';
+		if (status === 'fail') return 'BELOW HURDLE';
+		if (status === 'invalid_evidence') return 'INVALID EVIDENCE';
 		if (status === 'insufficient_evidence') return 'TOO LITTLE DATA';
 		return 'NOT MEASURED';
 	}
@@ -553,9 +555,8 @@
 		return `->paper ${at(hurdle.paper_mode)} · ->live ${at(hurdle.live_mode)}`;
 	}
 
-	function signedPct(value: number | undefined): string {
-		const n = Number(value ?? 0);
-		return `${n >= 0 ? '+' : ''}${n.toFixed(1)}%`;
+	function costDegradation(value: number | null): string {
+		return isNum(value) ? fmtPct(value, 1, false) : 'unavailable';
 	}
 
 	function methodLabel(value: unknown): string {
@@ -1111,7 +1112,7 @@
 		walk_forward: walkForwardResult ? `${(Number(walkForwardResult.degradation ?? 0) * 100).toFixed(0)}% deg · IS ${Number(walkForwardResult.avg_is_sharpe ?? 0).toFixed(2)} → OOS ${Number(walkForwardResult.avg_oos_sharpe ?? 0).toFixed(2)}` : '--',
 		monte_carlo: monteCarloResult ? `${monteCarloResult.prob_profitable ?? 0}% profitable · ${monteCarloResult.n_simulations ?? 0} sims` : '--',
 		param_jitter: paramJitterResult ? `${paramJitterResult.pct_positive_sharpe ?? 0}% +sharpe · μ ${Number(paramJitterResult.mean_sharpe ?? 0).toFixed(2)} ± ${Number(paramJitterResult.std_sharpe ?? 0).toFixed(2)}` : '--',
-		cost_stress: costStressResult ? `${costStressResult.degradation_pct ?? 0}% deg · ${costStressResult.fee_multiplier ?? '?'}× fee ${costStressResult.slippage_multiplier ?? '?'}× slip` : '--',
+		cost_stress: costStressResult ? `Degradation ${costDegradation(costStressResult.degradation_pct)} · ${costStressResult.fee_multiplier ?? '?'}× fee ${costStressResult.slippage_multiplier ?? '?'}× slip` : '--',
 		regime_split: regimeSplitResult ? `${regimeSplitResult.n_regimes ?? 0} regimes · best: ${regimeSplitResult.dominant_regime ?? '?'} · weak: ${regimeSplitResult.weakest_regime ?? '?'}` : '--',
 	} as Record<SuiteTestKey, string>;
 
@@ -1459,32 +1460,36 @@
 								<span class={`border px-1.5 py-0.5 text-[10px] font-bold ${hurdleBadge(hurdle.status)}`}>{hurdleLabel(hurdle.status)}</span>
 								<span class="text-[10px] text-sc-ink3">{hurdleEnforcement(hurdle)}</span>
 							</div>
-							{#if hurdle.alpha_pct != null}
+							{#if isNum(hurdle.alpha_pct)}
+								{@const uncertainty = alphaUncertainty(hurdle.standard_error, hurdle.alpha_se_pct, hurdle.hac_lags)}
 								<div class="mt-2 grid grid-cols-2 gap-3 sm:grid-cols-4">
 									<div>
 										<div class="text-[10px] text-sc-ink3">Alpha / yr (t)</div>
 										<div class="mt-1 font-mono text-sm {Number(hurdle.alpha_pct) > 0 ? 'text-emerald-400' : 'text-red-400'}">
-											{signedPct(hurdle.alpha_pct)} ({Number(hurdle.alpha_t ?? 0).toFixed(2)})
+											{fmtPct(hurdle.alpha_pct)} ({fmtNum(hurdle.alpha_t)})
 										</div>
 									</div>
 									<div>
 										<div class="text-[10px] text-sc-ink3">Sharpe: strategy</div>
-										<div class="mt-1 font-mono text-sm text-sc-ink2">{Number(hurdle.sharpe?.strategy ?? 0).toFixed(2)}</div>
+										<div class="mt-1 font-mono text-sm text-sc-ink2">{fmtNum(hurdle.sharpe?.strategy)}</div>
 									</div>
 									<div>
 										<div class="text-[10px] text-sc-ink3">Sharpe: buy-and-hold</div>
-										<div class="mt-1 font-mono text-sm text-sc-ink2">{Number(hurdle.sharpe?.buy_hold ?? 0).toFixed(2)}</div>
+										<div class="mt-1 font-mono text-sm text-sc-ink2">{fmtNum(hurdle.sharpe?.buy_hold)}</div>
 									</div>
 									<div>
 										<div class="text-[10px] text-sc-ink3">Sharpe: trend rule</div>
-										<div class="mt-1 font-mono text-sm text-sc-ink2">{Number(hurdle.sharpe?.trend ?? 0).toFixed(2)}</div>
+										<div class="mt-1 font-mono text-sm text-sc-ink2">{fmtNum(hurdle.sharpe?.trend)}</div>
 									</div>
 								</div>
 								<div class="mt-2 text-[10px] text-sc-ink3">
-									{hurdle.n_days ?? 0} OOS days · market beta {Number(hurdle.beta_market ?? 0).toFixed(2)} · trend beta {Number(hurdle.beta_trend ?? 0).toFixed(2)}
+									{hurdle.n_days ?? '—'} OOS days · market beta {fmtNum(hurdle.beta_market)} · trend beta {fmtNum(hurdle.beta_trend)}
 								</div>
+								{#if uncertainty}
+									<p class="mt-1 text-[11px] text-sc-ink2">{uncertainty}. This estimate covers one run and does not adjust for other strategies tested.</p>
+								{/if}
 							{:else}
-								<div class="mt-1 text-[11px] text-sc-ink2">{hurdle.insufficient_reason ?? hurdle.error ?? 'Not measured on this run.'}</div>
+								<div class="mt-1 text-[11px] text-sc-ink2">{hurdle.measurement_error ?? hurdle.insufficient_reason ?? hurdle.error ?? 'Not measured on this run.'}</div>
 							{/if}
 							{#if hurdle.reasons?.length}
 								<ul class="mt-2 list-disc space-y-0.5 pl-4 text-[11px] text-red-400">
@@ -1854,7 +1859,7 @@
 						</div>
 					</div>
 					<div class="mt-2 text-center text-xs font-mono {Number(costStressResult.degradation_pct || 0) > 50 ? 'text-red-400' : 'text-sc-ink2'}">
-						Sharpe Degradation: {costStressResult.degradation_pct}%
+						Sharpe degradation {costDegradation(costStressResult.degradation_pct)}
 					</div>
 					{#if costStressResult.original && costStressResult.stressed}
 						<div class="mt-3 bg-sc-raise p-2 flex justify-center">

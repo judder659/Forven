@@ -270,7 +270,7 @@ def test_agent_verdict_persistence_normalizes_gauntlet_aliases(forven_db):
             "status": "pass",
             "verdict": "PASS",
             "n_iterations": 25,
-            "pct_positive_sharpe": 0.85,
+            "pass_rate": 0.85,
         },
         "cost_stress": {
             "status": "pass",

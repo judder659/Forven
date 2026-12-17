@@ -357,13 +357,23 @@ def test_evolution_fast_path_blocked_by_terminally_failed_workflow(forven_db, mo
     evolution._run_testing_step_impl()
     assert promotion_attempts == []
 
-    # A PASSED terminal workflow does not block the (then no-op) fast path.
+    # A passed workflow must be dated within the current Gauntlet stay.
+    with get_db() as conn:
+        _insert_gauntlet_strategy(conn, "s-wf-failed")
+
     monkeypatch.setattr(
         store, "get_latest_workflow_for_strategy",
         lambda sid: {"id": "gw_passed", "status": "passed"},
     )
-    evolution._run_testing_step_impl()
-    assert promotion_attempts == ["s-wf-failed"]
+    outcome = evolution._run_testing_step_impl()
+    assert outcome["workflow_stale_blocked_ids"] == ["s-wf-failed"]
+    assert promotion_attempts == []
+    monkeypatch.setattr(
+        store, "get_latest_workflow_for_strategy",
+        lambda sid: {"id": "gw_passed", "status": "passed", "completed_at": _iso(datetime.now(timezone.utc))},
+    )
+    outcome = evolution._run_testing_step_impl()
+    assert promotion_attempts == ["s-wf-failed"], outcome
 
 
 # ---------------------------------------------------------------------------

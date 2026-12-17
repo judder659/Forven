@@ -1,6 +1,7 @@
 """Exercise real backtest persistence and robustness against isolated synthetic data."""
 import json
 
+import pandas as pd
 import pytest
 
 from forven.db import get_db
@@ -15,11 +16,15 @@ def test_confirmation_to_robustness_keeps_real_evidence_and_blocks_missing_tests
     from forven.gauntlet import tasks
     from forven.gauntlet.status import get_strategy_gauntlet_status
     from forven.strategies import backtest
+    from tests.test_gauntlet_research_calendar import _optimizer_config, _plan, seed_selection_history
 
     workflow = _workflow()
     with get_db() as conn:
         conn.execute("UPDATE strategies SET type=?, runtime_type=?, params=? WHERE id=?", (strategy_type, strategy_type, json.dumps({"k_period": 14, "d_period": 3, "k_oversold": 25, "k_overbought": 75}), workflow["strategy_id"]))
-    candles = _frame(n=2400)
+    # Supply a real dated confirmation and the preceding indicator warm-up.
+    window = _optimizer_config(_plan())["validation_window"]
+    candles = _frame(n=window["bars"] + 210)
+    candles.index = pd.date_range(end=window["end"], periods=len(candles), freq="4h")
     if strategy_type == "rsi_momentum":
         candles.loc[:, ["open", "close"]] = 100.0
         candles.loc[:, "high"] = 101.0
@@ -34,11 +39,15 @@ def test_confirmation_to_robustness_keeps_real_evidence_and_blocks_missing_tests
     # persistence, Monte Carlo and promotion checks remain real.
     monkeypatch.setattr(backtest, "backtest_strategy", with_local_data)
     monkeypatch.setattr(tasks, "_execution_profile_selection_enabled", lambda: False)
+    # Only one interval is provided by this fixture. Coverage is exercised in
+    # the multi-timeframe tests, not by substituting the same bars for other grids.
+    monkeypatch.setattr(tasks, "_complete_timeframe_coverage", lambda *args: {"status": "passed"})
     detail = get_workflow_detail(workflow["id"])
     for step in detail["steps"]:
         if step["step_key"] == "confirmation_backtest":
             break
         update_step_status(step["id"], "passed", output={"baseline_retained": True})
+    seed_selection_history(workflow, monkeypatch)
 
     result = resume_workflow(workflow["id"])
     assert result["last_outcome"]["status"] == "passed", result

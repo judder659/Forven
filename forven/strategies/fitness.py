@@ -1,161 +1,104 @@
-"""Fitness evaluator — scores strategies on a 0-100 scale.
+"""Research scores and selection diagnostics. The lifecycle owns all stage changes."""
 
-Combines backtest metrics into a single fitness score used for
-strategy promotion decisions (researching → paper → deployed).
+import math
+from enum import IntEnum
 
-Scoring weights:
-  - Sharpe ratio: 30% (0-100 scale, capped at Sharpe=3)
-  - Win rate: 20% (0-100 scale)
-  - Profit factor: 20% (0-100 scale, capped at PF=5)
-  - Max drawdown penalty: 15% (100 = no drawdown, 0 = 10%+ drawdown)
-  - Trade count bonus: 15% (needs minimum trades for statistical significance)
-
-Thresholds:
-  - fitness >= 60: eligible for paper trading
-  - fitness >= 70: eligible for deployment
-  - fitness < 40: retire/reject
-"""
-
-import json
-import logging
-from datetime import datetime, timezone
-
-from forven.db import get_db, init_db
-from forven.regime import HIGH_VOL, RANGE_BOUND, TREND_DOWN, TREND_UP
-from forven.policy import score_strategy, load_pipeline_config
-
-log = logging.getLogger("forven.strategies.fitness")
-
-REGIME_KEYS = [TREND_UP, TREND_DOWN, RANGE_BOUND, HIGH_VOL]
+from forven.db import kv_get, kv_read_scope
+from forven.gauntlet.queries import CANDIDATE_SQL
+from forven.policy import _normalize_pipeline_config, score_strategy
+from forven.transition_evidence import is_nonresult_validation_row, result_object
 
 
 # Alias for backtest.py compatibility
 compute_fitness_score = score_strategy
 
 
-def evaluate_all() -> list[dict]:
-    """Evaluate fitness for all strategies in the database."""
-    init_db()
-    results = []
+class SelectionSupport(IntEnum):
+    """Evidence behind a Sharpe estimate within the selection window only."""
 
-    config = load_pipeline_config()
-    paper_threshold = config.get("paper_gate", {}).get("min_fitness", 0)
-    deploy_threshold = config.get("deploy_gate", {}).get("min_fitness", 0)
-    retire_threshold = config.get("retirement", {}).get("max_fitness", -999)
-
-    with get_db() as conn:
-        rows = conn.execute("SELECT * FROM strategies").fetchall()
-
-    now = datetime.now(timezone.utc).isoformat()
-
-    from forven.brain import stage_is_param_locked
-
-    for row in rows:
-        row = dict(row)
-        # Operator-owned (paper/live) strategies have FROZEN stored metrics —
-        # never re-score/overwrite them from this background sweep.
-        if stage_is_param_locked(row.get("stage")):
-            log.info(
-                "metrics locked: %s at %s; fitness re-evaluation skipped",
-                row.get("id"), str(row.get("stage") or "").strip().lower(),
-            )
-            continue
-        metrics = json.loads(row.get("metrics", "{}") or "{}")
-
-        fitness = score_strategy(metrics)
-        compatible_regimes, is_all_rounder = _derive_regime_compatibility(metrics)
-        enriched_metrics = {
-            **(metrics if isinstance(metrics, dict) else {}),
-            "compatible_regimes": compatible_regimes,
-            "is_all_rounder": bool(is_all_rounder),
-        }
-
-        # Determine verdict
-        if fitness >= deploy_threshold:
-            verdict = "deploy_eligible"
-        elif fitness >= paper_threshold:
-            verdict = "paper_eligible"
-        elif fitness >= retire_threshold:
-            verdict = "monitor"
-        else:
-            verdict = "retire"
-
-        verdict_data = {
-            "fitness": fitness,
-            "verdict": verdict,
-            "evaluated_at": now,
-            "thresholds": {"paper": paper_threshold, "deploy": deploy_threshold, "retire": retire_threshold},
-            "compatible_regimes": compatible_regimes,
-            "is_all_rounder": bool(is_all_rounder),
-        }
-
-        # Update in DB
-        with get_db() as conn:
-            try:
-                conn.execute(
-                    "UPDATE strategies SET verdict = ?, metrics = ?, compatible_regimes = ?, updated_at = ? WHERE id = ?",
-                    (json.dumps(verdict_data), json.dumps(enriched_metrics), json.dumps(compatible_regimes), now, row["id"]),
-                )
-            except Exception:
-                # Backward-compatible fallback for older schema snapshots.
-                conn.execute(
-                    "UPDATE strategies SET verdict = ?, metrics = ?, updated_at = ? WHERE id = ?",
-                    (json.dumps(verdict_data), json.dumps(enriched_metrics), now, row["id"]),
-                )
-
-        results.append({
-            "id": row["id"],
-            "name": row.get("name", ""),
-            "fitness": fitness,
-            "verdict": verdict,
-            "metrics": enriched_metrics,
-        })
-
-        log.info("Strategy %s: fitness=%.1f verdict=%s", row["id"], fitness, verdict)
-
-    return sorted(results, key=lambda x: x["fitness"], reverse=True)
+    EXPLORATORY = 0
+    THIN = 1
+    RELIABLE = 2
+    CONSISTENT = 3
 
 
-def get_promotion_candidates() -> dict:
-    """Get strategies that should be promoted or retired based on fitness."""
-    results = evaluate_all()
+def selection_support(metrics: dict) -> SelectionSupport:
+    """Describe support across both parts of a selection backtest.
 
+    The cross-market comparison did not justify reordering trials by this
+    diagnostic. Neither this split nor its score is independent validation.
+    """
+    from forven.strategies.backtest import _MIN_RELIABLE_SHARPE_TRADES
+
+    def reliable_gain(section: object) -> SelectionSupport:
+        if not isinstance(section, dict) or section.get("funding_complete") is False:
+            return SelectionSupport.EXPLORATORY
+        try:
+            trades = float(section.get("total_trades"))
+            sharpe = float(section.get("sharpe", section.get("sharpe_ratio")))
+            net = float(section.get("total_return_pct", section.get("total_return")))
+        except (TypeError, ValueError, OverflowError):
+            return SelectionSupport.EXPLORATORY
+        if not trades.is_integer() or trades < 2 or not all(math.isfinite(v) and v > 0 for v in (sharpe, net)):
+            return SelectionSupport.EXPLORATORY
+        if trades < _MIN_RELIABLE_SHARPE_TRADES or section.get("sharpe_is_reliable") is False:
+            return SelectionSupport.THIN
+        return SelectionSupport.RELIABLE
+
+    support = reliable_gain(metrics.get("out_of_sample", metrics))
+    if support == SelectionSupport.RELIABLE and reliable_gain(metrics.get("in_sample")) == support:
+        return SelectionSupport.CONSISTENT
+    return support
+
+
+def _describe(strategy_id: str, name: str, raw: object, pipeline: dict) -> dict:
+    """A malformed or unfinished run has no fitness or lifecycle verdict."""
+    metrics = result_object(raw) or {}
+    score = 0.0
+    measured = False
+    if metrics and not is_nonresult_validation_row(metrics, {}):
+        try:
+            trades = metrics.get("total_trades", 0)
+            fields = ("sharpe", "total_return_pct", "max_drawdown_pct", "win_rate", "profit_factor")
+            if (not isinstance(trades, bool) and float(trades).is_integer() and trades >= 2
+                    and all(not isinstance(metrics.get(k), bool) and math.isfinite(metrics[k]) for k in fields)):
+                score = score_strategy(metrics, pipeline=pipeline)
+                measured = math.isfinite(score)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            pass
     return {
-        "promote_to_paper": [r for r in results if r["verdict"] == "paper_eligible" and _current_status(r["id"]) == "researching"],
-        "promote_to_deploy": [r for r in results if r["verdict"] == "deploy_eligible" and _current_status(r["id"]) in ("paper", "researching")],
-        "retire": [r for r in results if r["verdict"] == "retire"],
-        "all": results,
+        "id": strategy_id, "name": name, "fitness": score if measured else 0.0,
+        "verdict": "research" if measured else "missing_evidence",
+        "metrics": metrics if measured else {},
     }
 
 
-def _current_status(strategy_id: str) -> str:
-    """Get current status of a strategy."""
-    with get_db() as conn:
-        row = conn.execute("SELECT status FROM strategies WHERE id = ?", (strategy_id,)).fetchone()
-        return row["status"] if row else "unknown"
+def evaluate_all(*, results: dict | None = None) -> list[dict]:
+    """Describe one run or the current research inventory without publishing anything."""
+    with kv_read_scope() as conn:
+        config = kv_get("forven:pipeline_thresholds")
+        pipeline = _normalize_pipeline_config(config if isinstance(config, dict) else None)
+        if results is not None:
+            records = [
+                _describe(sid, str(result.get("name") or sid), result.get("metrics"), pipeline)
+                for sid, result in results.items() if isinstance(result, dict) and not result.get("error")
+            ]
+        else:
+            records = [
+                _describe(row["id"], row["name"], row["metrics"], pipeline)
+                for row in conn.execute(f"SELECT s.id,s.name,s.metrics FROM strategies s WHERE {CANDIDATE_SQL}")
+            ]
+    return sorted(records, key=lambda row: row["fitness"], reverse=True)
 
 
-def _derive_regime_compatibility(metrics: dict) -> tuple[list[str], bool]:
-    """Infer compatible regimes from regime-sliced metrics."""
-    regime_metrics = metrics.get("regimes", {}) if isinstance(metrics, dict) else {}
-    compatible: list[str] = []
+def get_promotion_candidates() -> dict:
+    """Retain the legacy response shape without a second promotion or retirement policy.
 
-    for regime in REGIME_KEYS:
-        data = regime_metrics.get(regime, {}) if isinstance(regime_metrics, dict) else {}
-        sharpe = float(data.get("sharpe", 0) or 0)
-        pf = float(data.get("profit_factor", 0) or 0)
-
-        # Loosened for testing — production: HIGH_VOL needs Sharpe > 1.5, others > 1.0
-        if regime == HIGH_VOL:
-            if sharpe > 0.0 and pf > 0.0:
-                compatible.append(regime)
-            continue
-
-        if sharpe > 0.0 and pf > 0.0:
-            compatible.append(regime)
-
-    is_all_rounder = all(reg in compatible for reg in (TREND_UP, TREND_DOWN, RANGE_BOUND))
-    return compatible, is_all_rounder
+    An absent deploy_gate formerly defaulted to a zero score threshold, giving
+    even empty rows a deployment label. Only the Gauntlet, paper pool and
+    probation workflows evaluate eligibility and own the corresponding moves.
+    """
+    return {"promote_to_paper": [], "promote_to_deploy": [], "retire": [], "all": evaluate_all()}
 
 
 # ── P2-2: Dual-output scoring ───────────────────────────────────────────────

@@ -9,7 +9,10 @@ after that decision (never speculatively). Covers the gate logic directly
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from forven.strategies.optimization_acceptance import (
     apply_optimized_params_if_accepted,
@@ -28,8 +31,12 @@ _OK_OPT = {
 def _wfa(fold_sharpes, *, pf=2.0, dd=0.10, trades=40, verdict="PASS"):
     """Build a walk_forward-shaped result with the keys the gate reads."""
     splits = [
-        {"out_of_sample": {"sharpe": s, "profit_factor": pf, "max_drawdown_pct": dd, "total_trades": trades}}
-        for s in fold_sharpes
+        {
+            "split": i, "oos_bars": 24,
+            "date_range": {"split_at": f"2024-08-{i:02}T00:00:00Z", "end": f"2024-08-{i:02}T23:00:00Z"},
+            "out_of_sample": {"sharpe": s, "profit_factor": pf, "max_drawdown_pct": dd, "total_trades": trades},
+        }
+        for i, s in enumerate(fold_sharpes, start=1)
     ]
     return {
         "dataset_fingerprint": "fixture-dataset",
@@ -39,6 +46,7 @@ def _wfa(fold_sharpes, *, pf=2.0, dd=0.10, trades=40, verdict="PASS"):
             "profit_factor": pf,
             "max_drawdown_pct": dd,
             "total_trades": trades,
+            "total_return_pct": .04,
         },
         "verdict": verdict,
     }
@@ -331,6 +339,62 @@ def test_decide_before_apply_no_speculative_write_on_reject():
     assert writes == []  # rejected candidate never touches the strategy
 
 
+@pytest.mark.parametrize("bad", [
+    "fewer_folds", "missing_fold", "bad_sharpe", "missing_baseline_sharpe", "single_active_fold",
+    "different_dates", "partial_funding", "missing_candidate_dd", "unknown_pf", "bad_trade_count",
+])
+def test_incomplete_or_unpaired_comparison_never_changes_parameters(bad: str) -> None:
+    baseline, candidate = _wfa([.1, .1, .1]), _wfa([2., 2., 2.])
+    if bad == "fewer_folds":
+        candidate["splits"].pop()
+    elif bad == "missing_fold":
+        candidate["splits"][1].pop("out_of_sample")
+    elif bad == "bad_sharpe":
+        candidate["splits"][1]["out_of_sample"]["sharpe"] = float("inf")
+    elif bad == "missing_baseline_sharpe":
+        baseline["splits"][0]["out_of_sample"].pop("sharpe")
+    elif bad == "single_active_fold":
+        for fold in candidate["splits"][1:]:
+            fold["out_of_sample"].update(total_trades=0, sharpe=0)
+    elif bad == "different_dates":
+        candidate["splits"][1]["date_range"]["end"] = "2024-08-30T00:00:00Z"
+    elif bad == "partial_funding":
+        candidate["aggregate_oos"]["funding_complete"] = False
+    elif bad == "missing_candidate_dd":
+        candidate["aggregate_oos"].pop("max_drawdown_pct")
+    elif bad == "unknown_pf":
+        baseline["aggregate_oos"].pop("profit_factor")
+    elif bad == "bad_trade_count":
+        candidate["aggregate_oos"]["total_trades"] = 99.5
+    out, writes, _ = _apply({"period": 10}, {"period": 5}, baseline, candidate)
+    assert not out["applied"] and out["code"] == "insufficient_data"
+    assert not writes
+
+
+def test_better_sharpe_cannot_justify_a_negative_net_return() -> None:
+    baseline, candidate = _wfa([.4, .4]), _wfa([2., 2.])
+    candidate["aggregate_oos"]["total_return_pct"] = -.02
+    out, writes, _ = _apply({"period": 10}, {"period": 5}, baseline, candidate)
+    assert out["code"] == "worse_oos" and not writes
+    assert not out["decision"]["rules"]["positive_net_return"]["passed"]
+
+
+@pytest.mark.parametrize("change", [
+    {"minimum_validation_bars": 420},  # previous Gauntlet without a separate comparison slice
+    {"validation_not_before": "2024-07-05"},
+    {"leverage": 5.0},
+])
+def test_old_or_incompatible_optimizer_context_never_spends_confirmation(
+    change: dict,
+) -> None:
+    out, writes, mock = _apply(
+        {"period": 10, "leverage": 1.}, {"period": 5, "leverage": 1.},
+        _wfa([.1, .1]), _wfa([2., 2.]), opt={**_OK_OPT, **change},
+    )
+    assert out["code"] == "precheck_failed" and not writes
+    mock.assert_not_called()
+
+
 def test_param_locked_strategy_not_mutated():
     with patch("forven.brain.stage_is_param_locked", return_value=True):
         out, writes, mock = _apply(
@@ -423,13 +487,17 @@ _DZ_TYPE = "zz_dz_bakeoff_s99999"
 _DZ_RUNTIME = "imported__dropzone_zz_dz_bakeoff_s99999_deadbeef0000"
 
 
-def _sandbox_apply_step(strategy_id):
+def _sandbox_apply_step(strategy_id: str, monkeypatch: pytest.MonkeyPatch) -> tuple[dict, dict, dict]:
     """A gauntlet-stage dropzone row whose workflow holds a validated optimization."""
     from forven.api_core import _persist_backtest_result_row
     from forven.db import get_db
     from forven.gauntlet.settings import build_settings_snapshot
     from forven.gauntlet.store import create_or_get_workflow, get_workflow_detail, update_step_status
+    from tests.test_gauntlet_research_calendar import CREATED, SEAL, _optimizer_config, _plan
 
+    plan = _plan()
+    monkeypatch.setattr("forven.research_contract.research_read_cutoff", lambda: SEAL)
+    config = {**_OK_OPT, **_optimizer_config(plan), "as_of": CREATED, "best_params": {"lookback": 30}}
     with get_db() as conn:
         conn.execute(
             "INSERT INTO strategies (id, name, type, runtime_type, sandbox_only, symbol, timeframe, params, metrics, "
@@ -440,38 +508,61 @@ def _sandbox_apply_step(strategy_id):
     _persist_backtest_result_row(
         result_id=f"opt-{strategy_id}", strategy_id=strategy_id, result_type="optimization",
         symbol="SOL", timeframe="4h", start_date=None, end_date=None,
-        metrics={}, config={**_OK_OPT, "best_params": {"lookback": 30}},
-        created_at="2026-01-01T00:00:00+00:00",
+        metrics={"status": "succeeded"}, config=config, created_at=CREATED,
     )
     workflow = create_or_get_workflow(
         strategy_id=strategy_id, created_by="pytest", settings_snapshot=build_settings_snapshot(),
     )
     steps = {step["step_key"]: step for step in get_workflow_detail(workflow["id"])["steps"]}
     update_step_status(
+        steps["quick_screen"]["id"], "passed", output={"research_calendar": plan.as_dict()},
+    )
+    update_step_status(
         steps["validation_optimization"]["id"], "passed",
         output={"result_id": f"opt-{strategy_id}", "timeframe": "4h"},
     )
-    return workflow, steps["apply_optimized_defaults"]
+    return workflow, steps["apply_optimized_defaults"], config
 
 
-def test_gauntlet_bakeoff_runs_sandbox_strategy_under_runtime_type(forven_db):
+def _sandbox_wfa(config: dict, sharpes: list[float]) -> dict:
+    """Pair the two mock runs over the actual 4h comparison slice."""
+    comparison = config["optimizer_validation_window"]
+    result = _wfa(sharpes)
+    result["oos_start"] = comparison["start"]
+    first = datetime.fromisoformat(comparison["start"])
+    bars = comparison["bars"] // comparison["n_splits"]
+    for fold in result["splits"]:
+        last = first + timedelta(hours=4 * (bars - 1))
+        fold.update(oos_bars=bars, date_range={"split_at": first.isoformat(), "end": last.isoformat()})
+        first = last + timedelta(hours=4)
+    return result
+
+
+def test_gauntlet_bakeoff_runs_sandbox_strategy_under_runtime_type(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """REGRESSION (S11388, 2026-10-01): the gauntlet passed the bare container
     type, an orphan in this process, so no drop-zone candidate was ever judged."""
     from forven.gauntlet.tasks import run_apply_optimized_defaults
 
-    workflow, apply_step = _sandbox_apply_step("SOPT_DZ")
-    ctx, mock = _patch_walk_forward(_wfa([0.5, 0.5, 0.5]), _wfa([1.2, 1.1, 1.3]))
+    workflow, apply_step, config = _sandbox_apply_step("SOPT_DZ", monkeypatch)
+    ctx, mock = _patch_walk_forward(_sandbox_wfa(config, [0.5, 0.5, 0.5]), _sandbox_wfa(config, [1.2, 1.1, 1.3]))
     with ctx:
         result = run_apply_optimized_defaults(workflow, apply_step)
 
     assert mock.call_count == 2, "baseline + candidate bake-off must actually run"
     assert [call.kwargs["strategy_type"] for call in mock.call_args_list] == [_DZ_RUNTIME, _DZ_RUNTIME]
+    for call in mock.call_args_list:
+        assert call.kwargs["oos_start"] == config["optimizer_validation_window"]["start"]
+        assert call.kwargs["end_date"] == config["selection_window"]["end"] < config["validation_not_before"]
     assert result["status"] == "passed"
     assert not result.get("baseline_retained")
     assert _strategy_params("SOPT_DZ") == {"lookback": 30}
 
 
-def test_gauntlet_bakeoff_for_sandbox_strategy_clears_the_orphan_guard(forven_db, monkeypatch):
+def test_gauntlet_bakeoff_for_sandbox_strategy_clears_the_orphan_guard(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The REAL walk_forward, stopped at the step after its orphan guard."""
     from forven.gauntlet.tasks import run_apply_optimized_defaults
     from forven.strategies import backtest as bt
@@ -480,13 +571,36 @@ def test_gauntlet_bakeoff_for_sandbox_strategy_clears_the_orphan_guard(forven_db
     # The pre-fix input: the bare container type dies on the guard.
     assert "orphan" in bt.walk_forward("S", "SOL", _DZ_TYPE, {"lookback": 20})["error"]
 
-    workflow, apply_step = _sandbox_apply_step("SOPT_DZG")
+    workflow, apply_step, _ = _sandbox_apply_step("SOPT_DZG", monkeypatch)
     result = run_apply_optimized_defaults(workflow, apply_step)
 
     reason = result["acceptance"]["reason"]
     assert "sentinel: guard cleared" in reason
     assert "orphan" not in reason
     assert _strategy_params("SOPT_DZG") == {"lookback": 20}
+
+
+@pytest.mark.parametrize("missing", ["screen", "metrics"])
+def test_sandbox_bakeoff_requires_dated_screen_and_measured_optimizer(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch, missing: str,
+) -> None:
+    from forven.db import get_db
+    from forven.gauntlet.tasks import run_apply_optimized_defaults
+
+    workflow, step, _ = _sandbox_apply_step("SOPT_MISSING", monkeypatch)
+    with get_db() as conn:
+        if missing == "screen":
+            conn.execute(
+                "UPDATE gauntlet_steps SET output_json='{}' WHERE workflow_id=? AND step_key='quick_screen'",
+                (workflow["id"],),
+            )
+        else:
+            conn.execute("UPDATE backtest_results SET metrics_json='{}' WHERE result_id='opt-SOPT_MISSING'")
+    with patch("forven.strategies.backtest.walk_forward") as walk_forward:
+        result = run_apply_optimized_defaults(workflow, step)
+    walk_forward.assert_not_called()
+    assert result["status"] == "blocked_operator" and result["reason_code"] == "missing_evidence"
+    assert _strategy_params("SOPT_MISSING") == {"lookback": 20}
 
 
 def test_unvalidated_optimization_never_writes_params(forven_db):

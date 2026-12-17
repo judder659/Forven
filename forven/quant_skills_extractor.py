@@ -181,7 +181,11 @@ def maybe_extract(backtest_result: dict) -> None:
     Checks if the result is worth analyzing, then runs extraction
     in a background thread to avoid blocking.
     """
+    from forven.strategies.execution_costs import selection_funding_incomplete
+
     metrics = backtest_result.get("metrics", backtest_result)
+    if selection_funding_incomplete(metrics) or metrics.get("validation_status") == "funding_incomplete":
+        return
     total_trades = int(metrics.get("total_trades", 0))
 
     if total_trades < MIN_TRADES:

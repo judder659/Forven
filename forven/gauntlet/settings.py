@@ -93,3 +93,35 @@ def build_settings_snapshot() -> dict[str, Any]:
         },
         "pipeline_settings": pipeline_settings,
     }
+
+
+def selection_inputs(
+    symbol: str, timeframe: str, *, created_at: str, settings: dict | None,
+    screen_days: int | None, include_sweep: bool,
+) -> tuple[dict[str, Any], dict[str, object]]:
+    """Snapshot the planner inputs and first candle dates without reading returns."""
+    from forven.api_core import stage_backtest_duration_days
+    from forven.data import coverage_entry, parquet_path
+    from forven.dataeng.coverage import canonical_market_symbol
+    from forven.research_contract import get_effective_research_settings
+    from forven.research_holdout import current_cutoff, normalize_settings
+
+    holdout = normalize_settings(get_effective_research_settings().get("research_holdout"))
+    cutoff = current_cutoff(holdout, now=created_at)
+    if holdout["enabled"] and cutoff is None:
+        raise ValueError("No valid cutoff for the protected research period")
+    snapshot = build_settings_snapshot() if settings is None else settings
+    intervals = {timeframe}
+    if include_sweep:
+        sweep = (snapshot.get("workflow") or {}).get("sweep_timeframes")
+        intervals.update(tf.lower() for tf in _as_string_list(sweep or None, ["15m", "1h", "4h", "1d"]))
+    market = canonical_market_symbol(symbol) or symbol
+    first_bars = {
+        tf: (coverage_entry(parquet_path(market, tf)) or {}).get("from") for tf in intervals
+    }
+    return {
+        "created_at": created_at, "cutoff": cutoff, "settings": snapshot,
+        "screen_days": screen_days or stage_backtest_duration_days("quick_screen"),
+        "optimization_days": stage_backtest_duration_days("optimization"),
+        "sweep_days": stage_backtest_duration_days("timeframe_sweep"),
+    }, first_bars

@@ -203,6 +203,8 @@ def verdict(split: Mapping[str, Any], hurdle: Mapping[str, Any], min_trades: int
         reasons.append(f"lost money on the held-back period ({net * 100:+.1f}%)")
     if hurdle.get("status") == "fail":
         reasons.extend(hurdle.get("reasons") or ["no alpha over buy-and-hold and the trend baseline"])
+    if not reasons and hurdle.get("status") in {"error", "invalid_evidence"}:
+        return "REVIEW", ["The held-back baseline measurement is invalid. Review the original test."]
     return ("FAIL" if reasons else "PASS"), reasons
 
 

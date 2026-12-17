@@ -8,7 +8,7 @@ import re
 import threading
 import time
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import timezone
@@ -729,8 +729,8 @@ class BinancePriceFeed:
 # mis-charged funding by 2x (8x at 1h) in the backtest, the kernel's in-walk
 # accrual and the paper book alike. Same class as the 2026-07-07 basket incident
 # (a single whole-file divisor inflated funding ~8x and corrupted the
-# cross-sectional ranking). Every series is now converted PER PRINT off the gap
-# to the next settlement — see funding_interval_hours_per_print.
+# cross-sectional ranking). Convert using the interval ending at each print.
+# The next settlement may lie in confirmation or in the protected period.
 _FUTURES_BINANCE_EXCHANGE = None
 DEFAULT_FUNDING_INTERVAL_HOURS = 8.0
 MIN_FUNDING_INTERVAL_HOURS = 1.0
@@ -757,40 +757,27 @@ _SERIES_CACHE_TTL = 300.0  # funding events are 4-8h apart; 5-min cache is plent
 _FUNDING_LIVE_EMPTY_AT: dict[str, float] = {}
 
 
-def funding_interval_hours_per_print(timestamps_ms) -> list[float]:
-    """Settlement interval (hours) for each funding print, in input order.
+def funding_interval_hours_per_print(timestamps_ms: Iterable[int]) -> list[float]:
+    """Infer each settled interval from its own and the preceding timestamp.
 
-    A print stamped at ``t`` is the rate for the interval ENDING at the next
-    print, so its own interval is the gap to the FOLLOWING print, clamped to
-    [1h, 24h]. The final print has no successor and takes the series median
-    (``DEFAULT_FUNDING_INTERVAL_HOURS`` when that median is itself unusable).
-
-    Per-print (not whole-file-median) because a file can carry mixed cadences —
-    the exact failure a single divisor cannot survive (2026-07-07: a keepalive
-    backfill flipped the measured cadence mid-day). Input MUST be sorted
-    ascending; returns [] for empty input.
+    A later cadence change must never rescale a rate the strategy has already
+    seen. Callers load a short prefix so the first requested settlement also
+    has a predecessor. Only an initial print or outage needs the historical
+    eight-hour fallback. Millisecond publication jitter is not a new schedule.
     """
-    stamps = [int(ts) for ts in timestamps_ms]
-    if not stamps:
-        return []
-    gaps: list[float | None] = []
-    for idx in range(len(stamps) - 1):
-        hours = (stamps[idx + 1] - stamps[idx]) / 3_600_000.0
-        gaps.append(hours if hours > 0 else None)
-    gaps.append(None)  # last print: no successor to measure against
-
-    measured = sorted(value for value in gaps if value is not None)
-    if measured:
-        mid = len(measured) // 2
-        median = measured[mid] if len(measured) % 2 else (measured[mid - 1] + measured[mid]) / 2.0
-    else:
-        median = DEFAULT_FUNDING_INTERVAL_HOURS
-    if not (MIN_FUNDING_INTERVAL_HOURS <= median <= MAX_FUNDING_INTERVAL_HOURS):
-        median = DEFAULT_FUNDING_INTERVAL_HOURS
-    return [
-        min(max(median if value is None else value, MIN_FUNDING_INTERVAL_HOURS), MAX_FUNDING_INTERVAL_HOURS)
-        for value in gaps
-    ]
+    hours = []
+    previous = None
+    for timestamp in timestamps_ms:
+        stamp = int(timestamp)
+        elapsed = (stamp - previous) / 3_600_000. if previous is not None else 0.
+        nearest = round(elapsed)
+        if abs(elapsed - nearest) <= 1. / 3600:
+            elapsed = float(nearest)
+        if not MIN_FUNDING_INTERVAL_HOURS <= elapsed <= DEFAULT_FUNDING_INTERVAL_HOURS:
+            elapsed = DEFAULT_FUNDING_INTERVAL_HOURS
+        hours.append(elapsed)
+        previous = stamp
+    return hours
 
 
 def _to_per_hour_funding(raw: list[tuple[int, float]]) -> list[tuple[int, float]]:
@@ -843,9 +830,7 @@ def _fetch_binance_funding_series_raw(symbol: str, start_ms: int, end_ms: int) -
         if len(batch) < per_call or last_ts >= end_ms or last_ts <= since:
             break
         since = last_ts + 1
-    # Returned unconverted: fetch_binance_funding_series converts per print after
-    # windowing, so the divisor is this symbol's own observed cadence (see the
-    # section comment above / funding_interval_hours_per_print).
+    # Preserve the prefix until each settlement has its own measured divisor.
     return raw
 
 
@@ -879,13 +864,13 @@ def _read_binance_funding_parquet_series(symbol: str, start_ms: int, end_ms: int
             .astype("int64")
             // 1_000_000
         )
-        # Convert on the WHOLE file before windowing: a print's interval is the
-        # gap to the NEXT print, so trimming to [start, end] first would strand
-        # the window's last print on the median fallback.
+        # Include a predecessor for the first requested print. Exclude all
+        # subsequent prints before any conversion, even in a longer local file.
+        prefix = start_ms - int(MAX_FUNDING_INTERVAL_HOURS * 3_600_000)
         raw = [
             (int(ts), float(rate))
             for ts, rate in zip(ts_ms, df["funding_rate"])
-            if pd.notna(rate)
+            if prefix <= ts <= end_ms and pd.notna(rate)
         ]
         out = [pair for pair in _to_per_hour_funding(raw) if start_ms <= pair[0] <= end_ms]
         if out:
@@ -934,7 +919,10 @@ def fetch_binance_funding_series(coin: str, start_ms: int | None = None, end_ms:
         live_empty_at = _FUNDING_LIVE_EMPTY_AT.get(symbol)
         if live_empty_at is None or (now - live_empty_at) >= _SERIES_CACHE_TTL:
             try:
-                rows = _fetch_binance_funding_series_raw(symbol, start_ms, end_ms)
+                prefix = max(0, start_ms - int(MAX_FUNDING_INTERVAL_HOURS * 3_600_000))
+                rows = _fetch_binance_funding_series_raw(symbol, prefix, end_ms)
+                if not any(start_ms <= ts <= end_ms for ts, _ in rows):
+                    rows = []
             except Exception as exc:
                 log.warning(
                     "Binance funding fetch failed for %s (%s); falling back to on-disk parquet",
@@ -947,14 +935,13 @@ def fetch_binance_funding_series(coin: str, start_ms: int | None = None, end_ms:
         per_hour = False
         if not rows:
             rows = _read_binance_funding_parquet_series(symbol, start_ms, end_ms)
-            per_hour = True  # converted over the whole file, independent of the window
+            per_hour = True  # already normalized with a preceding interval
         if rows:
             _FUNDING_SERIES_CACHE[symbol] = (now, start_ms, end_ms, rows, per_hour)
-    window = [(ts, rate) for ts, rate in rows if start_ms <= ts <= end_ms]
-    # Live prints are converted after windowing — the window's last print takes the
-    # window's median interval — so a covering cached fetch returns exactly what a
-    # fresh fetch of this window would.
-    return window if per_hour else _to_per_hour_funding(window)
+    if not per_hour:
+        prefix = start_ms - int(MAX_FUNDING_INTERVAL_HOURS * 3_600_000)
+        rows = _to_per_hour_funding([(ts, rate) for ts, rate in rows if prefix <= ts <= end_ms])
+    return [(ts, rate) for ts, rate in rows if start_ms <= ts <= end_ms]
 
 
 def fetch_binance_oi_series(coin: str, start_ms: int | None = None, end_ms: int | None = None, *, interval: str = "1h") -> list[tuple[int, float]]:
