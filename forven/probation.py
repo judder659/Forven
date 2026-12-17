@@ -49,7 +49,7 @@ READY_KV_KEY = "forven:probation:ready"
 # Bump when entry_check's checks or their sizing change, so a ready list written
 # by older code is recomputed instead of shown (after #246 a pre-restart list
 # still sized every strategy at full size and read "no room live").
-READY_FORMAT = 12
+READY_FORMAT = 13
 # A list older than this is recomputed on read (the watchdog writes it hourly).
 READY_MAX_AGE_SECONDS = 2 * 3600
 # Held-back tests the hourly watchdog may start per run for strategies that pass
@@ -99,7 +99,7 @@ def _parse_ts(value: object) -> datetime | None:
 
 def _json(value: object, default):
     if isinstance(value, (dict, list)):
-        return value
+        return value if isinstance(value, type(default)) else default
     try:
         parsed = json.loads(value) if value else default
     except (TypeError, ValueError):
@@ -198,6 +198,25 @@ def list_records(states: frozenset[str] | set[str] | None = None) -> list[dict[s
     return [r for r in out if r and (states is None or r["state"] in states)]
 
 
+def _probation_count(conn: Any) -> int:
+    """Count paused and exiting strategies too. Demotions never need a free slot."""
+    marks = ",".join("?" for _ in rules.IN_PROBATION)
+    return int(conn.execute(
+        f"SELECT COUNT(*) FROM strategy_probation WHERE state IN ({marks})", tuple(rules.IN_PROBATION)
+    ).fetchone()[0])
+
+
+def _allocation_block(strategy_id: str, size: float, *, conn: Any = None) -> str | None:
+    """Use the same wallet and conflict guard at entry and each proposed size."""
+    try:
+        with _db().kv_read_scope(connection=conn) as read_conn:
+            return _mod("forven.exchange.risk").go_live_refusal(
+                read_conn, strategy_id, candidate_weight=size / 100.0
+            )
+    except Exception as exc:  # noqa: BLE001
+        return f"live admission check unavailable: {exc}"
+
+
 def _save(
     strategy_id: str, *, conn: Any = None, expected: dict | None = None,
     evidence_version: str | None = None, **fields,
@@ -225,6 +244,8 @@ def _save(
                     raise ProbationError(blocked or "Probation is no longer active")
                 if not evidence_version or _live_inputs(strategy_id, current["entered_at"], conn=conn)[-1] != evidence_version:
                     raise ProbationError("Live evidence changed. Recheck eligibility before increasing size.")
+                if refusal := _allocation_block(strategy_id, fields["size_pct"], conn=conn):
+                    raise ProbationError(f"Live admission: {refusal}")
         updated_at = _iso()
         current.update(fields)
         history = list(current.get("history") or [])
@@ -338,7 +359,8 @@ def _strategy_row(strategy_id: str):
 
 
 def _stage(row) -> str:
-    return str((row["stage"] if row else None) or (row["status"] if row else "") or "").strip().lower()
+    stage = str((row["stage"] if row else None) or (row["status"] if row else "") or "").strip().lower()
+    return "live_graduated" if stage in {"deployed", "live"} else stage
 
 
 def _finite(value: object) -> float | None:
@@ -480,7 +502,12 @@ def _live_inputs(
             # currently in force. Do not persist normalization or start a job.
             stored = conn.execute("SELECT value FROM kv WHERE key='forven:pipeline_thresholds'").fetchone()
             cfg = policy._normalize_pipeline_config(json.loads(stored[0]) if stored else None)
-    gates = (rules.settings(cfg), _mod("forven.live_evidence").settings(cfg))
+        gate = _mod("forven.live_evidence").settings(cfg)
+        breadth = None
+        if gate["live_require_breadth"]:
+            saved = conn.execute("SELECT value FROM kv WHERE key=?", (f"forven:breadth:{strategy_id}",)).fetchone()
+            breadth = saved[0] if saved else None
+    gates = (rules.settings(cfg), gate, breadth)
     coin = _home_coin(policy, strategy_id, row["symbol"])
     contract, error = _binding(row)
     if error:
@@ -764,12 +791,16 @@ def live_record(strategy_id: str, rec: dict | None, cfg: dict | None = None) -> 
     # Keep measurable exposure in the loss controls even when an old or mismatched
     # execution cannot be used to earn additional size.
     live: list[float] = []
+    dollars: list[float] = []
     qualified = 0
     seen = set()
+    now = _now()
     for trade in trades:
         sd = _json(trade.get("signal_data"), {})
         opened, closed = _parse_ts(trade["opened_at"]), _parse_ts(trade["closed_at"])
-        if not opened or not closed or closed < opened or str(trade["execution_type"]).lower() != "live":
+        if (not opened or not closed or not opened <= closed <= now
+                or str(trade["execution_type"]).lower() != "live"
+                or sd.get("paper_test_simulation") or sd.get("forced_test_signal")):
             continue
         # Price-only estimates cannot prove a reconciled return.
         cash = trade.get("pnl_usd") if trade.get("pnl_usd") is not None else trade.get("pnl")
@@ -787,11 +818,14 @@ def live_record(strategy_id: str, rec: dict | None, cfg: dict | None = None) -> 
         if value is None:
             continue
         live.append(value)
-        if (sd.get("kernel_managed") and result_id and sd.get("validation_result_id") == result_id
+        if (sd.get("kernel_managed") == 1 and result_id and sd.get("validation_result_id") == result_id
+                and sd.get("funding_complete", True) is True
+                and (not sd.get("validation_timeframe") or sd["validation_timeframe"] == timeframe)
                 and coin and str(trade["asset"]).upper() == coin
                 and str(trade["direction"]).lower() in sides
                 and timeframe and trade["timeframe"] == timeframe):
             qualified += 1
+            dollars.append(net)
     unresolved = len(trades) - qualified
     total = _finite(math.fsum(live) * 100.0) if live and not unresolved else None
     backtest, bt_info = backtest_returns(strategy_id, cfg)
@@ -808,6 +842,7 @@ def live_record(strategy_id: str, rec: dict | None, cfg: dict | None = None) -> 
         "closed_trades": len(trades),
         "unresolved_trades": unresolved,
         "live_return_pct": total,
+        "live_net_usd": _finite(math.fsum(dollars)) if dollars and not unresolved else None,
         "live_drawdown_pct": round(rules.max_drawdown(live) * 100.0, 3) if live else 0.0,
         "drawdown_limit_pct": (
             round(bt_dd * float(k["demote_drawdown_multiple"]) * 100.0, 3) if bt_dd else None
@@ -989,6 +1024,8 @@ def admission_version(row: Any, *, conn: Any = None) -> str:
         stored = conn.execute("SELECT value FROM kv WHERE key='forven:pipeline_thresholds'").fetchone()
         cfg = policy._normalize_pipeline_config(json.loads(stored[0]) if stored else None)
         k = rules.settings(cfg)
+        if k["max_strategies"] and _probation_count(conn) >= k["max_strategies"]:
+            raise ProbationError("All probation slots are occupied. Keep collecting paper evidence.")
         required = [test for test, _ in rules.required_robustness_tests(k)]
         verdicts = robustness_verdicts(row["id"], required, contract=contract, cfg=cfg) if required else {}
     return _evidence_version(row, contract, coin, rows, (_admission_inputs(cfg, k, verdicts), sources))
@@ -1056,7 +1093,7 @@ def entry_check(
                              "Reconcile incomplete or duplicate paper trades",
                              code="unresolved_paper_trades"))
     elif paper_return is not None:
-        checks.append(_check("paper_breakeven", f"{coin} paper at breakeven or better", paper_return >= 0,
+        checks.append(_check("paper_breakeven", f"{coin} paper profit after costs", paper_return > 0,
                              f"{coin} net result {paper_return:+.6g}%"))
     elif need == 0:
         checks.append(_check("paper_breakeven", f"{coin} paper result", False,
@@ -1164,13 +1201,7 @@ def entry_check(
             f"backtest trades unavailable: {exc}",
         ))
 
-    try:
-        with _db().kv_read_scope() as conn:
-            refusal = _mod("forven.exchange.risk").go_live_refusal(
-                conn, strategy_id, candidate_weight=float(k["start_size_pct"]) / 100.0
-            )
-    except Exception as exc:  # noqa: BLE001
-        refusal = f"live admission check unavailable: {exc}"
+    refusal = _allocation_block(strategy_id, float(k["start_size_pct"]))
     try:
         netting_on = bool(_mod("forven.live_netting").enabled())
     except Exception:  # noqa: BLE001
@@ -1216,9 +1247,10 @@ def entry_check(
                 f"demoted {days} of {wait} days ago",
             ))
 
-    in_now = len(list_records(rules.IN_PROBATION))
     cap = int(k["max_strategies"])
     if cap:
+        with _db().kv_read_scope() as conn:
+            in_now = _probation_count(conn)
         checks.append(_check(
             "capacity", "Room in probation", in_now < cap, f"{in_now} of {cap} strategies in probation",
         ))
@@ -1606,6 +1638,16 @@ def start(
     return status(strategy_id, cfg)
 
 
+def _live_profit_block(record: dict) -> str | None:
+    """A small winning trade can hide a larger dollar loss in the margin returns."""
+    total, cash = _finite(record.get("live_return_pct")), _finite(record.get("live_net_usd"))
+    if total is None or cash is None or record.get("unresolved_trades"):
+        return "Reconcile live returns and net dollars before increasing size."
+    if total <= 0 or cash <= 0:
+        return f"Both live margin returns ({total:+.6g}%) and net dollars ({cash:+.6g} USD) must be positive."
+    return None
+
+
 def _size_increase_block(record: dict, entry_block: str | None, k: dict) -> str | None:
     if entry_block:
         return entry_block
@@ -1617,7 +1659,7 @@ def _size_increase_block(record: dict, entry_block: str | None, k: dict) -> str 
         return "Resolve the demotion trigger before increasing size: " + "; ".join(
             trigger["label"] for trigger in record["triggers"]
         )
-    return None
+    return _live_profit_block(record)
 
 
 def _earned_size(record: dict, k: dict) -> float:
@@ -1680,16 +1722,19 @@ def graduation_check(strategy_id: str, rec: dict, cfg: dict | None = None, recor
         range_ok = not record["triggers"]
         range_detail = "; ".join(t["label"] for t in record["triggers"]) or "no demotion trigger hit"
     total = record["live_return_pct"]
-    measured = total is not None and not record.get("unresolved_trades")
+    profit_block = _live_profit_block(record)
     checks = [
         _check("live_trades", "Live trades", record["live_trades"] >= need, f"{record['live_trades']} of {need} live trades"),
-        _check("live_result", "Live result", measured and total >= 0,
-               f"live total {total:+.6g}%" if measured else "Unknown. Reconcile live returns before graduation."),
+        _check("live_result", "Live profit after costs", profit_block is None,
+               profit_block or f"live total {total:+.6g}%, {record['live_net_usd']:+.6g} USD"),
         _check("no_triggers", "Inside the backtest's range", range_ok, range_detail),
     ]
+    refusal = _allocation_block(strategy_id, 100.0)
+    checks.append(_check("live_admission", "Account allocation at full size", refusal is None,
+                         refusal or "No allocation conflict at full size"))
     live_evidence = _mod("forven.live_evidence")
     if live_evidence.settings(cfg)["live_require_breadth"]:
-        why = live_evidence.breadth_reason(_mod("forven.policy").strategy_breadth(strategy_id))
+        why = live_evidence.breadth_reason(_mod("forven.policy").strategy_breadth(strategy_id), require_support=True)
         checks.append(_check("breadth", "Breadth test", why is None, why or "works on other coins"))
     return {"eligible": all(c["ok"] is True for c in checks), "checks": checks,
             "evidence_version": record.get("evidence_version"),
@@ -1836,7 +1881,7 @@ def status(strategy_id: str, cfg: dict | None = None) -> dict[str, Any]:
         },
         "skips": _db().kv_get(f"{SKIPS_KV_PREFIX}{strategy_id}", []) or [],
     }
-    if stage in {"live_graduated", "deployed", "live"}:
+    if stage == "live_graduated":
         out["entry_block"] = blocks_new_entries(strategy_id)
     if rec and stage == "live_graduated" and rec["state"] in rules.IN_PROBATION | {rules.STATE_GRADUATED}:
         record = live_record(strategy_id, rec, cfg)
@@ -1847,6 +1892,8 @@ def status(strategy_id: str, cfg: dict | None = None) -> dict[str, Any]:
         if rec["in_probation"]:
             out["graduation"] = graduation_check(strategy_id, rec, cfg, record)
             block = _size_increase_block(record, out["entry_block"], k)
+            if not block and _earned_size(record, k) > rec["size_pct"]:
+                block = _allocation_block(strategy_id, _earned_size(record, k))
             out["size_increase_block"] = block
             out["max_size_pct"] = rec["size_pct"] if block else _earned_size(record, k)
     elif stage in {"paper", "paper_trading"}:
@@ -1888,11 +1935,14 @@ def _verdict(rec: dict, record: dict, cfg: dict, k: dict) -> dict[str, Any]:
         if report["eligible"]:
             return {"verdict": "ready", "verdict_detail": "Ready for full size: graduate it on its page (type GO LIVE)"}
         if any(c["key"] == "live_result" for c in report["failing"]):
-            return {"verdict": "failed",
-                    "verdict_detail": f"Finished its {trades} probation trades at a loss ({float(record.get('live_return_pct') or 0):+.2f}%)"}
+            return {"verdict": "failed", "verdict_detail": next(
+                c["detail"] for c in report["failing"] if c["key"] == "live_result"
+            )}
         return {"verdict": None, "verdict_detail": "; ".join(f"{c['label']}: {c['detail']}" for c in report["failing"])}
     ladder = rules.ladder_size_pct(trades, k)
     if not get_automation()["auto_entry"] and not rec.get("size_locked") and ladder < 100.0 and ladder > float(rec.get("size_pct") or 0):
+        if reason := _live_profit_block(record) or _allocation_block(rec["strategy_id"], ladder):
+            return {"verdict": None, "verdict_detail": reason}
         return {"verdict": "step", "verdict_detail": f"Earned {ladder:g}% size: raise it on its page"}
     return {"verdict": None, "verdict_detail": None}
 
@@ -2106,8 +2156,8 @@ def _tick_one(sid: str, rec: dict, cfg: dict, k: dict, auto: dict, out: dict) ->
             demote(sid, actor=ACTOR, reason=reason, triggers=record["triggers"])
             out["demoting"].append(sid)
         return
-    if (state != rules.STATE_ACTIVE or record["unresolved_trades"]
-            or record["live_return_pct"] is None or record["limits_unmeasured"]):
+    if (state != rules.STATE_ACTIVE or rec["size_locked"]
+            or _size_increase_block(record, None, k)):
         return
     ladder = rules.ladder_size_pct(record["live_trades"], k)
     if ladder >= 100.0:
@@ -2154,6 +2204,13 @@ def _ready_entries(cfg: dict, *, holdout_submits: int = 0) -> list[dict[str, Any
                 reports[sid] = entry_check(sid, cfg)
         except Exception as exc:  # noqa: BLE001
             log.debug("Probation entry check failed for %s: %s", sid, exc)
+
+    cap = rules.settings(cfg)["max_strategies"]
+    if holdout_submits and cap:
+        with _db().kv_read_scope() as conn:
+            remaining = max(0, cap - _probation_count(conn))
+        ready = sum(bool(report.get("eligible")) for report in reports.values())
+        holdout_submits = min(holdout_submits, max(0, remaining - ready))
 
     # Held-back tests are scarce (a few per strategy family per quarter), so
     # spend them on the strongest paper records first, not the oldest.

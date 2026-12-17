@@ -185,7 +185,11 @@
 				</div>
 			</div>
 			<div class="grid grid-cols-2 gap-x-4 gap-y-1 text-[12px] sm:grid-cols-4">
-				<div><span class="text-sc-ink3">Live result</span><div class="font-plex-mono {(live.live_return_pct ?? 0) < 0 ? 'text-red-300' : 'text-sc-ink'}">{live.live_return_pct == null ? 'Unknown' : pct(live.live_return_pct, 2, true)}</div></div>
+				<div>
+					<span class="text-sc-ink3">Live result</span>
+					<div class="font-plex-mono {(live.live_return_pct ?? 0) < 0 ? 'text-red-300' : 'text-sc-ink'}">{live.live_return_pct == null ? 'Unknown' : pct(live.live_return_pct, 2, true)}</div>
+					<div class="font-plex-mono {(live.live_net_usd ?? 0) < 0 ? 'text-red-300' : 'text-sc-ink2'}">{live.live_net_usd == null ? 'Net USD unknown' : `${live.live_net_usd.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 6 })} USD net`}</div>
+				</div>
 				<div><span class="text-sc-ink3">Drawdown / limit</span><div class="font-plex-mono text-sc-ink">{pct(live.live_drawdown_pct)} / {pct(live.drawdown_limit_pct)}</div></div>
 				<div><span class="text-sc-ink3">Losing streak / limit</span><div class="font-plex-mono text-sc-ink">{live.losing_streak} / {live.losing_streak_limit ?? '—'}</div></div>
 				<div><span class="text-sc-ink3">Open positions</span><div class="font-plex-mono text-sc-ink">{status.open_positions ?? '—'}</div></div>

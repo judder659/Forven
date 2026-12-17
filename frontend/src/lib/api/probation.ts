@@ -70,6 +70,7 @@ export interface ProbationRecord {
 export interface ProbationLiveRecord {
 	live_trades: number;
 	live_return_pct: number | null;
+	live_net_usd?: number | null;
 	closed_trades?: number | null;
 	unresolved_trades?: number | null;
 	live_drawdown_pct: number;
