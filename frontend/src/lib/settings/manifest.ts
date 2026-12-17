@@ -1198,7 +1198,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     subsection: 'lab-pipeline-paper-pool',
     backendSection: 'pipeline',
     backendPath: 'paper_pool.max_per_family',
-    description: 'Optional cap on paper strategies of one family (EMA, funding, mean reversion...) at a time (0 = no cap, the default).',
+    description: 'Limit each design family in paper. Unclassified strategies are grouped by strategy type. Zero means unlimited.',
     usedBy: ['forven.paper_pool'],
     order: 2,
   },
@@ -1382,7 +1382,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     backendSection: 'pipeline',
     backendPath: 'paper_trading.live_require_breadth',
     description:
-      'Before going live, the rule must have been run unchanged on 15 coins with a verdict other than home_only (edge only on its home coin). A missing result is started automatically (sequential rule).',
+      'Full size requires a current general or mixed result on other coins. A test with too few participating coins stays pending.',
     usedBy: ['forven.live_evidence', 'forven.policy', 'forven.breadth'],
     order: 6,
   },
@@ -1606,7 +1606,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     subsection: 'lab-pipeline-probation',
     backendSection: 'pipeline',
     backendPath: 'probation.step_trades',
-    description: 'Closed live trades before the size steps up.',
+    description: 'Minimum matching live trades for a size review. Net dollars and return on margin must both be positive and the account must have room.',
     usedBy: ['forven.probation'],
   },
   {
@@ -1632,7 +1632,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     subsection: 'lab-pipeline-probation',
     backendSection: 'pipeline',
     backendPath: 'probation.graduate_trades',
-    description: 'Closed live trades before a strategy can graduate to full size.',
+    description: 'Minimum verified live trades for graduation. Profit, account capacity, protection limits and required breadth are checked again.',
     usedBy: ['forven.probation'],
   },
   {

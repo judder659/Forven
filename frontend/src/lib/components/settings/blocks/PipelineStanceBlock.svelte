@@ -1,5 +1,6 @@
 <script lang="ts">
 	// Stance preset picker for the Strategy pipeline area.
+	import PipelineLimitsBlock from './PipelineLimitsBlock.svelte';
 	import { SETTINGS_MANIFEST } from '$lib/settings/manifest';
 	import { markField, originalValues, pendingValues } from '$lib/settings/dirty';
 	import { entryValue, readByPath } from '$lib/settings/values';
@@ -88,6 +89,7 @@
 		</select>
 	</div>
 	<p class="text-xs text-sc-ink3 pb-3">{presetEntry.description}</p>
+	<PipelineLimitsBlock {settings} />
 	{#if jitterCap > 0 && jitterCap < 10}
 		<p role="status" class="text-sm text-sc-ink pb-3">
 			Parameter jitter needs 10 measured reruns. Raise Max reruns from {jitterCap} to at least 10,

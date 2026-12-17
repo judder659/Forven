@@ -1,0 +1,142 @@
+<script lang="ts">
+	import type { PipelineOccupancy } from '$lib/api/lifecycle';
+	import { markField, originalValues, pendingValues, savingSettings } from '$lib/settings/dirty';
+	import { readByPath } from '$lib/settings/values';
+
+	let { settings }: { settings: Record<string, unknown> } = $props();
+	let counts = $state<PipelineOccupancy | null>(null);
+	let loading = $state(false);
+	let error = $state(false);
+
+	type Change = [path: string, rule: 'cap' | 'minimum' | 'maximum' | 'require', target: number | true];
+	type Edit = { id: string; value: number | boolean };
+
+	function current(path: string): unknown {
+		const id = 'pipeline.' + path;
+		return $pendingValues[id] ?? $originalValues[id] ?? readByPath(settings, path);
+	}
+
+	// A missing setting can indicate an older server. Never fill the gap
+	// with an assumed limit. Only stage tighter values in the normal save bar.
+	function edits(changes: Change[]): Edit[] | null {
+		const out: Edit[] = [];
+		for (const [path, rule, target] of changes) {
+			const id = 'pipeline.' + path;
+			const value = current(path);
+			if (readByPath(settings, path) == null) return null;
+			if (rule === 'require') {
+				if (typeof value !== 'boolean') return null;
+				if (!value) out.push({ id, value: true });
+				continue;
+			}
+			if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || target === true) return null;
+			const next = rule === 'minimum' ? Math.max(value, target)
+				: rule === 'cap' && value === 0 ? target : Math.min(value, target);
+			if (next !== value) out.push({ id, value: next });
+		}
+		return out;
+	}
+
+	const floorSection = $derived(current('paper_door.mode') === 'strict' ? 'gauntlet' : 'paper_door');
+	const paper = $derived(edits([
+		['paper_pool.max_strategies', 'cap', 200],
+		['paper_pool.max_per_market', 'cap', 15],
+		['paper_pool.max_per_family', 'cap', 40],
+		['paper_pool.auto_port_max', 'maximum', 1],
+		[floorSection + '.min_trades', 'minimum', 30],
+		[floorSection + '.min_oos_profit_factor', 'minimum', 1.1],
+	]));
+	const progression = $derived(edits([
+		['probation.max_strategies', 'cap', 20],
+		['probation.confirm_trades', 'minimum', 10],
+		['probation.slow_confirm_trades', 'minimum', 5],
+		['probation.slow_confirm_days', 'minimum', 30],
+		['probation.min_cost_coverage', 'minimum', 2],
+		['probation.require_cost_stress', 'require', true],
+		['probation.require_param_jitter', 'require', true],
+		['probation.require_monte_carlo', 'require', true],
+		['probation.require_walk_forward', 'require', true],
+		['probation.step_trades', 'minimum', 10],
+		['probation.graduate_trades', 'minimum', Math.max(20, Number(current('probation.step_trades')))],
+		['paper_trading.live_require_breadth', 'require', true],
+		['robustness_thresholds.deflated_sharpe_gate_enabled', 'require', true],
+	]));
+
+	function stage(changes: Edit[] | null): void {
+		for (const { id, value } of changes ?? []) markField(id, value);
+	}
+
+	function occupancy(name: string, count: number, path: string, changes: Edit[] | null): string {
+		const proposed = changes?.find((change) => change.id === 'pipeline.' + path)?.value ?? current(path);
+		const cap = Number(proposed);
+		if (!cap) return `${name} has ${count} strategies with no overall limit.`;
+		const needed = count - cap + 1;
+		return `${name} has ${count} strategies. With a cap of ${cap}, ` + (needed > 0
+			? `${needed} must leave before the next admission.`
+			: `up to ${cap - count} more can fit.`);
+	}
+
+	async function review(): Promise<void> {
+		loading = true;
+		error = false;
+		counts = null;
+		try {
+			const { getPipelineOccupancy } = await import('$lib/api/lifecycle');
+			counts = await getPipelineOccupancy();
+		} catch {
+			error = true;
+		} finally {
+			loading = false;
+		}
+	}
+</script>
+
+{#if paper || progression}
+	<section class="mb-3 space-y-3 rounded border border-sc-line p-3 text-xs leading-relaxed" aria-label="Review pipeline limits">
+		<div class="flex flex-wrap items-center justify-between gap-2">
+			<h3 class="text-sm font-medium text-sc-ink">Limit the active pool</h3>
+			<button type="button" class="terminal-button" onclick={review} disabled={loading}>
+				{loading ? 'Reading counts…' : 'Preview current counts'}
+			</button>
+		</div>
+		<p class="text-sc-ink2">
+			These suggestions preserve tighter settings. Review staged edits before saving.
+			Caps stop new admissions. Existing strategies and open positions stay in place.
+		</p>
+		<div aria-live="polite">
+			{#if error}
+				<p class="text-amber-300">Pool counts are unavailable. Retry to check the impact.</p>
+			{:else if counts}
+				{#if paper}<p>{occupancy('Paper', counts.in_paper, 'paper_pool.max_strategies', paper)} {counts.waiting} waiting.</p>{/if}
+				{#if progression}<p>{occupancy('Probation', counts.in_probation, 'probation.max_strategies', progression)}</p>{/if}
+			{/if}
+		</div>
+		{#if paper}
+			<div class="space-y-2 border-t border-sc-line pt-3">
+				<h4 class="font-medium text-sc-ink">Gauntlet to paper</h4>
+				<p class="text-sc-ink2">
+					Up to 200 total, 15 per market and 40 per family. Require at least 30 backtest trades
+					and a 1.10 out-of-sample profit factor. Limit automatic copies to one other market.
+				</p>
+				<button type="button" class="terminal-button" disabled={!paper.length || $savingSettings} onclick={() => stage(paper)}>
+					{paper.length ? 'Stage paper limits' : 'Paper limits met'}
+				</button>
+			</div>
+		{/if}
+		{#if progression}
+			<div class="space-y-2 border-t border-sc-line pt-3">
+				<h4 class="font-medium text-sc-ink">Probation and full size</h4>
+				<p class="text-sc-ink2">
+					Probation uses real money. Limit it to 20 strategies. Require 10 matching paper trades,
+					or 5 and 30 days for slow strategies. Require twice the trading costs in gross edge,
+					Deflated Sharpe, cost stress, parameter jitter, Monte Carlo and walk-forward checks.
+					Review the next size after 10 verified live trades and full size after 20 with evidence
+					on other markets. Position sizes and automation switches stay unchanged.
+				</p>
+				<button type="button" class="terminal-button" disabled={!progression.length || $savingSettings} onclick={() => stage(progression)}>
+					{progression.length ? 'Stage progression limits' : 'Progression limits met'}
+				</button>
+			</div>
+		{/if}
+	</section>
+{/if}
