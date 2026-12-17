@@ -573,6 +573,18 @@ def _plan_screen(
     )
 
 
+def plan_paper_return(row: dict[str, Any], settings: dict[str, Any], created_at: str) -> ResearchCalendar:
+    """Plan only dates before taking the lifecycle writer. Never run or backfill a screen."""
+    if issue := unsupported_quote_reason(row.get("symbol")):
+        raise ValueError(issue)
+    params = _loads(row.get("params"), {})
+    override = params.get("_timeframe") if isinstance(params, dict) else None
+    return selection_calendar(
+        row.get("symbol") or "BTC/USDT", str(override or row.get("timeframe") or "1h"),
+        created_at=created_at, settings=settings,
+    )
+
+
 def _screen_calendar(workflow: dict[str, Any], output: dict | None = None) -> ResearchCalendar | None:
     """Recover the exact reserve from the screen, independent of subsequent settings changes."""
     if output is None:
@@ -607,13 +619,16 @@ def _prior_research_end(workflow: dict[str, Any]) -> tuple[datetime | None, bool
     Replacing a verdict or hiding its result does not undo an earlier look at
     those dates. Only read this candidate's research, never the sealed test.
     """
-    from forven.db import get_db
+    from forven.db import kv_read_scope
     from forven.strategy_creation import observed_selection_end
     from forven.transition_evidence import is_nonresult_validation_row, result_object
 
     latest = None
     unverified = False
-    with get_db() as conn:
+    # An operator return can be checking the reset event it just recorded
+    # inside the lifecycle transaction. Read that event and the old task
+    # observations on the same connection.
+    with kv_read_scope() as conn:
         # The historical preview cutoff must survive market-data backfills,
         # settings changes and task completion. A fresh plan alone is no
         # proof that the creator had not already inspected the same dates.
@@ -715,6 +730,21 @@ def _prior_window_issue(
         message += " Retry to restart the full screen when separate confirmation dates are available."
         return {**_calendar_hold(message), "reason_code": "prior_research_unverified"}
     return None
+
+
+def paper_return_hold(
+    conn: sqlite3.Connection, workflow_id: str, calendar: ResearchCalendar,
+) -> dict[str, Any] | None:
+    """Check the exact history a pending screen would see, including the uncommitted reset."""
+    from forven.db import kv_read_scope
+
+    row = conn.execute(
+        "SELECT id, strategy_id, settings_snapshot_json FROM gauntlet_workflows WHERE id=?", (workflow_id,),
+    ).fetchone()
+    if not row:
+        raise ValueError("The new screen is missing. Refresh the strategy before retrying.")
+    with kv_read_scope(connection=conn):
+        return _prior_window_issue(dict(row), calendar)
 
 
 def _market_hold(row: dict[str, Any]) -> dict[str, Any] | None:

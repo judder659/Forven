@@ -246,9 +246,10 @@ describe('/lab — the Forge', () => {
 			expect(apiMocks.batchTransitionStrategies).toHaveBeenCalledTimes(proceed ? 1 : 0);
 		}
 		expect(confirm.mock.calls[0][0]).toContain('restarts validation');
+		expect(confirm.mock.calls[0][0]).toContain('fresh confirmation dates');
 		const stay = { stage: 'paper', stage_changed_at: '2026-09-08T21:46:34+00:00' };
 		expect(apiMocks.batchTransitionStrategies).toHaveBeenCalledWith(
-			expect.arrayContaining(['S1', 'S2']), 'backtesting', expect.any(String), { S1: stay, S2: stay },
+			expect.arrayContaining(['S1', 'S2']), 'backtesting', expect.any(String), { S1: stay, S2: stay }, true,
 		);
 		expect(apiMocks.transitionStage).not.toHaveBeenCalled();
 		await vi.waitFor(() => expect(target.textContent).toContain('Confirmed 1 of 2'));

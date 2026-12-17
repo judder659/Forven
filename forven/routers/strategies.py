@@ -344,11 +344,14 @@ class BatchTransitionBody(BaseModel):
     stage: str
     reason: str = "batch transition from lab manager"
     selected: dict[str, lifecycle.StageAtSelection] | None = Field(default=None, max_length=500)
+    require_fresh_window: bool = False
 
 
 @router.post("/api/strategies/batch-transition")
 def batch_transition_strategies(body: BatchTransitionBody) -> dict:
-    return lifecycle.batch_transition_strategies(body.ids, body.stage, body.reason, selected=body.selected)
+    return lifecycle.batch_transition_strategies(
+        body.ids, body.stage, body.reason, selected=body.selected, require_fresh_window=body.require_fresh_window,
+    )
 
 
 @router.post("/api/strategies/{strategy_id}/promote")

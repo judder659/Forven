@@ -1153,6 +1153,7 @@ def _transition_options(
 
 def batch_transition_strategies(
     ids: list[str], stage: str, reason: str, *, selected: dict[str, StageAtSelection] | None = None,
+    require_fresh_window: bool = False,
 ) -> dict:
     """Submit each move independently. Check the direction against current stages."""
     from forven.brain import transition_stage
@@ -1185,6 +1186,8 @@ def batch_transition_strategies(
                     continue
             options = reviewed.get(sid) or {"force": _administrative_move("", target, "ui")}
             source = options.get("evidence", {}).get("expected_stage", "")
+            if require_fresh_window and (source, target) == ("paper", "gauntlet"):
+                options["evidence"]["require_fresh_window"] = True
             result = transition_stage(
                 strategy_id=sid, target_stage=stage, reason=reason, actor="ui", **options,
             )

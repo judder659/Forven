@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
+from datetime import timedelta
 
 import pytest
 
@@ -189,3 +191,58 @@ def test_a_forge_batch_preserves_mixed_results_and_stage_aliases(forven_db: obje
     assert not result["ok"] and result["transitioned"] == [_SID]
     assert result["failed"][0]["id"] == "absent" and len(result["failed"]) == 1
     assert _snapshot()[0]["stage"] == "gauntlet"
+
+
+@pytest.mark.parametrize("mode", ["same", "older", "unknown", "unavailable", "open"])
+def test_forge_does_not_occupy_a_slot_for_a_known_hold(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    from forven.routers.strategies import BatchTransitionBody, batch_transition_strategies
+
+    wid = _paper()
+    with get_db() as conn:
+        if mode == "older":
+            conn.execute("DELETE FROM gauntlet_workflows WHERE id=?", (f"{_SID}-old",))
+            conn.execute("UPDATE gauntlet_workflows SET definition_version=definition_version-1 WHERE id=?", (wid,))
+        if mode == "unknown":
+            conn.execute("UPDATE gauntlet_steps SET status='passed' WHERE workflow_id=? "
+                         "AND step_key='validation_optimization'", (wid,))
+        if mode == "open":
+            conn.execute("""INSERT INTO trades(id,strategy,strategy_id,asset,direction,status,execution_type)
+                            VALUES ('held',?,?,'BTC','LONG','OPEN','paper')""", (_SID, _SID))
+    before, history = _snapshot()
+    calendar = _plan()
+
+    def plan(*args: object, **kwargs: object) -> tasks.ResearchCalendar:
+        assert mode != "open"
+        if mode == "unavailable":
+            raise ValueError("No valid cutoff")
+        return calendar
+
+    monkeypatch.setattr(tasks, "selection_calendar", plan)
+    body = BatchTransitionBody(
+        ids=[_SID], stage="backtesting", require_fresh_window=True,
+        selected={_SID: {"stage": "paper", "stage_changed_at": before["stage_changed_at"]}},
+    )
+    result = batch_transition_strategies(body)
+    expected = {"unknown": "prior_research_unverified", "unavailable": "paper_window_unavailable",
+                "open": "paper_position_held"}.get(mode, "prior_research_overlap")
+    assert not result["transitioned"] and result["failed"][0]["reason_code"] == expected
+    after, workflows = _snapshot()
+    assert workflows == history
+    assert json.loads(after["audit_summary"])[-1]["event"] == "stage_transition_blocked"
+    assert all(after[k] == v for k, v in before.items() if k != "audit_summary")
+    with get_db() as conn:
+        assert not conn.execute("SELECT 1 FROM gate_rejections WHERE strategy_id=?", (_SID,)).fetchone()
+    if mode in {"same", "older"}:
+        # The last observed bar opens at the previous boundary and lasts 4h.
+        # Starting confirmation at that close is allowed, with the history retained.
+        calendar = replace(calendar, validation_not_before=calendar.validation_not_before + timedelta(hours=4))
+        assert batch_transition_strategies(body)["transitioned"] == [_SID]
+        with get_db() as conn:
+            active = conn.execute(
+                "SELECT * FROM gauntlet_workflows WHERE status='pending' AND strategy_id=?", (_SID,),
+            ).fetchall()
+        assert len(active) == 1
+        assert tasks._prior_window_issue(dict(active[0]), calendar) is None
+        assert tasks._prior_window_issue(dict(active[0]), _plan())["reason_code"] == "prior_research_overlap"
