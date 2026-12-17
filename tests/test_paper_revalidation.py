@@ -239,7 +239,7 @@ def test_partial_or_mixed_engine_replay_keeps_prior_entry_hold(change: str) -> N
             proof["fingerprint"] = "other-configuration"
         else:
             proof["admitted"] = False
-        assert queue.finish(c, claim, inputs, proof, divergence_key, required_paper_tests) == "robustness"
+        assert queue.finish(c, claim, inputs, proof, divergence_key, required_paper_tests) == "unverified_test"
         assert queue.state_by_strategy(c)["S01"]["status"] == "held"
         assert c.execute("SELECT count(*) FROM strategy_events").fetchone()[0] == 1
 
@@ -254,7 +254,7 @@ def test_invalid_replay_receipt_cannot_satisfy_a_measured_check(key: str, value:
         claim, inputs = _claim(c)
         proof = _reply(inputs)
         proof["tests"]["walk_forward"][key] = value
-        assert queue.finish(c, claim, inputs, proof, divergence_key, required_paper_tests) == "robustness"
+        assert queue.finish(c, claim, inputs, proof, divergence_key, required_paper_tests) == "unverified_test"
         assert c.execute("SELECT count(*) FROM strategy_events").fetchone()[0] == 1
 
 

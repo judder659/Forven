@@ -5492,9 +5492,10 @@ def _evaluate_gauntlet_gate(strategy_id: str, config: dict, *, dry_run: bool = F
             if stressed is not None:
                 record_comparison("stressed_sharpe", "Cost-stressed Sharpe", stressed, "gt", 0)
             if stressed is not None and stressed <= 0:
-                return False, (
+                return False, GateRejection(
                     f"Cost stress REJECT: loses money under 2x fees and slippage "
-                    f"(stressed Sharpe {stressed:.2f})"
+                    f"(stressed Sharpe {stressed:.2f})",
+                    reason_code="robustness_reject",
                 )
 
     # MC percentile, cost-stress Sharpe, and regime-split profitability are
