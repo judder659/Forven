@@ -329,7 +329,7 @@ def _project(
 
 def _confirmation(
     inputs: dict, row: dict, optimizer: str, *, profile_trials: int = 0,
-) -> tuple[dict, str, dict]:
+) -> tuple[dict, str, dict, dict]:
     from forven.db import get_db
     from forven.gauntlet import tasks, worker
     from forven.gauntlet.settings import build_settings_snapshot
@@ -418,7 +418,8 @@ def _confirmation(
             raise _Hold("strategy_changed")
         if cfg.get("engine_version") != BACKTEST_ENGINE_VERSION or not _same_window(inputs, result):
             raise _Hold("missing_history")
-        if is_nonresult_validation_row(result_object(result["metrics_json"]), cfg):
+        metrics = result_object(result["metrics_json"])
+        if not metrics or is_nonresult_validation_row(metrics, cfg):
             raise _Hold("confirmation")
         conn.execute("UPDATE strategies SET metrics=? WHERE id=?", (result["metrics_json"], row["id"]))
         # Transfer the original comparison count only after verifying this
@@ -433,7 +434,7 @@ def _confirmation(
             """UPDATE gauntlet_steps SET status='passed',result_id=?,output_json=? WHERE id=?""",
             (rid, json.dumps(output), step["id"]),
         )
-    return workflow, rid, contract
+    return workflow, rid, contract, metrics
 
 
 def _test_hold(kind: str, outcome: dict) -> str:
@@ -559,6 +560,21 @@ def _gate_hold(reason: object, comparisons: list[dict]) -> str:
     return "robustness"
 
 
+def _battery_after_confirmation(workflow: dict, metrics: dict, config: dict, required: set[str]) -> dict:
+    """Avoid simulating a known hold. Passing still requires the full, independent gate below."""
+    from forven import policy
+
+    if issue := policy.paper_confirmation_issue(metrics, config):
+        code = _gate_hold(issue, []) if getattr(issue, "reason_code", None) else "confirmation"
+        scored = policy.confirmation_summary(metrics)
+        if (code not in {"sample_insufficient", "unverified_test"}
+                and (metrics.get("funding_complete") is False or scored.get("funding_complete") is False)):
+            # A cost gap can change a measured outcome. Never call that a proven loss.
+            raise _Hold("missing_data")
+        raise _Hold(code)
+    return _battery(workflow, required)
+
+
 def replay(inputs: dict, source: Path, results: Path) -> dict:
     from forven import policy
     from forven.config import FORVEN_DB, repo_results_dir
@@ -595,9 +611,9 @@ def replay(inputs: dict, source: Path, results: Path) -> dict:
         profiles = history[1]
         row, optimizer = _project(origin, inputs, config, results, stamps)
     # Do not retain the input DB handle while executing any strategy code.
-    workflow, result_id, contract = _confirmation(inputs, row, optimizer, profile_trials=profiles)
+    workflow, result_id, contract, metrics = _confirmation(inputs, row, optimizer, profile_trials=profiles)
     required = policy._required_battery(config["gauntlet"])
-    tests = _battery(workflow, required)
+    tests = _battery_after_confirmation(workflow, metrics, config, required)
     from forven.pipeline_comparisons import capture
 
     with capture() as comparisons:

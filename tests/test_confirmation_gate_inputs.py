@@ -7,9 +7,56 @@ import json
 
 import pytest
 
-from forven import pipeline_comparisons, policy
+from forven import paper_replay, pipeline_comparisons, policy
 from forven.db import get_db
 from tests.test_gauntlet_paper_bypass_fix import _PASS_METRICS, _insert_gauntlet, _stub_prereqs
+
+
+@pytest.mark.parametrize(("change", "expected"), [
+    ({"total_return_pct": -0.0001}, "return_reject"),
+    ({"max_drawdown_pct": 0.30673}, "drawdown_reject"),
+    ({"max_drawdown_pct": 0.30673, "funding_complete": False}, "missing_data"),
+    ({"profit_factor": 0.98}, "profit_factor_reject"),
+    ({"sharpe": 0}, "sharpe_reject"),
+    ({"profit_factor": None}, "unverified_test"),
+    ({"sharpe": 10.0}, "confirmation"),
+])
+def test_private_recheck_explains_confirmation_before_expensive_tests(
+    monkeypatch: pytest.MonkeyPatch, change: dict, expected: str,
+) -> None:
+    metrics = copy.deepcopy(_PASS_METRICS)
+    metrics["out_of_sample"].update(change)
+    inputs = policy._normalize_pipeline_config({"paper_door": {"mode": "research"}})
+    monkeypatch.setattr(paper_replay, "_battery", lambda *args: pytest.fail("unnecessary simulations"))
+    with pytest.raises(paper_replay._Hold, match=f"^{expected}$"):
+        paper_replay._battery_after_confirmation({}, metrics, inputs, {"walk_forward"})
+
+
+@pytest.mark.parametrize("mode", ["research", "strict"])
+def test_replay_uses_same_trade_floor_and_only_a_full_battery_can_continue(
+    monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    inputs = policy._normalize_pipeline_config({
+        "paper_door": {"mode": mode, "min_trades": 30 if mode == "research" else 20},
+        "gauntlet": {"min_trades": 30 if mode == "strict" else 20},
+    })
+    workflow = {"strategy_id": "S01"}
+    required = policy._required_battery(inputs["gauntlet"])
+    metrics = {**_PASS_METRICS, "total_trades": 29}
+    calls = []
+
+    def battery(wf: dict, tests: set[str]) -> dict:
+        calls.append((wf, tests))
+        raise paper_replay._Hold("fold_coverage")
+
+    monkeypatch.setattr(paper_replay, "_battery", battery)
+    with pytest.raises(paper_replay._Hold, match="^sample_insufficient$"):
+        paper_replay._battery_after_confirmation(workflow, metrics, inputs, required)
+    assert not calls
+    metrics["total_trades"] = 30
+    with pytest.raises(paper_replay._Hold, match="^fold_coverage$"):
+        paper_replay._battery_after_confirmation(workflow, metrics, inputs, required)
+    assert calls == [(workflow, required)]
 
 
 def _evaluate(monkeypatch: pytest.MonkeyPatch, metrics: dict, mode: str = "research") -> tuple[bool, str]:
