@@ -185,6 +185,58 @@ def test_task_edits_cannot_erase_research_cost_before_optimizer_submission(forve
     assert creation.observed_selection_end("T801") == end
 
 
+@pytest.mark.parametrize("edit", ["missing", "changed", "invalid"])
+@pytest.mark.parametrize("kind", ["explore", "challenge"])
+def test_feedback_and_rotation_keep_the_declared_question(forven_db: object, edit: str, kind: str) -> None:
+    from forven.strategy_diversity import mechanism_outcome_stats
+    from tests.test_edge_feedback_loop import _admit, _closes, _insert_strategy
+    from tests.test_strategy_creation import _idea_params
+
+    _task(kind=kind, target_symbol="SOL/USDT")
+    idea = creation.declare_discovery_idea("T801", _idea_params(source_type="test"))
+    _insert_strategy("S1", "rsi_pullback")
+    _admit("S1")
+    _closes("S1", [-.01] * 5)
+    original = "range_break_activity" if kind == "challenge" else "liquidity_recovery"
+    cutoff = "2024-01-01" if kind == "challenge" else ""
+    changed = json.dumps({
+        "origin_mode": "autonomous_creation", "target_symbol": "ETH/USDT",
+        "discovery": {"mechanism_id": "inventory_reset", "end_exclusive": "2025-01-01"},
+    })
+    with get_db() as conn:
+        conn.execute("UPDATE strategies SET origin_task_id='T801', hypothesis_id=? WHERE id='S1'", (idea["id"],))
+        conn.execute("UPDATE agent_tasks SET status='done', strategy_id='S1', input_data=? WHERE display_id='T801'",
+                     ({"missing": None, "changed": changed, "invalid": "broken"}[edit],))
+    stats = mechanism_outcome_stats()
+    assert set(stats) == {original}
+    assert stats[original]["losses"] == 1
+    assert creation._previous_questions() == [("SOL/USDT", original, cutoff)]
+
+
+@pytest.mark.parametrize("defect", ["invalid", "wrong_task", "missing_study", "wrong_source", "wrong_agent"])
+def test_damaged_declaration_never_falls_back_to_editable_task(forven_db: object, defect: str) -> None:
+    from forven.strategy_diversity import mechanism_outcome_stats
+    from tests.test_edge_feedback_loop import _insert_strategy
+    from tests.test_strategy_creation import _idea_params
+
+    _task(target_symbol="SOL/USDT")
+    creation.declare_discovery_idea("T801", _idea_params(source_type="test"))
+    _insert_strategy("S1", "rsi_pullback")
+    key = creation.require_declared_idea("T801").key
+    with get_db() as conn:
+        conn.execute("UPDATE strategies SET origin_task_id='T801' WHERE id='S1'")
+        if defect == "wrong_task":
+            conn.execute("UPDATE kv SET value=json_set(value,'$.study.task_id',-1) WHERE key=?", (key,))
+        elif defect == "wrong_source":
+            conn.execute("UPDATE agent_tasks SET source='operator' WHERE display_id='T801'")
+        elif defect == "wrong_agent":
+            conn.execute("UPDATE agent_tasks SET agent_id='other' WHERE display_id='T801'")
+        else:
+            conn.execute("UPDATE kv SET value=? WHERE key=?", ("broken" if defect == "invalid" else "{}", key))
+    assert mechanism_outcome_stats() == {}
+    assert creation._previous_questions() == []
+
+
 def test_unassigned_and_legacy_research_still_allow_existing_ideas(forven_db: object) -> None:
     _task(discovery=None)
     _task("T802", outside_idea=True)
