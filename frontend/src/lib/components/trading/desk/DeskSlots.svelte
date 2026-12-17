@@ -7,6 +7,7 @@
 	import { onDestroy, onMount } from 'svelte';
 	import { getLiveNetting, type NettingCoin, type NettingStatus, type NettingTrade } from '$lib/api/liveNetting';
 	import { fmtPx, fmtQty, fmtUsd } from '$lib/utils/tradingDesk/format';
+	import LiveEntryHolds from '$lib/components/risk/LiveEntryHolds.svelte';
 
 	/** Drawn as separate boxes up to this many slots; a plain meter above it. */
 	const MAX_BOXES = 40;
@@ -114,6 +115,7 @@
 				<a href="/risk" class="ml-auto text-[11px] text-sc-ink3 underline hover:text-sc-ink">Settings</a>
 			</div>
 
+			<LiveEntryHolds report={status.entry_holds} />
 			{#if slots && total > 0}
 				<div class="relative h-6 overflow-hidden rounded border border-sc-line2 bg-sc-bg" role="img" aria-label={`${trim(used)} of ${total} slots in use`} data-testid="desk-slots-bar">
 					<div class="absolute inset-0 flex">

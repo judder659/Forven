@@ -1487,3 +1487,56 @@ def test_review_never_guesses_a_slot_count_without_remaining_history(ex) -> None
     assert slot_history_review(plan)["without_other_markets"] is None
     assert slot_history_review({**plan, "slots_wanted": 8}) is None
     assert slot_history_review({}) is None
+
+
+def test_status_separates_scanner_holds_from_slot_capacity_and_orders(ex: FakeExchange) -> None:
+    _strategy("S1")
+    _strategy("S2")
+    _strategy("S3")
+    _strategy("P1", "paper")
+    _row("T2", "S2", "long", 1.0, 190.0)
+    kv_set("daemon_state", {"account_equity": 10000.0})
+    when = netting._iso()
+    changed = "Execution differs from its promotion backtest: engine changed; revalidation required"
+    diagnostics = {
+        sid: {"strategy_id": sid, "execution_decision": "manage_existing_only", "blocked_reason": changed}
+        for sid in ("S1", "S2", "S3", "P1")
+    }
+    diagnostics["S1"]["blocked_reason"] = "Private details of a different hold"
+    diagnostics["S3"]["execution_decision"] = "kernel_managed"
+    kv_set("scanner_state", {
+        "requested_execution": True, "last_execution_scan": when, "last_scan": when, "diagnostics": diagnostics,
+    })
+    before = netting.slot_admission("S1", 10000)
+    status = netting.status()
+    assert status["entry_holds"] == {
+        "cohort_size": 3, "scanned_at": when, "stale": False,
+        "strategies": [
+            {"strategy_id": "S2", "has_position": True, "engine_changed": True},
+            {"strategy_id": "S1", "has_position": False, "engine_changed": False},
+        ],
+    }
+    assert status["slots"]["in_use"] == 1 and netting.slot_admission("S1", 10000) == before
+    assert "Private details" not in json.dumps(status)
+    assert not ex.orders and _status("T2") == "OPEN"
+
+
+def test_entry_hold_report_is_historical_and_handles_missing_balance(ex: FakeExchange) -> None:
+    _strategy("S1")
+    when = (netting._now() - timedelta(minutes=21)).isoformat()
+    state = {
+        "requested_execution": True, "last_execution_scan": when, "last_scan": when,
+        "diagnostics": {"S1": {"strategy_id": "S1", "execution_decision": "manage_existing_only"}},
+    }
+    kv_set("scanner_state", state)
+    assert netting.status()["entry_holds"]["stale"] is True
+    for change in (
+        {"requested_execution": False}, {"last_scan": netting._iso()}, {"diagnostics": []},
+        {"diagnostics": {"S1": {"strategy_id": "other", "execution_decision": "manage_existing_only"}}},
+        {"last_scan": "bad", "last_execution_scan": "bad"},
+        {"last_scan": "2999-01-01", "last_execution_scan": "2999-01-01"},
+    ):
+        kv_set("scanner_state", {**state, **change})
+        status = netting.status()
+        assert not status.get("entry_holds") and not status.get("error")
+    assert not ex.orders

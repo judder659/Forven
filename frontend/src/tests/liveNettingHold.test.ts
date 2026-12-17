@@ -1,6 +1,7 @@
 import { cleanup, render } from '@testing-library/svelte';
 import { afterEach, expect, it, vi } from 'vitest';
 import LiveNettingPanel from '$lib/components/risk/LiveNettingPanel.svelte';
+import DeskSlots from '$lib/components/trading/desk/DeskSlots.svelte';
 
 const request = vi.hoisted(() => vi.fn());
 vi.mock('$lib/api/core', async (original) => ({
@@ -46,5 +47,32 @@ it('distinguishes the current slots from the other-market comparison', async () 
 	expect(text).toContain('9 slots');
 	expect(text).toContain('leaves sizing unchanged');
 	expect(panel.container.textContent).toContain('1.75 of 22');
+	expect(panel.queryByTestId('live-entry-holds')).toBeNull();
 	expect(request).toHaveBeenCalledTimes(1);
+});
+
+it.each(['desk', 'risk'])('shows the dated hold list separately from free capacity on %s', async (surface) => {
+	request.mockResolvedValueOnce({
+		enabled: true, active: true, books_on: false, coins: [],
+		settings: { live_netting_slots_override: 0, live_netting_slot_coverage_pct: 95 },
+		slots: { slots: 22, in_use: 0.25, slot_usd: 100, cohort_size: 70 },
+		entry_holds: {
+			scanned_at: '2026-12-17T18:27:03+00:00', stale: true, cohort_size: 70,
+			strategies: [
+				{ strategy_id: 'S01234', engine_changed: true, has_position: true },
+				{ strategy_id: 'S01235', engine_changed: false, has_position: false },
+			],
+		},
+	});
+	const panel = surface === 'desk' ? render(DeskSlots) : render(LiveNettingPanel);
+	const holds = await panel.findByTestId('live-entry-holds');
+	expect(holds.textContent).toContain('2 of 70 strategies restricted');
+	expect(holds.textContent).toContain('1 needs revalidation');
+	expect(holds.textContent).toContain('over 20 minutes old');
+	expect(holds.textContent).toContain('2026-12-17 18:27 UTC');
+	holds.querySelector('summary')?.click();
+	expect(holds.querySelector('li')?.textContent).toContain('Open position');
+	expect(holds.querySelector('a')?.getAttribute('href')).toBe('/lab/strategy/S01234#probation');
+	expect(holds.querySelectorAll('a')).toHaveLength(2);
+	expect(request).toHaveBeenCalledExactlyOnceWith('/api/live/netting');
 });
