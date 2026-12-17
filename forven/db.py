@@ -5226,7 +5226,7 @@ def log_tool_call(
 # DUP-1: stages in which a strategy actually places (paper or real) trades. Two
 # strategies with identical type/symbol/timeframe/params in these stages double
 # exposure on every signal.
-_TRADING_STAGES = frozenset({"paper", "live", "live_graduated", "deployed"})
+_TRADING_STAGES = frozenset({"paper", "paper_trading", "live", "live_graduated", "deployed"})
 
 
 def _duplicate_symbol_variants(symbol: str, params: dict | None = None) -> list[str]:
@@ -5291,7 +5291,7 @@ def find_duplicate_trading_strategy(
     for row in conn.execute(
         f"SELECT id, params FROM strategies WHERE type = ? "
         f"AND UPPER(TRIM(COALESCE(symbol, ''))) IN ({sym_ph}) AND timeframe = ? "
-        f"AND LOWER(COALESCE(stage, '')) IN ({stage_ph})",
+        f"AND LOWER(TRIM(COALESCE(stage, ''))) IN ({stage_ph})",
         (str(type_ or ""), *sym_variants, str(timeframe or "1h"), *sorted(_TRADING_STAGES)),
     ).fetchall():
         if exclude_id and str(row["id"]) == str(exclude_id):

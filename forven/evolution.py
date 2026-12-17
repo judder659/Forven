@@ -3048,9 +3048,10 @@ def paper_port_tick(config: dict | None = None) -> list[dict]:
             "ORDER BY COALESCE(stage_changed_at, created_at) ASC"
         ).fetchall()
     family_counts: dict[str, int] = {}
-    for row in paper:
-        family = _paper_pool_family(row)
-        family_counts[family] = family_counts.get(family, 0) + 1
+    if knobs["max_per_family"]:
+        for row in paper:
+            family = _paper_pool_family(row)
+            family_counts[family] = family_counts.get(family, 0) + 1
     made: list[dict] = []
     for row in paper:
         strategy_id = str(row["id"])
@@ -3066,8 +3067,8 @@ def paper_port_tick(config: dict | None = None) -> list[dict]:
         ):
             continue  # a multi-coin container already trades its other coins
         limit = knobs["auto_port_max"]
-        family = _paper_pool_family(row)
-        if knobs["max_per_family"] and family:
+        family = _paper_pool_family(row) if knobs["max_per_family"] else None
+        if family:
             limit = min(limit, max(0, knobs["max_per_family"] - family_counts.get(family, 0)))
         coins = paper_pool.port_coins(state, limit)
         if not coins and paper_pool.port_coins(state, knobs["auto_port_max"]):
@@ -3103,7 +3104,8 @@ def paper_port_tick(config: dict | None = None) -> list[dict]:
                 log.warning("Auto-port of %s to %s failed: %s", strategy_id, coin, exc)
                 continue
             ports.append({"coin": coin, "strategy_id": port_id})
-        family_counts[family] = family_counts.get(family, 0) + len(ports)
+        if family:
+            family_counts[family] = family_counts.get(family, 0) + len(ports)
         summary = state.get("summary") if isinstance(state.get("summary"), dict) else {}
         kv_set(key, {
             "ports": ports,
