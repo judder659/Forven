@@ -1,6 +1,7 @@
 from typing import Any
 
 from fastapi import APIRouter, Depends, Header, Query
+from pydantic import BaseModel, ConfigDict, Field
 
 from forven import api_core as core
 from forven.api_domains import paper as paper_domain
@@ -38,6 +39,17 @@ def paper_revalidation_queue(
 ) -> dict[str, Any]:
     """Read the current engine's paper validation queue without starting work."""
     return paper_domain.get_paper_revalidation_queue(limit, offset, status)
+
+
+class PaperRevalidationRetry(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    retry_token: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+@router.post("/api/paper/revalidation/{strategy_id}/retry")
+def retry_paper_revalidation(strategy_id: str, body: PaperRevalidationRetry) -> dict[str, object]:
+    """Queue a repaired paper check for the next worker pass."""
+    return paper_domain.retry_paper_revalidation(strategy_id, body.retry_token)
 
 
 @router.get("/api/paper/summary")

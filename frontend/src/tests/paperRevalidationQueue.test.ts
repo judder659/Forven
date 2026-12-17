@@ -3,7 +3,8 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/sv
 import type { PaperRevalidationOverview, PaperRevalidation } from '$lib/api/paper';
 
 const get = vi.hoisted(() => vi.fn());
-vi.mock('$lib/api/paper', () => ({ getPaperRevalidation: get }));
+const retry = vi.hoisted(() => vi.fn());
+vi.mock('$lib/api/paper', () => ({ getPaperRevalidation: get, retryPaperRevalidation: retry }));
 import PaperRevalidationQueue from '$lib/components/lifecycle/PaperRevalidationQueue.svelte';
 
 function data(status: PaperRevalidation['status'] = 'running', id = 'S/01'): PaperRevalidationOverview {
@@ -17,7 +18,44 @@ function data(status: PaperRevalidation['status'] = 'running', id = 'S/01'): Pap
 }
 
 describe('paper revalidation queue', () => {
-	afterEach(() => { cleanup(); get.mockReset(); });
+	afterEach(() => { cleanup(); get.mockReset(); retry.mockReset(); });
+
+	it('offers a single targeted recheck only with a current held token and refreshes that page', async () => {
+		const held = data('held');
+		held.items[0].retry_token = 'current-review';
+		held.items.push(data('held', 'other').items[0], { ...data('passed', 'passed').items[0], retry_token: 'ignored' });
+		get.mockResolvedValueOnce(data()).mockResolvedValueOnce(held).mockResolvedValueOnce(data('held', 'other'));
+		let resolve!: (value: unknown) => void;
+		retry.mockReturnValueOnce(new Promise(done => { resolve = done; }));
+		render(PaperRevalidationQueue);
+		await fireEvent.click(await screen.findByRole('button', { name: /Needs review/ }));
+		const button = await screen.findByRole('button', { name: /Recheck saved settings for S\/01/ });
+		expect(screen.getAllByRole('button', { name: /Recheck saved settings/ })).toHaveLength(1);
+		await fireEvent.click(button);
+		expect((button as HTMLButtonElement).disabled).toBe(true);
+		expect(retry).toHaveBeenCalledWith('S/01', 'current-review');
+		expect((screen.getByRole('button', { name: 'Next' }) as HTMLButtonElement).disabled).toBe(true);
+		resolve({ ok: true, status: 'queued' });
+		expect(await screen.findByText(/Queued another paper check for S\/01/)).toBeTruthy();
+		await waitFor(() => expect(get).toHaveBeenCalledTimes(3));
+		expect(get).toHaveBeenLastCalledWith(10, 0, 'held');
+		expect(retry).toHaveBeenCalledTimes(1);
+		expect(screen.queryByRole('button', { name: /Recheck saved settings/ })).toBeNull();
+	});
+
+	it('refreshes a changed or uncertain result without retrying the operation', async () => {
+		const held = data('held');
+		held.items[0].retry_token = 'old';
+		get.mockResolvedValueOnce(held).mockResolvedValueOnce(data('retry'));
+		retry.mockRejectedValueOnce(new Error('The paper stay changed.'));
+		render(PaperRevalidationQueue);
+		await fireEvent.click(await screen.findByRole('button', { name: /View all/ }));
+		await fireEvent.click(await screen.findByRole('button', { name: /Recheck saved settings/ }));
+		expect((await screen.findByRole('alert')).textContent).toContain('The paper stay changed.');
+		expect(get).toHaveBeenCalledTimes(2);
+		expect(retry).toHaveBeenCalledTimes(1);
+		expect(screen.queryByRole('button', { name: /Recheck saved settings/ })).toBeNull();
+	});
 
 	it('keeps aggregate counts when filtering and paginates only on request', async () => {
 		get.mockResolvedValueOnce(data()).mockResolvedValueOnce(data('held')).mockResolvedValueOnce(data('held', 'S/11'));

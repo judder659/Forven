@@ -89,6 +89,26 @@ WHERE q.engine_version=:engine AND s.stage IN ('paper','paper_trading')
 _ORDER = """ ORDER BY CASE q.status WHEN 'running' THEN 0 WHEN 'queued' THEN 1
                           WHEN 'retry' THEN 2 WHEN 'held' THEN 3 ELSE 4 END,
                       q.queued_at, q.admission_id, q.strategy_id"""
+_REPAIRABLE = ("missing_data", "missing_history", "runtime")
+# Bind a retry to exactly one held attempt, current strategy and admission.
+# Keep the polled queue a single indexed projection, with no artifact reads.
+_REVIEW = f"""
+SELECT q.*, CASE WHEN q.status='held' AND q.reason_code IN {_REPAIRABLE!r}
+    AND s.status IN ('paper','paper_trading')
+    AND LOWER(TRIM(COALESCE(s.owner,'')))<>'system' THEN (
+        SELECT json_array(s.stage,s.status,s.owner,s.type,s.runtime_type,s.symbol,s.timeframe,s.params,
+                          s.source,s.source_ref,s.sandbox_only,s.compatible_regimes,
+                          s.pinned_backtest_id,e.details_json,e.created_at)
+        FROM strategy_events e WHERE e.id=q.admission_id AND e.strategy_id=s.id
+          AND e.from_state='gauntlet' AND e.to_state='paper'
+          AND CASE WHEN json_valid(e.details_json) THEN
+              json_type(e.details_json,'$.execution_validation.verified')='true' AND
+              json_type(e.details_json,'$.execution_validation.contract.engine_version')='integer' AND
+              json_extract(e.details_json,'$.execution_validation.contract.engine_version') BETWEEN 1 AND :engine-1
+              END
+          AND e.id=(SELECT MAX(id) FROM strategy_events WHERE strategy_id=s.id AND from_state IS NOT to_state)
+    ) END AS retry_snapshot
+"""
 
 
 def _now() -> datetime:
@@ -101,12 +121,27 @@ def _exists(conn: sqlite3.Connection) -> bool:
     ).fetchone() is not None
 
 
-def _item(row: sqlite3.Row) -> dict[str, Any]:
+def _retry_settings(conn: sqlite3.Connection) -> str | None:
+    try:
+        return _fingerprint(_policy(conn, None))
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+def _retry_token(row: sqlite3.Row, settings: str | None) -> str | None:
+    if (not settings or not row["retry_snapshot"] or row["status"] != "held"
+            or row["reason_code"] not in _REPAIRABLE or row["lease"] or row["owner_json"]
+            or not evidence_timestamp(row["stage_changed_at"])):
+        return None
+    return _fingerprint({"attempt": dict(row), "settings": settings})
+
+
+def _item(row: sqlite3.Row, settings: str | None) -> dict[str, Any]:
     code = row["reason_code"] if row["reason_code"] in _CODES else "runtime"
     message, action = _CODES[code]
     return {
         **{key: row[key] for key in ("strategy_id", "status", "attempts", "next_attempt_at", "updated_at", "result_id")},
-        "reason_code": code, "message": message, "action": action,
+        "reason_code": code, "message": message, "action": action, "retry_token": _retry_token(row, settings),
     }
 
 
@@ -117,10 +152,9 @@ def state_by_strategy(
     if not _exists(conn):
         return {}
     where = " AND q.strategy_id=:sid" if strategy_id is not None else ""
-    rows = conn.execute(
-        "SELECT q.* " + _ACTIVE + where, {"engine": BACKTEST_ENGINE_VERSION, "sid": strategy_id},
-    )
-    return {row["strategy_id"]: _item(row) for row in rows}
+    settings = _retry_settings(conn)
+    rows = conn.execute(_REVIEW + _ACTIVE + where, {"engine": BACKTEST_ENGINE_VERSION, "sid": strategy_id})
+    return {row["strategy_id"]: _item(row, settings) for row in rows}
 
 
 def overview(
@@ -136,8 +170,9 @@ def overview(
         for row in conn.execute("SELECT q.status, COUNT(*) n " + _ACTIVE + " GROUP BY q.status", args):
             counts[row["status"]] = row["n"]
         where = " AND q.status=:status" if status else ""
-        rows = conn.execute("SELECT q.* " + _ACTIVE + where + _ORDER + " LIMIT :limit OFFSET :offset", args)
-        items = [_item(row) for row in rows]
+        settings = _retry_settings(conn)
+        rows = conn.execute(_REVIEW + _ACTIVE + where + _ORDER + " LIMIT :limit OFFSET :offset", args)
+        items = [_item(row, settings) for row in rows]
     total = sum(counts.values())
     return {"engine_version": BACKTEST_ENGINE_VERSION, "counts": counts, "total": total,
             "filtered_total": counts[status] if status else total, "items": items}
@@ -244,6 +279,69 @@ _RESEARCH_KEYS = {
 _TESTS = {"walk_forward", "monte_carlo", "param_jitter", "cost_stress", "regime_split"}
 
 
+class RetryConflict(ValueError):
+    """The requested held attempt is no longer safe to queue."""
+
+
+class RetryNotFound(LookupError):
+    """The requested strategy has no active paper recheck."""
+
+
+def _retry_inputs(conn: sqlite3.Connection, sid: str, token: str, divergence_key: _Key) -> dict:
+    if not _exists(conn):
+        raise RetryNotFound("No paper recheck exists for this strategy.")
+    row = conn.execute(
+        _REVIEW + _ACTIVE + " AND q.strategy_id=:sid", {"engine": BACKTEST_ENGINE_VERSION, "sid": sid},
+    ).fetchone()
+    if not row:
+        raise RetryNotFound("No current paper recheck exists for this strategy.")
+    if not token or token != _retry_token(row, _retry_settings(conn)):
+        raise RetryConflict("The paper recheck changed or cannot be retried. Refresh the queue.")
+    inputs, blocked = _inputs(conn, dict(row), divergence_key)
+    if blocked:
+        raise RetryConflict(_CODES[blocked][0])
+    if conn.execute(
+        """SELECT 1 FROM gauntlet_workflows WHERE strategy_id=:sid
+              AND status NOT IN ('passed','cancelled','failed_gate')
+           UNION ALL SELECT 1 FROM agent_tasks WHERE strategy_id=:sid
+              AND status IN ('pending','queued','running','in_progress','paused_manual','blocked')
+           LIMIT 1""", {"sid": sid},
+    ).fetchone():
+        raise RetryConflict("Review outstanding work before retrying the paper check.")
+    return inputs
+
+
+def retry_held(
+    db: _DB, strategy_id: str, token: str, *, divergence_key: _Key,
+    paper_review: Callable[[sqlite3.Connection, str], str | None],
+) -> None:
+    """Queue only the reviewed attempt. The regular worker still owns the replay."""
+    with db() as conn:
+        conn.execute("BEGIN")
+        inputs = _retry_inputs(conn, strategy_id, token, divergence_key)
+        strategy = dict(conn.execute("SELECT * FROM strategies WHERE id=?", (strategy_id,)).fetchone())
+    # Check the approved implementation outside the writer, exactly as in
+    # _process_one. The engine override is never stored or used as evidence.
+    if contract_error(strategy, {**inputs["contract"], "engine_version": BACKTEST_ENGINE_VERSION}):
+        raise RetryConflict(_CODES["strategy_changed"][0])
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        current = _retry_inputs(conn, strategy_id, token, divergence_key)
+        if _fingerprint(current) != _fingerprint(inputs) or not paper_review(conn, strategy_id):
+            raise RetryConflict("Review the current settings, approvals and outstanding positions before retrying.")
+        now = _now().isoformat()
+        # Preserve the attempt count. An operator retry of an exhausted
+        # runtime failure must not silently grant a fresh automatic budget.
+        changed = conn.execute(
+            """UPDATE paper_engine_revalidation SET status='queued', reason_code='queued',
+                      queued_at=?, updated_at=?, next_attempt_at=NULL, result_id=NULL
+               WHERE strategy_id=? AND engine_version=? AND admission_id=? AND status='held'""",
+            (now, now, strategy_id, BACKTEST_ENGINE_VERSION, current["admission_id"]),
+        )
+        if changed.rowcount != 1:
+            raise RetryConflict("The paper recheck changed. Refresh the queue.")
+
+
 def _reschedule(conn: sqlite3.Connection, claim: dict, code: str, result_id: str | None = None) -> None:
     now = _now()
     waiting = code in {"open_position", "policy_changed", "validation_pending"}
@@ -315,7 +413,7 @@ def claim_next(conn: sqlite3.Connection, *, pass_id: str | None = None) -> dict 
     return {**dict(chosen), "attempts": chosen["attempts"] + 1, "lease": lease}
 
 
-def _policy(conn: sqlite3.Connection, key: str) -> dict:
+def _policy(conn: sqlite3.Connection, key: str | None) -> dict:
     """Never copy the profile or its provider credentials into a replay."""
     policy = {}
     for raw in conn.execute("SELECT key,value FROM kv WHERE key IN (?,?,?,?)", (*_POLICY_KEYS, key)):
@@ -381,22 +479,32 @@ def _post_admission_cleanup(
 def _selection_history(
     conn: sqlite3.Connection, strategy_id: str, confirmation_result_id: str,
 ) -> tuple[str, int] | None:
-    """Bind the replay to the trial counts visible on the same read snapshot."""
+    """Bind the approved confirmation, its optimizer and previously recorded decisions.
+
+    A corrected trial window or verdict can keep both the same row ID and
+    the same trial count. Compare content at preflight, replay and commit.
+    Only the digest crosses the process boundary.
+    """
     profiles = execution_profile_trials(conn, strategy_id, confirmation_result_id)
     if profiles is None:
         return None
     digest = hashlib.sha256(json.dumps(profiles).encode())
     for row in conn.execute(
-        """SELECT result_id, created_at,
-                  CASE WHEN json_valid(metrics_json)
-                       THEN json_extract(metrics_json, '$.n_trials') ELSE metrics_json END,
-                  CASE WHEN json_valid(config_json)
-                       THEN json_extract(config_json, '$.n_trials', '$.discovery.trials',
-                                         '$.discovery.preview_trials') ELSE config_json END
-           FROM backtest_results WHERE strategy_id=? AND LOWER(TRIM(result_type))='optimization'
-             AND NULLIF(TRIM(deleted_at),'') IS NULL ORDER BY rowid""", (strategy_id,),
+        """SELECT br.result_id, br.result_type, br.symbol, br.timeframe, br.start_date, br.end_date,
+                  br.metrics_json, br.config_json, br.created_at, br.deleted_at, trash.result_id, trash.deleted_at
+           FROM backtest_results br LEFT JOIN backtest_result_trash trash ON trash.result_id=br.result_id
+           WHERE br.strategy_id=? AND (br.result_id=? OR LOWER(TRIM(br.result_type)) IN ('optimization','holdout'))
+           ORDER BY br.rowid""", (strategy_id, confirmation_result_id),
     ):
         digest.update(json.dumps(tuple(row), default=str, separators=(",", ":")).encode())
+    for row in conn.execute(
+        """SELECT w.id, w.definition_version, c.status, o.result_id, o.status
+           FROM gauntlet_workflows w JOIN gauntlet_steps c ON c.workflow_id=w.id
+           LEFT JOIN gauntlet_steps o ON o.workflow_id=w.id AND o.step_key='validation_optimization'
+           WHERE w.strategy_id=? AND c.step_key='confirmation_backtest' AND c.result_id=?
+           ORDER BY w.definition_version, w.id""", (strategy_id, confirmation_result_id),
+    ):
+        digest.update(json.dumps(tuple(row), separators=(",", ":")).encode())
     return digest.hexdigest(), profiles
 
 
@@ -466,12 +574,6 @@ def _inputs(conn: sqlite3.Connection, claim: dict, divergence_key: _Key) -> tupl
     history = _selection_history(conn, sid, original["result_id"])
     if history is None:
         return {}, "missing_history"
-    # All expensive reads and computation happen after the transaction closes.
-    latest = conn.execute(
-        """SELECT result_type, MAX(rowid) AS rid, COUNT(*) AS n FROM backtest_results
-           WHERE strategy_id=? AND result_type IN ('optimization','holdout')
-             AND NULLIF(TRIM(deleted_at),'') IS NULL GROUP BY result_type ORDER BY result_type""", (sid,),
-    ).fetchall()
     out = metrics.get("out_of_sample") or metrics
     ins = metrics.get("in_sample") or {}
     if not isinstance(out, dict) or not isinstance(ins, dict):
@@ -488,7 +590,7 @@ def _inputs(conn: sqlite3.Connection, claim: dict, divergence_key: _Key) -> tupl
         "is_start": ins.get("start_date"), "is_end": ins.get("end_date"),
         "result_id": original["result_id"], "contract": old, "policy": policy,
         "selection_digest": history[0],
-        "historical": [tuple(r) for r in latest], "start": original["start_date"], "end": original["end_date"],
+        "start": original["start_date"], "end": original["end_date"],
         "as_of": cfg.get("as_of"), "whole_window": cfg.get("whole_window") is True,
     }, None
 
@@ -517,21 +619,43 @@ def _reused_current(conn: sqlite3.Connection, sid: str, proof: dict) -> bool:
     return {r["result_id"]: _result_stamp(r) for r in rows} == stamps
 
 
+def _result_reference(value: object) -> bool:
+    return isinstance(value, str) and 0 < len(value) <= 128 and value.strip() == value and value.isprintable()
+
+
 def _verified(inputs: dict, proof: dict, required_tests: _Required) -> bool:
+    from forven.paper_door import recorded_tests
+
     required = proof.get("required")
     tests = proof.get("tests")
     contract = proof.get("contract")
-    return (
+    thresholds = inputs["policy"].get("forven:pipeline_thresholds")
+    if not (
         proof.get("admitted") is True and proof.get("fingerprint") == _fingerprint(inputs)
-        and isinstance(proof.get("result_id"), str) and 0 < len(proof["result_id"]) <= 128
+        and _result_reference(proof.get("result_id"))
         and proof["result_id"] != inputs["result_id"]
         and isinstance(contract, dict) and contract == {**inputs["contract"], "engine_version": BACKTEST_ENGINE_VERSION}
-        and isinstance(required, list) and bool(required) and set(required) <= _TESTS
-        and set(required) == required_tests(inputs["policy"].get("forven:pipeline_thresholds"))
+        and isinstance(required, list) and required and all(isinstance(k, str) for k in required)
+        and len(set(required)) == len(required) and set(required) == required_tests(thresholds)
         and isinstance(tests, dict) and set(required) <= tests.keys() <= _TESTS
-        and all(isinstance(test, dict) and test.get("engine_version") == BACKTEST_ENGINE_VERSION
-                and test.get("measured") is True for test in tests.values())
-    )
+    ):
+        return False
+    seen = {inputs["result_id"], proof["result_id"]}
+    advisory = recorded_tests(thresholds)
+    for name, test in tests.items():
+        if (not isinstance(test, dict) or test.get("engine_version") != BACKTEST_ENGINE_VERSION
+                or test.get("measured") is not True or not _result_reference(test.get("result_id"))
+                or test["result_id"] in seen):
+            return False
+        seen.add(test["result_id"])
+        verdict = test.get("verdict")
+        if verdict == "FAIL" and (name not in required or name in advisory):
+            continue
+        if verdict == "NOT_APPLICABLE" and name == "param_jitter":
+            continue
+        if verdict != "PASS":
+            return False
+    return True
 
 
 def finish(

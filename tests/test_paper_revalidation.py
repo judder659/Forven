@@ -74,7 +74,8 @@ def _reply(inputs: dict) -> dict:
         "fingerprint": queue._fingerprint(inputs),
         "contract": {**inputs["contract"], "engine_version": BACKTEST_ENGINE_VERSION},
         "required": ["walk_forward", "param_jitter"],
-        "tests": {kind: {"engine_version": BACKTEST_ENGINE_VERSION, "measured": True}
+        "tests": {kind: {"engine_version": BACKTEST_ENGINE_VERSION, "measured": True,
+                         "result_id": f"private-{kind}", "verdict": "PASS"}
                   for kind in queue._TESTS},
     }
 
@@ -240,6 +241,53 @@ def test_partial_or_mixed_engine_replay_keeps_prior_entry_hold(change: str) -> N
             proof["admitted"] = False
         assert queue.finish(c, claim, inputs, proof, divergence_key, required_paper_tests) == "robustness"
         assert queue.state_by_strategy(c)["S01"]["status"] == "held"
+        assert c.execute("SELECT count(*) FROM strategy_events").fetchone()[0] == 1
+
+
+@pytest.mark.parametrize("key,value", [
+    ("result_id", None), ("result_id", " "), ("result_id", "private-confirmation"),
+    ("result_id", "private-cost_stress"), ("result_id", "confirmed-S01"),
+    ("verdict", ""), ("verdict", "NOT_APPLICABLE"), ("verdict", "queued"), ("verdict", None),
+])
+def test_invalid_replay_receipt_cannot_satisfy_a_measured_check(key: str, value: str | None) -> None:
+    with get_db() as c:
+        claim, inputs = _claim(c)
+        proof = _reply(inputs)
+        proof["tests"]["walk_forward"][key] = value
+        assert queue.finish(c, claim, inputs, proof, divergence_key, required_paper_tests) == "robustness"
+        assert c.execute("SELECT count(*) FROM strategy_events").fetchone()[0] == 1
+
+
+def test_replay_preserves_recorded_failures_and_parameterless_strategies() -> None:
+    with get_db() as c:
+        _, inputs = _claim(c)
+        for mode, accepted in [("research", True), ("strict", False)]:
+            inputs["policy"]["forven:pipeline_thresholds"] = {"paper_door": {"mode": mode}}
+            proof = _reply(inputs)
+            proof["tests"]["param_jitter"]["verdict"] = "NOT_APPLICABLE"
+            proof["tests"]["walk_forward"]["verdict"] = "FAIL"
+            assert queue._verified(inputs, proof, lambda _: {"walk_forward", "param_jitter"}) is accepted
+
+
+@pytest.mark.parametrize("mutation", [
+    "UPDATE backtest_results SET metrics_json='{\"verdict\":\"FAIL\"}' WHERE result_id='sealed'",
+    "UPDATE backtest_results SET config_json='{\"selection_window\":{\"end\":\"2025-09-01\"}}' WHERE result_id='search'",
+    "UPDATE backtest_results SET metrics_json='{\"total_trades\":44}' WHERE result_id='confirmed-S01'",
+    "INSERT INTO backtest_result_trash VALUES ('sealed','today')",
+])
+def test_corrections_during_replay_invalidate_the_original_proof(mutation: str) -> None:
+    with get_db() as c:
+        claim, _ = _claim(c)
+        c.executemany(
+            """INSERT INTO backtest_results(result_id,strategy_id,result_type,metrics_json,config_json)
+               VALUES(?,'S01',?,'{"verdict":"PASS"}','{}')""",
+            [("sealed", "holdout"), ("search", "optimization")],
+        )
+        inputs, code = queue._inputs(c, claim, divergence_key)
+        assert code is None
+        c.execute(mutation)
+        c.commit()
+        assert queue.finish(c, claim, inputs, _reply(inputs), divergence_key, required_paper_tests) == "policy_changed"
         assert c.execute("SELECT count(*) FROM strategy_events").fetchone()[0] == 1
 
 

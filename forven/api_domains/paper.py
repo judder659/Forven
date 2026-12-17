@@ -1629,6 +1629,20 @@ def get_paper_revalidation_queue(limit: int, offset: int, status: PaperRevalidat
         return overview(conn, limit, offset, status)
 
 
+def retry_paper_revalidation(strategy_id: str, retry_token: str) -> dict[str, object]:
+    from forven.brain import paper_return_review
+    from forven.paper_revalidation import RetryConflict, RetryNotFound, retry_held
+    from forven.source_reconciliation import divergence_key
+
+    try:
+        retry_held(get_db, strategy_id, retry_token, divergence_key=divergence_key, paper_review=paper_return_review)
+    except RetryConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except RetryNotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"ok": True, "status": "queued"}
+
+
 def get_paper_sessions(
     include_deployed: bool = False,
     only_deployed: bool = False,
