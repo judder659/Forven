@@ -1449,7 +1449,8 @@ def timeframe_evidence(
 def _check_multi_tf_backtests(strategy_id: str, min_tfs: int = 3) -> tuple[bool, str, list[str]]:
     """Count distinct measured intervals for this market and strategy, never placeholders."""
     _, timeframes, _ = timeframe_evidence(strategy_id)
-    record_comparison("timeframe_count", "Measured timeframes", len(timeframes), "gte", min_tfs)
+    record_comparison("timeframe_count", "Measured timeframes", len(timeframes), "gte", min_tfs,
+                      criterion="multi_tf_sweep")
     if len(timeframes) < min_tfs:
         return False, GateRejection(
             f"Multi-TF sweep incomplete: {len(timeframes)}/{min_tfs} timeframes tested "
@@ -4601,8 +4602,9 @@ def _wfa_consistency_reason(
             "Walk-forward requires a measured fold count and pass rate. Re-run validation.",
             reason_code="missing_evidence", validation_steps=("walk_forward",),
         )
-    record_comparison("wfa_folds", "Walk-forward folds", wfa_folds, "gte", wfa_thresholds["min_folds"],
-                      criterion="walk_forward")
+    # A shortage of usable periods always holds the workflow. Only the share
+    # that passed may be advisory under the research policy.
+    record_comparison("wfa_folds", "Walk-forward folds", wfa_folds, "gte", wfa_thresholds["min_folds"])
     if wfa_folds < wfa_thresholds["min_folds"]:
         # Same evidence-density class as the insufficient_fold_evidence block
         # above (only N-of-min judgeable folds instead of zero): actionable
@@ -5673,7 +5675,10 @@ def _evaluate_gauntlet_gate(strategy_id: str, config: dict, *, dry_run: bool = F
         warnings_list.append(detail)
         return None  # Soft warning
 
-    # Multi-TF sweep
+    # Separate from the robustness policy. Coverage can be a warning even
+    # when a strategy passes every required check.
+    if not ps.get("gate_multi_tf_sweep_required", True):
+        pipeline_comparisons.recorded_at_paper({"multi_tf_sweep": paper_door.OBSERVE})
     result = _gate_check("gate_multi_tf_sweep_enabled", "gate_multi_tf_sweep_required",
                          _check_multi_tf_backtests, strategy_id,
                          positive_int(ps.get("gate_multi_tf_min_timeframes"), 3))
