@@ -1340,7 +1340,7 @@ def _stop_matches(
     )
 
 
-def _fill_price_for_oid(tracked: dict, testnet: bool) -> float | None:
+def _stop_fill(tracked: dict, testnet: bool) -> tuple[float, str | None] | None:
     """Only a full, unambiguous exit has a realizable weighted fill price."""
     try:
         from forven.exchange.hyperliquid import get_user_fills
@@ -1351,6 +1351,7 @@ def _fill_price_for_oid(tracked: dict, testnet: bool) -> float | None:
         side = "A" if tracked["direction"] == "long" else "B"
         seen: set[tuple] = set()
         notional = units = 0.0
+        times: list[int] = []
         for fill in fills:
             if not isinstance(fill, dict):
                 return None
@@ -1371,12 +1372,24 @@ def _fill_price_for_oid(tracked: dict, testnet: bool) -> float | None:
             if key in seen:
                 return None
             seen.add(key)
+            if type(fill.get("time")) is int:
+                times.append(fill["time"])
             notional += px * sz
             units += sz
         if not units or not math.isclose(units, tracked["size"], rel_tol=1e-9, abs_tol=1e-12):
             return None
         price = notional / units
-        return price if math.isfinite(price) and price > 0 else None
+        if not math.isfinite(price) or price <= 0:
+            return None
+        # The final fill completes the exit. A missing timestamp must not
+        # invalidate an otherwise proven close or invent an exchange time.
+        placed = _parse_ts(tracked.get("placed_at"))
+        filled_at = None
+        if times and len(times) == len(seen) and 0 < min(times) <= max(times) <= _now().timestamp() * 1000:
+            last = datetime.fromtimestamp(max(times) / 1000, tz=timezone.utc)
+            if placed and last >= placed:
+                filled_at = last.isoformat()
+        return price, filled_at
     except Exception:  # Incomplete or unavailable history must keep the mismatch open.
         return None
 
@@ -1424,7 +1437,7 @@ def _verify_flat_after_fill(coin: str, oid: str, testnet: bool) -> bool:
 
 def _settle_missing_stop(
     coin: str, rows: list[dict], tracked: dict, testnet: bool, account: str,
-    price: float, *, operator: bool = False,
+    price: float, *, operator: bool = False, filled_at: str | None = None,
 ) -> list[str]:
     """Consume one confirmed exit once. The operator path records a separate manual mark."""
     from forven.exchange.risk import release
@@ -1464,6 +1477,7 @@ def _settle_missing_stop(
                     close_price_source="netting_operator" if operator else "netting_disaster_stop",
                     extra_signal_data={"netting_operator_close": True} if operator else {
                         "netting_disaster_stop": True, "netting_disaster_stop_oid": tracked["oid"],
+                        "netting_exchange_filled_at": filled_at, "netting_reconciled_at": _now().isoformat(),
                     },
                     batch=batch,
                 )
@@ -1489,11 +1503,12 @@ def _handle_disaster_fired(coin: str, rows: list[dict], tracked: dict, testnet: 
     receipt = kv_get(_stop_receipt_key(coin), None)
     if not account or not _stop_matches(receipt, tracked, rows, testnet, account):
         return False
-    price = _fill_price_for_oid(tracked, testnet)
-    if price is None:
+    fill = _stop_fill(tracked, testnet)
+    if fill is None:
         return False
+    price, filled_at = fill
     try:
-        closed = _settle_missing_stop(coin, rows, tracked, testnet, account, price)
+        closed = _settle_missing_stop(coin, rows, tracked, testnet, account, price, filled_at=filled_at)
     except (ValueError, sqlite3.Error) as exc:
         log.warning("live netting: holding %s for review after a settlement conflict (%s)", coin, type(exc).__name__)
         return False
@@ -1502,7 +1517,7 @@ def _handle_disaster_fired(coin: str, rows: list[dict], tracked: dict, testnet: 
         f"Disaster stop fired ({coin})",
         f"The exchange closed the whole {coin} position at about {price:.6g}. Forven was not able to "
         f"close the strategies' own stops first. {len(closed)} live trade(s) were closed in the books "
-        "at that price.",
+        "at that price." + (f" Exchange filled at {filled_at}." if filled_at else " Exchange fill time unavailable."),
     )
     return True
 

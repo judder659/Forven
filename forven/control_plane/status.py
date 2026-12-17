@@ -84,6 +84,22 @@ def _failed_execution_lock(conn: sqlite3.Connection, now: datetime) -> dict[str,
     }
 
 
+def _protection_health(state: dict, now: datetime) -> tuple[dict, list[str]]:
+    """Expose liveness counters only. Never publish balances, marks or trade details."""
+    checked = _parse_health_timestamp(state.get("last_mark_check_at"))
+    age = max(0.0, (now - checked).total_seconds()) if checked else None
+    failures = _row_int(state, "mark_check_failures")
+    missed = _row_int(state, "risk_write_failures")
+    issues = []
+    if state.get("running"):
+        reference = checked or _parse_health_timestamp(state.get("started_at"))
+        if failures or (reference and (now - reference).total_seconds() > 60):
+            issues.append("Mark price checks delayed")
+        if missed:
+            issues.append("Risk snapshot write delayed")
+    return {"mark_check_age_seconds": age, "mark_check_failures": failures, "risk_write_failures": missed}, issues
+
+
 def _runtime_health_summary(connection: sqlite3.Connection | None = None) -> dict[str, object]:
     now = datetime.now(timezone.utc)
     issues: list[str] = []
@@ -118,6 +134,10 @@ def _runtime_health_summary(connection: sqlite3.Connection | None = None) -> dic
             issues.append(f"scheduler heartbeat stale ({scheduler_age:.0f}s)")
     details["scheduler_last_progress_at"] = last_progress.isoformat() if last_progress else None
     details["scheduler_age_seconds"] = scheduler_age
+    daemon = kv_get("daemon_state", {})
+    if isinstance(daemon, dict):
+        details["protection"], protection_issues = _protection_health(daemon, now)
+        issues.extend(protection_issues)
 
     try:
         with (nullcontext(connection) if connection is not None else get_db()) as conn:

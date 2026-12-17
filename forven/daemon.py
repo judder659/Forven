@@ -2090,13 +2090,13 @@ def _hl_price_api_is_reachable() -> bool:
         return True
 
 
-def _run_mark_watcher(prices: dict[str, float]) -> list[str]:
+def _run_mark_watcher(prices: dict[str, float]) -> list[str] | None:
     """Thread-side mark-watcher pass. Lazy import: forven.mark_watcher pulls the
     scanner module (heavy) — pay that once on the first armed check, not at
     daemon startup."""
-    from forven.mark_watcher import check_mark_exits
+    from forven.mark_watcher import run_mark_check
 
-    return check_mark_exits(prices)
+    return run_mark_check(prices)
 
 
 def _run_netting_shadow(prices: dict[str, float]) -> dict | None:
@@ -2155,11 +2155,17 @@ async def _run_tick(state: dict, prices: dict[str, float], source: str, last_rec
                 _run_mark_watcher,
                 prices,
             )
+            if mark_actions is not None:
+                state["last_mark_check_at"] = _iso_now()
+                state["mark_check_failures"] = 0
+            else:
+                state["mark_check_failures"] = int(state.get("mark_check_failures") or 0) + 1
             if mark_actions:
                 log.info("Mark watcher: %s", "; ".join(mark_actions))
                 state["last_mark_watch_actions"] = list(mark_actions)
                 state["last_mark_watch_at"] = _iso_now()
         except Exception as e:
+            state["mark_check_failures"] = int(state.get("mark_check_failures") or 0) + 1
             log.warning("Mark watcher tick failed: %s", e)
 
     if now - _LAST_NETTING_SHADOW[0] >= NETTING_SHADOW_INTERVAL_SECONDS:
@@ -2241,6 +2247,10 @@ async def _run_tick(state: dict, prices: dict[str, float], source: str, last_rec
             state["exchange_account"] = {**state["exchange_account"], "degraded": True, "network": None}
         risk_check = risk_snapshot.get("risk_check")
         if isinstance(risk_check, dict):
+            if "persisted" in risk_check:
+                state["risk_write_failures"] = (
+                    0 if risk_check["persisted"] else int(state.get("risk_write_failures") or 0) + 1
+                )
             state["risk"] = {
                 "drawdown_pct": float(risk_check.get("drawdown_pct", 0.0) or 0.0),
                 "daily_pnl_pct": float(risk_check.get("daily_pnl_pct", 0.0) or 0.0),

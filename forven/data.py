@@ -634,9 +634,14 @@ def read_lake_frame(
     (inclusive, naive = UTC). No data-engine delegation, no as_of — this is the
     storage primitive both the legacy read path and the DataHub build on.
     Returns None when neither file exists; raises on a corrupt file."""
+    return read_lake_files(parquet_path(symbol, timeframe), tail_path(symbol, timeframe), start=start, end=end)
+
+
+def read_lake_files(
+    cold: Path, tail: Path, *, start: object | None = None, end: object | None = None,
+) -> pd.DataFrame | None:
+    """Use the same merge rules for an explicitly selected lake directory."""
     start_ts, end_ts = _utc_bound(start), _utc_bound(end)
-    cold = parquet_path(symbol, timeframe)
-    tail = tail_path(symbol, timeframe)
     frames: list[pd.DataFrame] = []
     if cold.exists():
         frames.append(_read_parquet_window(cold, start_ts, end_ts))

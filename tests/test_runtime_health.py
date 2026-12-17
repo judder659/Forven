@@ -12,6 +12,21 @@ from forven.db import kv_set
 from forven.runtime_health import normalize_daemon_state, pid_exists
 
 
+def test_protection_health_reports_missing_and_stale_checks_without_private_data() -> None:
+    from forven.control_plane.status import _protection_health
+
+    now = datetime.now(timezone.utc)
+    old = (now - timedelta(seconds=61)).isoformat()
+    state = {"running": True, "started_at": old, "last_prices": {"BTC": 123}}
+    details, issues = _protection_health(state, now)
+    assert details["mark_check_age_seconds"] is None and "last_prices" not in details
+    assert issues == ["Mark price checks delayed"]
+    state.update(last_mark_check_at=old, risk_write_failures=1)
+    assert len(_protection_health(state, now)[1]) == 2
+    state.update(last_mark_check_at=now.isoformat(), risk_write_failures=0)
+    assert _protection_health(state, now)[1] == []
+
+
 @pytest.mark.parametrize(
     ("probe", "expected"),
     [

@@ -32,7 +32,9 @@ beyond every strategy stop, for the case where Forven is not running.
 
 from __future__ import annotations
 
+import json
 import logging
+import math
 import threading
 import time
 
@@ -82,8 +84,6 @@ def _load_armed_trades(*, paper: bool = True, live: bool = False) -> list[dict]:
     real resting order would sit at. With ``live``, also the netted live trades
     (the engine's rows), whose levels Forven enforces itself."""
     from forven.db import get_db
-    from forven.scanner import _coerce_positive_float
-    from forven.trade_state import parse_trade_signal_data
 
     types: list[str] = []
     if paper:
@@ -93,55 +93,58 @@ def _load_armed_trades(*, paper: bool = True, live: bool = False) -> list[dict]:
     if not types:
         return []
     marks = ",".join("?" for _ in types)
+    # One SQLite step instead of returning to the interpreter for every
+    # column of every trade under scanner load. Fetch the full row on a hit.
     with get_db() as conn:
-        rows = conn.execute(
-            "SELECT * FROM trades WHERE status = 'OPEN' "
-            f"AND COALESCE(execution_type, '') IN ({marks})",
+        payload = conn.execute(
+            "SELECT json_group_array(json_object('id',id,'asset',asset,'direction',direction,"
+            "'execution_type',execution_type,'signal_data',CAST(signal_data AS TEXT))) FROM trades "
+            f"WHERE status = 'OPEN' AND execution_type IN ({marks})",
             types,
-        ).fetchall()
+        ).fetchone()[0]
+    armed = [item for trade in json.loads(payload) if (item := _armed_item(trade)) is not None]
+    # A slow paper fill must never queue ahead of a triggered exchange exit.
+    return sorted(armed, key=lambda item: not item["live"])
 
-    armed: list[dict] = []
-    for row in rows:
-        trade = dict(row)
-        sd = parse_trade_signal_data(trade.get("signal_data"))
-        is_live = str(trade.get("execution_type") or "").strip().lower() == "live"
-        if is_live and not sd.get("netting"):
-            continue  # its stop rests on the exchange
-        if sd.get("manual_pause") or sd.get("pending_close_reconcile"):
-            continue  # detached from auto-management / close already in flight
-        kernel_managed = bool(sd.get("kernel_managed"))
-        stop_is_manual = str(sd.get("stop_loss_source") or "").strip().lower() == "manual"
-        fixed_stop = _coerce_positive_float(sd.get("stop_loss_price"))
-        # Armed stop = what a real resting stop order would sit at:
-        #  • operator-owned or late hop-in → the recorded (manual / re-anchored) level;
-        #  • kernel-managed → the kernel's EFFECTIVE level (fixed ∨ ratcheted
-        #    trailing), persisted by each scan's refresh; falls back to the fixed stop.
-        stop = fixed_stop
-        stop_kind = "stop_loss"
-        if kernel_managed and not stop_is_manual and not sd.get("late_entry"):
-            effective = _coerce_positive_float(sd.get("effective_stop_price"))
-            if effective is not None:
-                if fixed_stop is None or effective != fixed_stop:
-                    stop_kind = "trailing_stop"
-                stop = effective
-        target = _coerce_positive_float(sd.get("take_profit_price"))
-        if stop is None and target is None:
-            continue
-        armed.append(
-            {
-                "trade": trade,
-                "asset": _normalize_asset(trade.get("asset")),
-                "direction": "short"
-                if str(trade.get("direction") or "long").strip().lower() == "short"
-                else "long",
-                "stop": stop,
-                "stop_kind": stop_kind,
-                "target": target,
-                "kernel_managed": kernel_managed,
-                "live": is_live,
-            }
-        )
-    return armed
+
+def _armed_item(trade: dict) -> dict | None:
+    from forven.scanner import _coerce_positive_float
+    from forven.trade_state import parse_trade_signal_data
+
+    sd = parse_trade_signal_data(trade.get("signal_data"))
+    is_live = str(trade.get("execution_type") or "").strip().lower() == "live"
+    if is_live and not sd.get("netting"):
+        return None  # its stop rests on the exchange
+    if sd.get("manual_pause") or sd.get("pending_close_reconcile"):
+        return None  # detached from auto-management / close already in flight
+    kernel_managed = bool(sd.get("kernel_managed"))
+    stop_is_manual = str(sd.get("stop_loss_source") or "").strip().lower() == "manual"
+    fixed_stop = _coerce_positive_float(sd.get("stop_loss_price"))
+    # Armed stop = what a real resting stop order would sit at:
+    #  • operator-owned or late hop-in → the recorded (manual / re-anchored) level;
+    #  • kernel-managed → the kernel's EFFECTIVE level (fixed ∨ ratcheted
+    #    trailing), persisted by each scan's refresh; falls back to the fixed stop.
+    stop = fixed_stop
+    stop_kind = "stop_loss"
+    if kernel_managed and not stop_is_manual and not sd.get("late_entry"):
+        effective = _coerce_positive_float(sd.get("effective_stop_price"))
+        if effective is not None:
+            if fixed_stop is None or effective != fixed_stop:
+                stop_kind = "trailing_stop"
+            stop = effective
+    target = _coerce_positive_float(sd.get("take_profit_price"))
+    if stop is None and target is None:
+        return None
+    return {
+        "trade": trade,
+        "asset": _normalize_asset(trade.get("asset")),
+        "direction": "short" if str(trade.get("direction") or "").strip().lower() == "short" else "long",
+        "stop": stop,
+        "stop_kind": stop_kind,
+        "target": target,
+        "kernel_managed": kernel_managed,
+        "live": is_live,
+    }
 
 
 def _armed_trades(now: float, *, paper: bool = True, live: bool = False) -> list[dict]:
@@ -179,26 +182,34 @@ def _breach(direction: str, stop, target, mark: float):
     return None
 
 
-def _close_at_mark(item: dict, reason: str, fill: float, mark: float) -> str | None:
+def _close_at_mark(item: dict, mark: float) -> str | None:
     from forven.db import get_db
     from forven.sim.clock import get_now
 
     trade = item["trade"]
     direction = item["direction"]
     trade_id = str(trade.get("id"))
-    # Freshness guard: the armed snapshot can be ~10s stale — a scan may have just
-    # closed this trade. Re-read status so the fill writer never re-stamps a CLOSED
-    # row's exit fill (close_trade_record itself is already only-if-open atomic).
+    # A manual edit, detachment or another close can race the cached level.
+    # Refresh the full trade and re-evaluate the touch before dispatch.
     with get_db() as conn:
-        cur = conn.execute("SELECT status FROM trades WHERE id = ?", (trade_id,)).fetchone()
-    if not cur or str(cur["status"] or "").strip().upper() != "OPEN":
+        row = conn.execute("SELECT * FROM trades WHERE id = ? AND status = 'OPEN'", (trade_id,)).fetchone()
+    if row is None:
         return None
+    current = _armed_item(dict(row))
+    if current is None or any(current[k] != item[k] for k in ("asset", "direction", "live")):
+        return None
+    hit = _breach(direction, current["stop"], current["target"], mark)
+    if hit is None:
+        return None
+    reason, fill = hit
+    if reason == "stop":
+        reason = current["stop_kind"]
+    if current["live"]:
+        return _close_live_at_mark(current, reason, mark)
+
+    trade = current["trade"]
     now_iso = get_now().isoformat()
-
-    if item.get("live"):
-        return _close_live_at_mark(item, reason, mark)
-
-    if item["kernel_managed"]:
+    if current["kernel_managed"]:
         from forven.scanner import _kernel_close_recorded
 
         strat_id = str(trade.get("strategy_id") or trade.get("strategy") or "")
@@ -248,17 +259,11 @@ def _close_live_at_mark(item: dict, reason: str, mark: float) -> str | None:
 
     from forven.scanner import _kernel_close_live_trade
 
-    from forven.db import get_db
-
-    trade_id = str(item["trade"].get("id"))
+    trade = item["trade"]
+    trade_id = str(trade["id"])
     now = time.time()
     if now < _live_retry_at.get(trade_id, 0.0):
         return None
-    with get_db() as conn:  # the cached row may be seconds old: size and flags must be current
-        fresh = conn.execute("SELECT * FROM trades WHERE id = ?", (trade_id,)).fetchone()
-    if not fresh or str(fresh["status"] or "").strip().upper() != "OPEN":
-        return None
-    trade = dict(fresh)
     strat_id = str(trade.get("strategy_id") or trade.get("strategy") or "")
     action = SimpleNamespace(
         recorded={"_row": trade},
@@ -278,8 +283,20 @@ def check_mark_exits(prices: dict) -> list[str]:
 
     Never raises — a watcher fault must not stall the price feed. Errors are
     throttle-logged; a single bad trade row skips, not aborts, the pass."""
-    if not isinstance(prices, dict) or not prices:
-        return []
+    return run_mark_check(prices) or []
+
+
+def run_mark_check(prices: dict) -> list[str] | None:
+    """Distinguish an incomplete pass from a complete pass with no triggers."""
+    if not isinstance(prices, dict) or not prices or not _pass_lock.acquire(blocking=False):
+        return None
+    try:
+        return _check_prices(prices)
+    finally:
+        _pass_lock.release()
+
+
+def _check_prices(prices: dict) -> list[str] | None:
     try:
         paper_on = watcher_enabled()
         live_on = _netting_on()  # NETTING-1: never gated by the paper setting
@@ -289,7 +306,7 @@ def check_mark_exits(prices: dict) -> list[str]:
         armed = _armed_trades(now, paper=paper_on, live=live_on)
     except Exception as exc:
         log.warning("mark watcher: armed-level load failed: %s", exc)
-        return []
+        return None
     if not armed:
         return []
 
@@ -299,15 +316,10 @@ def check_mark_exits(prices: dict) -> list[str]:
             price = float(value)
         except (TypeError, ValueError):
             continue
-        if price > 0:
+        if math.isfinite(price) and price > 0:
             marks[_normalize_asset(key)] = price
 
-    if not _pass_lock.acquire(blocking=False):
-        return []
-    try:
-        return _run_pass(armed, marks)
-    finally:
-        _pass_lock.release()
+    return _run_pass(armed, marks) if marks else None
 
 
 def _run_pass(armed: list[dict], marks: dict[str, float]) -> list[str]:
@@ -320,17 +332,14 @@ def _run_pass(armed: list[dict], marks: dict[str, float]) -> list[str]:
         hit = _breach(item["direction"], item["stop"], item["target"], mark)
         if hit is None:
             continue
-        reason, fill = hit
-        if reason == "stop":
-            reason = item.get("stop_kind") or "stop_loss"
         try:
-            msg = _close_at_mark(item, reason, fill, mark)
+            msg = _close_at_mark(item, mark)
         except Exception as exc:
             if item.get("live"):
                 _live_retry_at[str((item.get("trade") or {}).get("id"))] = time.time() + _LIVE_RETRY_SECONDS
             log.error(
                 "mark watcher: close failed for trade %s (%s %s): %s",
-                (item.get("trade") or {}).get("id"), item.get("asset"), reason, exc,
+                (item.get("trade") or {}).get("id"), item.get("asset"), hit[0], exc,
                 exc_info=True,
             )
             continue

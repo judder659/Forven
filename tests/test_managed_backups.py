@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import pytest
 
@@ -17,6 +18,8 @@ def test_managed_backup_uses_online_primitive_and_prunes_only_managed_files(tmp_
 
     def fake_backup(destination):
         target = Path(destination)
+        if os.name == "posix":
+            assert target.stat().st_mode & 0o077 == 0
         target.write_text("sqlite snapshot", encoding="utf-8")
         assert target.suffix == ".partial"
         return target
