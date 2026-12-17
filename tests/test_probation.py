@@ -796,7 +796,7 @@ def test_no_backtest_trades_anywhere_is_shown_not_silent(forven_db, monkeypatch)
     assert returns == [] and info["unmeasured"] is True and info["reason"] == "no_backtest_trades"
     rec = {"strategy_id": "S1", "state": rules.STATE_ACTIVE, "size_pct": 25.0, "size_locked": False}
     verdict = probation._verdict(rec, {"live_trades": 2, "triggers": [], "limits_unmeasured": True}, {}, K)
-    assert verdict["verdict"] == "unmeasured" and "Re-run its backtest" in verdict["verdict_detail"]
+    assert verdict["verdict"] == "unmeasured" and "Restore the approved backtest" in verdict["verdict_detail"]
 
 
 def test_probation_max_strategies_defaults_unlimited_and_saves_via_settings(forven_db):
@@ -2013,3 +2013,38 @@ def test_account_room_rechecked_at_the_new_weight(ready_to_graduate, monkeypatch
     assert {0.5, 1.0}.issubset(weights)
     assert probation.get_record("S1")["size_pct"] == 25
     probation.set_size("S1", 15, actor="api")
+
+
+def test_pinned_returns_can_protect_but_never_earn_an_increase(ready_to_graduate, monkeypatch) -> None:
+    calls = []
+
+    def load(sid, cfg, *, confirmation=None) -> tuple[list[float], dict]:
+        calls.append(confirmation)
+        if confirmation is not None:
+            return [], {"reason": "confirmation_unavailable"}
+        return list(BACKTEST), {"result_id": "more-favorable", "pinned": True}
+
+    monkeypatch.setattr(probation, "backtest_returns", load)
+    report = probation.status("S1")
+    assert calls[0]["result_id"] == "validated" and calls[1] is None
+    assert report["live"]["backtest_source"]["protection_only"]["result_id"] == "more-favorable"
+    assert report["live"]["drawdown_limit_pct"] is not None
+    assert report["live"]["limits_unmeasured"]
+    _assert_increases_blocked()
+
+
+def test_graduation_rechecks_the_accepted_reference_under_lock(ready_to_graduate, monkeypatch) -> None:
+    reference = ["accepted"]
+    monkeypatch.setattr(probation, "_confirmation_reference", lambda sid, contract: reference)
+    check = probation.graduation_check
+
+    def correction(*args, **kwargs) -> dict:
+        result = check(*args, **kwargs)
+        assert result["eligible"]
+        reference[0] = "corrected"
+        return result
+
+    monkeypatch.setattr(probation, "graduation_check", correction)
+    with pytest.raises(probation.ProbationError, match="evidence changed"):
+        probation.graduate("S1", actor="api", confirm="GO LIVE")
+    assert probation.get_record("S1")["size_pct"] == 25
