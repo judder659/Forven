@@ -163,7 +163,6 @@ def _review_candidates(
     identity_error = execution_identity_error(row, runtime)
     if identity_error:
         return [], identity_error
-    require_fresh = live_revalidation.engine_changed(accepted)
     results = conn.execute(
         f"SELECT br.* FROM backtest_results br WHERE br.strategy_id=? AND {VISIBLE_BASELINE_SQL} "
         "ORDER BY julianday(br.created_at) DESC,br.created_at DESC,br.rowid DESC LIMIT ?",
@@ -174,9 +173,11 @@ def _review_candidates(
     eligible = []
     for result in results:
         try:
-            contract = live_revalidation.validated_contract(row, result, admission=admission, require_fresh=require_fresh)
-        except live_revalidation.FundingEvidenceError as exc:
-            blocked = str(exc)
+            contract = live_revalidation.validated_live_contract(
+                conn, row, result, admission=admission, accepted=accepted,
+            )
+        except live_revalidation.ReviewEvidenceError as exc:
+            blocked = blocked or str(exc)  # Most recent otherwise matching report.
             continue
         except ValueError:
             continue
