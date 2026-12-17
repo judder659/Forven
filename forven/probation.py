@@ -488,9 +488,70 @@ def live_trades(strategy_id: str, since: str | None, *, conn=None) -> list[dict[
     return trades
 
 
+def _reviewed_live_periods(
+    conn: sqlite3.Connection, row: sqlite3.Row, current: dict,
+) -> list[tuple[int, datetime, dict]] | None:
+    """Which report authorized each entry? An unreadable timeline cannot earn an increase."""
+    if not current.get("result_id"):
+        return []
+    reviews = _mod("forven.strategies.live_revalidation")
+    admission = reviews._latest_live_admission(conn, row["id"])
+    if not admission:
+        return []
+    events = conn.execute(
+        """SELECT id, actor, reason, details_json, created_at FROM strategy_events
+           WHERE strategy_id=? AND id>? AND from_state=to_state AND to_state IN ('live_graduated','deployed','live')
+             AND CASE WHEN json_valid(details_json) THEN json_extract(details_json,'$.event') END='live_execution_baseline'
+           ORDER BY id""", (row["id"], admission["id"]),
+    ).fetchall()
+    if not events:
+        return []
+    execution = _mod("forven.strategies.execution_contract")
+
+    def historical_binding(proof: dict) -> dict:
+        # Use the immutable approval, never a later report found by ID. A
+        # legacy book may have no verified initial receipt. Such entries
+        # must still be reconciled before an increase.
+        contract = proof.get("contract")
+        result = proof.get("result_id")
+        if (proof.get("verified") is not True or proof.get("scope") not in (None, "existing_live_execution")
+                or not isinstance(result, str) or not result.strip() or not isinstance(contract, dict)
+                or contract.get("version") != execution.CONTRACT_VERSION
+                or type(contract.get("engine_version")) is not int
+                or type(current.get("engine_version")) is not int
+                or not 0 < contract["engine_version"] <= current["engine_version"]
+                or not isinstance(contract.get("params"), dict)):
+            return {}
+        try:
+            if execution._settings_error({**dict(row), "params": contract["params"]}, contract):
+                return {}
+        except (TypeError, ValueError, KeyError, OverflowError):
+            return {}  # A corrupt prior receipt must not disable the risk checks.
+        return {**contract, "result_id": result}
+
+    admitted = _parse_ts(admission["created_at"])
+    if not admitted:
+        return None
+    original = historical_binding(execution.accepted_execution(conn, row["id"]))
+    periods = [(admission["id"], admitted, original)]
+    for event in events:
+        details = _json(event["details_json"], {})
+        proof = details.get("execution_validation")
+        at = _parse_ts(event["created_at"])
+        if (event["actor"] not in reviews._OPERATOR_ACTORS or not str(event["reason"] or "").strip()
+                or type(details.get("live_admission_event_id")) is not int
+                or details["live_admission_event_id"] != admission["id"]
+                or details.get("research_gates_revalidated") is not False
+                or not isinstance(proof, dict) or proof.get("scope") != "existing_live_execution"
+                or not at or not periods[-1][1] <= at <= _now()):
+            return None
+        periods.append((event["id"], at, historical_binding(proof)))
+    return periods if periods[-1][2] == current else None
+
+
 def _live_inputs(
     strategy_id: str, since: str | None, *, conn: Any = None, cfg: dict | None = None,
-) -> tuple[list[dict], str, dict, str]:
+) -> tuple[list[dict], str, dict, list[tuple[int, datetime, dict]] | None, str]:
     policy = _mod("forven.policy")
     with _db().kv_read_scope(connection=conn) as conn:
         row = conn.execute("SELECT * FROM strategies WHERE id=?", (strategy_id,)).fetchone()
@@ -512,8 +573,14 @@ def _live_inputs(
         if error:
             contract = {}
         baseline = _confirmation_reference(strategy_id, contract) if contract.get("result_id") else None
-    gates = (rules.settings(cfg), gate, breadth, tuple(baseline) if baseline else None)
-    return trades, coin, contract, _evidence_version(row, contract, coin, trades, gates)
+        periods = _reviewed_live_periods(conn, row, contract)
+    history = [(event, at.isoformat(), binding) for event, at, binding in periods] if periods is not None else None
+    gates = (rules.settings(cfg), gate, breadth, tuple(baseline) if baseline else None, history)
+    if periods:
+        # Reaffirming the very same result changes the review evidence but
+        # does not restart the earning period. A switch away and back does.
+        periods = [period for i, period in enumerate(periods) if not i or period[2] != periods[i - 1][2]]
+    return trades, coin, contract, periods, _evidence_version(row, contract, coin, trades, gates)
 
 
 def open_live_positions(strategy_id: str) -> int:
@@ -785,15 +852,14 @@ def live_record(strategy_id: str, rec: dict | None, cfg: dict | None = None) -> 
     cfg = cfg if cfg is not None else config()
     k = rules.settings(cfg)
     since = (rec or {}).get("entered_at")
-    trades, coin, contract, version = _live_inputs(strategy_id, since, cfg=cfg)
-    sides = _allowed_sides(contract)
-    result_id = contract.get("result_id")
-    timeframe = contract.get("timeframe")
+    trades, coin, contract, periods, version = _live_inputs(strategy_id, since, cfg=cfg)
     # Keep measurable exposure in the loss controls even when an old or mismatched
     # execution cannot be used to earn additional size.
     live: list[float] = []
+    all_dollars: list[float] = []
+    current_returns: list[float] = []
     dollars: list[float] = []
-    qualified = 0
+    prior = 0
     seen = set()
     now = _now()
     for trade in trades:
@@ -819,16 +885,32 @@ def live_record(strategy_id: str, rec: dict | None, cfg: dict | None = None) -> 
         if value is None:
             continue
         live.append(value)
+        all_dollars.append(net)
+        if periods is None:
+            continue
+        # A position can close after a review. Attribute it to the accepted
+        # report at entry, including when a report ID was accepted twice.
+        binding, previous = contract, False
+        if periods:
+            period = next((item for item in reversed(periods) if item[1] <= opened), None)
+            if not period:
+                continue
+            binding, previous = period[2], period[0] != periods[-1][0]
+        result_id, timeframe = binding.get("result_id"), binding.get("timeframe")
         if (sd.get("kernel_managed") == 1 and result_id and sd.get("validation_result_id") == result_id
                 and sd.get("funding_complete", True) is True
                 and (not sd.get("validation_timeframe") or sd["validation_timeframe"] == timeframe)
                 and coin and str(trade["asset"]).upper() == coin
-                and str(trade["direction"]).lower() in sides
+                and str(trade["direction"]).lower() in _allowed_sides(binding)
                 and timeframe and trade["timeframe"] == timeframe):
-            qualified += 1
-            dollars.append(net)
-    unresolved = len(trades) - qualified
-    total = _finite(math.fsum(live) * 100.0) if live and not unresolved else None
+            if previous:
+                prior += 1
+            else:
+                current_returns.append(value)
+                dollars.append(net)
+    qualified = len(current_returns)
+    unresolved = len(trades) - qualified - prior
+    total = _finite(math.fsum(current_returns) * 100.0) if qualified and not unresolved else None
     # A display pin or a longer later run must never change the benchmark
     # a strategy has to beat to earn more capital. Keep the fallback only
     # for defensive monitoring if the admitted file is unavailable.
@@ -849,6 +931,9 @@ def live_record(strategy_id: str, rec: dict | None, cfg: dict | None = None) -> 
     return {
         "evidence_version": version,
         "live_trades": qualified,
+        "prior_live_trades": prior,
+        "probation_return_pct": _finite(math.fsum(live) * 100.0) if live and not unresolved else None,
+        "probation_net_usd": _finite(math.fsum(all_dollars)) if all_dollars and not unresolved else None,
         "closed_trades": len(trades),
         "unresolved_trades": unresolved,
         "live_return_pct": total,
@@ -1653,6 +1738,11 @@ def _live_profit_block(record: dict) -> str | None:
         return "Reconcile live returns and net dollars before increasing size."
     if total <= 0 or cash <= 0:
         return f"Both live margin returns ({total:+.6g}%) and net dollars ({cash:+.6g} USD) must be positive."
+    if record.get("prior_live_trades"):
+        lifetime = _finite(record.get("probation_return_pct"))
+        lifetime_cash = _finite(record.get("probation_net_usd"))
+        if lifetime is None or lifetime_cash is None or lifetime <= 0 or lifetime_cash <= 0:
+            return "Margin returns and net dollars must also be positive over the full probation period."
     return None
 
 
