@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from typing import Any
 
 import pytest
@@ -239,3 +240,91 @@ def test_automatic_slot_offer_only_revisits_a_workflow_waiting_on_capacity(
     else:
         assert result["reason_code"] == "workflow_owns_transition"
         assert "approval_id" not in result
+
+
+@pytest.mark.parametrize("total", [0, 1])
+def test_diversity_waiters_regain_their_place_as_soon_as_a_slot_frees(forven_db: object, total: int) -> None:
+    cfg = _config(paper_pool={"max_strategies": total, "max_per_market": 1})
+    with db.get_db() as conn:
+        _insert_paper_strategy(conn, "P", symbol="BTC/USDT:USDT")
+        _insert_gauntlet_strategy(conn, "EARLY", deflated_sharpe=0.9)
+        _insert_gauntlet_strategy(conn, "LATE", deflated_sharpe=0.1)
+    assert "diversity cap" in policy.paper_admission_reason("EARLY", cfg)
+    with db.get_db() as conn:
+        conn.execute("UPDATE strategies SET stage='archived' WHERE id='P'")
+    assert "higher-ranked" in policy.paper_admission_reason("LATE", cfg, record=False)
+    assert policy.paper_admission_reason("EARLY", cfg, record=False) is None
+
+
+def test_one_market_cannot_block_another_by_using_the_same_place_twice(forven_db: object) -> None:
+    cfg = _config(paper_pool={"max_strategies": 2, "max_per_market": 1})
+    with db.get_db() as conn:
+        _insert_paper_strategy(conn, "ETH")
+        _insert_paper_strategy(conn, "LTC", symbol="LTC/USDT")
+        _insert_gauntlet_strategy(conn, "FIRST", deflated_sharpe=0.9)
+        _insert_gauntlet_strategy(conn, "SECOND", deflated_sharpe=0.8)
+        _insert_gauntlet_strategy(conn, "THIRD", deflated_sharpe=0.1, symbol="SOL/USDT")
+    assert policy.paper_admission_reason("FIRST", cfg)
+    assert policy.paper_admission_reason("SECOND", cfg)
+    with db.get_db() as conn:
+        conn.execute("UPDATE strategies SET stage='archived' WHERE stage='paper'")
+    assert policy.paper_admission_reason("THIRD", cfg, record=False) is None
+    assert "diversity cap" in policy.paper_admission_reason("SECOND", cfg, record=False)
+    with db.get_db() as conn:
+        _insert_paper_strategy(conn, "FILLED", symbol="BTC/USDT")
+    assert policy.paper_admission_reason("THIRD", cfg, record=False) is None
+
+
+def test_unclassified_designs_share_limits_only_with_their_own_type(forven_db: object) -> None:
+    cfg = _config(paper_pool={"max_per_family": 1})
+    with db.get_db() as conn:
+        _insert_paper_strategy(conn, "P", name="Alpha")
+        _insert_gauntlet_strategy(conn, "SIMILAR", name="Beta")
+        _insert_gauntlet_strategy(conn, "OTHER", name="Gamma")
+        conn.execute("UPDATE strategies SET type='opening_gap'")
+        conn.execute("UPDATE strategies SET type='open_interest' WHERE id='OTHER'")
+    assert "other/opening_gap" in policy.paper_admission_reason("SIMILAR", cfg)
+    assert policy.paper_admission_reason("OTHER", cfg, record=False) is None
+
+
+def test_one_free_seat_cannot_flood_the_operator_with_requests(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = _ranked_waiters()
+    attempts = []
+
+    def request(sid: str, *args: object, **kwargs: object) -> dict:
+        attempts.append(sid)
+        with db.get_db() as conn:
+            conn.execute("""INSERT INTO approvals(approval_type,target_id,requested_status,created_at,updated_at)
+                            VALUES ('strategy_promotion_approval',?,'paper',datetime('now'),datetime('now'))""", (sid,))
+        return {"to": "gauntlet", "approval_id": "1", "blocked_reason": "operator review"}
+
+    monkeypatch.setattr(evolution, "transition_stage", request)
+    assert len(evolution.paper_admit_from_queue(cfg)) == 1
+    assert not evolution.paper_admit_from_queue(cfg)
+    assert attempts == ["FIRST"]
+    # A pending decision reserves no actual place in the allocation transaction.
+    assert policy.paper_admission_reason("SECOND", cfg, record=False) is None
+
+
+def test_bounded_sweep_moves_on_to_new_evidence_after_a_failed_recheck(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = _ranked_waiters()
+    monkeypatch.setattr(paper_pool, "MAX_OFFERS_PER_TICK", 1)
+    monkeypatch.setattr(evolution, "transition_stage",
+                        lambda *a, **kw: {"to": "gauntlet", "blocked_reason": "missing evidence"})
+    assert evolution.paper_admit_from_queue(cfg)[0]["strategy_id"] == "FIRST"
+    assert evolution.paper_admit_from_queue(cfg)[0]["strategy_id"] == "SECOND"
+
+
+def test_overfull_pool_skips_even_loading_the_wait_list(forven_db: object) -> None:
+    cfg = _ranked_waiters()
+    with db.get_db() as conn:
+        _insert_paper_strategy(conn, "P1")
+        _insert_paper_strategy(conn, "P2")
+        conn.set_authorizer(lambda op, table, *args: int(op == sqlite3.SQLITE_READ and table == "paper_queue"))
+        assert paper_pool.queue_offers(conn, paper_pool.settings(cfg), policy._paper_pool_family) == (0, [])
+        conn.set_authorizer(None)
+    assert len(policy.paper_queue_snapshot()) == 2

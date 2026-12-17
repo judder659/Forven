@@ -22,8 +22,9 @@ wide door needs three things so paper stays useful:
   ``status_reason = paper_retired:<why>``) when its forward record shows it is
   losing: ``retire_min_trades`` closed trades with a negative mean and a t-stat
   below ``retire_max_t_stat``; a forward drawdown of ``retire_max_drawdown_pct``;
-  no trade for ``retire_idle_days``; or a sequential live-evidence FAIL (forward
-  contradicts its backtest). Live strategies are never touched here.
+  or a sequential live-evidence FAIL (forward contradicts its backtest).
+  Idle exits are recorded separately as insufficient observations. Live
+  strategies are never touched here.
 
 A LEAF (no first-party imports): every database function takes the caller's
 connection, and the glue that needs the rest of Forven lives where that already
@@ -40,6 +41,7 @@ import json
 import logging
 import math
 import sqlite3
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from statistics import mean, stdev
 from typing import Any, Callable, Mapping
@@ -330,30 +332,128 @@ def defer_waiter(conn: sqlite3.Connection, entry: Mapping[str, Any], reason: str
     conn.execute(
         """UPDATE paper_queue SET kind = ?, reason = ?
            WHERE strategy_id = ? AND kind = ? AND updated_at = ? AND queued_at = ? AND score = ?""",
-        (_KIND_RECHECK, reason, entry["strategy_id"], _KIND_CAPACITY,
+        (_KIND_RECHECK, reason, entry["strategy_id"], entry["kind"],
          entry["updated_at"], entry["queued_at"], entry["score"]),
     )
 
 
-def _queue_position(conn: sqlite3.Connection, strategy_id: str, score: float) -> tuple[int, int]:
-    # Match the displayed queue exactly, including ties. A new dry-run applicant
-    # comes after every existing waiter with the same score, just as on insert.
-    row = conn.execute(
+def _occupancy(
+    conn: sqlite3.Connection, knobs: Mapping[str, Any], family_of: Callable[[Any], str],
+) -> tuple[int, Counter[str], Counter[str]]:
+    """No metrics or result files under the writer lock."""
+    markets: Counter[str] = Counter()
+    families: Counter[str] = Counter()
+    if not (knobs["max_per_market"] or knobs["max_per_family"]):
+        return occupied_slots(conn), markets, families
+    fields = "symbol, type, runtime_type, name, params" if knobs["max_per_family"] else "symbol"
+    rows = conn.execute(
+        f"SELECT {fields} FROM strategies WHERE LOWER(TRIM(COALESCE(stage, ''))) IN ('paper', 'paper_trading')"
+    )
+    count = 0
+    for row in rows:
+        count += 1
+        if knobs["max_per_market"]:
+            markets[market_of(row["symbol"])] += 1
+        if knobs["max_per_family"]:
+            families[family_of(row)] += 1
+    return count, markets, families
+
+
+def _saturated(
+    knobs: Mapping[str, Any], markets: Counter[str], families: Counter[str], market: str, family: str,
+) -> bool:
+    return bool(
+        (market and knobs["max_per_market"] and markets[market] >= knobs["max_per_market"])
+        or (family and knobs["max_per_family"] and families[family] >= knobs["max_per_family"])
+    )
+
+
+def _queue_position(
+    conn: sqlite3.Connection, strategy_id: str, score: float, market: str, family: str,
+    knobs: Mapping[str, Any], markets: Counter[str], families: Counter[str],
+) -> tuple[int, int, bool]:
+    """Allocate the seats ahead of this applicant in displayed score and age order.
+
+    A former diversity hold can compete as soon as its market frees up. A
+    still-saturated market cannot reserve another market's place. Consider
+    earlier offers together, so five waiters for one market take only one
+    remaining market slot. A recheck must first pass the door again.
+    """
+    rows = conn.execute(
         """
-        SELECT COUNT(*) AS waiting,
-               COUNT(CASE WHEN q.score > :score OR
-                 (q.score = :score AND (candidate.queued_at IS NULL OR
-                   (q.queued_at, q.strategy_id) < (candidate.queued_at, :sid)))
-                 THEN 1 END) AS ahead
+        SELECT q.market, q.family, q.score > :score OR
+               (q.score = :score AND (candidate.queued_at IS NULL OR
+                (q.queued_at, q.strategy_id) < (candidate.queued_at, :sid))) AS ahead
         FROM paper_queue q JOIN strategies s ON s.id = q.strategy_id
         LEFT JOIN paper_queue candidate ON candidate.strategy_id = :sid
         WHERE LOWER(TRIM(COALESCE(s.stage, ''))) = 'gauntlet'
-          AND q.kind = :kind AND q.strategy_id <> :sid
+          AND q.kind IN ('capacity','diversity') AND q.strategy_id <> :sid
           AND julianday(q.updated_at) >= julianday(:cutoff)
+          AND NOT EXISTS (SELECT 1 FROM approvals a WHERE a.target_type='strategy'
+              AND a.target_id=q.strategy_id AND a.status IN ('pending_approval','pending'))
+        ORDER BY q.score DESC, q.queued_at, q.strategy_id
         """,
-        {"score": score, "sid": strategy_id, "kind": _KIND_CAPACITY, "cutoff": _stale_cutoff()},
-    ).fetchone()
-    return row["ahead"] + 1, row["waiting"] + 1
+        {"score": score, "sid": strategy_id, "cutoff": _stale_cutoff()},
+    )
+    position = waiting = 1
+    offered_markets, offered_families = markets.copy(), families.copy()
+    for entry in rows:
+        m, f = entry["market"], entry["family"]
+        if _saturated(knobs, markets, families, m, f):
+            continue
+        waiting += 1
+        if entry["ahead"] and not _saturated(knobs, offered_markets, offered_families, m, f):
+            offered_markets[m] += 1
+            offered_families[f] += 1
+            position += 1
+    return position, waiting, _saturated(knobs, offered_markets, offered_families, market, family)
+
+
+# Bound the number of expensive gate evaluations and new approval requests.
+# The next sweep continues with other applicants before retrying stale evidence.
+MAX_OFFERS_PER_TICK = 25
+
+
+def queue_offers(
+    conn: sqlite3.Connection, knobs: Mapping[str, Any], family_of: Callable[[Any], str],
+) -> tuple[int, list[dict[str, Any]]]:
+    """Pick candidates for the next sweep. Only the stage writer grants a place."""
+    cap = knobs["max_strategies"]
+    free = MAX_OFFERS_PER_TICK
+    if cap:
+        occupied = occupied_slots(conn)
+        if occupied >= cap:
+            return 0, []
+        # Outstanding operator decisions limit new requests. They do not
+        # reserve capacity or change the final checks when approved.
+        pending = conn.execute(
+            """SELECT COUNT(DISTINCT a.target_id) FROM approvals a JOIN strategies s ON s.id=a.target_id
+               WHERE a.target_type='strategy' AND a.approval_type='strategy_promotion_approval'
+                 AND a.requested_status='paper' AND a.status IN ('pending_approval','pending')
+                 AND LOWER(TRIM(s.stage))='gauntlet'"""
+        ).fetchone()[0]
+        free = min(free, cap - occupied - pending)
+        if free <= 0:
+            return 0, []
+    if not conn.execute("SELECT 1 FROM paper_queue LIMIT 1").fetchone():
+        return 0, []
+    _, markets, families = _occupancy(conn, knobs, family_of)
+    rows = conn.execute(
+        """SELECT q.* FROM paper_queue q JOIN strategies s ON s.id=q.strategy_id
+           WHERE LOWER(TRIM(s.stage))='gauntlet' AND julianday(q.updated_at) >= julianday(?)
+             AND NOT EXISTS (SELECT 1 FROM approvals a WHERE a.target_type='strategy'
+                 AND a.target_id=q.strategy_id AND a.status IN ('pending_approval','pending'))
+           ORDER BY q.kind='recheck', q.score DESC, q.queued_at, q.strategy_id""",
+        (_stale_cutoff(),),
+    )
+    offers = []
+    for entry in rows:
+        if _saturated(knobs, markets, families, entry["market"], entry["family"]):
+            continue
+        offers.append(dict(entry))
+        if len(offers) >= MAX_OFFERS_PER_TICK:
+            break
+    return free, offers
 
 
 def _record(conn, strategy_id: str, kind: str, score: float, market: str, family: str, reason: str) -> None:
@@ -399,16 +499,7 @@ def admission_reason(
         return None
     if str(row["stage"] or "").strip().lower() in _PAPER_STAGES:
         return None
-    # Never fetch an incumbent's backtest metrics or call out to its evidence
-    # store in the allocation transaction. Only family caps need design fields.
-    in_paper = "FROM strategies WHERE LOWER(TRIM(COALESCE(stage, ''))) IN ('paper', 'paper_trading')"
-    if knobs["max_per_family"] or knobs["max_per_market"]:
-        fields = "symbol, type, runtime_type, name, params" if knobs["max_per_family"] else "symbol"
-        paper = conn.execute(f"SELECT {fields} {in_paper}").fetchall()
-        occupied = len(paper)
-    else:
-        paper = []
-        occupied = occupied_slots(conn)
+    occupied, markets, families = _occupancy(conn, knobs, family_of)
     market = market_of(row["symbol"])
     family = family_of(row)
     score = score_of(row)
@@ -416,7 +507,7 @@ def admission_reason(
     reason: str | None = None
     kind = _KIND_CAPACITY
     if knobs["max_per_market"] and market:
-        in_market = sum(1 for r in paper if market_of(r["symbol"]) == market)
+        in_market = markets[market]
         if in_market >= knobs["max_per_market"]:
             kind = _KIND_DIVERSITY
             reason = (
@@ -424,22 +515,30 @@ def admission_reason(
                 f"(max {knobs['max_per_market']} per market) — waiting for a paper slot"
             )
     if reason is None and knobs["max_per_family"] and family:
-        in_family = sum(1 for r in paper if family_of(r) == family)
+        in_family = families[family]
         if in_family >= knobs["max_per_family"]:
             kind = _KIND_DIVERSITY
             reason = (
                 f"Paper pool diversity cap: {in_family} '{family}' strategies already paper-trade "
                 f"(max {knobs['max_per_family']} per family) — waiting for a paper slot"
             )
-    if reason is None and cap:
-        position, waiting = _queue_position(conn, strategy_id, score)
+    if reason is None:
+        position, waiting, reserved = _queue_position(
+            conn, strategy_id, score, market, family, knobs, markets, families,
+        )
         free = cap - occupied
-        if free <= 0:
+        if cap and free <= 0:
             reason = (
                 f"Paper pool full: {occupied}/{cap} strategies in paper — waiting for a paper slot "
                 f"(queue position {position} of {waiting}, ranked by trade pace, timeframe and recorded evidence)"
             )
-        elif position > free:
+        elif reserved:
+            kind = _KIND_DIVERSITY
+            reason = (
+                "Paper pool diversity cap: higher-ranked strategies are first for this market "
+                "or family — waiting for a paper slot"
+            )
+        elif cap and position > free:
             reason = (
                 f"Paper pool: {free} free slot(s) go to higher-ranked waiting strategies first — "
                 f"waiting for a paper slot (queue position {position} of {waiting})"

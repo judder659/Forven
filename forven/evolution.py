@@ -2827,7 +2827,9 @@ def _paper_verdict_beyond_forward(
 
 def _retire_paper_strategy(strategy_id: str, code: str, detail: str, *, review: dict) -> str:
     from forven.paper_pool import RETIREMENT_ACTOR
+    from forven.util import untestable_status_reason
 
+    idle = code == "idle"
     try:
         result = transition_stage(
             strategy_id,
@@ -2836,11 +2838,12 @@ def _retire_paper_strategy(strategy_id: str, code: str, detail: str, *, review: 
             actor=RETIREMENT_ACTOR,
             force=True,
             evidence={
-                "merit": True,
+                "merit": not idle,
                 "expected_stage": "paper",
                 "retirement_review": review,
                 "reason_code": f"paper_retired:{code}",
-                "status_reason": f"paper_retired:{code}: {detail}",
+                "status_reason": (untestable_status_reason("paper_idle", detail) if idle
+                                  else f"paper_retired:{code}: {detail}"),
             },
         )
     except Exception as exc:  # noqa: BLE001
@@ -2858,15 +2861,13 @@ def _retire_paper_strategy(strategy_id: str, code: str, detail: str, *, review: 
 def paper_admit_from_queue(config: dict | None = None) -> list[dict]:
     """Offer free paper slots to waiting strategies, best evidence first."""
     from forven import paper_pool
-    from forven.policy import load_pipeline_config
+    from forven.policy import _paper_pool_family, load_pipeline_config
 
     config = config if config is not None else load_pipeline_config()
     knobs = paper_pool.settings(config)
     with get_db() as conn:
         paper_pool.prune_queue(conn)
-        occupied = paper_pool.occupied_slots(conn) if knobs["max_strategies"] else 0
-        waiting = paper_pool.queue_snapshot(conn, 100000)
-    free = (knobs["max_strategies"] - occupied) if knobs["max_strategies"] else len(waiting)
+        free, waiting = paper_pool.queue_offers(conn, knobs, _paper_pool_family)
     out: list[dict] = []
     for entry in waiting:
         if free <= 0:
@@ -2885,7 +2886,7 @@ def paper_admit_from_queue(config: dict | None = None) -> list[dict]:
             continue
         admitted = str((result or {}).get("to") or "") in {"paper", "paper_trading"}
         out.append({"strategy_id": strategy_id, "admitted": admitted, "detail": (result or {}).get("blocked_reason")})
-        if admitted:
+        if admitted or (result or {}).get("approval_id"):
             free -= 1
         elif result and result.get("gate_reason_code") != "paper_queue_full" and result.get("blocked_reason"):
             # Recheck on the next sweep. A stale or otherwise ineligible

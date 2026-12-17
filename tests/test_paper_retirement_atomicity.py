@@ -231,3 +231,17 @@ def test_retirement_version_uses_strategy_indexes_and_read_only_queries(loser: l
         assert any("idx_trades_strategy " in step for step in plans)
         assert sum("idx_backtest_results_strategy_id" in step for step in plans) >= 2
         assert not any(step.startswith("SCAN trades") for step in plans)
+
+
+def test_idle_archive_is_not_a_measured_loss(loser: list[str]) -> None:
+    with db.get_db() as conn:
+        conn.execute("DELETE FROM trades")
+    [entry] = evolution.paper_retire_sweep()
+    assert entry["code"] == "idle" and entry["result"] == "archived"
+    with db.get_db() as conn:
+        row = conn.execute("SELECT stage,status_reason FROM strategies WHERE id='book'").fetchone()
+        assert row["stage"] == "archived"
+        assert row["status_reason"].startswith("untestable:paper_idle")
+        details = conn.execute("SELECT details_json FROM strategy_events WHERE strategy_id='book' "
+                               "AND to_state='archived' ORDER BY rowid DESC LIMIT 1").fetchone()
+        assert json.loads(details[0])["motion"] == "untestable"

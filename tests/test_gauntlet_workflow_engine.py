@@ -704,3 +704,22 @@ def test_the_periodic_stale_sweep_still_counts_the_attempt(forven_db):
 
     assert "attempts_refunded" not in recovered
     assert _attempts(step["id"]) == 1
+
+
+def test_full_paper_pool_throttles_only_capacity_retries(forven_db: object) -> None:
+    from forven.db import kv_set
+    from tests.test_gate_plan import _insert_paper_strategy
+
+    kv_set("forven:pipeline_thresholds", {"paper_pool": {"max_strategies": 1}})
+    with get_db() as conn:
+        _insert_paper_strategy(conn, "HOLDER")
+    workflow = create_or_get_workflow(strategy_id=_strategy(), created_by="pytest", settings_snapshot=build_settings_snapshot())
+    step = _blocked_first_step(workflow["id"], payload={"reason_code": "paper_queue_full"})
+    _set_step(step["id"], updated_at=(datetime.now(timezone.utc) - timedelta(hours=3)).isoformat())
+    assert requeue_retryable_blocked_steps() == 0
+    assert _step_row(step["id"])["status"] == "blocked_runtime"
+    assert drain_exhausted_blocked_steps() == 0
+    with get_db() as conn:
+        conn.execute("UPDATE strategies SET stage='archived' WHERE id='HOLDER'")
+    assert requeue_retryable_blocked_steps() == 1
+    assert _step_row(step["id"])["attempt_count"] == 0

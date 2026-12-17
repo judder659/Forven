@@ -4659,9 +4659,17 @@ def _paper_pool_family(row) -> str:
     from forven.strategy_diversity import infer_strategy_family
 
     keys = set(row.keys()) if hasattr(row, "keys") else set()
-    return infer_strategy_family(
+    family = infer_strategy_family(
         *(row[field] if field in keys else None for field in ("type", "runtime_type", "name", "params"))
     )
+    # "Other" means classification is unknown. Variants of the same type
+    # still share a limit without grouping every unrelated custom strategy.
+    if family == "other":
+        identity = next((str(row[key]).lower().strip() for key in ("type", "runtime_type")
+                         if key in keys and str(row[key] or "").strip()), None)
+        if identity:
+            return f"other/{identity}"
+    return family
 
 
 def strategy_breadth(strategy_id: str) -> dict:
@@ -4779,8 +4787,9 @@ def paper_pool_status(config: dict | None = None) -> dict:
     knobs = paper_pool.settings(config if config is not None else load_pipeline_config())
     with get_db() as conn:
         in_paper = paper_pool.occupied_slots(conn)
+        in_probation = importlib.import_module("forven.probation")._probation_count(conn)
         queue, waiting = paper_pool.queue_head(conn, 20)
-    return paper_pool.pool_summary(knobs, in_paper, queue, waiting=waiting)
+    return {**paper_pool.pool_summary(knobs, in_paper, queue, waiting=waiting), "in_probation": in_probation}
 
 
 def strategy_container_coins(strategy_id: str, symbol: str | None = None) -> list[str] | None:
