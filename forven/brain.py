@@ -2248,10 +2248,11 @@ def _transition_stage_impl(
 
         # WIP cap enforcement: refuse to admit another strategy into a capped stage
         # when the configured capacity is already full. Skipped for terminal/archival
-        # transitions and for operator-forced moves. Paper has no WIP cap: the paper
-        # pool (paper_pool.max_strategies) admits and queues paper strategies.
+        # transitions and ordinary operator exits. A paper return starts a new
+        # workflow and competes for the same Gauntlet slots as a new candidate.
+        # Paper admissions use paper_pool.max_strategies and its queue.
         _wip_skip_stages = {"archived", "rejected", "backtest_failed", "quick_screen", "paper"}
-        check_wip = not force and normalized_target not in _wip_skip_stages
+        check_wip = returning_from_paper or (not force and normalized_target not in _wip_skip_stages)
 
         def _wip_hold() -> dict[str, Any] | None:
             try:

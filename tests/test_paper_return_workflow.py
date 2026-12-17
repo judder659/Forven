@@ -6,7 +6,7 @@ import json
 import pytest
 
 from forven import evolution, paper_revalidation, strategy_lifecycle
-from forven.db import get_db
+from forven.db import get_db, kv_set
 from forven.engine_provenance import BACKTEST_ENGINE_VERSION
 from forven.gauntlet import store, tasks
 from tests.test_archive_requeue_atomicity import _archive, _SID, _snapshot
@@ -28,6 +28,51 @@ def _paper(*, missing: bool = False) -> str:
                    THEN 'skipped' ELSE 'passed' END WHERE workflow_id=?""", (wid,),
             )
     return wid
+
+
+@pytest.mark.parametrize("last_slot_taken", [False, True])
+def test_paper_returns_respect_available_gauntlet_capacity(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch, last_slot_taken: bool,
+) -> None:
+    from forven import lab_features
+
+    _paper()
+    before = _snapshot()
+    kv_set("pipeline:wip_cap:gauntlet", 1)
+
+    def take_slot() -> None:
+        with get_db() as conn:
+            conn.execute("""INSERT INTO strategies(id,name,type,symbol,stage,status)
+                             VALUES ('other','Other','rsi_momentum','ETH/USDT','gauntlet','gauntlet')""")
+
+    if last_slot_taken:
+        original = lab_features.check_stage_wip_capacity
+        reservations = []
+
+        def check(*args: object, **kwargs: object) -> tuple[bool, int, int | None, str]:
+            result = original(*args, **kwargs)
+            if not reservations:
+                assert result[0]
+                take_slot()
+                reservations.append(True)
+            return result
+
+        monkeypatch.setattr(lab_features, "check_stage_wip_capacity", check)
+    else:
+        take_slot()
+    result = strategy_lifecycle.batch_transition_strategies([_SID], "gauntlet", "Review paper evidence")
+    assert not result["transitioned"] and result["failed"][0]["reason_code"] == "wip_cap_exceeded"
+    row, workflows = _snapshot()
+    assert workflows == before[1]
+    audit = json.loads(row.pop("audit_summary"))
+    assert audit[-1]["event"] == "stage_transition_blocked"
+    assert audit[-1]["requested_to"] == "gauntlet"
+    assert row == {k: v for k, v in before[0].items() if k != "audit_summary"}
+    with get_db() as conn:
+        assert conn.execute("SELECT count(*) FROM gate_rejections WHERE strategy_id=?", (_SID,)).fetchone()[0] == 0
+    kv_set("pipeline:wip_cap:gauntlet", 2)
+    result = strategy_lifecycle.batch_transition_strategies([_SID], "gauntlet", "Review paper evidence")
+    assert result["transitioned"] == [_SID]
 
 
 @pytest.mark.parametrize("mode", ["current", "older", "missing"])
