@@ -49,12 +49,28 @@ _CODES = {
     "prior_live": ("This paper book followed a live demotion.", "Review the prior live baseline and validate a new paper configuration."),
     "operator_review": ("This strategy needs an operator decision.", "Review Approvals and the strategy's evidence."),
     "strategy_changed": ("The strategy or execution settings changed.", "Review the differences and run Gauntlet again."),
+    "implementation": ("The approved strategy could not run as written.",
+                       "Review the code and its source identity. Validate any correction through Gauntlet."),
     "missing_history": ("The original confirmation or its history is unavailable.", "Restore the confirmation or rerun Gauntlet."),
     "missing_data": ("The local market history cannot support this check.", "Check data coverage before rerunning Gauntlet."),
     "policy_changed": ("The admission policy changed during validation.", "The next check will use the latest thresholds."),
     "holdout_review": ("The held-back test requires review.", "Review the original test in the strategy's evidence."),
     "engine_changed": ("The previous result has no compatible execution contract.", "Run Gauntlet on the current settings."),
     "confirmation": ("The new confirmation did not meet the paper requirements.", "Review the strategy and rerun Gauntlet."),
+    "return_reject": ("The confirmation return fell short.", "Review the scored return after costs."),
+    "drawdown_reject": ("The confirmation exceeded the drawdown limit.", "Review peak-to-trough losses."),
+    "profit_factor_reject": ("The confirmation profit factor fell short.", "Compare gross gains with gross losses."),
+    "sharpe_reject": ("The confirmation Sharpe ratio fell short.", "Review returns relative to their variability."),
+    "win_rate_reject": ("The confirmation win rate fell short.", "Review the wins and losses on the scored trades."),
+    "regime_coverage": ("Too few market conditions had enough trades to compare.",
+                        "Review the regime split. The same sample cannot establish performance across conditions."),
+    "fold_coverage": ("Too few walk-forward periods had usable evidence.",
+                      "Review trading frequency and the time covered by each period."),
+    "sample_insufficient": ("Too few trades were available for the check.",
+                            "Review the sample length before starting a new validation."),
+    "unverified_test": ("A required check has no verifiable result.", "Inspect the validation evidence in Gauntlet."),
+    "cost_stress": ("Sharpe was zero or lower with doubled fees and slippage.",
+                    "Review turnover and trade costs before reconsidering the strategy."),
     "robustness": ("Current robustness evidence does not clear the paper gate.", "Review the tests in Gauntlet."),
     "intervals": ("The required intervals do not have current evidence.", "Check the timeframes and their data coverage."),
     "source": ("The market data source needs verification.", "Review the data source and coverage."),
@@ -667,7 +683,7 @@ def finish(
     code = code if code in _CODES and code not in {"queued", "running"} else "runtime"
     if code == "passed":
         if not inputs or not _verified(inputs, proof, required_tests):
-            code = "robustness"
+            code = "unverified_test"
         else:
             # Compute the source digest outside the SQLite writer lock.
             row = conn.execute("SELECT * FROM strategies WHERE id=?", (sid,)).fetchone()

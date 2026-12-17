@@ -382,18 +382,23 @@ def _confirmation(
             if out.get("status") != "passed":
                 if out.get("completed_confirmation"):
                     raise _Hold("intervals")
-                raise _Hold("missing_data" if out.get("status") == "blocked_data" else "runtime")
+                raise _Hold(_test_hold("confirmation", out))
             rid = out["result_id"]
         else:
             from forven.api_core import BacktestSubmitBody
 
             # Legacy split confirmations include 210 warm-up bars in IS.
             # Reproduce that split and verify both exact scored boundaries.
-            out = tasks._submit_backtest(BacktestSubmitBody(
-                strategy_id=row["id"], strategy_name=row["name"], symbol=row["symbol"],
-                timeframe=row["timeframe"], params=json.loads(row["params"]),
-                start=inputs["start"], end=inputs["end"], as_of=inputs["as_of"], whole_window=False,
-            ))
+            try:
+                out = tasks._submit_backtest(BacktestSubmitBody(
+                    strategy_id=row["id"], strategy_name=row["name"], symbol=row["symbol"],
+                    timeframe=row["timeframe"], params=json.loads(row["params"]),
+                    start=inputs["start"], end=inputs["end"], as_of=inputs["as_of"], whole_window=False,
+                ))
+            except Exception as exc:
+                raise _Hold(_test_hold("confirmation", tasks._classify_exception(exc))) from None
+            if not isinstance(out, dict) or out.get("error") or not out.get("result_id"):
+                raise _Hold("runtime")
             rid = out.get("result_id")
         if cached or not inputs["whole_window"]:
             coverage = tasks._complete_timeframe_coverage(workflow, row, validation)
@@ -431,6 +436,26 @@ def _confirmation(
     return workflow, rid, contract
 
 
+def _test_hold(kind: str, outcome: dict) -> str:
+    """A sparse sample cannot be repaired by downloading the same bars again."""
+    if outcome.get("reason_code") in {"invalid_strategy_code", "runtime_unloadable"}:
+        return "implementation"
+    if outcome.get("reason_code") == "insufficient_evidence":
+        return {
+            "regime_split": "regime_coverage",
+            "walk_forward": "fold_coverage",
+        }.get(kind, "sample_insufficient")
+    if outcome.get("status") == "failed_gate":
+        return "confirmation" if kind == "confirmation" else "robustness"
+    if outcome.get("status") == "blocked_operator":
+        return "operator_review"
+    if outcome.get("status") == "blocked_data":
+        return "missing_data"
+    if kind == "confirmation" or outcome.get("status") == "blocked_runtime" or outcome.get("retryable"):
+        return "runtime"
+    return "robustness"
+
+
 def _battery(workflow: dict, required: set[str]) -> dict:
     from forven.gauntlet import tasks
 
@@ -459,20 +484,18 @@ def _battery(workflow: dict, required: set[str]) -> dict:
         else:
             out = step(workflow, {})
         if out.get("status") != "passed":
-            if out.get("status") == "blocked_data":
-                raise _Hold("missing_data")
-            raise _Hold("runtime" if out.get("retryable") else "robustness")
+            raise _Hold(_test_hold(kind, out))
         evidence = tasks._load_result_payload(out.get("result_id"))
         if (out.get("non_required_failure") and not out.get("recorded_at_paper_door")) or not evidence:
             if kind in required:
-                raise _Hold("robustness")
+                raise _Hold("unverified_test")
             continue
         cfg = evidence.get("config") or {}
         metrics = evidence.get("metrics") or {}
         if (evidence.get("strategy_id") != workflow["strategy_id"] or evidence.get("result_type") != kind
                 or not metrics or is_nonresult_validation_row(metrics, cfg)
                 or cfg.get("engine_version") != BACKTEST_ENGINE_VERSION):
-            raise _Hold("robustness")
+            raise _Hold("unverified_test")
         measured[kind] = {
             "engine_version": cfg["engine_version"], "measured": True, "result_id": evidence["result_id"],
             "verdict": str(out.get("verdict") or "")[:32],
@@ -507,6 +530,33 @@ def _blocked_by_baseline_funding(strategy_id: str, reason: object, tests: dict, 
         and baseline.get("measurement_error") == "incomplete funding for scored trend baseline holds"
         and baseline_hurdle_gate_reason(metrics, config.get("gauntlet"), stage="paper") == str(reason)
     )
+
+
+def _gate_hold(reason: object, comparisons: list[dict]) -> str:
+    """Keep a measured shortfall distinct from an inconclusive or unavailable test."""
+    code = str(getattr(reason, "reason_code", ""))
+    negative = {r["metric"] for r in comparisons if r.get("passed") is False and not r.get("advisory")}
+    if code.startswith("holdout"):
+        return "holdout_review"
+    if code in {"invalid_strategy_code", "runtime_unloadable"}:
+        return "implementation"
+    if "source" in code or "divergence" in code:
+        return "source"
+    if getattr(reason, "validation_steps", None) == ("timeframe_sweep",):
+        return "intervals"
+    if code == "wfa_window_insufficient":
+        return "fold_coverage"
+    if code in {"missing_evidence", "dsr_unavailable", "artifacts_pending", "no_metrics_error"}:
+        return "unverified_test"
+    if code == "sharpe_reject" and "deflated_sharpe" in negative:
+        return "insufficient_confidence"
+    if code == "robustness_reject" and "stressed_sharpe" in negative:
+        return "cost_stress"
+    if code in {"insufficient_trades", "zero_trade"}:
+        return "sample_insufficient"
+    if code in {"drawdown_reject", "return_reject", "profit_factor_reject", "sharpe_reject", "win_rate_reject"}:
+        return code
+    return "robustness"
 
 
 def replay(inputs: dict, source: Path, results: Path) -> dict:
@@ -555,20 +605,9 @@ def replay(inputs: dict, source: Path, results: Path) -> dict:
             row["id"], "gauntlet", "paper", dry_run=True, record_rejection=False,
         )
     if not ok:
-        code = str(getattr(reason, "reason_code", ""))
         if _blocked_by_baseline_funding(row["id"], reason, tests, config):
             raise _Hold("missing_data")
-        if code.startswith("holdout"):
-            raise _Hold("holdout_review")
-        if "source" in code or "divergence" in code:
-            raise _Hold("source")
-        if "DSR" in str(reason) or "Deflated Sharpe" in str(reason):
-            raise _Hold("insufficient_confidence")
-        if getattr(reason, "validation_steps", None) == ("timeframe_sweep",):
-            raise _Hold("intervals")
-        if code in {"insufficient_trades", "drawdown_reject", "return_reject", "profit_factor_reject", "zero_trade"}:
-            raise _Hold("confirmation")
-        raise _Hold("robustness")
+        raise _Hold(_gate_hold(reason, comparisons))
     return {
         "reason_code": "passed", "admitted": True, "result_id": result_id, "contract": contract,
         "comparisons": comparisons, "reused": stamps,

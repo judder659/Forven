@@ -190,3 +190,49 @@ def test_only_an_enforced_incomplete_funding_measurement_is_a_repairable_data_ga
         conn.execute("""UPDATE backtest_results SET metrics_json='{"baseline_hurdle":{"measurement_error":"missing prices"}}'
                         WHERE result_id='walk'""")
     assert not blocked()
+
+
+@pytest.mark.parametrize("kind,expected", [
+    ("walk_forward", "fold_coverage"), ("monte_carlo", "sample_insufficient"),
+    ("regime_split", "regime_coverage"), ("cost_stress", "sample_insufficient"),
+])
+def test_small_samples_do_not_offer_data_repair(kind: str, expected: str) -> None:
+    blocked = {"status": "blocked_data", "reason_code": "insufficient_evidence", "verdict": "FAIL"}
+    assert paper_replay._test_hold(kind, blocked) == expected
+    assert expected in queue._CODES and expected not in queue._REPAIRABLE
+    assert paper_replay._test_hold(kind, {"status": "blocked_data"}) == "missing_data"
+    assert paper_replay._test_hold(kind, {"status": "blocked_operator"}) == "operator_review"
+    assert paper_replay._test_hold(kind, {"status": "blocked_runtime"}) == "runtime"
+    assert paper_replay._test_hold(kind, {"status": "failed_gate", "retryable": True}) == "robustness"
+
+
+@pytest.mark.parametrize("code,metric,expected", [
+    ("sharpe_reject", "deflated_sharpe", "insufficient_confidence"),
+    ("sharpe_reject", "oos_sharpe", "sharpe_reject"),
+    ("return_reject", "return_pct", "return_reject"),
+    ("drawdown_reject", "max_drawdown_pct", "drawdown_reject"),
+    ("robustness_reject", "stressed_sharpe", "cost_stress"),
+    ("dsr_unavailable", "deflated_sharpe", "unverified_test"),
+    ("wfa_window_insufficient", "folds", "fold_coverage"),
+    ("missing_evidence", "walk_forward", "unverified_test"),
+    ("zero_trade", "trades", "sample_insufficient"),
+    ("insufficient_trades", "mc_trades", "sample_insufficient"),
+])
+def test_evidence_holds_and_measured_failures_use_structured_reasons(code: str, metric: str, expected: str) -> None:
+    reason = policy.GateRejection("Reworded DSR display text", reason_code=code)
+    assert paper_replay._gate_hold(reason, [{"metric": metric, "passed": False}]) == expected
+    assert expected in queue._CODES and expected not in queue._REPAIRABLE
+    if expected == "cost_stress":
+        assert paper_replay._gate_hold(reason, [{"metric": metric, "passed": False, "advisory": True}]) == "robustness"
+
+
+def test_rejected_source_needs_review_while_a_crashed_worker_can_retry() -> None:
+    from forven.gauntlet.tasks import _classify_exception
+
+    issue = "Indicator execution failed: RegistryTypeError: strategy class origin mismatch"
+    blocked = _classify_exception(RuntimeError(issue))
+    assert paper_replay._test_hold("confirmation", blocked) == "implementation"
+    assert paper_replay._test_hold("walk_forward", blocked) == "implementation"
+    assert "implementation" not in queue._REPAIRABLE
+    retryable = _classify_exception(RuntimeError(issue + " during interpreter shutdown"))
+    assert paper_replay._test_hold("confirmation", retryable) == "runtime"
