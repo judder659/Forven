@@ -1312,3 +1312,18 @@ export async function getTaskTranscript(taskDisplayId: string): Promise<{
 }> {
 	return fetchApi(`/tasks/${encodeURIComponent(taskDisplayId)}/transcript`);
 }
+
+export interface PipelineOccupancy {
+	in_paper: number;
+	in_probation: number;
+	waiting: number;
+}
+
+/** Only counts from the live lifecycle ledger. This never submits a gate. */
+export async function getPipelineOccupancy(): Promise<PipelineOccupancy> {
+	const data = await fetchApi<PipelineOccupancy>('/lifecycle/paper-pool');
+	for (const value of [data?.in_paper, data?.in_probation, data?.waiting]) {
+		if (!Number.isSafeInteger(value) || value < 0) throw new Error('Incomplete pool counts');
+	}
+	return { in_paper: data.in_paper, in_probation: data.in_probation, waiting: data.waiting };
+}
