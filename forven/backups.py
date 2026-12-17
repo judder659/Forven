@@ -339,6 +339,8 @@ def create_managed_db_backup(
         # the newest recovery point when retention runs on the next start.
         pending = backup_dir / f".forven-snapshot-{uuid4().hex}.partial"
         try:
+            # Keep credentials and account history private throughout the copy.
+            pending.touch(mode=0o600, exist_ok=False)
             backup_db(pending)
             created = pending.rename(target)
         finally:

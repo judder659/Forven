@@ -290,3 +290,26 @@ def test_run_scan_executes_open_position_strategies_first(forven_db, monkeypatch
     assert calls[1] == ("execute", ("S-OPEN",))
     assert calls[2] == ("matrix", ("S-IDLE",))
     assert calls[3] == ("execute", ("S-IDLE",))
+
+
+def test_cached_touch_cannot_override_pause_or_edited_stop(forven_db) -> None:
+    mw.invalidate_armed_cache()
+    trade_id = _open_paper_trade(strat_id="S-CACHED")
+    assert mw.check_mark_exits({"SOL": 74.0}) == []
+    for pause, stop in ((True, 72), (False, 68)):
+        with get_db() as conn:
+            conn.execute(
+                "UPDATE trades SET signal_data=json_set(signal_data,'$.manual_pause',?, '$.stop_loss_price',?) "
+                "WHERE id=?", (int(pause), stop, trade_id),
+            )
+        assert mw.check_mark_exits({"SOL": 71.0}) == []
+        assert _trade_row(trade_id)["status"] == "OPEN"
+    mw.invalidate_armed_cache()
+
+
+def test_incomplete_checks_are_not_successful_empty_ticks(forven_db, monkeypatch) -> None:
+    monkeypatch.setattr(mw, "watcher_enabled", lambda: True)
+    with mw._pass_lock:
+        assert mw.run_mark_check({"SOL": 74.0}) is None
+    monkeypatch.setattr(mw, "_armed_trades", lambda *a, **kw: [])
+    assert mw.run_mark_check({"SOL": 74.0}) == []

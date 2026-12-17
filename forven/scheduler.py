@@ -42,6 +42,8 @@ def on_scheduled_backup(callback: Callable[[], None] | None) -> None:
 
 
 _PROBATION_WATCHDOG_JOB_ID = "forven-probation-watchdog"
+_PROBATION_LIVE_TIMEOUT = 300
+_PROBATION_PAPER_TIMEOUT = 1200
 
 _DEFAULT_JOB_IDS = {
     "forven-strategy-creation",
@@ -230,6 +232,7 @@ _BACKGROUND_SCHEDULER_JOB_KINDS = {
     # single-flight guard. Slow scans must not delay every other due job.
     "scanner_run",
     "scanner_signal_run",
+    "probation_tick",
     "evolution_testing",
     # Graduation ends with a research-recovery sweep that may re-certify every
     # research-only strategy when none promotes. Keep that unbounded, CPU/DB-
@@ -1228,6 +1231,8 @@ def _job_running_stale_seconds(job: dict) -> int:
 
     if kind in {"scanner_run", "scanner_signal_run"}:
         timeout_seconds = _scanner_job_timeout_seconds(job, payload)
+    elif kind == "probation_tick":
+        timeout_seconds = _PROBATION_LIVE_TIMEOUT + _PROBATION_PAPER_TIMEOUT
     elif kind == "evolution_testing":
         # Dynamic timeout: scale with pipeline candidate count so the
         # testing step can drain the full backlog in a single pass.
@@ -1921,10 +1926,13 @@ async def run_job(job: dict) -> tuple[str, str | None]:
         # Live probation watchdog (forven.probation): demotions, size steps,
         # graduation and admission, as far as the automation switches allow.
         if kind == "probation_tick":
-            from forven.probation import tick as probation_tick
-            result = await _run_sync_job(probation_tick)
-            if not isinstance(result, dict):
-                return "ok", None
+            from forven.probation import check_live_records, refresh_paper_candidates
+
+            # One scheduler claim spans both workers, including a timed-out
+            # thread. Never let the large paper pass hold the due-job drain.
+            result = await _run_sync_job(check_live_records, timeout_seconds=_PROBATION_LIVE_TIMEOUT)
+            log.info("Probation live checks complete, starting paper readiness review")
+            await _run_sync_job(refresh_paper_candidates, result, timeout_seconds=_PROBATION_PAPER_TIMEOUT)
             parts = [f"{len(result.get(key) or [])} {key}" for key in ("started", "stepped", "graduated", "demoting", "demoted") if result.get(key)]
             return "ok", (", ".join(parts) if parts else f"{len(result.get('ready') or [])} ready for probation")
 

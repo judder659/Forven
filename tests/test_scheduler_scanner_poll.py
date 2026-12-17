@@ -41,7 +41,7 @@ def _jobs(forven_db, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(scheduler, "_SCHEDULER_BACKGROUND_TASKS", set())
     monkeypatch.setattr(scheduler, "_SCHEDULER_BACKGROUND_JOB_IDS", set())
     monkeypatch.setattr(scheduler, "_ZOMBIE_JOB_THREADS", {})
-    _insert("watchdog", "probation_tick", 12)
+    _insert("watchdog", "exec_quality_watchdog", 12)  # serial job, unlike probation
 
 
 async def _until(condition: Callable[[], bool]) -> None:
@@ -288,3 +288,27 @@ async def test_cancel_signal_wait_preserves_execution(monkeypatch: pytest.Monkey
     finally:
         release.set()
         await execution
+
+
+@pytest.mark.asyncio
+async def test_probation_paper_review_does_not_delay_serial_work(monkeypatch: pytest.MonkeyPatch) -> None:
+    _insert("forven-probation-watchdog", "probation_tick", 15)
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def run(job: dict) -> tuple[str, None]:
+        if job["id"] == "forven-probation-watchdog":
+            started.set()
+            await finish.wait()
+        return "ok", None
+
+    monkeypatch.setattr(scheduler, "run_job", run)
+    task = asyncio.create_task(scheduler.tick(scanner_poll_seconds=0.02))
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        await _until(lambda: _row("watchdog")["last_status"] == "ok")
+        assert _row("forven-probation-watchdog")["running_since"]
+    finally:
+        finish.set()
+        await task
+        await _drain_tasks()
+    assert _row("forven-probation-watchdog")["last_status"] == "ok"

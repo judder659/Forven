@@ -21,6 +21,8 @@ from forven.db import (
     kv_get,
     kv_set,
     kv_set_best_effort,
+    kv_set_many,
+    kv_set_many_best_effort,
     log_activity,
     next_container_id,
     normalize_strategy_symbol_strict,
@@ -139,6 +141,21 @@ def _bounded_limit_override(raw: object, key: str, ceiling: float) -> float | No
     return fraction
 
 
+_clamp_warnings: dict[str, tuple[float, float, float]] = {}
+_clamp_lock = threading.Lock()
+
+
+def _warn_clamp(key: str, requested: float, ceiling: float) -> None:
+    """Log changes immediately and repeat an unchanged warning at most hourly."""
+    now = time.monotonic()
+    with _clamp_lock:
+        previous = _clamp_warnings.get(key)
+        if previous and previous[:2] == (requested, ceiling) and now - previous[2] < 3600:
+            return
+        _clamp_warnings[key] = (requested, ceiling, now)
+    log.warning("Risk override %s=%.4f exceeds the mainnet ceiling %.4f; clamping", key, requested, ceiling)
+
+
 def _get_risk_limits() -> dict[str, float]:
     """Return active risk limits based on the resolved network, merged with user settings."""
     from forven import config as cfg
@@ -223,11 +240,12 @@ def _get_risk_limits() -> dict[str, float]:
         # otherwise loosen it silently. Overrides may tighten, never loosen.
         for key, ceiling in _MAINNET_LIMITS.items():
             if float(base_limits.get(key, ceiling)) > ceiling:
-                log.warning(
-                    "Risk override %s=%.4f exceeds the mainnet ceiling %.4f; clamping",
-                    key, float(base_limits[key]), ceiling,
-                )
+                requested = float(base_limits[key])
                 base_limits[key] = ceiling
+                _warn_clamp(key, requested, ceiling)
+            else:
+                with _clamp_lock:
+                    _clamp_warnings.pop(key, None)
 
     return base_limits
 
@@ -5190,11 +5208,21 @@ def _advance_high_water_mark(
     return supported
 
 
+def _persist_equity_sample(state: dict, daily: dict, *, durable: bool) -> bool:
+    """Commit both views together. Never defer a stale snapshot to a later tick."""
+    items = {sim_kv_key("risk_state"): state, sim_kv_key("daily_risk"): daily}
+    if durable:
+        kv_set_many(items)
+        return True
+    return kv_set_many_best_effort(items, timeout_seconds=2 * _RISK_WRITE_TIMEOUT_SECONDS)
+
+
 def _update_equity_locked(
     account_equity: float, source: str, *,
     rebaseline: bool = False, degraded: bool = False,
 ) -> dict:
     state = _get_risk_state()
+    reset_daily = False
     prev_last_equity = float(state.get("last_equity") or 0.0)  # KS-CACHE-LOG: detect sharp accepted moves
 
     # Sanity guard: never let an implausible equity reading mutate the risk state
@@ -5257,7 +5285,7 @@ def _update_equity_locked(
         return _rejected_equity_result(state, "transient paper sample in live session")
 
     state["equity_source"] = source
-    hwm = state.get("high_water_mark", 0.0)
+    original_hwm = hwm = state.get("high_water_mark", 0.0)
 
     # Re-baseline the HWM (and the daily-loss denominator) on ANY change of the real
     # equity-source BASIS:
@@ -5294,11 +5322,7 @@ def _update_equity_locked(
         if _initial_live_connect:
             state["daily_loss_halt"] = False
             state["daily_loss_halt_date"] = None
-        kv_set_best_effort(
-            sim_kv_key("daily_risk"),
-            {"date": today, "start_equity": account_equity},
-            timeout_seconds=_RISK_WRITE_TIMEOUT_SECONDS,
-        )
+        reset_daily = True
 
     # DRAIN-1: an INTENTIONAL operator drain/defund of a real-capital wallet is a
     # step-down in at-risk capital, NOT a trading loss. Without this, the accepted
@@ -5323,11 +5347,7 @@ def _update_equity_locked(
         ))
         hwm = account_equity
         state["high_water_mark"] = hwm
-        kv_set_best_effort(
-            sim_kv_key("daily_risk"),
-            {"date": today, "start_equity": account_equity},
-            timeout_seconds=_RISK_WRITE_TIMEOUT_SECONDS,
-        )
+        reset_daily = True
 
     # Self-heal a corrupted high-water mark: an implausible HWM latched by a bad
     # sample (e.g. before this guard existed, or from any other writer) would
@@ -5367,16 +5387,13 @@ def _update_equity_locked(
 
     daily_state = kv_get(sim_kv_key("daily_risk"))
     if (
-        not isinstance(daily_state, dict)
+        reset_daily
+        or not isinstance(daily_state, dict)
         or daily_state.get("date") != today
         or "start_equity" not in daily_state
     ):
         daily_state = {"date": today, "start_equity": account_equity}
-        kv_set_best_effort(
-            sim_kv_key("daily_risk"),
-            daily_state,
-            timeout_seconds=_RISK_WRITE_TIMEOUT_SECONDS,
-        )
+        reset_daily = True
 
     start_eq = float(daily_state["start_equity"])
     daily_pnl_pct = (account_equity - start_eq) / start_eq if start_eq > 0 else 0.0
@@ -5384,11 +5401,9 @@ def _update_equity_locked(
     daily_state["pnl_pct"] = round(daily_pnl_pct, 6)
     daily_state["loss_pct"] = round(max(0.0, -daily_pnl_pct), 6)
     daily_state["updated_at"] = get_now().isoformat()
-    kv_set_best_effort(
-        sim_kv_key("daily_risk"),
-        daily_state,
-        timeout_seconds=_RISK_WRITE_TIMEOUT_SECONDS,
-    )
+    # A new day's denominator or a confirmed basis change cannot be
+    # reconstructed from a later tick. Persist these with the risk anchors.
+    anchor_changed = reset_daily or hwm != original_hwm
 
     result = {
         "equity": account_equity,
@@ -5404,7 +5419,7 @@ def _update_equity_locked(
         result["kill_switch"] = True
         # Already-active kill-switch was persisted when it first fired; this is a
         # routine re-save of unchanged state, so best-effort is safe.
-        _save_risk_state(state, best_effort=True)
+        result["persisted"] = _persist_equity_sample(state, daily_state, durable=anchor_changed)
         return result
 
     # PAPER-HALT-2: a non-real-capital basis (paper fallback, sim harness) never
@@ -5432,7 +5447,7 @@ def _update_equity_locked(
             ))
         elif not breach and state.get("paper_basis_breach_logged"):
             state["paper_basis_breach_logged"] = False
-        _save_risk_state(state, best_effort=True)
+        result["persisted"] = _persist_equity_sample(state, daily_state, durable=anchor_changed)
         return result
 
     # HALT-CONFIRM-1: latch real-capital halts only after N CONSECUTIVE breaching
@@ -5466,7 +5481,7 @@ def _update_equity_locked(
             state["kill_switch_triggered_at"] = get_now().isoformat()
             result["kill_switch"] = True
             result["action"] = "kill_switch"
-            _save_risk_state(state)
+            result["persisted"] = _persist_equity_sample(state, daily_state, durable=True)
 
             log.critical(
                 "KILL SWITCH TRIGGERED - drawdown %.1f%% (equity $%.2f, HWM $%.2f, source=%s)",
@@ -5509,7 +5524,7 @@ def _update_equity_locked(
             state["daily_loss_halt_date"] = today
             result["daily_halt"] = True
             result["action"] = "daily_halt"
-            _save_risk_state(state)
+            result["persisted"] = _persist_equity_sample(state, daily_state, durable=True)
 
             log.warning(
                 "DAILY LOSS LIMIT - PnL %.1f%% (start $%.2f, now $%.2f)",
@@ -5546,7 +5561,7 @@ def _update_equity_locked(
         or int(state.get("daily_halt_breach_streak") or 0)
         or _streak_reset
     )
-    _save_risk_state(state, best_effort=not _streak_pending)
+    result["persisted"] = _persist_equity_sample(state, daily_state, durable=anchor_changed or _streak_pending)
     return result
 
 

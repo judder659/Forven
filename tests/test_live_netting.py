@@ -1402,3 +1402,28 @@ def test_late_receipt_must_still_match_the_active_wallet_before_booking(
     assert out["confirmed"] == ["SOL"] and not out["disaster_fired"]
     assert _status("T1") == "OPEN" and netting._tracked_stops()["SOL"]["oid"] == oid
     assert not ex.orders and not ex.cancelled
+
+
+def test_live_mark_checks_precede_paper_work(ex: FakeExchange) -> None:
+    from forven import mark_watcher
+
+    _row("P1", "S1", "long", 1.0, 192.0)
+    _row("T2", "S2", "long", 1.0, 190.0)
+    with get_db() as conn:
+        conn.execute("UPDATE trades SET execution_type='paper' WHERE id='P1'")
+    items = mark_watcher._load_armed_trades(paper=True, live=True)
+    assert [item["trade"]["id"] for item in items] == ["T2", "P1"]
+
+
+def test_stop_preserves_actual_final_fill_time_separate_from_recovery(monkeypatch: pytest.MonkeyPatch) -> None:
+    from forven.exchange import hyperliquid
+
+    stop = {"direction": "short", "coin": "SOL", "oid": "1", "size": 2, "placed_at": "2026-01-01T00:00:00Z"}
+    fills = [
+        {"coin": "SOL", "oid": 1, "px": px, "sz": 1, "tid": i, "time": 1767225600000 + i * 1000}
+        for i, px in ((2, 10), (1, 20))
+    ]
+    monkeypatch.setattr(hyperliquid, "get_user_fills", lambda **kw: fills)
+    assert netting._stop_fill(stop, True) == (15.0, "2026-01-01T00:00:02+00:00")
+    fills[1].pop("time")
+    assert netting._stop_fill(stop, True) == (15.0, None)

@@ -587,3 +587,27 @@ def test_chart_artifact_write_respects_min_free_disk_gb(forven_db, monkeypatch):
     kv_set("forven:pipeline:settings", {"results_min_free_disk_gb": 0})
     backtest_api._write_backtest_chart_artifacts("BT_OK", "JOB_OK", {"bars": [], "strategy_name": "S"})
     assert (results_dir / "BT_OK_chart.json").exists()
+
+
+def test_age_prune_walks_rowids_once_and_rechecks_ages(forven_db, monkeypatch) -> None:
+    from forven import maintenance
+
+    with get_db() as conn:
+        conn.executemany(
+            "INSERT INTO activity_log(level,source,message,created_at) VALUES ('info','test',?,?)",
+            [(str(n), _ts(hours)) for n, hours in enumerate([0, 400, 300, 0, 900, 300, 1])],
+        )
+    pauses = []
+
+    def yield_to_writer(seconds: float) -> None:
+        pauses.append(seconds)
+        with get_db() as other:
+            other.execute("UPDATE activity_log SET created_at=? WHERE source='test' AND message='4'", (_ts(1),))
+
+    monkeypatch.setattr(maintenance.time, "sleep", yield_to_writer)
+    assert maintenance.prune_table_by_age("activity_log", "created_at", 10, batch=2) == 3
+    assert pauses and min(pauses) > 0
+    with get_db() as conn:
+        assert [r[0] for r in conn.execute(
+            "SELECT message FROM activity_log WHERE source='test' ORDER BY id"
+        )] == ["0", "3", "4", "6"]

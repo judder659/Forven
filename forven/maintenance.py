@@ -16,6 +16,7 @@ run :func:`vacuum_db` manually to reclaim file size after a large prune.
 """
 from __future__ import annotations
 
+import json
 import logging
 import math
 import shutil
@@ -276,38 +277,44 @@ def prune_trashed_backtest_results(
     known_files = existing_artifact_keys(_resolve_results_dir())
     deleted_total = 0
     after = 0
+    eligible = """
+        SELECT br.rowid, br.result_id, br.result_type, br.strategy_id,
+               json_extract(br.config_json,'$.job_id'), s.status, s.stage
+        FROM backtest_results br
+        JOIN strategies s ON s.id = br.strategy_id
+        LEFT JOIN backtest_result_trash t ON t.result_id = br.result_id
+        WHERE {selection} AND (t.result_id IS NOT NULL OR br.deleted_at IS NOT NULL)
+          AND LOWER(TRIM(br.result_type)) <> 'holdout'
+          AND datetime(COALESCE(t.deleted_at, br.deleted_at, br.created_at)) < datetime(?)
+          AND br.result_id NOT IN (
+              SELECT pinned_backtest_id FROM strategies
+              WHERE pinned_backtest_id IS NOT NULL
+          )
+          AND CASE WHEN json_valid(br.config_json) THEN
+              json_type(br.config_json)='object'
+              AND lower(trim(coalesce(json_extract(br.config_json,'$.status'),'')))
+              IN ('','success','succeeded','completed','done','error','failed','canceled','cancelled') END
+          AND CASE WHEN json_valid(br.metrics_json) THEN
+              json_type(br.metrics_json)='object'
+              AND lower(trim(coalesce(json_extract(br.metrics_json,'$.status'),'')))
+              IN ('','success','succeeded','completed','done','error','failed','canceled','cancelled') END
+        ORDER BY br.rowid LIMIT ?
+        """
     for _ in range(max_batches):
         with get_db() as conn:
+            candidates = conn.execute(
+                eligible.format(selection="br.rowid > ?"), (after, cutoff, int(batch)),
+            ).fetchall()
+            if not candidates:
+                break
+            after = candidates[-1][0]
+            # Admission, pins and pending references can change while scanning.
+            # Revalidate only the selected rowids inside the writer transaction.
             conn.execute("BEGIN IMMEDIATE")
             rows = conn.execute(
-                """
-                SELECT br.rowid, br.result_id, br.result_type, br.strategy_id,
-                       json_extract(br.config_json,'$.job_id'), s.status, s.stage
-                FROM backtest_results br
-                JOIN strategies s ON s.id = br.strategy_id
-                LEFT JOIN backtest_result_trash t ON t.result_id = br.result_id
-                WHERE br.rowid > ? AND (t.result_id IS NOT NULL OR br.deleted_at IS NOT NULL)
-                  AND LOWER(TRIM(br.result_type)) <> 'holdout'
-                  AND datetime(COALESCE(t.deleted_at, br.deleted_at, br.created_at)) < datetime(?)
-                  AND br.result_id NOT IN (
-                      SELECT pinned_backtest_id FROM strategies
-                      WHERE pinned_backtest_id IS NOT NULL
-                  )
-                  AND CASE WHEN json_valid(br.config_json) THEN
-                      json_type(br.config_json)='object'
-                      AND lower(trim(coalesce(json_extract(br.config_json,'$.status'),'')))
-                      IN ('','success','succeeded','completed','done','error','failed','canceled','cancelled') END
-                  AND CASE WHEN json_valid(br.metrics_json) THEN
-                      json_type(br.metrics_json)='object'
-                      AND lower(trim(coalesce(json_extract(br.metrics_json,'$.status'),'')))
-                      IN ('','success','succeeded','completed','done','error','failed','canceled','cancelled') END
-                ORDER BY br.rowid LIMIT ?
-                """,
-                (after, cutoff, int(batch)),
+                eligible.format(selection="br.rowid IN (SELECT value FROM json_each(?))"),
+                (json.dumps([row[0] for row in candidates]), cutoff, int(batch)),
             ).fetchall()
-            if not rows:
-                break
-            after = rows[-1][0]
             pending, busy = pending_references(conn)
             expired = []
             markers = []
@@ -330,9 +337,9 @@ def prune_trashed_backtest_results(
             conn.executemany("DELETE FROM backtest_results WHERE result_id=?", expired)
             conn.executemany("DELETE FROM backtest_result_trash WHERE result_id=?", expired)
         deleted_total += len(expired)
-        if len(rows) < batch:
+        if len(candidates) < batch:
             break
-        time.sleep(0)  # yield between batches so other writers get the lock
+        time.sleep(0.025)
     if deleted_total:
         log.info("Pruned %d trashed backtest_results (retention=%dd)", deleted_total, retention_days)
         if known_files and not _defer_files:
@@ -348,67 +355,54 @@ def prune_table_by_age(
     ``table``/``ts_column`` MUST come from the :data:`_AGE_PRUNE_TABLES`
     whitelist (enforced by the caller) since they are interpolated into SQL.
     """
-    if retention_days <= 0:
+    if (table, ts_column) not in {pair for tables in _AGE_PRUNE_TABLES.values() for pair in tables}:
+        raise ValueError("Unknown retention table or timestamp")
+    return _prune_expired(table, ts_column, retention_days, batch, max_batches)
+
+
+def _prune_expired(
+    table: str, column: str, days: int, batch: int, max_batches: int, *, heartbeat: bool = False,
+) -> int:
+    """Walk rowids once, without reserving SQLite's writer for the age scan."""
+    if days <= 0 or batch <= 0:
         return 0
-    cutoff = (_now() - timedelta(days=retention_days)).strftime("%Y-%m-%dT%H:%M:%S+00:00")
-    deleted_total = 0
+    cutoff = (_now() - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+    predicate = f"datetime({column}) < datetime(?)"
+    if heartbeat:
+        predicate += " AND level = 'heartbeat'"
+    deleted = 0
+    after = None
     for _ in range(max_batches):
         with get_db() as conn:
-            cur = conn.execute(
-                f"""
-                DELETE FROM {table}
-                WHERE rowid IN (
-                    SELECT rowid FROM {table}
-                    WHERE {ts_column} IS NOT NULL
-                      AND datetime({ts_column}) < datetime(?)
-                    LIMIT ?
-                )
-                """,
-                (cutoff, int(batch)),
-            )
-            deleted = cur.rowcount or 0
-        deleted_total += deleted
-        if deleted < batch:
+            # A timestamp can use Z, a numeric offset or a space separator.
+            # Keep datetime() semantics but seek past all previously examined rows.
+            lower = "" if after is None else "rowid > ? AND "
+            args = () if after is None else (after,)
+            ids = [row[0] for row in conn.execute(
+                f"SELECT rowid FROM {table} NOT INDEXED WHERE {lower}{predicate} ORDER BY rowid LIMIT ?",
+                (*args, cutoff, batch),
+            )]
+            if not ids:
+                break
+            after = ids[-1]
+            # Recheck mutable fields under the write lock, by primary key only.
+            # json_each also works on SQLite builds with a 999-variable limit.
+            deleted += conn.execute(
+                f"DELETE FROM {table} WHERE rowid IN (SELECT value FROM json_each(?)) AND {predicate}",
+                (json.dumps(ids), cutoff),
+            ).rowcount
+        if len(ids) < batch:
             break
-        time.sleep(0)
-    if deleted_total:
-        log.info("Pruned %d rows from %s (retention=%dd)", deleted_total, table, retention_days)
-    return deleted_total
+        # SQLite gives no priority to a waiting risk writer over our next batch.
+        time.sleep(0.025)
+    if deleted:
+        log.info("Pruned %d rows from %s (retention=%dd)", deleted, table, days)
+    return deleted
 
 
 def prune_heartbeat_rows(retention_days: int, *, batch: int = 1000, max_batches: int = 1000) -> int:
-    """Prune heartbeat-level activity_log rows older than ``retention_days``.
-
-    Heartbeats are high-volume liveness noise; they get a much shorter window
-    than the operator-facing activity log proper.
-    """
-    if retention_days <= 0:
-        return 0
-    cutoff = (_now() - timedelta(days=retention_days)).strftime("%Y-%m-%dT%H:%M:%S+00:00")
-    deleted_total = 0
-    for _ in range(max_batches):
-        with get_db() as conn:
-            cur = conn.execute(
-                """
-                DELETE FROM activity_log
-                WHERE rowid IN (
-                    SELECT rowid FROM activity_log
-                    WHERE level = 'heartbeat'
-                      AND created_at IS NOT NULL
-                      AND datetime(created_at) < datetime(?)
-                    LIMIT ?
-                )
-                """,
-                (cutoff, int(batch)),
-            )
-            deleted = cur.rowcount or 0
-        deleted_total += deleted
-        if deleted < batch:
-            break
-        time.sleep(0)
-    if deleted_total:
-        log.info("Pruned %d heartbeat rows from activity_log (retention=%dd)", deleted_total, retention_days)
-    return deleted_total
+    """Apply the shorter heartbeat window only to rows still marked as heartbeats."""
+    return _prune_expired("activity_log", "created_at", retention_days, batch, max_batches, heartbeat=True)
 
 
 def _resolve_failed_retention_hours(settings: dict | None = None) -> int:
@@ -541,7 +535,7 @@ def _prune_terminal_rows(
                 deleted_total += cur.rowcount or 0
         if len(rows) < batch:
             break
-        time.sleep(0)  # yield between batches so other writers get the lock
+        time.sleep(0.025)
     return deleted_total
 
 

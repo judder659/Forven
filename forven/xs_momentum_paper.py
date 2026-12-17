@@ -33,7 +33,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from forven.data import DATA_DIR, data_root
+from forven.data import DATA_DIR, data_root, read_lake_files
 from forven.db import kv_get, kv_set
 
 log = logging.getLogger("forven.xs_momentum_paper")
@@ -97,22 +97,18 @@ def load_closed_daily_panel(
     for sym_dir in sorted(root.iterdir()):
         if not sym_dir.is_dir() or sym_dir.name.startswith("source=") or "-" not in sym_dir.name:
             continue
-        candidates = [p for p in (sym_dir / "4h.parquet", sym_dir / "1h.parquet", sym_dir / "1d.parquet") if p.is_file()]
-        if not candidates:
-            continue
         frames: list[pd.DataFrame] = []
-        for src_path in candidates:
+        for timeframe in ("4h", "1h", "1d"):
+            cold = sym_dir / f"{timeframe}.parquet"
             try:
-                part = pd.read_parquet(src_path, columns=["timestamp", "close", "volume"])
+                # Incremental collectors can leave weeks of fresh candles in
+                # the tail. Reading only the compacted file drops liquid pairs.
+                part = read_lake_files(cold, cold.with_suffix(".parquet.tail"), end=now)
             except Exception:
+                log.warning("Cannot read momentum history for %s %s", sym_dir.name, timeframe, exc_info=True)
                 continue
-            if part.empty:
-                continue
-            part["timestamp"] = pd.to_datetime(part["timestamp"], utc=True, errors="coerce")
-            part = part.dropna(subset=["timestamp", "close"])
-            part = part[part["timestamp"] <= now]
-            if not part.empty:
-                frames.append(part)
+            if part is not None and not part.empty:
+                frames.append(part[["timestamp", "close", "volume"]])
         if not frames:
             continue
         # Prefer the freshest timeframe file; if 4h is present and 1h extends

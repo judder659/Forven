@@ -331,7 +331,7 @@ def record_skip(strategy_id: str, asset: str, reason: str) -> None:
 
 
 def _strategy_row(strategy_id: str):
-    with _db().get_db() as conn:
+    with _db().kv_read_scope() as conn:
         return conn.execute("SELECT * FROM strategies WHERE id = ?", (strategy_id,)).fetchone()
 
 
@@ -441,8 +441,9 @@ def live_trades(strategy_id: str, since: str | None, *, conn=None) -> list[dict[
     with (nullcontext(conn) if conn is not None else _db().get_db()) as conn:
         rows = conn.execute(
             f"SELECT *, ({net_sql}) AS measured_net FROM trades "
-            "WHERE COALESCE(NULLIF(strategy_id, ''), strategy) = ? AND status = 'CLOSED' "
-            "AND LOWER(COALESCE(execution_type, 'live')) LIKE 'live%'", (strategy_id,),
+            "WHERE (strategy_id = :sid OR strategy = :sid) "
+            "AND COALESCE(NULLIF(strategy_id, ''), strategy) = :sid AND +status = 'CLOSED' "
+            "AND LOWER(COALESCE(execution_type, 'live')) LIKE 'live%'", {"sid": strategy_id},
         ).fetchall()
     start = _parse_ts(since)
     trades = []
@@ -518,7 +519,7 @@ def _reference_candidates(strategy_id: str) -> list:
     strategy's current params, so a sweep or an old variant never sets its limits.
     """
     visible = _mod("forven.transition_evidence").VISIBLE_BASELINE_SQL
-    with _db().get_db() as conn:
+    with _db().kv_read_scope() as conn:
         strat = conn.execute("SELECT * FROM strategies WHERE id = ?", (strategy_id,)).fetchone()
         rows = conn.execute(
             f"""SELECT result_id, config_json, metrics_json, start_date, end_date, created_at FROM backtest_results br
@@ -991,7 +992,7 @@ def entry_check(
     slow = pace is not None and pace < float(k["slow_pace_per_month"])
     coin = _home_coin(policy, strategy_id, row["symbol"])
     contract, execution_error = _binding(row)
-    with _db().get_db() as conn:
+    with _db().kv_read_scope() as conn:
         rows = _paper_rows(conn, strategy_id, coin)
         sources = _admission_sources(conn, strategy_id, contract)
     sample = _paper_sample(rows, since, contract)
@@ -1131,7 +1132,7 @@ def entry_check(
         ))
 
     try:
-        with _db().get_db() as conn:
+        with _db().kv_read_scope() as conn:
             refusal = _mod("forven.exchange.risk").go_live_refusal(
                 conn, strategy_id, candidate_weight=float(k["start_size_pct"]) / 100.0
             )
@@ -1998,6 +1999,13 @@ def tick(cfg: dict | None = None) -> dict[str, Any]:
     What it does on its own follows the automation switches; with everything
     off it only finishes demotions an operator started and refreshes the ready list.
     """
+    out = check_live_records(cfg)
+    refresh_paper_candidates(out, cfg)
+    return out
+
+
+def check_live_records(cfg: dict | None = None) -> dict[str, Any]:
+    """Run the active book checks independently of the slower paper review."""
     cfg = cfg if cfg is not None else config()
     k = rules.settings(cfg)
     auto = get_automation()
@@ -2012,11 +2020,19 @@ def tick(cfg: dict | None = None) -> dict[str, Any]:
             _tick_one(sid, rec, cfg, k, auto, out)
         except Exception as exc:  # noqa: BLE001 — one strategy's failure never stops the rest
             log.warning("Probation tick failed for %s: %s", sid, exc)
-    try:
-        _refresh_ready(cfg, k, auto, out)
-    except Exception as exc:  # noqa: BLE001
-        log.warning("Probation ready-list refresh failed: %s", exc)
     return out
+
+
+def refresh_paper_candidates(out: dict[str, Any], cfg: dict | None = None) -> None:
+    """Only one scheduler or manual sweep may submit research work at a time."""
+    lock = _mod("forven.service_lock").ServiceLock(_db().FORVEN_HOME / "probation-ready.lock")
+    if not lock.try_acquire():
+        raise ProbationError("A paper readiness review is already running")
+    try:
+        cfg = cfg if cfg is not None else config()
+        _refresh_ready(cfg, rules.settings(cfg), get_automation(), out)
+    finally:
+        lock.release()
 
 
 def _watch_full_live() -> None:

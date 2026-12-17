@@ -130,4 +130,4 @@ def run_probation_check():
     """Run the probation watchdog now (it also runs hourly)."""
     from forven import probation
 
-    return probation.tick()
+    return _call(probation.tick)

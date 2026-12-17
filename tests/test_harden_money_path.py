@@ -458,6 +458,10 @@ def _drop_best_effort_writes(monkeypatch, risk, sink: list[str], *, succeed: boo
         risk, "kv_set_best_effort",
         lambda key, value, **kw: sink.append(key) or succeed,
     )
+    monkeypatch.setattr(
+        risk, "kv_set_many_best_effort",
+        lambda items, **kw: sink.extend(items) or succeed,
+    )
 
 
 class TestHaltStreakSurvivesContention:

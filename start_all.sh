@@ -371,6 +371,7 @@ start_frontend() {
 	info "Starting frontend on port ${FRONTEND_PORT}..."
 	(
 		cd "$DIR/frontend"
+		unset FORVEN_API_KEY FORVEN_OPERATOR_KEY
 		if [[ ! -f .svelte-kit/tsconfig.json ]]; then
 			node node_modules/@sveltejs/kit/svelte-kit.js sync || exit 1
 		fi

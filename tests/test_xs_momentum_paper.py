@@ -171,3 +171,17 @@ def test_scheduler_seeds_xs_momentum_job_and_stages_bulk_backfill(forven_db, mon
     monkeypatch.setattr(xs_mod, "rebalance_xs_momentum_paper", lambda: {"ok": True, "skipped": False})
     xs_status, xs_err = asyncio.run(sched_mod.run_job(jobs["forven-xs-momentum-paper"]))
     assert xs_status == "ok" and xs_err is None
+
+
+def test_panel_includes_tail_and_prefers_corrected_duplicate(tmp_path: Path) -> None:
+    as_of = datetime(2026, 6, 15, 12, tzinfo=timezone.utc)
+    root, _ = _write_synthetic_lake(tmp_path, as_of=as_of)
+    path = root / "COIN01-USDT" / "4h.parquet"
+    df = pd.read_parquet(path)
+    cold = df.iloc[:120].copy()
+    cold.iloc[-1, cold.columns.get_loc("close")] = 0
+    cold.to_parquet(path)
+    df.iloc[119:].to_parquet(path.with_suffix(".parquet.tail"))
+    panel, _, _ = xs_mod.load_closed_daily_panel(as_of, ohlcv_dir=root)
+    assert len(panel["COIN01-USDT"].dropna()) == 35
+    assert panel["COIN01-USDT"].iloc[19] == pytest.approx(df.iloc[119]["close"])

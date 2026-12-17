@@ -989,3 +989,26 @@ class TestCloseAllPositionsPartialFailure:
         signal_data = json.loads(row["signal_data"] or "{}")
         assert signal_data["close_reason"] == "kill_switch"
         assert "pending_close_reconcile" not in signal_data
+
+
+def test_equity_pair_uses_one_commit_and_reports_contention(forven_db, monkeypatch) -> None:
+    from forven.exchange import risk
+
+    risk.update_equity(1000.0)
+    seen = []
+    monkeypatch.setattr(risk, "kv_set_many_best_effort", lambda items, **kw: seen.append(items) or False)
+    result = risk.update_equity(1000.0)
+    assert result["persisted"] is False
+    assert len(seen) == 1 and set(seen[0]) == {"risk_state", "daily_risk"}
+    assert seen[0]["daily_risk"]["current_equity"] == seen[0]["risk_state"]["last_equity"]
+
+
+def test_clamp_logs_once_but_enforces_every_time(forven_db, monkeypatch, caplog) -> None:
+    from forven.exchange import risk
+
+    monkeypatch.setattr(risk, "_clamp_warnings", {})
+    monkeypatch.setattr(risk, "_orders_resolve_to_mainnet", lambda: True)
+    for drawdown in [30, 30, 20, 20]:
+        kv_set("forven:settings", {"max_drawdown_pct": drawdown})
+        assert risk._get_risk_limits()["max_drawdown"] == risk._MAINNET_LIMITS["max_drawdown"]
+    assert sum("Risk override max_drawdown=" in r.message for r in caplog.records) == 2
