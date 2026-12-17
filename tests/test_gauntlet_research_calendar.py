@@ -242,7 +242,9 @@ def test_only_measured_workflow_alternatives_can_replace_the_screen(
     assert tasks._strategy_row(sid)["timeframe"] == expected
 
 
-@pytest.mark.parametrize("defect", ["wrong_owner", "overlap", "lost_calendar", "missing_nested", "shifted", "none"])
+@pytest.mark.parametrize("defect", [
+    "wrong_owner", "wrong_market", "wrong_quote", "overlap", "lost_calendar", "missing_nested", "shifted", "none",
+])
 def test_confirmation_requires_actual_independent_window_before_any_profile_write(
     monkeypatch: pytest.MonkeyPatch, defect: str,
 ) -> None:
@@ -252,6 +254,8 @@ def test_confirmation_requires_actual_independent_window_before_any_profile_writ
         config["selection_window"]["end"] = config["validation_window"]["start"]
     if defect == "missing_nested":
         config.pop("optimizer_validation_window")
+    if defect == "wrong_quote":
+        config["symbol"] = "ETH/USDC"
     workflow = {"strategy_id": "a", "id": "w", "created_at": CREATED}
     screen = {} if defect == "lost_calendar" else {"research_calendar": plan.as_dict()}
     monkeypatch.setattr(tasks, "_strategy_row", lambda sid: {
@@ -261,7 +265,7 @@ def test_confirmation_requires_actual_independent_window_before_any_profile_writ
                         screen if step == "quick_screen" else {"result_id": "opt"})
     monkeypatch.setattr(tasks, "_load_result_payload", lambda rid: {
         "config": config, "result_type": "optimization", "strategy_id": "b" if defect == "wrong_owner" else "a",
-        "symbol": "ETH", "timeframe": "4h", "metrics": {"status": "succeeded"},
+        "symbol": "BTC" if defect == "wrong_market" else "ETH", "timeframe": "4h", "metrics": {"status": "succeeded"},
     })
     monkeypatch.setattr("forven.research_contract.research_read_cutoff", lambda: SEAL)
     calls = []
