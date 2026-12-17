@@ -1589,6 +1589,53 @@ def _alert_stage_change_blocked_by_open_live(result: dict, actor: str) -> None:
         log.warning("Failed to alert on blocked stage change for %s", strategy_id, exc_info=True)
 
 
+def paper_return_review(conn: sqlite3.Connection, strategy_id: str) -> str | None:
+    """Bind an operator's paper return to this stay, its fills and existing evidence."""
+    import hashlib
+
+    from forven import paper_pool
+    from forven.backtest_publication import strategy_snapshot
+    from forven.strategies.execution_contract import accepted_execution
+
+    row = conn.execute("SELECT * FROM strategies WHERE id=?", (strategy_id,)).fetchone()
+    if not row or _paper_return_exposed(conn, strategy_id):
+        return None
+    _, rules = paper_pool.retirement_settings(conn)
+    version = paper_pool.retirement_version(
+        conn, row, rules,
+        approved_since=datetime.now(timezone.utc) - timedelta(minutes=_APPROVED_PROMOTION_INFLIGHT_MINUTES),
+    )
+    if not version:
+        return None
+    accepted = accepted_execution(conn, strategy_id, include_paper_recheck=True)
+    reference = paper_pool.retirement_reference(
+        conn, strategy_id, result_id=accepted.get("result_id") or row["pinned_backtest_id"],
+    )
+    # Only fingerprint persisted results. Never dispatch another holdout to
+    # determine whether an operator's original request is still current.
+    holdout = paper_pool.retirement_holdout_version(conn, strategy_id)
+    inputs = (version, row["source"], strategy_snapshot(dict(row)), reference, holdout)
+    return hashlib.sha256(repr(inputs).encode()).hexdigest()
+
+
+def _paper_return_exposed(conn: sqlite3.Connection, strategy_id: str) -> bool:
+    """The Gauntlet runs no exits. Keep every open, reserved or unsettled fill in its current book."""
+    return conn.execute(
+        """SELECT 1 FROM trades
+           WHERE (strategy_id=:id OR (strategy=:id AND NULLIF(TRIM(strategy_id),'') IS NULL))
+             AND (UPPER(TRIM(COALESCE(status,''))) NOT IN ('CLOSED','FAILED')
+                  OR (UPPER(TRIM(status))='FAILED' AND COALESCE(fill_entry_price,0)>0)
+                  OR CASE WHEN json_valid(signal_data) THEN
+                      json_extract(signal_data,'$.pending_open_reconcile') OR
+                      json_extract(signal_data,'$.pending_close_reconcile') OR
+                      json_extract(signal_data,'$.fill_persistence_failed') OR
+                      json_extract(signal_data,'$.entry_finalization_state')='reconcile_required' END)
+           UNION ALL SELECT 1 FROM portfolio_positions
+           WHERE strategy_id=:id OR (strategy=:id AND NULLIF(TRIM(strategy_id),'') IS NULL)
+           LIMIT 1""", {"id": strategy_id},
+    ).fetchone() is not None
+
+
 def _reviewed_gauntlet_archive_is_current(
     conn: sqlite3.Connection, strategy_id: str, review: dict,
 ) -> bool:
@@ -1669,9 +1716,17 @@ def _transition_stage_impl(
             raise ValueError(f"Strategy not found: {strategy_id}")
 
         current_stage = _normalize_stage(row["stage"] or row["status"]) or "quick_screen"
+        returning_from_paper = (current_stage, normalized_target) == ("paper", "gauntlet")
+        if returning_from_paper:
+            # Batch and single API moves capture the earlier request snapshot.
+            # A direct operator or approved dethrone starts its review here.
+            paper_review = (
+                evidence["paper_return_review"] if isinstance(evidence, dict) and "paper_return_review" in evidence
+                else paper_return_review(conn, strategy_id)
+            )
 
-        # Only the in-process archive action can request a fresh settings
-        # snapshot. Never infer this intent from an API evidence field.
+        # A return from paper and the explicit archive action both restart
+        # under current settings. Never infer an archive request from evidence.
         requeue_settings = None
         if _archive_requeue is not None:
             if (not isinstance(_archive_requeue, _ArchiveRequeue)
@@ -1680,6 +1735,7 @@ def _transition_stage_impl(
                     or _archive_requeue != _ArchiveRequeue(strategy_id, row["stage"], row["stage_changed_at"])
                     or force or skip_approval_gate or evidence is not None):
                 raise ValueError("Archive re-queue requires an unchanged terminal strategy and an operator request.")
+        if _archive_requeue is not None or returning_from_paper:
             from forven.gauntlet.settings import build_settings_snapshot
             from forven.gauntlet.store import _ensure_schema
 
@@ -1847,6 +1903,12 @@ def _transition_stage_impl(
         if expected and expected != current_stage:
             return _record_blocked_transition(
                 f"Status changed (expected {expected}, found {current_stage}). Refresh before changing stage.",
+                "lifecycle_conflict",
+            )
+        if (isinstance(evidence, dict) and "expected_stage_changed_at" in evidence
+                and evidence["expected_stage_changed_at"] != row["stage_changed_at"]):
+            return _record_blocked_transition(
+                "The strategy has entered a different stage or stay. Refresh before changing stage.",
                 "lifecycle_conflict",
             )
         if normalized_target == current_stage and skip_approval_gate:
@@ -2664,6 +2726,21 @@ def _transition_stage_impl(
                     motion=motion,
                 )
 
+        if returning_from_paper:
+            # Preserve the dedicated live-risk alert above. Recheck the paper
+            # ledger here, under BEGIN IMMEDIATE, before changing the workflow.
+            if not paper_review or paper_review != paper_return_review(conn, strategy_id):
+                if _paper_return_exposed(conn, strategy_id):
+                    return _record_blocked_transition(
+                        "Reconcile open positions, reservations and pending fills before returning to the Gauntlet.",
+                        "paper_position_held",
+                    )
+                return _record_blocked_transition(
+                    "The paper evidence changed or an approval, promotion or probation review is outstanding. "
+                    "Refresh the strategy before returning to the Gauntlet.",
+                    "stale_validation",
+                )
+
         # Guardrail #1: Verify evidence before a terminal transition (skip for
         # force-bypass). `rejected` is just as terminal as `archived` — without a
         # guard a strategy that never produced metrics (orphaned runtime, infra
@@ -2736,7 +2813,7 @@ def _transition_stage_impl(
         else:
             final_notes = row["notes"]
 
-        reset_terminal_metrics = (
+        reset_terminal_metrics = returning_from_paper or (
             current_stage in _TERMINAL_TASK_STAGES
             and normalized_target == "quick_screen"
         )
@@ -2748,9 +2825,10 @@ def _transition_stage_impl(
             from forven.gauntlet.engine import _restart_workflow_in_transaction
 
             if any(commit_row[key] != row[key] for key in row.keys()):
-                raise ValueError("The strategy changed during re-queue. Review the current archive before retrying.")
+                raise ValueError("The strategy changed during re-queue. Review its current state before retrying.")
             requeued_workflow = _restart_workflow_in_transaction(
-                conn, strategy_id, created_by=actor, settings=requeue_settings, now=now, from_archive=True,
+                conn, strategy_id, created_by=actor, settings=requeue_settings, now=now,
+                requeue_source="paper" if returning_from_paper else "archive",
                 reason="operator re-queue: fresh run under current settings",
             )
             reset_metrics = json.dumps({REQUEUE_STALE_METRICS_KEY: now})

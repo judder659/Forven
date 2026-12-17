@@ -142,13 +142,19 @@ def test_backfill_does_not_reset_failed_gate_workflow(forven_db):
     assert _active_wf("failed-gate-strat") is None  # neither reset in place nor a fresh run created
 
 
-def test_transition_to_gauntlet_resets_passed_workflow(forven_db):
+def test_transition_to_gauntlet_resets_passed_workflow(forven_db: object) -> None:
     # Demoting a paper strategy to gauntlet via transition_stage immediately resets
     # its terminal 'passed' workflow (doesn't wait for the backfill tick).
     from forven.brain import transition_stage
 
-    _insert_strategy("trans-demote", stage="paper")
-    wid = _insert_terminal_workflow("trans-demote", status="passed", version=WORKFLOW_DEFINITION_VERSION)
+    # The operator restart requires the full step graph. The tiny, one-step
+    # fixture above is sufficient only for testing the legacy backfill sweep.
+    _insert_strategy("trans-demote", stage="gauntlet")
+    wid = create_or_get_workflow(strategy_id="trans-demote", settings_snapshot={"old": True})["id"]
+    with get_db() as conn:
+        conn.execute("UPDATE gauntlet_workflows SET status='passed' WHERE id=?", (wid,))
+        conn.execute("UPDATE gauntlet_steps SET status='passed' WHERE workflow_id=?", (wid,))
+        conn.execute("UPDATE strategies SET status='paper', stage='paper' WHERE id='trans-demote'")
     transition_stage(strategy_id="trans-demote", target_stage="gauntlet", reason="re-test", actor="triage-cli", force=True)
     with get_db() as conn:
         status = conn.execute("SELECT status FROM gauntlet_workflows WHERE id = ?", (wid,)).fetchone()["status"]
