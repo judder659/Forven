@@ -1835,6 +1835,8 @@ def _live_profit_block(record: dict) -> str | None:
     """A small winning trade can hide a larger dollar loss in the margin returns."""
     total, cash = _finite(record.get("live_return_pct")), _finite(record.get("live_net_usd"))
     if total is None or cash is None or record.get("unresolved_trades"):
+        if record.get("live_trades") == 0 and not record.get("unresolved_trades"):
+            return "Wait for trades opened under the current execution approval to close before increasing size."
         return "Reconcile live returns and net dollars before increasing size."
     if total <= 0 or cash <= 0:
         return f"Both live margin returns ({total:+.6g}%) and net dollars ({cash:+.6g} USD) must be positive."
@@ -1851,8 +1853,10 @@ def _size_increase_block(record: dict, entry_block: str | None, k: dict) -> str 
         return entry_block
     if k["start_size_pct"] >= 100 or k["step_size_pct"] >= 100:
         return "Set both probation sizes below 100% in Settings before increasing size."
-    if record["unresolved_trades"] or record["live_return_pct"] is None or record["limits_unmeasured"]:
-        return "Reconcile live trades and restore backtest limits before increasing size"
+    if record["unresolved_trades"]:
+        return "Reconcile unresolved live trades before increasing size."
+    if record["limits_unmeasured"]:
+        return "Restore the approved backtest trades to measure limits before increasing size."
     if record["triggers"]:
         return "Resolve the demotion trigger before increasing size: " + "; ".join(
             trigger["label"] for trigger in record["triggers"]

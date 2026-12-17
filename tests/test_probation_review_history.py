@@ -179,3 +179,20 @@ def test_writer_rechecks_the_review_identity_and_effective_time(reviewed: tuple[
     with pytest.raises(probation.ProbationError, match="evidence changed"):
         probation._save(sid, expected=before, evidence_version=version, size_pct=50)
     assert probation.get_record(sid) == before
+
+
+def test_review_waits_for_current_closes_without_claiming_missing_limits(reviewed: tuple[str, str]) -> None:
+    sid, original = reviewed
+    _close(sid, original, -1, 2, end=1)
+    rec = probation.get_record(sid)
+    record = probation.live_record(sid, rec)
+    assert record["prior_live_trades"] == 1 and record["live_trades"] == 0
+    assert not record["unresolved_trades"] and not record["limits_unmeasured"]
+    k = probation.knobs()
+    why = probation._size_increase_block(record, None, k)
+    assert why and "current execution approval" in why and "restore" not in why.lower()
+    assert probation._live_profit_block(record) == why
+    assert probation._size_increase_block(record, "entries paused", k) == "entries paused"
+    assert "Reconcile" in probation._size_increase_block({**record, "unresolved_trades": 1}, None, k)
+    assert "measure limits" in probation._size_increase_block({**record, "limits_unmeasured": True}, None, k)
+    assert probation.entry_permission(sid)[:2] == (None, 0.25)
