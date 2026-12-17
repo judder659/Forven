@@ -222,7 +222,12 @@ export const getProbationBadges = () => fetchApi<ProbationBadges>('/probation/ba
 export const getProbationStatus = (id: string) => fetchApi<ProbationStatus>(strategyPath(id));
 
 export const reviewProbationCosts = (id: string, evidenceVersion: string) =>
-	post<ProbationStatus>(strategyPath(id, 'reconcile-costs'), { evidence_version: evidenceVersion });
+	fetchApi<ProbationStatus>(strategyPath(id, 'reconcile-costs'), {
+		method: 'POST',
+		body: JSON.stringify({ evidence_version: evidenceVersion }),
+		// Both fill and funding histories may require multiple pages.
+		timeoutMs: 120_000,
+	});
 
 export const startProbation = (id: string, body: { confirm: string; reason?: string }) =>
 	post<ProbationStatus>(strategyPath(id, 'start'), { confirm: body.confirm, reason: body.reason });

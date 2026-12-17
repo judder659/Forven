@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from decimal import Context, Decimal, localcontext
 
@@ -102,6 +102,21 @@ def _position(row: dict) -> _Position:
     if entry.time <= 0:
         raise _Hold("invalid_entry")
     return _Position(row["id"], account, side * size, entry, exit_order)
+
+
+def exposure_evidence(row: dict) -> dict:
+    """Bind peer receipts to exactly the exposure used during reconciliation.
+
+    A still-open sibling can change its trailing stop or scanner notes on every
+    bar. Those updates have no bearing on a settled funding allocation. Use the
+    same parser and precision as reconciliation, including its rejection checks.
+    """
+    try:
+        with localcontext(Context(prec=36)):
+            return {"asset": row["asset"], "position": asdict(_position(row))}
+    except (KeyError, TypeError, AttributeError, ValueError, ArithmeticError, OSError):
+        # Invalid peers can never share a digest with a valid position.
+        return {"invalid": row}
 
 
 @dataclass(frozen=True)
