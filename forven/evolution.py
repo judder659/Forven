@@ -2705,7 +2705,7 @@ def _backtest_trade_gap_days(
 
 def paper_retire_sweep(config: dict | None = None, *, dry_run: bool = False) -> list[dict]:
     """Archive paper strategies whose forward record retires them. Returns what it did."""
-    from forven import live_evidence, paper_pool
+    from forven import live_evidence, paper_pool, paper_revalidation
     from forven.brain import _APPROVED_PROMOTION_INFLIGHT_MINUTES
     from forven.policy import _normalize_pipeline_config, evaluate_live_evidence, live_pool_size, paper_forward_record
 
@@ -2741,18 +2741,26 @@ def paper_retire_sweep(config: dict | None = None, *, dry_run: bool = False) -> 
                     # Off-profile exposure still counts for loss and drawdown controls.
                     pnls = record.observed
                     started = paper_pool.parse_ts(row["stage_changed_at"])
-                    days_idle = expected_gap = None
-                    if started and not has_open and not record.error and knobs["retire_idle_days"]:
+                    days_idle = expected_gap = resumed = None
+                    if started and not has_open and knobs["retire_idle_days"]:
                         reference = max(paper_pool.parse_ts(last_at) or started, started)
                         elapsed = (now - reference).total_seconds() / 86400.0
                         if elapsed >= knobs["retire_idle_days"] and not paper_pool.idle_scan_held(conn, strategy_id, since):
-                            days_idle = elapsed
                             report = record.confirmation
-                            if report is not None:
+                            if record.error:
+                                # An engine recheck lets the paper scanner run
+                                # again, but cannot supply probation evidence.
+                                replay = paper_revalidation.replay_activity(conn, strategy_id)
+                                if replay and paper_pool.replay_scan_quiet(conn, row, replay[0], now):
+                                    resumed, expected_gap = replay
+                                    days_idle = (now - max(reference, resumed)).total_seconds() / 86400.0
+                            elif report is not None:
+                                days_idle = elapsed
                                 expected_gap = _backtest_trade_gap_days(
                                     report["metrics_json"], start_date=report["start_date"], end_date=report["end_date"],
                                 )
                             else:
+                                days_idle = elapsed
                                 expected_gap = _backtest_trade_gap_days(row["metrics"])
                     seq_state, seq_reason, legacy_report = None, "", None
                     if knobs["retire_on_sequential_fail"] and len(record.matched) >= live_knobs["live_min_forward_trades"]:
@@ -2802,6 +2810,8 @@ def paper_retire_sweep(config: dict | None = None, *, dry_run: bool = False) -> 
                 review = {"version": version}
                 if code == "holdout_fail":
                     review["holdout"] = held_back
+                elif code == "idle" and resumed is not None:
+                    review["resumed"] = resumed.isoformat()
                 elif code in {"idle", "edge_below_costs", "sequential_fail"} and record.confirmation is not None:
                     review["result_id"] = record.confirmation["result_id"]
                     review["reference"] = paper_pool.retirement_reference(conn, strategy_id, measured=record.confirmation)

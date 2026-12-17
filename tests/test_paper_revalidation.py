@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 
 import pytest
@@ -141,6 +141,73 @@ def test_proof_appends_paper_only_event_without_rewriting_prior_admission() -> N
         c.execute("UPDATE strategies SET stage_changed_at='2026-02-20' WHERE id='S01'")
         assert "engine changed" in execution_binding(row, read_conn=c)[1]
         assert not queue.state_by_strategy(c)
+
+
+@pytest.mark.parametrize("case", [
+    "old_enough", "recent", "sparse", "no_scan", "old_scan", "evaluation_error", "other_market",
+    "changed", "missing_count", "invalid_count", "new_open", "corrected_at_write", "scan_failed_at_write",
+])
+def test_recheck_restarts_only_the_inactivity_clock(case: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from forven import evolution, paper_pool, probation
+
+    now = datetime(2030, 6, 1, tzinfo=timezone.utc)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> datetime:
+            return now.astimezone(tz)
+
+    monkeypatch.setattr(evolution, "datetime", Clock)
+    monkeypatch.setattr(paper_pool, "_now", lambda: now)
+    resumed = now - timedelta(days=10 if case == "recent" else 70)
+    with get_db() as c:
+        claim, inputs = _claim(c)
+        proof = _reply(inputs)
+        if case != "missing_count":
+            count = {"sparse": 10.0, "invalid_count": 40.5}.get(case, 80.0)
+            proof["comparisons"] = [{"metric": "trades", "unit": "trades", "passed": True, "current": count}]
+        assert queue.finish(c, claim, inputs, proof, divergence_key, required_paper_tests) == "passed"
+        c.execute("UPDATE strategy_events SET created_at=? WHERE actor='paper_engine_revalidation'",
+                  (resumed.isoformat(),))
+        if case != "no_scan":
+            c.execute("""INSERT INTO scanner_signal_results(strategy_id,ts,symbol,signal_type,block_reason)
+                         VALUES ('S01',?,?,'evaluate',?)""", (
+                (now - timedelta(days=2 if case == "old_scan" else 0)).isoformat(),
+                "BTC" if case == "other_market" else "ETH",
+                "data unavailable" if case == "evaluation_error" else "no_signal",
+            ))
+        if case == "changed":
+            c.execute("UPDATE strategies SET timeframe='4h'")
+        if case == "new_open":
+            _position(c, "S01", "paper")
+        row = dict(c.execute("SELECT * FROM strategies WHERE id='S01'").fetchone())
+        assert not probation._binding(row)[0]
+    original = evolution.transition_stage
+
+    def race(*args: object, **kwargs: object) -> dict:
+        with get_db() as conn:
+            if case == "corrected_at_write":
+                conn.execute("UPDATE strategy_events SET created_at=? WHERE actor='paper_engine_revalidation'",
+                             (now.isoformat(),))
+            if case == "scan_failed_at_write":
+                conn.execute("UPDATE scanner_signal_results SET block_reason='no data'")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(evolution, "transition_stage", race)
+    decisions = evolution.paper_retire_sweep()
+    if case in ("corrected_at_write", "scan_failed_at_write"):
+        assert decisions[0]["result"].startswith("blocked:")
+    elif case == "old_enough":
+        assert decisions[0]["code"] == "idle" and decisions[0]["result"] == "archived"
+        assert "70 days" in decisions[0]["detail"]
+    else:
+        assert not decisions
+    with get_db() as c:
+        stage, reason = c.execute("SELECT stage,status_reason FROM strategies WHERE id='S01'").fetchone()
+        if case == "old_enough":
+            assert stage == "archived" and reason.startswith("untestable:paper_idle")
+        else:
+            assert stage == "paper"
 
 
 @pytest.mark.parametrize(("mutation", "expected"), [

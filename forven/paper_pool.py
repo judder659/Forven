@@ -744,7 +744,7 @@ def retirement_version(
     # A same-second re-entry can have identical fields but a different
     # admission. Also cover an in-place correction or a paper-only replay.
     for event in conn.execute(
-        """SELECT id, from_state, to_state, actor, details_json FROM strategy_events
+        """SELECT id, from_state, to_state, actor, details_json, created_at FROM strategy_events
            WHERE id IN (
               (SELECT MAX(id) FROM strategy_events WHERE strategy_id=? AND from_state IS NOT to_state),
               (SELECT MAX(id) FROM strategy_events WHERE strategy_id=? AND actor='paper_engine_revalidation')
@@ -812,6 +812,10 @@ def retirement_current(conn: sqlite3.Connection, row: sqlite3.Row, evidence: dic
         return False
     if code == "idle" and idle_scan_held(conn, row["id"], row["stage_changed_at"]):
         return False
+    if code == "idle" and "resumed" in review:
+        resumed = parse_ts(review["resumed"])
+        if not resumed or not replay_scan_quiet(conn, row, resumed, _now()):
+            return False
     if code == "holdout_fail":
         return review.get("holdout") == retirement_holdout_version(conn, row["id"])
     if "reference" in review:
@@ -849,6 +853,28 @@ def idle_scan_held(conn: sqlite3.Connection, strategy_id: str, since: str | None
         return False
     started, seen = parse_ts(since), parse_ts(latest["ts"])
     return not started or not seen or seen >= started
+
+
+def replay_scan_quiet(conn: sqlite3.Connection, row: sqlite3.Row, resumed: datetime, now: datetime) -> bool:
+    """Require a recent successful home-market evaluation after the engine hold.
+
+    A recheck can pass while the scanner is still offline. Silence before it
+    resumes cannot tell us that the strategy had a chance to trade.
+    """
+    home = market_of(row["symbol"]).split("/")[0]
+    interval = timeframe_minutes(row["timeframe"])
+    if not home or not interval or not math.isfinite(interval):
+        return False
+    last = conn.execute(
+        """SELECT ts, signal_type, block_reason FROM scanner_signal_results
+           WHERE strategy_id=? AND UPPER(symbol) IN (?, ?) ORDER BY ts DESC, id DESC LIMIT 1""",
+        (row["id"], home, market_of(row["symbol"])),
+    ).fetchone()
+    if not last or last["signal_type"] != "evaluate" or last["block_reason"] != "no_signal":
+        return False
+    at = parse_ts(last["ts"])
+    # At least one day for intraday markets, two candles on slower intervals.
+    return bool(at and resumed <= at <= now and (now - at).total_seconds() <= max(86400, 120 * interval))
 
 
 def trade_activity(conn: sqlite3.Connection, strategy_id: str, since: str | None) -> tuple[bool, str | None]:

@@ -76,7 +76,8 @@ _CODES = {
     "source": ("The market data source needs verification.", "Review the data source and coverage."),
     "insufficient_confidence": ("Current selection-bias evidence does not clear the paper gate.", "Review Deflated Sharpe."),
     "runtime": ("The isolated check could not finish.", "Check Diagnostics and available resources."),
-    "passed": ("Current paper checks passed for the unchanged strategy.", "Normal paper entry checks apply."),
+    "passed": ("Current paper checks passed for the unchanged strategy.",
+               "Paper entries can resume. A full Gauntlet validation is required before probation."),
 }
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS paper_engine_revalidation (
@@ -713,6 +714,9 @@ def finish(
                 "event": _ACTOR, "admission_id": claim["admission_id"], "original_result_id": inputs["result_id"],
                 "stage_changed_at": claim["stage_changed_at"], "fingerprint": proof["fingerprint"],
                 "tests": proof["tests"], "required": proof["required"],
+                # The private report disappears with the scratch profile. Retain
+                # the observed duration beside its full-sample trade comparison.
+                "replay_start": inputs["start"], "replay_end": inputs["end"],
                 "reused": proof.get("reused", {}), "comparisons": proof.get("comparisons", []),
                 "execution_validation": {"verified": True, "scope": "paper_only",
                                          "contract": proof["contract"], "result_id": result},
@@ -725,6 +729,49 @@ def finish(
     _reschedule(conn, claim, code, result)
     conn.commit()
     return code
+
+
+def replay_activity(conn: sqlite3.Connection, strategy_id: str) -> tuple[datetime, float] | None:
+    """When did an executable paper-only replay resume, and how often did it trade?
+
+    This is an inactivity reference only. It cannot supply a promotion report
+    or a return sample for the sequential test.
+    """
+    from forven.paper_pool import expected_trade_gap_days
+    from forven.strategies.execution_contract import execution_binding
+
+    event = conn.execute(
+        """SELECT created_at, details_json FROM strategy_events
+           WHERE strategy_id=? AND actor=? AND from_state='paper' AND to_state='paper'
+           ORDER BY id DESC LIMIT 1""", (strategy_id, _ACTOR),
+    ).fetchone()
+    if not event:
+        return None
+    row = conn.execute("SELECT * FROM strategies WHERE id=?", (strategy_id,)).fetchone()
+    if not row or row["stage"] not in _PAPER:
+        return None
+    current, error = execution_binding(dict(row), read_conn=conn)
+    details = result_object(event["details_json"]) or {}
+    validation = result_object(details.get("execution_validation")) or {}
+    if (error or current.get("paper_only") is not True or not current.get("result_id")
+            or validation.get("result_id") != current["result_id"] or validation.get("scope") != "paper_only"
+            or details.get("stage_changed_at") != row["stage_changed_at"]):
+        return None
+    resumed = evidence_timestamp(event["created_at"])
+    admitted = evidence_timestamp(row["stage_changed_at"])
+    start, end = evidence_timestamp(details.get("replay_start")), evidence_timestamp(details.get("replay_end"))
+    comparisons = details.get("comparisons")
+    if (not resumed or not admitted or not start or not end or admitted > resumed
+            or not start < end <= resumed or not isinstance(comparisons, list)):
+        return None
+    samples = [c for c in comparisons if isinstance(c, dict) and c.get("metric") == "trades"]
+    if len(samples) != 1 or samples[0].get("passed") is not True or samples[0].get("unit") != "trades":
+        return None
+    count = samples[0].get("current")
+    if type(count) not in (int, float) or not 0 < count <= 2**53 or int(count) != count:
+        return None
+    gap = expected_trade_gap_days(count, (end - start).total_seconds() / 86400)
+    return (resumed, gap) if gap else None
 
 
 def _run_isolated(inputs: dict, source: str, data_dir: Path) -> dict:
