@@ -5159,6 +5159,12 @@ def _current_battery_score(verdict_payloads: dict, required_tests: set[str]) -> 
     return passed_count, 100.0 * passed_count / len(required_tests)
 
 
+def _paper_gate_floors(config: dict) -> dict:
+    floors = dict(_PAPER_GATE_FLOORS)
+    floors.update({k: v for k, v in (config.get("safety_floors") or {}).items() if k in floors})
+    return floors
+
+
 def _paper_door_checks_at_live(strategy_id: str, row, metrics: dict, config: dict) -> str | None:
     """Enforce at paper->live the checks the paper door may only have recorded.
 
@@ -5168,8 +5174,7 @@ def _paper_door_checks_at_live(strategy_id: str, row, metrics: dict, config: dic
     """
     gate = config.get("gauntlet", {}) or {}
     rob = config.get("robustness_thresholds", {}) or {}
-    floors = dict(_PAPER_GATE_FLOORS)
-    floors.update({k: v for k, v in (config.get("safety_floors") or {}).items() if k in floors})
+    floors = _paper_gate_floors(config)
     try:
         verdict_payloads, _ = _extract_gauntlet_verdict_payloads(strategy_id, row, metrics)
     except Exception as exc:  # noqa: BLE001 — fail closed before capital
@@ -5248,13 +5253,120 @@ def _live_dsr_reason(
     return None
 
 
+def paper_confirmation_issue(metrics: dict | None, config: dict) -> str | None:
+    """Check only the scored confirmation. A clean result cannot authorize admission."""
+    gate = config.get("gauntlet", {})
+    floors = _paper_gate_floors(config)
+    door = paper_door.resolve(config)
+    strict_door = door["mode"] == paper_door.MODE_STRICT
+    if not metrics:
+        return GateRejection(
+            "No usable current confirmation backtest. Verify the workflow and rerun confirmation.",
+            reason_code="no_metrics_error",
+        )
+
+    _, out_of_sample = quick_screen_rule.explicit_slices(metrics)
+    target_metrics = out_of_sample or _unwrap_metrics_dict(metrics)
+
+    # === IMPLAUSIBLE-METRICS REJECT (defense-in-depth; primary catch is quick_screen) ===
+    # A future-bar leak makes both IS and OOS uniformly amazing, slipping past the
+    # IS/OOS-gap overfit detector — reject too-good Sharpe/PF before scoring.
+    reason = _implausible_metrics_reason(metrics, config)
+    if reason:
+        return reason
+
+    # These are the confirmation run's sanity checks. Read missing values as
+    # evidence gaps before scoring the battery or computing a new DSR stamp.
+    def unmeasured(label: str) -> GateRejection:
+        return GateRejection(
+            f"The confirmation backtest has no usable {label}. Verify coverage and re-run confirmation.",
+            reason_code="no_metrics_error",
+        )
+
+    door_min_trades = int(gate.get("min_trades", floors["min_trades"])) if strict_door else int(door["min_trades"])
+    sample_min_trades = max(1, door_min_trades, floors["min_trades"])
+    sample_trades = _resolve_full_sample_trade_count(metrics)
+    record_comparison("trades", "Full sample", sample_trades, "gte", sample_min_trades, "trades")
+    if sample_trades is None:
+        return unmeasured("trade count")
+    if sample_trades < sample_min_trades:
+        return GateRejection(
+            f"Paper gate: {int(sample_trades)} confirmation trades < {sample_min_trades} minimum. "
+            "Check coverage and test a longer window.",
+            reason_code="zero_trade" if sample_trades == 0 else "insufficient_trades",
+        )
+
+    min_return = float(gate.get("min_total_return_pct", 0.0))
+    total_return = _first_observation(target_metrics.get("total_return_pct"), target_metrics.get("total_return"))
+    total_return_pct = _to_percent_points(total_return, always_scale=True) if total_return is not None else None
+    record_comparison("return_pct", "Out-of-sample return", total_return_pct, "gte", min_return, "%")
+    if total_return_pct is None or not math.isfinite(total_return_pct):
+        return unmeasured("out-of-sample return")
+    if total_return_pct < min_return:
+        return GateRejection(
+            f"Gauntlet return too low: {total_return_pct:.2f}% (minimum {min_return:.2f}%)",
+            reason_code="return_reject",
+        )
+
+    max_dd_limit = float(gate.get("max_drawdown_pct", 0.30))
+    drawdown = _first_observation(target_metrics.get("max_drawdown_pct"), target_metrics.get("max_drawdown"))
+    max_dd = _to_ratio(drawdown) if drawdown is not None and 0 <= drawdown <= 100 else None
+    record_comparison("drawdown_pct", "Out-of-sample drawdown", max_dd, "lte", max_dd_limit, "ratio")
+    if max_dd is None:
+        return unmeasured("out-of-sample drawdown")
+    if max_dd > max_dd_limit:
+        return GateRejection(
+            f"Gauntlet drawdown too high: {max_dd*100:.2f}% (maximum {max_dd_limit*100:.2f}%)",
+            reason_code="drawdown_reject",
+        )
+
+    if bool(gate.get("gauntlet_enforce_win_rate", False)):
+        min_win_rate = float(gate.get("min_win_rate", 40.0))
+        wr = _first_observation(target_metrics.get("win_rate"))
+        win_rate_pct = _to_percent_points(wr) if wr is not None and 0 <= wr <= 100 else None
+        record_comparison("win_rate", "Out-of-sample win rate", win_rate_pct, "gte", min_win_rate, "%")
+        if win_rate_pct is None:
+            return unmeasured("out-of-sample win rate")
+        if win_rate_pct < min_win_rate:
+            return GateRejection(
+                f"Gauntlet win rate too low: {win_rate_pct:.1f}% (minimum {min_win_rate:.1f}%)",
+                reason_code="win_rate_reject",
+            )
+
+    min_oos_pf = (
+        float(gate.get("min_oos_profit_factor", DEFAULT_PIPELINE_CONFIG["gauntlet"]["min_oos_profit_factor"]))
+        if strict_door else float(door["min_oos_profit_factor"])
+    )
+    raw_pf = target_metrics.get("profit_factor", target_metrics.get("pf"))
+    oos_pf = None if isinstance(raw_pf, bool) else resolve_profit_factor(target_metrics)
+    record_comparison("oos_profit_factor", "Out-of-sample profit factor", oos_pf, "gte", min_oos_pf)
+    if oos_pf is None:
+        return unmeasured("out-of-sample profit factor")
+    if oos_pf < min_oos_pf:
+        return GateRejection(
+            f"S00552 REJECT: Gauntlet OOS Profit Factor {oos_pf:.2f} below {min_oos_pf:.2f} minimum",
+            reason_code="profit_factor_reject",
+        )
+    if not strict_door:
+        oos_sharpe = _first_observation(target_metrics.get("sharpe"), target_metrics.get("sharpe_ratio"))
+        min_oos_sharpe = float(door["min_oos_sharpe"])
+        record_comparison("oos_sharpe", "Out-of-sample Sharpe", oos_sharpe, "gt", min_oos_sharpe)
+        if oos_sharpe is None:
+            return unmeasured("out-of-sample Sharpe")
+        if oos_sharpe <= min_oos_sharpe:
+            return GateRejection(
+                f"S00552 REJECT: Gauntlet OOS Sharpe {oos_sharpe:.2f} not above {min_oos_sharpe:.2f}",
+                reason_code="sharpe_reject",
+            )
+    return None
+
+
 def _evaluate_gauntlet_gate(strategy_id: str, config: dict, *, dry_run: bool = False) -> tuple[bool, str]:
     """Require a current Gauntlet battery and enforce the configured paper door."""
     gate = config.get("gauntlet", {})
     # Editable absolute floors (defaults from _PAPER_GATE_FLOORS) clamp how far a
     # relaxed preset / custom config can soften this ->paper gate.
-    floors = dict(_PAPER_GATE_FLOORS)
-    floors.update({k: v for k, v in (config.get("safety_floors") or {}).items() if k in floors})
+    floors = _paper_gate_floors(config)
     # 2026-10 gate plan (forven.paper_door): the research door RECORDS the
     # selection-bias checks (walk-forward fold rate, jitter, robustness score,
     # deflated Sharpe, robustness verdicts) instead of blocking on them; the
@@ -5292,105 +5404,8 @@ def _evaluate_gauntlet_gate(strategy_id: str, config: dict, *, dry_run: bool = F
         return False, engine_msg
 
     metrics = _paper_confirmation_metrics(strategy_id, row)
-    if not metrics:
-        return False, GateRejection(
-            "No usable current confirmation backtest. Verify the workflow and rerun confirmation.",
-            reason_code="no_metrics_error",
-        )
-
-    _, out_of_sample = quick_screen_rule.explicit_slices(metrics)
-    target_metrics = out_of_sample or _unwrap_metrics_dict(metrics)
-
-    # === IMPLAUSIBLE-METRICS REJECT (defense-in-depth; primary catch is quick_screen) ===
-    # A future-bar leak makes both IS and OOS uniformly amazing, slipping past the
-    # IS/OOS-gap overfit detector — reject too-good Sharpe/PF before scoring.
-    reason = _implausible_metrics_reason(metrics, config)
-    if reason:
-        return False, reason
-
-    # These are the confirmation run's sanity checks. Read missing values as
-    # evidence gaps before scoring the battery or computing a new DSR stamp.
-    def unmeasured(label: str) -> GateRejection:
-        return GateRejection(
-            f"The confirmation backtest has no usable {label}. Verify coverage and re-run confirmation.",
-            reason_code="no_metrics_error",
-        )
-
-    door_min_trades = int(gate.get("min_trades", floors["min_trades"])) if strict_door else int(door["min_trades"])
-    sample_min_trades = max(1, door_min_trades, floors["min_trades"])
-    sample_trades = _resolve_full_sample_trade_count(metrics)
-    record_comparison("trades", "Full sample", sample_trades, "gte", sample_min_trades, "trades")
-    if sample_trades is None:
-        return False, unmeasured("trade count")
-    if sample_trades < sample_min_trades:
-        return False, GateRejection(
-            f"Paper gate: {int(sample_trades)} confirmation trades < {sample_min_trades} minimum. "
-            "Check coverage and test a longer window.",
-            reason_code="zero_trade" if sample_trades == 0 else "insufficient_trades",
-        )
-
-    min_return = float(gate.get("min_total_return_pct", 0.0))
-    total_return = _first_observation(target_metrics.get("total_return_pct"), target_metrics.get("total_return"))
-    total_return_pct = _to_percent_points(total_return, always_scale=True) if total_return is not None else None
-    record_comparison("return_pct", "Out-of-sample return", total_return_pct, "gte", min_return, "%")
-    if total_return_pct is None or not math.isfinite(total_return_pct):
-        return False, unmeasured("out-of-sample return")
-    if total_return_pct < min_return:
-        return False, GateRejection(
-            f"Gauntlet return too low: {total_return_pct:.2f}% (minimum {min_return:.2f}%)",
-            reason_code="return_reject",
-        )
-
-    max_dd_limit = float(gate.get("max_drawdown_pct", 0.30))
-    drawdown = _first_observation(target_metrics.get("max_drawdown_pct"), target_metrics.get("max_drawdown"))
-    max_dd = _to_ratio(drawdown) if drawdown is not None and 0 <= drawdown <= 100 else None
-    record_comparison("drawdown_pct", "Out-of-sample drawdown", max_dd, "lte", max_dd_limit, "ratio")
-    if max_dd is None:
-        return False, unmeasured("out-of-sample drawdown")
-    if max_dd > max_dd_limit:
-        return False, GateRejection(
-            f"Gauntlet drawdown too high: {max_dd*100:.2f}% (maximum {max_dd_limit*100:.2f}%)",
-            reason_code="drawdown_reject",
-        )
-
-    if bool(gate.get("gauntlet_enforce_win_rate", False)):
-        min_win_rate = float(gate.get("min_win_rate", 40.0))
-        wr = _first_observation(target_metrics.get("win_rate"))
-        win_rate_pct = _to_percent_points(wr) if wr is not None and 0 <= wr <= 100 else None
-        record_comparison("win_rate", "Out-of-sample win rate", win_rate_pct, "gte", min_win_rate, "%")
-        if win_rate_pct is None:
-            return False, unmeasured("out-of-sample win rate")
-        if win_rate_pct < min_win_rate:
-            return False, GateRejection(
-                f"Gauntlet win rate too low: {win_rate_pct:.1f}% (minimum {min_win_rate:.1f}%)",
-                reason_code="win_rate_reject",
-            )
-
-    min_oos_pf = (
-        float(gate.get("min_oos_profit_factor", DEFAULT_PIPELINE_CONFIG["gauntlet"]["min_oos_profit_factor"]))
-        if strict_door else float(door["min_oos_profit_factor"])
-    )
-    raw_pf = target_metrics.get("profit_factor", target_metrics.get("pf"))
-    oos_pf = None if isinstance(raw_pf, bool) else resolve_profit_factor(target_metrics)
-    record_comparison("oos_profit_factor", "Out-of-sample profit factor", oos_pf, "gte", min_oos_pf)
-    if oos_pf is None:
-        return False, unmeasured("out-of-sample profit factor")
-    if oos_pf < min_oos_pf:
-        return False, GateRejection(
-            f"S00552 REJECT: Gauntlet OOS Profit Factor {oos_pf:.2f} below {min_oos_pf:.2f} minimum",
-            reason_code="profit_factor_reject",
-        )
-    if not strict_door:
-        oos_sharpe = _first_observation(target_metrics.get("sharpe"), target_metrics.get("sharpe_ratio"))
-        min_oos_sharpe = float(door["min_oos_sharpe"])
-        record_comparison("oos_sharpe", "Out-of-sample Sharpe", oos_sharpe, "gt", min_oos_sharpe)
-        if oos_sharpe is None:
-            return False, unmeasured("out-of-sample Sharpe")
-        if oos_sharpe <= min_oos_sharpe:
-            return False, GateRejection(
-                f"S00552 REJECT: Gauntlet OOS Sharpe {oos_sharpe:.2f} not above {min_oos_sharpe:.2f}",
-                reason_code="sharpe_reject",
-            )
+    if issue := paper_confirmation_issue(metrics, config):
+        return False, issue
 
     # One authoritative snapshot for scoring, thresholds and artifact readiness.
     # A second fetch could see a rerun complete between checks and mix verdicts.
