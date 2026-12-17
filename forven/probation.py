@@ -492,7 +492,7 @@ def _live_inputs(
     strategy_id: str, since: str | None, *, conn: Any = None, cfg: dict | None = None,
 ) -> tuple[list[dict], str, dict, str]:
     policy = _mod("forven.policy")
-    with (nullcontext(conn) if conn is not None else _db().get_db()) as conn:
+    with _db().kv_read_scope(connection=conn) as conn:
         row = conn.execute("SELECT * FROM strategies WHERE id=?", (strategy_id,)).fetchone()
         if row is None:
             raise ProbationError("Strategy no longer exists")
@@ -507,11 +507,12 @@ def _live_inputs(
         if gate["live_require_breadth"]:
             saved = conn.execute("SELECT value FROM kv WHERE key=?", (f"forven:breadth:{strategy_id}",)).fetchone()
             breadth = saved[0] if saved else None
-    gates = (rules.settings(cfg), gate, breadth)
-    coin = _home_coin(policy, strategy_id, row["symbol"])
-    contract, error = _binding(row)
-    if error:
-        contract = {}
+        coin = _home_coin(policy, strategy_id, row["symbol"])
+        contract, error = _binding(row)
+        if error:
+            contract = {}
+        baseline = _confirmation_reference(strategy_id, contract) if contract.get("result_id") else None
+    gates = (rules.settings(cfg), gate, breadth, tuple(baseline) if baseline else None)
     return trades, coin, contract, _evidence_version(row, contract, coin, trades, gates)
 
 
@@ -828,7 +829,16 @@ def live_record(strategy_id: str, rec: dict | None, cfg: dict | None = None) -> 
             dollars.append(net)
     unresolved = len(trades) - qualified
     total = _finite(math.fsum(live) * 100.0) if live and not unresolved else None
-    backtest, bt_info = backtest_returns(strategy_id, cfg)
+    # A display pin or a longer later run must never change the benchmark
+    # a strategy has to beat to earn more capital. Keep the fallback only
+    # for defensive monitoring if the admitted file is unavailable.
+    backtest, bt_info = backtest_returns(strategy_id, cfg, confirmation=contract)
+    verified_limits = bool(contract.get("result_id")) and len(backtest) >= rules.MIN_BACKTEST_TRADES
+    if not verified_limits:
+        fallback, source = backtest_returns(strategy_id, cfg)
+        if len(fallback) >= rules.MIN_BACKTEST_TRADES:
+            backtest = fallback
+            bt_info = {**bt_info, "protection_only": source}
     cost = _cost_stats(strategy_id, trades)
     mismatched = _mismatched_live(trades)
     sequential = _sequential_state(live, backtest, k, cfg) if live else None
@@ -851,9 +861,7 @@ def live_record(strategy_id: str, rec: dict | None, cfg: dict | None = None) -> 
         "losing_streak_limit": (rules.longest_losing_streak(backtest) + int(k["demote_streak_extra"])) if backtest else None,
         "backtest_trades": len(backtest),
         "backtest_source": bt_info,
-        # No backtest trades to compare with: the drawdown, streak and band
-        # limits cannot fire. Shown on the desk so it is never silent.
-        "limits_unmeasured": len(backtest) < rules.MIN_BACKTEST_TRADES,
+        "limits_unmeasured": not verified_limits,
         "sequential_state": sequential,
         "cost": cost,
         "mismatched_trades": mismatched,
@@ -1715,8 +1723,8 @@ def graduation_check(strategy_id: str, rec: dict, cfg: dict | None = None, recor
     if unmeasured:
         range_ok = False
         range_detail = (
-            "backtest trades are missing, so drawdown, losing-streak and band limits can't be checked — "
-            "re-run its backtest first"
+            "The admitted backtest has too few verified trades to set full-size limits. "
+            "Restore its trade history or review the live execution settings."
         )
     else:
         range_ok = not record["triggers"]
@@ -1909,7 +1917,7 @@ def _verdict(rec: dict, record: dict, cfg: dict, k: dict) -> dict[str, Any]:
     acts on a trigger at the next hourly check when on).
     ``ready``: every graduation check passes and it waits for GO LIVE.
     ``step``: it has earned the next size step and automatic steps are off.
-    ``unmeasured``: no backtest trades to compare with, so its limits are off.
+    ``unmeasured``: the approved reference cannot support an increase.
     """
     triggers = record.get("triggers") or []
     if record.get("error"):
@@ -1924,8 +1932,8 @@ def _verdict(rec: dict, record: dict, cfg: dict, k: dict) -> dict[str, Any]:
         return {"verdict": "unmeasured", "verdict_detail": "Reconcile unresolved live returns before increasing size."}
     if record.get("limits_unmeasured"):
         return {"verdict": "unmeasured", "verdict_detail": (
-            "Its backtest trades are missing, so its drawdown, losing-streak and band limits can't be checked. "
-            "Re-run its backtest on the strategy page to restore them."
+            "Restore the approved backtest trades or review the live execution settings. "
+            "A different backtest can only support loss monitoring."
         )}
     if trades >= int(k["graduate_trades"]):
         try:
