@@ -1075,8 +1075,53 @@ def _format_robustness(value: float | None) -> str | None:
     return f"{scaled:.1f}/100"
 
 
-def _build_failure_snapshot(metrics: dict[str, object]) -> list[str]:
-    total_return_key, total_return_val = _metric_with_key(metrics, "total_return_pct", "total_return")
+def _gauntlet_exit_metrics(
+    conn: sqlite3.Connection, strategy_id: str, review: dict | None,
+) -> tuple[dict[str, object], str | None]:
+    """Use the paper gate's evidence under the archive lock, without changing its verdict."""
+    from forven.gauntlet.models import ROBUSTNESS_STEP_KEYS
+    from forven.policy import confirmation_summary, metrics_trade_count
+
+    if review is not None and review.get("step_key") not in (*ROBUSTNESS_STEP_KEYS, "paper_promotion_gate"):
+        return {}, None  # An earlier step cannot have judged the confirmation.
+
+    try:
+        result = workflow_confirmation(conn, strategy_id)
+        if result is None or (review is not None and result["workflow_id"] != review.get("workflow_id")):
+            return {}, None
+        observed = confirmation_metrics(result)
+        if not observed:
+            return {}, None
+        # The mutable strategy summary can still contain the screen and an
+        # unrelated robustness score. Keep only the measured confirmation.
+        summary = confirmation_summary(observed)
+        _, scored = quick_screen_rule.explicit_slices(observed)
+        if not summary["total_trades"] or metrics_trade_count(scored) == 0:
+            return {}, None  # An empty sample can contain zero placeholders.
+        return {
+            "total_return_pct": summary.get("total_return_pct", summary.get("total_return")),
+            "sharpe": summary.get("sharpe", summary.get("sharpe_ratio")),
+            "max_drawdown_pct": summary.get("max_drawdown_pct", summary.get("max_drawdown")),
+            "win_rate": summary.get("win_rate", summary.get("winRate")),
+            "total_trades": summary["total_trades"],
+            "profit_factor": summary.get("profit_factor", summary.get("pf")),
+        }, result["result_id"]
+    except (sqlite3.Error, TypeError, ValueError, OverflowError):
+        # Diagnostics must never prevent a separately verified gate decision.
+        log.warning("Cannot read confirmation for %s during archival", strategy_id, exc_info=True)
+        return {}, None
+
+
+def _failure_return_points(metrics: dict[str, object], *, confirmed: bool) -> float | None:
+    key, value = _metric_with_key(metrics, "total_return_pct", "total_return")
+    if value is None:
+        return None
+    # Confirmation returns are ratios even when the return exceeds 100%.
+    return value * 100.0 if confirmed else _to_percent_points(value, key)
+
+
+def _build_failure_snapshot(metrics: dict[str, object], *, confirmed: bool = False) -> list[str]:
+    total_return = _failure_return_points(metrics, confirmed=confirmed)
     sharpe_key, sharpe_val = _metric_with_key(metrics, "sharpe_ratio", "sharpe")
     max_dd_key, max_dd_val = _metric_with_key(metrics, "max_drawdown_pct", "max_drawdown")
     win_rate_key, win_rate_val = _metric_with_key(metrics, "win_rate", "winRate")
@@ -1101,9 +1146,8 @@ def _build_failure_snapshot(metrics: dict[str, object]) -> list[str]:
     )
 
     snapshot_parts: list[str] = []
-    total_return_text = _format_percent_metric(total_return_val, total_return_key)
-    if total_return_text is not None:
-        snapshot_parts.append(f"Return {total_return_text}")
+    if total_return is not None:
+        snapshot_parts.append(f"Return {total_return:.2f}%")
     if sharpe_val is not None:
         snapshot_parts.append(f"Sharpe {sharpe_val:.2f}")
     if is_sharpe_val is not None:
@@ -1148,7 +1192,7 @@ def _build_retirement_reason(
         reason_text = "No specific retirement rationale was supplied; default lifecycle retirement was applied"
 
     metrics = _parse_metrics_blob(metrics_raw)
-    snapshot_parts = _build_failure_snapshot(metrics)
+    snapshot_parts = _build_failure_snapshot(metrics, confirmed=current_stage == "gauntlet")
 
     parts = [f"Retired from {current_stage} to {target_stage} by {actor}."]
     parts.append(f"Reason: {reason_text.rstrip('.')}." if reason_text else "Reason: Unspecified.")
@@ -1213,7 +1257,7 @@ def _build_failure_reason(
         reason_text = "No explicit failure trigger was supplied"
 
     metrics = _parse_metrics_blob(metrics_raw)
-    snapshot_parts = _build_failure_snapshot(metrics)
+    snapshot_parts = _build_failure_snapshot(metrics, confirmed=current_stage == "gauntlet")
 
     robustness_key, robustness_val = _metric_with_key(
         metrics,
@@ -1248,7 +1292,8 @@ def _build_failure_reason(
         )
 
     if snapshot_parts:
-        parts.append(f"Metric snapshot: {', '.join(snapshot_parts)}.")
+        label = "Metric snapshot from confirmation — " if current_stage == "gauntlet" else "Metric snapshot: "
+        parts.append(f"{label}{', '.join(snapshot_parts)}.")
 
     final_reason = " ".join(parts).strip()
     if len(final_reason) > 500:
@@ -1256,11 +1301,11 @@ def _build_failure_reason(
     return final_reason
 
 
-def _build_failure_metric_payload(metrics_raw: object) -> dict[str, object]:
+def _build_failure_metric_payload(metrics_raw: object, *, confirmed: bool = False) -> dict[str, object]:
     metrics = _parse_metrics_blob(metrics_raw)
     payload: dict[str, object] = {}
 
-    total_return_key, total_return_val = _metric_with_key(metrics, "total_return_pct", "total_return")
+    total_return = _failure_return_points(metrics, confirmed=confirmed)
     _, sharpe_val = _metric_with_key(metrics, "sharpe_ratio", "sharpe")
     dd_key, dd_val = _metric_with_key(metrics, "max_drawdown_pct", "max_drawdown")
     win_key, win_val = _metric_with_key(metrics, "win_rate", "winRate")
@@ -1284,8 +1329,8 @@ def _build_failure_metric_payload(metrics_raw: object) -> dict[str, object]:
         ("sharpe_ratio", "sharpe"),
     )
 
-    if total_return_val is not None:
-        payload["total_return_pct"] = _to_percent_points(total_return_val, total_return_key)
+    if total_return is not None:
+        payload["total_return_pct"] = total_return
     if sharpe_val is not None:
         payload["sharpe"] = sharpe_val
     if dd_val is not None:
@@ -1312,8 +1357,9 @@ def _queue_failure_post_mortem(
     target_stage: str,
     failure_reason: str,
     metrics_raw: object,
+    confirmation_result_id: str | None = None,
 ) -> tuple[int | None, str | None]:
-    metrics_payload = _build_failure_metric_payload(metrics_raw)
+    metrics_payload = _build_failure_metric_payload(metrics_raw, confirmed=confirmation_result_id is not None)
     description = (
         f"MANDATORY FAILURE POST-MORTEM for Strategy Container {strategy_id}.\n\n"
         f"Lifecycle failure: {current_stage} -> {target_stage}\n"
@@ -1341,6 +1387,8 @@ def _queue_failure_post_mortem(
         "failure_reason": failure_reason,
         "failure_metrics": metrics_payload,
     }
+    if confirmation_result_id:
+        input_data["confirmation_result_id"] = confirmation_result_id
     task_id = assign_task(
         agent_id="quant-researcher",
         task_type="post_mortem",
@@ -2662,6 +2710,12 @@ def _transition_stage_impl(
         now = datetime.now(timezone.utc).isoformat()
         new_owner = STAGE_TO_AGENT.get(normalized_target)
         transition_metrics_raw = row["metrics"]
+        exit_confirmation_id = None
+        if current_stage == "gauntlet" and normalized_target in {"archived", "rejected"}:
+            transition_metrics_raw, exit_confirmation_id = (
+                _gauntlet_exit_metrics(conn, strategy_id, gauntlet_review)
+                if untestable_reason is None else ({}, None)
+            )
         if paper_admission and confirmation is not None and (confirmed := confirmation_metrics(confirmation)):
             # Freeze the admitted performance for subsequent paper readers.
             # Carry only the separate validation and execution-profile metadata.
@@ -2829,12 +2883,15 @@ def _transition_stage_impl(
                     motion="archive_rejected_ghost_protection",
                 )
         elif normalized_target == "archived":
+            # A Gauntlet failure already includes its confirmation snapshot.
+            # A retry exhaustion may have become untestable after that check.
+            omit_snapshot = current_stage == "gauntlet" and (failure_transition or untestable_reason is not None)
             event_reason = _build_retirement_reason(
                 current_stage=current_stage,
                 target_stage=normalized_target,
                 actor=actor,
                 reason=event_reason,
-                metrics_raw=transition_metrics_raw,
+                metrics_raw=None if omit_snapshot else transition_metrics_raw,
             )
         if not event_reason:
             event_reason = f"Stage transition {current_stage} -> {normalized_target}"
@@ -3000,6 +3057,7 @@ def _transition_stage_impl(
                         ),
                         "force": force_transition,
                         "execution_validation": execution_validation,
+                        **({"confirmation_result_id": exit_confirmation_id} if exit_confirmation_id else {}),
                         **deferral,
                     }
                 ),
@@ -3237,6 +3295,7 @@ def _transition_stage_impl(
                 target_stage=normalized_target,
                 failure_reason=event_reason,
                 metrics_raw=transition_metrics_raw,
+                confirmation_result_id=exit_confirmation_id,
             )
             if post_mortem_task_display_id:
                 queue_note = f"Post-mortem task queued: {post_mortem_task_display_id} (quant-researcher)"
