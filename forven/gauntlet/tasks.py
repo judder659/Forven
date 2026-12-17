@@ -758,8 +758,7 @@ def _independent_window_issue(
 ) -> dict[str, Any] | None:
     """Check the completed optimizer, including when the strategy retained its defaults."""
     from forven.research_contract import research_read_cutoff
-    from forven.symbols import normalize_symbol
-    from forven.transition_evidence import is_nonresult_validation_row
+    from forven.transition_evidence import is_nonresult_validation_row, optimizer_market_matches
 
     if issue := _market_hold(row):
         return issue
@@ -771,10 +770,8 @@ def _independent_window_issue(
     if (calendar is None and not config.get("validation_not_before")
             and not (workflow.get("created_at") and workflow.get("id"))):
         return None  # Direct, undated diagnostics without a persisted workflow.
-    market = normalize_symbol(row.get("symbol")).symbol
     if (optimizer.get("strategy_id") != row.get("id") or optimizer.get("result_type") != "optimization"
-            or not market or normalize_symbol(optimizer.get("symbol")).symbol != market
-            or (config.get("symbol") and normalize_symbol(config["symbol"]).symbol != market)
+            or not optimizer_market_matches(row.get("symbol"), optimizer.get("symbol"), config)
             or not optimizer.get("metrics")
             or is_nonresult_validation_row(optimizer.get("metrics"), config)
             or config.get("what_if") or config.get("offline_example")):

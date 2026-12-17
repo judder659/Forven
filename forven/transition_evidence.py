@@ -83,6 +83,20 @@ def is_nonresult_validation_row(metrics_blob: object, config_blob: object) -> bo
     return status in VALIDATION_PENDING_STATUSES or status in _VALIDATION_NONRESULT_STATUSES
 
 
+def optimizer_market_matches(expected: str | None, observed: str | None, config: dict) -> bool:
+    """Match the actual pair in the search report and any explicit request market."""
+    market = normalize_symbol(expected)
+    if not market.ok:
+        return False
+    for raw in (observed, config.get("symbol", observed)):
+        if not isinstance(raw, str):
+            return False
+        checked = normalize_symbol(raw)
+        if not checked.ok or checked.symbol != market.symbol:
+            return False
+    return True
+
+
 def workflow_confirmation(conn: sqlite3.Connection, strategy_id: str) -> sqlite3.Row | None:
     """Read the exact confirmation that can be bound at paper admission.
 

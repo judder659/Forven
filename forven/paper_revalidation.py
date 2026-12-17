@@ -49,6 +49,8 @@ _CODES = {
     "prior_live": ("This paper book followed a live demotion.", "Review the prior live baseline and validate a new paper configuration."),
     "operator_review": ("This strategy needs an operator decision.", "Review Approvals and the strategy's evidence."),
     "strategy_changed": ("The strategy or execution settings changed.", "Review the differences and run Gauntlet again."),
+    "optimizer_market": ("The parameter search cannot be matched to the approved market.",
+                         "Check the original search and confirmation markets before another validation."),
     "implementation": ("The approved strategy could not run as written.",
                        "Review the code and its source identity. Validate any correction through Gauntlet."),
     "missing_history": ("The original confirmation or its history is unavailable.", "Restore the confirmation or rerun Gauntlet."),

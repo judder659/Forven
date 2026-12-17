@@ -384,6 +384,42 @@ def test_abandoned_leases_back_off_and_retry_without_admitting_late_results(monk
         assert queue.discover(c) == 0
 
 
+@pytest.mark.parametrize(("market", "declared", "status", "second", "hold"), [
+    ("BTC", "BTC/USDT", "passed", False, "optimizer_market"),
+    ("ETH", "TRX", "passed", False, "optimizer_market"),
+    ("ETH/USDC", "ETH/USDC", "passed", False, "optimizer_market"),
+    ("ETH", "ETH/USDT", "failed_gate", False, "missing_history"),
+    ("ETH", "ETH/USDT", "passed", True, "missing_history"),
+])
+def test_replay_checks_search_before_cache_lookup_or_legacy_split(
+    tmp_path: Path, market: str, declared: str, status: str, second: bool, hold: str,
+) -> None:
+    from forven import paper_replay
+
+    with get_db() as c:
+        _, inputs = _claim(c)
+        for version in range(1, 3 if second else 2):
+            wid, rid = f"workflow-{version}", f"search-{version}"
+            c.execute(
+                """INSERT INTO gauntlet_workflows(id,strategy_id,definition_version,status,created_at,updated_at)
+                   VALUES (?,'S01',?,'passed','2026-01-01','2026-01-01')""", (wid, version),
+            )
+            c.execute(
+                """INSERT INTO backtest_results(result_id,strategy_id,result_type,symbol,metrics_json,config_json)
+                   VALUES (?,'S01','optimization',?,'{"n_trials":10}',?)""",
+                (rid, market, json.dumps({"symbol": declared})),
+            )
+            c.executemany(
+                """INSERT INTO gauntlet_steps(id,workflow_id,step_key,order_index,status,result_id,updated_at)
+                   VALUES (?,?,?,?,?,?,'2026-01-01')""",
+                [(rid, wid, "validation_optimization", 1, status, rid),
+                 (wid, wid, "confirmation_backtest", 2, "passed", inputs["result_id"])],
+            )
+        with pytest.raises(paper_replay._Hold, match=f"^{hold}$"):
+            paper_replay._project(c, inputs, {}, tmp_path, {})
+        assert hold in queue._CODES
+
+
 @pytest.mark.parametrize(("whole", "begin", "oos", "optimizer_start", "optimizer_end"), [
     (True, "2025-04-02T12", "2025-05-07T12", "2025-05-07T12", "2026-06-30T20"),
     (True, "2025-05-07T12", "2025-05-07T12", "2025-05-07T12", "2026-06-30T20"),

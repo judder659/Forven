@@ -19,6 +19,7 @@ from forven.transition_evidence import (
     VISIBLE_BASELINE_SQL,
     VISIBLE_EVIDENCE_SQL,
     is_nonresult_validation_row,
+    optimizer_market_matches,
     result_object,
 )
 
@@ -280,20 +281,27 @@ def _project(
     strategy.update(stage="gauntlet", status="gauntlet", metrics="{}")
     # A separate scratch workflow must never choose, improve, or apply parameters.
     # Keep the optimizer whose untouched window produced the approved confirmation.
-    optimizer = origin.execute(
-        f"""SELECT br.result_id,br.config_json,br.metrics_json FROM gauntlet_steps confirmation
+    optimizers = origin.execute(
+        f"""SELECT DISTINCT br.result_id,br.symbol,br.config_json,br.metrics_json FROM gauntlet_steps confirmation
             JOIN gauntlet_workflows w ON w.id=confirmation.workflow_id
             JOIN gauntlet_steps opt ON opt.workflow_id=w.id AND opt.step_key='validation_optimization'
             JOIN backtest_results br ON br.strategy_id=w.strategy_id AND br.result_id=opt.result_id
             WHERE w.strategy_id=? AND confirmation.step_key='confirmation_backtest'
               AND confirmation.result_id=? AND confirmation.status='passed'
-              AND br.result_type='optimization' AND {VISIBLE_EVIDENCE_SQL}""", (sid, inputs["result_id"]),
-    ).fetchone()
-    if not optimizer:
+              AND opt.status='passed' AND br.result_type='optimization' AND {VISIBLE_EVIDENCE_SQL}
+            LIMIT 2""", (sid, inputs["result_id"]),
+    ).fetchall()
+    if len(optimizers) != 1:
         raise _Hold("missing_history")
+    optimizer = optimizers[0]
     ocfg = result_object(optimizer["config_json"])
-    if not ocfg or is_nonresult_validation_row(result_object(optimizer["metrics_json"]), ocfg):
+    measured = result_object(optimizer["metrics_json"])
+    if not ocfg or not measured or is_nonresult_validation_row(measured, ocfg):
         raise _Hold("missing_history")
+    # Cached and legacy split confirmations need the same market proof as a
+    # new confirmation, even when these paths skip the normal Gauntlet task.
+    if not optimizer_market_matches(strategy["symbol"], optimizer["symbol"], ocfg):
+        raise _Hold("optimizer_market")
     validation = ocfg.get("validation_window") or {}
     from forven.gauntlet.tasks import _selection_precedes_holdout
 
