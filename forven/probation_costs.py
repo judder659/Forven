@@ -15,6 +15,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from forven.execution_results import UNRESOLVED_COST_FLAGS
+from forven.netted_costs import exposure_evidence
 from forven.transition_evidence import evidence_timestamp, result_object
 
 _KEY = "forven:probation:netted_costs:"
@@ -145,7 +146,11 @@ def attach(conn: sqlite3.Connection, sid: str, trades: list[dict]) -> None:
         rows = _overlap(trade, books[asset], account)
         if not any(row["id"] == trade["id"] for row in rows):
             continue
-        source = _digest([account, rows])
+        # Retain the entire closed row being reviewed, including its original
+        # fees. A peer's contribution is its account and execution history.
+        source = _digest([account, [
+            row if row["id"] == trade["id"] else exposure_evidence(row) for row in rows
+        ]])
         trade["cost_source"] = source
         receipt = saved.get(str(trade["id"]))
         if _valid_receipt(receipt, source):

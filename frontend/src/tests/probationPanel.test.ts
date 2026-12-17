@@ -47,6 +47,7 @@ describe('Probation safety and status', () => {
 		expect(screen.container.textContent).toContain('1 still need');
 		expect(request).toHaveBeenCalledTimes(2);
 		expect(request.mock.calls[1][0]).toBe('/probation/strategies/S1/reconcile-costs');
+		expect(request.mock.calls[1][1].timeoutMs).toBe(120_000);
 		expect(JSON.parse(request.mock.calls[1][1].body)).toEqual({ evidence_version: 'seen' });
 	});
 

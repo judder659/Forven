@@ -75,6 +75,33 @@ def test_net_costs_are_separate_and_bound_to_the_book(netted: tuple[str, list, l
     assert _record(sid)["unresolved_trades"] == 1
 
 
+@pytest.mark.parametrize("change", ["size=2", "direction='short'", "fill_entry_price=99",
+                                    "signal_data=json_set(signal_data,'$.entry_exchange_order_id','20')",
+                                    "signal_data=json_set(signal_data,'$.partial_close',1)"])
+def test_open_peer_marks_preserve_receipt_but_fills_invalidate_it(
+    netted: tuple[str, list, list], change: str,
+) -> None:
+    sid, fills, funding = netted
+    with db.get_db() as conn:
+        conn.execute("""INSERT INTO trades(id,strategy,strategy_id,execution_type,asset,opened_at,status,
+                        direction,size,fill_entry_price,signal_data)
+                        SELECT 'peer','other','other','live',asset,opened_at,'OPEN','long',1,100,?
+                        FROM trades WHERE id='1'""",
+                     (json.dumps({"netting": True, "netting_account": "a", "entry_exchange_order_id": "11"}),))
+    fills.append({**fills[0], "oid": 11, "tid": 211})
+    funding[0]["delta"].update(szi="2", usdc="-0.40")
+    result = costs.review(sid, _record(sid)["evidence_version"])["live"]
+    assert result["live_net_usd"] == pytest.approx(0.72)
+    with db.get_db() as conn:
+        conn.execute("UPDATE trades SET signal_data=json_set(signal_data,'$.trailing_stop',95) WHERE id='peer'")
+    assert _record(sid)["evidence_version"] == result["evidence_version"]
+    assert _record(sid)["cost_reviews_verified"] == 1
+    with db.get_db() as conn:
+        conn.execute(f"UPDATE trades SET {change} WHERE id='peer'")
+    assert _record(sid)["unresolved_trades"] == 1
+    assert _record(sid)["cost_reviews_verified"] == 0
+
+
 @pytest.mark.parametrize("fault", ["receipt", "wallet", "fill", "unreconciled"])
 def test_stale_costs_cannot_clear_an_increase(
     netted: tuple[str, list, list], monkeypatch: pytest.MonkeyPatch, fault: str,
