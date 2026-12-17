@@ -409,6 +409,79 @@ def test_second_demotion_archives(env):
     assert probation.get_record("S1")["demotion_count"] == 2
 
 
+@pytest.mark.parametrize("change", ["release", "other_stay", "new_revision", "disabled", "approval", "stale_settings"])
+def test_second_demotion_waits_for_hold_and_only_archives_that_paper_stay(
+    admission_env: dict, monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    from forven import brain
+
+    _strategy(stage="live_graduated")
+    probation._save("S1", state=rules.STATE_ACTIVE, size_pct=25.0, entered_at=NOW.isoformat(),
+                    entered_by="api", demotion_count=1)
+    notices = []
+    monkeypatch.setattr(probation, "_notify", lambda *args, **kw: notices.append(kw["kind"]))
+    _trade("S1", tid="pending", status="OPEN")
+    result = probation.demote("S1", actor="api", reason="second")
+    rec = result["record"]
+    assert result["stage"] == "paper" and rec["demotion_count"] == 2
+    assert rec["history"][-1]["event"] == "demoted"
+    assert notices == ["demoting", "demoted"]
+    assert "demotion_pending" in {item["key"] for item in probation.entry_check("S1")["failing"]}
+    probation.check_live_records()
+    assert notices == ["demoting", "demoted"]
+    with get_db() as conn:
+        conn.execute("UPDATE trades SET status='CLOSED' WHERE id='pending'")
+        if change == "other_stay":
+            conn.execute("UPDATE strategies SET stage_changed_at='2020-02-01' WHERE id='S1'")
+        if change == "approval":
+            conn.execute(
+                """INSERT INTO approvals(approval_type, target_type, target_id, requested_status, status, actor,
+                       created_at, updated_at) VALUES ('strategy_promotion_approval','strategy','S1','live_graduated',
+                       'pending_approval','system',datetime('now'),datetime('now'))""",
+            )
+    cfg = probation.config()
+    if change == "disabled":
+        cfg["probation"]["archive_after_demotions"] = 0
+    if change == "stale_settings":
+        from forven.db import kv_set
+
+        kv_set("forven:pipeline_thresholds", {**cfg, "probation": {**cfg["probation"], "archive_after_demotions": 3}})
+    if change == "new_revision":
+        probation._save("S1", history_event={"event": "ended_outside_probation"})
+        stale = brain.transition_stage(
+            "S1", "archived", actor="probation", reason="prior review", force=True,
+            evidence={"demotion_revision": rec["updated_at"]},
+        )
+        assert stale["reason_code"] == "stale_validation"
+    probation.check_live_records(cfg)
+    probation.check_live_records(cfg)
+    rec = probation.get_record("S1")
+    assert rec["demotion_count"] == 2
+    archived = change == "release"
+    assert notices.count("archived") == int(archived)
+    assert sum(e["event"] == "archived" for e in rec["history"]) == int(archived)
+    with get_db() as conn:
+        row = conn.execute("SELECT stage, status_reason FROM strategies WHERE id='S1'").fetchone()
+        assert row["stage"] == ("archived" if archived else "paper")
+        if archived:
+            assert row["status_reason"] == "probation_demoted:2"
+
+
+@pytest.mark.parametrize("strike", [True, False])
+def test_repeated_demotion_cannot_reclassify_an_exit_in_progress(env: dict, strike: bool) -> None:
+    _in_probation(env)
+    _trade("S1", execution_type="live", tid="pending", status="OPEN")
+    probation.demote("S1", actor="api", reason="original", strike=strike)
+    probation.demote("S1", actor="api", reason="repeated", strike=not strike)
+    with get_db() as conn:
+        conn.execute("UPDATE trades SET status='CLOSED' WHERE id='pending'")
+    probation.check_live_records()
+    rec = probation.get_record("S1")
+    assert rec["demotion_count"] == int(strike)
+    assert bool(rec["last_demoted_at"]) is strike
+    assert [h["reason"] for h in rec["history"] if h["event"] == "demotion_started"] == ["original"]
+
+
 def test_pause_stops_new_entries(env):
     _in_probation(env)
     probation.pause("S1", True, actor="api")
@@ -1469,7 +1542,9 @@ def test_graduation_cannot_overwrite_committed_pause(ready_to_graduate, monkeypa
     assert all(event["event"] != "graduated" for event in rec["history"])
 
 
-@pytest.mark.parametrize("change", ["unchanged", "loss", "incomplete", "validation", "missing_context", "last_slot"])
+@pytest.mark.parametrize("change", [
+    "unchanged", "loss", "incomplete", "validation", "missing_context", "last_slot", "new_demotion",
+])
 def test_admission_rechecks_paper_evidence_at_commit(admission_env, monkeypatch, change):
     """Exercise the real writer after a correction to the already checked sample."""
     from forven import brain
@@ -1504,6 +1579,8 @@ def test_admission_rechecks_paper_evidence_at_commit(admission_env, monkeypatch,
         elif change == "validation":
             conn.execute("UPDATE trades SET signal_data=json_set(signal_data, '$.validation_result_id', 'old') "
                          "WHERE id='paper-0'")
+        elif change == "new_demotion":
+            probation._save("S1", conn=conn, state=rules.STATE_DEMOTED, demotion_count=1, last_demoted_at=probation._iso())
 
     if change == "missing_context":
         context = None
@@ -1523,7 +1600,10 @@ def test_admission_rechecks_paper_evidence_at_commit(admission_env, monkeypatch,
     else:
         assert stage == "paper" and starts == 0, result
         assert result.get("blocked_reason")
-        assert probation.get_record("S1") is None
+        if change == "new_demotion":
+            assert probation.get_record("S1")["state"] == rules.STATE_DEMOTED
+        else:
+            assert probation.get_record("S1") is None
 
 
 def _assert_increases_blocked():

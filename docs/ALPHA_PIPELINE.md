@@ -56,6 +56,16 @@ For shared positions, **Probation → Check netted costs** compares recorded ord
 - Check open positions, existing approvals, data, strategy identity and evidence freshness before reviewing an incumbent. The scheduled paper process preserves open exits. A missing feed, an unavailable test and a measured loss require different responses.
 - Standard paper retirement checks include a negative average over at least ten closes with a t-statistic below −1, a 15% forward drawdown, a failed sequential comparison, a failed held-back test and evidence that costs consume the edge. Read the effective settings. For idleness the default wait is the longer of 60 days or three typical trading gaps. It is recorded as `untestable:paper_idle`, so a slow strategy does not teach the discovery process that it lost money.
 - The probation monitor checks drawdown, losing streaks, return distribution, costs, execution mismatches and sequential performance. With automatic demotion enabled a graduated strategy can return to reduced size. A probation demotion blocks new entries and allows exits to finish before a return to paper. The standard re-entry cooldown is 30 days. A second qualifying demotion to paper triggers archival by default. Review the history and reason before reconsidering any archive.
+- A live reservation or a fill awaiting reconciliation can hold a demotion even when the open trade count is zero. Keep exit management running. Repeating the demotion request preserves the original reason. A low-liquidity exit marked as nonperformance carries no strike or new cooldown.
+- A second qualifying demotion can leave **Archive pending** if the paper account has an open position or an approval is outstanding. The monitor retries only for that same stay in paper and checks the current retirement limit again. New probation entry waits while that decision is pending. The history records an archive only after the stage change succeeds.
+
+### Following one idea
+
+Suppose an agent predicts that buying a Bitcoin pullback works better when trading volume rises. It records the rule and tests whether waiting for volume adds enough to cover costs. If comparable trades without the volume filter do just as well, that is valuable information for the next research assignment. It does not justify claiming the filter adds an advantage.
+
+If the rule survives selection, confirmation and the required checks, it begins simulated trading. At two trades per month, the default slow-strategy path needs two matching closes and at least 21 days. A profitable month earns a review alongside the other evidence. No order follows from the trade count alone.
+
+Imagine its normal target were $400. Quarter, half and full size would target $100, $200 and $400 for future entries. Those are illustrative targets. Exchange minimums, risk limits, the current slot plan and reconciliation affect actual orders. On the way back down, a loss of confidence can reduce future size. An outstanding live trade keeps its exit manager. A retired strategy keeps its history and the reason it stopped, so a future researcher can see whether the idea failed or simply lacked a fair test.
 
 ### Reviewing an older paper book
 
