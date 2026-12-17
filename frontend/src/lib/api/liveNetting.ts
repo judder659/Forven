@@ -78,7 +78,12 @@ export interface NettingStatus {
 		scanned_at: string;
 		stale: boolean;
 		cohort_size: number;
-		strategies: { strategy_id: string; engine_changed: boolean; has_position: boolean }[];
+		strategies: {
+			strategy_id: string;
+			engine_changed: boolean;
+			protective_stop_missing?: boolean;
+			has_position: boolean;
+		}[];
 	} | null;
 	settings: {
 		live_netting_enabled: boolean;

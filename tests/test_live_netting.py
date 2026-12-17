@@ -1530,6 +1530,13 @@ def test_entry_hold_report_is_historical_and_handles_missing_balance(ex: FakeExc
     }
     kv_set("scanner_state", state)
     assert netting.status()["entry_holds"]["stale"] is True
+    from forven.strategies.sizing import LIVE_PROTECTIVE_STOP_HOLD
+
+    state["diagnostics"]["S1"]["blocked_reason"] = LIVE_PROTECTIVE_STOP_HOLD
+    kv_set("scanner_state", state)
+    assert netting.status()["entry_holds"]["strategies"] == [
+        {"strategy_id": "S1", "has_position": False, "engine_changed": False, "protective_stop_missing": True},
+    ]
     for change in (
         {"requested_execution": False}, {"last_scan": netting._iso()}, {"diagnostics": []},
         {"diagnostics": {"S1": {"strategy_id": "other", "execution_decision": "manage_existing_only"}}},

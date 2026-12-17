@@ -3163,6 +3163,8 @@ def _extract_reason_code(reason_text: str) -> str:
         return "breadth_home_only"
     if text.startswith("multi-coin live review pending"):
         return "multi_coin_live_review"
+    if text.removeprefix("gate failure: ").startswith("the validated settings provide no protective stop price"):
+        return "protective_stop_missing"
     # Error / no-evidence outcomes must NOT share the generic ``gate_reject``
     # bucket with genuine performance rejections. "No metrics available" means
     # the backtest never ran (db-lock / timeout / process-restart / blocked
@@ -3451,6 +3453,7 @@ _EVIDENCE_ABSENCE_REASON_CODES = RETRYABLE_BLOCK_REASON_CODES | {
     "breadth_home_only", "multi_coin_live_review", "zero_trade", "insufficient_trades",
     "insufficient_evidence", "invalid_evidence", "invalid_strategy_code", "data_quality_hold",
     "dead_market", "execution_market_conflict", "no_signal", "not_found", "funding_incomplete",
+    "protective_stop_missing",
     "operator_approval_required", "operator_promotion_approval_required", "holdout_review",
     "prior_research_overlap", "prior_research_unverified", "unsupported_market",
     "workflow_owns_transition", "approval_required", "duplicate_trading_strategy", "timeout_reject",
@@ -5869,6 +5872,11 @@ def _evaluate_paper_gate(strategy_id: str, config: dict, *, dry_run: bool = Fals
     record = paper_forward_record(strategy_id, stage_since)
     if record.error:
         return False, GateRejection(record.error, reason_code="insufficient_paper_evidence")
+    if record.contract:
+        from forven.strategies.sizing import LIVE_PROTECTIVE_STOP_HOLD, has_live_protective_stop
+
+        if not has_live_protective_stop(record.contract):
+            return False, GateRejection(LIVE_PROTECTIVE_STOP_HOLD, reason_code="protective_stop_missing")
     pnls = record.matched
     live = record.gate_metrics()
     total_trades = int(live.get("total_trades", 0))

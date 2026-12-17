@@ -276,7 +276,7 @@ def execution_check(strategy_id: str) -> dict[str, Any]:
         accepted = _accepted_evidence(conn, row)
         runtime = str(row.get("runtime_type") or row.get("type") or "")
         live = stage in LIVE_STAGES
-        _, error = contract_module.execution_binding(row, read_conn=conn)
+        binding, error = contract_module.execution_binding(row, read_conn=conn)
         candidates = []
         if live and error is not None:
             candidates, base["candidate_block"] = _review_candidates(conn, row, accepted)
@@ -289,11 +289,19 @@ def execution_check(strategy_id: str) -> dict[str, Any]:
         restorable = target is not None and not base["restore_block"]
         if restorable:
             base["restore_review_id"] = live_revalidation.review_context(conn, row, accepted)
+    # A valid binding can still lack an entry stop. Accepting the identical
+    # evidence again would change nothing and must not be offered as a fix.
+    kind = _kind(error, verified, runtime)
+    if live and error is None and binding:
+        from forven.strategies.sizing import LIVE_PROTECTIVE_STOP_HOLD, has_live_protective_stop
+
+        if not has_live_protective_stop(binding):
+            kind, error = "protective_stop_missing", LIVE_PROTECTIVE_STOP_HOLD
     return {
         **base,
         "executing": True,
         "executable": error is None,
-        "kind": _kind(error, verified, runtime),
+        "kind": kind,
         "reason": error,
         "accepted": {
             "verified": verified,

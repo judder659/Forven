@@ -2020,6 +2020,8 @@ def slot_admission(strategy_id: str, equity: float | None) -> tuple[bool, str]:
 
 def _entry_holds(plan: dict | None, rows: list[dict]) -> dict | None:
     """Existing-position-only decisions from one execution scan, never order authority."""
+    from forven.strategies.sizing import LIVE_PROTECTIVE_STOP_HOLD
+
     if plan:
         members = set(plan.get("weights") or {})
     else:
@@ -2044,8 +2046,12 @@ def _entry_holds(plan: dict | None, rows: list[dict]) -> dict | None:
         if (not isinstance(item, dict) or item.get("strategy_id") != sid
                 or item.get("execution_decision") != "manage_existing_only"):
             continue
-        engine = str(item.get("blocked_reason") or "").endswith("engine changed; revalidation required")
-        held.append({"strategy_id": sid, "engine_changed": engine, "has_position": sid in open_ids})
+        reason = str(item.get("blocked_reason") or "")
+        engine = reason.endswith("engine changed; revalidation required")
+        hold = {"strategy_id": sid, "engine_changed": engine, "has_position": sid in open_ids}
+        if reason == LIVE_PROTECTIVE_STOP_HOLD:
+            hold["protective_stop_missing"] = True
+        held.append(hold)
     if not held:
         return None
     return {

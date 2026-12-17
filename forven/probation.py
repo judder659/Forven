@@ -1141,8 +1141,14 @@ def _admission_sources(conn: Any, strategy_id: str, contract: dict) -> str:
 
 
 def _capital_data_checks(strategy_id: str, contract: dict) -> list[dict[str, Any]]:
-    """Check the actual admitted costs and current venue evidence without fetching anything."""
+    """Check the admitted protection, costs and venue evidence without fetching anything."""
     checks: list[dict[str, Any]] = []
+    sizing = _mod("forven.strategies.sizing")
+    if contract and not sizing.has_live_protective_stop(contract):
+        checks.append(_check(
+            "protective_stop", "Live protective stop", None, sizing.LIVE_PROTECTIVE_STOP_HOLD,
+            code="protective_stop_missing",
+        ))
     if contract.get("include_funding") is True:
         baseline = _confirmation_reference(strategy_id, contract)
         metrics = _json(baseline["metrics_json"], {}) if baseline is not None else {}

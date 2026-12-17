@@ -61,18 +61,23 @@ it.each(['desk', 'risk'])('shows the dated hold list separately from free capaci
 			strategies: [
 				{ strategy_id: 'S01234', engine_changed: true, has_position: true },
 				{ strategy_id: 'S01235', engine_changed: false, has_position: false },
+				{ strategy_id: 'S01236', engine_changed: false, has_position: false, protective_stop_missing: true },
 			],
 		},
 	});
 	const panel = surface === 'desk' ? render(DeskSlots) : render(LiveNettingPanel);
 	const holds = await panel.findByTestId('live-entry-holds');
-	expect(holds.textContent).toContain('2 of 70 strategies restricted');
-	expect(holds.textContent).toContain('1 needs revalidation');
+	expect(holds.textContent).toContain('The last scan blocked new entries for 3 of 70 strategies');
+	expect(holds.textContent).toContain('1 needed revalidation');
+	expect(holds.textContent).toContain('after the next execution scan finishes');
+	expect(holds.textContent).toContain('1 strategy needs a validated protective stop price');
 	expect(holds.textContent).toContain('over 20 minutes old');
 	expect(holds.textContent).toContain('2026-12-17 18:27 UTC');
 	holds.querySelector('summary')?.click();
 	expect(holds.querySelector('li')?.textContent).toContain('Open position');
 	expect(holds.querySelector('a')?.getAttribute('href')).toBe('/lab/strategy/S01234#probation');
-	expect(holds.querySelectorAll('a')).toHaveLength(2);
+	expect(holds.querySelectorAll('a')).toHaveLength(3);
+	expect(holds.querySelectorAll('li')[2].textContent).toContain('Missing protective stop price');
+	expect(holds.querySelectorAll('li')[1].textContent).toContain('Review entry restriction');
 	expect(request).toHaveBeenCalledExactlyOnceWith('/api/live/netting');
 });

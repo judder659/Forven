@@ -16,6 +16,7 @@ export type ExecutionCheckKind =
 	| 'unverified'
 	| 'params_changed'
 	| 'engine_changed'
+	| 'protective_stop_missing'
 	| 'source_changed'
 	/** The strategy code is not loaded yet (e.g. just after a restart). */
 	| 'source_unavailable'

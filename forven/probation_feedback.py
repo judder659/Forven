@@ -10,6 +10,8 @@ PROBATION_ACTIONS = {
 # Probation entry checks (forven.probation.entry_check) -> how the pipeline
 # view reads a failing one: an evidence wait, a capacity conflict or merit.
 _PROBATION_CHECKS = {
+    "protective_stop": ("evidence", "protective_stop_missing",
+                        ("review_strategy", "Validate a fixed, trailing or ATR stop before live trading")),
     "funding": ("evidence", "funding_incomplete", ("fix_data", "Verify funding on the admitted confirmation")),
     "paper_window": ("evidence", "invalid_paper_window", ("review_strategy", "Verify when paper trading started")),
     "probation_size": ("evidence", "invalid_probation_size", ("review_settings", "Review both reduced sizes in probation settings")),
