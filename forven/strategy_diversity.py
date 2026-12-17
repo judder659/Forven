@@ -12,6 +12,7 @@ from typing import Any, Iterable
 from forven import probation, probation_rules
 from forven.db import get_db, kv_get, kv_read_scope
 from forven.strategies.execution_contract import parameter_identity
+from forven.strategy_creation import RECORDED_QUESTIONS_SQL
 from forven.transition_evidence import evidence_timestamp, result_object
 
 
@@ -178,16 +179,10 @@ def _cohort(
     """Recent registrations plus active and recently exited stays, including retirees."""
     # Registration records the task display ID, including second and later
     # variants that agent_tasks.strategy_id (the first registration) misses.
-    assignments = """
+    assignments = f"""
         JOIN (
-            SELECT display_id, json_extract(input_data, '$.discovery.mechanism_id') AS mechanism
-            FROM agent_tasks
-            WHERE type='generate_strategies' AND display_id IN (SELECT origin_task_id FROM candidates)
-              AND CASE WHEN json_valid(input_data) THEN
-                json_extract(input_data, '$.origin_mode') = 'autonomous_creation'
-                AND COALESCE(json_extract(input_data, '$.outside_idea'), 0) = 0
-                AND json_type(input_data, '$.discovery.mechanism_id') = 'text'
-            END
+            SELECT display_id, mechanism FROM ({RECORDED_QUESTIONS_SQL})
+            WHERE display_id IN (SELECT origin_task_id FROM candidates)
             GROUP BY display_id HAVING COUNT(*) = 1
         ) assignments ON assignments.display_id = s.origin_task_id
     """ if by_mechanism else ""

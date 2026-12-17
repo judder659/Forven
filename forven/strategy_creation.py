@@ -732,20 +732,50 @@ def discovery_provenance(task_display_id: str | None) -> dict[str, Any] | None:
     return study if study["trials"] or previews else None
 
 
+# Feedback and rotation must agree on which question the developer tested.
+# The declaration survives edits to the task payload. A damaged declaration
+# cannot make that mutable payload authoritative again. Undeclared tasks
+# include newly queued work and older internal tasks without an agent ID.
+RECORDED_QUESTIONS_SQL = f"""
+    SELECT t.id, t.display_id, t.created_at,
+           CASE WHEN p.key IS NOT NULL THEN json_extract(p.value, '$.study.target')
+                ELSE json_extract(t.input_data, '$.target_symbol') END AS target,
+           CASE WHEN p.key IS NOT NULL THEN json_extract(p.value, '$.study.mechanism_id')
+                ELSE json_extract(t.input_data, '$.discovery.mechanism_id') END AS mechanism,
+           CASE WHEN p.key IS NOT NULL THEN json_extract(p.value, '$.study.end_exclusive')
+                ELSE json_extract(t.input_data, '$.discovery.end_exclusive') END AS cutoff
+    FROM agent_tasks t LEFT JOIN kv p ON p.key='forven:creation_plan:' || t.id
+    WHERE t.type='{CREATION_TASK_TYPE}' AND t.source='system'
+      AND CASE WHEN p.key IS NOT NULL THEN
+        CASE WHEN json_valid(p.value) THEN
+          t.agent_id='{CREATION_AGENT_ID}'
+          AND json_type(p.value, '$.study.task_id')='integer'
+          AND json_extract(p.value, '$.study.task_id')=t.id
+          AND json_type(p.value, '$.hypothesis_id')='text' AND trim(json_extract(p.value, '$.hypothesis_id'))<>''
+          AND json_type(p.value, '$.study.version')='integer' AND json_extract(p.value, '$.study.version')>0
+          AND json_type(p.value, '$.study.mechanism_id')='text'
+          AND json_type(p.value, '$.study.target')='text' AND trim(json_extract(p.value, '$.study.target'))<>''
+          AND json_type(p.value, '$.study.trials')='integer'
+          AND ((json_extract(p.value, '$.study.trials')=0 AND json_type(p.value, '$.study.end_exclusive')='null')
+            OR (json_extract(p.value, '$.study.trials')>0 AND json_type(p.value, '$.study.end_exclusive')='text'
+                AND datetime(json_extract(p.value, '$.study.end_exclusive')) IS NOT NULL))
+        END
+      WHEN json_valid(t.input_data) THEN
+        (t.agent_id IS NULL OR t.agent_id='{CREATION_AGENT_ID}')
+        AND json_extract(t.input_data, '$.origin_mode')='{AUTONOMOUS_ORIGIN}'
+        AND COALESCE(json_extract(t.input_data, '$.outside_idea'),0)=0
+        AND json_type(t.input_data, '$.discovery.mechanism_id')='text'
+      END
+"""
+
+
 def _previous_questions() -> list[tuple[str, str, str]]:
     """Count work already assigned, including tasks still being written."""
     with get_db() as conn:
         rows = conn.execute(
-            """SELECT json_extract(input_data, '$.target_symbol'),
-                      json_extract(input_data, '$.discovery.mechanism_id'),
-                      json_extract(input_data, '$.discovery.end_exclusive')
-               FROM agent_tasks WHERE type=? AND datetime(created_at)>=datetime('now','-90 days')
-                AND CASE WHEN json_valid(input_data) THEN
-                    json_extract(input_data, '$.origin_mode')=?
-                    AND COALESCE(json_extract(input_data, '$.outside_idea'),0)=0
-                    AND json_type(input_data, '$.discovery.mechanism_id')='text' END
-               ORDER BY id DESC LIMIT 5000""",
-            (CREATION_TASK_TYPE, AUTONOMOUS_ORIGIN),
+            f"""SELECT target, mechanism, cutoff FROM ({RECORDED_QUESTIONS_SQL})
+                WHERE datetime(created_at)>=datetime('now','-90 days')
+                ORDER BY id DESC LIMIT 5000""",
         ).fetchall()
     return [(str(symbol or ""), key, str(end or "")) for symbol, key, end in rows]
 
