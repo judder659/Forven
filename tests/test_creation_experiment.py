@@ -439,8 +439,38 @@ def test_assignment_survives_ordinary_previews_and_a_losing_registration(
         assert not conn.execute("SELECT 1 FROM backtest_results").fetchone()
 
 
+def test_original_rule_keeps_its_market_interval_and_proposed_filter(
+    local_client: BacktestingClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import HTTPException
+
+    monkeypatch.setattr("forven.gauntlet.store.create_or_get_workflow", lambda **kw: {"id": 11})
+    result = json.loads(_tool_run_backtest(deepcopy(PROBE)))
+    assert "normal" in result["markets"][TARGET]
+    # A later sensitivity check uses the proposed rule as its own control.
+    # The first proposal must still be eligible.
+    sensitivity = deepcopy(PROBE)
+    sensitivity["params"]["spec"]["entry_long"]["conditions"].append(
+        {"left": "close", "op": ">", "right": 50},
+    )
+    assert "normal" in json.loads(_tool_run_backtest(sensitivity))["markets"][TARGET]
+    declared = strategy_creation.discovery_plan("T307").hypothesis_id
+    control, _ = without_entry_filter(SPEC)
+    create = {"name": "Volume", "type": "rule_engine", "symbol": TARGET, "hypothesis_id": declared}
+    with pytest.raises(HTTPException, match="timeframe"):
+        local_client.create_strategy(**create, timeframe="1h", params={"spec": SPEC})
+    with pytest.raises(HTTPException, match="control"):
+        local_client.create_strategy(**create, timeframe="4h", params={"spec": control})
+    assert not strategy_creation.discovery_plan("T307").strategy_id
+    candidate = local_client.create_strategy(**create, timeframe="4h", params={"spec": SPEC})
+    assert candidate["strategy_id"] == strategy_creation.discovery_plan("T307").strategy_id
+    with get_db() as conn:
+        assert [tuple(r) for r in conn.execute("SELECT symbol, timeframe FROM strategies")] == [(TARGET, "4h")]
+
+
+@pytest.mark.parametrize(("asset", "error"), [("ETH", "comparison only"), ("BTC", "timeframe")])
 def test_sandbox_registration_checks_real_metadata_before_mint(
-    internal: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    internal: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, asset: str, error: str,
 ) -> None:
     from forven.agents import tools_backtesting as tools
     from forven.strategies import imported, intake
@@ -453,8 +483,10 @@ def test_sandbox_registration_checks_real_metadata_before_mint(
     monkeypatch.setattr("forven.strategies.registry.assert_custom_module_safe", lambda *a: None)
     monkeypatch.setattr(intake, "_resolve_targeted_custom_module",
                         lambda file_path, **kw: ("blocked", str(file_path), "blocked.py"))
+    monkeypatch.setattr(intake, "_unusable_market", lambda *a: None)
     monkeypatch.setattr("forven.sandbox.strategy_worker.validate_custom_module_isolated", lambda *a, **kw: {
-        "ok": True, "type_name": "blocked", "asset": "ETH", "certified": True,
+        "ok": True, "type_name": "blocked", "asset": asset, "certified": True,
+        "canonical_params": {"_timeframe": "1h"},
     })
     # The intake check must use the isolated worker's market, even if the caller
     # claimed a different one. Refused drafts cannot later slip through auto-intake.
@@ -462,7 +494,7 @@ def test_sandbox_registration_checks_real_metadata_before_mint(
         "type_name": "blocked", "code": 'TYPE_NAME = "blocked"\n', "asset": TARGET,
         "hypothesis_id": strategy_creation.discovery_plan("T307").hypothesis_id,
     })
-    assert "comparison only" in result
+    assert error in result
     assert not (tmp_path / "strategies" / "custom" / "blocked.py").exists()
     assert not list(tmp_path.glob("dropzone_*.py"))
     with get_db() as conn:

@@ -863,7 +863,12 @@ def register_imported_strategy_file(
                 # The container insert holds the writer lock. Concurrent calls
                 # must not both register a variant for the same declaration.
                 with kv_read_scope(connection=conn):
-                    if error := declared_registration_error(_origin_task_id, _hypothesis_id):
+                    candidate = conn.execute(
+                        "SELECT symbol, timeframe, type, params FROM strategies WHERE id=?", (strategy_id,),
+                    ).fetchone()
+                    if candidate is None:
+                        raise PairedMarketError("Cannot verify the strategy created for this assignment.")
+                    if error := declared_registration_error(_origin_task_id, _hypothesis_id, candidate=candidate):
                         raise PairedMarketError(error)
             # Persist both directions of task provenance in the same commit.
             # A crash or tool-reporting error after intake must not leave a real

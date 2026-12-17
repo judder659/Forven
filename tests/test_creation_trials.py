@@ -101,6 +101,90 @@ def test_concurrent_declarations_have_one_winner_and_no_orphan_idea(forven_db: o
         assert [row[0] for row in conn.execute("SELECT id FROM hypotheses WHERE id != 'HYP-LEGACY'")] == ids
 
 
+@pytest.mark.parametrize("change", ["mechanism", "disproof", "target_timeframes", "design"])
+def test_another_writer_cannot_change_the_question_after_preview(forven_db: object, change: str) -> None:
+    from forven.hypotheses import update_hypothesis
+    from tests.test_strategy_creation import _idea_params
+
+    _task()
+    fields = _idea_params(target_assets=["ETH/USDT"])
+    idea = creation.declare_discovery_idea("T801", {**fields, "source_type": "test"})
+    with _running():
+        assert creation.record_preview(kind="entry_filter", request={"spec": {}}, trials=2)
+    # An operator note leaves the original research question intact.
+    update_hypothesis(idea["id"], operator_notes="Needs review.")
+    assert creation.declared_registration_error("T801", idea["id"]) is None
+    if change == "design":
+        with get_db() as conn:
+            conn.execute("UPDATE agent_tasks SET input_data=json_set(input_data,'$.discovery.design','delay')")
+    else:
+        update_hypothesis(idea["id"], **{change: ["15m"] if change == "target_timeframes" else "After the fact"})
+    with pytest.raises(ValueError, match="changed"):
+        creation.require_declared_idea("T801")
+    assert "changed" in creation.declared_registration_error("T801", idea["id"])
+    # Catch a concurrent update during the simulated comparison, before
+    # returning its measurements or adding a trial under a different idea.
+    with _running():
+        assert not creation.record_preview(kind="entry_filter", request={"spec": {"changed": True}}, trials=2)
+        with pytest.raises(ValueError, match="changed"):
+            creation.record_backtest_preview(
+                kind="run_backtest", request={"timeframe": "4h", "end_date": "2023-12-01"},
+                result={"end_date": "2023-12-01", "metrics": {"total_trades": 5}},
+            )
+    assert sum(_ledgers()[0].values()) == 2
+
+
+def test_only_the_fixed_study_requires_its_assigned_interval(forven_db: object) -> None:
+    from tests.test_strategy_creation import _idea_params
+
+    _task()
+    _task("T802", kind="challenge")
+    fields = _idea_params(target_assets=["ETH/USDT"], target_timeframes=["15m", "1h"], source_type="test")
+    idea = creation.declare_discovery_idea("T801", fields)
+    assert creation.require_declared_idea("T801").timeframes == ("15m", "1h")
+    assert creation.declared_registration_error("T801", idea["id"]) is None
+    with pytest.raises(ValueError, match="4h"):
+        creation.declare_discovery_idea("T802", fields)
+    creation.declare_discovery_idea("T802", {**fields, "target_timeframes": ["1h", "4h"]})
+    assert creation.require_declared_idea("T802").timeframes == ("4h",)
+    with get_db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM hypotheses WHERE id != 'HYP-LEGACY'").fetchone()[0] == 2
+
+
+def test_earlier_id_only_declarations_keep_their_original_checks(forven_db: object) -> None:
+    from forven.db import kv_set
+    from tests.test_strategy_creation import _idea_params
+
+    _task()
+    with get_db() as conn:
+        conn.execute("UPDATE agent_tasks SET input_data=json_set(input_data,'$.discovery.design','delay')")
+    idea = creation.declare_discovery_idea("T801", _idea_params(target_assets=["ETH/USDT"], source_type="test"))
+    plan = creation.require_declared_idea("T801")
+    original = {key: value for key, value in plan.study.items() if key != "design"}
+    kv_set(plan.key, {"study": original, "hypothesis_id": idea["id"]})
+    assert creation.declared_registration_error("T801", idea["id"]) is None
+    assert "predeclared" in creation.declared_registration_error("T801", "other")
+    assert "comparison only" in creation.paired_registration_error("T801", "BTC/USDT")
+
+
+@pytest.mark.parametrize("kind", ["explore", "challenge"])
+def test_task_edits_cannot_erase_research_cost_before_optimizer_submission(forven_db: object, kind: str) -> None:
+    from tests.test_strategy_creation import _idea_params
+
+    _task(kind=kind)
+    creation.declare_discovery_idea("T801", _idea_params(target_assets=["ETH/USDT"], source_type="test"))
+    with _running():
+        creation.record_selection_end("4h", "2023-12-01")
+        assert creation.record_preview(kind="run_backtest", request={"period": 14})
+    original = creation.discovery_provenance("T801")
+    assert original["trials"] == (TRIALS if kind == "challenge" else 0) and original["preview_trials"] == 1
+    end = creation.observed_selection_end("T801")
+    with get_db() as conn:
+        conn.execute("UPDATE agent_tasks SET status='done', input_data=NULL")
+    assert creation.discovery_provenance("T801") == original
+    assert creation.observed_selection_end("T801") == end
+
+
 def test_unassigned_and_legacy_research_still_allow_existing_ideas(forven_db: object) -> None:
     _task(discovery=None)
     _task("T802", outside_idea=True)
