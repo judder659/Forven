@@ -229,6 +229,30 @@ def test_lower_thread_priority_lowers_only_the_calling_thread(monkeypatch):
     assert os.getpriority(os.PRIO_PROCESS, threading.get_native_id()) == main_before
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="per-thread nice is Linux-only")
+def test_lower_thread_priority_applies_across_recycled_thread_ids(monkeypatch):
+    from forven import cpu_priority
+
+    monkeypatch.delenv("FORVEN_CPU_PRIORITY", raising=False)
+    main_before = os.getpriority(os.PRIO_PROCESS, threading.get_native_id())
+
+    for _ in range(10):
+        outcome: dict[str, object] = {}
+
+        def _work():
+            outcome["first"] = cpu_priority.lower_thread_priority("agents")
+            outcome["nice"] = os.getpriority(os.PRIO_PROCESS, threading.get_native_id())
+            outcome["second"] = cpu_priority.lower_thread_priority("agents")
+
+        worker = threading.Thread(target=_work)
+        worker.start()
+        worker.join()
+        assert outcome == {"first": True, "nice": outcome.get("nice"), "second": False}
+        assert isinstance(outcome["nice"], int) and outcome["nice"] >= 10
+
+    assert os.getpriority(os.PRIO_PROCESS, threading.get_native_id()) == main_before
+
+
 def test_cpu_priority_off_switch(monkeypatch):
     from forven import cpu_priority
 

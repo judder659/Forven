@@ -34,8 +34,7 @@ _WIN_THREAD_PRIORITY = {"gauntlet": -1, "agents": -2}
 # Windows process priority class for subprocesses: BELOW_NORMAL_PRIORITY_CLASS.
 _WIN_BELOW_NORMAL_CLASS = 0x00004000
 
-_lowered_threads: set[int] = set()
-_lock = threading.Lock()
+_thread_state = threading.local()
 
 
 def tiers_enabled() -> bool:
@@ -48,11 +47,12 @@ def lower_thread_priority(tier: str) -> bool:
     """Lower the calling thread to ``tier``; once per thread. True when applied."""
     if tier not in TIERS or not tiers_enabled():
         return False
-    ident = threading.get_ident()
-    with _lock:
-        if ident in _lowered_threads:
-            return False
-        _lowered_threads.add(ident)
+    # Track per-thread via TLS instead of caching thread IDs globally: OS
+    # thread IDs (glibc pthread_t / Windows TIDs) are recycled as soon as a
+    # thread exits, so a global set silently skips newly spawned threads.
+    if getattr(_thread_state, "lowered", False):
+        return False
+    _thread_state.lowered = True
     try:
         if sys.platform == "win32":
             import ctypes
