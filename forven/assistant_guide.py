@@ -160,6 +160,16 @@ PAGES: list[dict] = [
         "actions": ["Browse all trades across strategies"],
     },
     {
+        "route": "/pnl-calendar",
+        "name": "PnL Calendar",
+        "kind": "paper_trading",
+        "summary": "Monthly calendar of realized daily net P&L (UTC) with weekly rollups, green/red day counts, mode/asset/strategy filters, and click-to-inspect closed trades.",
+        "actions": [
+            "Review realized daily P&L across a month (paper, live, or combined)",
+            "Click any active day to inspect its closed trades",
+        ],
+    },
+    {
         "route": "/bot-factory",
         "name": "Bot Factory",
         "kind": "bot_factory",

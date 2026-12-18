@@ -4684,6 +4684,108 @@ def get_trades_stats(
     }
 
 
+def get_daily_pnl(
+    closed_from: str,
+    closed_to_exclusive: str,
+    *,
+    asset: str | None = None,
+    strategy: str | None = None,
+    direction: str | None = None,
+    execution_type: str | None = None,
+) -> list[dict]:
+    """Aggregate realized net and gross P&L per UTC calendar day of ``closed_at``.
+
+    Uses the half-open UTC interval ``[closed_from, closed_to_exclusive)`` and
+    the canonical ``net_pnl_sql()`` cost basis over CLOSED trades so totals match
+    ``get_trades_stats`` and the trading desk fills.
+    """
+    where, params = _build_trade_filters(
+        status="CLOSED",
+        asset=asset,
+        strategy=strategy,
+        direction=direction,
+        execution_type=execution_type,
+    )
+    window = (
+        "closed_at IS NOT NULL AND datetime(closed_at) IS NOT NULL "
+        "AND datetime(closed_at) >= datetime(?) AND datetime(closed_at) < datetime(?)"
+    )
+    full_where = f"{where} AND {window}" if where else f"WHERE {window}"
+    pnl = importlib.import_module("forven.trade_accounting").net_pnl_sql()
+    gross = "COALESCE(pnl_usd, pnl, 0)"
+    sql = f"""
+        SELECT
+          day,
+          COUNT(*) AS trades,
+          SUM(COALESCE(net, 0)) AS net_pnl,
+          SUM(gross) AS gross_pnl,
+          SUM(CASE WHEN net > 0 THEN 1 ELSE 0 END) AS wins,
+          SUM(CASE WHEN net < 0 THEN 1 ELSE 0 END) AS losses,
+          SUM(CASE WHEN COALESCE(net, 0) = 0 THEN 1 ELSE 0 END) AS breakeven,
+          MAX(net) AS best,
+          MIN(net) AS worst
+        FROM (
+          SELECT
+            date(closed_at) AS day,
+            ({pnl}) AS net,
+            ({gross}) AS gross
+          FROM trades {full_where}
+          ORDER BY rowid LIMIT -1 OFFSET 0
+        )
+        WHERE day IS NOT NULL
+        GROUP BY day
+        ORDER BY day ASC
+    """
+    with get_db() as conn:
+        rows = conn.execute(sql, tuple(params) + (closed_from, closed_to_exclusive)).fetchall()
+    return [dict(row) for row in rows]
+
+
+def get_daily_pnl_trades(
+    closed_from: str,
+    closed_to_exclusive: str,
+    *,
+    asset: str | None = None,
+    strategy: str | None = None,
+    direction: str | None = None,
+    execution_type: str | None = None,
+    limit: int = 200,
+) -> tuple[list[dict], int]:
+    """List closed trades in a UTC ``closed_at`` window with canonical net P&L."""
+    safe_limit = max(1, min(int(limit or 200), 1000))
+    where, params = _build_trade_filters(
+        status="CLOSED",
+        asset=asset,
+        strategy=strategy,
+        direction=direction,
+        execution_type=execution_type,
+    )
+    window = (
+        "closed_at IS NOT NULL AND datetime(closed_at) IS NOT NULL "
+        "AND datetime(closed_at) >= datetime(?) AND datetime(closed_at) < datetime(?)"
+    )
+    full_where = f"{where} AND {window}" if where else f"WHERE {window}"
+    pnl = importlib.import_module("forven.trade_accounting").net_pnl_sql()
+    bound = tuple(params) + (closed_from, closed_to_exclusive)
+    sql = f"""
+        SELECT
+          id, display_id, strategy_id, strategy, strategy_name, asset, symbol,
+          direction, status, execution_type, size, leverage,
+          entry_price, fill_entry_price, exit_price, opened_at, closed_at,
+          COALESCE(pnl_usd, pnl) AS gross_pnl_usd,
+          ({pnl}) AS net_pnl_usd,
+          signal_data
+        FROM trades {full_where}
+        ORDER BY datetime(closed_at) DESC, id DESC
+        LIMIT ?
+    """
+    with get_db() as conn:
+        conn.execute("BEGIN")
+        rows = [dict(row) for row in conn.execute(sql, bound + (safe_limit,)).fetchall()]
+        total = int(conn.execute(f"SELECT COUNT(*) FROM trades {full_where}", bound).fetchone()[0])
+    return rows, total
+
+
 def get_open_trades(exclude_bots: bool = False) -> list[dict]:
     """Get all open trades.
 

@@ -114,6 +114,50 @@ def read_trades_stats(
     )
 
 
+@router.get("/api/trades/daily-pnl")
+def read_daily_pnl(
+    month: str | None = Query(default=None, description="Calendar month formatted as YYYY-MM (UTC)."),
+    asset: str | None = None,
+    strategy: str | None = None,
+    direction: str | None = None,
+    execution_type: str | None = None,
+):
+    """Realized net and gross P&L per UTC calendar day for one month, plus summary."""
+    try:
+        return trading_domain.read_daily_pnl(
+            month=month,
+            asset=asset,
+            strategy=strategy,
+            direction=direction,
+            execution_type=execution_type,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/api/trades/daily-pnl/trades")
+def read_daily_pnl_trades(
+    date: str = Query(..., description="UTC calendar date formatted as YYYY-MM-DD."),
+    asset: str | None = None,
+    strategy: str | None = None,
+    direction: str | None = None,
+    execution_type: str | None = None,
+    limit: int = Query(default=200, ge=1, le=1000),
+):
+    """Closed trades for a single UTC calendar day with canonical net P&L."""
+    try:
+        return trading_domain.read_daily_pnl_trades(
+            date=date,
+            asset=asset,
+            strategy=strategy,
+            direction=direction,
+            execution_type=execution_type,
+            limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 # NOTE: registered under the canonical /api/strategies namespace, NOT /api/forven.
 # The ForvenV1CompatMiddleware rewrites every /api/forven/* path to /api/* before
 # routing, so a route registered under /api/forven/* is unreachable (the rewritten

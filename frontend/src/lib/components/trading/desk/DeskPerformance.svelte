@@ -10,6 +10,8 @@
 	import type { DeskRow } from '$lib/utils/tradingDesk/rows';
 	import DeskDailyBars from './DeskDailyBars.svelte';
 	import DeskEquityChart from './DeskEquityChart.svelte';
+	import PnlCalendar from '../PnlCalendar.svelte';
+	import { aggregateFillsByMonth, dateKeyUtc, monthKeyUtc } from '$lib/utils/pnlCalendar';
 
 	export let mode: DeskMode;
 	export let rows: DeskRow[] = [];
@@ -39,6 +41,11 @@
 		return [...counts.entries()].sort((a, b) => b[1].count - a[1].count);
 	})();
 	$: closedTotal = closeMix.reduce((sum, [, entry]) => sum + entry.count, 0);
+
+	let dailyView: 'bars' | 'calendar' = 'bars';
+	let calendarMonth = monthKeyUtc(now);
+	$: todayKey = dateKeyUtc(now);
+	$: calendarData = dailyView === 'calendar' ? aggregateFillsByMonth(fills, calendarMonth) : null;
 
 	const th = 'sticky top-0 whitespace-nowrap bg-sc-panel px-2.5 py-1.5 font-plex-cond text-[11px] font-medium uppercase tracking-[0.06em] text-sc-ink3';
 	const td = 'whitespace-nowrap border-b border-sc-line px-2.5 py-1.5';
@@ -116,7 +123,44 @@
 			<DeskEquityChart history={equity} />
 			<p class="text-[11.5px] text-sc-ink3">The whole account after each closed trade. Pick “This strategy” to see one strategy’s own curve.</p>
 		{/if}
-		<h3 class="text-[13px] font-semibold text-sc-ink">Realized per day, last 30 days{scopeLabel ? ` · ${scopeLabel}` : ''}</h3>
-		<DeskDailyBars {fills} {now} />
+		<div class="flex flex-wrap items-center justify-between gap-2">
+			<h3 class="text-[13px] font-semibold text-sc-ink">
+				{dailyView === 'bars' ? 'Realized per day, last 30 days' : 'Daily P&L calendar'}{scopeLabel ? ` · ${scopeLabel}` : ''}
+			</h3>
+			<div class="flex items-center gap-2">
+				<div class="inline-flex overflow-hidden rounded-full border border-sc-line2" role="group" aria-label="Daily P&L view">
+					<button
+						type="button"
+						class={`px-2 py-0.5 text-[11px] ${dailyView === 'bars' ? 'bg-sc-raise text-sc-ink' : 'text-sc-ink3 hover:text-sc-ink2'}`}
+						aria-pressed={dailyView === 'bars'}
+						on:click={() => (dailyView = 'bars')}
+					>Bars</button>
+					<button
+						type="button"
+						class={`px-2 py-0.5 text-[11px] ${dailyView === 'calendar' ? 'bg-sc-raise text-sc-ink' : 'text-sc-ink3 hover:text-sc-ink2'}`}
+						aria-pressed={dailyView === 'calendar'}
+						on:click={() => (dailyView = 'calendar')}
+					>Calendar</button>
+				</div>
+				{#if dailyView === 'calendar'}
+					<a href={`/pnl-calendar?mode=${mode}`} class="text-[11px] text-sc-accent hover:underline">Full view →</a>
+				{/if}
+			</div>
+		</div>
+		{#if dailyView === 'bars'}
+			<DeskDailyBars {fills} {now} />
+		{:else}
+			<PnlCalendar
+				month={calendarMonth}
+				data={calendarData}
+				{todayKey}
+				compact={true}
+				showSummary={false}
+				showWeeks={false}
+				selectable={false}
+				palette="desk"
+				on:monthChange={(e) => (calendarMonth = e.detail)}
+			/>
+		{/if}
 	</div>
 </div>

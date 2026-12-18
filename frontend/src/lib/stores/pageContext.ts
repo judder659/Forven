@@ -33,7 +33,7 @@ export function inferPageKind(pathname: string): string {
 	if (p === '/lab' || p.startsWith('/lab/')) return 'lab';
 	if (p === '/' || p.startsWith('/dashboard')) return 'dashboard';
 	if (p.startsWith('/live-trades')) return 'live_trading';
-	if (p.startsWith('/paper') || p.startsWith('/trading') || p.startsWith('/all-trades'))
+	if (p.startsWith('/paper') || p.startsWith('/trading') || p.startsWith('/all-trades') || p.startsWith('/pnl-calendar'))
 		return 'paper_trading';
 	if (p.startsWith('/data')) return 'data_engine';
 	if (p.startsWith('/pipeline')) return 'pipeline';

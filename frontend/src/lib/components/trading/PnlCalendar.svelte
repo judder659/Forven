@@ -1,0 +1,298 @@
+<script lang="ts">
+	/**
+	 * Monthly calendar grid showing realized net P&L per UTC day with heat-tinted
+	 * cells, optional weekly totals, month summary strip, and day selection.
+	 */
+	import { createEventDispatcher } from 'svelte';
+	import type { ForvenDailyPnlResponse } from '$lib/api';
+	import {
+		WEEKDAYS,
+		buildCalendarWeeks,
+		dateKeyUtc,
+		formatCalendarUsd,
+		formatDayLabel,
+		formatMonthLabel,
+		formatShortDate,
+		heatStyle,
+		monthKeyUtc,
+		pnlTextClass,
+		shiftMonth,
+		type CalendarPalette,
+	} from '$lib/utils/pnlCalendar';
+
+	export let month: string = monthKeyUtc();
+	export let data: ForvenDailyPnlResponse | null = null;
+	export let loading = false;
+	export let error = '';
+	export let selectedDate: string | null = null;
+	export let todayKey: string = dateKeyUtc();
+	export let compact = false;
+	export let showSummary = true;
+	export let showWeeks = true;
+	export let selectable = true;
+	export let palette: CalendarPalette = 'emerald';
+	export let subtitle = '';
+
+	const dispatch = createEventDispatcher<{
+		monthChange: string;
+		selectDay: string | null;
+	}>();
+
+	$: currentMonthKey = todayKey.slice(0, 7);
+	$: isCurrentMonth = month === currentMonthKey;
+	$: days = data?.days ?? [];
+	$: summary = data?.summary ?? null;
+	$: maxAbs = summary?.max_abs_day_pnl ?? 0;
+	$: weeks = buildCalendarWeeks(month, days, todayKey);
+	$: decidedDays = summary ? summary.green_days + summary.red_days : 0;
+	$: dayWinPct = decidedDays > 0 && summary ? (summary.green_days / decidedDays) * 100 : null;
+	$: decidedTrades = summary ? summary.wins + summary.losses : 0;
+	$: tradeWinPct = decidedTrades > 0 && summary ? (summary.wins / decidedTrades) * 100 : null;
+
+	function go(delta: number): void {
+		dispatch('monthChange', shiftMonth(month, delta));
+	}
+
+	function goToday(): void {
+		if (!isCurrentMonth) dispatch('monthChange', currentMonthKey);
+	}
+
+	function toggleDay(date: string, hasEntry: boolean): void {
+		if (!selectable || !hasEntry) return;
+		dispatch('selectDay', selectedDate === date ? null : date);
+	}
+</script>
+
+<div class="grid min-w-0 gap-3" data-testid="pnl-calendar">
+	<!-- Toolbar -->
+	<div class="flex flex-wrap items-center justify-between gap-2">
+		<div class="flex items-center gap-1.5">
+			<button
+				type="button"
+				class="terminal-button-icon h-7 w-7 border border-sc-line2 bg-sc-panel2"
+				aria-label="Previous month"
+				on:click={() => go(-1)}
+			>
+				<svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6" /></svg>
+			</button>
+			<h2 class={compact ? 'min-w-[8.5rem] text-center text-[13px] font-semibold text-sc-ink' : 'min-w-[10.5rem] text-center text-[16px] font-semibold text-sc-ink'}>
+				{formatMonthLabel(month)}
+			</h2>
+			<button
+				type="button"
+				class="terminal-button-icon h-7 w-7 border border-sc-line2 bg-sc-panel2"
+				aria-label="Next month"
+				on:click={() => go(1)}
+			>
+				<svg class="h-3.5 w-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6" /></svg>
+			</button>
+			{#if !isCurrentMonth}
+				<button
+					type="button"
+					class="ml-1 rounded-md border border-sc-line2 bg-sc-panel2 px-2 py-1 text-[11.5px] font-medium text-sc-ink2 hover:border-sc-ink4 hover:text-sc-ink"
+					on:click={goToday}
+				>
+					Today
+				</button>
+			{/if}
+		</div>
+
+		<div class="flex items-center gap-2 text-[11.5px] text-sc-ink3">
+			{#if loading}
+				<span role="status">Loading…</span>
+			{/if}
+			{#if compact && summary}
+				<span class={`font-plex-mono font-medium tabular-nums ${pnlTextClass(summary.net_pnl, palette)}`}>
+					{formatCalendarUsd(summary.net_pnl, true)}
+				</span>
+				<span class="text-sc-ink4">·</span>
+				<span>{summary.trading_days}d</span>
+			{:else if subtitle}
+				<span>{subtitle}</span>
+			{/if}
+		</div>
+	</div>
+
+	<!-- Month summary strip -->
+	{#if showSummary}
+		<div class="grid grid-cols-2 gap-2 sm:grid-cols-4" data-testid="pnl-calendar-summary">
+			<div class="rounded-md border border-sc-line bg-sc-panel px-3 py-2.5">
+				<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.06em] text-sc-ink3">Monthly Net P&amp;L</div>
+				<div class={`mt-0.5 font-plex-mono text-[17px] font-semibold tabular-nums ${summary && summary.trades > 0 ? pnlTextClass(summary.net_pnl, palette) : 'text-sc-ink3'}`}>
+					{summary && summary.trades > 0 ? formatCalendarUsd(summary.net_pnl) : '—'}
+				</div>
+				<div class="mt-0.5 text-[11px] text-sc-ink3">
+					{#if summary && summary.trades > 0}
+						Gross {formatCalendarUsd(summary.gross_pnl)}
+					{:else}
+						No closed trades
+					{/if}
+				</div>
+			</div>
+
+			<div class="rounded-md border border-sc-line bg-sc-panel px-3 py-2.5">
+				<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.06em] text-sc-ink3">Green / Red Days</div>
+				<div class="mt-0.5 font-plex-mono text-[17px] font-semibold tabular-nums text-sc-ink">
+					{#if summary && summary.trading_days > 0}
+						<span class={pnlTextClass(1, palette)}>{summary.green_days}W</span>
+						<span class="mx-1 text-sc-ink4">/</span>
+						<span class={pnlTextClass(-1, palette)}>{summary.red_days}L</span>
+						{#if summary.flat_days > 0}
+							<span class="ml-1 text-[13px] font-normal text-sc-ink3">· {summary.flat_days}F</span>
+						{/if}
+					{:else}
+						<span class="text-sc-ink3">—</span>
+					{/if}
+				</div>
+				<div class="mt-0.5 text-[11px] text-sc-ink3">
+					{#if dayWinPct !== null}
+						{dayWinPct.toFixed(0)}% positive · {summary?.trading_days} active
+					{:else}
+						0 active days
+					{/if}
+				</div>
+			</div>
+
+			<div class="rounded-md border border-sc-line bg-sc-panel px-3 py-2.5">
+				<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.06em] text-sc-ink3">Closed Trades</div>
+				<div class="mt-0.5 font-plex-mono text-[17px] font-semibold tabular-nums text-sc-ink">
+					{summary ? summary.trades : '—'}
+				</div>
+				<div class="mt-0.5 text-[11px] text-sc-ink3">
+					{#if summary && tradeWinPct !== null}
+						{summary.wins}W / {summary.losses}L · {tradeWinPct.toFixed(0)}% win
+					{:else}
+						—
+					{/if}
+				</div>
+			</div>
+
+			<div class="rounded-md border border-sc-line bg-sc-panel px-3 py-2.5">
+				<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.06em] text-sc-ink3">Best / Worst Day</div>
+				<div class="mt-0.5 flex flex-wrap items-baseline gap-x-1.5 font-plex-mono text-[15px] font-semibold tabular-nums">
+					{#if summary?.best_day}
+						<span class={pnlTextClass(summary.best_day.net_pnl, palette)}>{formatCalendarUsd(summary.best_day.net_pnl, true)}</span>
+						<span class="text-sc-ink4">/</span>
+						<span class={pnlTextClass(summary.worst_day?.net_pnl ?? 0, palette)}>{summary.worst_day ? formatCalendarUsd(summary.worst_day.net_pnl, true) : '—'}</span>
+					{:else}
+						<span class="text-[17px] text-sc-ink3">—</span>
+					{/if}
+				</div>
+				<div class="mt-0.5 text-[11px] text-sc-ink3">
+					{#if summary?.best_day && summary?.worst_day}
+						{formatShortDate(summary.best_day.date)} · {formatShortDate(summary.worst_day.date)}
+					{:else}
+						—
+					{/if}
+				</div>
+			</div>
+		</div>
+	{/if}
+
+	{#if error}
+		<div class="rounded-md border border-red-900 bg-red-500/10 px-3 py-2 text-xs text-red-300" role="alert">
+			{error}
+		</div>
+	{/if}
+
+	<!-- Calendar grid -->
+	<div class="rounded-md border border-sc-line bg-sc-panel {compact ? 'p-1.5' : 'p-2 sm:p-3'}">
+		<div class={`grid grid-cols-7 ${showWeeks && !compact ? 'md:grid-cols-[repeat(7,minmax(0,1fr))_minmax(5.5rem,0.85fr)]' : ''} ${compact ? 'gap-1' : 'gap-1.5'}`}>
+			{#each WEEKDAYS as dayName}
+				<div class={`text-center font-plex-cond font-medium uppercase tracking-[0.06em] text-sc-ink3 ${compact ? 'pb-1 text-[10px]' : 'pb-1.5 text-[11px]'}`}>
+					{dayName}
+				</div>
+			{/each}
+			{#if showWeeks && !compact}
+				<div class="hidden pb-1.5 text-center font-plex-cond text-[11px] font-medium uppercase tracking-[0.06em] text-sc-ink3 md:block">
+					Week
+				</div>
+			{/if}
+
+			{#each weeks as week (week.index)}
+				{#each week.cells as cell (cell.date)}
+					{@const entry = cell.entry}
+					{@const isSelected = selectedDate === cell.date}
+					{@const clickable = selectable && cell.inMonth && !!entry}
+					{@const label = entry
+						? `${formatDayLabel(cell.date)}: ${formatCalendarUsd(entry.net_pnl)}, ${entry.trades} trade${entry.trades === 1 ? '' : 's'} (${entry.wins}W/${entry.losses}L)`
+						: `${formatDayLabel(cell.date)}: no closed trades`}
+					{#if !cell.inMonth}
+						<div
+							class={`rounded border border-transparent bg-sc-bg/35 ${compact ? 'min-h-[42px] p-1' : 'min-h-[68px] p-1.5 sm:min-h-[84px] sm:p-2'}`}
+							aria-hidden="true"
+						>
+							<span class={`font-plex-mono tabular-nums text-sc-ink4/40 ${compact ? 'text-[10px]' : 'text-[11px]'}`}>{cell.dayOfMonth}</span>
+						</div>
+					{:else}
+						<button
+							type="button"
+							disabled={!clickable}
+							aria-label={label}
+							aria-pressed={clickable ? isSelected : undefined}
+							title={label}
+							data-date={cell.date}
+							style={entry ? heatStyle(entry.net_pnl, maxAbs, palette) : undefined}
+							class={`flex flex-col justify-between rounded border text-left transition-colors ${compact ? 'min-h-[42px] p-1' : 'min-h-[68px] p-1.5 sm:min-h-[84px] sm:p-2'} ${
+								entry
+									? ''
+									: 'border-sc-line/70 bg-sc-bg/60'
+							} ${clickable ? 'cursor-pointer hover:brightness-110 focus:outline-none focus:ring-1 focus:ring-sc-accent' : 'cursor-default'} ${
+								isSelected ? 'ring-2 ring-sc-accent ring-offset-1 ring-offset-sc-panel' : ''
+							} ${cell.isToday && !isSelected ? 'ring-1 ring-sc-accent/70' : ''}`}
+							on:click={() => toggleDay(cell.date, !!entry)}
+						>
+							<div class="flex w-full items-center justify-between gap-1">
+								<span class={`font-plex-mono tabular-nums leading-none ${compact ? 'text-[10px]' : 'text-[11px]'} ${cell.isToday ? 'font-semibold text-sc-accent' : entry ? 'text-sc-ink' : 'text-sc-ink3'}`}>
+									{cell.dayOfMonth}
+								</span>
+								{#if !compact && entry}
+									<span class="hidden font-plex-mono text-[10px] leading-none text-sc-ink3/90 sm:inline">
+										{entry.wins}W/{entry.losses}L
+									</span>
+								{/if}
+							</div>
+
+							{#if entry}
+								<div class="min-w-0">
+									<div class={`truncate font-plex-mono font-semibold tabular-nums leading-tight ${compact ? 'text-[10px]' : 'text-[11.5px] sm:text-[13px]'} ${pnlTextClass(entry.net_pnl, palette)}`}>
+										{formatCalendarUsd(entry.net_pnl, compact)}
+									</div>
+									<div class={`truncate leading-tight text-sc-ink2/80 ${compact ? 'text-[9px]' : 'text-[10px] sm:text-[11px]'}`}>
+										{entry.trades} {compact ? 't' : entry.trades === 1 ? 'trade' : 'trades'}
+									</div>
+								</div>
+							{/if}
+						</button>
+					{/if}
+				{/each}
+
+				{#if showWeeks && !compact}
+					<div
+						class={`hidden flex-col justify-center rounded border px-2 py-1.5 text-right md:flex ${
+							week.tradingDays > 0 ? 'border-sc-line bg-sc-panel2/80' : 'border-sc-line/40 bg-sc-bg/30'
+						}`}
+						title={week.tradingDays > 0 ? `Week ${week.index + 1}: ${formatCalendarUsd(week.netPnl)} over ${week.trades} trade${week.trades === 1 ? '' : 's'}` : `Week ${week.index + 1}: no closed trades`}
+					>
+						{#if week.tradingDays > 0}
+							<span class={`font-plex-mono text-[12px] font-semibold tabular-nums ${pnlTextClass(week.netPnl, palette)}`}>
+								{formatCalendarUsd(week.netPnl, true)}
+							</span>
+							<span class="text-[10px] text-sc-ink3">
+								{week.trades} {week.trades === 1 ? 'trade' : 'trades'}
+							</span>
+						{:else}
+							<span class="font-plex-mono text-[11px] text-sc-ink4">—</span>
+						{/if}
+					</div>
+				{/if}
+			{/each}
+		</div>
+
+		{#if !loading && !error && summary && summary.trades === 0}
+			<p class={`text-center text-sc-ink3 ${compact ? 'pt-2 text-[11px]' : 'pt-3 text-xs'}`}>
+				No closed trades in {formatMonthLabel(month)} for the current filter.
+			</p>
+		{/if}
+	</div>
+</div>
