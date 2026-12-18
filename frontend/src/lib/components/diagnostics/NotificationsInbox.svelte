@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
+	import NotificationDetails from './NotificationDetails.svelte';
 	import {
 		acknowledgeNotification,
 		acknowledgeNotifications,
@@ -278,15 +279,8 @@
 								</button>
 							</div>
 						</div>
-						{#if isOpen && (item.body || item.delivery_error)}
-							<div class="mt-3 ml-5 border-l border-sc-line pl-4 space-y-2">
-								{#if item.body}
-									<div class="text-[11px] text-sc-ink2 whitespace-pre-wrap break-words">{item.body}</div>
-								{/if}
-								{#if item.delivery_error}
-									<div class="text-[11px] text-red-400 break-all">delivery error: {item.delivery_error}</div>
-								{/if}
-							</div>
+						{#if isOpen}
+							<NotificationDetails {item} />
 						{/if}
 					</div>
 				{/each}
@@ -335,15 +329,8 @@
 								{recovered ? 'Recovered' : item.severity}
 							</span>
 						</div>
-						{#if isOpen && (item.body || item.delivery_error)}
-							<div class="mt-3 ml-5 border-l border-sc-line pl-4 space-y-2">
-								{#if item.body}
-									<div class="text-[11px] text-sc-ink2 whitespace-pre-wrap break-words">{item.body}</div>
-								{/if}
-								{#if item.delivery_error}
-									<div class="text-[11px] text-red-400 break-all">delivery error: {item.delivery_error}</div>
-								{/if}
-							</div>
+						{#if isOpen}
+							<NotificationDetails {item} />
 						{/if}
 					</div>
 				{/each}

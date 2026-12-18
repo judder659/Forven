@@ -35,9 +35,9 @@
 		const failing = (snapshot.checks ?? []).filter((c) => c.status === 'fail').map((c) => c.name);
 		const warning = (snapshot.checks ?? []).filter((c) => c.status === 'warn').map((c) => c.name);
 		setPageContext({
-			summary: `Diagnostics (${overallTitle(snapshot.overall)}${failing.length ? `, ${failing.length} failing` : ''}${warning.length ? `, ${warning.length} warning` : ''})`,
+			summary: `Runtime checks (${overallTitle(overall)}${failing.length ? `, ${failing.length} failing` : ''}${warning.length ? `, ${warning.length} warning` : ''})`,
 			data: {
-				overall: snapshot.overall,
+				overall: overall ?? 'unknown',
 				failing_checks: failing,
 				warning_checks: warning,
 				resumable_tasks: resumable.length,
@@ -80,7 +80,7 @@
 	function overallTitle(status: CheckStatus | undefined): string {
 		switch (status) {
 			case 'pass':
-				return 'All Systems Healthy';
+				return 'All checks passed';
 			case 'warn':
 				return 'Attention Needed';
 			case 'fail':
@@ -271,11 +271,11 @@
 	{#if snapshot}
 		<div class="grid grid-cols-2 lg:grid-cols-5 gap-4">
 			<div class="border p-4 col-span-1 md:col-span-2 {statusClasses(overall)}">
-				<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] opacity-80">Overall</div>
+				<div class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] opacity-80">Runtime checks</div>
 				<div class="text-2xl font-bold mt-1">{overallTitle(overall)}</div>
 				<div class="text-xs mt-2 opacity-90">
-					{checks.length} check(s) ran ·
 					{summary.pass} pass / {summary.warn} warn / {summary.fail} fail
+					<span class="block mt-1">Trading alerts are tracked separately in Notifications.</span>
 				</div>
 			</div>
 			<div class="rounded-md border border-sc-line bg-sc-panel p-4">

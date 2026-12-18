@@ -43,7 +43,7 @@ from forven.util import is_untestable_reason, normalize_stage, requested_stage, 
 from forven.dethrone_cooldown import clear_dethrone_cooldown, dethrone_cooldown_active_until
 from forven import probation_rules, quick_screen_rule
 from forven.policy import GateRejection, QuickScreenDeferral, evaluate_promotion, load_pipeline_config, quick_screen_robustness
-from forven.strategies.certification import certify_execution_strategy
+from forven.strategies.certification import certify_execution_strategy, resolve_execution_strategy_type
 
 try:
     from forven.policy import verify_backtest_exists_for_stage_transition
@@ -4702,7 +4702,7 @@ def update_strategy_params(
     """
     with get_db() as conn:
         row = conn.execute(
-            "SELECT type, stage FROM strategies WHERE id = ?",
+            "SELECT type, runtime_type, stage FROM strategies WHERE id = ?",
             (strategy_id,),
         ).fetchone()
     if not row:
@@ -4716,7 +4716,7 @@ def update_strategy_params(
         )
         return {"locked": True, "strategy_id": strategy_id, "stage": current_stage}
 
-    certification = certify_execution_strategy(row["type"], params if isinstance(params, dict) else {})
+    certification = certify_execution_strategy(resolve_execution_strategy_type(row), params if isinstance(params, dict) else {})
     certification_error = certification.format_error(context="params")
     if certification_error:
         raise ValueError(certification_error)

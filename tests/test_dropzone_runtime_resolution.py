@@ -204,3 +204,35 @@ def test_normalize_passes_imported_types_through_unchanged():
     # Non-imported behavior unchanged.
     assert _normalize_strategy_type("Breakout_ORB") == "orb"
     assert _normalize_strategy_type("bb") == "bollinger"
+
+
+def test_imported_profile_edit_certifies_exact_sandbox_module(forven_db, monkeypatch) -> None:
+    import json
+
+    import pytest
+    from fastapi import HTTPException
+
+    from forven.api_core import update_strategy_default_params
+    from forven.brain import update_strategy_params
+
+    runtime = "imported__dropzone_pullback_deadbeef0000"
+    with get_db() as conn:
+        conn.execute(
+            "INSERT INTO strategies (id, name, type, runtime_type, symbol, timeframe, params, status, stage, "
+            "created_at, updated_at, sandbox_only) "
+            "VALUES ('DZSTOP', 'dz', 'pullback', ?, 'BTC', '4h', ?, 'deployed', 'live_graduated', ?, ?, 1)",
+            (runtime, json.dumps({"stop_atr": 2}), _now(), _now()),
+        )
+    profile = {"time_stop_bars": 40, "sizing_mode": "atr", "atr_stop_multiplier": 2, "risk_per_trade": 0.01}
+    monkeypatch.setattr(reg, "imported_module_exists", lambda name: name == runtime)
+    assert update_strategy_params("DZSTOP", {}, actor="system")["locked"]
+    saved = update_strategy_default_params("DZSTOP", {"execution_profile": profile})
+    assert saved["params"] == {"stop_atr": 2, "execution_profile": profile}
+
+    monkeypatch.setattr(reg, "imported_module_exists", lambda name: False)
+    with pytest.raises(HTTPException) as error:
+        update_strategy_default_params("DZSTOP", {"execution_profile": {}})
+    assert error.value.status_code == 422
+    with get_db() as conn:
+        row = conn.execute("SELECT params, stage FROM strategies WHERE id='DZSTOP'").fetchone()
+    assert json.loads(row["params"]) == saved["params"] and row["stage"] == "live_graduated"

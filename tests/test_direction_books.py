@@ -416,11 +416,13 @@ class TestHTierSafety:
         calls = []
         monkeypatch.setattr(
             "forven.notifications.emit_notification",
-            lambda event_type=None, *a, **k: calls.append((event_type, k.get("dedupe_key"))),
+            lambda event_type=None, *a, **k: calls.append((event_type, k)),
         )
         monkeypatch.setattr(brain, "handoff_execution_failure_to_developer", lambda **k: None)
         sc._report_execution_failure("S1", "open", "T1", "boom")
-        assert any(c[0] == "trade_failed" for c in calls)
+        event, = [kwargs for kind, kwargs in calls if kind == "trade_failed"]
+        assert event["dedupe_key"] == "trade_failed:S1:open:T1"
+        assert event["metadata"] == {"strategy_id": "S1", "action": "open", "trade_id": "T1"}
 
 
 class TestLeverageB2:
