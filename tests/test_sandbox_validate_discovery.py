@@ -95,6 +95,24 @@ def test_full_discovery_does_not_restrict_normal_workers(
     assert {"regular_type", "another_type"} <= registry._TYPE_MAP.keys()
 
 
+def test_legacy_filename_requires_actual_registration_before_worker_can_inherit_it(
+    library: Callable[[str, str], None], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("FORVEN_INCLUDE_ARCHIVED_CUSTOM_STRATEGIES", raising=False)
+    library("one_s54321", "declared_type")
+    library("two_s54322", "unrelated_archived_type")
+    registry.discover_for_single_module("one_s54321")
+    assert registry.single_custom_source("declared_type") is None
+    assert registry.find_archived_runtime_class("declared_type") is not None
+    source = registry.single_custom_source("declared_type")
+    assert source and source[:2] == ("one_s54321", "declared_type")
+    registry.reset()
+    sys.modules.pop("forven.strategies.custom.one_s54321")
+    registry.restore_single_custom_source(source)
+    assert registry.single_custom_source("declared_type") == source
+    assert "forven.strategies.custom.two_s54322" not in sys.modules
+
+
 def test_replay_worker_rejects_edits_before_import_even_with_same_size(
     library: Callable[[str, str], None],
 ) -> None:
@@ -125,7 +143,7 @@ def test_replay_worker_requires_the_registered_type_and_safety_scan(
 
 
 @pytest.mark.parametrize(("name", "key"), [
-    ("_private", "some_type"), ("candidate_v2", "some_type"), ("pkg.name", "some_type"),
+    ("_private", "some_type"), ("pkg.name", "some_type"),
     ("../imported/name", "some_type"), ("name", "imported__name"),
 ])
 def test_nested_replays_do_not_import_private_or_untrusted_names(name: str, key: str) -> None:

@@ -400,11 +400,13 @@ def discover_for_single_module(modname: str, package: str = "custom") -> None:
         status = custom_strategy_status(modname) if package == "custom" else "imported"
         if status == "archived":
             _ARCHIVED_CUSTOM_MODULES[modname.lower()] = modname
+        if status in {"active", "archived"} and modname.isidentifier():
+            # This only narrows the search. A worker can inherit a source
+            # after this parent actually resolves and registers its class.
+            _single_custom_module = modname
         if status == "active" or (status == "archived" and include_archived_custom_strategies()):
             try:
                 _load_custom_strategy_module(modname, package=package)
-                if status == "active" and modname.isidentifier():
-                    _single_custom_module = modname
             except (Exception, SystemExit) as exc:
                 _FAILED_CUSTOM_MODULES.add(modname)
                 log.warning("Skipping custom strategy module %s: %s", modname, exc)
@@ -431,13 +433,19 @@ def single_custom_source(runtime_type: str) -> tuple[str, str, str] | None:
 def restore_single_custom_source(source: tuple[str, str, str]) -> None:
     """Initialize a fresh subprocess from its parent's restricted registry."""
     name, runtime_type, digest = source
-    if (not name.isidentifier() or custom_strategy_status(name) != "active"
-            or runtime_type.startswith(IMPORTED_TYPE_PREFIX)):
+    status = custom_strategy_status(name)
+    if (not name.isidentifier() or status == "ignored"
+            or runtime_type.lower().startswith(IMPORTED_TYPE_PREFIX)):
         raise RegistryTypeError("Invalid single-module replay source")
     text = assert_custom_module_safe(name, return_source=True)
     if text is None or hashlib.sha256(text.encode("utf-8")).hexdigest() != digest:
         raise RegistryTypeError("Strategy source changed before the replay worker started")
     discover_for_single_module(name)
+    if status == "archived" and runtime_type not in _TYPE_MAP:
+        # A validated paper strategy may have a legacy filename like
+        # abc_s12345.py and a different declared type. Ask for that file
+        # alone, then verify its actual registration below.
+        _load_archived_custom_runtime_type(name)
     if single_custom_source(runtime_type) != source:
         raise RegistryTypeError("Replay worker could not reproduce the strategy registration")
 
