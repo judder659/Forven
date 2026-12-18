@@ -27,13 +27,14 @@ def unsupported_quote_reason(symbol: object) -> str | None:
 def selection_calendar(
     symbol: str, timeframe: str, *, created_at: str | None = None, settings: dict | None = None,
     screen_days: int | None = None, include_sweep: bool = False,
+    stage_days: dict[str, int] | None = None,
 ) -> ResearchCalendar:
     """Plan the screen before observing performance or applying a requested preview length."""
     # The settings loader depends on the API. Keep it out of the planner's import graph.
     provider = importlib.import_module("forven.gauntlet.settings")
     inputs, first_bars = provider.selection_inputs(
         symbol, timeframe, created_at=created_at or datetime.now(timezone.utc).isoformat(),
-        settings=settings, screen_days=screen_days, include_sweep=include_sweep,
+        settings=settings, screen_days=screen_days, include_sweep=include_sweep, stage_days=stage_days,
     )
     calendar = plan_research_calendar(timeframe=timeframe, first_bar=first_bars[timeframe], **inputs)
     for tf, raw in first_bars.items():
@@ -50,13 +51,14 @@ def selection_calendar(
 
 def generation_calendar(
     symbol: str, timeframe: str, *, created_at: str | None = None, settings: dict | None = None,
-    screen_days: int | None = None,
+    screen_days: int | None = None, stage_days: dict[str, int] | None = None,
 ) -> ResearchCalendar:
     """Allow interval comparisons only before the earliest viable confirmation reserve."""
     if issue := unsupported_quote_reason(symbol):
         raise ValueError(issue)
     return selection_calendar(
         symbol, timeframe, created_at=created_at, settings=settings, screen_days=screen_days, include_sweep=True,
+        stage_days=stage_days,
     )
 
 

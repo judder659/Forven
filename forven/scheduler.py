@@ -139,6 +139,9 @@ _AGENT_TASK_TIMEOUT_MINUTES = 25  # 25 min — must exceed evolution timeout
 _JOB_RUNNING_STALE_SECONDS = _AGENT_TASK_TIMEOUT_MINUTES * 60  # derived, not independent
 _STALE_RECOVERY_MINUTES = 7
 _SCANNER_JOB_TIMEOUT_SECONDS = 180
+# Creation includes a multi-market study before it queues any tasks. Give
+# it its own bounded worker and keep the scheduler claim longer than the study.
+_STRATEGY_CREATION_TIMEOUT_SECONDS = 180
 _SCANNER_TIME_BUDGET_FRACTION = 0.8
 _USER_PRIORITY_MAX_DEFER_SECONDS = 120
 
@@ -233,6 +236,7 @@ _BACKGROUND_SCHEDULER_JOB_KINDS = {
     "scanner_run",
     "scanner_signal_run",
     "probation_tick",
+    "strategy_creation",
     "evolution_testing",
     # Graduation ends with a research-recovery sweep that may re-certify every
     # research-only strategy when none promotes. Keep that unbounded, CPU/DB-
@@ -1256,7 +1260,7 @@ def _job_running_stale_seconds(job: dict) -> int:
             payload.get("timeout_seconds") if isinstance(payload, dict) else None,
         )
     elif kind == "strategy_creation":
-        timeout_seconds = 60
+        timeout_seconds = _STRATEGY_CREATION_TIMEOUT_SECONDS
     elif kind == "gauntlet_step_loop":
         timeout_seconds = 5 * 60
     elif kind in {
@@ -1567,7 +1571,7 @@ async def run_job(job: dict) -> tuple[str, str | None]:
         # strategy-developer when the daily budget and in-flight cap allow.
         if kind == "strategy_creation":
             from forven.strategy_creation import run_creation_cycle
-            await _run_sync_job(run_creation_cycle, timeout_seconds=60)
+            await _run_sync_job(run_creation_cycle, timeout_seconds=_STRATEGY_CREATION_TIMEOUT_SECONDS)
             return "ok", None
 
         if kind == "evolution_testing":

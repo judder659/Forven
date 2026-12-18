@@ -34,7 +34,7 @@ def _read_scheduler_job(job_id: str) -> dict:
     return dict(row)
 
 
-@pytest.mark.parametrize('kind', ['evolution_testing', 'scanner_run', 'scanner_signal_run'])
+@pytest.mark.parametrize('kind', ['evolution_testing', 'scanner_run', 'scanner_signal_run', 'strategy_creation'])
 def test_tick_does_not_block_due_queue_on_long_evolution_job(monkeypatch, forven_db, kind):
     now = datetime.now(timezone.utc)
     _insert_scheduler_job(
@@ -531,6 +531,28 @@ def test_run_job_rejects_unknown_kind_without_shell_execution(forven_db):
 
     assert status == "error"
     assert error == "Unknown scheduler job kind: not_registered"
+
+
+def test_creation_study_keeps_its_claim_until_after_the_worker_timeout(
+    monkeypatch: pytest.MonkeyPatch, forven_db: object,
+) -> None:
+    from forven.strategy_creation import run_creation_cycle
+
+    timeouts: list[float] = []
+
+    async def capture(fn: object, *, timeout_seconds: float) -> None:
+        assert fn is run_creation_cycle
+        timeouts.append(timeout_seconds)
+
+    monkeypatch.setattr(scheduler, "_run_sync_job", capture)
+    job = {
+        "id": "forven-strategy-creation", "name": "Strategy Creation",
+        "command": "strategy-creation", "payload": json.dumps({"kind": "strategy_creation"}),
+    }
+    assert asyncio.run(scheduler.run_job(job)) == ("ok", None)
+    assert timeouts == [scheduler._STRATEGY_CREATION_TIMEOUT_SECONDS]
+    assert 75 < timeouts[0] < scheduler._job_running_stale_seconds(job) < scheduler._job_hard_timeout_seconds(job)
+    assert scheduler._should_run_scheduler_job_in_background(job)
 
 
 def test_bulk_backfill_uses_its_scheduler_budget(monkeypatch, forven_db):

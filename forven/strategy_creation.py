@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
-from forven.db import get_db
+from forven.db import get_db, kv_read_scope
 
 if TYPE_CHECKING:
     from forven.creation_research import Assignment
@@ -780,10 +780,11 @@ def _previous_questions() -> list[tuple[str, str, str]]:
     return [(str(symbol or ""), key, str(end or "")) for symbol, key, end in rows]
 
 
+@kv_read_scope()
 def _research_panel(universe: list[str], created_at: str) -> tuple[list[Probe], str, float, float]:
     """Read only local selection data. One calendar and fee model cover the entire panel."""
     from forven import discovery
-    from forven.api_core import get_settings
+    from forven.api_core import get_settings, stage_backtest_duration_days
     from forven.gauntlet.preview import generation_calendar
     from forven.gauntlet.settings import build_settings_snapshot
     from forven.market_data import local_market_replay
@@ -794,13 +795,17 @@ def _research_panel(universe: list[str], created_at: str) -> tuple[list[Probe], 
 
     snapshot = build_settings_snapshot()
     settings = get_settings()
+    # Resolve the same three durations once for the panel. Each market still
+    # checks its own candle coverage, other intervals and protected cutoff.
+    stage_days = {key: stage_backtest_duration_days(key, settings)
+                  for key in ("quick_screen", "optimization", "timeframe_sweep")}
     fee = float(settings.get("backtest_fee_bps", 4.5))
     slippage = float(settings.get("backtest_slippage_bps", 2.0))
     tf = discovery.INTERVAL
     # Only study a common lawful window. A correlation across different
     # markets must never expose a later bar on a more constrained market.
     end = pd.Timestamp(min(
-        generation_calendar(symbol, tf, created_at=created_at, settings=snapshot).validation_not_before
+        generation_calendar(symbol, tf, created_at=created_at, settings=snapshot, stage_days=stage_days).validation_not_before
         for symbol in universe
     ))
     start = end - discovery.REPEAT - discovery.FIT - discovery.WARMUP * discovery.BAR
@@ -910,6 +915,16 @@ def run_creation_cycle() -> dict[str, Any]:
         if not (outside_sources and _is_outside_slot(i, share_pct))
     ]
     assignments = _plan_questions(internal, universe)
+    # A panel can outlast a mode change, another submission or UTC midnight.
+    # Leave the new slot allocation to the next tick if this plan is stale.
+    if not autonomous_hypothesis_generation_allowed(get_system_mode()):
+        return {"status": "skipped", "reason": "autonomous generation stopped during planning"}
+    fresh = creation_task_counts()
+    if (day != datetime.now(timezone.utc).date().isoformat() or settings != creation_settings()
+            or counts["created_today"] != fresh["created_today"]
+            or fresh["in_flight"] + len(markets) > settings["max_in_flight"]
+            or registration_cap_error()):
+        return {"status": "skipped", "reason": "creation capacity changed during planning"}
     task_ids = []
     for index, market in enumerate(markets):
         ordinal = counts["created_today"] + index + 1
