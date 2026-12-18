@@ -1449,31 +1449,49 @@ def test_stop_preserves_actual_final_fill_time_separate_from_recovery(monkeypatc
     assert netting._stop_fill(stop, True) == (15.0, None)
 
 
-def test_status_explains_other_market_history_without_resizing(ex) -> None:
+def test_slot_history_excludes_other_market_paper_failed_and_merges_overlaps(ex) -> None:
     from forven.db import kv_get
 
     _strategy("S1")
     _strategy("S2")
-    # Two markets in the paper container, and a live fill. Retain all live
-    # exposure in the comparison, even an unusual market.
+    # S1 has two overlapping home-market intervals (merged to 1), one off-market
+    # paper trade (excluded), and one FAILED live trade (excluded). S2 has a live
+    # fill on ETH (retained because all live exposure counts).
     _history("S1", 100, 0.1)
+    _history("S1", 80, 0.1)
     _history("S1", 99, 0.1)
+    _history("S1", 95, 0.1)
     _history("S2", 98, 0.1)
     with get_db() as conn:
         conn.execute("UPDATE trades SET asset='ETH' WHERE id='H-S1-99'")
+        conn.execute("UPDATE trades SET execution_type='live', status='FAILED' WHERE id='H-S1-95'")
         conn.execute("UPDATE trades SET execution_type='live', asset='ETH' WHERE id='H-S2-98'")
     kv_set("daemon_state", {"account_equity": 10000.0})
     plan = netting.slot_state(10000, refresh=True)
     saved = kv_get(netting.SLOTS_KV_KEY)
     status = netting.status()
     assert status["slots"]["history_review"] == {
-        "intervals": 3, "live_intervals": 1, "other_market_paper": 1, "without_other_markets": 3,
+        "intervals": 2, "live_intervals": 1, "other_market_paper": 0, "without_other_markets": 3,
     }
-    assert status["slots"]["slots"] == plan["slots"] == 4
-    assert status["slots"]["slot_usd"] == plan["slot_usd"] == 2500
+    assert status["slots"]["slots"] == plan["slots"] == 3  # 2 concurrent + 1 spare
+    assert status["slots"]["slot_usd"] == pytest.approx(10000 / 3)
     assert kv_get(netting.SLOTS_KV_KEY) == saved
     assert "history_review" not in plan
     assert not ex.orders
+
+
+def test_slots_budget_probation_strategies_at_full_size(ex) -> None:
+    for sid in ("S1", "S2", "S3", "S4"):
+        _strategy(sid)
+        _probation(sid, 25.0)
+        _history(sid, 100, 0.1)
+
+    # All 4 overlap: budgeted at full size (4 + 1 spare = 5 slots), NOT 4 * 0.25 + 1 = 2,
+    # so 25% probation genuinely stays a quarter-size slice ($500) instead of inflating.
+    plan = netting.slot_state(10_000, refresh=True)
+    assert (plan["slots_wanted"], plan["slots"]) == (5, 5)
+    assert plan["slot_usd"] == pytest.approx(2_000.0)
+    assert plan["smallest_size_pct"] == 25.0
 
 
 def test_slot_review_is_optional_and_never_applied_to_orders(ex, monkeypatch) -> None:
@@ -1496,7 +1514,7 @@ def test_slot_review_is_optional_and_never_applied_to_orders(ex, monkeypatch) ->
     assert status["slots"]["slots"] == 2 and not ex.orders
 
 
-def test_review_never_guesses_a_slot_count_without_remaining_history(ex) -> None:
+def test_review_returns_none_without_eligible_history(ex) -> None:
     from forven.netting_shadow import slot_history_review
 
     _strategy("S1")
@@ -1504,7 +1522,8 @@ def test_review_never_guesses_a_slot_count_without_remaining_history(ex) -> None
     with get_db() as conn:
         conn.execute("UPDATE trades SET asset='XRP'")
     plan = netting.slot_state(10000, refresh=True)
-    assert slot_history_review(plan)["without_other_markets"] is None
+    assert plan["slots_wanted"] == 1
+    assert slot_history_review(plan) is None
     assert slot_history_review({**plan, "slots_wanted": 8}) is None
     assert slot_history_review({}) is None
 

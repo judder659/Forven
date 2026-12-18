@@ -1902,7 +1902,13 @@ def fetch_candles(
     if not deep_replay or not _scanner_bool_setting("scanner_allow_direct_market_fetch", True):
         cached_rows, cache_age = load_candle_snapshot(normalized_coin, interval=resolved_interval)
         cached_df = ohlcv_rows_to_dataframe(cached_rows)
-        cache_fresh = cache_age is None or cache_age <= stale_threshold
+        # Require both age freshness AND no bar boundary crossed since the snapshot
+        # was captured (mirrors _fetch_memo_fresh so a bar-close scan never serves
+        # a stale pre-close snapshot for up to 180s).
+        cache_fresh = (
+            cache_age is None
+            or _fetch_memo_fresh(time.time() - float(cache_age), resolved_interval, stale_threshold)
+        )
         if len(cached_df) >= required_bars and cache_fresh:
             return cached_df.tail(required_bars)
 
@@ -6877,6 +6883,14 @@ def _is_kernel_paper_strategy(strat: dict) -> bool:
     return stage in ("paper", "paper_trading") and not strat.get("manage_live_exits_only")
 
 
+def _is_live_priority_strategy(strat: dict) -> bool:
+    """True for strategies executing or managing real-money live positions."""
+    if strat.get("manage_live_exits_only"):
+        return True
+    stage = str(strat.get("stage") or strat.get("status") or "").strip().lower()
+    return stage in ("live", "live_graduated", "live_trading", "probation")
+
+
 def _resolve_kernel_trade_mode(strat: dict, strategy_instance) -> str:
     """Resolve the kernel's trade_mode via the SHARED backtest resolver so paper runs
     the same side(s) the confirmation backtest validated.
@@ -9861,7 +9875,7 @@ def _apply_execution_actions(
         # worker still makes the admission decision when its item starts.
         log.info(
             "Scan lanes (%s) submit_headroom=%s setup=%.1fs serial_thread=%.1fs pool_tail=%.1fs | %s | %s",
-            "priority" if timings_out.get("phase") == "priority" else "ordinary",
+            str(timings_out.get("phase") or "ordinary"),
             "none" if deadline is None else f"{deadline - serial_started:+.1f}s",
             serial_started - phase_started, serial_seconds, pool_tail,
             _execution_lane_summary("serial", len(serial), serial_totals),
@@ -10358,18 +10372,42 @@ def _run_scan_impl(*, execute_positions: bool = True, time_budget_seconds: float
         log.debug("Regime detection skipped: %s", e)
     _step("prices_regimes")
 
-    # PRIORITY EXIT LANE: strategies holding OPEN positions are evaluated AND executed
-    # FIRST, so a bar-close exit (pending signal close, kernel stop/TP replay) fills
-    # seconds after the bar closes instead of after the full matrix sweep (E0010's
-    # 8:00-bar exit only executed at 8:04, behind every no-position strategy). Disabled
-    # in high-activity test mode, whose forced signals rewrite the matrix pre-execution.
+    # LIVE PRIORITY LANE + PAPER EXIT LANE: evaluate and execute ALL real-money live
+    # strategies first (open exits before flat entries) so live fills never wait
+    # behind the paper fleet's signal matrix or kernel execution pool. Next, run
+    # paper strategies holding open positions so bar-close exits stay timely.
+    # Disabled in high-activity test mode, whose forced signals rewrite the matrix.
     execution_diagnostics: dict[str, dict] = {}
+    live_actions: list[str] = []
+    live_signals: dict[str, dict] = {}
+    live_rows: list[dict] = []
+    live_ids: set[str] = set()
     priority_actions: list[str] = []
     priority_signals: dict[str, dict] = {}
     priority_rows: list[dict] = []
     priority_ids: set[str] = set()
     if execution_allowed and not paper_test_high_activity:
-        priority_ids = _open_position_strategy_ids() & set(active_strategies)
+        open_ids = _open_position_strategy_ids() & set(active_strategies)
+        live_ids = {k for k, v in active_strategies.items() if _is_live_priority_strategy(v)}
+        priority_ids = open_ids - live_ids
+        if live_ids:
+            log.info("Live priority lane: %d live strategies (%d open)", len(live_ids), len(live_ids & open_ids))
+            live_signals, live_rows = _evaluate_signal_matrix(
+                {k: v for k, v in active_strategies.items() if k in live_ids},
+                registry_active,
+                live_prices_for_scan,
+                asset_regimes,
+                relaxed_trade_filters=relaxed_trade_filters,
+                use_live_price_for_signal_price=use_live_price_for_signal_price,
+            )
+            live_rows = sorted(
+                live_rows,
+                key=lambda r: (0 if str(r.get("strategy_id") or "") in open_ids else 1),
+            )
+            _step("live_signals")
+            exec_timings["phase"] = "live"
+            live_actions = _apply_execution_actions(live_rows, execution_diagnostics)
+            _step("live_execution")
     if priority_ids:
         log.info("Priority exit lane: %d strategies with open positions", len(priority_ids))
         priority_signals, priority_rows = _evaluate_signal_matrix(
@@ -10385,9 +10423,10 @@ def _run_scan_impl(*, execute_positions: bool = True, time_budget_seconds: float
         priority_actions = _apply_execution_actions(priority_rows, execution_diagnostics)
         _step("priority_execution")
 
+    handled_ids = live_ids | priority_ids
     rest_strategies = active_strategies
-    if priority_ids:
-        rest_strategies = {k: v for k, v in active_strategies.items() if k not in priority_ids}
+    if handled_ids:
+        rest_strategies = {k: v for k, v in active_strategies.items() if k not in handled_ids}
     rest_signals, rest_rows = _evaluate_signal_matrix(
         rest_strategies,
         registry_active,
@@ -10397,8 +10436,8 @@ def _run_scan_impl(*, execute_positions: bool = True, time_budget_seconds: float
         use_live_price_for_signal_price=use_live_price_for_signal_price,
     )
     _step("signals")
-    all_signals = {**priority_signals, **rest_signals}
-    signal_rows = priority_rows + rest_rows
+    all_signals = {**live_signals, **priority_signals, **rest_signals}
+    signal_rows = live_rows + priority_rows + rest_rows
 
     if paper_test_high_activity:
         signal_rows = _force_high_activity_signals(signal_rows)
@@ -10419,7 +10458,7 @@ def _run_scan_impl(*, execute_positions: bool = True, time_budget_seconds: float
     )
 
     _step("diagnostics")
-    all_actions: list[str] = list(priority_actions)
+    all_actions: list[str] = list(live_actions) + list(priority_actions)
     if execution_allowed:
         exec_timings["phase"] = "ordinary"
         _SCAN_DEADLINE.set(scan_deadline)
