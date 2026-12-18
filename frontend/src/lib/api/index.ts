@@ -544,6 +544,7 @@ export type {
 
 export {
 	getDashboardKPIs,
+	getLiveAttribution,
 	getDashboardOverview,
 	getDashboardFunnel,
 	getDashboardExceptions,
@@ -563,6 +564,7 @@ export {
 } from './dashboard';
 export type {
 	DashboardKPIs,
+	LiveAttributionReport,
 	DashboardOverview,
 	DashboardFunnelStage,
 	DashboardExceptionItem,
@@ -658,6 +660,7 @@ export type {
 
 export {
 	createPaperSession,
+	getPaperMakerShadow,
 	updatePaperSession,
 	getPaperSessions,
 	getPaperSession,
@@ -688,6 +691,7 @@ export {
 } from './paper';
 export type {
 	PaperPosition,
+	PaperMakerShadow,
 	PaperTrade,
 	LiveIndicator,
 	PendingSignal,

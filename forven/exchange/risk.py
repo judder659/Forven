@@ -11,7 +11,7 @@ import logging
 import sqlite3
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from forven import position_caps
 from forven.db import (
@@ -3645,7 +3645,11 @@ def _trade_routed_address(trade: dict) -> str | None:
         return _UNRESOLVABLE_ROUTE  # locked/unreadable settings — DO NOT assume master
     try:
         from forven.exchange import books
-        return _norm_addr(books.book_address(book, settings=settings))
+        address = _norm_addr(books.book_address(book, settings=settings))
+        # A missing short or deleted named wallet cannot be reconciled against master.
+        if address is None and str(book).strip().lower() != books.LONG_BOOK:
+            return _UNRESOLVABLE_ROUTE
+        return address
     except Exception:
         return _UNRESOLVABLE_ROUTE
 
@@ -3657,38 +3661,20 @@ def _recover_exit_from_fills(
     testnet: bool,
     account_address: str | None,
 ) -> dict | None:
-    """H4: recover a closed position's TRUE exit from the exchange fill ledger.
-
-    When the reconciler finds a trade that is open in SQLite but gone from the
-    exchange, it would otherwise stamp the reconcile-time mid as the exit price —
-    which is wrong if the position was actually closed earlier (e.g. a stop fill
-    at a different price). This queries the account's closing fills for the asset
-    and returns the size-weighted exit price, summed fee, and the fill time so the
-    PnL is recorded from what actually happened, not from "now".
-
-    Returns None (caller falls back to the mid) on any failure or no match.
-    """
+    """Recover the first complete, unambiguous exit for this account and lot."""
     asset_u = str(asset or "").strip().upper()
-    if not asset_u:
+    direction = str(trade.get("direction") or "").strip().lower()
+    if not asset_u or direction not in {"long", "short"}:
         return None
-
-    direction = str(trade.get("direction") or "").strip().lower() or "long"
-    expected_dir = "Close Long" if direction == "long" else "Close Short"
-
-    # Bound the query to the trade's lifetime so old, unrelated closes on the
-    # same coin can't be mistaken for this exit.
-    start_ms: int | None = None
-    opened_raw = trade.get("opened_at") or trade.get("created_at")
-    if opened_raw:
-        try:
-            dt = datetime.fromisoformat(str(opened_raw).replace("Z", "+00:00"))
-            start_ms = int(dt.timestamp() * 1000)
-        except Exception:
-            start_ms = None
-    # Without a lower time bound we cannot tell THIS position's close from any
-    # unrelated historical close on the same coin. Bail to the mid fallback
-    # rather than aggregating arbitrary fills from the unbounded endpoint.
-    if start_ms is None:
+    try:
+        target = float(trade["size"])
+        opened = datetime.fromisoformat(str(trade.get("opened_at") or trade.get("created_at")))
+        if opened.tzinfo is None:
+            opened = opened.replace(tzinfo=timezone.utc)
+        start_ms = int(opened.timestamp() * 1000)
+    except (TypeError, ValueError, OverflowError, OSError, KeyError):
+        return None
+    if not math.isfinite(target) or target <= 0 or isinstance(trade["size"], bool):
         return None
 
     try:
@@ -3696,102 +3682,130 @@ def _recover_exit_from_fills(
         fills = get_user_fills(testnet, account_address=account_address, start_time_ms=start_ms)
     except Exception:
         return None
-    if not fills:
+    end_ms = int(get_now().timestamp() * 1000)
+    matched: list[tuple[int, dict]] = []
+    if not isinstance(fills, list):
         return None
-
-    matched: list[dict] = []
-    for f in fills:
-        if not isinstance(f, dict):
+    for fill in fills:
+        if not isinstance(fill, dict) or str(fill.get("coin") or "").strip().upper() != asset_u:
             continue
-        if str(f.get("coin") or "").strip().upper() != asset_u:
+        action = " ".join(str(fill.get("dir")).lower().split())
+        if action not in {f"close {direction}", "open long", "open short"}:
             continue
-        fdir = str(f.get("dir") or "").strip()
-        # Match this trade's closing side; tolerate API casing/spacing.
-        if fdir.lower() != expected_dir.lower() and not fdir.lower().startswith("close"):
-            continue
-        if fdir.lower().startswith("close") and fdir.lower() != expected_dir.lower():
-            # A close in the OTHER direction belongs to a different position.
-            if ("long" in fdir.lower()) != (direction == "long"):
-                continue
-        matched.append(f)
+        try:
+            timestamp = int(str(fill["time"]))
+        except (KeyError, ValueError):
+            return None
+        if start_ms <= timestamp <= end_ms:
+            matched.append((timestamp, fill))
 
-    if not matched:
-        return None
-
-    # The query has only a LOWER time bound, so if this coin was re-opened and
-    # re-closed in the same direction after opened_at, later closes would also
-    # match. Consume fills in CHRONOLOGICAL order and stop once we have covered
-    # this position's own size — that isolates the FIRST close (this trade's)
-    # and never blends a subsequent unrelated position into the exit.
-    matched.sort(key=lambda f: int(f.get("time") or 0))
-    target_sz = abs(_coerce_non_negative_float(trade.get("size")) or 0.0)
-
-    total_sz = 0.0
-    notional = 0.0
-    fee_usd = 0.0
-    closed_pnl = 0.0
-    last_ms = 0
-    consumed = 0
+    total = notional = 0.0
+    fee: float | None = 0.0
+    pnl: float | None = 0.0
     order_ids: list[str] = []
-    for f in matched:
-        try:
-            px = float(f.get("px") or 0)
-            sz = abs(float(f.get("sz") or 0))
-        except Exception:
+    seen: set[tuple] = set()
+    # A later re-open and close must never contribute to this position.
+    for timestamp, fill in sorted(matched, key=lambda item: item[0]):
+        if str(fill["dir"]).strip().lower().startswith("open"):
+            if total:
+                return None  # A new entry breaks the chain of partial reductions.
             continue
-        if px <= 0 or sz <= 0:
+        try:
+            price = float(str(fill["px"]))
+            size = float(str(fill["sz"]))
+            if "startPosition" in fill:
+                before = float(str(fill["startPosition"]))
+                expected = (target - total) * (1 if direction == "long" else -1)
+                if not math.isclose(before, expected, rel_tol=1e-10):
+                    return None
+        except (KeyError, ValueError, OverflowError):
+            return None
+        if not (0 < price < math.inf and 0 < size < math.inf):
+            return None
+        if fill.get("side") and fill["side"] != ("A" if direction == "long" else "B"):
+            return None
+        oid = str(fill.get("oid") or "").strip()
+        tid = str(fill["tid"]).strip() if fill.get("tid") is not None else ""
+        identity = (tid,) if tid else (timestamp, oid, price, size)
+        if identity in seen:
+            return None
+        seen.add(identity)
+        if oid and oid not in order_ids:
+            order_ids.append(oid)
+        total += size
+        notional += price * size
+        fee = _add_fill_amount(fee, fill.get("fee"))
+        pnl = _add_fill_amount(pnl, fill.get("closedPnl"))
+        if not math.isclose(total, target, rel_tol=1e-12):
+            if total > target:
+                return None
             continue
-        total_sz += sz
-        notional += px * sz
-        consumed += 1
-        raw_oid = f.get("oid")
-        if raw_oid is not None and not isinstance(raw_oid, bool):
-            oid_text = str(raw_oid).strip()
-            if oid_text and oid_text not in order_ids:
-                order_ids.append(oid_text)
-        try:
-            fee_usd += float(f.get("fee") or 0)
-        except Exception:
-            pass
-        try:
-            closed_pnl += float(f.get("closedPnl") or 0)
-        except Exception:
-            pass
-        try:
-            t = int(f.get("time") or 0)
-            last_ms = max(last_ms, t)
-        except Exception:
-            pass
-        # Stop after this position's worth of closing fills (1% tolerance for
-        # rounding). If size is unknown, fall back to the first fill only —
-        # safer than blending every historical close on the coin.
-        if target_sz > 0:
-            if total_sz >= target_sz * 0.99:
-                break
-        else:
-            break
+        if not 0 < notional / total < math.inf:
+            return None
+        return {
+            "exit_price": notional / total,
+            "fee_usd": fee,
+            "closed_pnl": pnl,
+            "closed_at": datetime.fromtimestamp(timestamp / 1000, tz=timezone.utc).isoformat(),
+            "fill_count": len(seen),
+            "recovered_size": total,
+            "order_id": order_ids[0] if len(order_ids) == 1 else None,
+            "order_ids": order_ids,
+        }
+    return None
 
-    if total_sz <= 0 or notional <= 0:
+
+def _add_fill_amount(total: float | None, value: object) -> float | None:
+    """A missing fee or venue PnL is unknown for the entire group."""
+    if total is None:
         return None
+    try:
+        result = total + float(str(value))
+    except (ValueError, OverflowError):
+        return None
+    return result if math.isfinite(result) else None
 
-    exit_price = notional / total_sz
-    closed_at_iso = None
-    if last_ms > 0:
-        try:
-            closed_at_iso = datetime.fromtimestamp(last_ms / 1000, tz=get_now().tzinfo).isoformat()
-        except Exception:
-            closed_at_iso = None
 
-    return {
-        "exit_price": exit_price,
-        "fee_usd": fee_usd,
-        "closed_pnl": closed_pnl,
-        "closed_at": closed_at_iso,
-        "fill_count": consumed,
-        "recovered_size": total_sz,
-        "order_id": order_ids[0] if len(order_ids) == 1 else None,
-        "order_ids": order_ids,
-    }
+def settle_verified_flat_trade(
+    trade: dict, *, testnet: bool, account_address: str | None, close_reason: str,
+    unique_lot: bool,
+) -> dict | None:
+    """Flat proves closure. Only a complete lot can supply the execution price."""
+    recovered = _recover_exit_from_fills(
+        trade["asset"], trade, testnet=testnet, account_address=account_address,
+    ) if unique_lot else None
+    sd = parse_trade_signal_data(trade.get("signal_data"))
+    extra = {}
+    if sd.get("pending_close_reason"):
+        extra["reconciled_close_reason"] = sd["pending_close_reason"]
+    price = None
+    if recovered:
+        price = recovered["exit_price"]
+        extra.update({
+            "exit_recovered_from": "exchange_fill_ledger",
+            "reconcile_filled_size": recovered["recovered_size"],
+            "reconcile_fill_price": price,
+            "reconcile_remaining_size": 0.0,
+            "exit_fee_usd": recovered["fee_usd"],
+            "exit_closed_pnl_exchange": recovered["closed_pnl"],
+            "exit_fill_count": recovered["fill_count"],
+        })
+        if recovered["order_ids"]:
+            extra["exit_exchange_order_id"] = recovered["order_id"]
+            extra["exit_exchange_order_ids"] = recovered["order_ids"]
+    elif trade.get("fill_exit_price") is not None:
+        extra["unverified_exit_fill_price"] = trade["fill_exit_price"]
+    # Check the exact lot under the writer lock after the network request.
+    snapshot = {key: trade[key] for key in (
+        "asset", "direction", "size", "opened_at", "signal_data", "fill_exit_price", "book",
+    )}
+    return close_trade_record(
+        trade["id"], expected_open_fields=snapshot, only_if_open=True,
+        exit_price=price, signal_exit_price=price, fill_exit_price=price,
+        close_reason=close_reason, close_incomplete=not recovered,
+        close_price_source="exchange_fill_ledger" if recovered else "unverified_exchange_exit",
+        closed_at=recovered["closed_at"] if recovered else None, extra_signal_data=extra,
+    )
 
 
 def reconcile_exchange_positions(
@@ -4204,77 +4218,11 @@ def reconcile_exchange_positions(
                 if bool(trade_signal_data.get("pending_close_reconcile"))
                 else "reconcile_missing_on_exchange"
             )
-            # H4: prefer the TRUE exit from the fill ledger over the reconcile-time
-            # mid. The position is gone from the exchange, so a close fill exists;
-            # recovering it records PnL from what actually happened, not from "now".
-            recovered_exit = _recover_exit_from_fills(
-                asset_key,
-                trade,
-                testnet=testnet,
-                account_address=account_address,
+            closed = settle_verified_flat_trade(
+                trade, testnet=testnet, account_address=account_address, close_reason=close_reason,
+                unique_lot=sum(not is_local_only_paper_trade(t) for t in db_by_asset[asset_key]) == 1,
             )
-            if recovered_exit and recovered_exit.get("exit_price"):
-                exit_price = recovered_exit["exit_price"]
-                close_extra = {
-                    "exit_recovered_from": "exchange_fill_ledger",
-                    "exit_fee_usd": recovered_exit.get("fee_usd"),
-                    "exit_closed_pnl_exchange": recovered_exit.get("closed_pnl"),
-                    "exit_fill_count": recovered_exit.get("fill_count"),
-                }
-                if recovered_exit.get("order_id"):
-                    close_extra["exit_exchange_order_id"] = str(recovered_exit["order_id"])
-                elif recovered_exit.get("order_ids"):
-                    close_extra["exit_exchange_order_ids"] = list(recovered_exit["order_ids"])
-                closed = close_trade_record(
-                    str(tid),
-                    signal_exit_price=exit_price,
-                    exit_price=exit_price,
-                    fill_exit_price=exit_price,
-                    close_reason=close_reason,
-                    close_price_source="exchange_fill_ledger",
-                    closed_at=recovered_exit.get("closed_at"),
-                    extra_signal_data=close_extra,
-                )
-            else:
-                exit_price = price_map.get(asset_key)
-                closed = close_trade_record(
-                    str(tid),
-                    signal_exit_price=exit_price,
-                    exit_price=exit_price,
-                    close_reason=close_reason,
-                    close_price_source="exchange_mids" if exit_price is not None else "missing_price",
-                )
             if closed and closed.get("updated"):
-                # H4: when we recovered the real closing fill, fold its ACTUAL
-                # exit fee into net_pnl_pct/fees_pct rather than discarding it.
-                # (Gross pnl uses the recovered exit price; this records the true
-                # exit-leg cost so ghost-recovered closes carry net like every
-                # other close instead of NULL.)
-                if (
-                    recovered_exit
-                    and recovered_exit.get("fee_usd") is not None
-                    and closed.get("pnl_pct") is not None
-                ):
-                    try:
-                        _tr = dict(closed.get("trade") or {})
-                        _entry = (
-                            _coerce_positive_float(_tr.get("fill_entry_price"))
-                            or _coerce_positive_float(_tr.get("entry_price"))
-                            or _coerce_positive_float(_tr.get("signal_entry_price"))
-                        )
-                        _size = abs(_coerce_non_negative_float(_tr.get("size")) or 0.0)
-                        _lev = _coerce_positive_float(_tr.get("leverage")) or 1.0
-                        _margin = (_entry * _size / _lev) if (_entry and _lev) else 0.0
-                        if _margin > 0:
-                            _fees_pct = float(recovered_exit["fee_usd"]) / _margin
-                            _net_pct = float(closed["pnl_pct"]) - _fees_pct
-                            with get_db() as _conn_net:
-                                _conn_net.execute(
-                                    "UPDATE trades SET fees_pct = ?, net_pnl_pct = ? WHERE id = ?",
-                                    (round(_fees_pct, 8), round(_net_pct, 8), str(tid)),
-                                )
-                    except Exception as _net_exc:
-                        log.debug("Could not record recovered net PnL for %s: %s", tid, _net_exc)
                 release(str(tid))
                 cancelled_orders, open_orders = _cancel_reduce_only_orders_for_asset(
                     asset_key,
@@ -4288,6 +4236,7 @@ def reconcile_exchange_positions(
                         "trade_id": tid,
                         "asset": asset_key,
                         "action": "auto_closed",
+                        "close_incomplete": closed["close_incomplete"],
                         "close_reason": close_reason,
                         "cancelled_reduce_only_orders": [item.get("oid") for item in cancelled_orders],
                     }

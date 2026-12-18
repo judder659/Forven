@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
@@ -325,6 +326,17 @@ def close_trade_record(
         provided_exit = _coerce_optional_float(exit_price)
         provided_fill_exit = _coerce_optional_float(fill_exit_price)
         existing_fill_exit = _coerce_optional_float(trade.get("fill_exit_price"))
+        # The first recorded price may describe just the original partial.
+        # Only a full-lot sweep receipt bound to the unchanged OPEN snapshot
+        # can replace it with the aggregate execution price.
+        reconciled = _coerce_optional_float((extra_signal_data or {}).get("reconcile_filled_size"))
+        lot = _coerce_optional_float(trade.get("size"))
+        if (expected_open_fields and {"size", "signal_data", "fill_exit_price"} <= expected_open_fields.keys()
+                and provided_fill_exit and provided_fill_exit > 0 and math.isfinite(provided_fill_exit)
+                and close_reason in {"reconcile_sweep_retry_close", "reconcile_sweep_exchange_flat",
+                                     "pending_close_reconcile_confirmed", "reconcile_missing_on_exchange"}
+                and lot and lot > 0 and reconciled and math.isclose(reconciled, lot, rel_tol=1e-12)):
+            existing_fill_exit = None
         existing_exit = _coerce_optional_float(trade.get("exit_price"))
         existing_signal_exit = _coerce_optional_float(trade.get("signal_exit_price"))
 
@@ -351,6 +363,7 @@ def close_trade_record(
 
         incomplete = bool(close_incomplete) or resolved_exit_price is None
         if incomplete:
+            resolved_price_source = close_price_source
             resolved_exit_price = None
             persisted_signal_exit_price = None
             pnl_pct = None
@@ -441,7 +454,7 @@ def close_trade_record(
                 SET status='CLOSED',
                     closed_at=?,
                     exit_price=?,
-                    fill_exit_price=COALESCE(fill_exit_price, ?),
+                    fill_exit_price=COALESCE(?, fill_exit_price),
                     signal_exit_price=?,
                     pnl=?,
                     pnl_pct=?,
@@ -464,13 +477,18 @@ def close_trade_record(
                 ),
             )
         else:
+            # Ledger recovery proves gross PnL only. A prior partial fill's
+            # costs cannot establish the net result for the entire lot.
+            clear_costs = incomplete or close_price_source == "exchange_fill_ledger"
             conn.execute(
                 """
                 UPDATE trades
                 SET status='CLOSED',
                     closed_at=?,
                     exit_price=?,
-                    fill_exit_price=COALESCE(fill_exit_price, ?),
+                    fill_exit_price=CASE WHEN ? THEN NULL ELSE COALESCE(?, fill_exit_price) END,
+                    net_pnl_pct=CASE WHEN ? THEN NULL ELSE net_pnl_pct END,
+                    fees_pct=CASE WHEN ? THEN NULL ELSE fees_pct END,
                     signal_exit_price=?,
                     pnl=?,
                     pnl_pct=?,
@@ -481,7 +499,10 @@ def close_trade_record(
                 (
                     resolved_closed_at,
                     round(float(resolved_exit_price), 8) if resolved_exit_price is not None else None,
+                    incomplete,
                     persisted_fill_exit_price,
+                    clear_costs,
+                    clear_costs,
                     round(float(persisted_signal_exit_price), 8) if persisted_signal_exit_price is not None else None,
                     round(float(pnl_usd), 4) if pnl_usd is not None else None,
                     round(float(pnl_pct), 6) if pnl_pct is not None else None,

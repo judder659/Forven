@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 from forven.baseline_hurdle import compute_baseline_hurdle
-from forven.discovery import CONDITIONS, EVENTS, HORIZON, valid_ohlcv
+from forven.discovery import HORIZON, HORIZONS, PROBE_PAIRS, valid_ohlcv
 from forven.gauntlet.preview import verify_preview_end
 from forven.strategies.funding import funding_intervals
 from forven.strategies.sizing import default_controls
@@ -24,22 +24,23 @@ from forven.symbols import normalize_symbol
 from forven.transition_evidence import evidence_timestamp
 
 
-def assigned_prototype(mechanism_id: str) -> dict:
+def assigned_prototype(mechanism_id: str, *, horizon: int = HORIZON) -> dict:
     """Fixed Rule Engine reference, with the kernel's normal protective sizing."""
-    pairs = {f"{event}_{flag}": (event, flag) for event in EVENTS for flag in CONDITIONS}
-    if mechanism_id not in pairs:
+    if type(horizon) is not int or horizon not in HORIZONS:
+        raise ValueError("Unknown discovery horizon.")
+    if mechanism_id not in PROBE_PAIRS:
         raise ValueError("Unknown discovery mechanism.")
-    event, flag = pairs[mechanism_id]
+    event, flag = PROBE_PAIRS[mechanism_id]
     spec = {"indicators": [{"id": "probe", "kind": "discovery_v1"}]}
     for side, sign in (("long", 1), ("short", -1)):
         spec[f"entry_{side}"] = {"logic": "and", "conditions": [
             {"left": f"probe_{event}", "op": "==", "right": sign},
-            {"left": f"probe_{flag}", "op": "==", "right": 1},
+            {"left": f"probe_{flag}", "op": "==", "right": sign if flag == "btc_rel_strength" else 1},
         ]}
     # A time stop on its own activates full sizing and drops the default ATR stop.
     defaults = default_controls()
     profile = {key: defaults[key] for key in ("sizing_mode", "risk_per_trade", "atr_stop_multiplier")}
-    profile["time_stop_bars"] = HORIZON
+    profile["time_stop_bars"] = horizon
     return {"spec": spec, "trade_mode": "both", "leverage": 1., "execution_profile": profile}
 
 

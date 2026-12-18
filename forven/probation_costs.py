@@ -22,6 +22,7 @@ from forven.transition_evidence import evidence_timestamp, result_object
 log = logging.getLogger(__name__)
 
 _KEY = "forven:probation:netted_costs:"
+_CURSOR = "forven:probation:cost_sweep_cursor"
 _BUFFER = timedelta(seconds=120)
 
 
@@ -91,10 +92,12 @@ def _account() -> tuple[bool, str | None]:
 
 
 def _book(conn: sqlite3.Connection, coin: str) -> list[dict]:
-    return [dict(r) for r in conn.execute(
+    cursor = conn.execute(
         """SELECT * FROM trades WHERE UPPER(asset)=? AND LOWER(COALESCE(execution_type, 'live')) LIKE 'live%'
            ORDER BY id""", (coin.upper(),),
-    )]
+    )
+    cursor.row_factory = sqlite3.Row
+    return [dict(r) for r in cursor]
 
 
 def _overlap(trade: dict, book: list[dict], account: str) -> list[dict]:
@@ -112,6 +115,24 @@ def _overlap(trade: dict, book: list[dict], account: str) -> list[dict]:
     return others
 
 
+def _history_start(trades: list[dict], books: dict[str, list[dict]], account: str) -> datetime:
+    """Include earlier entries sharing a flatten even if they are outside probation."""
+    first = min(evidence_timestamp(t["opened_at"]) for t in trades)
+    for trade in trades:
+        sd = _meta(trade)
+        if sd.get("netting_close_mode") not in ("disaster_stop", "kill_switch_flatten"):
+            continue
+        for row in _overlap(trade, books[str(trade["asset"]).upper()], account):
+            other = _meta(row)
+            if (other.get("netting_close_mode") == sd["netting_close_mode"]
+                    and other.get("exit_exchange_order_id") == sd.get("exit_exchange_order_id")
+                    and other.get("exit_exchange_order_ids") == sd.get("exit_exchange_order_ids")):
+                opened = evidence_timestamp(row["opened_at"])
+                if opened and opened < first:
+                    first = opened
+    return first
+
+
 def _stored(conn: sqlite3.Connection, sid: str) -> dict:
     row = conn.execute("SELECT value FROM kv WHERE key=?", (_KEY + sid,)).fetchone()
     return (result_object(row[0]) or {}) if row else {}
@@ -126,20 +147,29 @@ def _valid_receipt(receipt: object, snapshot: str) -> bool:
             and receipt.get("checksum") == _digest([snapshot, costs]))
 
 
-def attach(conn: sqlite3.Connection, sid: str, trades: list[dict]) -> None:
+def attach(conn: sqlite3.Connection, sid: str, trades: list[dict], *, receipts_only: bool = False) -> None:
     """Annotate the in-memory decision sample. Include dependencies in the writer's hash."""
     shared = [(t, sd) for t in trades if (sd := _meta(t)).get("netting_account")]
     if not shared:
         return
+    saved = _stored(conn, sid)
+    if receipts_only:
+        # A report never initiates verification. Skip reading an asset's entire
+        # history when there is no saved receipt to check against it.
+        shared = [(t, sd) for t, sd in shared if str(t["id"]) in saved]
+        if not shared:
+            return
     _, account = _account()
     if not account:
         return
-    saved = _stored(conn, sid)
     books: dict[str, list[dict]] = {}
     for trade, sd in shared:
+        retry_ids = sd.get("exit_exchange_order_ids")
+        has_retries = (sd.get("netting_close_mode") == "kill_switch_flatten"
+                       and isinstance(retry_ids, list) and len(retry_ids) >= 2)
         if (sd.get("netting") is not True or sd.get("netting_account") != account
                 or sd.get("netting_close_account") != account or any(sd.get(flag) for flag in UNRESOLVED_COST_FLAGS)
-                or not sd.get("entry_exchange_order_id") or not sd.get("exit_exchange_order_id")):
+                or not sd.get("entry_exchange_order_id") or not (sd.get("exit_exchange_order_id") or has_retries)):
             continue
         asset = trade["asset"]
         if not asset:
@@ -284,7 +314,7 @@ def review(sid: str, version: str) -> dict:
         conn.execute("BEGIN")
         trades, entry = _review_inputs(conn, sid, version)
         books = {coin.upper(): _book(conn, coin) for coin in {str(t["asset"]) for t in trades}}
-    first = min(evidence_timestamp(t["opened_at"]) for t in trades)
+    first = _history_start(trades, books, account)
     last = max(evidence_timestamp(t["closed_at"]) for t in trades)
     if last > datetime.now(timezone.utc) or any(_meta(t).get("netting_account") != account for t in trades):
         raise probation.ProbationError("Check trade times and the netting account.")
@@ -335,13 +365,14 @@ def review_all_pending(
 
     with db.kv_read_scope() as conn:
         conn.execute("BEGIN")
+        cursor = db.kv_get(_CURSOR, "")
         rows = conn.execute(
             """SELECT p.strategy_id, p.entered_at
                FROM strategy_probation p
                JOIN strategies s ON s.id = p.strategy_id
                WHERE p.state IN ('active', 'paused')
                  AND s.stage IN ('live_graduated', 'live', 'deployed')
-               ORDER BY p.strategy_id""",
+               ORDER BY p.strategy_id <= ?, p.strategy_id""", (str(cursor),),
         ).fetchall()
         for rec in rows:
             if len(candidates) >= max_strategies:
@@ -370,7 +401,6 @@ def review_all_pending(
             ):
                 summary["skipped_stale"] += 1
                 continue
-            opened_times: list[datetime] = []
             closed_times: list[datetime] = []
             valid_times = True
             for trade in pending:
@@ -379,24 +409,27 @@ def review_all_pending(
                 if not opened or not closed or opened >= closed or closed > now:
                     valid_times = False
                     break
-                opened_times.append(opened)
                 closed_times.append(closed)
             if not valid_times:
                 log.warning("Probation cost verify skipped %s due to invalid or future trade timestamps", sid)
                 summary["errors"] += 1
                 continue
-            strat_first = min(opened_times)
-            strat_last = max(closed_times)
-            first = strat_first if first is None or strat_first < first else first
-            last = strat_last if last is None or strat_last > last else last
             for trade in pending:
                 coin = str(trade["asset"]).upper()
                 if coin not in books:
                     books[coin] = _book(conn, coin)
+            strat_first = _history_start(pending, books, account)
+            strat_last = max(closed_times)
+            first = strat_first if first is None or strat_first < first else first
+            last = strat_last if last is None or strat_last > last else last
             candidates.append((sid, version, entry, pending))
 
     if not candidates or first is None or last is None:
         return summary
+
+    if len(candidates) == max_strategies and len(rows) > max_strategies:
+        # A permanently held or unreadable batch must not monopolize every run.
+        db.kv_set(_CURSOR, candidates[-1][0])
 
     try:
         fills, funding = _read_account(network, account, first, last)

@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import sqlite3
+import threading
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pandas as pd
 import pytest
 
-from forven import creation_markets, discovery as d, live_attribution, strategy_creation as creation
+from forven import creation_markets, discovery as d, live_attribution, scheduler, strategy_creation as creation
 from forven.creation_research import (
     EXPLORATION_FLOOR_SHARE,
     LIVE_ATTRIBUTION_SUMMARY_KEY,
@@ -21,7 +23,7 @@ from forven.creation_research import (
     empty_discovery_feedback,
     load_discovery_feedback,
 )
-from forven.db import get_db, kv_set
+from forven.db import get_db, kv_get, kv_set
 from forven.research_holdout import current_cutoff, normalize_settings
 
 NOW = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
@@ -37,6 +39,7 @@ def _probe(event: str = "range_break", condition: str = "activity") -> d.Probe:
 
 def _fresh_summary(**overrides: Any) -> dict[str, Any]:
     base: dict[str, Any] = {
+        "schema_version": live_attribution.SUMMARY_SCHEMA_VERSION,
         "window_days": 90,
         "generated_at": (NOW - timedelta(hours=2)).isoformat(),
         "since": (NOW - timedelta(days=90)).isoformat(),
@@ -49,9 +52,9 @@ def _fresh_summary(**overrides: Any) -> dict[str, Any]:
         },
         "by_regime": {},
         "by_family": {
-            "rsi_momentum": {"count": 12, "strategy_count": 2, "win_rate": 0.42, "decay_bps": -55.0},
-            "funding": {"count": 8, "strategy_count": 1, "win_rate": 0.62, "decay_bps": 18.5},
-            "ema_cross": {"count": 3, "strategy_count": 1, "win_rate": 0.33, "decay_bps": -120.0},
+            "rsi_momentum": {"count": 15, "decay_count": 12, "strategy_count": 2, "win_rate": 0.42, "decay_bps": -55.0},
+            "funding": {"count": 8, "decay_count": 8, "strategy_count": 1, "win_rate": 0.62, "decay_bps": 18.5},
+            "ema_cross": {"count": 10, "decay_count": 3, "strategy_count": 1, "win_rate": 0.33, "decay_bps": -120.0},
         },
         "overlap_pairs": [
             {"strategy_a": "S100", "strategy_b": "S200", "co_entries": 5, "jaccard_overlap": 0.71},
@@ -86,6 +89,94 @@ def _make_minimal_db() -> sqlite3.Connection:
 
 def test_summary_kv_key_matches_live_attribution() -> None:
     assert LIVE_ATTRIBUTION_SUMMARY_KEY == live_attribution.SUMMARY_KV_KEY
+
+
+def test_attribution_schedule_preserves_operator_settings_on_upgrade(forven_db: object) -> None:
+    scheduler.seed_forven_jobs()
+    job_id = "forven-live-attribution"
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM scheduler_jobs WHERE id=?", (job_id,)).fetchone()
+        assert row["enabled"] == 1 and row["schedule_type"] == "interval"
+        assert int(row["schedule_expr"]) == 24 * 60 * 60 * 1000
+        assert datetime.fromisoformat(row["next_run_at"]) <= datetime.now(timezone.utc) + timedelta(minutes=5)
+        conn.execute("DELETE FROM scheduler_jobs WHERE id=?", (job_id,))
+        conn.execute("UPDATE scheduler_jobs SET enabled=0 WHERE id='forven-weekly-review'")
+
+    # Simulate an upgrade from the previous release. A full reseed would
+    # re-enable the weekly review and overwrite customized job schedules.
+    assert scheduler.reconcile_forven_jobs() == {"removed": 0, "added": 0}
+    with get_db() as conn:
+        assert conn.execute("SELECT enabled FROM scheduler_jobs WHERE id='forven-weekly-review'").fetchone()[0] == 0
+        conn.execute("UPDATE scheduler_jobs SET enabled=0, schedule_expr='43200000' WHERE id=?", (job_id,))
+    scheduler.reconcile_forven_jobs()
+    scheduler.seed_forven_jobs()
+    with get_db() as conn:
+        row = conn.execute("SELECT enabled, schedule_expr FROM scheduler_jobs WHERE id=?", (job_id,)).fetchone()
+        assert tuple(row) == (0, "43200000")
+
+
+def test_scheduled_summary_reaches_research_and_survives_failed_refresh(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.test_live_attribution import _insert_backtest, _insert_strategy, _insert_trade
+
+    scheduler.seed_forven_jobs()
+    with get_db() as conn:
+        job = dict(conn.execute("SELECT * FROM scheduler_jobs WHERE id='forven-live-attribution'").fetchone())
+        _insert_strategy(conn, "S1", stype="rsi_momentum")
+        _insert_backtest(conn, "bt-s1", "S1", {"avg_trade_pct": 0.02})
+        for idx in range(5):
+            _insert_trade(conn, str(idx), "S1", exit_lag_bps=None)
+        _insert_trade(conn, "excluded", "S1", extra_signal_data={"funding_complete": False})
+    assert scheduler._should_run_scheduler_job_in_background(job)
+    refresh = live_attribution.refresh_daily_summary
+    main_thread = threading.get_ident()
+
+    def refresh_at_fixed_time() -> dict[str, Any]:
+        assert threading.get_ident() != main_thread
+        return refresh(now=NOW)
+
+    monkeypatch.setattr(live_attribution, "refresh_daily_summary", refresh_at_fixed_time)
+    assert asyncio.run(scheduler.run_job(job)) == ("ok", "5 reconciled live closes, 1 excluded")
+    summary = kv_get(LIVE_ATTRIBUTION_SUMMARY_KEY)
+    with get_db() as conn:
+        feedback = load_discovery_feedback(conn, now=NOW)
+    assert feedback["has_signal"]
+    family = summary["by_strategy"]["S1"]["family"]
+    assert feedback["family_decay"][family]["live_count"] == 5
+    assert feedback["family_decay"][family]["decay_bps"] == -100
+
+    def fail_refresh() -> None:
+        raise sqlite3.OperationalError("temporary read failure")
+
+    monkeypatch.setattr(live_attribution, "refresh_daily_summary", fail_refresh)
+    assert asyncio.run(scheduler.run_job(job)) == ("error", "temporary read failure")
+    assert kv_get(LIVE_ATTRIBUTION_SUMMARY_KEY) == summary
+
+
+def test_feedback_rejects_unversioned_future_and_invalid_comparisons() -> None:
+    conn = _make_minimal_db()
+    baseline = load_discovery_feedback(conn, now=NOW)
+    legacy = _fresh_summary()
+    legacy.pop("schema_version")
+    for summary in (
+        legacy,
+        _fresh_summary(schema_version=1),
+        _fresh_summary(generated_at=(NOW + timedelta(minutes=1)).isoformat()),
+        _fresh_summary(generated_at="invalid"),
+    ):
+        conn.execute("INSERT OR REPLACE INTO kv VALUES (?, ?)", (LIVE_ATTRIBUTION_SUMMARY_KEY, json.dumps(summary)))
+        assert load_discovery_feedback(conn, now=NOW) == baseline
+    for count in (None, True, "5", float("inf"), 5.5, -1, 0, 4, 11):
+        summary = _fresh_summary(
+            by_family={"rsi": {"count": 10, "decay_count": count, "decay_bps": -150.0}},
+            by_close_reason={},
+            overlap_pairs=[],
+        )
+        conn.execute("INSERT OR REPLACE INTO kv VALUES (?, ?)", (LIVE_ATTRIBUTION_SUMMARY_KEY, json.dumps(summary)))
+        feedback = load_discovery_feedback(conn, now=NOW)
+        assert not feedback["has_signal"]
+        assert creation.format_discovery_feedback(feedback) == ""
 
 
 def test_missing_empty_invalid_and_stale_summary_preserves_baseline() -> None:

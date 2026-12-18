@@ -44,6 +44,7 @@ def on_scheduled_backup(callback: Callable[[], None] | None) -> None:
 _PROBATION_WATCHDOG_JOB_ID = "forven-probation-watchdog"
 _PROBATION_COST_VERIFY_JOB_ID = "forven-probation-cost-verify"
 _PROBATION_COST_VERIFY_TIMEOUT = 180
+_LIVE_ATTRIBUTION_JOB_ID = "forven-live-attribution"
 _PROBATION_LIVE_TIMEOUT = 300
 _PROBATION_PAPER_TIMEOUT = 1200
 
@@ -68,6 +69,7 @@ _DEFAULT_JOB_IDS = {
     "forven-live-graduation-scan",
     "forven-probation-watchdog",
     "forven-probation-cost-verify",
+    _LIVE_ATTRIBUTION_JOB_ID,
     "forven-scanner-signal",
     "forven-scanner-hourly",
     "forven-recalibration",
@@ -240,6 +242,7 @@ _BACKGROUND_SCHEDULER_JOB_KINDS = {
     "scanner_signal_run",
     "probation_tick",
     "probation_cost_verify",
+    "live_attribution",
     "strategy_creation",
     "evolution_testing",
     # Graduation ends with a research-recovery sweep that may re-certify every
@@ -809,6 +812,21 @@ def migrate_probation_cost_verify() -> bool:
     return True
 
 
+def _ensure_live_attribution_job() -> None:
+    """Preserve the operator's schedule and enabled flag, including on a reseed."""
+    with get_db() as conn:
+        if conn.execute("SELECT 1 FROM scheduler_jobs WHERE id=?", (_LIVE_ATTRIBUTION_JOB_ID,)).fetchone():
+            return
+    add_job(
+        job_id=_LIVE_ATTRIBUTION_JOB_ID,
+        name="Daily Live Attribution",
+        schedule_type="interval",
+        schedule_expr="86400000",
+        command="live-attribution",
+        payload={"kind": "live_attribution"},
+    )
+
+
 # Jobs with a long interval that must still run soon after they are first
 # created. A plain interval job's first run is "now + interval", so the 30-day
 # Binance Vision backfill never ran on a new install (or after any reseed)
@@ -840,6 +858,7 @@ def migrate_bv_backfill_cadence() -> bool:
 
 _FIRST_RUN_SOON_JOB_IDS: dict[str, float] = {
     "forven-data-bv-backfill": 10 * 60.0,
+    _LIVE_ATTRIBUTION_JOB_ID: 5 * 60.0,
 }
 
 
@@ -1303,6 +1322,7 @@ def _job_running_stale_seconds(job: dict) -> int:
         "risk_audit",
         "regime_update",
         "decay_tracker",
+        "live_attribution",
         "slippage_monitor",
         "recalibrate",
         "decay_kill_switch",
@@ -1897,9 +1917,19 @@ async def run_job(job: dict) -> tuple[str, str | None]:
                 if verified or held or skipped or errors:
                     note = f"{verified} verified, {held} held, {skipped} stale, {errors} error(s)"
                     log.info("Probation cost verification (%d strategies): %s", checked, note)
-                    return "ok", note
+                    return ("error" if errors else "ok"), note
                 return "ok", f"{checked} checked, no changes"
-            return "ok", None
+            return "error", "Probation cost verification returned no summary"
+
+        if kind == "live_attribution":
+            from forven.live_attribution import refresh_daily_summary
+
+            summary = await _run_sync_job(refresh_daily_summary)
+            overall = summary["overall"]
+            return "ok", (
+                f"{overall['count']} reconciled live closes, "
+                f"{overall['incomplete_or_unreconciled']} excluded"
+            )
 
         if kind == "live_graduation_scan":
             from forven.live_graduation import run_live_graduation_scan
@@ -3433,6 +3463,7 @@ def seed_forven_jobs():
 
     # 5.5e. Read-only netted-cost verification for live probation trades — hourly.
     _add_probation_cost_verify_job()
+    _ensure_live_attribution_job()
 
     # 5.6. Adaptive regime recalibration — Every 30 minutes
     add_job(
@@ -3761,6 +3792,7 @@ def reconcile_forven_jobs() -> dict[str, int]:
     migrate_data_sla_collector()
     migrate_probation_watchdog()
     migrate_probation_cost_verify()
+    _ensure_live_attribution_job()
     # Expected ids are dynamic — the Propr mirror job counts as a default only
     # while its flag is on, so disabling it reaps the job here and re-enabling
     # restores it via the reseed below. Retired jobs (portfolio allocator,

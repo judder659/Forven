@@ -2520,8 +2520,8 @@ def get_user_fills(
             fills = _with_breaker("account", hl_account_breaker, info.user_fills, address)
     except AttributeError as exc:
         # HL-FILLS-1: an info client without a fills API is a MISSING CAPABILITY,
-        # not a transient error — every exit-price recovery silently degrades to
-        # the reconcile-time mid for as long as it lasts. Debug hid that for the
+        # not a transient error — recovered closes will have unknown PnL
+        # for as long as it lasts. Debug hid that for the
         # whole life of the direct-/info fallback client; warn so it is visible.
         log.warning(
             "get_user_fills: info client %s exposes no fills API (%s) — exit-price "

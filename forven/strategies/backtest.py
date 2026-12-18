@@ -8325,13 +8325,15 @@ def walk_forward(
         settings.get("walkforward_cv_method", wfa_cfg.get("cv_method", "rolling"))
         or "rolling"
     )
+    from forven.validation_gaps import DEFAULT_EMBARGO_PCT, DEFAULT_PURGE_GAP
+
     resolved_purge_gap = max(
         0,
-        int(settings.get("walkforward_purge_gap", wfa_cfg.get("purge_gap", 0)) or 0),
+        int(settings.get("walkforward_purge_gap", wfa_cfg.get("purge_gap", DEFAULT_PURGE_GAP)) or 0),
     )
     resolved_embargo_pct = max(
         0.0,
-        float(settings.get("walkforward_embargo_pct", wfa_cfg.get("embargo_pct", 0.0)) or 0.0),
+        float(settings.get("walkforward_embargo_pct", wfa_cfg.get("embargo_pct", DEFAULT_EMBARGO_PCT)) or 0.0),
     )
 
     # P25-1: Log resolved WFA config for auditability

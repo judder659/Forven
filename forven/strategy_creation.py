@@ -357,24 +357,36 @@ def _discovery_assignment(task: sqlite3.Row | None, *, running: bool) -> tuple[d
         return None
 
     from forven.creation_research import QUESTIONS
-    from forven.discovery import CONDITIONS, EVENTS, TRIALS, VERSION
+    from forven.discovery import (
+        CONDITIONS, EVENTS, HORIZONS, INTERVAL, PANEL_TRIALS, PANEL_VERSION, PROBE_PAIRS, TRIALS, VERSION,
+    )
 
     study = payload.get("discovery")
-    if (not isinstance(study, dict) or type(study.get("version")) is not int or study["version"] != VERSION
+    if (not isinstance(study, dict) or type(study.get("version")) is not int
             or not isinstance(study.get("mechanism_id"), str)):
         return None
     key = study["mechanism_id"]
-    if study.get("kind") == "challenge" and key in {f"{e}_{c}" for e in EVENTS for c in CONDITIONS}:
+    version = study["version"]
+    identity = {"task_id": task["id"], "version": version, "mechanism_id": key}
+    if study.get("kind") == "challenge":
+        if version == PANEL_VERSION:
+            horizon = study.get("horizon")
+            if (key not in PROBE_PAIRS or type(horizon) is not int or horizon not in HORIZONS
+                    or study.get("timeframe") != INTERVAL):
+                return None
+            identity["horizon"] = horizon
+            trials = PANEL_TRIALS
+        elif version == VERSION and key in {f"{e}_{c}" for e in EVENTS for c in CONDITIONS}:
+            trials = TRIALS
+        else:
+            return None
         _selection_date(study.get("end_exclusive"))
-        trials = TRIALS
-    elif study.get("kind") == "explore" and key in QUESTIONS:
+    elif version == VERSION and study.get("kind") == "explore" and key in QUESTIONS:
         trials = 0
     else:
         return None
-    return {
-        "task_id": task["id"], "version": VERSION, "mechanism_id": key,
-        "end_exclusive": study.get("end_exclusive") if trials else None, "trials": trials,
-    }, payload
+    # Ignore mutable payload counts. The version fixes the tested grid.
+    return {**identity, "end_exclusive": study.get("end_exclusive") if trials else None, "trials": trials}, payload
 
 
 def _assigned_pair(payload: dict) -> tuple[str, str] | None:
@@ -606,12 +618,13 @@ def _preview_ledger_key(study: dict) -> str:
 def _record_comparison_control(plan: DiscoveryPlan, request: dict) -> None:
     """Keep only digests of measured rules. Caller holds the preview ledger writer."""
     from forven.creation_experiment import assigned_prototype, without_entry_filter
+    from forven.discovery import HORIZON
     from forven.creation_trials import preview_fingerprint
     from forven.db import kv_get, kv_set
 
     spec = request.get("spec")
     if "assigned_probe" in request:
-        spec = assigned_prototype(plan.study["mechanism_id"])["spec"]
+        spec = assigned_prototype(plan.study["mechanism_id"], horizon=plan.study.get("horizon", HORIZON))["spec"]
     if not isinstance(spec, dict):
         raise ValueError("Cannot identify the proposed rule in the paired comparison.")
     control, _ = without_entry_filter(spec)
@@ -726,6 +739,8 @@ def discovery_provenance(task_display_id: str | None) -> dict[str, Any] | None:
                     or not all(k in original for k in fields)):
                 raise ValueError("Cannot verify the study attached to this discovery task.")
             study = {k: original[k] for k in fields}
+            if "horizon" in original:
+                study["horizon"] = original["horizon"]
         else:
             assignment = _discovery_assignment(task, running=False)
             if assignment is None:
@@ -813,8 +828,9 @@ def _research_panel(universe: list[str], created_at: str) -> tuple[list[Probe], 
         generation_calendar(symbol, tf, created_at=created_at, settings=snapshot, stage_days=stage_days).validation_not_before
         for symbol in universe
     ))
-    start = end - discovery.REPEAT - discovery.FIT - discovery.WARMUP * discovery.BAR
+    start = end - discovery.REPEAT - discovery.FIT - discovery.PANEL_WARMUP * discovery.BAR
     frames = {}
+    reference = None
     with local_market_replay():
         for symbol in universe:
             try:
@@ -824,15 +840,26 @@ def _research_panel(universe: list[str], created_at: str) -> tuple[list[Probe], 
                 )
                 market = (frame.attrs.get("forven_candle_source") or {}).get("symbol")
                 if (frame.empty or normalize_symbol(market).symbol != symbol or frame.index.max() >= end
-                        or "funding_rate" not in frame or not frame.funding_rate.notna().any()):
+                        or not frame.index.is_unique or not frame.index.is_monotonic_increasing):
                     continue
-                frames[symbol] = frame
+                if symbol == discovery.BTC_REFERENCE:
+                    reference = discovery.aligned_btc_close(frame, frame.index)
+                if "funding_rate" in frame and frame.funding_rate.notna().any():
+                    # Never accept an incidental reference column outside this panel.
+                    frames[symbol] = frame.drop(columns="btc_close", errors="ignore")
             except Exception as exc:
                 # An unavailable panel member cannot receive or support a claim.
                 log.debug("Skipping unavailable discovery series %s (%s)", symbol, type(exc).__name__)
     if len(frames) < 3:
         return [], "", fee, slippage
-    studies = discovery.study(frames, end=end, fee_bps=fee, slippage_bps=slippage)
+    if reference is not None:
+        for symbol, frame in frames.items():
+            if symbol != discovery.BTC_REFERENCE:
+                frame["btc_close"] = reference.reindex(frame.index)
+    studies = discovery.study(
+        frames, end=end, fee_bps=fee, slippage_bps=slippage,
+        horizons=discovery.HORIZONS, include_extended=True,
+    )
     return studies, end.isoformat(), fee, slippage
 
 
@@ -1127,6 +1154,10 @@ def run_creation_cycle() -> dict[str, Any]:
                 description += f"\n\n{feedback_section}"
             input_data["discovery"] = dict(question.record)
             peers = [m for m in universe if m != market]
+            if question.record["mechanism_id"].endswith("_btc_rel_strength"):
+                from forven.discovery import BTC_REFERENCE
+
+                peers = [m for m in peers if m != BTC_REFERENCE]
             if market and peers:
                 peer = peers[(ordinal - 1) % len(peers)]
                 input_data["discovery"]["comparison_market"] = peer

@@ -53,7 +53,9 @@ def _insert_trade(
 ) -> None:
     sd_raw = json.dumps(signal_data) if isinstance(signal_data, dict) else signal_data
     opened = opened_at if opened_at is not None else _iso(24.0)
-    closed = closed_at if closed_at is not None else (_iso(20.0) if status == "CLOSED" else None)
+    closed = closed_at
+    if closed is None and status == "CLOSED":
+        closed = (datetime.fromisoformat(opened) + timedelta(hours=4)).isoformat()
     conn.execute(
         """INSERT INTO trades (
                id, strategy, strategy_id, asset, symbol, direction,
@@ -290,7 +292,7 @@ class TestEvaluateMakerShadow:
 
     def test_timeout_bars_window_is_respected(self) -> None:
         conn = _make_conn()
-        _insert_trade(conn, "t1", direction="long", entry_price=100.0, opened_at=_iso(24))
+        _insert_trade(conn, "t1", direction="long", entry_price=100.0, opened_at=_iso(24), closed_at=_iso(16))
 
         two_bars = [{"low": 101.0, "high": 102.0}, {"low": 99.0, "high": 102.0}]
         res_1 = maker_shadow.evaluate_maker_shadow_from_conn(
@@ -329,7 +331,7 @@ class TestEvaluateMakerShadow:
                 entry_price=100.0,
                 net_pnl_pct=0.005,
                 opened_at=_iso(4.0 * (idx + 1)),
-                closed_at=_iso(4.0 * idx + 1.0),
+                closed_at=_iso(4.0 * idx),
             )
         bar = [{"low": 99.0, "high": 102.0}] if filled else [{"low": 101.0, "high": 102.0}]
         res = maker_shadow.evaluate_maker_shadow_from_conn(
@@ -342,6 +344,50 @@ class TestEvaluateMakerShadow:
         )
         assert res["total_evaluated"] == count
         assert res["recommendation"] == expected_rec
+
+    @pytest.mark.parametrize(
+        ("crossed", "missing_return", "expected"),
+        [
+            (True, 0.02, "insufficient_coverage"),
+            (False, -0.20, "insufficient_coverage"),
+            (True, 0.001, "candidate_for_live_trial"),
+            (False, -0.001, "keep_taker"),
+        ],
+    )
+    def test_missing_window_can_reverse_result(self, crossed: bool, missing_return: float, expected: str) -> None:
+        conn = _make_conn()
+        for i in range(30):
+            _insert_trade(conn, str(i), net_pnl_pct=0.005)
+        _insert_trade(conn, "unknown", net_pnl_pct=missing_return, closed_at=_iso(23.5))
+        result = maker_shadow.evaluate_maker_shadow_from_conn(
+            conn, now=NOW, bar_loader=lambda *_: [{"low": 99.0 if crossed else 101.0, "high": 102.0}],
+        )
+        assert result["coverage_pct"] == round(3000 / 31, maker_shadow._PCT_DIGITS)
+        assert result["filled_count"] + result["missed_count"] == 30
+        assert result["recommendation"] == expected
+
+    def test_kernel_fee_savings_and_price_improvement_are_equity_scaled(self) -> None:
+        conn = _make_conn()
+        _insert_trade(conn, "scaled", signal_data={"pnl_is_equity_fraction": True, "kernel_size_fraction": 0.25})
+        conn.execute("UPDATE trades SET leverage=2 WHERE id='scaled'")
+        result = maker_shadow.evaluate_maker_shadow_from_conn(
+            conn, offset_bps=10, bar_loader=lambda *_: [{"low": 98, "high": 102}], now=NOW,
+        )
+        assert result["delta_pnl_pct"] == pytest.approx(0.0013 * 2 * 0.25)
+
+    def test_custom_loader_cannot_use_post_exit_bars(self) -> None:
+        conn = _make_conn()
+        _insert_trade(conn, "one", opened_at=_iso(24), closed_at=_iso(20))
+        bars = [{"low": 101, "high": 102}, {"low": 98, "high": 102}]
+        result = maker_shadow.evaluate_maker_shadow_from_conn(
+            conn, timeout_bars=2, bar_loader=lambda *_: bars, now=NOW,
+        )
+        assert result["filled_count"] == 0
+        assert result["missed_count"] == 1
+        result = maker_shadow.evaluate_maker_shadow_from_conn(
+            conn, bar_loader=lambda *_: [{"timestamp": _iso(20), "low": 90, "high": 102}], now=NOW,
+        )
+        assert result["total_evaluated"] == 0
 
     def test_empty_database_without_trades_table(self) -> None:
         conn = sqlite3.connect(":memory:")
@@ -419,6 +465,51 @@ class TestParquetLoaderAndCli:
         assert res["trades_without_bar_data"] == 2
         assert res["filled_count"] == 1
         assert res["missed_count"] == 1
+
+    @pytest.mark.parametrize("boundary", ["before", "equal", "straddled", "timeout"])
+    def test_cross_outside_entry_window_is_not_a_fill_or_miss(self, tmp_path: Path, boundary: str) -> None:
+        conn = _make_conn()
+        opened = NOW - timedelta(hours=7, minutes=55)  # 04:05
+        exits = {"before": _iso(7.75), "equal": _iso(4), "straddled": _iso(3), "timeout": _iso(1)}
+        _insert_trade(conn, "early", opened_at=opened.isoformat(), closed_at=exits[boundary])
+        pair = tmp_path / "BTC-USDT"
+        pair.mkdir()
+        pd.DataFrame([
+            {"timestamp": NOW - timedelta(hours=h), "open": 100, "high": 105, "low": 95, "close": 102, "volume": 5}
+            for h in [8, 4]
+        ]).to_parquet(pair / "4h.parquet", index=False)
+        result = maker_shadow.evaluate_maker_shadow_from_conn(conn, ohlcv_dir=tmp_path, now=NOW)
+        assert result["total_evaluated"] == result["filled_count"] == result["missed_count"] == 0
+        assert result["fill_rate_pct"] is None
+        assert result["trades_without_bar_data"] == 1
+        assert result["taker_sum_pnl_pct"] == result["maker_sum_pnl_pct"] == 0
+
+    @pytest.mark.parametrize("cross_at", [0, 5, 10, 15])
+    def test_finer_candles_can_resolve_an_intrabar_exit(self, tmp_path: Path, cross_at: int) -> None:
+        conn = _make_conn()
+        start = NOW - timedelta(hours=8)
+        _insert_trade(conn, "short-window", opened_at=(start + timedelta(minutes=5)).isoformat(),
+                      closed_at=(start + timedelta(minutes=15)).isoformat())
+        pair = tmp_path / "BTC-USDT"
+        pair.mkdir()
+        bars = pd.DataFrame([
+            {"timestamp": start + timedelta(minutes=m), "open": 101, "high": 105,
+             "low": 95 if m == cross_at else 101, "close": 102, "volume": 5}
+            for m in (0, 5, 10, 15)
+        ])
+        bars.to_parquet(pair / "5m.parquet", index=False)
+        result = maker_shadow.evaluate_maker_shadow_from_conn(conn, ohlcv_dir=tmp_path, now=NOW)
+        assert result["total_evaluated"] == 1
+        assert result["filled_count"] == int(cross_at in (5, 10))
+        assert result["missed_count"] == int(cross_at in (0, 15))
+        loader = maker_shadow.make_parquet_bar_loader(ohlcv_dir=tmp_path)
+        assert maker_shadow.evaluate_maker_shadow_from_conn(conn, bar_loader=loader, now=NOW) == result
+
+        # Even an observed cross should not bias the sample when half the window is missing.
+        bars.drop(index=2).to_parquet(pair / "5m.parquet", index=False)
+        result = maker_shadow.evaluate_maker_shadow_from_conn(conn, ohlcv_dir=tmp_path, now=NOW)
+        assert result["total_evaluated"] == 0
+        assert result["trades_without_bar_data"] == 1
 
     def test_cli_opens_database_strictly_read_only(self, tmp_path: Path) -> None:
         db_dir = tmp_path / "ro_dir"

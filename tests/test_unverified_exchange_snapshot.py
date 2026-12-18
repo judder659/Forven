@@ -157,5 +157,6 @@ def test_two_verified_empty_snapshots_still_reconcile_a_true_flatten(
     assert _observed_state(cancel) == ("OPEN", None, 1, 0)
     final = risk.reconcile_exchange_positions(testnet=True)
     assert final["resolved_actions"][0]["action"] == "auto_closed"
-    assert _observed_state(cancel) == ("CLOSED", 110.0, 0, 1)
+    assert final["resolved_actions"][0]["close_incomplete"] is True
+    assert _observed_state(cancel) == ("CLOSED", None, 0, 1)
     cancel.assert_called_once_with("BTC", 456, testnet=True, protective_cleanup=True)

@@ -66,6 +66,13 @@ def _install_scan_stubs(
     def fake_apply(rows: list[dict], diagnostics: dict | None = None) -> list[str]:
         sids = [str(r["strategy_id"]) for r in rows]
         recorded["apply"].append(sids)
+        if diagnostics is not None:
+            for sid in sids:
+                _, seconds = sc._strategy_bar_interval(strategies[sid])
+                diagnostics.setdefault(sid, {
+                    "execution_decision": "kernel_managed", "outcome": "no_action",
+                    "paper_evaluated_close_ts": clock_ts[0] // seconds * seconds,
+                })
         timings = sc._SCAN_EXEC_TIMINGS.get()
         if isinstance(timings, dict):
             timings.setdefault("pooled", 0)
@@ -129,6 +136,7 @@ def test_live_probation_and_manage_live_exits_only_never_skipped(monkeypatch: py
     strategies = {
         "L-FLAT": {"asset": "BTC", "stage": "live_graduated", "timeframe": "4h"},
         "L-OPEN": {"asset": "ETH", "stage": "live", "timeframe": "4h"},
+        "DEPLOYED": {"asset": "XRP", "status": "deployed", "timeframe": "4h"},
         "PROB": {"asset": "SOL", "stage": "probation", "timeframe": "4h"},
         "EXIT-ONLY": {"asset": "BTC", "stage": "paper", "timeframe": "4h", "manage_live_exits_only": True},
     }
@@ -140,8 +148,95 @@ def test_live_probation_and_manage_live_exits_only_never_skipped(monkeypatch: py
     sc._run_scan_impl(execute_positions=True)
 
     evaluated = {sid for batch in calls["matrix"] for sid in batch}
-    assert evaluated == {"L-FLAT", "L-OPEN", "PROB", "EXIT-ONLY"}
+    assert evaluated == {"L-FLAT", "L-OPEN", "PROB", "EXIT-ONLY", "DEPLOYED"}
+    assert calls["matrix"] == [sorted(evaluated)]
     assert sc._PAPER_FLAT_BAR_BUCKET == {}
+
+
+def test_kernel_retries_transient_and_lagging_feed_before_caching(
+    monkeypatch: pytest.MonkeyPatch, forven_db: object,
+) -> None:
+    import pandas as pd
+
+    from forven.strategies.execution_kernel import KernelResult
+
+    clock = [1_700_006_400.0 + 60]
+    strat = {"P": {"asset": "BTC", "stage": "paper", "timeframe": "4h", "params": {}}}
+    apply = sc._apply_execution_actions
+    calls = _install_scan_stubs(monkeypatch, strategies=strat, clock_ts=clock)
+    monkeypatch.setattr(sc, "_apply_execution_actions", apply)
+    monkeypatch.setattr(sc, "_get_account_equity", lambda: 1000.)
+    monkeypatch.setattr(sc, "_paper_container", lambda *a: None)
+    monkeypatch.setattr(sc, "_kernel_walk_cache_key", lambda *a, **kw: None)
+    monkeypatch.setattr(sc, "_paper_sizing_equity", lambda *a: 1000.)
+    latest = pd.Timestamp(1_700_006_400, unit="s", tz="UTC") - pd.Timedelta(hours=4)
+    frame = pd.DataFrame({"close": 100.}, index=pd.date_range(end=latest, periods=240, freq="4h"))
+
+    def fetch(*args: object, **kwargs: object) -> pd.DataFrame:
+        if len(calls["matrix"]) == 1:
+            raise OSError("temporary feed failure")
+        return frame
+
+    monkeypatch.setattr(sc, "fetch_candles", fetch)
+    # A walk ending just one candle early can pass the normal staleness
+    # tolerance, yet it has not seen the close for this new bar.
+    monkeypatch.setattr(sc, "_kernel_walk_cache_get", lambda _: (
+        frame.iloc[:-1] if len(calls["matrix"]) == 2 else frame, KernelResult(),
+    ))
+    for _ in range(4):
+        sc._run_scan_impl(execute_positions=True)
+        clock[0] += 60
+    assert calls["matrix"] == [["P"], ["P"], ["P"]]
+    assert "P" in sc._PAPER_FLAT_BAR_BUCKET
+
+
+@pytest.mark.parametrize("fault", ["missing", "failed", "ledger", "blocked", "container"])
+def test_incomplete_evaluation_retries_even_after_a_warm_deferral(
+    monkeypatch: pytest.MonkeyPatch, fault: str,
+) -> None:
+    start = 1_700_006_400
+    clock = [start + 60.]
+    strategies = {"P": {"asset": "BTC", "stage": "paper", "timeframe": "4h"}}
+    calls = _install_scan_stubs(monkeypatch, strategies=strategies, clock_ts=clock, defer_on_apply=set())
+    sc._PAPER_FLAT_BAR_BUCKET["P"] = ("4h", start // 14400)
+    sc._DEFERRED_PAPER_IDS.add("P")
+    apply = sc._apply_execution_actions
+
+    def flaky(rows: list[dict], diagnostics: dict) -> list[str]:
+        result = apply(rows, diagnostics)
+        if len(calls["apply"]) == 1:
+            if fault == "missing":
+                diagnostics.clear()
+            elif fault == "failed":
+                diagnostics["P"]["execution_decision"] = "failed"
+            elif fault == "ledger":
+                diagnostics["P"]["outcome"] = "unknown"
+            elif fault == "blocked":
+                rows[0]["signal"]["block_reason"] = "missing candles"
+            elif fault == "container":
+                diagnostics["P"] = {
+                    "execution_decision": "kernel_managed_container", "outcome": "no_action",
+                    "coins": ["BTC", "SOL"],
+                    "legs": {"BTC": diagnostics["P"], "SOL": {"execution_decision": "kernel_skip_transient"}},
+                }
+        return result
+
+    monkeypatch.setattr(sc, "_apply_execution_actions", flaky)
+    for _ in range(3):
+        sc._run_scan_impl(execute_positions=True, time_budget_seconds=60)
+        clock[0] += 60
+    assert calls["matrix"] == [["P"], ["P"]]
+
+
+def test_unavailable_position_snapshot_bypasses_warm_cache(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = [1_700_006_400.0 + 60]
+    strategies = {"P": {"asset": "BTC", "stage": "paper", "timeframe": "4h"}}
+    calls = _install_scan_stubs(monkeypatch, strategies=strategies, clock_ts=clock)
+    sc._run_scan_impl(execute_positions=True)
+    monkeypatch.setattr(sc, "_open_position_strategy_ids", lambda: None)
+    sc._run_scan_impl(execute_positions=True)
+    assert calls["matrix"] == [["P"], ["P"]]
+    assert not sc._PAPER_FLAT_BAR_BUCKET
 
 
 def test_open_position_paper_strategy_never_skipped(monkeypatch: pytest.MonkeyPatch) -> None:

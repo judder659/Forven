@@ -810,3 +810,59 @@ export async function getPaperSummary(includeDeployed = false): Promise<PaperSum
 		timestamp: String(payload.timestamp ?? '').trim(),
 	};
 }
+
+interface ReturnStats {
+	count: number;
+	win_rate: number | null;
+	mean_net_pnl_pct: number | null;
+	median_net_pnl_pct: number | null;
+}
+
+interface AttributionTotals extends ReturnStats {
+	return_basis: 'margin';
+	total_pnl_usd: number | null;
+	incomplete_or_unreconciled: number;
+	exclusion_counts: Record<string, number>;
+	cost_basis_counts: Record<string, number>;
+	mean_fees_pct: number | null;
+}
+
+interface AttributionGroup extends ReturnStats {
+	incomplete_count: number;
+	total_pnl_usd: number | null;
+	mean_exit_lag_bps: number | null;
+	median_exit_lag_bps: number | null;
+	max_exit_lag_bps: number | null;
+}
+
+interface BaselineComparison extends ReturnStats {
+	incomplete_count: number;
+	decay_count: number;
+	bt_avg_trade_pct: number | null;
+	live_at_backtest_size_pct: number | null;
+	decay_bps: number | null;
+}
+
+/** Returns are fractions. Only entries with a matching baseline contribute to decay. */
+export interface LiveAttributionReport {
+	schema_version: number;
+	window_days: number;
+	generated_at: string;
+	since: string;
+	overall: AttributionTotals;
+	paper_matched: AttributionTotals & { unmatched_count: number };
+	by_close_reason: Record<string, AttributionGroup>;
+	by_regime: Record<string, AttributionGroup>;
+	by_family: Record<string, BaselineComparison & { strategy_count: number; total_pnl_usd: number | null }>;
+	by_strategy: Record<string, BaselineComparison & {
+		family: string;
+		stage: string | null;
+		pnl_usd: number | null;
+		median_round_trip_lag_bps: number | null;
+	}>;
+	overlap_pairs: Array<{ strategy_a: string; strategy_b: string; co_entries: number; jaccard_overlap: number }>;
+}
+
+export function getLiveAttribution(days = 90): Promise<LiveAttributionReport> {
+	return fetchApi(`/analytics/live-attribution?days=${days}`);
+}

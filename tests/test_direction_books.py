@@ -544,7 +544,7 @@ class TestFillLedgerRecoveryH4:
     """H4: ghost-close recovers the TRUE exit/fee from the fill ledger, not the
     reconcile-time mid."""
 
-    _OPENED = "2020-01-01T00:00:00+00:00"
+    _OPENED = "1970-01-01T00:00:00+00:00"
 
     def test_recovers_weighted_exit_and_fee(self, monkeypatch):
         import forven.exchange.risk as risk
@@ -584,7 +584,7 @@ class TestFillLedgerRecoveryH4:
 
     def test_missing_opened_at_bails_to_none(self, monkeypatch):
         # No lower time bound -> cannot isolate this position's close -> bail
-        # (caller falls back to the reconcile-time mid).
+        # without assigning any price.
         import forven.exchange.risk as risk
         fills = [{"coin": "BTC", "dir": "Close Long", "px": "100", "sz": "1", "fee": "0.5", "time": 1000}]
         monkeypatch.setattr("forven.exchange.hyperliquid.get_user_fills", lambda *a, **k: fills)

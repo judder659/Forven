@@ -1,6 +1,6 @@
 """Causal event studies for autonomous research, never an admission verdict.
 
-Six base events and three modifiers are fixed in advance. A control is an
+The event, modifier and horizon grids are fixed in advance. A control is an
 earlier, non-overlapping occurrence of the *same* event without the modifier,
 on the same market and side in the same weekly trend direction. A positive
 difference is a question for the developer to test, not a tradable return.
@@ -20,13 +20,16 @@ import pandas as pd
 from forven.strategies.execution_costs import round_trip_drag, trade_drag
 from forven.strategies.funding import funding_intervals
 
-VERSION = 1
+VERSION = 1  # Original six-bar assignments and unscreened research questions.
+PANEL_VERSION = 2
+BTC_REFERENCE = "BTC/USDT"
 INTERVAL = "4h"
 BAR = pd.Timedelta(hours=4)
 HORIZON = 6
 HORIZONS: tuple[int, ...] = (2, 6, 18, 42)
 WARMUP = 90
 _FUNDING_WINDOW = 180  # 30 days on 4h bars
+PANEL_WARMUP = max(WARMUP, _FUNDING_WINDOW + 1)  # Includes the lag before the first signal.
 _REL_WINDOW = 42  # 7 days on 4h bars
 FIT = pd.Timedelta(days=540)
 REPEAT = pd.Timedelta(days=180)
@@ -53,7 +56,7 @@ CONDITIONS = {
 TRIALS = len(EVENTS) * len(CONDITIONS)
 
 # Opt-in extended alpha discovery signals (strictly causal, shifted >= 1 bar).
-# Keep EVENTS / CONDITIONS / TRIALS fixed for default callers and discovery_v1.
+# Keep EVENTS / CONDITIONS / TRIALS fixed for original assignments.
 EXTENDED_EVENTS: dict[str, str] = {
     "funding_extreme_unwind": (
         "reversal when prior funding rate exceeded its rolling 30-day 5th/95th "
@@ -66,6 +69,25 @@ EXTENDED_CONDITIONS: dict[str, str] = {
 }
 ALL_EVENTS: dict[str, str] = {**EVENTS, **EXTENDED_EVENTS}
 ALL_CONDITIONS: dict[str, str] = {**CONDITIONS, **EXTENDED_CONDITIONS}
+PANEL_TRIALS = len(ALL_EVENTS) * len(ALL_CONDITIONS) * len(HORIZONS)
+PROBE_PAIRS = {f"{event}_{flag}": (event, flag) for event in ALL_EVENTS for flag in ALL_CONDITIONS}
+EXTRA_FEEDS = {
+    "crowded_funding": "funding_rate",
+    "funding_extreme_unwind": "funding_rate",
+    "btc_rel_strength": "btc_close",
+}
+
+
+def aligned_btc_close(reference: pd.DataFrame, index: pd.DatetimeIndex) -> pd.Series:
+    """Use exact timestamps only. The caller has already applied the common selection cutoff."""
+    from forven.symbols import normalize_symbol
+
+    source = (reference.attrs.get("forven_candle_source") or {}).get("symbol")
+    if (normalize_symbol(source).symbol != BTC_REFERENCE or reference.empty
+            or not isinstance(reference.index, pd.DatetimeIndex) or reference.index.tz is None
+            or not reference.index.is_unique or not reference.index.is_monotonic_increasing):
+        raise ValueError("Missing or invalid local BTC reference.")
+    return reference["close"].where(valid_ohlcv(reference)).reindex(index)
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +98,7 @@ class Event:
     conditions: frozenset[str]
     net_bps: float
     stressed_bps: float
+    unavailable: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,21 +171,24 @@ def _is_btc_asset(asset: str | None) -> bool:
 
 
 def _btc_relative_sign(bars: pd.DataFrame, *, asset: str | None = None) -> pd.Series:
-    """Return +1 when prior 7d asset return beat BTC, -1 when it trailed, 0 otherwise."""
-    zeros = pd.Series(0, index=bars.index, dtype=int)
+    """Return signed prior 7d performance versus BTC, or NaN for missing evidence."""
     if "btc_close" not in bars.columns or _is_btc_asset(asset):
-        return zeros
+        return pd.Series(np.nan, index=bars.index)
     asset_prev = bars["close"].astype(float).shift(1)
-    btc_prev = bars["btc_close"].astype(float).shift(1)
+    btc = bars["btc_close"].astype(float)
+    btc_prev = btc.where(np.isfinite(btc) & (btc > 0)).shift(1)
     asset_ret = asset_prev / asset_prev.shift(_REL_WINDOW).replace(0.0, np.nan) - 1.0
     btc_ret = btc_prev / btc_prev.shift(_REL_WINDOW).replace(0.0, np.nan) - 1.0
     diff = asset_ret - btc_ret
-    finite = np.isfinite(diff)
-    return pd.Series(
-        np.where(finite & (diff > 0.0), 1, np.where(finite & (diff < 0.0), -1, 0)),
-        index=bars.index,
-        dtype=int,
-    )
+    return np.sign(diff).where(np.isfinite(diff))
+
+
+def feature_coverage(bars: pd.DataFrame, *, asset: str | None = None) -> dict[str, pd.Series]:
+    """Missing inputs cannot stand in for a measured negative control."""
+    funding = bars.get("funding_rate", pd.Series(np.nan, index=bars.index)).astype(float)
+    known = np.isfinite(funding.shift(1)).rolling(_FUNDING_WINDOW).sum().eq(_FUNDING_WINDOW)
+    btc = _btc_relative_sign(bars, asset=asset).notna()
+    return {"funding_extreme_unwind": known, "crowded_funding": known, "btc_rel_strength": btc}
 
 
 def signals(
@@ -218,7 +244,8 @@ def signals(
         else:
             events["funding_extreme_unwind"] = pd.Series(0, index=bars.index, dtype=int)
             modifiers["crowded_funding"] = pd.Series(False, index=bars.index, dtype=bool)
-        modifiers["btc_rel_strength"] = (_btc_relative_sign(bars, asset=asset) > 0).astype(bool)
+        # Signed, so shorts can require relative weakness during replay.
+        modifiers["btc_rel_strength"] = _btc_relative_sign(bars, asset=asset).fillna(0).astype(int)
     return events, modifiers, trend
 
 
@@ -252,7 +279,8 @@ def event_book(
     names = ["open", "high", "low", "close", "volume", "funding_rate"]
     if include_extended and "btc_close" in frame.columns:
         names.append("btc_close")
-    index = pd.date_range(start - WARMUP * BAR, end, freq=BAR, inclusive="left")
+    history = PANEL_WARMUP if include_extended else WARMUP
+    index = pd.date_range(start - history * BAR, end, freq=BAR, inclusive="left")
     bars = frame.loc[:, names].reindex(index).astype(float)
     if bars.index.tz is None or frame.index.tz is None or not frame.index.is_monotonic_increasing:
         raise ValueError("Expected chronological, timezone-aware candles")
@@ -263,7 +291,8 @@ def event_book(
     observed = valid.to_numpy()
     signals_by_name, flags, trends = signals(bars, include_extended=include_extended, asset=asset)
     modifiers = {label: flag.to_numpy() for label, flag in flags.items()}
-    rel_sign = _btc_relative_sign(bars, asset=asset).to_numpy() if include_extended else None
+    coverage = feature_coverage(bars, asset=asset) if include_extended else {}
+    coverage_arrays = {label: known.to_numpy() for label, known in coverage.items()}
     prices = bars.open.to_numpy()
     # A position can span several funding changes inside a single candle.
     # Input signals see only information known at the decision time.
@@ -277,7 +306,7 @@ def event_book(
         for i in np.flatnonzero(complete & np.isfinite(sides) & (sides != 0)):
             enter = i + 1
             exit_at = enter + horizon
-            if enter < WARMUP or exit_at >= len(bars):
+            if enter < history or exit_at >= len(bars):
                 continue
             side = int(sides[i])
             net = stress = math.nan
@@ -291,11 +320,11 @@ def event_book(
                     raise ValueError("Invalid event return")
             active_conditions = frozenset(
                 key for key, mask in modifiers.items()
-                if (rel_sign is not None and rel_sign[i] == side if key == "btc_rel_strength" else bool(mask[i]))
+                if (mask[i] == side if key == "btc_rel_strength" else bool(mask[i]))
             )
-            subset.append(Event(index[enter], side, int(trend[i]),
-                                active_conditions,
-                                1e4 * net, 1e4 * stress))
+            unavailable = frozenset(key for key, known in coverage_arrays.items() if not known[i])
+            subset.append(Event(index[enter], side, int(trend[i]), active_conditions,
+                                1e4 * net, 1e4 * stress, unavailable))
     return book
 
 
@@ -316,6 +345,10 @@ def conditional_sample(events: Sequence[Event], condition: str, *, horizon: int 
     hold = horizon * BAR
     for event in events:
         if flat_at is not None and event.entered < flat_at:
+            continue
+        if condition in event.unavailable:
+            # Unknown modifier means we cannot establish which positions were occupied.
+            missing += 1
             continue
         if control is not None and control.entered + hold <= event.entered:
             pending.setdefault((control.side, control.trend), []).append(control)

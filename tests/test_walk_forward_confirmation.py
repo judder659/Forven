@@ -38,6 +38,7 @@ def study(forven_db: object, monkeypatch: pytest.MonkeyPatch) -> tuple[dict, Wal
     registry.discover(include_custom=False)
     monkeypatch.setattr(api_core, "get_settings", lambda: {
         "backtest_fee_bps": 9.5, "backtest_slippage_bps": 4.5, "backtest_include_funding": False,
+        "walkforward_purge_gap": 0, "walkforward_embargo_pct": 0.0,
     })
     monkeypatch.setattr(backtest, "_should_use_process_isolation", lambda: False)
     contract = _contract(initial_capital=5200, execution_controls={"stop_loss_pct": 0.05})

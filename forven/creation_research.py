@@ -15,7 +15,9 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping, Sequence
 
-from forven.discovery import ALL_CONDITIONS, ALL_EVENTS, HORIZON, INTERVAL, VERSION, Evidence, Probe
+from forven.discovery import (
+    ALL_CONDITIONS, ALL_EVENTS, HORIZON, INTERVAL, PANEL_TRIALS, PANEL_VERSION, VERSION, Evidence, Probe,
+)
 from forven.research_holdout import HOLDOUT_RESULT_TYPE, current_cutoff, normalize_settings, utc
 
 # Prompts ask for a causal distinction and a negative control. These are not
@@ -87,6 +89,7 @@ DESIGNS = {
 }
 
 LIVE_ATTRIBUTION_SUMMARY_KEY = "forven:live_attribution:summary"
+_FEEDBACK_SCHEMA_VERSION = 2
 _SETTINGS_KV_KEY = "forven:settings"
 DEFAULT_FEEDBACK_MAX_AGE_DAYS = 14
 MIN_LIVE_DECAY_COUNT = 5
@@ -162,13 +165,18 @@ class Assignment:
                 "compare_entry_filter": True, "params": {"assigned_probe": True},
             }
             horizon = int(self.record.get("horizon", HORIZON))
+            registration = (
+                "The selection replay supplies an aligned BTC reference. Report a missing feed if the "
+                "registration environment cannot reproduce it. Never substitute a proxy or fetch a second asset."
+                if self.record["mechanism_id"].endswith("_btc_rel_strength")
+                else "Register the primary strategy module with register_strategy."
+            )
             return (
                 f"{intro}After writing the hypothesis, replay the exact event and condition. "
                 f"Call run_backtest with {json.dumps(request)}. "
                 "The tool tests both markets with and without the filter, including doubled costs, "
                 f"ATR protection and a {horizon}-bar time stop. Use the returned prototype_params "
-                "to check the entries of your predeclared implementation. Register the primary "
-                "strategy module with register_strategy. Report contrary evidence."
+                f"to check the entries of your predeclared implementation. {registration} Report contrary evidence."
             )
         return (
             f"{intro}When the mechanism is an entry filter, call run_backtest with strategy_type=rule_engine, "
@@ -197,8 +205,10 @@ def _challenge(probe: Probe, end: str, fee_bps: float, slippage_bps: float) -> A
         "fee_bps": fee_bps, "slippage_bps": slippage_bps,
         "fit": _stats(probe.fit), "replication": _stats(repeat),
     }
-    if probe.horizon != HORIZON:
-        record["horizon"] = probe.horizon
+    if probe.trials == PANEL_TRIALS:
+        # Even a six-bar winner was selected from the entire expanded grid.
+        record.update(version=PANEL_VERSION, horizon=probe.horizon)
+    filtered = "the event side (+1 long or -1 short)" if probe.condition == "btc_rel_strength" else "1"
     return Assignment(
         f"Try to disprove this observation on {INTERVAL} candles before {end}. "
         f"Test {ALL_EVENTS[probe.event]} when {ALL_CONDITIONS[probe.condition]}. "
@@ -214,7 +224,7 @@ def _challenge(probe: Probe, end: str, fee_bps: float, slippage_bps: float) -> A
         "Reuse the exact causal features via `from forven.strategies.indicators import compute_indicator`, "
         "then `x = compute_indicator(df, {'kind': 'discovery_v1', 'id': 'probe'})`. "
         f"`x['probe_{probe.event}']` is +1 for long or -1 for short. "
-        f"Require `x['probe_{probe.condition}'] == 1` for the filtered entry. "
+        f"Require `x['probe_{probe.condition}']` to equal {filtered} for the filtered entry. "
         "A less negative result than the control can still "
         "lose money. Identify a distinct economic cause and a test that separates it from market or trend exposure. "
         "These measurements are research context only. They confer no gate credit.",
@@ -244,19 +254,13 @@ def _safe_finite_float(value: object) -> float | None:
         return None
     try:
         parsed = float(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return parsed if math.isfinite(parsed) else None
 
 
 def _safe_nonneg_int(value: object) -> int:
-    if value is None or isinstance(value, bool):
-        return 0
-    try:
-        parsed = int(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return 0
-    return parsed if parsed > 0 else 0
+    return value if type(value) is int and value > 0 else 0
 
 
 def _parse_utc(value: object) -> datetime | None:
@@ -265,11 +269,11 @@ def _parse_utc(value: object) -> datetime | None:
         return None
     try:
         parsed = datetime.fromisoformat(text.replace("Z", "+00:00").replace(" ", "T"))
-    except ValueError:
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
         return None
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
 
 
 def _has_table(conn: sqlite3.Connection, table_name: str) -> bool:
@@ -383,8 +387,8 @@ def load_discovery_feedback(
     """Load read-only live attribution and holdout-budget exhaustion signals.
 
     Reads ONLY:
-    - ``kv`` key ``forven:live_attribution:summary`` (ignored if missing,
-      malformed, or older than ``max_age_days``).
+    - ``kv`` key ``forven:live_attribution:summary`` (only a current, versioned
+      report generated within the last ``max_age_days``).
     - Quarterly holdout-budget exhaustion counts (and ``forven:settings``
       holdout limits when ``holdout_settings`` is omitted).
 
@@ -407,9 +411,9 @@ def load_discovery_feedback(
 
     summary = _read_kv_json(conn, LIVE_ATTRIBUTION_SUMMARY_KEY)
     age_limit = timedelta(days=max(1, int(max_age_days)))
-    if isinstance(summary, Mapping):
+    if isinstance(summary, Mapping) and summary.get("schema_version") == _FEEDBACK_SCHEMA_VERSION:
         generated_at = _parse_utc(summary.get("generated_at"))
-        if generated_at is not None and (now_dt - generated_at) <= age_limit:
+        if generated_at is not None and timedelta(0) <= now_dt - generated_at <= age_limit:
             raw_by_strategy = summary.get("by_strategy")
             strategy_families: dict[str, str] = {}
             if isinstance(raw_by_strategy, Mapping):
@@ -426,8 +430,12 @@ def load_discovery_feedback(
                     fam = str(family or "").strip().lower()
                     if not fam or fam == "unknown" or not isinstance(stats, Mapping):
                         continue
-                    live_count = _safe_nonneg_int(stats.get("count", stats.get("live_count")))
+                    # Only the subset with an entry-bound, comparable baseline
+                    # contributes to decay. Total reconciled closes can be larger.
+                    live_count = _safe_nonneg_int(stats.get("decay_count"))
                     decay_bps = _safe_finite_float(stats.get("decay_bps"))
+                    if not live_count or live_count > _safe_nonneg_int(stats.get("count")) or decay_bps is None:
+                        continue
                     win_rate = _safe_finite_float(stats.get("win_rate"))
                     strategy_count = _safe_nonneg_int(stats.get("strategy_count"))
                     family_decay[fam] = {
@@ -466,13 +474,15 @@ def load_discovery_feedback(
                     strat_a = str(item.get("strategy_a") or "").strip()
                     strat_b = str(item.get("strategy_b") or "").strip()
                     co_entries = _safe_nonneg_int(item.get("co_entries"))
-                    if not strat_a or not strat_b or co_entries <= 0:
+                    jaccard = _safe_finite_float(item.get("jaccard_overlap"))
+                    if (not strat_a or not strat_b or strat_a == strat_b or co_entries < 2
+                            or jaccard is None or not 0 <= jaccard <= 1):
                         continue
                     pair_entry: dict[str, Any] = {
                         "strategy_a": strat_a,
                         "strategy_b": strat_b,
                         "co_entries": co_entries,
-                        "jaccard_overlap": _safe_finite_float(item.get("jaccard_overlap")),
+                        "jaccard_overlap": jaccard,
                     }
                     fam_a = str(item.get("family_a") or strategy_families.get(strat_a) or "").strip().lower()
                     fam_b = str(item.get("family_b") or strategy_families.get(strat_b) or "").strip().lower()

@@ -189,6 +189,7 @@ from forven.api_models import (  # noqa: F401
 # _apply_settings_section) deliberately stayed here; see the module docstring of
 # forven.settings_apply for why moving it would silently detach the atomicity
 # tests from the code they gate.
+from forven.validation_gaps import GAP_KEYS, ZERO_OVERRIDE, normalize_saved_gaps
 from forven.settings_apply import (  # noqa: F401
     DEFAULT_BACKTEST_DURATION_DAYS,
     credential_access,
@@ -1310,6 +1311,7 @@ def _load_settings_payload() -> dict:
     if isinstance(raw, dict):
         payload.update(raw)
 
+    normalize_saved_gaps(payload)
     _normalize_paper_flags(payload)
     payload["research_settings"] = _merge_research_settings_payload(payload.get("research_settings"))
     payload["data_engine_settings"] = _merge_data_engine_settings_payload(payload.get("data_engine_settings"))
@@ -1360,6 +1362,12 @@ def seed_default_research_settings() -> dict:
         if should_persist:
             payload["research_settings"] = normalized_research_settings
             _save_settings_payload(payload)
+        elif all(raw.get(key) == 0 for key in GAP_KEYS):
+            # A gap-only migration must not reserialize unrelated profile settings.
+            migrated = dict(raw)
+            normalize_saved_gaps(migrated)
+            if migrated != raw:
+                kv_set(_SETTINGS_STORAGE_KEY, migrated)
         return payload
 
 
@@ -2196,9 +2204,14 @@ def _apply_settings_section(section: str, payload: dict, actor: str = "ui") -> d
         if "walkforward_train_ratio" in payload:
             updates["walkforward_train_ratio"] = _coerce_float(payload.get("walkforward_train_ratio"), updates.get("walkforward_train_ratio", 0.7))
         if "walkforward_purge_gap" in payload:
-            updates["walkforward_purge_gap"] = _coerce_optional_int(payload.get("walkforward_purge_gap"), updates.get("walkforward_purge_gap", 0))
+            updates["walkforward_purge_gap"] = _coerce_optional_int(payload.get("walkforward_purge_gap"), updates["walkforward_purge_gap"])
         if "walkforward_embargo_pct" in payload:
-            updates["walkforward_embargo_pct"] = _coerce_float(payload.get("walkforward_embargo_pct"), updates.get("walkforward_embargo_pct", 0))
+            updates["walkforward_embargo_pct"] = _coerce_float(payload.get("walkforward_embargo_pct"), updates["walkforward_embargo_pct"])
+        if any(payload.get(key) is not None for key in GAP_KEYS):
+            if all(updates.get(key) == 0 for key in GAP_KEYS):
+                updates[ZERO_OVERRIDE] = True
+            else:
+                updates.pop(ZERO_OVERRIDE, None)
         if "walkforward_objective" in payload:
             updates["walkforward_objective"] = str(payload.get("walkforward_objective") or "sharpe_ratio").strip()
         if "walkforward_n_trials" in payload:
@@ -3674,12 +3687,14 @@ def get_settings():
     from forven.control_plane.venue_settings import effective_mode
 
     payload = _load_settings_payload()
+    payload.pop(ZERO_OVERRIDE, None)
     try:
         pipeline_settings = {
             key: value
             for key, value in _load_pipeline_settings_payload().items()
             if key not in _PIPELINE_THRESHOLD_SETTING_KEYS
             and key not in _PIPELINE_OVERLAY_SHADOWED_KEYS
+            and key not in GAP_KEYS
         }
         payload.update(pipeline_settings)
     except Exception:
@@ -8597,6 +8612,7 @@ def _enqueue_optimization(
                 "grid_window": opt_result.get("grid_window"),
                 "optimizer_validation_window": opt_result.get("optimizer_validation_window"),
                 "selection_window": opt_result.get("selection_window"),
+                "selection_purge_bars": opt_result.get("selection_purge_bars"),
                 "validation_window": opt_result.get("validation_window"),
                 "validation_dataset_fingerprint": opt_result.get("validation_dataset_fingerprint"),
                 "as_of": opt_result.get("as_of") or body_as_of,

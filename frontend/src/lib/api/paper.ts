@@ -747,3 +747,37 @@ export async function getPaperSessionChart(
 		options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : undefined
 	);
 }
+
+/** Read-only simulation over closed paper trades with usable market data. */
+export interface PaperMakerShadow {
+	window_days: number;
+	timeframe: string;
+	generated_at: string;
+	since: string;
+	offset_bps: number;
+	taker_fee_bps: number;
+	maker_fee_bps: number;
+	timeout_bars: number;
+	strict_cross: boolean;
+	min_sample_size: number;
+	total_evaluated: number;
+	trades_without_bar_data: number;
+	coverage_pct: number | null;
+	filled_count: number;
+	fill_rate_pct: number | null;
+	missed_count: number;
+	missed_winners: number;
+	missed_losers: number;
+	missed_net_pnl_pct: number;
+	taker_sum_pnl_pct: number;
+	taker_sum_pnl_usd: number;
+	maker_sum_pnl_pct: number;
+	delta_pnl_pct: number;
+	adverse_selection_bps: number | null;
+	recommendation: string;
+}
+
+export function getPaperMakerShadow(days = 30, offsetBps = 0): Promise<PaperMakerShadow> {
+	const params = new URLSearchParams({ days: String(days), offset_bps: String(offsetBps) });
+	return fetchApi(`/paper/maker-shadow?${params}`);
+}
