@@ -10795,7 +10795,7 @@ def sweep_pending_close_reconcile() -> dict:
         # Find OPEN trades with pending_close_reconcile flag
         trades = conn.execute(
             """SELECT id, asset, direction, size, execution_type, signal_data, opened_at,
-                      signal_exit_price, entry_price,
+                      signal_exit_price, fill_exit_price, entry_price,
                       COALESCE(strategy_id, strategy) as strategy_id
                FROM trades
                WHERE status = 'OPEN'
@@ -10876,21 +10876,69 @@ def sweep_pending_close_reconcile() -> dict:
             exchange_size = _exchange_open_size(asset, vault)
             has_position = None if exchange_size is None else exchange_size > 0
 
+        pending_reason = str(signal_data.get("pending_close_reason") or "").strip().lower() or None
+        is_emergency_pending = pending_reason in ("kill_switch", "disaster_stop")
+
         if outcome == "closed_locally_paper_local":
             pass
         elif has_position is False:
-            # Verified flat on exchange — close locally
-            close_trade_record(
-                trade_id,
-                close_reason="reconcile_sweep_exchange_flat",
-                close_price_source="reconcile_sweep",
-                only_if_open=True,
-            )
+            # Verified flat on exchange — for emergency closes, recover the true
+            # fill price and order ID from the fill ledger before closing locally.
+            recovered_exit = None
+            if is_emergency_pending:
+                try:
+                    from forven.exchange.risk import _recover_exit_from_fills
+
+                    recovered_exit = _recover_exit_from_fills(
+                        asset, trade, testnet=testnet, account_address=vault,
+                    )
+                except Exception:
+                    recovered_exit = None
+            flat_extra: dict[str, object] = {}
+            if pending_reason:
+                flat_extra["reconciled_close_reason"] = pending_reason
+            if recovered_exit and recovered_exit.get("exit_price"):
+                rec_price = float(recovered_exit["exit_price"])
+                flat_extra.update(
+                    {
+                        "exit_recovered_from": "exchange_fill_ledger",
+                        "exit_fee_usd": recovered_exit.get("fee_usd"),
+                        "exit_closed_pnl_exchange": recovered_exit.get("closed_pnl"),
+                        "exit_fill_count": recovered_exit.get("fill_count"),
+                    }
+                )
+                if recovered_exit.get("order_id"):
+                    flat_extra["exit_exchange_order_id"] = str(recovered_exit["order_id"])
+                elif recovered_exit.get("order_ids"):
+                    flat_extra["exit_exchange_order_ids"] = list(recovered_exit["order_ids"])
+                close_trade_record(
+                    trade_id,
+                    signal_exit_price=rec_price,
+                    exit_price=rec_price,
+                    fill_exit_price=rec_price,
+                    close_reason="reconcile_sweep_exchange_flat",
+                    close_price_source="exchange_fill_ledger",
+                    closed_at=recovered_exit.get("closed_at"),
+                    extra_signal_data=flat_extra,
+                    only_if_open=True,
+                )
+            else:
+                existing_fill_exit = _coerce_optional_float(trade.get("fill_exit_price"))
+                emergency_incomplete = is_emergency_pending and existing_fill_exit is None
+                close_trade_record(
+                    trade_id,
+                    close_reason="reconcile_sweep_exchange_flat",
+                    close_incomplete=True if emergency_incomplete else None,
+                    close_price_source="reconcile_sweep",
+                    extra_signal_data=flat_extra or None,
+                    only_if_open=True,
+                )
             outcome = "closed_locally_exchange_flat"
         elif has_position is True:
             # Still open on exchange — retry close
             try:
                 from forven.exchange.hyperliquid import close_position
+                from forven.execution_results import extract_filled_order_ids
 
                 # B-38(c): close_position requires a size; use the trade's own
                 # size (fall back to the exchange position size) and the side
@@ -10910,14 +10958,34 @@ def sweep_pending_close_reconcile() -> dict:
                 close_result = close_position(asset, close_size, close_side, **close_kwargs)
                 if isinstance(close_result, dict) and close_result.get("error"):
                     raise RuntimeError(str(close_result["error"]))
+                confirmed_fill_price = None
                 fill_price = None
+                retry_extra: dict[str, object] = {}
+                if pending_reason:
+                    retry_extra["reconciled_close_reason"] = pending_reason
                 if isinstance(close_result, dict):
-                    fill_price = close_result.get("exit_price") or close_result.get("close_price")
+                    confirmed_fill_price = (
+                        _coerce_positive_float(close_result.get("exit_price"))
+                        or _coerce_positive_float(close_result.get("fill_price"))
+                    )
+                    if is_emergency_pending:
+                        fill_price = confirmed_fill_price
+                    else:
+                        fill_price = close_result.get("exit_price") or close_result.get("close_price")
+                    retry_oids = extract_filled_order_ids(close_result)
+                    if len(retry_oids) == 1:
+                        retry_extra["exit_exchange_order_id"] = retry_oids[0]
+                    elif len(retry_oids) > 1:
+                        retry_extra["exit_exchange_order_ids"] = retry_oids
+                retry_incomplete = is_emergency_pending and confirmed_fill_price is None
                 close_trade_record(
                     trade_id,
                     exit_price=float(fill_price) if fill_price else None,
+                    fill_exit_price=confirmed_fill_price,
                     close_reason="reconcile_sweep_retry_close",
+                    close_incomplete=True if retry_incomplete else None,
                     close_price_source="reconcile_sweep",
+                    extra_signal_data=retry_extra or None,
                     only_if_open=True,
                 )
                 outcome = "retry_close_succeeded"
