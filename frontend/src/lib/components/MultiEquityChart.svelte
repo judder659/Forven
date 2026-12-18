@@ -17,8 +17,8 @@
 	}
 
 	onMount(async () => {
-		if (!chartContainer) return;
 		const { createChart, ColorType } = await import('lightweight-charts');
+		if (!chartContainer) return;
 
 		chart = createChart(chartContainer, {
 			layout: {
