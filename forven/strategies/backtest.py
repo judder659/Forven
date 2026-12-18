@@ -227,6 +227,15 @@ def _describe_signal_walk_error(exc: Exception) -> str:
     return msg
 
 
+def _init_strategy_worker(source: tuple[str, str, str] | None) -> None:
+    """Keep one-shot paper replays scoped to the same source in every spawn."""
+    _lower_worker_priority("gauntlet")
+    if source is not None:
+        from forven.strategies.registry import restore_single_custom_source
+
+        restore_single_custom_source(source)
+
+
 def _resolve_worker_strategy_class(
     original_strategy_type: str, family_strategy_type: str,
 ) -> type[BaseStrategy] | None:
@@ -6758,10 +6767,13 @@ def backtest_strategy(
         # starts AFTER the slot is acquired, so queueing never eats into it.
         from forven.strategies.concurrency import backtest_subprocess_slot
 
+        from forven.strategies.registry import single_custom_source
+
+        worker_source = single_custom_source(original_strategy_type)
         with backtest_subprocess_slot("backtest"), concurrent.futures.ProcessPoolExecutor(
             max_workers=1,
             mp_context=multiprocessing.get_context("spawn"),
-            initializer=_lower_worker_priority, initargs=("gauntlet",),
+            initializer=_init_strategy_worker, initargs=(worker_source,),
         ) as executor:
             future = executor.submit(
                 _isolated_backtest_worker,
@@ -6804,7 +6816,7 @@ def backtest_strategy(
                     with concurrent.futures.ProcessPoolExecutor(
                         max_workers=1,
                         mp_context=multiprocessing.get_context("spawn"),
-                        initializer=_lower_worker_priority, initargs=("gauntlet",),
+                        initializer=_init_strategy_worker, initargs=(worker_source,),
                     ) as executor:
                         future = executor.submit(
                             _isolated_backtest_worker,
@@ -8492,10 +8504,13 @@ def walk_forward(
         # the process-wide subprocess budget (see strategies/concurrency.py).
         from forven.strategies.concurrency import backtest_subprocess_slot
 
+        from forven.strategies.registry import single_custom_source
+
+        worker_source = single_custom_source(original_strategy_type)
         with backtest_subprocess_slot("walk_forward"), concurrent.futures.ProcessPoolExecutor(
             max_workers=1,
             mp_context=multiprocessing.get_context("spawn"),
-            initializer=_lower_worker_priority, initargs=("gauntlet",),
+            initializer=_init_strategy_worker, initargs=(worker_source,),
         ) as executor:
             future = executor.submit(
                 _isolated_walk_forward_worker,
