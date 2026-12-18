@@ -388,10 +388,9 @@ def bot():
 def bot_start():
     """Start the Discord bot (foreground)."""
     from forven.bot import run_bot
-    from forven.scheduler import on_scheduled_backup
-    from forven.storage_archive.jobs import after_backup
+    from forven.runtime_stack import configure_scheduler
 
-    on_scheduled_backup(after_backup)
+    configure_scheduler()
     run_bot()
 
 
@@ -505,7 +504,8 @@ def scheduler_disable(job_id):
 def scheduler_run(job_id):
     """Force-run a scheduler job now."""
     import asyncio
-    from forven.scheduler import run_job
+    from forven.live_attribution import refresh_daily_summary
+    from forven.scheduler import on_live_attribution, run_job
 
     _prepare_runtime_db()
 
@@ -515,11 +515,12 @@ def scheduler_run(job_id):
             click.echo(f"Job not found: {job_id}")
             return
 
-    status, error = asyncio.run(run_job(dict(row)))
-    if error:
-        click.echo(f"Job failed: {error}")
+    on_live_attribution(refresh_daily_summary)
+    status, detail = asyncio.run(run_job(dict(row)))
+    if status != "ok":
+        click.echo(f"Job failed: {detail or status}")
     else:
-        click.echo(f"Job completed: {status}")
+        click.echo(f"Job completed: {detail or status}")
 
 
 # --- Scanner commands ---

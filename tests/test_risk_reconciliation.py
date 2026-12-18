@@ -1,4 +1,7 @@
 import json
+from pathlib import Path
+
+import pytest
 
 from forven.db import get_db
 from forven.exchange import risk as risk_mod
@@ -22,8 +25,8 @@ def _insert_open_trade(
             """,
             (
                 trade_id,
-                "risk-reconcile",
-                "risk-reconcile",
+                f"risk-reconcile-{trade_id}",
+                f"risk-reconcile-{trade_id}",
                 asset,
                 direction,
                 entry_price,
@@ -41,8 +44,8 @@ def _insert_open_trade(
                 trade_id,
                 asset,
                 direction,
-                "risk-reconcile",
-                "risk-reconcile",
+                f"risk-reconcile-{trade_id}",
+                f"risk-reconcile-{trade_id}",
                 0.01,
                 entry_price,
                 "crypto_major",
@@ -75,14 +78,20 @@ def test_reconcile_exchange_positions_closes_ghost_trade_with_price(forven_db, m
     # Confirm verified absence, including orders. Missing local credentials
     # must no longer make an unavailable orders endpoint look empty.
     monkeypatch.setattr("forven.exchange.hyperliquid.get_open_orders", lambda testnet=True: [])
-    monkeypatch.setattr("forven.exchange.hyperliquid.get_all_mids", lambda testnet=True: {"BTC": 110.0})
     monkeypatch.setattr(risk_mod, "log_activity", lambda *_args, **_kwargs: None)
 
+    with get_db() as conn:
+        conn.execute("UPDATE trades SET opened_at='2020-01-01 00:00:00', fill_exit_price=90 WHERE id='t-risk-reconcile-1'")
+    monkeypatch.setattr("forven.exchange.hyperliquid.get_user_fills", lambda *a, **kw: [
+        {"coin": "BTC", "dir": "Close Long", "px": "115", "sz": "1", "time": 1600000000002, "fee": "0.2", "oid": 2},
+        {"coin": "BTC", "dir": "Close Long", "px": "100", "sz": "0.5", "time": 1600000000001, "fee": "0.1", "oid": 1},
+    ])
+    monkeypatch.setattr("forven.exchange.hyperliquid.get_all_mids", lambda testnet=True: {"BTC": 130.0})
     result = _reconcile_with_confirmed_empty_read()
 
     with get_db() as conn:
         trade = conn.execute(
-            "SELECT status, exit_price, signal_exit_price, pnl_pct, pnl_usd, signal_data FROM trades WHERE id=?",
+            "SELECT * FROM trades WHERE id=?",
             ("t-risk-reconcile-1",),
         ).fetchone()
         remaining = conn.execute(
@@ -92,7 +101,13 @@ def test_reconcile_exchange_positions_closes_ghost_trade_with_price(forven_db, m
 
     assert result["synced"] is False
     assert trade["status"] == "CLOSED"
+    sd = json.loads(trade["signal_data"])
+    assert sd["exit_fee_usd"] == pytest.approx(0.3)
+    assert sd["exit_exchange_order_ids"] == ["1", "2"]
+    assert sd["close_price_source"] == "exchange_fill_ledger"
     assert trade["exit_price"] == 110.0
+    assert trade["fill_exit_price"] == 110.0
+    assert trade["net_pnl_pct"] is None  # Only the exit fee was recovered.
     assert trade["signal_exit_price"] == 110.0
     assert trade["pnl_pct"] == 0.2
     # size embeds leverage → pnl_usd = price_move * units; was 30.0 under the old
@@ -207,3 +222,63 @@ def test_reconcile_exchange_positions_confirms_pending_close_and_cancels_reduce_
     assert signal_data["close_reason"] == "pending_close_reconcile_confirmed"
     assert "pending_close_reconcile" not in signal_data
     assert cancelled == [("BTC", 101, True)]
+
+
+@pytest.mark.parametrize("case", [
+    "missing", "partial", "oversized", "duplicate", "before_entry", "future", "wrong_direction",
+    "wrong_side", "malformed", "wrong_position", "shared", "reopened",
+])
+def test_flat_without_complete_lot_never_books_an_estimate(
+    forven_db: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    _insert_open_trade("ghost", asset="BTC", direction="long", entry_price=100, size=1)
+    if case == "shared":
+        _insert_open_trade("peer", asset="BTC", direction="long", entry_price=100, size=1)
+    with get_db() as conn:
+        conn.execute("""UPDATE trades SET opened_at='2020-01-01 00:00:00', fill_exit_price=98,
+                         signal_exit_price=108, net_pnl_pct=0.3, fees_pct=0.02 WHERE id='ghost'""")
+    fill = {"coin": "BTC", "dir": "Close Long", "px": "95", "sz": "1", "time": 1600000000001, "tid": 1}
+    changes = {
+        "partial": {"sz": "0.999"}, "oversized": {"sz": "1.1"}, "before_entry": {"time": 1000},
+        "future": {"time": 9999999999999}, "wrong_direction": {"dir": "Close Short"},
+        "wrong_side": {"side": "B"}, "malformed": {"px": "NaN"}, "wrong_position": {"startPosition": 2},
+    }
+    fills = [fill | changes.get(case, {})]
+    if case == "missing":
+        fills = []
+    elif case == "duplicate":
+        fills = [fill | {"sz": "0.5"}] * 2
+    elif case == "reopened":
+        fills = [fill | {"sz": "0.5"}, fill | {"dir": "Open Long", "time": 1600000000002, "tid": 2},
+                 fill | {"sz": "0.5", "time": 1600000000003, "tid": 3}]
+    monkeypatch.setattr("forven.exchange.hyperliquid.get_positions", lambda testnet=True: {"positions": []})
+    monkeypatch.setattr("forven.exchange.hyperliquid.get_open_orders", lambda testnet=True: [])
+    monkeypatch.setattr("forven.exchange.hyperliquid.get_all_mids", lambda testnet=True: {"BTC": 130.0})
+    monkeypatch.setattr("forven.exchange.hyperliquid.get_user_fills", lambda *a, **kw: fills)
+    monkeypatch.setattr(risk_mod, "log_activity", lambda *_args, **_kwargs: None)
+    _reconcile_with_confirmed_empty_read()
+    with get_db() as conn:
+        trade = conn.execute("SELECT * FROM trades WHERE id='ghost'").fetchone()
+    assert trade["status"] == "CLOSED"
+    assert all(trade[k] is None for k in (
+        "exit_price", "signal_exit_price", "fill_exit_price", "pnl_pct", "pnl_usd", "net_pnl_pct", "fees_pct",
+    ))
+    sd = json.loads(trade["signal_data"])
+    assert sd["close_incomplete"] is True
+    assert sd["unverified_exit_fill_price"] == 98
+    assert sd["close_price_source"] == "unverified_exchange_exit"
+
+
+def test_stale_flat_snapshot_cannot_settle_a_changed_lot(
+    forven_db: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _insert_open_trade("changed", asset="BTC", direction="short", entry_price=100, size=1)
+    with get_db() as conn:
+        trade = dict(conn.execute("SELECT * FROM trades WHERE id='changed'").fetchone())
+        conn.execute("UPDATE trades SET size=2 WHERE id='changed'")
+    monkeypatch.setattr("forven.exchange.hyperliquid.get_user_fills", lambda *a, **kw: [])
+    assert risk_mod.settle_verified_flat_trade(
+        trade, testnet=True, account_address=None, close_reason="reconcile_missing_on_exchange", unique_lot=True,
+    ) is None
+    with get_db() as conn:
+        assert conn.execute("SELECT status FROM trades WHERE id='changed'").fetchone()["status"] == "OPEN"

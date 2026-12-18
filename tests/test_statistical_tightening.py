@@ -96,6 +96,8 @@ def test_walk_forward_cv_method_fallback_is_rolling(
     )
     assert "error" not in result, result
     assert captured["cv_method"] == "rolling"
+    assert captured["purge_gap"] == 6
+    assert captured["embargo_pct"] == 0.02
 
 
 def test_walk_forward_applies_default_purge_and_embargo(
@@ -173,7 +175,7 @@ def test_optimize_strategy_purge_gap_zero_and_clamping(monkeypatch: pytest.Monke
     monkeypatch.setattr(optimizer, "score_strategy", lambda _: 50.0)
     monkeypatch.setattr("forven.quant_skills_extractor.record_backtest_for_learning", lambda **_kw: None)
 
-    # Tight gauntlet window (840 bars = 420 + 420): purge_gap=6 clamps to 0.
+    # A 420 + 420 window cannot fit a six-bar gap. Preserve both evidence floors.
     tight = _dated_frame(840)
     monkeypatch.setattr(backtest, "load_backtest_candles", lambda **_kw: tight)
     monkeypatch.setattr(optimizer, "backtest_strategy", lambda **_kw: _trial(1.5, trades=25))
@@ -189,9 +191,9 @@ def test_optimize_strategy_purge_gap_zero_and_clamping(monkeypatch: pytest.Monke
         minimum_validation_bars=420,
         purge_gap=6,
     )
-    assert res_tight["selection_purge_bars"] == 0
-    assert res_tight["selection_window"]["bars"] == 420
-    assert valid_optimization_windows(res_tight)
+    assert res_tight["reason_code"] == "insufficient_evidence"
+    assert res_tight["required_bars"] == 846
+    assert res_tight["available_bars"] == 840
 
     # Explicit purge_gap=0 overrides settings default.
     frame = _dated_frame(1000)
@@ -369,3 +371,82 @@ def test_swarm_cluster_groups_other_and_empty_families(
         lambda t, _rt, _n: "" if t == "mystery_one" else ("other" if t == "mystery_two" else "ema"),
     )
     assert _swarm_cluster_attempts("S-other", 0) == 1
+
+
+def test_legacy_zero_pair_upgrades_and_a_new_explicit_opt_out_sticks(forven_db: object) -> None:
+    from forven import api_core
+    from forven.db import kv_get, kv_set
+    from forven.gauntlet.settings import build_settings_snapshot
+
+    old = api_core.seed_default_research_settings()
+    zero = {"walkforward_purge_gap": 0, "walkforward_embargo_pct": 0.0}
+    legacy = {"research_settings": old["research_settings"], **zero, "backtest_slippage_bps": 7.5}
+    kv_set("forven:settings", legacy)
+    snapshot = build_settings_snapshot()["walk_forward"]
+    assert snapshot["purge_gap"] == 6 and snapshot["embargo_pct"] == .02
+    assert api_core.get_settings()["walkforward_embargo_pct"] == 0.02
+    # GET is read-only. The ordinary startup seed persists the effective defaults.
+    assert kv_get("forven:settings")["walkforward_embargo_pct"] == 0.0
+    api_core.seed_default_research_settings()
+    saved = kv_get("forven:settings")
+    assert saved == {**legacy, "walkforward_purge_gap": 6, "walkforward_embargo_pct": 0.02}
+
+    api_core._apply_settings_section("backtesting-defaults", zero)
+    kv_set("forven:settings", {**kv_get("forven:settings"), "audit_log": []})
+    api_core.seed_default_research_settings()
+    assert build_settings_snapshot()["walk_forward"]["purge_gap"] == 0
+    assert api_core.get_settings()["walkforward_embargo_pct"] == 0
+
+
+@pytest.mark.parametrize(("gap", "embargo"), [(8, .03), (0, .01), (7, 0)])
+def test_custom_validation_settings_survive_startup(forven_db: object, gap: int, embargo: float) -> None:
+    from forven import api_core
+    from forven.db import kv_set
+
+    kv_set("forven:settings", {"walkforward_purge_gap": gap, "walkforward_embargo_pct": embargo})
+    api_core.seed_default_research_settings()
+    settings = api_core.get_settings()
+    assert settings["walkforward_purge_gap"] == gap
+    assert settings["walkforward_embargo_pct"] == embargo
+
+
+def test_explicit_historical_zero_pair_survives_the_upgrade(forven_db: object) -> None:
+    from forven import api_core
+    from forven.db import kv_set
+
+    kv_set("forven:settings", {
+        "walkforward_purge_gap": 0, "walkforward_embargo_pct": 0,
+        "audit_log": [{"id": "backtesting-defaults.walkforward_purge_gap", "from": 4, "to": 0}],
+    })
+    settings = api_core.seed_default_research_settings()
+    assert settings["walkforward_purge_gap"] == settings["walkforward_embargo_pct"] == 0
+
+
+def test_dated_history_reserves_gap_without_moving_the_confirmation_boundary(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven.gauntlet.history import ResearchCalendar, optimization_history_requirements
+
+    bars = _dated_frame(2_406)
+    boundary = bars.index[-720]
+    calendar = ResearchCalendar(boundary, bars.index[-1] + pd.Timedelta(hours=1), 100, 100)
+    budget = optimization_history_requirements("S-plan", "1h", 100, {}, calendar=calendar)
+    window = calendar.optimizer_window(budget)
+    assert pd.Timestamp(window["start"]) == bars.index[0]
+    assert budget["selection_purge_bars"] == 6
+    monkeypatch.setattr(backtest, "load_backtest_candles", lambda **kw: bars)
+    monkeypatch.setattr(optimizer, "backtest_strategy", lambda **kw: _trial(1.5))
+    monkeypatch.setattr(optimizer, "score_strategy", lambda _: 50.)
+    monkeypatch.setattr(optimizer, "walk_forward", _stub_walk_forward_ok(bars))
+    monkeypatch.setattr("forven.quant_skills_extractor.record_backtest_for_learning", lambda **kw: None)
+    result = optimizer.optimize_strategy(
+        "S-plan", asset="BTC", strategy_type="rsi_momentum", base_params={"period": 14},
+        param_space={"period": [14]}, timeframe="1h", bars=len(bars),
+        minimum_validation_bars=budget["minimum_validation_bars"],
+        validation_not_before=window["validation_not_before"],
+        start_date=window["start"], end_date=window["end"],
+    )
+    assert result["selection_window"]["bars"] == 1680
+    assert result["validation_window"]["start"] == boundary.isoformat()
+    assert calendar.permits_confirmation(result, "1h", None)
+    assert not calendar.permits_confirmation({**result, "selection_purge_bars": 7}, "1h", None)

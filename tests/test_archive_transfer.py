@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import json
 import os
@@ -403,6 +404,40 @@ def test_snapshot_error_survives_a_concurrent_status_reader(drive: Path, monkeyp
     result = _run(saved)
     assert blocked and result["state"] == "error" and "SQLite" in result["message"]
     assert path.read_bytes() == b"invalid snapshot"
+
+
+@pytest.mark.parametrize("denials", [1, 2, 3])
+def test_archive_status_windows_open_conflict(
+    drive: Path, monkeypatch: pytest.MonkeyPatch, denials: int,
+) -> None:
+    from types import SimpleNamespace
+
+    job = state.local() / "job.json"
+    state.save_json(job.name, {"revision": "current", "state": "running"})
+    original = os.open
+    attempts = 0
+    waits: list[float] = []
+
+    def open_record(path: str, flags: int, *args: object, **kwargs: object) -> int:
+        nonlocal attempts
+        if Path(path) == job:
+            attempts += 1
+            if attempts <= denials:
+                if attempts == 1:
+                    state.save_json(job.name, {"revision": "current", "state": "complete"})
+                raise PermissionError(errno.EACCES, "Permission denied", path)
+        return original(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(state, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(state, "time", SimpleNamespace(sleep=waits.append))
+    monkeypatch.setattr(os, "open", open_record)
+    if denials < 3:
+        assert jobs.status("current") == {"state": "complete"}
+    else:
+        with pytest.raises(codec.ArchiveError, match="unreadable"):
+            jobs.status("current")
+    assert attempts == min(denials + 1, 3)
+    assert waits == [0.01, 0.02][:denials]
 
 
 @pytest.mark.parametrize("updates", [1, 2, 3])

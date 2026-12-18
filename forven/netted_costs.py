@@ -16,6 +16,7 @@ from forven.execution_results import UNRESOLVED_COST_FLAGS
 
 _HOUR = 3_600_000
 _LAG = 120_000  # Maximum allowed distance from local order time, in ms.
+_FLATTEN_MODES = ("disaster_stop", "kill_switch_flatten")
 
 
 class _Hold(ValueError):
@@ -54,6 +55,23 @@ class _Order:
     time: int
     price: Decimal
 
+    @property
+    def ids(self) -> tuple[int, ...]:
+        return (self.oid,)
+
+
+@dataclass(frozen=True)
+class _Flatten(_Order):
+    """One emergency exit can span several IOCs and cover multiple slices."""
+
+    mode: str
+    retries: tuple[int, ...]
+    exchange_time: int | None
+
+    @property
+    def ids(self) -> tuple[int, ...]:
+        return (self.oid, *self.retries)
+
 
 @dataclass(frozen=True)
 class _Position:
@@ -65,12 +83,39 @@ class _Position:
 
 
 def _order(row: dict, sd: dict, leg: str, time_key: str) -> _Order:
-    if not sd.get(f"{leg}_exchange_order_id"):
+    oid = sd.get(f"{leg}_exchange_order_id")
+    multiple = sd.get(f"{leg}_exchange_order_ids")
+    mode = sd.get("netting_close_mode")
+    if multiple is not None:
+        if (leg != "exit" or mode != "kill_switch_flatten" or oid is not None
+                or not isinstance(multiple, list) or len(multiple) < 2):
+            raise _Hold("ambiguous_order")
+        ids = tuple(_integer(value) for value in multiple)
+        if len(set(ids)) != len(ids):
+            raise _Hold("duplicate_position_or_order")
+    elif oid:
+        ids = (_integer(oid),)
+    else:
         raise _Hold("missing_order_id")
     price = _number(row[f"fill_{leg}_price"])
     if price <= 0:
         raise _Hold("price_mismatch")
-    return _Order(_integer(sd[f"{leg}_exchange_order_id"]), _stamp(row[time_key]), price)
+    stamp = _stamp(row[time_key])
+    if leg == "exit" and mode in _FLATTEN_MODES:
+        reason = "disaster_stop" if mode == "disaster_stop" else "kill_switch"
+        if sd.get("close_reason", reason) != reason or sd.get("netting_operator_close"):
+            raise _Hold("unsupported_fill")
+        stop_id = sd.get("netting_disaster_stop_oid")
+        if stop_id is not None and (mode != "disaster_stop" or _integer(stop_id) != ids[0]):
+            raise _Hold("ambiguous_order")
+        # A stop may have fired well before the next sweep booked the close.
+        filled_at = sd.get("netting_exchange_filled_at")
+        exchange_time = _stamp(filled_at) if filled_at is not None else None
+        if exchange_time is not None and exchange_time > stamp + _LAG:
+            raise _Hold("invalid_exit")
+        return _Flatten(ids[0], exchange_time if exchange_time is not None else stamp, price,
+                        mode, ids[1:], exchange_time)
+    return _Order(ids[0], stamp, price)
 
 
 def _position(row: dict) -> _Position:
@@ -83,7 +128,7 @@ def _position(row: dict) -> _Position:
         raise _Hold("unverified_account")
     if (row["execution_type"].lower() != "live" or row["status"] not in ("OPEN", "CLOSED")
             or any(sd.get(flag) for flag in UNRESOLVED_COST_FLAGS)
-            or sd.get("netting_close_mode") not in (None, "reduce", "through_zero")
+            or sd.get("netting_close_mode") not in (None, "reduce", "through_zero", *_FLATTEN_MODES)
             or sd.get("entry_finalization_state") not in (None, "finalized_direct", "finalized_reconciled",
                                                          "finalized_recovered")):
         raise _Hold("unsupported_fill")
@@ -95,9 +140,12 @@ def _position(row: dict) -> _Position:
     exit_order = None
     if row["status"] == "CLOSED":
         exit_order = _order(row, sd, "exit", "closed_at")
-        if exit_order.time <= entry.time or exit_order.oid == entry.oid:
+        if exit_order.time <= entry.time or entry.oid in exit_order.ids:
             raise _Hold("invalid_exit")
-    elif row.get("closed_at") or sd.get("exit_exchange_order_id") or row.get("fill_exit_price") is not None:
+        if isinstance(exit_order, _Flatten) and sd.get("netting_close_account") != account:
+            raise _Hold("unverified_account")
+    elif (row.get("closed_at") or sd.get("exit_exchange_order_id") or sd.get("exit_exchange_order_ids")
+          or row.get("fill_exit_price") is not None or sd.get("netting_close_mode") in _FLATTEN_MODES):
         raise _Hold("unfinished_exit")
     if entry.time <= 0:
         raise _Hold("invalid_entry")
@@ -130,7 +178,9 @@ class _Execution:
 def _execution(order: _Order, units: Decimal, coin: str, fills: dict[int, list[dict]]) -> _Execution:
     times = []
     quantity = notional = fees = Decimal(0)
-    for fill in fills.get(order.oid, ()):
+    if not units or any(oid not in fills for oid in order.ids):
+        raise _Hold("missing_fills")
+    for fill in (row for oid in order.ids for row in fills[oid]):
         if (fill["coin"].upper() != coin or fill["side"] != ("B" if units > 0 else "A")
                 or fill["feeToken"].strip() != "USDC"):
             raise _Hold("unsupported_fill")
@@ -143,8 +193,8 @@ def _execution(order: _Order, units: Decimal, coin: str, fills: dict[int, list[d
         notional += size * px
         # The venue's fee already includes any builder fee and may be a rebate.
         fees += _number(fill["fee"])
-    if not times:
-        raise _Hold("missing_fills")
+    if isinstance(order, _Flatten) and order.exchange_time is not None and max(times) != order.exchange_time:
+        raise _Hold("invalid_fill")
     if abs(quantity - abs(units)) > abs(units) * Decimal("1e-12"):
         raise _Hold("quantity_mismatch")
     # Allow the exchange's rounded average on multi-fill IOC receipts. Always
@@ -193,10 +243,46 @@ def _interval(order: _Order, units: Decimal, coin: str, fills: dict[int, list[di
               start: int, stop: int) -> tuple[int, int]:
     # A peer's entry can predate the requested history. Its local timestamps
     # suffice only for settlements unambiguously outside the fill time window.
-    if order.oid not in fills and not start <= order.time <= stop:
+    if not any(oid in fills for oid in order.ids) and not start <= order.time <= stop:
         return order.time - _LAG, order.time + _LAG
     leg = _execution(order, units, coin, fills)
     return leg.first, leg.last
+
+
+def _members(
+    position: _Position, coin: str, book: list[dict],
+) -> tuple[list[_Position], dict[int, list[_Position]]]:
+    """IDs may be shared only by slices of the exact same emergency exit."""
+    members: dict[str, _Position] = {}
+    entries: set[int] = set()
+    exits: dict[int, list[_Position]] = {}
+    for row in book:
+        if row["asset"].upper() != coin:
+            continue
+        peer = _position(row)
+        if peer.account != position.account:
+            raise _Hold("unverified_account")
+        if peer.key in members or peer.entry.oid in entries or peer.entry.oid in exits:
+            raise _Hold("duplicate_position_or_order")
+        members[peer.key] = peer
+        entries.add(peer.entry.oid)
+        if not peer.exit:
+            continue
+        for oid in peer.exit.ids:
+            group = exits.setdefault(oid, [])
+            if oid in entries:
+                raise _Hold("duplicate_position_or_order")
+            if group:
+                prior = group[0].exit
+                if (not isinstance(prior, _Flatten) or not isinstance(peer.exit, _Flatten)
+                        or prior.ids != peer.exit.ids or prior.mode != peer.exit.mode
+                        or prior.price != peer.exit.price or prior.exchange_time != peer.exit.exchange_time
+                        or abs(prior.time - peer.exit.time) > _LAG):
+                    raise _Hold("duplicate_position_or_order")
+            group.append(peer)
+    if members.get(position.key) != position:
+        raise _Hold("book_mismatch")
+    return list(members.values()), exits
 
 
 def _reconcile(trade: dict, book: list[dict], fills: list[dict], funding: list[dict]) -> dict:
@@ -205,7 +291,9 @@ def _reconcile(trade: dict, book: list[dict], fills: list[dict], funding: list[d
     if not coin.strip() or not position.exit:
         raise _Hold("invalid_trade")
     orders: dict[int, list[dict]] = {}
-    target_ids = {position.entry.oid, position.exit.oid}
+    members, exits = _members(position, coin, book)
+    group = exits[position.exit.oid]
+    target_ids = {peer.entry.oid for peer in group}.union(position.exit.ids)
     seen = set()
     for row in fills:
         if row["coin"].upper() != coin:
@@ -219,42 +307,44 @@ def _reconcile(trade: dict, book: list[dict], fills: list[dict], funding: list[d
         seen.add(tid)
         orders.setdefault(oid, []).append(row)
     opening = _execution(position.entry, position.units, coin, orders)
-    closing = _execution(position.exit, -position.units, coin, orders)
+    net_units = sum((peer.units for peer in group), Decimal(0))
+    closing = _execution(position.exit, -net_units, coin, orders)
+    if isinstance(position.exit, _Flatten):
+        for peer in group:
+            # Even a same-hour flatten must prove every slice was actually
+            # opened before the exit. The venue saw only the signed net.
+            if (_execution(peer.entry, peer.units, coin, orders).last >= closing.first
+                    or not peer.exit or closing.first < peer.exit.time - _LAG
+                    or closing.last > peer.exit.time + _LAG):
+                raise _Hold("fill_chronology")
+        # All slices settle at the confirmed common VWAP. Allocate the single
+        # actual fee (or rebate) by absolute size so offsetting legs never get
+        # a fictitious rebate and the allocations conserve the venue total.
+        gross_units = sum((abs(peer.units) for peer in group), Decimal(0))
+        closing = _Execution(closing.first, closing.last, closing.notional * abs(position.units / net_units),
+                             closing.fees * abs(position.units) / gross_units)
     payments = _payments(coin, funding, opening, closing)
     exposure = dict.fromkeys(payments, position.units)
-    members: set[str] = set()
-    claimed: set[int] = set()
-    for row in book:
-        if row["asset"].upper() != coin:
-            continue
-        peer = _position(row)
-        ids = {peer.entry.oid}
-        if peer.exit:
-            ids.add(peer.exit.oid)
-        if peer.key in members or claimed & ids:
-            raise _Hold("duplicate_position_or_order")
-        members.add(peer.key)
-        claimed.update(ids)
-        if peer.account != position.account:
-            raise _Hold("unverified_account")
+    for peer in members:
         if peer.key == position.key:
-            if peer != position:
-                raise _Hold("book_mismatch")
             continue
-        if not exposure:
+        if not exposure and not isinstance(position.exit, _Flatten):
             continue
         begin = _interval(peer.entry, peer.units, coin, orders, position.entry.time, position.exit.time)
-        end = (_interval(peer.exit, -peer.units, coin, orders, position.entry.time, position.exit.time)
-               if peer.exit else None)
+        end = None
+        if peer.exit:
+            total = sum((p.units for p in exits[peer.exit.oid]), Decimal(0))
+            end = _interval(peer.exit, -total, coin, orders, position.entry.time, position.exit.time)
         if end and begin[0] >= end[1]:
             raise _Hold("fill_chronology")
+        if (isinstance(position.exit, _Flatten) and peer not in group and begin[0] <= closing.last
+                and (not end or end[1] >= closing.first)):
+            raise _Hold("incomplete_flatten")
         for stamp in exposure:
             if begin[0] <= stamp <= begin[1] or (end and end[0] <= stamp <= end[1]):
                 raise _Hold("ambiguous_settlement")
             if begin[1] < stamp and (not end or stamp < end[0]):
                 exposure[stamp] += peer.units
-    if position.key not in members:
-        raise _Hold("book_mismatch")
     paid = Decimal(0)
     for stamp, (net, credit) in payments.items():
         if not exposure[stamp] or abs(net - exposure[stamp]) > abs(net) * Decimal("1e-12"):

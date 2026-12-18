@@ -174,6 +174,7 @@ def test_risk_clamp_and_partial_fill_recompute_recorded_size(forven_db: object, 
     assert scanner._update_trade_fill(row["id"], 101., "entry", filled_size=1.5)
     sd = json.loads(_read_trade("SIZE", "live")["signal_data"])
     assert sd["kernel_size_fraction"] == pytest.approx(1.5 * 101 / 2000)
+    assert sd["kernel_backtest_size_fraction"] == .5
     assert sd["sizing_fill_ratio"] == .75
     assert sd["sizing_loss_at_stop_usd"] == 9
 
@@ -334,6 +335,10 @@ def test_delayed_atr_entry_has_same_size_and_stop_in_paper_and_live(forven_db: o
     assert paper["size"] == pytest.approx(5.)  # $10 risk / unchanged $2 ATR stop
     assert calls[0]["size"] == paper["size"]
     assert calls[0]["stop_loss"] == 108.
+    for row in (paper, _read_trade("LIVE", "live")):
+        meta = json.loads(row["signal_data"])
+        assert meta["kernel_requested_size_fraction"] == pytest.approx(.275)
+        assert meta["kernel_backtest_size_fraction"] == .25
 
 
 def test_paper_close_uses_recorded_units_after_fixed_size_reallocation(forven_db: object, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -537,3 +542,34 @@ def test_real_backtest_contract_reaches_exchange_order_builder(
     assert sd["sizing_submitted_units"] == rounded
     assert sd["sizing_fill_ratio"] == 1
     assert not sd.get("partial_fill")  # lot rounding is not an IOC partial fill
+
+
+@pytest.mark.parametrize("kind", ["refresh", "close"])
+def test_projected_entry_waits_for_matching_replay_before_counting_size(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch, kind: str,
+) -> None:
+    _live_capture(monkeypatch, equity=1000)
+    stamp = "2026-01-01T12:00:00+00:00"
+    pending = ReconcileAction("open", "long", stamp, pending=True, position={
+        "entry_price": 100., "size_fraction": .8, "stop_price": 95.,
+    })
+    contract = {"timeframe": "1h", "result_id": "baseline"}
+    strat = {"asset": "ETH", "params": {}, "execution_contract": contract}
+    scanner._kernel_open_live_trade("SIZE", strat, pending, sizing_equity=1000, leverage=1)
+    row = _read_trade("SIZE", "live")
+    assert json.loads(row["signal_data"])["kernel_backtest_size_fraction"] is None
+
+    replay = {"entry_time": stamp, "size_fraction": .7, "size_fraction_raw": .70001}
+    result = kernel.KernelResult(open_positions={"long": replay})
+    action = ReconcileAction(kind, "long", stamp, recorded={"_row": row}, trade=replay)
+    scanner._capture_pending_replay_size(action, result, {**contract, "result_id": "newer"})
+    replay["entry_time"] = "2026-01-01T11:00:00+00:00"
+    scanner._capture_pending_replay_size(action, result, contract)
+    assert _read_trade("SIZE", "live")["signal_data"] == row["signal_data"]
+    replay["entry_time"] = stamp
+    scanner._capture_pending_replay_size(action, result, contract)
+    saved = _read_trade("SIZE", "live")
+    assert saved["size"] == row["size"]
+    meta = json.loads(saved["signal_data"])
+    assert meta["kernel_backtest_size_fraction"] == pytest.approx(.7 if kind == "refresh" else .70001)
+    assert meta["kernel_size_fraction"] == pytest.approx(.8)

@@ -92,6 +92,9 @@ def build_series_table(df: pd.DataFrame, spec: dict) -> dict[str, pd.Series]:
         if col in df.columns:
             table[col] = df[col].astype(float)
     required = spec_feed_columns(spec)
+    for col in required - _ENRICHMENT_COLUMNS:
+        if col not in df.columns or not np.isfinite(df[col]).all():
+            raise ValueError(f"Missing aligned reference series: {col}")
     for col in _ENRICHMENT_COLUMNS:
         # Keep unused compatibility columns available for chart callers.
         if col in df.columns:
@@ -284,9 +287,18 @@ def spec_feed_columns(spec: dict) -> set[str]:
     if not isinstance(spec, dict):
         return set()
     columns: set[str] = set()
+    optional_feeds: dict[str, str] = {}
     for ind in spec.get("indicators") or []:
         if isinstance(ind, dict):
-            columns.update(_indicators.required_columns(str(ind.get("kind") or "")))
+            kind = str(ind.get("kind") or "").strip().lower()
+            columns.update(_indicators.required_columns(kind))
+            if kind == "discovery_v1":
+                # Existing price-only probes need neither the funding features
+                # nor the BTC leg. Require each feed only when its output is used.
+                from forven.discovery import EXTRA_FEEDS
+
+                prefix = str(ind.get("id") or kind).strip()
+                optional_feeds.update({f"{prefix}_{key}": feed for key, feed in EXTRA_FEEDS.items()})
 
     def visit(tree) -> None:
         if not isinstance(tree, dict):
@@ -301,6 +313,8 @@ def spec_feed_columns(spec: dict) -> set[str]:
                 name = _operand_series_name(cond.get(side))
                 if name in _ENRICHMENT_COLUMNS:
                     columns.add(name)
+                elif name in optional_feeds:
+                    columns.add(optional_feeds[name])
 
     for key in ("entry_long", "exit_long", "entry_short", "exit_short"):
         visit(spec.get(key))

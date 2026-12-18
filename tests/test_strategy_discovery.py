@@ -205,7 +205,9 @@ def test_planner_uses_earliest_common_cutoff_and_skips_mismatched_market(
 
     def study(data: dict, **kw: object) -> list:
         frames.update(data)
-        assert kw == {"end": END, "fee_bps": 0., "slippage_bps": 3.}
+        assert kw == {"end": END, "fee_bps": 0., "slippage_bps": 3.,
+                      "horizons": d.HORIZONS, "include_extended": True}
+        assert all("btc_close" not in frame for frame in data.values())
         return []
 
     monkeypatch.setattr("forven.strategies.backtest.load_backtest_candles", candles)
@@ -215,7 +217,7 @@ def test_planner_uses_earliest_common_cutoff_and_skips_mismatched_market(
     assert set(frames) == set(MARKETS[1:]) and len(observed) == len(MARKETS)
     assert all(kw["offline_example"] and kw["as_of"] == created and kw["timeframe"] == "4h"
                and kw["warmup_bars"] == 0 and pd.Timestamp(kw["end_date"]) + d.BAR == END
-               and pd.Timestamp(kw["start_date"]) == START - d.WARMUP * d.BAR for kw in observed)
+               and pd.Timestamp(kw["start_date"]) == START - d.PANEL_WARMUP * d.BAR for kw in observed)
 
 
 def test_panel_uses_one_set_of_stage_durations_and_keeps_the_same_cutoff(

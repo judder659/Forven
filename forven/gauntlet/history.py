@@ -11,6 +11,7 @@ from typing import Any
 from forven.gauntlet.limits import minimum_fold_trades
 from forven.paper_pool import timeframe_minutes
 from forven.transition_evidence import evidence_timestamp
+from forven.validation_gaps import DEFAULT_PURGE_GAP
 
 # Expected confirmation trades over the gate's floor: 1.5x keeps a
 # Poisson shortfall near 1% at a 30-trade floor.
@@ -86,8 +87,13 @@ class ResearchCalendar:
             last = evidence_timestamp(window["end"])
             if first is None or last is None or (last - first) // bar + 1 < window["bars"]:
                 return False
-        for left, right in (("grid_window", "optimizer_validation_window"), ("selection_window", "validation_window")):
-            if evidence_timestamp(config[right]["start"]) - evidence_timestamp(config[left]["end"]) < bar:
+        gap = config.get("selection_purge_bars", 0)
+        if type(gap) is not int or gap < 0:
+            return False
+        for left, right, excluded in (
+            ("grid_window", "optimizer_validation_window", 0), ("selection_window", "validation_window", gap),
+        ):
+            if (evidence_timestamp(config[right]["start"]) - evidence_timestamp(config[left]["end"])) // bar <= excluded:
                 return False
         end = evidence_timestamp(config["validation_window"]["end"])
         seal = evidence_timestamp(cutoff)
@@ -99,7 +105,7 @@ class ResearchCalendar:
         if (history["minimum_validation_bars"] > _MAX_VALIDATION_BARS
                 or history["minimum_validation_bars"] * step > self.end_exclusive - self.validation_not_before):
             raise ValueError("Insufficient independent validation history")
-        bars = history["selection_bars"] + history["minimum_validation_bars"]
+        bars = history["selection_bars"] + history.get("selection_purge_bars", 0) + history["minimum_validation_bars"]
         return {
             "start": (self.end_exclusive - bars * step).isoformat(),
             "end": (self.end_exclusive - step).isoformat(),
@@ -139,7 +145,7 @@ def plan_research_calendar(
     reserve_days = max(optimization_days, math.ceil(required_trades / rate))
     reserve = min(target["minimum_validation_bars"], reserve_days * day // step, _MAX_VALIDATION_BARS)
     if first is not None:
-        training = max(screen_days * day, target["selection_bars"] * step)
+        training = max(screen_days * day, (target["selection_bars"] + target["selection_purge_bars"]) * step)
         reserve = min(reserve, (end - first - training) // step)
     days = math.ceil(max(target["structural_minimum_bars"], reserve) * step / day)
     return ResearchCalendar(end - days * day, end, optimization_days, sweep_days)
@@ -173,7 +179,8 @@ def optimization_history_requirements(
             budget["insufficient_reserve"] = True
         elif requested > available and not budget["exceeds_validation_capacity"]:
             budget["minimum_validation_bars"] = available
-            budget["duration_days"] = math.ceil((budget["selection_bars"] + available) * step / timedelta(days=1))
+            bars = budget["selection_bars"] + budget["selection_purge_bars"] + available
+            budget["duration_days"] = math.ceil(bars * step / timedelta(days=1))
     return budget
 
 
@@ -195,6 +202,7 @@ def _history_budget(
     minutes = _bar(timeframe) / timedelta(minutes=1)
     # Keep the existing selection budget. Extra history belongs to the holdout;
     # it must not make every optimization trial proportionally more expensive.
+    purge_bars = max(0, int(wf.get("purge_gap", DEFAULT_PURGE_GAP)))
     selection_bars = max(420, math.ceil(duration_days * 0.70 * 1440 / minutes))
     validation_bars = max(420, math.ceil(duration_days * 0.30 * 1440 / minutes))
     # For dated walk-forward, the selection prefix supplies all 210 warm-up
@@ -222,7 +230,8 @@ def _history_budget(
         "version": 1, "timeframe": timeframe,
         "minimum_validation_bars": validation_bars,
         "selection_bars": selection_bars,
-        "duration_days": math.ceil((selection_bars + validation_bars) * minutes / 1440),
+        "selection_purge_bars": purge_bars,
+        "duration_days": math.ceil((selection_bars + purge_bars + validation_bars) * minutes / 1440),
         "measured_trades_per_day": rate if rate is not None and math.isfinite(rate) else None,
         "trade_rate_source": source, "n_folds": folds, "train_ratio": train_ratio,
         "minimum_trades_per_fold": min_trades,

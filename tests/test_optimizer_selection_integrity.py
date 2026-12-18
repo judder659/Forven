@@ -119,7 +119,7 @@ def _run(frame: pd.DataFrame, **kwargs: object) -> dict:
     )
 
 
-@pytest.mark.parametrize("n", [840, 1000])
+@pytest.mark.parametrize("n", [846, 1000])
 def test_every_parameter_decision_stops_before_confirmation(
     monkeypatch: pytest.MonkeyPatch, n: int,
 ) -> None:
@@ -147,10 +147,10 @@ def test_every_parameter_decision_stops_before_confirmation(
     monkeypatch.setattr(backtest, "walk_forward", walk)
     result = _run(frame, validation_not_before=boundary.isoformat())
     assert result.get("validated") is True, result
-    assert result["selection_window"]["bars"] == n - 420
+    assert result["selection_window"]["bars"] == n - 420 - 6
     assert result["selection_window"]["start"] == frame.index[0].isoformat()
     assert result["validation_window"]["start"] == boundary.isoformat()
-    assert result["grid_window"]["bars"] == int(.70 * (n - 420))
+    assert result["grid_window"]["bars"] == int(.70 * (n - 420 - 6))
     assert not valid_optimization_windows({
         **result, "grid_window": {**result["grid_window"], "end": result["optimizer_validation_window"]["start"]},
     })

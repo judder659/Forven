@@ -83,6 +83,16 @@ For shared positions, **Probation → Check netted costs** compares recorded ord
 - A live reservation or a fill awaiting reconciliation can hold a demotion even when the open trade count is zero. Keep exit management running. Repeating the demotion request preserves the original reason. A low-liquidity exit marked as nonperformance carries no strike or new cooldown.
 - A second qualifying demotion can leave **Archive pending** if the paper account has an open position or an approval is outstanding. The monitor retries only for that same stay in paper and checks the current retirement limit again. New probation entry waits while that decision is pending. The history records an archive only after the stage change succeeds.
 
+### Reconciling exits and reading performance
+
+For an individually routed close, a partial fill leaves the original trade open and records the remaining quantity. The next retry checks the routed wallet and limits the order to the outstanding amount. A flat wallet can confirm that exposure ended even when the available fills cannot establish the final price. The scanner and exchange reconciler both leave the price and profit unknown unless the routed account has matching fills for the whole lot. Neither the last market price nor the requested exit counts as a fill. A recovered exit fee alone cannot establish a net return. Incomplete closes stay outside performance evidence.
+
+For a shared emergency exit, the hourly probation cost job checks the account, each entry, the total signed position, exit fills and funding payments. It assigns the common exit price to each slice and splits the actual exit fee in proportion to absolute size. Missing or contradictory records keep costs on hold. The job stores verification separately from the trade ledger. A change to the trade or a relevant peer invalidates that evidence.
+
+The read-only report at `/api/analytics/live-attribution` shows net dollars, returns on margin, cost sources and reasons for exclusion. Direct orders use modeled fees with observed fills and funding. Shared orders require verified costs. Paper comparisons match the strategy, market, timeframe and validation result. A missing total means no usable sample.
+
+**Daily Live Attribution** first runs about five minutes after registration and then every 24 hours while the scheduler is active. It summarizes 90 days of results. To compare live returns with a backtest, Forven uses the execution approval and the original allocation at entry. Older trades without that allocation cannot supply a performance comparison. Research requires at least five comparable closes in a family before a shortfall can affect priority. It ignores summaries older than 14 days. These priorities grant no approval, change no position size and spend no held-back test.
+
 ### Following one idea
 
 Suppose an agent predicts that buying a Bitcoin pullback works better when trading volume rises. It records the rule and tests whether waiting for volume adds enough to cover costs. If comparable trades without the volume filter do just as well, that is valuable information for the next research assignment. It does not justify claiming the filter adds an advantage.
@@ -92,6 +102,10 @@ If the rule survives selection, confirmation and the required checks, it begins 
 Imagine its normal target were $400. Quarter, half and full size would target $100, $200 and $400 for future entries. Those are illustrative targets. Exchange minimums, risk limits, the current slot plan and reconciliation affect actual orders. On the way back down, a loss of confidence can reduce future size. An outstanding live trade keeps its exit manager. A retired strategy keeps its history and the reason it stopped, so a future researcher can see whether the idea failed or simply lacked a fair test.
 
 ### Reviewing an older paper book
+
+The scanner can skip an idle higher-timeframe paper strategy for the rest of a bar only after every active leg evaluated the latest closed candle. A failed or delayed feed remains eligible for another attempt. Strategies with open positions still get their exit checks.
+
+The read-only `/api/paper/maker-shadow` estimate uses candles entirely between entry and the earlier of the actual exit or the simulated order timeout. It tries finer local intervals when a larger candle crosses a boundary. Check `coverage_pct` alongside the fill rate. Trades that start between candle boundaries or lack a complete window count toward `trades_without_bar_data` and contribute neither a fill nor a miss. If possible fills and misses on those trades could reverse the conclusion, the report returns `insufficient_coverage`. A candle crossing the limit price cannot establish queue priority or an actual fill.
 
 1. In **Operations → Paper rechecks**, separate measured losses and excessive risk from a short sample, missing history, an implementation problem or a pending exit. The recheck uses the original approved strategy, costs and dates. It can stop at a failed confirmation before the more expensive tests. Only a complete successful check can restore paper eligibility. A previous live demotion needs a separate review.
 2. After fixing a gap in local data, missing history or a runtime problem, use the offered retry for that specific review. A retry cannot clear a measured loss. A replay of old dates never supplies fresh confirmation for probation. A strategy may therefore remain useful for observation while ineligible to move up.
@@ -104,6 +118,8 @@ To compare proposed admission rules with actual follow-through, run `python -m f
 
 Follow [the stopped-profile backup and rollback guide](UPGRADE.md). Engine 14 changes the research windows, marked returns, drawdown, funding and risk statistics. Retain the original reports and strategy sources. Verify the build on an isolated profile with independent market data, results and custom strategy directories. Do not start a second backend against a running profile.
 
+The walk-forward defaults are a six-bar gap between training and testing and a 2% embargo between folds. On startup, an older saved pair of zeros adopts these values unless a recorded override or settings audit confirms an opt-out. An intentional pair of zeros with no surviving record is indistinguishable from the former defaults. Check the effective settings after upgrading. The Gauntlet reserves the full selection gap and reports insufficient history if it cannot fit.
+
 - Use matching versions of the dashboard and backend. The backend normalizes older optional walk-forward settings to required when it loads the profile. The dashboard requires explicit walk-forward evidence for both individual and bulk starts. A previous ready list expires. The first fresh venue comparison supplies the shared candle date missing from older records.
 - Verify paper mode, automation switches, the protected research cutoff and existing account exposure before starting normal workers. Check one new idea through confirmation and paper. Review pending funding or price data and confirm its paper closes refer to the accepted result. An upgrade by itself gives no strategy a new approval.
 - Review overlapping or unverifiable historical windows individually. Check **Operations → Paper rechecks** for unchanged-setting replays. Do not re-optimize a rule to rescue an old result.
@@ -111,6 +127,8 @@ Follow [the stopped-profile backup and rollback guide](UPGRADE.md). Engine 14 ch
 - Before using a profile with the new build, returning to the previous checkout is sufficient to undo the code change. After use, stop all writers and follow the rollback procedure with the matching build, profile, keys, sidecars, market data, local source and report files. Preserve and reconcile any later trades and open exposure. An older database alone cannot reverse exchange activity.
 
 ## Evaluating discovery
+
+The automated study tests seven events against five conditions at holding periods of 2, 6, 18 and 42 four-hour bars. Its trial count is 140 even when a six-bar rule wins. Earlier assignments keep their original 18 comparisons. Replay uses the selected holding period, funding available before the decision and, where required, exactly aligned local BTC candles. A BTC-relative replay alone cannot validate a strategy for a trading environment without a supported reference feed.
 
 Record each attempted variation, rejected comparison and period with no candidate. Compare the selected rule against unchanged settings on unseen dates using the same costs and exposure. Include time spent in cash and higher-cost runs. Assess results across independent periods and markets before changing limits. A favorable simulation alone cannot establish future profitability.
 

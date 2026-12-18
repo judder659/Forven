@@ -17,17 +17,17 @@ import json
 import logging
 import math
 import sqlite3
-from bisect import bisect_left
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from forven.candle_intervals import INTERVAL_TO_MS
 from forven.symbols import normalize_symbol
-from forven.transition_evidence import PAPER_FORWARD_SQL
+from forven.transition_evidence import PAPER_FORWARD_SQL, result_object
 
 log = logging.getLogger("forven.maker_shadow")
 
@@ -78,6 +78,7 @@ class MakerShadowReport:
     min_sample_size: int
     total_evaluated: int
     trades_without_bar_data: int
+    coverage_pct: float | None
     filled_count: int
     fill_rate_pct: float | None
     missed_count: int
@@ -214,92 +215,117 @@ def _candidate_fs_symbols(asset: str) -> list[str]:
     return candidates
 
 
+@dataclass(frozen=True)
+class _WindowLoader:
+    """Keep the two-argument loader API and permit an earlier per-trade deadline."""
+
+    read: Callable[[str, str, str | None], list[dict[str, float]]]
+
+    def __call__(self, asset: str, opened_at: str, closed_at: str | None = None) -> list[dict[str, float]]:
+        return self.read(asset, opened_at, closed_at)
+
+
 def make_parquet_bar_loader(
     timeframe: str = DEFAULT_TIMEFRAME,
     *,
     ohlcv_dir: Path | None = None,
     timeout_bars: int = DEFAULT_TIMEOUT_BARS,
     min_start: datetime | None = None,
-) -> BarLoader:
-    """Build a cached, read-only bar loader backed by local OHLCV parquet files.
+) -> _WindowLoader:
+    """Load complete candles covering exactly [entry, min(exit, timeout)).
 
-    Returns up to ``timeout_bars`` contiguous bars starting at or after
-    ``opened_at`` (zero lookahead before ``opened_at``), ignoring gapped bars
-    beyond ``opened_at + bar_duration * timeout_bars``.
+    A coarse candle straddling either boundary cannot date its high or low.
+    Try progressively finer local series. Reject incomplete windows to avoid
+    counting data gaps as misses or selectively retaining only observed fills.
     """
     from forven.data import _resolve_data_dir, read_lake_files
 
     tf = timeframe.strip().lower()
-    if not tf or "/" in tf or "\\" in tf or ".." in tf:
+    if tf not in INTERVAL_TO_MS:
         raise ValueError(f"Invalid timeframe: {timeframe!r}")
     root = (Path(ohlcv_dir) if ohlcv_dir is not None else _resolve_data_dir()).resolve()
-    bar_dur_ms = INTERVAL_TO_MS.get(tf)
-    max_bars = max(1, int(timeout_bars))
-    cache: dict[str, tuple[list[int], list[dict[str, float]]] | None] = {}
+    timeout = timedelta(milliseconds=INTERVAL_TO_MS[tf] * max(1, int(timeout_bars)))
+    intervals = sorted(
+        ((ms, name) for name, ms in INTERVAL_TO_MS.items() if ms <= INTERVAL_TO_MS[tf]), reverse=True,
+    )
 
-    def _load_series(asset: str) -> tuple[list[int], list[dict[str, float]]] | None:
-        key = str(asset or "").strip().upper()
-        if key in cache:
-            return cache[key]
-        if not root.is_dir():
-            cache[key] = None
-            return None
+    # Retain compact arrays for one market at a time. Minute data for an
+    # entire portfolio can be millions of observations.
+    @lru_cache(maxsize=len(intervals))
+    def _load_series(asset: str, interval: str) -> tuple[Any, Any] | None:
         for fs_sym in _candidate_fs_symbols(asset):
-            cold = (root / fs_sym / f"{tf}.parquet").resolve()
-            if not cold.is_relative_to(root):
-                continue
+            cold = (root / fs_sym / f"{interval}.parquet").resolve()
             tail = cold.with_suffix(".parquet.tail")
-            if not cold.exists() and not tail.exists():
+            if not cold.is_relative_to(root) or not tail.resolve().is_relative_to(root):
                 continue
             try:
                 frame = read_lake_files(cold, tail, start=min_start)
             except Exception:
-                log.warning("Cannot read OHLCV lake files for %s %s", fs_sym, tf, exc_info=True)
+                log.warning("Cannot read OHLCV lake files for %s %s", fs_sym, interval, exc_info=True)
                 continue
-            if frame is None or frame.empty:
-                continue
-            ts_ms = (frame["timestamp"].astype("int64") // 1_000_000).tolist()
-            bars = [
-                {
-                    "open": float(o),
-                    "high": float(h),
-                    "low": float(lo),
-                    "close": float(c),
-                }
-                for o, h, lo, c in zip(
-                    frame["open"].tolist(),
-                    frame["high"].tolist(),
-                    frame["low"].tolist(),
-                    frame["close"].tolist(),
-                    strict=False,
+            if frame is not None and not frame.empty:
+                return (
+                    frame["timestamp"].astype("int64").to_numpy(),
+                    frame[["open", "high", "low", "close", "volume"]].to_numpy(),
                 )
-            ]
-            series = (ts_ms, bars)
-            cache[key] = series
-            return series
-        cache[key] = None
         return None
 
-    def _load(asset: str, opened_at: str) -> list[dict[str, float]]:
-        opened_dt = _parse_ts(opened_at)
-        if opened_dt is None:
+    def _load(asset: str, opened_at: str, closed_at: str | None = None) -> list[dict[str, float]]:
+        start = _parse_ts(opened_at)
+        if start is None:
             return []
-        series = _load_series(asset)
-        if series is None:
+        close = _parse_ts(closed_at) if closed_at is not None else start + timeout
+        if close is None or close <= start:
             return []
-        ts_ms, bars = series
-        opened_ms = _to_epoch_ms(opened_dt)
-        end_ms = opened_ms + bar_dur_ms * max_bars if bar_dur_ms is not None else None
-        idx = bisect_left(ts_ms, opened_ms)
-        out: list[dict[str, float]] = []
-        while idx < len(ts_ms) and len(out) < max_bars:
-            if end_ms is not None and ts_ms[idx] >= end_ms:
-                break
-            out.append(bars[idx])
-            idx += 1
-        return out
+        length = min(close - start, timeout)
+        for ms, interval in intervals:
+            step = timedelta(milliseconds=ms)
+            count, remainder = divmod(length, step)
+            if remainder or (interval != "1w" and (start - _EPOCH) % step):
+                continue
+            series = _load_series(asset, interval)
+            if series is None:
+                continue
+            timestamps, candles = series
+            first = _to_epoch_ms(start) * 1_000_000
+            idx = int(timestamps.searchsorted(first))
+            if idx + count > len(timestamps):
+                continue
+            out = []
+            for i in range(count):
+                if timestamps[idx + i] != first + i * ms * 1_000_000:
+                    break
+                o, h, lo, c, volume = map(float, candles[idx + i])
+                if not (0 < lo <= o <= h and lo <= c <= h and math.isfinite(h) and 0 < volume < math.inf):
+                    break
+                out.append({"open": o, "high": h, "low": lo, "close": c})
+            if len(out) == count:
+                return out
+        return []
 
-    return _load
+    return _WindowLoader(_load)
+
+
+def _custom_window(
+    loader: BarLoader, asset: str, opened_at: str, start: datetime, end: datetime, step: timedelta,
+) -> list[Mapping[str, Any]]:
+    """Two-argument loaders supply consecutive trade-timeframe bars starting at entry."""
+    count, remainder = divmod(end - start, step)
+    if remainder or count < 1:
+        return []
+    bars = loader(asset, opened_at)
+    if not bars or len(bars) < count:
+        return []
+    window = list(bars[:count])
+    for i, bar in enumerate(window):
+        if not isinstance(bar, Mapping):
+            return []
+        if "timestamp" in bar and _parse_ts(bar["timestamp"]) != start + i * step:
+            return []
+        low, high = _finite_float(bar.get("low")), _finite_float(bar.get("high"))
+        if low is None or high is None or not 0 < low <= high:
+            return []
+    return window
 
 
 def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
@@ -314,10 +340,12 @@ def _fetchall_dicts(cursor: sqlite3.Cursor) -> list[dict[str, Any]]:
     return [dict(zip(columns, row, strict=False)) for row in cursor.fetchall()]
 
 
-def _recommendation(total_evaluated: int, delta_pnl_pct: float) -> str:
+def _recommendation(total_evaluated: int, lower_delta: float, upper_delta: float) -> str:
     if total_evaluated < MIN_SAMPLE_SIZE:
         return "insufficient_sample"
-    if delta_pnl_pct <= 0.0:
+    if lower_delta <= 0.0 < upper_delta:
+        return "insufficient_coverage"
+    if upper_delta <= 0.0:
         return "keep_taker"
     return "candidate_for_live_trial"
 
@@ -348,6 +376,9 @@ def _load_closed_paper_trades(
         "t.net_pnl_pct AS net_pnl_pct",
         "t.pnl_usd AS pnl_usd" if has_pnl_usd else "NULL AS pnl_usd",
         "t.opened_at AS opened_at",
+        "t.closed_at AS closed_at" if has_closed_at else "NULL AS closed_at",
+        "t.leverage AS leverage" if "leverage" in cols else "NULL AS leverage",
+        "t.signal_data AS signal_data" if has_signal_data else "NULL AS signal_data",
     ]
     ts_expr = (
         "COALESCE(NULLIF(TRIM(t.closed_at), ''), t.opened_at)"
@@ -364,7 +395,7 @@ def _load_closed_paper_trades(
     if has_signal_data:
         where_parts.append(f"({PAPER_FORWARD_SQL.replace('signal_data', 't.signal_data')})")
 
-    order_expr = "t.opened_at"
+    order_expr = "t.asset, t.opened_at"
     if "id" in cols:
         order_expr += ", t.id"
 
@@ -422,6 +453,9 @@ def evaluate_maker_shadow_from_conn(
 
     rows = _load_closed_paper_trades(conn, since_iso=since_iso, timeframe=config.timeframe)
 
+    if config.timeframe not in INTERVAL_TO_MS:
+        raise ValueError(f"Invalid timeframe: {config.timeframe!r}")
+    step = timedelta(milliseconds=INTERVAL_TO_MS[config.timeframe])
     loader = bar_loader
     if loader is None and rows:
         opened_dates = [dt for r in rows if (dt := _parse_ts(r.get("opened_at"))) is not None]
@@ -439,6 +473,7 @@ def evaluate_maker_shadow_from_conn(
 
     total_evaluated = 0
     trades_without_bar_data = 0
+    missing_lower = missing_upper = 0.0
     filled_count = 0
     missed_count = 0
     missed_winners = 0
@@ -468,15 +503,34 @@ def evaluate_maker_shadow_from_conn(
         except ValueError:
             continue
 
-        asset = str(row.get("asset") or row.get("symbol") or "").strip()
-        if not asset or loader is None:
-            trades_without_bar_data += 1
+        sd = result_object(row.get("signal_data"))
+        if sd is None or sd.get("close_incomplete") or sd.get("funding_complete", True) is not True:
+            continue
+        # Entry fees and price improvement are quoted per dollar of notional.
+        # The paper kernel books returns on equity, legacy closes on margin.
+        leverage = _finite_float(row.get("leverage")) if row.get("leverage") is not None else 1.0
+        fraction = _finite_float(sd.get("kernel_size_fraction")) if sd.get("pnl_is_equity_fraction") else 1.0
+        if not leverage or leverage <= 0 or not fraction or not 0 < fraction <= 1:
             continue
 
-        bars = loader(asset, opened_at)
-        window = list(bars)[: config.timeout_bars] if bars else []
+        asset = str(row.get("symbol") or row.get("asset") or "").strip()
+        start = _parse_ts(opened_at)
+        close = _parse_ts(row.get("closed_at"))
+        fill_delta = entry_adjustment * leverage * fraction
+        window = []
+        if asset and start and close and start < close <= now_dt:
+            assert loader is not None
+            end = min(close, start + step * config.timeout_bars)
+            if isinstance(loader, _WindowLoader):
+                window = loader(asset, opened_at, end.isoformat())
+            else:
+                window = _custom_window(loader, asset, opened_at, start, end, step)
         if not window:
             trades_without_bar_data += 1
+            # A fill changes the entry cost. A miss removes the taker return.
+            # Bound the recommendation without imputing either in the results.
+            missing_lower += min(fill_delta, -net_pnl)
+            missing_upper += max(fill_delta, -net_pnl)
             continue
 
         total_evaluated += 1
@@ -490,7 +544,7 @@ def evaluate_maker_shadow_from_conn(
         if filled:
             filled_count += 1
             filled_taker_sum += net_pnl
-            maker_sum_pnl += net_pnl + entry_adjustment
+            maker_sum_pnl += net_pnl + fill_delta
         else:
             missed_count += 1
             missed_net_pnl += net_pnl
@@ -515,7 +569,8 @@ def evaluate_maker_shadow_from_conn(
     else:
         adverse_selection_bps = None
 
-    delta_pnl_pct = round(maker_sum_pnl - taker_sum_pnl, _PNL_DIGITS)
+    delta = maker_sum_pnl - taker_sum_pnl
+    eligible = total_evaluated + trades_without_bar_data
     report = MakerShadowReport(
         window_days=config.days,
         timeframe=config.timeframe,
@@ -529,6 +584,7 @@ def evaluate_maker_shadow_from_conn(
         min_sample_size=MIN_SAMPLE_SIZE,
         total_evaluated=total_evaluated,
         trades_without_bar_data=trades_without_bar_data,
+        coverage_pct=round(100 * total_evaluated / eligible, _PCT_DIGITS) if eligible else None,
         filled_count=filled_count,
         fill_rate_pct=fill_rate_pct,
         missed_count=missed_count,
@@ -540,9 +596,11 @@ def evaluate_maker_shadow_from_conn(
         taker_sum_pnl_pct=round(taker_sum_pnl, _PNL_DIGITS),
         taker_sum_pnl_usd=round(taker_sum_usd, 2),
         maker_sum_pnl_pct=round(maker_sum_pnl, _PNL_DIGITS),
-        delta_pnl_pct=delta_pnl_pct,
+        delta_pnl_pct=round(delta, _PNL_DIGITS),
         adverse_selection_bps=adverse_selection_bps,
-        recommendation=_recommendation(total_evaluated, delta_pnl_pct),
+        recommendation=_recommendation(
+            total_evaluated, round(delta + missing_lower, _PNL_DIGITS), round(delta + missing_upper, _PNL_DIGITS)
+        ),
     )
     return report.to_dict()
 

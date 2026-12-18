@@ -40,6 +40,7 @@ from forven.providers.discovery import (
 )
 from forven.result_artifacts import RETENTION_ENABLED, STORAGE_DEFAULTS
 from forven.throughput_policy import THROUGHPUT_DEFAULTS
+from forven.validation_gaps import DEFAULT_EMBARGO_PCT, DEFAULT_PURGE_GAP, ZERO_OVERRIDE
 
 log = logging.getLogger("forven.api")
 
@@ -234,8 +235,8 @@ _DEFAULT_SETTINGS_PAYLOAD = {
     "backtest_include_funding": True,
     "walkforward_cv_method": "rolling",
     "walkforward_train_ratio": 0.7,
-    "walkforward_purge_gap": 6,
-    "walkforward_embargo_pct": 0.02,
+    "walkforward_purge_gap": DEFAULT_PURGE_GAP,
+    "walkforward_embargo_pct": DEFAULT_EMBARGO_PCT,
     "walkforward_objective": "sharpe_ratio",
     "walkforward_n_trials": 50,
     "remote_engine_enabled": False,
@@ -807,6 +808,7 @@ def _validate_settings_section_payload(section: str, payload: dict) -> None:
 
 
 _AUDIT_IGNORE_KEYS = frozenset({
+    ZERO_OVERRIDE,
     "audit_log",
     "updated_at",
     "hyperliquid_has_key",

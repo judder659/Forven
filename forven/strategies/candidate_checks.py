@@ -129,7 +129,7 @@ def compare_entry_filter(
 
     from forven.api_core import get_settings
     from forven.creation_experiment import assigned_prototype, market_test, without_entry_filter
-    from forven.discovery import INTERVAL
+    from forven.discovery import BTC_REFERENCE, HORIZON, INTERVAL, aligned_btc_close
     from forven.gauntlet.history import _bar
     from forven.market_data import local_market_replay
     from forven.strategies.backtest import backtest_strategy, load_backtest_candles, resolve_leverage
@@ -139,7 +139,7 @@ def compare_entry_filter(
     if assigned is not None:
         if spec is not None or timeframe != INTERVAL or not assigned["trials"]:
             raise ValueError(f"An assigned discovery challenge requires {INTERVAL} and no spec overrides.")
-        params = assigned_prototype(assigned["mechanism_id"])
+        params = assigned_prototype(assigned["mechanism_id"], horizon=assigned.get("horizon", HORIZON))
         spec = params["spec"]
     else:
         params = {"spec": spec}
@@ -159,7 +159,13 @@ def compare_entry_filter(
     if not all(math.isfinite(v) and v >= 0 for v in (fee, slippage)):
         raise ValueError("Invalid cost settings.")
     step = pd.Timedelta(_bar(timeframe))
-    windows = [candidate_window(m, timeframe, created_at=created) for m in (target, peer)]
+    required = spec_feed_columns(spec)
+    markets_to_load = [target, peer]
+    if "btc_close" in required:
+        if BTC_REFERENCE in markets_to_load or timeframe != INTERVAL:
+            raise ValueError("BTC-relative discovery needs two non-BTC markets on 4h candles.")
+        markets_to_load.append(BTC_REFERENCE)
+    windows = [candidate_window(m, timeframe, created_at=created) for m in markets_to_load]
     start = max(pd.Timestamp(w["start_date"]) for w in windows)
     end = min(pd.Timestamp(w["end_date"]) for w in windows)
     if assigned is not None:
@@ -169,17 +175,24 @@ def compare_entry_filter(
     rules = {"proposed": params, "control": {**params, "spec": control}}
     leverage = resolve_leverage(params)
     markets = {}
+
+    def load(market: str) -> pd.DataFrame:
+        return load_backtest_candles(
+            market, timeframe=timeframe, start_date=start.isoformat(), end_date=end.isoformat(),
+            as_of=created, warmup_bars=210, offline_example=True, enrich_market_data=True,
+        )
+
     with local_market_replay():
+        reference = load(BTC_REFERENCE) if "btc_close" in required else None
         for market in (target, peer):
             try:
-                candles = load_backtest_candles(
-                    market, timeframe=timeframe, start_date=start.isoformat(), end_date=end.isoformat(),
-                    as_of=created, warmup_bars=210, offline_example=True, enrich_market_data=True,
-                )
+                candles = load(market)
+                if reference is not None:
+                    candles = candles.assign(btc_close=aligned_btc_close(reference, candles.index))
                 markets[market] = market_test(
                     market, timeframe, rules, mode, created, start=start, end=end, step=step,
                     fee=fee, slippage=slippage, leverage=leverage, candles=candles,
-                    required=spec_feed_columns(spec), simulate=backtest_strategy,
+                    required=required, simulate=backtest_strategy,
                 )
             except ValueError as exc:
                 markets[market] = {"unavailable": str(exc)}

@@ -24,6 +24,7 @@ from forven.strategies.backtest import (
 )
 from forven.strategies.execution_costs import selection_funding_incomplete
 from forven.strategies.fitness import score_strategy, selection_support
+from forven.validation_gaps import DEFAULT_PURGE_GAP
 
 log = logging.getLogger("forven.strategies.optimizer")
 
@@ -922,7 +923,7 @@ def optimize_strategy(
     # including a possible switch back to the baseline, inside the earlier
     # selection window. Standalone searches keep a single grid / WFA split.
     gauntlet = bool(minimum_validation_bars) or validation_not_before is not None
-    raw_purge_gap = settings.get("walkforward_purge_gap", 0) if purge_gap is None else purge_gap
+    raw_purge_gap = settings.get("walkforward_purge_gap", DEFAULT_PURGE_GAP) if purge_gap is None else purge_gap
     resolved_purge_gap = max(0, int(raw_purge_gap or 0))
     raw_min_trades = (DEFAULT_GAUNTLET_GRID_MIN_TRADES if gauntlet else 0) if min_trades is None else min_trades
     resolved_min_trades = max(0, int(raw_min_trades or 0))
@@ -953,18 +954,21 @@ def optimize_strategy(
             context_rows = int(split_frame.attrs.get("forven_context_rows", 0))
             split_frame = split_frame.iloc[context_rows:]
             if len(split_frame) >= 840:
-                holdout_bars = max(420, int(len(split_frame) * 0.30), int(minimum_validation_bars or 0))
-                if gauntlet and len(split_frame) < holdout_bars + 420:
+                # The reserved gap is neither selection nor confirmation data.
+                # Counting it in the 30% split would move confirmation earlier
+                # than the calendar approved for a tightly sized request.
+                usable = len(split_frame) - (resolved_purge_gap if gauntlet else 0)
+                holdout_bars = max(420, int(usable * 0.30), int(minimum_validation_bars or 0))
+                if gauntlet and usable < holdout_bars + 420:
                     return {
                         "error": "Insufficient history for independent validation and parameter selection",
                         "reason_code": "insufficient_evidence",
                         "available_bars": len(split_frame),
-                        "required_bars": holdout_bars + 420,
+                        "required_bars": holdout_bars + 420 + resolved_purge_gap,
                     }
                 holdout_bars = min(holdout_bars, len(split_frame) - 420)
                 split_at = len(split_frame) - holdout_bars
-                min_selection_bars = 420 if gauntlet else 2
-                applied_purge_bars = min(resolved_purge_gap, max(0, split_at - min_selection_bars))
+                applied_purge_bars = resolved_purge_gap if gauntlet else min(resolved_purge_gap, split_at - 2)
                 selection_bars = max(1, split_at - applied_purge_bars)
                 validation_bars = holdout_bars
                 selection_start = split_frame.index[0].isoformat()
@@ -1001,7 +1005,7 @@ def optimize_strategy(
         return {
             "error": "Independent validation history unavailable before parameter selection",
             "reason_code": "insufficient_evidence",
-            "required_bars": int(minimum_validation_bars or 420) + 420,
+            "required_bars": max(420, int(minimum_validation_bars or 0)) + 420 + resolved_purge_gap,
         }
 
     # Step 1: Grid search on selection data only.

@@ -463,3 +463,29 @@ def test_dsr_gate_explains_prior_preview_count(forven_db: object, monkeypatch: p
     })
     passed, msg = _evaluate_gauntlet_gate("dsr-preview", _dsr_gate_cfg())
     assert not passed and "10 optimizer + 3 prior preview trials" in str(msg)
+
+
+def test_expanded_assignment_freezes_horizon_and_counts_full_search(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven.discovery import PANEL_VERSION
+    from tests.test_strategy_creation import _idea_params
+
+    monkeypatch.setattr("forven.system_pause.get_system_mode", lambda: "auto")
+    _task(discovery={
+        "kind": "challenge", "version": PANEL_VERSION, "mechanism_id": "funding_extreme_unwind_crowded_funding",
+        "comparison_market": "SOL/USDT", "trials": 1, "horizon": 18, "timeframe": "4h",
+        "end_exclusive": "2024-01-01T00:00:00+00:00",
+    })
+    with _running():
+        target, peer, study = creation.paired_assignment("T801")
+        assert study["horizon"] == 18 and study["trials"] == 140
+        creation.declare_discovery_idea("T801", _idea_params(
+            title="Fade after extreme funding", target_assets=[target], target_timeframes=["4h"], source_type="test",
+        ))
+        request = {"target": target, "peer": peer, "assigned_probe": study}
+        assert creation.record_preview(kind="entry_filter", request=request, trials=2)
+        with get_db() as conn:
+            conn.execute("UPDATE agent_tasks SET input_data=json_set(input_data, '$.discovery.horizon', 6)")
+        assert not creation.record_preview(kind="entry_filter", request=request, trials=2)
+        assert creation.discovery_provenance("T801") == {**study, "preview_trials": 2}

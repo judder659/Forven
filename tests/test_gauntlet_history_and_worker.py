@@ -93,11 +93,12 @@ def test_optimizer_reserves_actual_required_history_before_grid(
     if available:
         # Both the initial ranking and the baseline comparison are selection.
         # Reserve all 8,000 confirmation bars until after parameters are frozen.
-        assert calls["grid"]["bars"] == 1400
-        assert calls["wfa"]["total_bars"] == 2000
+        assert calls["grid"]["bars"] == 1395
+        assert calls["wfa"]["total_bars"] == 1994
         assert pd.Timestamp(calls["grid"]["end_date"]) < pd.Timestamp(calls["wfa"]["oos_start"])
         assert pd.Timestamp(calls["wfa"]["end_date"]) < pd.Timestamp(result["validation_window"]["start"])
-        assert result["optimizer_validation_window"]["bars"] == 600
+        assert result["optimizer_validation_window"]["bars"] == 599
+        assert result["selection_purge_bars"] == 6
         assert result["validation_window"]["bars"] == 8000
     else:
         assert calls == {}

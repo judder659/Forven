@@ -110,7 +110,8 @@ def test_open_exchange_position_is_not_closed_as_flat(monkeypatch, forven_db):
 
     summary = scanner_mod.sweep_pending_close_reconcile()
 
-    assert summary["resolved_count"] == 1
+    assert summary["resolved_count"] == 0
+    assert summary["pending_count"] == 1
     assert summary["results"][0]["outcome"].startswith("retry_close_failed")
     trade = _get_trade("T-OPEN")
     assert trade["status"] == "OPEN"  # never fabricated a flat close
@@ -119,6 +120,7 @@ def test_open_exchange_position_is_not_closed_as_flat(monkeypatch, forven_db):
 def test_flat_exchange_closes_locally(monkeypatch, forven_db):
     """Exchange verified flat (dict payload, no matching coin) -> close locally."""
     _insert_trade("T-FLAT", asset="BTC", signal_data=_aged_pending())
+    monkeypatch.setattr(hl_mod, "get_user_fills", lambda *a, **k: [])
 
     monkeypatch.setattr(
         hl_mod, "get_positions",
@@ -136,9 +138,9 @@ def test_flat_exchange_closes_locally(monkeypatch, forven_db):
     assert trade["status"] == "CLOSED"
     sd = json.loads(trade["signal_data"])
     assert sd["close_reason"] == "reconcile_sweep_exchange_flat"
-    # Honest close: exit resolved from the recorded signal_exit_price.
-    assert trade["exit_price"] == 110.0
-    assert sd["close_incomplete"] is False
+    # The request price cannot establish an execution.
+    assert trade["exit_price"] is trade["pnl_usd"] is None
+    assert sd["close_incomplete"] is True
 
 
 def test_zero_size_wrapper_position_counts_as_flat(monkeypatch, forven_db):
@@ -169,7 +171,7 @@ def test_retry_close_passes_size_side_and_testnet(monkeypatch, forven_db):
 
     def _fake_get_positions(testnet=True):
         seen_get["testnet"] = testnet
-        return _positions_payload({"coin": "SOL", "szi": "-3.25"})
+        return _positions_payload({"coin": "SOL", "szi": "3.25"})
 
     monkeypatch.setattr(hl_mod, "get_positions", _fake_get_positions)
 
@@ -177,7 +179,7 @@ def test_retry_close_passes_size_side_and_testnet(monkeypatch, forven_db):
 
     def _fake_close(asset, size, side="sell", testnet=True):
         calls.append({"asset": asset, "size": size, "side": side, "testnet": testnet})
-        return {"status": "ok", "exit_price": 95.5, "close_price": 95.0}
+        return {"status": "ok", "exit_price": 95.5, "close_price": 95.0, "filled_size": size}
 
     monkeypatch.setattr(hl_mod, "close_position", _fake_close)
 
@@ -475,7 +477,7 @@ def test_subaccount_short_not_ghost_closed_when_master_flat(monkeypatch, forven_
     def _close(asset, size, side, testnet=True, vault_address=None, **kw):
         captured["vault_address"] = vault_address
         captured["side"] = side
-        return {"exit_price": 100.0}
+        return {"exit_price": 100.0, "filled_size": size}
 
     monkeypatch.setattr(hl_mod, "get_positions", _positions)
     monkeypatch.setattr(hl_mod, "close_position", _close)
@@ -538,3 +540,17 @@ def test_incomplete_wallet_retains_pending_live_exit(
     assert trade["exit_price"] is None
     assert not writes
     assert summary["results"][0]["outcome"] == "skipped_exchange_unreachable"
+
+
+def test_removed_wallet_never_reconciles_against_master(
+    forven_db, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_books_kv()
+    _insert_trade("T-DELETED", asset="BTC", signal_data=_aged_pending())
+    _set_book("T-DELETED", "removed_wallet")
+    calls = []
+    monkeypatch.setattr(hl_mod, "get_positions", lambda **kwargs: calls.append(kwargs))
+    summary = scanner_mod.sweep_pending_close_reconcile()
+    assert not calls
+    assert summary["pending_count"] == 1
+    assert _get_trade("T-DELETED")["status"] == "OPEN"

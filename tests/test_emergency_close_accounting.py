@@ -375,7 +375,7 @@ def test_sweep_retry_emergency_close_attaches_order_id_and_rejects_limit_only_pr
 
     def _close(asset: str, size: float, side: str, **kwargs: object) -> dict:
         if asset == "BTC":
-            return {"status": "ok", "exit_price": 96.0, "order_id": "444"}
+            return {"status": "ok", "exit_price": 96.0, "order_id": "444", "filled_size": size}
         return {"status": "ok", "close_price": 1940.0}  # aggressive IOC limit only, no fill price
 
     monkeypatch.setattr(hl, "close_position", _close)
@@ -389,7 +389,159 @@ def test_sweep_retry_emergency_close_attaches_order_id_and_rejects_limit_only_pr
     assert ok_sd["close_incomplete"] is False
 
     lim_row, lim_sd = _fetch("SW-RETRY-LIMIT")
-    assert lim_row["status"] == "CLOSED"
+    assert lim_row["status"] == "OPEN"
     assert lim_row["exit_price"] is None
     assert lim_row["fill_exit_price"] is None
-    assert lim_sd["close_incomplete"] is True
+    assert lim_sd["pending_close_reconcile"] is True
+
+
+def _pending_kill_switch() -> dict:
+    return {
+        "pending_close_reconcile": True,
+        "pending_close_reconcile_at": _iso(60),
+        "pending_close_reason": "kill_switch",
+    }
+
+
+def test_retry_preserves_partial_then_settles_weighted_fills(
+    forven_db: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pending = _pending_kill_switch()
+    _insert_live("SW-PART", signal_data=pending)
+    monkeypatch.setattr(hl, "get_positions", Mock(side_effect=[
+        _positions({"coin": "BTC", "szi": "1"}),
+        _positions({"coin": "BTC", "szi": "0.75"}),
+    ]))
+    close = Mock(side_effect=[
+        {"filled_size": 0.25, "requested_size": 1.0, "exit_price": 96.0, "order_id": 11},
+        {"filled_size": 0.75, "requested_size": 0.75, "exit_price": 100.0, "order_id": 22},
+    ])
+    monkeypatch.setattr(hl, "close_position", close)
+
+    first = scanner.sweep_pending_close_reconcile()
+    row, sd = _fetch("SW-PART")
+    assert first["results"][0]["outcome"] == "retry_close_pending"
+    assert first["resolved_count"] == 0 and first["pending_count"] == 1
+    assert row["status"] == "OPEN"
+    assert row["size"] == 1.0
+    assert row["exit_price"] is row["fill_exit_price"] is row["pnl_usd"] is None
+    assert sd["pending_close_reconcile"] is True
+    assert sd["pending_close_reconcile_at"] == pending["pending_close_reconcile_at"]
+    assert sd["reconcile_filled_size"] == 0.25
+    assert sd["reconcile_remaining_size"] == 0.75
+    assert sd["exit_exchange_order_id"] == "11"
+
+    second = scanner.sweep_pending_close_reconcile()
+    row, sd = _fetch("SW-PART")
+    assert second["results"][0]["outcome"] == "retry_close_succeeded"
+    assert second["resolved_count"] == 1 and second["pending_count"] == 0
+    assert [call.args[1] for call in close.call_args_list] == [1.0, 0.75]
+    assert row["status"] == "CLOSED"
+    assert row["fill_exit_price"] == row["exit_price"] == 99.0
+    assert row["pnl_usd"] == -1.0
+    assert not sd.get("pending_close_reconcile")
+    assert not sd.get("exit_exchange_order_id")
+    assert sd["exit_exchange_order_ids"] == ["11", "22"]
+    assert sd["reconciled_close_reason"] == "kill_switch"
+
+
+def test_retry_includes_partial_fill_from_initial_kill_switch(
+    forven_db: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _insert_live("SW-KS-PART", fill_exit_price=96.0, signal_data={
+        **_pending_kill_switch(),
+        "kill_switch_partial_filled_size": 0.25,
+        "kill_switch_partial_fill_price": 96.0,
+        "exit_exchange_order_id": "11",
+    })
+    monkeypatch.setattr(hl, "get_positions", lambda **_: _positions({"coin": "BTC", "szi": "0.75"}))
+    close = Mock(return_value={"filled_size": 0.75, "exit_price": 100.0, "order_id": 22})
+    monkeypatch.setattr(hl, "close_position", close)
+
+    scanner.sweep_pending_close_reconcile()
+    row, sd = _fetch("SW-KS-PART")
+    assert close.call_args.args[1] == 0.75
+    assert row["status"] == "CLOSED"
+    assert row["fill_exit_price"] == 99.0
+    assert sd["exit_exchange_order_ids"] == ["11", "22"]
+
+
+@pytest.mark.parametrize("receipt", [
+    None, {"exit_price": 96.0}, {"filled_size": False, "exit_price": 96.0},
+    {"filled_size": 0, "exit_price": 96.0}, {"filled_size": "NaN", "exit_price": 96.0},
+    {"filled_size": 2, "exit_price": 96.0}, {"filled_size": 1, "close_price": 96.0},
+])
+def test_retry_uncertain_receipt_keeps_trade_open(
+    forven_db: Path, monkeypatch: pytest.MonkeyPatch, receipt: dict | None,
+) -> None:
+    _insert_live("SW-UNCERTAIN", signal_data=_pending_kill_switch(), signal_exit_price=97.0)
+    monkeypatch.setattr(hl, "get_positions", lambda **_: _positions({"coin": "BTC", "szi": "1"}))
+    monkeypatch.setattr(hl, "close_position", Mock(return_value=receipt))
+
+    summary = scanner.sweep_pending_close_reconcile()
+    row, sd = _fetch("SW-UNCERTAIN")
+    assert summary["results"][0]["outcome"] == "retry_close_pending"
+    assert row["status"] == "OPEN"
+    assert row["exit_price"] is row["fill_exit_price"] is row["pnl_usd"] is None
+    assert sd["pending_close_reconcile"] is True
+
+
+def test_retry_missing_prior_fill_waits_for_ledger_and_rejects_partial_history(
+    forven_db: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _insert_live("SW-LEDGER", signal_data=_pending_kill_switch(), signal_exit_price=97.0)
+    monkeypatch.setattr(hl, "get_positions", Mock(side_effect=[
+        _positions({"coin": "BTC", "szi": "0.75"}), _positions(),
+    ]))
+    close = Mock(return_value={"filled_size": 0.75, "exit_price": 96.0, "order_id": 22})
+    monkeypatch.setattr(hl, "close_position", close)
+    monkeypatch.setattr(hl, "get_user_fills", Mock(return_value=[
+        {"coin": "BTC", "dir": "Close Long", "sz": "0.75", "px": "96", "oid": 22},
+    ]))
+
+    scanner.sweep_pending_close_reconcile()
+    assert _fetch("SW-LEDGER")[0]["status"] == "OPEN"
+    scanner.sweep_pending_close_reconcile()
+    close.assert_called_once()
+    row, sd = _fetch("SW-LEDGER")
+    assert row["status"] == "CLOSED"
+    assert sd["close_incomplete"] is True
+    assert sd["exit_exchange_order_id"] == "22"
+    assert row["exit_price"] is row["fill_exit_price"] is row["pnl_usd"] is None
+
+
+def test_retry_never_resubmits_quantity_already_filled_on_larger_wallet(
+    forven_db: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _insert_live("SW-EXCESS", signal_data={
+        **_pending_kill_switch(),
+        "kill_switch_partial_filled_size": 0.25,
+        "kill_switch_partial_fill_price": 96.0,
+        "exit_exchange_order_id": "11",
+    })
+    monkeypatch.setattr(hl, "get_positions", lambda **_: _positions({"coin": "BTC", "szi": "1"}))
+    close = Mock(return_value={"filled_size": 0.75, "exit_price": 100.0, "order_id": 22})
+    monkeypatch.setattr(hl, "close_position", close)
+    scanner.sweep_pending_close_reconcile()
+    scanner.sweep_pending_close_reconcile()
+    close.assert_called_once()
+    assert close.call_args.args[1] == 0.75
+    row, sd = _fetch("SW-EXCESS")
+    assert row["status"] == "OPEN"
+    assert sd["pending_close_reconcile"] is True
+    assert sd["exit_exchange_order_ids"] == ["11", "22"]
+
+
+@pytest.mark.parametrize("sizes", [("-1",), ("1", "1")])
+def test_reconcile_does_not_retry_an_opposite_or_ambiguous_position(
+    forven_db: Path, monkeypatch: pytest.MonkeyPatch, sizes: tuple[str, ...],
+) -> None:
+    _insert_live("SW-CONFLICT", signal_data=_pending_kill_switch())
+    wallet = _positions(*({"coin": "BTC", "szi": size} for size in sizes))
+    monkeypatch.setattr(hl, "get_positions", lambda **kw: wallet)
+    close = Mock()
+    monkeypatch.setattr(hl, "close_position", close)
+    result = scanner.sweep_pending_close_reconcile()
+    close.assert_not_called()
+    assert result["resolved_count"] == 0 and result["pending_count"] == 1
+    assert _fetch("SW-CONFLICT")[0]["status"] == "OPEN"

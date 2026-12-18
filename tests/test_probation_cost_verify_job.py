@@ -397,3 +397,71 @@ def test_scheduler_registers_and_dispatches_probation_cost_verify(
     assert set(seen[0][1]) == {"max_strategies", "notify"}
     assert seen[0][1]["max_strategies"] == 50
     assert callable(seen[0][1]["notify"])
+    monkeypatch.setattr(costs, "review_all_pending", lambda **kw: {"errors": 1})
+    status, note = asyncio.run(scheduler.run_job(job))
+    assert status == "error"
+    assert "1 error(s)" in note
+
+
+@pytest.mark.parametrize("mode", ["kill_switch_flatten", "disaster_stop"])
+def test_automatic_verification_of_shared_emergency_exit(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    sid, report = _seed_probation_strategy(monkeypatch)
+    start = (_REVIEW + timedelta(hours=3)).replace(minute=15, second=4, microsecond=0)
+    end = start + timedelta(minutes=70)
+    fills, funding = _add_netted_trade(sid, report, hour_id=1, start=start, end=end, entry_oid=10, exit_oid=12)
+    earlier = start - timedelta(minutes=10)
+    with db.get_db() as conn:
+        sd = json.loads(conn.execute("SELECT signal_data FROM trades WHERE id='1'").fetchone()[0])
+        sd["netting_close_mode"] = mode
+        if mode == "kill_switch_flatten":
+            sd["close_reason"] = "kill_switch"
+            sd.pop("exit_exchange_order_id")
+            sd["exit_exchange_order_ids"] = ["12", "13"]
+            fills.append({**fills[1], "oid": 13, "tid": 213})
+        else:
+            sd.update(close_reason=mode, netting_disaster_stop_oid="12", netting_exchange_filled_at=end.isoformat())
+            fills[1].update(sz="2", fee="0.08")
+        conn.execute("UPDATE trades SET net_pnl_pct=NULL, fees_pct=NULL, signal_data=? WHERE id='1'", (json.dumps(sd),))
+        sd["entry_exchange_order_id"] = "11"
+        conn.execute("""INSERT INTO trades(id,strategy,strategy_id,execution_type,asset,opened_at,closed_at,status,
+                        direction,size,fill_entry_price,fill_exit_price,signal_data)
+                        SELECT 'peer','other','other','live',asset,?,closed_at,'CLOSED','long',1,100,101,?
+                        FROM trades WHERE id='1'""", (earlier.isoformat(), json.dumps(sd)))
+    fills.append({**fills[0], "time": int(earlier.timestamp() * 1000), "oid": 11, "tid": 211})
+    funding[0]["delta"].update(szi="2", usdc="-0.4")
+
+    def fake_read(network: bool, account: str, first: datetime, last: datetime) -> tuple[list, list]:
+        assert first == earlier and last == end
+        return fills, funding
+
+    monkeypatch.setattr(costs, "_account", lambda: (True, "a"))
+    monkeypatch.setattr(costs, "_read_account", fake_read)
+    summary = costs.review_all_pending()
+    assert summary["verified_trades"] == 1 and not summary["errors"]
+    record = probation.live_record(sid, probation.get_record(sid))
+    assert record["live_net_usd"] == pytest.approx(0.72)
+    assert record["cost_reviews_verified"] == 1 and not record["unresolved_trades"]
+    with db.get_db() as conn:
+        conn.execute("UPDATE trades SET signal_data=json_set(signal_data,'$.netting_close_mode','reduce') WHERE id='peer'")
+    assert probation.live_record(sid, probation.get_record(sid))["cost_reviews_verified"] == 0
+
+
+def test_capped_sweep_rotates_past_permanent_holds(forven_db: object, monkeypatch: pytest.MonkeyPatch) -> None:
+    first, second = sorted([_seed_probation_strategy(monkeypatch), _seed_probation_strategy(monkeypatch)])
+    start = (_REVIEW + timedelta(hours=3)).replace(minute=5, second=4, microsecond=0)
+    bad_fills, bad_funding = _add_netted_trade(
+        *first, hour_id=1, start=start, end=start + timedelta(minutes=70), entry_oid=10, exit_oid=12, include_fee=False,
+    )
+    start += timedelta(hours=3)
+    fills, funding = _add_netted_trade(
+        *second, hour_id=2, start=start, end=start + timedelta(minutes=70), entry_oid=20, exit_oid=22,
+    )
+    monkeypatch.setattr(costs, "_account", lambda: (True, "a"))
+    monkeypatch.setattr(costs, "_read_account", lambda *a: (fills + bad_fills, funding + bad_funding))
+    assert costs.review_all_pending(max_strategies=1)["held_trades"] == 1
+    assert costs.review_all_pending(max_strategies=1)["verified_trades"] == 1
+    assert costs.review_all_pending(max_strategies=1)["held_trades"] == 1
+    assert not db.kv_get(costs._KEY + first[0])
+    assert "2" in db.kv_get(costs._KEY + second[0])

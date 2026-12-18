@@ -240,3 +240,92 @@ def test_malformed_records_fail_closed(bad: object) -> None:
         reply = reconcile(*args)
         assert reply["ok"] is False and reply["reason"]
         assert "net_usd" not in reply
+
+
+@pytest.mark.parametrize("mode", ["disaster_stop", "kill_switch_flatten"])
+@pytest.mark.parametrize("sizes", [(1, 3), (-3, -1), (3, -1), (1, -3)])
+def test_flatten_allocates_one_real_exit_across_the_signed_book(mode: str, sizes: tuple[int, int]) -> None:
+    book = [_trade(i, size) for i, size in enumerate(sizes, 1)]
+    for row in book:
+        row["signal_data"].update(netting_close_mode=mode, exit_exchange_order_id="51")
+    total = sum(sizes)
+    fills = [_fills(row)[0] for row in book]
+    fills.append({**_fills(book[0])[1], "side": "A" if total > 0 else "B", "sz": str(abs(total)), "fee": "0.08"})
+    payments = [_payment(60, total, -0.1 * total)]
+    outcomes = [reconcile(row, book, fills, payments) for row in book]
+    assert all(o["ok"] for o in outcomes)
+    assert [o["fees_usd"] for o in outcomes] == pytest.approx([0.03 + 0.02 * abs(q) for q in sizes])
+    assert [o["funding_usd"] for o in outcomes] == pytest.approx([q * 0.1 for q in sizes])
+    assert sum(o["net_usd"] for o in outcomes) == pytest.approx(10 * total - 0.14 - 0.1 * total)
+
+
+@pytest.mark.parametrize("mode", ["disaster_stop", "kill_switch_flatten"])
+def test_flatten_single_slice_and_delayed_disaster_settlement(mode: str) -> None:
+    trade = _trade(end=45)
+    fills = _fills(trade)
+    sd = trade["signal_data"]
+    sd.update(netting_close_mode=mode)
+    if mode == "disaster_stop":
+        sd.update(netting_disaster_stop_oid="11", netting_exchange_filled_at=trade["closed_at"])
+        trade["closed_at"] = (_BASE + timedelta(minutes=85)).isoformat()
+    assert reconcile(trade, [trade], fills, [])["net_usd"] == pytest.approx(9.94)
+    sd["netting_disaster_stop_oid"] = "45"
+    assert not reconcile(trade, [trade], fills, [])["ok"]
+
+
+@pytest.mark.parametrize("fault", ["missing_entry", "partial", "reused", "inconsistent", "unrelated", "account",
+                                  "wrong_price", "unmatched", "zero_net", "estimated", "late_entry", "stop_time"])
+def test_flatten_never_imputes_unknown_slices(fault: str) -> None:
+    a, b = _trade(end=45), _trade(2, end=45)
+    book = [a, b]
+    for row in book:
+        row["signal_data"].update(netting_close_mode="disaster_stop", exit_exchange_order_id="51")
+    first, close = _fills(a)
+    close["sz"] = "2"
+    fills = [first, _fills(b)[0], close]
+    sd = b["signal_data"]
+    if fault == "missing_entry":
+        fills.pop(1)
+    elif fault == "partial":
+        close["sz"] = "1"
+    elif fault == "reused":
+        sd["entry_exchange_order_id"] = "10"
+    elif fault == "inconsistent":
+        sd["netting_close_mode"] = "kill_switch_flatten"
+    elif fault == "unrelated":
+        sd["netting_close_mode"] = "reduce"
+    elif fault == "account":
+        sd.update(netting_account="B", netting_close_account="B")
+    elif fault == "wrong_price":
+        b["fill_exit_price"] = 999
+    elif fault == "unmatched":
+        book.append(_trade(3, end=None))
+        fills.append(_fills(book[-1])[0])
+    elif fault == "zero_net":
+        b["direction"] = "SHORT"
+        fills[1]["side"] = "A"
+    elif fault == "estimated":
+        sd["netting_fill_price_estimated"] = True
+    elif fault == "late_entry":
+        b["opened_at"] = (_BASE + timedelta(minutes=44)).isoformat()
+        fills[1]["time"] = _time(45) + 20
+    elif fault == "stop_time":
+        for row in book:
+            row["signal_data"]["netting_exchange_filled_at"] = (_BASE + timedelta(minutes=44)).isoformat()
+    assert not reconcile(a, book, fills, [])["ok"]
+
+
+def test_multi_ioc_kill_switch_needs_exact_order_set_and_aggregate_vwap() -> None:
+    trade = _trade(end=45)
+    first, close = _fills(trade)
+    close.update(sz="0.25", px="107")
+    retry = {**close, "oid": 12, "tid": 1200, "sz": "0.75", "px": "111", "fee": "0.06"}
+    sd = trade["signal_data"]
+    sd.update(netting_close_mode="kill_switch_flatten", exit_exchange_order_ids=["11", "12"])
+    assert not reconcile(trade, [trade], [first, close, retry], [])["ok"]  # conflicting singular ID
+    del sd["exit_exchange_order_id"]
+    assert reconcile(trade, [trade], [first, close, retry], [])["net_usd"] == pytest.approx(9.88)
+    assert not reconcile(trade, [trade], [first, {**close, "sz": "1", "px": "110"}], [])["ok"]
+    for ids in (["11", "11"], ["11", "10"], ["11", "12", "13"]):
+        sd["exit_exchange_order_ids"] = ids
+        assert not reconcile(trade, [trade], [first, close, retry], [])["ok"]

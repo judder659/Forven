@@ -93,7 +93,7 @@ def test_slow_screen_never_expands_confirmation_over_the_last_screen_bar(
     assert budget["trade_rate_source"] == "workflow_screen"
     assert budget["minimum_validation_bars"] >= budget["structural_minimum_bars"]
     assert evidence_timestamp(dates["end"]) + bar == calendar.end_exclusive
-    assert evidence_timestamp(dates["start"]) + bar * budget["selection_bars"] >= calendar.validation_not_before
+    assert evidence_timestamp(dates["start"]) + bar * (budget["selection_bars"] + budget["selection_purge_bars"]) >= calendar.validation_not_before
     for days in (365, 730, 1460):
         window = calendar.screen_window(timeframe, days)
         assert evidence_timestamp(window["end"]) + bar == calendar.validation_not_before

@@ -311,21 +311,24 @@ def _f_donchian(df, p, i):
 
 
 def _discovery_outputs(out_id: str) -> list[str]:
-    from forven.discovery import CONDITIONS, EVENTS
+    from forven.discovery import ALL_CONDITIONS, ALL_EVENTS
 
-    return [out_id, *(f"{out_id}_{name}" for name in (*EVENTS, *CONDITIONS))]
+    return [out_id, *(f"{out_id}_{name}" for name in (*ALL_EVENTS, *ALL_CONDITIONS))]
 
 
 def _f_discovery(df: pd.DataFrame, params: dict, out_id: str) -> dict[str, pd.Series]:
     """Share only the causal features with the study. Never expose its forward returns."""
-    from forven.discovery import WARMUP, signals, valid_ohlcv
+    from forven.discovery import WARMUP, feature_coverage, signals, valid_ohlcv
 
-    bars = df[["open", "high", "low", "close", "volume"]].astype(float)
-    events, conditions, trend = signals(bars)
+    columns = ["open", "high", "low", "close", "volume", "funding_rate", "btc_close"]
+    bars = df[[col for col in columns if col in df]].astype(float)
+    asset = (df.attrs.get("forven_candle_source") or {}).get("symbol")
+    events, conditions, trend = signals(bars, include_extended=True, asset=asset)
     ready = valid_ohlcv(bars).rolling(WARMUP).sum().eq(WARMUP)
+    known = feature_coverage(bars, asset=asset)
     return {
         out_id: trend.where(ready),
-        **{f"{out_id}_{name}": values.astype(float).where(ready)
+        **{f"{out_id}_{name}": values.astype(float).where(ready & known.get(name, True))
            for name, values in (events | conditions).items()},
     }
 
@@ -804,7 +807,7 @@ _DEFS: list[IndicatorDef] = [
                  [_P("length", 24, 1, 400, 1)], _single, _f_oi_roc, panel="sub",
                  requires=("open_interest",)),
     IndicatorDef("discovery_v1", "Discovery events", "Trend",
-                 "Prior trend, signed price events and 0/1 conditions. Use 4h bars to reproduce discovery.",
+                 "Prior trend, signed events and BTC-relative direction, plus 0/1 filters. Use 4h bars.",
                  [], _discovery_outputs, _f_discovery),
 ]
 

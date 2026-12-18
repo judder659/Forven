@@ -5,6 +5,7 @@ from typing import Any
 from forven.gauntlet.limits import minimum_fold_trades as minimum_fold_trades
 from forven.gauntlet.limits import positive_int as _positive_int
 from forven.gauntlet.models import normalize_step_key
+from forven.validation_gaps import DEFAULT_EMBARGO_PCT, DEFAULT_PURGE_GAP, normalize_saved_gaps
 
 
 def _as_bool(value: object, default: bool = False) -> bool:
@@ -65,6 +66,11 @@ def build_settings_snapshot() -> dict[str, Any]:
     pipeline_config = load_pipeline_config()
     pipeline_settings = _load_pipeline_settings_payload()
     runtime_settings = kv_get("forven:settings", {})
+    runtime_settings = dict(runtime_settings) if isinstance(runtime_settings, dict) else {}
+    normalize_saved_gaps(runtime_settings)
+    walk_forward = dict(pipeline_config.get("walk_forward") or {})
+    walk_forward["purge_gap"] = runtime_settings.get("walkforward_purge_gap", DEFAULT_PURGE_GAP)
+    walk_forward["embargo_pct"] = runtime_settings.get("walkforward_embargo_pct", DEFAULT_EMBARGO_PCT)
 
     quick_screen = dict(pipeline_config.get("quick_screen") or {})
     gauntlet = dict(pipeline_config.get("gauntlet") or {})
@@ -73,7 +79,7 @@ def build_settings_snapshot() -> dict[str, Any]:
     return {
         "quick_screen": quick_screen,
         "gauntlet": gauntlet,
-        "walk_forward": dict(pipeline_config.get("walk_forward") or {}),
+        "walk_forward": walk_forward,
         "robustness_thresholds": dict(pipeline_config.get("robustness_thresholds") or {}),
         "workflow": {
             "auto_quick_screen_enabled": _as_bool(
