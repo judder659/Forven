@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping, Sequence
 
-from forven.discovery import CONDITIONS, EVENTS, HORIZON, INTERVAL, TRIALS, VERSION, Evidence, Probe
+from forven.discovery import ALL_CONDITIONS, ALL_EVENTS, HORIZON, INTERVAL, VERSION, Evidence, Probe
 from forven.research_holdout import HOLDOUT_RESULT_TYPE, current_cutoff, normalize_settings, utc
 
 # Prompts ask for a causal distinction and a negative control. These are not
@@ -61,6 +61,16 @@ QUESTIONS = {
         "Can a large displacement on little turnover persist once participation returns? "
         "Distinguish a temporary gap in liquidity from slow adoption of a new price."
     ),
+    "funding_basis_divergence": (
+        "When does a reversal in extreme prior funding or perpetual-spot basis divergence "
+        "precede a price shift beyond the carry payment itself? "
+        "Use strictly lagged funding inputs and compare against periods where extreme funding stays persistent."
+    ),
+    "btc_relative_regime": (
+        "When does an altcoin's prior return relative to BTC separate idiosyncratic continuation "
+        "from broad beta-driven drift? "
+        "Use only a pre-aligned causal BTC reference series and compare against matched moves in line with BTC."
+    ),
 }
 
 # Rotate the disproof test independently of the economic question. None of
@@ -99,6 +109,8 @@ QUESTION_FAMILIES: dict[str, tuple[str, ...]] = {
     "holding_decay": ("ema", "macd", "supertrend"),
     "crowded_carry": ("funding",),
     "liquidity_vacuum": ("volume", "donchian", "keltner"),
+    "funding_basis_divergence": ("funding",),
+    "btc_relative_regime": ("ema", "adx"),
 }
 
 _PROBE_EVENT_FAMILIES: dict[str, tuple[str, ...]] = {
@@ -108,6 +120,7 @@ _PROBE_EVENT_FAMILIES: dict[str, tuple[str, ...]] = {
     "shock_reversal": ("bollinger", "rsi"),
     "persistence": ("ema", "macd", "adx"),
     "expansion": ("volume", "keltner", "donchian"),
+    "funding_extreme_unwind": ("funding",),
 }
 
 _KNOWN_ROOT_FAMILIES = frozenset({
@@ -148,11 +161,12 @@ class Assignment:
                 "asset": market, "timeframe": INTERVAL, "strategy_type": "rule_engine",
                 "compare_entry_filter": True, "params": {"assigned_probe": True},
             }
+            horizon = int(self.record.get("horizon", HORIZON))
             return (
                 f"{intro}After writing the hypothesis, replay the exact event and condition. "
                 f"Call run_backtest with {json.dumps(request)}. "
                 "The tool tests both markets with and without the filter, including doubled costs, "
-                f"ATR protection and a {HORIZON}-bar time stop. Use the returned prototype_params "
+                f"ATR protection and a {horizon}-bar time stop. Use the returned prototype_params "
                 "to check the entries of your predeclared implementation. Register the primary "
                 "strategy module with register_strategy. Report contrary evidence."
             )
@@ -177,21 +191,23 @@ def _challenge(probe: Probe, end: str, fee_bps: float, slippage_bps: float) -> A
     repeat = probe.repeat
     if repeat is None:
         raise ValueError("Missing replication")
-    record = {
+    record: dict[str, Any] = {
         "version": VERSION, "kind": "challenge", "mechanism_id": probe.mechanism_id,
-        "timeframe": INTERVAL, "end_exclusive": end, "trials": TRIALS,
+        "timeframe": INTERVAL, "end_exclusive": end, "trials": probe.trials,
         "fee_bps": fee_bps, "slippage_bps": slippage_bps,
         "fit": _stats(probe.fit), "replication": _stats(repeat),
     }
+    if probe.horizon != HORIZON:
+        record["horizon"] = probe.horizon
     return Assignment(
         f"Try to disprove this observation on {INTERVAL} candles before {end}. "
-        f"Test {EVENTS[probe.event]} when {CONDITIONS[probe.condition]}. "
-        f"This was selected from {TRIALS} comparisons on earlier data. The subsequent 180 training days "
+        f"Test {ALL_EVENTS[probe.event]} when {ALL_CONDITIONS[probe.condition]}. "
+        f"This was selected from {probe.trials} comparisons on earlier data. The subsequent 180 training days "
         f"had {repeat.entries} entries and {repeat.pairs} matched pairs. "
         f"{len(repeat.supporting)}/{repeat.markets} markets supported both a positive difference and a net gain "
         f"at double costs. Across-market medians were {repeat.net_bps:+.1f} bp per entry after costs, "
         f"{repeat.stressed_bps:+.1f} bp at doubled costs and {repeat.difference_bps:+.1f} bp versus the control. "
-        f"The exploratory calculation used the next open, a 24-hour hold, 1x, both directions, historical funding, "
+        f"The exploratory calculation used the next open, a {probe.horizon * 4}-hour hold, 1x, both directions, historical funding, "
         f"{fee_bps:g} bp fees and {slippage_bps:g} bp slippage per side. "
         "The study matched earlier controls on market, side and prior weekly trend. "
         "The execution comparison instead trades every eligible event with and without the filter. "

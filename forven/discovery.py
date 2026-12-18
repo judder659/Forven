@@ -24,7 +24,10 @@ VERSION = 1
 INTERVAL = "4h"
 BAR = pd.Timedelta(hours=4)
 HORIZON = 6
+HORIZONS: tuple[int, ...] = (2, 6, 18, 42)
 WARMUP = 90
+_FUNDING_WINDOW = 180  # 30 days on 4h bars
+_REL_WINDOW = 42  # 7 days on 4h bars
 FIT = pd.Timedelta(days=540)
 REPEAT = pd.Timedelta(days=180)
 _CONTROL_AGE = pd.Timedelta(days=60)
@@ -48,6 +51,21 @@ CONDITIONS = {
     "efficiency": "the preceding two-day move covers over half of its total price path",
 }
 TRIALS = len(EVENTS) * len(CONDITIONS)
+
+# Opt-in extended alpha discovery signals (strictly causal, shifted >= 1 bar).
+# Keep EVENTS / CONDITIONS / TRIALS fixed for default callers and discovery_v1.
+EXTENDED_EVENTS: dict[str, str] = {
+    "funding_extreme_unwind": (
+        "reversal when prior funding rate exceeded its rolling 30-day 5th/95th "
+        "percentile extreme and decelerated or flipped"
+    ),
+}
+EXTENDED_CONDITIONS: dict[str, str] = {
+    "crowded_funding": "prior absolute funding rate exceeds its rolling 30-day upper quartile",
+    "btc_rel_strength": "prior 7-day asset return relative to BTC aligns with the signal side",
+}
+ALL_EVENTS: dict[str, str] = {**EVENTS, **EXTENDED_EVENTS}
+ALL_CONDITIONS: dict[str, str] = {**CONDITIONS, **EXTENDED_CONDITIONS}
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,6 +121,8 @@ class Probe:
     condition: str
     fit: Evidence
     repeat: Evidence | None
+    horizon: int = HORIZON
+    trials: int = TRIALS
 
     @property
     def mechanism_id(self) -> str:
@@ -115,7 +135,42 @@ class Probe:
         return tuple(m for m in self.fit.supporting if m in self.repeat.supporting)
 
 
-def signals(bars: pd.DataFrame) -> tuple[dict[str, pd.Series], dict[str, pd.Series], pd.Series]:
+def _validate_horizon(horizon: int) -> None:
+    if isinstance(horizon, bool) or not isinstance(horizon, int) or horizon < 1:
+        raise ValueError("Invalid event study horizon")
+
+
+def _is_btc_asset(asset: str | None) -> bool:
+    if not asset:
+        return False
+    base = str(asset).strip().upper().split("/", 1)[0].split("-", 1)[0].split(":", 1)[0]
+    return base == "BTC"
+
+
+def _btc_relative_sign(bars: pd.DataFrame, *, asset: str | None = None) -> pd.Series:
+    """Return +1 when prior 7d asset return beat BTC, -1 when it trailed, 0 otherwise."""
+    zeros = pd.Series(0, index=bars.index, dtype=int)
+    if "btc_close" not in bars.columns or _is_btc_asset(asset):
+        return zeros
+    asset_prev = bars["close"].astype(float).shift(1)
+    btc_prev = bars["btc_close"].astype(float).shift(1)
+    asset_ret = asset_prev / asset_prev.shift(_REL_WINDOW).replace(0.0, np.nan) - 1.0
+    btc_ret = btc_prev / btc_prev.shift(_REL_WINDOW).replace(0.0, np.nan) - 1.0
+    diff = asset_ret - btc_ret
+    finite = np.isfinite(diff)
+    return pd.Series(
+        np.where(finite & (diff > 0.0), 1, np.where(finite & (diff < 0.0), -1, 0)),
+        index=bars.index,
+        dtype=int,
+    )
+
+
+def signals(
+    bars: pd.DataFrame,
+    *,
+    include_extended: bool = False,
+    asset: str | None = None,
+) -> tuple[dict[str, pd.Series], dict[str, pd.Series], pd.Series]:
     """Return signed events, conditions and prior trend without reading future bars."""
     close, high, low, volume = (bars[c] for c in ("close", "high", "low", "volume"))
     changes = close.diff()
@@ -144,6 +199,26 @@ def signals(bars: pd.DataFrame) -> tuple[dict[str, pd.Series], dict[str, pd.Seri
         "compression": relative_range.shift().rolling(6).median() < relative_range.shift(7).rolling(42).median(),
         "efficiency": (prior - prior.shift(12)).abs() > .5 * changes.abs().shift().rolling(12).sum(),
     }
+    if include_extended:
+        if "funding_rate" in bars.columns:
+            fr_prev = bars["funding_rate"].astype(float).shift(1)
+            fr_prev2 = bars["funding_rate"].astype(float).shift(2)
+            fr_hist = fr_prev.rolling(_FUNDING_WINDOW)
+            q95 = fr_hist.quantile(0.95)
+            q05 = fr_hist.quantile(0.05)
+            short_unwind = ((fr_prev > q95) & (fr_prev < fr_prev2)) | ((fr_prev2 > q95) & (fr_prev <= 0.0))
+            long_unwind = ((fr_prev < q05) & (fr_prev > fr_prev2)) | ((fr_prev2 < q05) & (fr_prev >= 0.0))
+            events["funding_extreme_unwind"] = (
+                long_unwind.fillna(False).astype(int) - short_unwind.fillna(False).astype(int)
+            )
+            abs_fr_prev = fr_prev.abs()
+            modifiers["crowded_funding"] = (
+                abs_fr_prev > abs_fr_prev.rolling(_FUNDING_WINDOW).quantile(0.75)
+            ).fillna(False).astype(bool)
+        else:
+            events["funding_extreme_unwind"] = pd.Series(0, index=bars.index, dtype=int)
+            modifiers["crowded_funding"] = pd.Series(False, index=bars.index, dtype=bool)
+        modifiers["btc_rel_strength"] = (_btc_relative_sign(bars, asset=asset) > 0).astype(bool)
     return events, modifiers, trend
 
 
@@ -160,6 +235,9 @@ def valid_ohlcv(bars: pd.DataFrame) -> pd.Series:
 def event_book(
     frame: pd.DataFrame, *, start: pd.Timestamp, end: pd.Timestamp,
     fee_bps: float, slippage_bps: float,
+    horizon: int = HORIZON,
+    include_extended: bool = False,
+    asset: str | None = None,
 ) -> dict[str, list[Event]]:
     """Price all potential signals whose complete holding period lies in [start, end).
 
@@ -167,10 +245,13 @@ def event_book(
     conditional strategy still occupied that interval. Never let missing
     evidence free it to take a subsequent signal.
     """
+    _validate_horizon(horizon)
     if (not all(math.isfinite(v) and 0 <= v < 5000 for v in (fee_bps, slippage_bps))
             or start >= end or start.tz is None or end.tz is None):
         raise ValueError("Invalid event study settings")
     names = ["open", "high", "low", "close", "volume", "funding_rate"]
+    if include_extended and "btc_close" in frame.columns:
+        names.append("btc_close")
     index = pd.date_range(start - WARMUP * BAR, end, freq=BAR, inclusive="left")
     bars = frame.loc[:, names].reindex(index).astype(float)
     if bars.index.tz is None or frame.index.tz is None or not frame.index.is_monotonic_increasing:
@@ -180,8 +261,9 @@ def event_book(
     # not concatenate across an outage or fill missing funding with zero.
     complete = (valid.rolling(WARMUP).sum() == WARMUP).to_numpy()
     observed = valid.to_numpy()
-    signals_by_name, flags, trends = signals(bars)
+    signals_by_name, flags, trends = signals(bars, include_extended=include_extended, asset=asset)
     modifiers = {label: flag.to_numpy() for label, flag in flags.items()}
+    rel_sign = _btc_relative_sign(bars, asset=asset).to_numpy() if include_extended else None
     prices = bars.open.to_numpy()
     # A position can span several funding changes inside a single candle.
     # Input signals see only information known at the decision time.
@@ -194,7 +276,7 @@ def event_book(
         sides = values.to_numpy()
         for i in np.flatnonzero(complete & np.isfinite(sides) & (sides != 0)):
             enter = i + 1
-            exit_at = enter + HORIZON
+            exit_at = enter + horizon
             if enter < WARMUP or exit_at >= len(bars):
                 continue
             side = int(sides[i])
@@ -207,26 +289,31 @@ def event_book(
                 stress = net - drag
                 if not math.isfinite(net) or not math.isfinite(stress):
                     raise ValueError("Invalid event return")
+            active_conditions = frozenset(
+                key for key, mask in modifiers.items()
+                if (rel_sign is not None and rel_sign[i] == side if key == "btc_rel_strength" else bool(mask[i]))
+            )
             subset.append(Event(index[enter], side, int(trend[i]),
-                                frozenset(key for key, mask in modifiers.items() if mask[i]),
+                                active_conditions,
                                 1e4 * net, 1e4 * stress))
     return book
 
 
-def conditional_sample(events: Sequence[Event], condition: str) -> Sample:
+def conditional_sample(events: Sequence[Event], condition: str, *, horizon: int = HORIZON) -> Sample:
     """Reserve actual positions first. A hypothetical control cannot block a trade.
 
     Controls must lie entirely in a flat period. Pair with the nearest prior
     control at most once, without looking at its outcome. The paired sample is
     only a diagnostic, never the population used to measure profitability.
     """
+    _validate_horizon(horizon)
     pending: dict[tuple[int, int], list[Event]] = {}
     entries: list[Event] = []
     pairs: list[Pair] = []
     missing = missing_controls = 0
     flat_at = None
     control = None
-    hold = HORIZON * BAR
+    hold = horizon * BAR
     for event in events:
         if flat_at is not None and event.entered < flat_at:
             continue
@@ -255,7 +342,7 @@ def conditional_sample(events: Sequence[Event], condition: str) -> Sample:
 
 def summarize(
     books: Mapping[str, dict[str, list[Event]]], event: str, condition: str,
-    *, start: pd.Timestamp, minimum_pairs: int,
+    *, start: pd.Timestamp, minimum_pairs: int, horizon: int = HORIZON,
 ) -> Evidence | None:
     """Weight each eligible market once, even during a market-wide cluster of trades."""
     effects: list[float] = []
@@ -266,7 +353,7 @@ def summarize(
     total = entries = 0
     for symbol in sorted(books):
         events = books[symbol].get(event, ())
-        sample = conditional_sample(events, condition)
+        sample = conditional_sample(events, condition, horizon=horizon)
         pairs = sample.pairs
         if sample.missing_entries or sample.missing_controls or len(pairs) < minimum_pairs:
             continue
@@ -293,37 +380,66 @@ def summarize(
 
 def study(
     frames: Mapping[str, pd.DataFrame], *, end: pd.Timestamp, fee_bps: float, slippage_bps: float,
+    horizons: Sequence[int] = (HORIZON,),
+    include_extended: bool = False,
 ) -> list[Probe]:
-    """Freeze one modifier per event on the fit period, then try it once on later selection data.
+    """Freeze one modifier and horizon per event on the fit period, then try it once on later selection data.
 
     Returns one row per event with sufficient matches. Unsuccessful comparisons
     stay visible. The study never reads the independent confirmation dates.
+    Multiple-testing ``trials`` on each returned :class:`Probe` scales with
+    ``len(events) * len(conditions) * len(horizons)``.
     """
+    resolved_horizons = tuple(horizons)
+    if not resolved_horizons:
+        raise ValueError("Invalid event study horizons")
+    for h in resolved_horizons:
+        _validate_horizon(h)
+    if len(set(resolved_horizons)) != len(resolved_horizons):
+        raise ValueError("Duplicate event study horizons")
+
+    event_map = ALL_EVENTS if include_extended else EVENTS
+    condition_map = ALL_CONDITIONS if include_extended else CONDITIONS
+    total_trials = len(event_map) * len(condition_map) * len(resolved_horizons)
+
     boundary = end - REPEAT
     start = boundary - FIT
 
-    def books(left: pd.Timestamp, right: pd.Timestamp) -> dict[str, dict[str, list[Event]]]:
-        return {symbol: event_book(frame, start=left, end=right, fee_bps=fee_bps, slippage_bps=slippage_bps)
-                for symbol, frame in frames.items()}
+    def books(left: pd.Timestamp, right: pd.Timestamp, horizon: int) -> dict[str, dict[str, list[Event]]]:
+        return {
+            symbol: event_book(
+                frame, start=left, end=right, fee_bps=fee_bps, slippage_bps=slippage_bps,
+                horizon=horizon, include_extended=include_extended, asset=symbol,
+            )
+            for symbol, frame in frames.items()
+        }
 
-    first = books(start, boundary)
-    locked: list[tuple[str, str, Evidence]] = []
-    for event in EVENTS:
-        candidates = {}
-        for condition in CONDITIONS:
-            measure = summarize(first, event, condition, start=start, minimum_pairs=6)
-            if measure is not None:
-                candidates[condition] = measure
+    first_by_horizon = {h: books(start, boundary, h) for h in resolved_horizons}
+    locked: list[tuple[str, str, int, Evidence]] = []
+    for event in event_map:
+        candidates: dict[tuple[str, int], Evidence] = {}
+        for condition in condition_map:
+            for h in resolved_horizons:
+                measure = summarize(
+                    first_by_horizon[h], event, condition, start=start, minimum_pairs=6, horizon=h,
+                )
+                if measure is not None:
+                    candidates[(condition, h)] = measure
         if candidates:
             # Prefer an eligible study, then its weaker economic result.
             # Dictionary order breaks ties independently of replication data.
-            chosen = max(candidates, key=lambda k: (candidates[k].qualifies(min_blocks=6), candidates[k].score))
-            locked.append((event, chosen, candidates[chosen]))
+            chosen_condition, chosen_horizon = max(
+                candidates, key=lambda k: (candidates[k].qualifies(min_blocks=6), candidates[k].score),
+            )
+            locked.append((event, chosen_condition, chosen_horizon, candidates[(chosen_condition, chosen_horizon)]))
 
-    later = books(boundary, end) if any(m.qualifies(min_blocks=6) for _, _, m in locked) else {}
-    results = []
-    for event, condition, fit in locked:
-        repeat = (summarize(later, event, condition, start=boundary, minimum_pairs=2)
-                  if fit.qualifies(min_blocks=6) else None)
-        results.append(Probe(event, condition, fit, repeat))
+    needed_later = {h for _, _, h, m in locked if m.qualifies(min_blocks=6)}
+    later_by_horizon = {h: books(boundary, end, h) for h in needed_later}
+    results: list[Probe] = []
+    for event, condition, h, fit in locked:
+        repeat = (
+            summarize(later_by_horizon[h], event, condition, start=boundary, minimum_pairs=2, horizon=h)
+            if fit.qualifies(min_blocks=6) else None
+        )
+        results.append(Probe(event, condition, fit, repeat, horizon=h, trials=total_trials))
     return results

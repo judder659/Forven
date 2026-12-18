@@ -97,7 +97,9 @@ AUTONOMOUS_TASK_DESCRIPTION = "Write one new trading idea and build a strategy f
         "Pick one idea worth testing. Its mechanism must say what market behaviour it exploits, "
         "why that edge exists, and who is on the other side of the trade. Use inputs that exist "
         "with enough history (see the data schema in your context; list_local_datasets shows "
-        "what is stored).",
+        "what is stored). When causal `funding_rate` (already supplied) or an aligned `btc_close` "
+        "reference series is available in the frame, you may use them strictly shifted/causal; "
+        "arbitrary multi-asset fetches, order book, options, and news remain unavailable.",
         "Use the assigned research question and prior results to avoid known dead ends. Distinguish "
         "failed economics from missing data, untested ideas and pending results. A different parameter "
         "or coin alone does not make a new mechanism. Before seeing a result, specify the signal, "
@@ -107,8 +109,9 @@ AUTONOMOUS_TASK_DESCRIPTION = "Write one new trading idea and build a strategy f
         "Before any preview, call create_hypothesis once with the assigned market in target_assets "
         "and the intended registration interval in target_timeframes. "
         "Keep the returned hypothesis.id for registration. Include disproof: the backtest or forward "
-        "result that would show the idea is wrong. An idea that needs a second asset's series, "
-        "a second timeframe, or an input with no local feed cannot be built yet; pick another.",
+        "result that would show the idea is wrong. An idea that needs arbitrary multi-asset fetches, "
+        "a second timeframe, or an input with no local feed (such as order book, options, or news) "
+        "cannot be built yet; pick another.",
         *_BUILD_STEPS,
     )
 )
