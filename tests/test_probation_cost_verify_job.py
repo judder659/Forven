@@ -1,0 +1,399 @@
+"""Automatic read-only netted-cost verification sweep and scheduler dispatch."""
+from __future__ import annotations
+
+import asyncio
+import json
+import threading
+from datetime import datetime, timedelta
+from typing import Any
+
+import pytest
+
+from forven import db, probation, scheduler
+from forven import probation_costs as costs
+from forven.strategies import registry
+from forven.strategies.builtin.rsi_momentum import RSIMomentumStrategy
+from forven.strategies.live_revalidation import accept_live_execution_baseline
+from tests.test_execution_check import _persist_backtest
+from tests.test_probation_review_history import _REVIEW, _close
+from tests.test_promotion_execution_contract import _live_baseline_fixture
+
+
+def _seed_probation_strategy(monkeypatch: pytest.MonkeyPatch, *, state: str = "active") -> tuple[str, str]:
+    registry.discover(include_custom=False)
+    monkeypatch.setitem(registry._TYPE_MAP, "rsi_momentum", RSIMomentumStrategy)
+    monkeypatch.setattr(probation, "backtest_returns", lambda *a, **kw: ([-0.02, 0.01, 0.03] * 40, {}))
+    monkeypatch.setattr(probation, "blocks_new_entries", lambda sid: None)
+    row, original = _live_baseline_fixture()
+    sid = str(row["id"])
+    report_id = f"report-{sid}"
+    started = (_REVIEW - timedelta(days=5)).isoformat()
+    with db.get_db() as conn:
+        conn.execute("UPDATE strategies SET stage_changed_at=?, status='live_graduated' WHERE id=?", (started, sid))
+        conn.execute("UPDATE strategy_events SET created_at=? WHERE strategy_id=?", (started, sid))
+        probation.record_admission(conn, sid, actor="user", entered_at=started, size=25, bypassed=[], probation=True)
+        if state != "active":
+            conn.execute("UPDATE strategy_probation SET state=? WHERE strategy_id=?", (state, sid))
+    accept_live_execution_baseline(sid, original, actor="user", reason="First report")
+    _persist_backtest(sid, report_id, json.loads(row["params"]))
+    accept_live_execution_baseline(sid, report_id, actor="ui", reason="Same settings, new report")
+    with db.get_db() as conn:
+        for result_id, at in ((original, _REVIEW - timedelta(days=4)), (report_id, _REVIEW)):
+            conn.execute(
+                "UPDATE backtest_results SET created_at=? WHERE result_id=?",
+                ((at - timedelta(minutes=1)).isoformat(), result_id),
+            )
+            conn.execute(
+                "UPDATE strategy_events SET created_at=? WHERE strategy_id=? AND from_state=to_state "
+                "AND json_extract(details_json,'$.execution_validation.result_id')=?",
+                (at.isoformat(), sid, result_id),
+            )
+    return sid, report_id
+
+
+def _add_netted_trade(
+    sid: str,
+    report_id: str,
+    *,
+    hour_id: int,
+    start: datetime,
+    end: datetime,
+    entry_oid: int,
+    exit_oid: int,
+    account: str = "a",
+    include_fee: bool = True,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    _close(sid, report_id, hour_id, 0.94)
+    with db.get_db() as conn:
+        sd = json.loads(conn.execute("SELECT signal_data FROM trades WHERE id=?", (str(hour_id),)).fetchone()[0])
+        sd.update(
+            netting=True,
+            netting_account=account,
+            netting_close_account=account,
+            netting_close_mode="reduce",
+            entry_exchange_order_id=str(entry_oid),
+            exit_exchange_order_id=str(exit_oid),
+        )
+        sd.pop("funding_complete", None)
+        sd.pop("funding_usd", None)
+        conn.execute(
+            "UPDATE trades SET signal_data=?, opened_at=?, closed_at=? WHERE id=?",
+            (json.dumps(sd), start.isoformat(), end.isoformat(), str(hour_id)),
+        )
+    entry_fill: dict[str, Any] = {
+        "coin": "ETH",
+        "oid": entry_oid,
+        "tid": entry_oid + 200,
+        "side": "B",
+        "time": int(start.timestamp() * 1000),
+        "sz": "1",
+        "px": "100",
+        "fee": "0.04",
+        "feeToken": "USDC",
+    }
+    if not include_fee:
+        entry_fill.pop("fee")
+    exit_fill: dict[str, Any] = {
+        "coin": "ETH",
+        "oid": exit_oid,
+        "tid": exit_oid + 200,
+        "side": "A",
+        "time": int(end.timestamp() * 1000),
+        "sz": "1",
+        "px": "101",
+        "fee": "0.04",
+        "feeToken": "USDC",
+    }
+    hourly = end.replace(minute=0, second=0, microsecond=0)
+    funding = [
+        {
+            "time": int(hourly.timestamp() * 1000) + 20,
+            "delta": {"type": "funding", "coin": "ETH", "szi": "1", "usdc": "-0.20", "fundingRate": "0.002"},
+        }
+    ]
+    return [entry_fill, exit_fill], funding
+
+
+def test_review_all_pending_shares_single_read_across_combined_window(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sid1, rep1 = _seed_probation_strategy(monkeypatch, state="active")
+    sid2, rep2 = _seed_probation_strategy(monkeypatch, state="paused")
+    _seed_probation_strategy(monkeypatch, state="active")  # no pending trades
+
+    start1 = (_REVIEW + timedelta(hours=3)).replace(minute=5, second=4, microsecond=0)
+    end1 = start1 + timedelta(minutes=70)
+    start2 = (_REVIEW + timedelta(hours=8)).replace(minute=5, second=4, microsecond=0)
+    end2 = start2 + timedelta(minutes=70)
+
+    fills1, funding1 = _add_netted_trade(sid1, rep1, hour_id=1, start=start1, end=end1, entry_oid=10, exit_oid=12)
+    fills2, funding2 = _add_netted_trade(sid2, rep2, hour_id=2, start=start2, end=end2, entry_oid=20, exit_oid=22)
+
+    calls: list[tuple[bool, str, datetime, datetime]] = []
+
+    def fake_read(network: bool, account: str, first: datetime, last: datetime) -> tuple[list, list]:
+        calls.append((network, account, first, last))
+        return fills1 + fills2, funding1 + funding2
+
+    monkeypatch.setattr(costs, "_account", lambda: (True, "a"))
+    monkeypatch.setattr(costs, "_read_account", fake_read)
+
+    with db.get_db() as conn:
+        raw_trades = [tuple(r) for r in conn.execute("SELECT * FROM trades ORDER BY id").fetchall()]
+        raw_probation = [
+            tuple(r) for r in conn.execute("SELECT * FROM strategy_probation ORDER BY strategy_id").fetchall()
+        ]
+
+    summary = costs.review_all_pending()
+    assert summary == {
+        "checked_strategies": 2,
+        "verified_trades": 2,
+        "held_trades": 0,
+        "skipped_stale": 0,
+        "errors": 0,
+    }
+    assert calls == [(True, "a", start1, end2)]
+    assert "1" in (db.kv_get(costs._KEY + sid1) or {})
+    assert "2" in (db.kv_get(costs._KEY + sid2) or {})
+
+    with db.get_db() as conn:
+        assert [tuple(r) for r in conn.execute("SELECT * FROM trades ORDER BY id").fetchall()] == raw_trades
+        assert [
+            tuple(r) for r in conn.execute("SELECT * FROM strategy_probation ORDER BY strategy_id").fetchall()
+        ] == raw_probation
+
+    # Re-running after verification does not query the venue again.
+    again = costs.review_all_pending()
+    assert again == {
+        "checked_strategies": 0,
+        "verified_trades": 0,
+        "held_trades": 0,
+        "skipped_stale": 0,
+        "errors": 0,
+    }
+    assert len(calls) == 1
+
+
+def test_review_all_pending_holds_mismatch_without_aborting_siblings(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sid_a, rep_a = _seed_probation_strategy(monkeypatch)
+    sid_b, rep_b = _seed_probation_strategy(monkeypatch)
+
+    t1 = (_REVIEW + timedelta(hours=3)).replace(minute=5, second=4, microsecond=0)
+    t2 = (_REVIEW + timedelta(hours=6)).replace(minute=5, second=4, microsecond=0)
+    t3 = (_REVIEW + timedelta(hours=9)).replace(minute=5, second=4, microsecond=0)
+
+    # Trade 1 on sid_a is missing fee (held); trade 2 on sid_a and trade 3 on sid_b are valid.
+    fills1, funding1 = _add_netted_trade(
+        sid_a, rep_a, hour_id=1, start=t1, end=t1 + timedelta(minutes=70), entry_oid=10, exit_oid=12, include_fee=False,
+    )
+    fills2, funding2 = _add_netted_trade(
+        sid_a, rep_a, hour_id=2, start=t2, end=t2 + timedelta(minutes=70), entry_oid=20, exit_oid=22,
+    )
+    fills3, funding3 = _add_netted_trade(
+        sid_b, rep_b, hour_id=3, start=t3, end=t3 + timedelta(minutes=70), entry_oid=30, exit_oid=32,
+    )
+
+    monkeypatch.setattr(costs, "_account", lambda: (True, "a"))
+    monkeypatch.setattr(costs, "_read_account", lambda *a: (fills1 + fills2 + fills3, funding1 + funding2 + funding3))
+
+    notified: list[dict[str, Any]] = []
+
+    def fake_notify(event_type: str, **kwargs: Any) -> dict[str, Any]:
+        notified.append({"event_type": event_type, **kwargs})
+        raise RuntimeError("notification backend offline")
+
+    summary = costs.review_all_pending(notify=fake_notify)
+    assert summary == {
+        "checked_strategies": 2,
+        "verified_trades": 2,
+        "held_trades": 1,
+        "skipped_stale": 0,
+        "errors": 0,
+    }
+    saved_a = db.kv_get(costs._KEY + sid_a) or {}
+    saved_b = db.kv_get(costs._KEY + sid_b) or {}
+    assert "1" not in saved_a
+    assert "2" in saved_a
+    assert "3" in saved_b
+    assert len(notified) == 1
+    assert notified[0]["severity"] == "warn"
+    assert sid_a in str(notified[0]["dedupe_key"])
+
+
+@pytest.mark.parametrize("change", ["evidence_version", "entered_at", "account"])
+def test_review_all_pending_skips_stale_snapshot_safely(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    sid, rep = _seed_probation_strategy(monkeypatch)
+    start = (_REVIEW + timedelta(hours=3)).replace(minute=5, second=4, microsecond=0)
+    end = start + timedelta(minutes=70)
+    fills, funding = _add_netted_trade(sid, rep, hour_id=1, start=start, end=end, entry_oid=10, exit_oid=12)
+
+    monkeypatch.setattr(costs, "_account", lambda: (True, "a"))
+
+    def race(*args: Any) -> tuple[list, list]:
+        if change == "evidence_version":
+            with db.get_db_immediate(timeout_seconds=0.1) as conn:
+                conn.execute("UPDATE trades SET fees_pct=0.3 WHERE id='1'")
+        elif change == "entered_at":
+            with db.get_db_immediate(timeout_seconds=0.1) as conn:
+                shifted = (_REVIEW - timedelta(days=4)).isoformat()
+                conn.execute("UPDATE strategy_probation SET entered_at=? WHERE strategy_id=?", (shifted, sid))
+        else:
+            monkeypatch.setattr(costs, "_account", lambda: (True, "changed"))
+        return fills, funding
+
+    monkeypatch.setattr(costs, "_read_account", race)
+
+    summary = costs.review_all_pending()
+    assert summary == {
+        "checked_strategies": 1,
+        "verified_trades": 0,
+        "held_trades": 0,
+        "skipped_stale": 1,
+        "errors": 0,
+    }
+    assert not db.kv_get(costs._KEY + sid)
+
+
+def test_review_all_pending_releases_db_locks_during_read_account(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sid, rep = _seed_probation_strategy(monkeypatch)
+    start = (_REVIEW + timedelta(hours=3)).replace(minute=5, second=4, microsecond=0)
+    end = start + timedelta(minutes=70)
+    fills, funding = _add_netted_trade(sid, rep, hour_id=1, start=start, end=end, entry_oid=10, exit_oid=12)
+
+    monkeypatch.setattr(costs, "_account", lambda: (True, "a"))
+    checked_locks = False
+
+    def verify_unlocked(*args: Any) -> tuple[list, list]:
+        nonlocal checked_locks
+        assert getattr(db._KV_READ_LOCAL, "connection", None) is None
+        assert getattr(db._KV_WRITE_LOCAL, "connection", None) is None
+        with db.get_db_immediate(timeout_seconds=0.1) as conn:
+            assert conn.execute("SELECT 1").fetchone()[0] == 1
+        with db.kv_write_scope(timeout_seconds=0.1) as conn:
+            assert conn.execute("SELECT 1").fetchone()[0] == 1
+        checked_locks = True
+        return fills, funding
+
+    monkeypatch.setattr(costs, "_read_account", verify_unlocked)
+
+    summary = costs.review_all_pending()
+    assert checked_locks is True
+    assert summary["verified_trades"] == 1
+
+
+def test_review_all_pending_handles_no_account_errors_and_cap(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sid1, rep1 = _seed_probation_strategy(monkeypatch)
+    sid2, rep2 = _seed_probation_strategy(monkeypatch)
+    start1 = (_REVIEW + timedelta(hours=3)).replace(minute=5, second=4, microsecond=0)
+    start2 = (_REVIEW + timedelta(hours=6)).replace(minute=5, second=4, microsecond=0)
+    fills1, funding1 = _add_netted_trade(
+        sid1, rep1, hour_id=1, start=start1, end=start1 + timedelta(minutes=70), entry_oid=10, exit_oid=12,
+    )
+    fills2, funding2 = _add_netted_trade(
+        sid2, rep2, hour_id=2, start=start2, end=start2 + timedelta(minutes=70), entry_oid=20, exit_oid=22,
+    )
+
+    # No configured netting account -> clean no-op without calling venue.
+    monkeypatch.setattr(costs, "_account", lambda: (True, None))
+    monkeypatch.setattr(costs, "_read_account", lambda *a: pytest.fail("should not query without account"))
+    assert costs.review_all_pending() == {
+        "checked_strategies": 0,
+        "verified_trades": 0,
+        "held_trades": 0,
+        "skipped_stale": 0,
+        "errors": 0,
+    }
+
+    # Venue read failure / missing credentials -> clean error count, no crash or KV write.
+    monkeypatch.setattr(costs, "_account", lambda: (True, "a"))
+
+    def fail_read(*args: Any) -> tuple[list, list]:
+        raise RuntimeError("missing credential secret")
+
+    monkeypatch.setattr(costs, "_read_account", fail_read)
+    err_summary = costs.review_all_pending()
+    assert err_summary == {
+        "checked_strategies": 0,
+        "verified_trades": 0,
+        "held_trades": 0,
+        "skipped_stale": 0,
+        "errors": 1,
+    }
+    assert not db.kv_get(costs._KEY + sid1)
+    assert not db.kv_get(costs._KEY + sid2)
+
+    # Cap to max_strategies=1.
+    monkeypatch.setattr(costs, "_read_account", lambda *a: (fills1 + fills2, funding1 + funding2))
+    capped = costs.review_all_pending(max_strategies=1)
+    assert capped == {
+        "checked_strategies": 1,
+        "verified_trades": 1,
+        "held_trades": 0,
+        "skipped_stale": 0,
+        "errors": 0,
+    }
+
+
+def test_scheduler_registers_and_dispatches_probation_cost_verify(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert "forven-probation-cost-verify" in scheduler._DEFAULT_JOB_IDS
+    assert "probation_cost_verify" in scheduler._BACKGROUND_SCHEDULER_JOB_KINDS
+
+    scheduler.seed_forven_jobs()
+    with db.get_db() as conn:
+        row = dict(
+            conn.execute("SELECT * FROM scheduler_jobs WHERE id = 'forven-probation-cost-verify'").fetchone()
+        )
+    assert row["enabled"] == 1
+    assert row["schedule_type"] == "interval"
+    assert row["schedule_expr"] == "3600000"
+    assert json.loads(row["payload"]) == {"kind": "probation_cost_verify"}
+
+    # Reconcile adds only the new row on pre-existing installs without resetting operator flags.
+    with db.get_db() as conn:
+        conn.execute("DELETE FROM scheduler_jobs WHERE id = 'forven-probation-cost-verify'")
+        conn.execute("UPDATE scheduler_jobs SET enabled = 0 WHERE id = 'forven-weekly-review'")
+    assert scheduler.reconcile_forven_jobs() == {"removed": 0, "added": 0}
+    with db.get_db() as conn:
+        enabled = {r["id"]: r["enabled"] for r in conn.execute("SELECT id, enabled FROM scheduler_jobs")}
+    assert enabled["forven-probation-cost-verify"] == 1
+    assert enabled["forven-weekly-review"] == 0
+
+    # Dispatch executes review_all_pending off the event loop thread.
+    main_thread = threading.get_ident()
+    seen: list[tuple[int, dict[str, Any]]] = []
+
+    def fake_review_all(**kwargs: Any) -> dict[str, Any]:
+        seen.append((threading.get_ident(), kwargs))
+        return {
+            "checked_strategies": 3,
+            "verified_trades": 2,
+            "held_trades": 1,
+            "skipped_stale": 0,
+            "errors": 0,
+        }
+
+    monkeypatch.setattr(costs, "review_all_pending", fake_review_all)
+    job = {
+        "id": "forven-probation-cost-verify",
+        "name": "Probation Netted-Cost Verification",
+        "command": "probation-cost-verify",
+        "payload": json.dumps({"kind": "probation_cost_verify"}),
+    }
+    status, note = asyncio.run(scheduler.run_job(job))
+    assert status == "ok"
+    assert note == "2 verified, 1 held, 0 stale, 0 error(s)"
+    assert len(seen) == 1
+    assert seen[0][0] != main_thread
+    assert set(seen[0][1]) == {"max_strategies", "notify"}
+    assert seen[0][1]["max_strategies"] == 50
+    assert callable(seen[0][1]["notify"])
