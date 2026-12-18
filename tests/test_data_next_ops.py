@@ -291,6 +291,19 @@ def test_history_extend_job_every_stored_symbol(client, env, fake_bv):
     assert done["retryable"] is False
 
 
+def test_history_extend_counts_each_repaired_settlement_once(
+    client: TestClient, env: Path, fake_bv: tuple,
+) -> None:
+    _, hooks = fake_bv
+    _series(env, "BTC-USDT")
+    hooks["funding"] = lambda fs: {"funding": 33, "funding_gap_rows": 31}
+    job = client.post("/api/data/history/extend", json={"streams": ["ohlcv", "funding"]}).json()["job"]
+    done = _wait(job)
+    assert done["status"] == "succeeded"
+    assert done["result"]["rows_added"] == 43
+    assert done["result"]["symbols"]["BTC-USDT"]["funding_gap_rows"] == 31
+
+
 def test_history_extend_job_specific_series_and_streams(client, env, fake_bv):
     calls, _hooks = fake_bv
     _series(env, "BTC-USDT")
