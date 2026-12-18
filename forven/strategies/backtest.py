@@ -8322,8 +8322,8 @@ def walk_forward(
         execution_controls or execution_controls_from_params(params)
     )
     resolved_cv_method = str(
-        settings.get("walkforward_cv_method", wfa_cfg.get("cv_method", "expanding"))
-        or "expanding"
+        settings.get("walkforward_cv_method", wfa_cfg.get("cv_method", "rolling"))
+        or "rolling"
     )
     resolved_purge_gap = max(
         0,

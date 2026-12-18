@@ -168,7 +168,9 @@ def test_swarm_cluster_attempts_fail_open(forven_db):
 
     _seed_strategy("S-unplaced", type_="mystery_thing")
     _seed_strategy("SF0", type_="mystery_thing", stage="rejected", trades=40)
-    assert _swarm_cluster_attempts("S-unplaced", 0) == 0  # no family -> no penalty
+    _seed_strategy("S-no-asset", symbol="", type_="mystery_thing")
+    assert _swarm_cluster_attempts("S-unplaced", 0) == 1  # grouped in "other" cluster
+    assert _swarm_cluster_attempts("S-no-asset", 0) == 0  # no asset -> no penalty
     assert _swarm_cluster_attempts("missing", 0) == 0     # unknown strategy -> no penalty
 
 

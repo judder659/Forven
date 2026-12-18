@@ -476,8 +476,9 @@ def _swarm_cluster_breakdown(
     when it was rejected/archived inside the lookback, carries no untestable or
     lookahead verdict, has a completed backtest with at least ``min_trades``
     trades (the quick-screen floor), and (under ``same_origin``) came from the
-    candidate's own search origin. ``attempts``
-    is 0 when the family or asset cannot be placed in a cluster and on ANY
+    candidate's own search origin. Unclassified strategies (empty or ``"other"``
+    family) are grouped into the ``"other"`` cluster instead of bypassing swarm
+    deflation. ``attempts`` is 0 when the asset cannot be determined and on ANY
     error: the swarm factor is advisory and must never take down the base DSR.
     """
     out: dict = {
@@ -507,9 +508,9 @@ def _swarm_cluster_breakdown(
                 return out
             origin = strategy_origin(row["source"], row["origin_agent_id"], row["dropzone_session_id"])
             out["origin"] = origin or "unknown"
-            family = infer_strategy_family(row["type"], row["runtime_type"], row["name"])
+            family = infer_strategy_family(row["type"], row["runtime_type"], row["name"]) or "other"
             asset = _base_asset(row["symbol"])
-            if family in ("", "other") or not asset:
+            if not asset:
                 return out
             clauses = ["id != ?", "stage IN ('rejected', 'archived')"]
             params: list[object] = [str(strategy_id)]
@@ -525,7 +526,8 @@ def _swarm_cluster_breakdown(
                 sibling
                 for sibling in rows
                 if _base_asset(sibling["symbol"]) == asset
-                and infer_strategy_family(sibling["type"], sibling["runtime_type"], sibling["name"]) == family
+                and (infer_strategy_family(sibling["type"], sibling["runtime_type"], sibling["name"]) or "other")
+                == family
             ]
             other: list = []
             if scope == SWARM_SCOPE_SAME_ORIGIN:
