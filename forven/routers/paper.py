@@ -202,3 +202,14 @@ def trigger_xs_momentum_paper_rebalance(force: bool = False) -> dict[str, Any]:
     from forven.xs_momentum_paper import rebalance_xs_momentum_paper
 
     return rebalance_xs_momentum_paper(force=force)
+
+
+@router.get("/api/paper/maker-shadow")
+def get_paper_maker_shadow(
+    days: int = Query(default=30, ge=1, le=365),
+    offset_bps: float = Query(default=0.0, ge=0.0, le=50.0),
+) -> dict[str, Any]:
+    """Read-only shadow comparison of post-only maker vs taker fills on closed paper 4h trades."""
+    from forven.maker_shadow import evaluate_maker_shadow
+
+    return evaluate_maker_shadow(days=days, offset_bps=offset_bps)
