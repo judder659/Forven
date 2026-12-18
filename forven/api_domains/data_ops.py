@@ -245,7 +245,12 @@ def _history_runner(params: dict[str, Any]) -> jobs.Runner:
             summary = manager.backfill(symbol=symbol, streams=streams, timeframes=target.get("timeframes"))
             stats = summary.get(symbol) or next((v for v in summary.values() if isinstance(v, dict)), {})
             results[symbol] = stats
-            added = sum(v for v in stats.values() if isinstance(v, int) and not isinstance(v, bool))
+            # Funding already includes the repaired gaps. Keep that breakdown
+            # for review without adding it twice to the job's progress.
+            added = sum(
+                v for k, v in stats.items()
+                if k != "funding_gap_rows" and isinstance(v, int) and not isinstance(v, bool)
+            )
             symbol_errors = sum(1 for key in stats if str(key).endswith("_error"))
             rows_added += added
             errors += symbol_errors
