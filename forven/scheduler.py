@@ -33,12 +33,19 @@ from forven.task_timeouts import coerce_stale_recovery_minutes, recommended_agen
 log = logging.getLogger("forven.scheduler")
 
 _after_backup: Callable[[], None] | None = None
+_refresh_live_attribution: Callable[[], dict] | None = None
 
 
 def on_scheduled_backup(callback: Callable[[], None] | None) -> None:
     """Runtime owners may submit optional work after a durable local snapshot."""
     global _after_backup
     _after_backup = callback
+
+
+def on_live_attribution(callback: Callable[[], dict] | None) -> None:
+    """Let the runtime supply the report builder without importing the analytics stack."""
+    global _refresh_live_attribution
+    _refresh_live_attribution = callback
 
 
 _PROBATION_WATCHDOG_JOB_ID = "forven-probation-watchdog"
@@ -1922,9 +1929,10 @@ async def run_job(job: dict) -> tuple[str, str | None]:
             return "error", "Probation cost verification returned no summary"
 
         if kind == "live_attribution":
-            from forven.live_attribution import refresh_daily_summary
-
-            summary = await _run_sync_job(refresh_daily_summary)
+            refresh = _refresh_live_attribution
+            if refresh is None:
+                return "error", "Live attribution is not registered in this runtime"
+            summary = await _run_sync_job(refresh)
             overall = summary["overall"]
             return "ok", (
                 f"{overall['count']} reconciled live closes, "

@@ -118,6 +118,7 @@ def test_attribution_schedule_preserves_operator_settings_on_upgrade(forven_db: 
 def test_scheduled_summary_reaches_research_and_survives_failed_refresh(
     forven_db: object, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from forven.runtime_stack import configure_scheduler
     from tests.test_live_attribution import _insert_backtest, _insert_strategy, _insert_trade
 
     scheduler.seed_forven_jobs()
@@ -136,7 +137,11 @@ def test_scheduled_summary_reaches_research_and_survives_failed_refresh(
         assert threading.get_ident() != main_thread
         return refresh(now=NOW)
 
+    monkeypatch.setattr(scheduler, "_refresh_live_attribution", None)
+    monkeypatch.setattr(scheduler, "_after_backup", None)
+    assert asyncio.run(scheduler.run_job(job))[0] == "error"
     monkeypatch.setattr(live_attribution, "refresh_daily_summary", refresh_at_fixed_time)
+    configure_scheduler()
     assert asyncio.run(scheduler.run_job(job)) == ("ok", "5 reconciled live closes, 1 excluded")
     summary = kv_get(LIVE_ATTRIBUTION_SUMMARY_KEY)
     with get_db() as conn:
@@ -149,9 +154,24 @@ def test_scheduled_summary_reaches_research_and_survives_failed_refresh(
     def fail_refresh() -> None:
         raise sqlite3.OperationalError("temporary read failure")
 
-    monkeypatch.setattr(live_attribution, "refresh_daily_summary", fail_refresh)
+    scheduler.on_live_attribution(fail_refresh)
     assert asyncio.run(scheduler.run_job(job)) == ("error", "temporary read failure")
     assert kv_get(LIVE_ATTRIBUTION_SUMMARY_KEY) == summary
+
+
+def test_manual_attribution_job_registers_handler_and_reports_success(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from click.testing import CliRunner
+
+    from forven.cli import cli
+
+    scheduler.seed_forven_jobs()
+    monkeypatch.setattr(scheduler, "_refresh_live_attribution", None)
+    result = CliRunner().invoke(cli, ["scheduler", "run", "forven-live-attribution"])
+    assert result.exit_code == 0, result.output
+    assert "Job completed: 0 reconciled live closes, 0 excluded" in result.output
+    assert kv_get(LIVE_ATTRIBUTION_SUMMARY_KEY)["schema_version"] == live_attribution.SUMMARY_SCHEMA_VERSION
 
 
 def test_feedback_rejects_unversioned_future_and_invalid_comparisons() -> None:

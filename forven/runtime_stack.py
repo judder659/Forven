@@ -163,20 +163,29 @@ def spawn_supervised_runtime_thread(
     return thread
 
 
+def configure_scheduler() -> None:
+    """Register application handlers for the API worker and Discord gateway."""
+    from forven.live_attribution import refresh_daily_summary
+    from forven.scheduler import on_live_attribution, on_scheduled_backup
+    from forven.storage_archive.jobs import after_backup
+
+    on_scheduled_backup(after_backup)
+    on_live_attribution(refresh_daily_summary)
+
+
 def prepare_runtime() -> None:
     """Recover interrupted work exactly once, under the runtime worker lock."""
     from forven.daemon import mark_boot_recovery_pending
     from forven.db import kv_set_many, recover_dangling_runtime_tasks
     from forven.lifecycle import resume_interrupted_tasks_on_startup
     from forven.runtime_worker import _bot_runtime_active
-    from forven.scheduler import on_scheduled_backup, reset_scheduler_job_locks
-    from forven.storage_archive.jobs import after_backup
+    from forven.scheduler import reset_scheduler_job_locks
     from forven.system_mode_policy import reconcile_manual_mode_backlog
 
     # A failed stamp must prevent dispatch. A clean shutdown can otherwise
     # leave an old, permissive recovery flag in place until the daemon runs.
     mark_boot_recovery_pending()
-    on_scheduled_backup(after_backup)
+    configure_scheduler()
     STOPPING.clear()
     if _bot_runtime_active():
         log.info("The gateway owns the task queues. Preserving its active work.")
