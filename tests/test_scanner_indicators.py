@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import math
+from unittest.mock import Mock
 
 import pandas as pd
+import pytest
 
 import forven.scanner as scanner_mod
 from forven.scanner import (
@@ -101,7 +103,9 @@ def test_account_equity_falls_back_to_risk_state(monkeypatch):
     assert _get_account_equity() == 1350.0
 
 
-def test_fetch_candles_prefers_cache_when_fresh(monkeypatch):
+def test_fetch_candles_prefers_cache_when_fresh(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = pd.Timestamp("2026-02-25T01:30:00Z").timestamp()
+    monkeypatch.setattr(scanner_mod.time, "time", lambda: now)
     cached_rows = [
         {"t": "2026-02-25T00:00:00+00:00", "open": 1, "high": 2, "low": 0.5, "close": 1.5, "volume": 10},
         {"t": "2026-02-25T01:00:00+00:00", "open": 1.5, "high": 2.5, "low": 1.0, "close": 2.0, "volume": 11},
@@ -111,17 +115,35 @@ def test_fetch_candles_prefers_cache_when_fresh(monkeypatch):
     monkeypatch.setattr(scanner_mod, "_scanner_bool_setting", lambda name, default: True)
     monkeypatch.setattr(scanner_mod, "kv_get", lambda _key, default=None: default)
 
-    called = {"exchange": 0}
-
-    def _fail_exchange(*args, **kwargs):
-        called["exchange"] += 1
-        raise AssertionError("exchange fetch should not be called for fresh cache")
-
-    monkeypatch.setattr(scanner_mod, "fetch_hyperliquid_candles", _fail_exchange)
+    direct = Mock(side_effect=AssertionError("a fresh snapshot should avoid a direct fetch"))
+    monkeypatch.setattr(scanner_mod, "_single_flight_market_candles", direct)
 
     df = fetch_candles("BTC", bars=2)
     assert len(df) == 2
-    assert called["exchange"] == 0
+    direct.assert_not_called()
+
+
+@pytest.mark.parametrize(("interval", "close_time"), [("1m", "00:01"), ("4h", "04:00")])
+def test_fetch_candles_refreshes_snapshot_at_bar_close(
+    monkeypatch: pytest.MonkeyPatch, interval: str, close_time: str,
+) -> None:
+    """Even a five-second-old snapshot is stale at the next candle boundary."""
+    now = pd.Timestamp(f"2026-02-25T{close_time}:00Z").timestamp()
+    monkeypatch.setattr(scanner_mod.time, "time", lambda: now)
+    monkeypatch.setattr("forven.sim.clock.is_sim_active", lambda: False)
+    monkeypatch.setattr(scanner_mod, "_scanner_bool_setting", lambda name, default: True)
+    cached_rows = [
+        {"t": "2026-02-25T00:00:00Z", "open": 1, "high": 2, "low": 0.5, "close": 1.5, "volume": 10},
+    ]
+    monkeypatch.setattr(scanner_mod, "load_candle_snapshot", Mock(return_value=(cached_rows, 5.0)))
+    fresh = scanner_mod.ohlcv_rows_to_dataframe([{**cached_rows[0], "close": 2.0}])
+    direct = Mock(return_value=fresh)
+    monkeypatch.setattr(scanner_mod, "_single_flight_market_candles", direct)
+
+    result = fetch_candles("BTC", bars=1, interval=interval)
+
+    direct.assert_called_once_with("BTC", interval, 1, scanner_mod._CANDLE_CACHE_STALE_SECONDS)
+    pd.testing.assert_frame_equal(result, fresh)
 
 
 def test_fetch_candles_uses_stale_cache_when_direct_fetch_disabled(monkeypatch):
@@ -139,11 +161,11 @@ def test_fetch_candles_uses_stale_cache_when_direct_fetch_disabled(monkeypatch):
     assert float(df["close"].iloc[-1]) == 11.0
 
 
-def test_fetch_candles_max_cache_age_overrides_shared_threshold(monkeypatch):
-    """A caller-supplied max_cache_age_seconds is tighter than the shared 180s default —
-    a cache entry within 180s but past the tighter bound must trigger a direct fetch
-    (the _fill_now_mark gap: a shared 180s cache let a fill-now read land up to 3
-    candles stale instead of the intended <=1 bar)."""
+def test_fetch_candles_max_cache_age_overrides_shared_threshold(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Within one candle, a caller can tighten the shared 180s age limit."""
+    # Both observations fall inside the same five-minute bar, isolating the age check.
+    now = pd.Timestamp("2026-02-25T00:02:00Z").timestamp()
+    monkeypatch.setattr(scanner_mod.time, "time", lambda: now)
     cached_rows = [
         {"t": "2026-02-25T00:00:00+00:00", "open": 1, "high": 2, "low": 0.5, "close": 1.5, "volume": 10},
     ]
@@ -153,21 +175,21 @@ def test_fetch_candles_max_cache_age_overrides_shared_threshold(monkeypatch):
     monkeypatch.setattr(scanner_mod, "_scanner_bool_setting", lambda name, default: True)
     monkeypatch.setattr(scanner_mod, "kv_get", lambda _key, default=None: default)
 
-    def _direct_fetch(asset, bars=300, interval="1h", clean=True):
+    def _direct_fetch(asset: str, bars: int = 300, interval: str = "1h", clean: bool = True) -> pd.DataFrame:
         return pd.DataFrame(
             {"open": [2], "high": [3], "low": [1.5], "close": [2.5]},
-            index=pd.to_datetime(["2026-02-25T00:01:00+00:00"], utc=True),
+            index=pd.to_datetime(["2026-02-25T00:00:00+00:00"], utc=True),
         )
 
     monkeypatch.setattr(scanner_mod, "fetch_market_candles", _direct_fetch)
     monkeypatch.setattr(scanner_mod, "publish_candle_snapshot", lambda *a, **kw: None)
 
     # Default threshold: the 90s-old cache is still "fresh" → served straight from cache.
-    df_default = fetch_candles("BTC", bars=1, interval="1m")
+    df_default = fetch_candles("BTC", bars=1, interval="5m")
     assert float(df_default["close"].iloc[-1]) == 1.5
 
     # Tightened threshold: the same 90s-old cache is now stale → falls through to a direct fetch.
-    df_tight = fetch_candles("BTC", bars=1, interval="1m", max_cache_age_seconds=60)
+    df_tight = fetch_candles("BTC", bars=1, interval="5m", max_cache_age_seconds=60)
     assert float(df_tight["close"].iloc[-1]) == 2.5
 
 
@@ -225,8 +247,6 @@ def test_account_equity_reads_sim_risk_state_hwm(monkeypatch):
 
 
 def test_deep_replay_skips_undersized_snapshot(monkeypatch) -> None:
-    from unittest.mock import Mock
-
     monkeypatch.setattr("forven.sim.clock.is_sim_active", lambda: False)
     monkeypatch.setattr(scanner_mod, "_scanner_bool_setting", lambda key, default: True)
     snapshot = Mock(side_effect=AssertionError("a capped snapshot cannot cover a deep replay"))
@@ -244,8 +264,6 @@ def test_deep_replay_skips_undersized_snapshot(monkeypatch) -> None:
 
 
 def test_deep_replay_respects_disabled_direct_fetch(monkeypatch, caplog) -> None:
-    from unittest.mock import Mock
-
     monkeypatch.setattr("forven.sim.clock.is_sim_active", lambda: False)
     monkeypatch.setattr(scanner_mod, "_scanner_bool_setting", lambda key, default: False)
     frame = _sample_ohlcv(scanner_mod.MAX_SNAPSHOT_ROWS)
