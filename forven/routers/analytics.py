@@ -1,7 +1,8 @@
 from typing import Any
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Query
 
+from forven import live_attribution
 from forven.api_domains import analytics as analytics_domain
 from forven.api_domains import live_fleet as live_fleet_domain
 
@@ -141,3 +142,9 @@ def get_research_feed_metrics_stub():
 @router.get("/api/strategies/performance")
 def get_strategy_performance():
     return analytics_domain.get_strategy_performance()
+
+
+# Sync `def` so SQLite reads run in the threadpool, not on the event loop.
+@router.get("/api/analytics/live-attribution")
+def get_live_attribution(days: int = Query(default=90, ge=1, le=365)) -> dict[str, Any]:
+    return live_attribution.build_attribution_report(days=days)
