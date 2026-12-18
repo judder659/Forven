@@ -45,6 +45,7 @@ _NEVER_SIMULATED_RISK_AXES = frozenset(_UNSUPPORTED_BACKTEST_RISK_FIELDS)
 MAX_GRID_COMBOS = 200
 TOP_N = 5  # Keep top N results
 MAX_OPTIMIZATION_TRIALS = 10_000
+DEFAULT_GAUNTLET_GRID_MIN_TRADES = 10
 
 # --- Adaptive grid execution budget ----------------------------------------
 # A non-vectorizable strategy (every custom strategy-creator type, plus built-ins
@@ -406,6 +407,21 @@ def _lhs_sample(
     return result
 
 
+def _trial_trade_count(trial: dict) -> int:
+    """Return the non-negative trade count reported by a grid-search trial."""
+    raw = trial.get("trades")
+    if raw is None or isinstance(raw, bool):
+        metrics = trial.get("metrics") if isinstance(trial.get("metrics"), dict) else {}
+        raw = metrics.get("total_trades", 0)
+    if isinstance(raw, bool):
+        return 0
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return int(value) if math.isfinite(value) and value >= 0 else 0
+
+
 def grid_search(
     strategy_id: str,
     asset: str,
@@ -427,6 +443,7 @@ def grid_search(
     initial_capital: float | None = None,
     as_of: str | None = None,
     allow_partial_on_timeout: bool = True,
+    min_trades: int = 0,
 ) -> list[dict]:
     """Exhaustive grid search over parameter ranges.
 
@@ -662,13 +679,40 @@ def grid_search(
     # The kernel rounds Sharpe, and exact ties are common on neighboring
     # parameters. Keep the current parameters on a tie, then use sampling order
     # so thread completion order never decides which trial gets validated.
-    def _rank(trial: dict) -> tuple[bool, float, bool, int]:
+    # When ``min_trades > 0``, prefer fully-priced combos meeting the trade
+    # floor over sparse outliers; fall back to the best overall only when no
+    # fully-priced combo meets the floor.
+    resolved_min_trades = max(0, int(min_trades or 0))
+    min_trades_fallback = bool(
+        resolved_min_trades > 0
+        and results
+        and not any(
+            not trial["funding_incomplete"] and _trial_trade_count(trial) >= resolved_min_trades
+            for trial in results
+        )
+    )
+
+    def _rank(trial: dict) -> tuple[bool, bool, float, bool, int]:
         unchanged = (
             trial["full_params"] == base_params and trial["full_execution_controls"] == base_execution_controls
         )
-        return not trial["funding_incomplete"], trial["objective_value"], unchanged, -trial["_trial_index"]
+        meets_min = resolved_min_trades <= 0 or _trial_trade_count(trial) >= resolved_min_trades
+        return (
+            not trial["funding_incomplete"],
+            meets_min,
+            trial["objective_value"],
+            unchanged,
+            -trial["_trial_index"],
+        )
 
     results.sort(key=_rank, reverse=True)
+    if min_trades_fallback:
+        log.warning(
+            "Grid search %s: no fully-priced combo met min_trades=%d; falling back to best overall (%d trades)",
+            strategy_id,
+            resolved_min_trades,
+            _trial_trade_count(results[0]),
+        )
 
     log.info(
         "Grid search %s complete: %d/%d valid (%d timed out, %d failed), best objective=%.4f (%.1fs)",
@@ -694,6 +738,10 @@ def grid_search(
         if isinstance(r, dict):
             r.pop("_trial_index")
             r["trials_evaluated"] = len(combos)
+            if resolved_min_trades > 0:
+                r["min_trades"] = resolved_min_trades
+                r["meets_min_trades"] = _trial_trade_count(r) >= resolved_min_trades
+                r["min_trades_fallback"] = min_trades_fallback
     _stamp_trial_sharpe_stats(results)
 
     if normalized_objective == "sharpe_ratio":
@@ -753,6 +801,8 @@ def optimize_strategy(
     as_of: str | None = None,
     minimum_validation_bars: int | None = None,
     validation_not_before: str | None = None,
+    purge_gap: int | None = None,
+    min_trades: int | None = None,
 ) -> dict:
     """Optimize a strategy: grid search + WFA validation on best params.
 
@@ -872,6 +922,10 @@ def optimize_strategy(
     # including a possible switch back to the baseline, inside the earlier
     # selection window. Standalone searches keep a single grid / WFA split.
     gauntlet = bool(minimum_validation_bars) or validation_not_before is not None
+    raw_purge_gap = settings.get("walkforward_purge_gap", 0) if purge_gap is None else purge_gap
+    resolved_purge_gap = max(0, int(raw_purge_gap or 0))
+    raw_min_trades = (DEFAULT_GAUNTLET_GRID_MIN_TRADES if gauntlet else 0) if min_trades is None else min_trades
+    resolved_min_trades = max(0, int(raw_min_trades or 0))
     selection_bars = int(bars)
     selection_start = start_date
     selection_end = end_date
@@ -879,6 +933,7 @@ def optimize_strategy(
     validation_start = start_date
     validation_end = end_date
     holdout_applied = False
+    applied_purge_bars = 0
     grid_window = None
     optimizer_validation_window = None
     if int(bars) >= 840:
@@ -908,10 +963,12 @@ def optimize_strategy(
                     }
                 holdout_bars = min(holdout_bars, len(split_frame) - 420)
                 split_at = len(split_frame) - holdout_bars
-                selection_bars = split_at
+                min_selection_bars = 420 if gauntlet else 2
+                applied_purge_bars = min(resolved_purge_gap, max(0, split_at - min_selection_bars))
+                selection_bars = max(1, split_at - applied_purge_bars)
                 validation_bars = holdout_bars
                 selection_start = split_frame.index[0].isoformat()
-                selection_end = split_frame.index[split_at - 1].isoformat()
+                selection_end = split_frame.index[selection_bars - 1].isoformat()
                 validation_start = split_frame.index[split_at].isoformat()
                 validation_end = split_frame.index[-1].isoformat()
                 if validation_not_before is not None:
@@ -967,6 +1024,7 @@ def optimize_strategy(
             leverage=grid_leverage,
             as_of=as_of,
             allow_partial_on_timeout=not gauntlet,
+            min_trades=resolved_min_trades,
         )
     except TimeoutError as exc:
         detail = str(exc).strip() or "Grid search timed out"
@@ -1025,8 +1083,13 @@ def optimize_strategy(
 
     wfa_pass = wfa_result.get("verdict") == "PASS"
     unpriced = selection_funding_incomplete(best["metrics"]) or selection_funding_incomplete(wfa_result)
+    min_trades_fallback = bool(best.get("min_trades_fallback", False))
     independently_validated = bool(
-        not unpriced and wfa_pass and holdout_applied and wfa_result.get("dataset_fingerprint")
+        not unpriced
+        and not min_trades_fallback
+        and wfa_pass
+        and holdout_applied
+        and wfa_result.get("dataset_fingerprint")
     )
     if independently_validated and optimizer_validation_window:
         from forven.strategies.optimization_acceptance import wfa_matches_comparison
@@ -1035,7 +1098,7 @@ def optimize_strategy(
 
     # Partial coverage is diagnostic. Keep the complete trial count for DSR,
     # but never teach workers that this was a measured win.
-    if not unpriced:
+    if not unpriced and not min_trades_fallback:
         try:
             from forven.quant_skills_extractor import record_backtest_for_learning
             record_backtest_for_learning(
@@ -1074,6 +1137,8 @@ def optimize_strategy(
         "validation_status": (
             "funding_incomplete" if unpriced else "validated" if independently_validated else "insufficient_evidence"
         ),
+        "grid_min_trades": resolved_min_trades,
+        "min_trades_fallback": min_trades_fallback,
         # The genuine selection breadth = combos actually evaluated (for the DSR
         # deflation), falling back to the caller's requested budget.
         "n_trials": int(best.get("trials_evaluated") or 0) or n_trials,
@@ -1086,6 +1151,7 @@ def optimize_strategy(
         "param_space_source": param_space_source,
         "top_results": grid_results[:3],
         "holdout_applied": holdout_applied,
+        "selection_purge_bars": applied_purge_bars,
         "minimum_validation_bars": minimum_validation_bars,
         "validation_not_before": validation_not_before,
         "grid_window": grid_window,
