@@ -42,6 +42,8 @@ def on_scheduled_backup(callback: Callable[[], None] | None) -> None:
 
 
 _PROBATION_WATCHDOG_JOB_ID = "forven-probation-watchdog"
+_PROBATION_COST_VERIFY_JOB_ID = "forven-probation-cost-verify"
+_PROBATION_COST_VERIFY_TIMEOUT = 180
 _PROBATION_LIVE_TIMEOUT = 300
 _PROBATION_PAPER_TIMEOUT = 1200
 
@@ -65,6 +67,7 @@ _DEFAULT_JOB_IDS = {
     "forven-testnet-harness",
     "forven-live-graduation-scan",
     "forven-probation-watchdog",
+    "forven-probation-cost-verify",
     "forven-scanner-signal",
     "forven-scanner-hourly",
     "forven-recalibration",
@@ -236,6 +239,7 @@ _BACKGROUND_SCHEDULER_JOB_KINDS = {
     "scanner_run",
     "scanner_signal_run",
     "probation_tick",
+    "probation_cost_verify",
     "strategy_creation",
     "evolution_testing",
     # Graduation ends with a research-recovery sweep that may re-certify every
@@ -779,6 +783,32 @@ def migrate_probation_watchdog() -> bool:
     return True
 
 
+def _add_probation_cost_verify_job() -> None:
+    """Read-only netted-cost verification for live probation trades, hourly."""
+    add_job(
+        job_id=_PROBATION_COST_VERIFY_JOB_ID,
+        name="Probation Netted-Cost Verification",
+        schedule_type="interval",
+        schedule_expr="3600000",
+        command="probation-cost-verify",
+        timezone_str="UTC",
+        payload={"kind": "probation_cost_verify"},
+    )
+
+
+def migrate_probation_cost_verify() -> bool:
+    """Add the probation cost-verify job on installs seeded before it existed."""
+    with get_db() as conn:
+        present = conn.execute(
+            "SELECT 1 FROM scheduler_jobs WHERE id = ?", (_PROBATION_COST_VERIFY_JOB_ID,)
+        ).fetchone()
+    if present is not None:
+        return False
+    _add_probation_cost_verify_job()
+    log.info("Added the %s scheduler job", _PROBATION_COST_VERIFY_JOB_ID)
+    return True
+
+
 # Jobs with a long interval that must still run soon after they are first
 # created. A plain interval job's first run is "now + interval", so the 30-day
 # Binance Vision backfill never ran on a new install (or after any reseed)
@@ -1237,6 +1267,8 @@ def _job_running_stale_seconds(job: dict) -> int:
         timeout_seconds = _scanner_job_timeout_seconds(job, payload)
     elif kind == "probation_tick":
         timeout_seconds = _PROBATION_LIVE_TIMEOUT + _PROBATION_PAPER_TIMEOUT
+    elif kind == "probation_cost_verify":
+        timeout_seconds = _PROBATION_COST_VERIFY_TIMEOUT
     elif kind == "evolution_testing":
         # Dynamic timeout: scale with pipeline candidate count so the
         # testing step can drain the full backlog in a single pass.
@@ -1842,6 +1874,33 @@ async def run_job(job: dict) -> tuple[str, str | None]:
             await _run_sync_job(refresh_paper_candidates, result, timeout_seconds=_PROBATION_PAPER_TIMEOUT)
             parts = [f"{len(result.get(key) or [])} {key}" for key in ("started", "stepped", "graduated", "demoting", "demoted") if result.get(key)]
             return "ok", (", ".join(parts) if parts else f"{len(result.get('ready') or [])} ready for probation")
+
+        # Read-only netted-cost verification for closed live probation trades.
+        if kind == "probation_cost_verify":
+            from forven.probation_costs import review_all_pending
+
+            kwargs = (
+                {"max_strategies": int(payload["max_strategies"])}
+                if isinstance(payload, dict) and payload.get("max_strategies") is not None
+                else {}
+            )
+            result = await _run_sync_job(
+                review_all_pending,
+                timeout_seconds=_PROBATION_COST_VERIFY_TIMEOUT,
+                **kwargs,
+            )
+            if isinstance(result, dict):
+                checked = int(result.get("checked_strategies", 0) or 0)
+                verified = int(result.get("verified_trades", 0) or 0)
+                held = int(result.get("held_trades", 0) or 0)
+                skipped = int(result.get("skipped_stale", 0) or 0)
+                errors = int(result.get("errors", 0) or 0)
+                if verified or held or skipped or errors:
+                    note = f"{verified} verified, {held} held, {skipped} stale, {errors} error(s)"
+                    log.info("Probation cost verification (%d strategies): %s", checked, note)
+                    return "ok", note
+                return "ok", f"{checked} checked, no changes"
+            return "ok", None
 
         if kind == "live_graduation_scan":
             from forven.live_graduation import run_live_graduation_scan
@@ -3373,6 +3432,9 @@ def seed_forven_jobs():
     # 5.5d. Live probation watchdog — hourly.
     _add_probation_watchdog_job()
 
+    # 5.5e. Read-only netted-cost verification for live probation trades — hourly.
+    _add_probation_cost_verify_job()
+
     # 5.6. Adaptive regime recalibration — Every 30 minutes
     add_job(
         job_id="forven-recalibration",
@@ -3699,6 +3761,7 @@ def reconcile_forven_jobs() -> dict[str, int]:
     # after the Data Manager rebuild ships. Idempotent.
     migrate_data_sla_collector()
     migrate_probation_watchdog()
+    migrate_probation_cost_verify()
     # Expected ids are dynamic — the Propr mirror job counts as a default only
     # while its flag is on, so disabling it reaps the job here and re-enabling
     # restores it via the reseed below. Retired jobs (portfolio allocator,

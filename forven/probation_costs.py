@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import sqlite3
 from collections.abc import Callable
@@ -17,6 +18,8 @@ from typing import Any
 from forven.execution_results import UNRESOLVED_COST_FLAGS
 from forven.netted_costs import exposure_evidence
 from forven.transition_evidence import evidence_timestamp, result_object
+
+log = logging.getLogger(__name__)
 
 _KEY = "forven:probation:netted_costs:"
 _BUFFER = timedelta(seconds=120)
@@ -217,10 +220,62 @@ def _review_inputs(conn: sqlite3.Connection, sid: str, version: str) -> tuple[li
     return pending, rec["entered_at"]
 
 
+def _reconcile_trades(
+    trades: list[dict],
+    books: dict[str, list[dict]],
+    account: str,
+    fills: list[dict],
+    funding: list[dict],
+) -> tuple[dict[str, dict[str, Any]], list[tuple[str, str]]]:
+    from forven.netted_costs import reconcile
+
+    verified: dict[str, dict[str, Any]] = {}
+    held: list[tuple[str, str]] = []
+    for trade in trades:
+        book = _overlap(trade, books[str(trade["asset"]).upper()], account)
+        costs = reconcile(trade, book, fills, funding)
+        if costs["ok"] is not True:
+            held.append((str(trade["id"]), str(costs["reason"])))
+            continue
+        source = trade["cost_source"]
+        verified[str(trade["id"])] = {
+            "source": source,
+            "costs": costs,
+            "checksum": _digest([source, costs]),
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+        }
+    return verified, held
+
+
+def _notify_held(sid: str, held: list[tuple[str, str]]) -> None:
+    reasons = sorted({reason for _, reason in held})
+    trade_ids = [trade_id for trade_id, _ in held]
+    dedupe_key = f"probation_cost_held:{sid}:{_digest(reasons)[:16]}"
+    try:
+        from forven.notifications import emit_notification
+
+        emit_notification(
+            "probation_cost_held",
+            severity="warn",
+            source="probation_costs",
+            title=f"Probation netted-cost verification held for {sid}",
+            summary=f"{len(held)} trade(s) held ({', '.join(reasons)}); review in Probation.",
+            metadata={
+                "strategy_id": sid,
+                "held_count": len(held),
+                "trade_ids": trade_ids,
+                "reasons": reasons,
+                "execution_type": "live",
+            },
+            dedupe_key=dedupe_key,
+        )
+    except Exception as exc:  # noqa: BLE001 — best-effort alert never fails the sweep
+        log.warning("Probation cost-held notification failed for %s: %s", sid, exc)
+
+
 def review(sid: str, version: str) -> dict:
     """Check a strategy's closed positions. No venue call is made under a database lock."""
     from forven import db, probation
-    from forven.netted_costs import reconcile
 
     network, account = _account()
     if not account:
@@ -228,7 +283,7 @@ def review(sid: str, version: str) -> dict:
     with db.kv_read_scope() as conn:
         conn.execute("BEGIN")
         trades, entry = _review_inputs(conn, sid, version)
-        books = {coin: _book(conn, coin) for coin in {t["asset"] for t in trades}}
+        books = {coin.upper(): _book(conn, coin) for coin in {str(t["asset"]) for t in trades}}
     first = min(evidence_timestamp(t["opened_at"]) for t in trades)
     last = max(evidence_timestamp(t["closed_at"]) for t in trades)
     if last > datetime.now(timezone.utc) or any(_meta(t).get("netting_account") != account for t in trades):
@@ -237,18 +292,8 @@ def review(sid: str, version: str) -> dict:
         fills, funding = _read_account(network, account, first, last)
     except Exception:
         raise probation.ProbationError("Could not verify the account history. No costs were changed.") from None
-    verified, held = {}, []
-    for trade in trades:
-        book = _overlap(trade, books[trade["asset"]], account)
-        costs = reconcile(trade, book, fills, funding)
-        if costs["ok"] is not True:
-            held.append(costs["reason"])
-            continue
-        source = trade["cost_source"]
-        verified[str(trade["id"])] = {
-            "source": source, "costs": costs, "checksum": _digest([source, costs]),
-            "checked_at": datetime.now(timezone.utc).isoformat(),
-        }
+    verified, held_pairs = _reconcile_trades(trades, books, account, fills, funding)
+    held = [reason for _, reason in held_pairs]
     if verified:
         with db.kv_write_scope() as conn:
             _, current_entry = _review_inputs(conn, sid, version)
@@ -256,3 +301,136 @@ def review(sid: str, version: str) -> dict:
                 raise probation.ProbationError("The probation period or netting account changed. Refresh the review.")
             db.kv_set(_KEY + sid, {**_stored(conn, sid), **verified})
     return {**probation.status(sid), "cost_review": {"verified": len(verified), "held": held}}
+
+
+def review_all_pending(*, max_strategies: int = 50) -> dict[str, Any]:
+    """Read-only sweep verifying pending netted live closes across probation strategies.
+
+    Fetches venue fills and funding once across the combined pending window outside
+    any database lock, rechecks each strategy's evidence version and netting account
+    before writing verified receipts to KV, and never modifies the trades table.
+    """
+    from forven import db, probation
+
+    summary: dict[str, Any] = {
+        "checked_strategies": 0,
+        "verified_trades": 0,
+        "held_trades": 0,
+        "skipped_stale": 0,
+        "errors": 0,
+    }
+    if max_strategies <= 0:
+        return summary
+    network, account = _account()
+    if not account:
+        return summary
+
+    candidates: list[tuple[str, str, str, list[dict]]] = []
+    books: dict[str, list[dict]] = {}
+    first: datetime | None = None
+    last: datetime | None = None
+    now = datetime.now(timezone.utc)
+
+    with db.kv_read_scope() as conn:
+        conn.execute("BEGIN")
+        rows = conn.execute(
+            """SELECT p.strategy_id, p.entered_at
+               FROM strategy_probation p
+               JOIN strategies s ON s.id = p.strategy_id
+               WHERE p.state IN ('active', 'paused')
+                 AND s.stage IN ('live_graduated', 'live', 'deployed')
+               ORDER BY p.strategy_id""",
+        ).fetchall()
+        for rec in rows:
+            if len(candidates) >= max_strategies:
+                break
+            sid = str(rec["strategy_id"])
+            entry = rec["entered_at"]
+            try:
+                trades, _, contract, periods, version = probation._live_inputs(sid, entry, conn=conn)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Probation cost verify could not load inputs for %s: %s", sid, type(exc).__name__)
+                summary["errors"] += 1
+                continue
+            if not version or not contract.get("result_id") or periods is None:
+                continue
+            pending = [
+                t for t in trades
+                if t.get("cost_source")
+                and "verified_costs" not in t
+                and _meta(t).get("netting_account") == account
+            ]
+            if not pending:
+                continue
+            if any(
+                t.get("cost_source") and "verified_costs" not in t and _meta(t).get("netting_account") != account
+                for t in trades
+            ):
+                summary["skipped_stale"] += 1
+                continue
+            opened_times: list[datetime] = []
+            closed_times: list[datetime] = []
+            valid_times = True
+            for trade in pending:
+                opened = evidence_timestamp(trade["opened_at"])
+                closed = evidence_timestamp(trade["closed_at"])
+                if not opened or not closed or opened >= closed or closed > now:
+                    valid_times = False
+                    break
+                opened_times.append(opened)
+                closed_times.append(closed)
+            if not valid_times:
+                log.warning("Probation cost verify skipped %s due to invalid or future trade timestamps", sid)
+                summary["errors"] += 1
+                continue
+            strat_first = min(opened_times)
+            strat_last = max(closed_times)
+            first = strat_first if first is None or strat_first < first else first
+            last = strat_last if last is None or strat_last > last else last
+            for trade in pending:
+                coin = str(trade["asset"]).upper()
+                if coin not in books:
+                    books[coin] = _book(conn, coin)
+            candidates.append((sid, version, entry, pending))
+
+    if not candidates or first is None or last is None:
+        return summary
+
+    try:
+        fills, funding = _read_account(network, account, first, last)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Probation cost verify could not read account history: %s", type(exc).__name__)
+        summary["errors"] += 1
+        return summary
+
+    for sid, version, entry, pending in candidates:
+        summary["checked_strategies"] += 1
+        try:
+            verified, held = _reconcile_trades(pending, books, account, fills, funding)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Probation cost verify failed reconciling %s: %s", sid, type(exc).__name__)
+            summary["errors"] += 1
+            continue
+
+        if verified:
+            try:
+                with db.kv_write_scope() as conn:
+                    _, current_entry = _review_inputs(conn, sid, version)
+                    if current_entry != entry or _account() != (network, account):
+                        summary["skipped_stale"] += 1
+                        continue
+                    db.kv_set(_KEY + sid, {**_stored(conn, sid), **verified})
+            except probation.ProbationError:
+                summary["skipped_stale"] += 1
+                continue
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Probation cost verify could not persist %s: %s", sid, type(exc).__name__)
+                summary["errors"] += 1
+                continue
+            summary["verified_trades"] += len(verified)
+
+        if held:
+            summary["held_trades"] += len(held)
+            _notify_held(sid, held)
+
+    return summary
