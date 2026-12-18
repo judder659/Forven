@@ -32,6 +32,35 @@ UNRESOLVED_COST_FLAGS = (
 )
 
 
+def extract_filled_order_ids(result: object) -> list[str]:
+    """Return unique exchange order IDs from a filled close payload, in order.
+
+    Ignores resting orders, booleans, and empty values so callers never attach
+    an unrelated or unexecuted order ID to a closed trade.
+    """
+    if not isinstance(result, dict):
+        return []
+    candidates: list[object] = [result.get(k) for k in ("order_id", "exit_order_id", "orderId", "oid")]
+    order_ids = result.get("order_ids")
+    if isinstance(order_ids, dict):
+        candidates.append(order_ids.get("exit"))
+    nested = result.get("response")
+    data = nested.get("data") if isinstance(nested, dict) else None
+    statuses = data.get("statuses") if isinstance(data, dict) else None
+    if isinstance(statuses, list):
+        for status in statuses:
+            if isinstance(status, dict) and isinstance(status.get("filled"), dict):
+                candidates.append(status["filled"].get("oid"))
+    out: list[str] = []
+    for raw in candidates:
+        if raw is None or isinstance(raw, bool):
+            continue
+        text = str(raw).strip()
+        if text and text not in out:
+            out.append(text)
+    return out
+
+
 def netted_close_metadata(result: dict, account: str | None) -> dict:
     """Keep only cost evidence from one actual close. Never infer an ID from a resting order."""
     out: dict = {"netting_close_account": account, "netting_close_mode": result.get("netting_close_mode")}
@@ -153,4 +182,10 @@ def parse_close_receipt(result: object, requested_size: float) -> CloseReceipt:
     return CloseReceipt(outcome, requested, filled, residual, fill_price)
 
 
-__all__ = ["CloseReceipt", "definitive_open_refusal", "parse_close_receipt", "parse_open_receipt"]
+__all__ = [
+    "CloseReceipt",
+    "definitive_open_refusal",
+    "extract_filled_order_ids",
+    "parse_close_receipt",
+    "parse_open_receipt",
+]

@@ -1394,7 +1394,15 @@ def _stop_fill(tracked: dict, testnet: bool) -> tuple[float, str | None] | None:
         return None
 
 
-def _close_rows_in_books(rows: list[dict], price: float | None, reason: str, source: str, extra: dict) -> list[str]:
+def _close_rows_in_books(
+    rows: list[dict],
+    price: float | None,
+    reason: str,
+    source: str,
+    extra: dict,
+    *,
+    close_incomplete: bool | None = None,
+) -> list[str]:
     from forven.exchange.risk import release
     from forven.trade_state import close_trade_record
 
@@ -1402,6 +1410,7 @@ def _close_rows_in_books(rows: list[dict], price: float | None, reason: str, sou
     for row in rows:
         result = close_trade_record(
             row["trade_id"], signal_exit_price=price, exit_price=price, close_reason=reason,
+            close_incomplete=close_incomplete,
             close_price_source=source if price is not None else "missing_price",
             extra_signal_data=extra,
         )
@@ -1471,14 +1480,28 @@ def _settle_missing_stop(
                     (row["trade_id"], time.time() - CLOSE_CLAIM_SECONDS),
                 ).fetchone():
                     raise ValueError(changed)
+                if operator:
+                    extra_signal_data: dict[str, object] = {"netting_operator_close": True}
+                else:
+                    extra_signal_data = {
+                        "netting": True,
+                        "netting_disaster_stop": True,
+                        "netting_disaster_stop_oid": tracked["oid"],
+                        "netting_close_mode": "disaster_stop",
+                        "netting_exchange_filled_at": filled_at,
+                        "netting_reconciled_at": _now().isoformat(),
+                    }
+                    if account:
+                        extra_signal_data["netting_account"] = account
+                        extra_signal_data["netting_close_account"] = account
+                    if tracked.get("oid") is not None:
+                        extra_signal_data["exit_exchange_order_id"] = str(tracked["oid"])
                 result = close_trade_record(
                     row["trade_id"], signal_exit_price=price if operator else tracked["price"], exit_price=price,
+                    fill_exit_price=None if operator else price,
                     close_reason="netting_books_closed" if operator else "disaster_stop",
                     close_price_source="netting_operator" if operator else "netting_disaster_stop",
-                    extra_signal_data={"netting_operator_close": True} if operator else {
-                        "netting_disaster_stop": True, "netting_disaster_stop_oid": tracked["oid"],
-                        "netting_exchange_filled_at": filled_at, "netting_reconciled_at": _now().isoformat(),
-                    },
+                    extra_signal_data=extra_signal_data,
                     batch=batch,
                 )
                 if not result or not result.get("updated") or result.get("exit_price") != price:
@@ -1745,6 +1768,11 @@ def close_offset_rows_after_flatten(prices: dict[str, float] | None = None) -> l
             prices = get_all_mids(_testnet())
         except Exception:  # noqa: BLE001
             prices = {}
+    account: str | None = None
+    try:
+        account = _stop_account(_testnet())
+    except Exception:  # noqa: BLE001
+        account = None
     closed: list[str] = []
     by_coin: dict[str, list[dict]] = {}
     for row in open_rows():
@@ -1758,8 +1786,21 @@ def close_offset_rows_after_flatten(prices: dict[str, float] | None = None) -> l
             continue
         _set_carry(coin, 0.0)
         price = _float((prices or {}).get(coin))
-        closed += _close_rows_in_books(rows, price, "kill_switch", "kill_switch_netting_offset",
-                                       {"netting_offset_close": True})
+        offset_extra: dict[str, object] = {
+            "netting": True,
+            "netting_offset_close": True,
+            "netting_close_mode": "kill_switch_netting_offset",
+            "exit_exchange_order_id": None,
+        }
+        if account:
+            offset_extra["netting_account"] = account
+            offset_extra["netting_close_account"] = account
+        if price is not None:
+            offset_extra["netting_offset_reference_price"] = price
+        closed += _close_rows_in_books(
+            rows, price, "kill_switch", "kill_switch_netting_offset",
+            offset_extra, close_incomplete=True,
+        )
         try:
             refresh_disaster_stop(coin)
         except Exception:  # noqa: BLE001

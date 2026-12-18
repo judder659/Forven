@@ -3732,6 +3732,7 @@ def _recover_exit_from_fills(
     closed_pnl = 0.0
     last_ms = 0
     consumed = 0
+    order_ids: list[str] = []
     for f in matched:
         try:
             px = float(f.get("px") or 0)
@@ -3743,6 +3744,11 @@ def _recover_exit_from_fills(
         total_sz += sz
         notional += px * sz
         consumed += 1
+        raw_oid = f.get("oid")
+        if raw_oid is not None and not isinstance(raw_oid, bool):
+            oid_text = str(raw_oid).strip()
+            if oid_text and oid_text not in order_ids:
+                order_ids.append(oid_text)
         try:
             fee_usd += float(f.get("fee") or 0)
         except Exception:
@@ -3783,6 +3789,8 @@ def _recover_exit_from_fills(
         "closed_at": closed_at_iso,
         "fill_count": consumed,
         "recovered_size": total_sz,
+        "order_id": order_ids[0] if len(order_ids) == 1 else None,
+        "order_ids": order_ids,
     }
 
 
@@ -4213,10 +4221,15 @@ def reconcile_exchange_positions(
                     "exit_closed_pnl_exchange": recovered_exit.get("closed_pnl"),
                     "exit_fill_count": recovered_exit.get("fill_count"),
                 }
+                if recovered_exit.get("order_id"):
+                    close_extra["exit_exchange_order_id"] = str(recovered_exit["order_id"])
+                elif recovered_exit.get("order_ids"):
+                    close_extra["exit_exchange_order_ids"] = list(recovered_exit["order_ids"])
                 closed = close_trade_record(
                     str(tid),
                     signal_exit_price=exit_price,
                     exit_price=exit_price,
+                    fill_exit_price=exit_price,
                     close_reason=close_reason,
                     close_price_source="exchange_fill_ledger",
                     closed_at=recovered_exit.get("closed_at"),
@@ -5574,10 +5587,11 @@ def close_all_positions() -> list[dict]:
     from forven.exchange.hyperliquid import close_position, get_positions
 
     from forven.emergency_ledger import BookExposure, position_snapshot
-    from forven.execution_results import parse_close_receipt
+    from forven.execution_results import extract_filled_order_ids, parse_close_receipt
 
     results: list[dict] = []
     closed_trades: dict[str, float] = {}
+    closed_trade_meta: dict[str, dict[str, object]] = {}
 
     def report_gap(reason: str) -> None:
         log.error("Kill-switch verification incomplete: %s", reason)
@@ -5689,6 +5703,7 @@ def close_all_positions() -> list[dict]:
             close_attempts = 0
             remaining_size = size  # M8: shrinks as partial fills land
             fills: list[tuple[float, float]] = []
+            order_ids: list[str] = []
             unpriced = False
             for attempt in range(1, _KILL_SWITCH_CLOSE_MAX_ATTEMPTS + 1):
                 close_attempts = attempt
@@ -5714,6 +5729,9 @@ def close_all_positions() -> list[dict]:
                         receipt = parse_close_receipt(close_response, remaining_size)
                         residual = receipt.residual_size
                         if receipt.filled_size:
+                            for oid in extract_filled_order_ids(close_response):
+                                if oid not in order_ids:
+                                    order_ids.append(oid)
                             if receipt.fill_price is None:
                                 unpriced = True
                             else:
@@ -5759,6 +5777,25 @@ def close_all_positions() -> list[dict]:
                 total = math.fsum(qty for qty, _ in fills)
                 close_px = math.fsum((qty / total) * price for qty, price in fills)
                 closed_trades.update((trade_id, close_px) for trade_id in trade_ids)
+                close_meta: dict[str, object] = {}
+                if len(order_ids) == 1:
+                    close_meta["exit_exchange_order_id"] = order_ids[0]
+                elif len(order_ids) > 1:
+                    close_meta["exit_exchange_order_ids"] = list(order_ids)
+                if close_acct is None and _live_netting_on():
+                    close_meta["netting_close_mode"] = "kill_switch_flatten"
+                    try:
+                        from forven import live_netting as _ln
+
+                        _ln_acct = _ln._stop_account(_ln._testnet())
+                        if _ln_acct:
+                            close_meta["netting_account"] = _ln_acct
+                            close_meta["netting_close_account"] = _ln_acct
+                    except Exception:
+                        pass
+                if close_meta:
+                    for trade_id in trade_ids:
+                        closed_trade_meta[trade_id] = dict(close_meta)
                 result_entry = {
                     "coin": coin,
                     "size": size,
@@ -5781,6 +5818,22 @@ def close_all_positions() -> list[dict]:
             )
             requested_at = get_now().isoformat()
             requested_exit_price = _extract_close_price(close_response)
+            pending_extra: dict[str, object] = {
+                "kill_switch_close_error": close_error,
+                "kill_switch_close_attempts": close_attempts,
+                "kill_switch_close_last_attempt_at": requested_at,
+            }
+            if len(order_ids) == 1:
+                pending_extra["exit_exchange_order_id"] = order_ids[0]
+            elif len(order_ids) > 1:
+                pending_extra["exit_exchange_order_ids"] = list(order_ids)
+            if fills:
+                _partial_total = math.fsum(qty for qty, _ in fills)
+                pending_extra["kill_switch_partial_filled_size"] = _partial_total
+                if not unpriced and _partial_total > 0:
+                    pending_extra["kill_switch_partial_fill_price"] = math.fsum(
+                        (qty / _partial_total) * price for qty, price in fills
+                    )
             pending_trade_ids: list[str] = []
             for trade_id in trade_ids:
                 try:
@@ -5790,11 +5843,7 @@ def close_all_positions() -> list[dict]:
                         close_reason="kill_switch",
                         close_price_source="kill_switch_close",
                         requested_at=requested_at,
-                        extra_signal_data={
-                            "kill_switch_close_error": close_error,
-                            "kill_switch_close_attempts": close_attempts,
-                            "kill_switch_close_last_attempt_at": requested_at,
-                        },
+                        extra_signal_data=pending_extra,
                     )
                 except Exception:
                     log.error("Kill-switch could not persist pending close for %s", trade_id)
@@ -5829,8 +5878,10 @@ def close_all_positions() -> list[dict]:
             trade_id,
             signal_exit_price=exit_price,
             exit_price=exit_price,
+            fill_exit_price=exit_price,
             close_reason="kill_switch",
             close_price_source="kill_switch_close" if exit_price is not None else "missing_price",
+            extra_signal_data=closed_trade_meta.get(trade_id),
         )
         if closed and closed.get("updated"):
             release(trade_id)

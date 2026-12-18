@@ -251,6 +251,7 @@ def close_trade_record(
     *,
     signal_exit_price: float | None = None,
     exit_price: float | None = None,
+    fill_exit_price: float | None = None,
     close_reason: str | None = None,
     close_incomplete: bool | None = None,
     close_price_source: str | None = None,
@@ -322,6 +323,7 @@ def close_trade_record(
 
         provided_signal_exit = _coerce_optional_float(signal_exit_price)
         provided_exit = _coerce_optional_float(exit_price)
+        provided_fill_exit = _coerce_optional_float(fill_exit_price)
         existing_fill_exit = _coerce_optional_float(trade.get("fill_exit_price"))
         existing_exit = _coerce_optional_float(trade.get("exit_price"))
         existing_signal_exit = _coerce_optional_float(trade.get("signal_exit_price"))
@@ -331,6 +333,9 @@ def close_trade_record(
         if existing_fill_exit is not None:
             resolved_exit_price = existing_fill_exit
             resolved_price_source = "fill_exit_price"
+        elif provided_fill_exit is not None:
+            resolved_exit_price = provided_fill_exit
+            resolved_price_source = close_price_source or "fill_exit_price"
         elif provided_exit is not None:
             resolved_exit_price = provided_exit
             resolved_price_source = close_price_source or "provided_exit_price"
@@ -423,6 +428,11 @@ def close_trade_record(
         elif close_price_source:
             signal_data["close_price_source"] = str(close_price_source)
 
+        persisted_fill_exit_price = (
+            round(float(provided_fill_exit), 8)
+            if (not incomplete and existing_fill_exit is None and provided_fill_exit is not None)
+            else None
+        )
         if net_pnl_pct_val is not None:
             # Atomic close WITH the caller-supplied net equity-fraction (kernel path).
             conn.execute(
@@ -431,6 +441,7 @@ def close_trade_record(
                 SET status='CLOSED',
                     closed_at=?,
                     exit_price=?,
+                    fill_exit_price=COALESCE(fill_exit_price, ?),
                     signal_exit_price=?,
                     pnl=?,
                     pnl_pct=?,
@@ -442,6 +453,7 @@ def close_trade_record(
                 (
                     resolved_closed_at,
                     round(float(resolved_exit_price), 8) if resolved_exit_price is not None else None,
+                    persisted_fill_exit_price,
                     round(float(persisted_signal_exit_price), 8) if persisted_signal_exit_price is not None else None,
                     round(float(pnl_usd), 4) if pnl_usd is not None else None,
                     round(float(pnl_pct), 8) if pnl_pct is not None else None,
@@ -458,6 +470,7 @@ def close_trade_record(
                 SET status='CLOSED',
                     closed_at=?,
                     exit_price=?,
+                    fill_exit_price=COALESCE(fill_exit_price, ?),
                     signal_exit_price=?,
                     pnl=?,
                     pnl_pct=?,
@@ -468,6 +481,7 @@ def close_trade_record(
                 (
                     resolved_closed_at,
                     round(float(resolved_exit_price), 8) if resolved_exit_price is not None else None,
+                    persisted_fill_exit_price,
                     round(float(persisted_signal_exit_price), 8) if persisted_signal_exit_price is not None else None,
                     round(float(pnl_usd), 4) if pnl_usd is not None else None,
                     round(float(pnl_pct), 6) if pnl_pct is not None else None,
