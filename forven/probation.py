@@ -2405,6 +2405,9 @@ def _tick_one(sid: str, rec: dict, cfg: dict, k: dict, auto: dict, out: dict) ->
     record = live_record(sid, rec, cfg)
     rec["updated_at"] = _save(sid, expected=rec, last_check={
         "at": _iso(), "live_trades": record["live_trades"],
+        "prior_live_trades": record.get("prior_live_trades", 0),
+        "closed_trades": record.get("closed_trades", 0),
+        "cost_reviews_pending": record.get("cost_reviews_pending", 0),
         "live_return_pct": record["live_return_pct"], "triggers": record["triggers"],
     })
     if record["triggers"]:

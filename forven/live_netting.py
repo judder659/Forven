@@ -1880,28 +1880,65 @@ def _cohort_weights() -> dict[str, float] | None:
         return size_fractions(conn, set(cohort), 100.0)
 
 
+def _merge_intervals(spans: list[tuple[datetime, datetime]]) -> list[tuple[datetime, datetime]]:
+    if not spans:
+        return []
+    ordered = sorted(spans)
+    merged = [ordered[0]]
+    for start, end in ordered[1:]:
+        prev_start, prev_end = merged[-1]
+        if start <= prev_end:
+            if end > prev_end:
+                merged[-1] = (prev_start, end)
+        else:
+            merged.append((start, end))
+    return merged
+
+
 def _history_intervals(weights: dict[str, float]) -> list[tuple]:
+    """Full-size (1.0) non-overlapping exposure intervals for the live cohort.
+
+    Slots are budgeted at full size (1.0) so probation's 25%/50% multiplier
+    actually reduces dollar risk instead of shrinking the slot denominator and
+    cancelling itself out. Failed trades and historical paper trades outside a
+    strategy's home market are excluded, and overlapping intervals for the same
+    strategy are merged so one strategy never counts as multiple slots.
+    """
     if not weights:
         return []
+    from forven.multi_coin import coin_key
+
     now = _now()
     since = (now - timedelta(days=HISTORY_DAYS)).isoformat()
     with get_db() as conn:
         rows = conn.execute(
-            "SELECT COALESCE(strategy_id, strategy) AS sid, opened_at, closed_at, status "
-            "FROM trades WHERE opened_at >= ?",
+            """SELECT COALESCE(t.strategy_id, t.strategy) AS sid, t.opened_at, t.closed_at,
+                      t.status, t.execution_type, COALESCE(t.asset, t.symbol) AS trade_asset,
+                      s.symbol AS home_symbol
+               FROM trades t LEFT JOIN strategies s ON s.id = COALESCE(t.strategy_id, t.strategy)
+               WHERE t.opened_at >= ?
+                 AND UPPER(COALESCE(t.status, '')) IN ('OPEN', 'CLOSED')""",
             (since,),
         ).fetchall()
-    out = []
+    per_strategy: dict[str, list[tuple[datetime, datetime]]] = {}
     for row in rows:
         sid = str(row["sid"] or "")
         if sid not in weights:
             continue
+        kind = str(row["execution_type"] or "").lower()
+        if kind in {"paper", "paper_challenger"}:
+            home, actual = coin_key(row["home_symbol"]), coin_key(row["trade_asset"])
+            if home and actual and actual != home:
+                continue
         start = _parse_ts(row["opened_at"])
         end = _parse_ts(row["closed_at"]) if str(row["status"] or "").upper() != "OPEN" else now
         if start is None or end is None or end <= start:
             continue
-        out.append((start, end, weights[sid]))
-    return out
+        per_strategy.setdefault(sid, []).append((start, end))
+    return [(start, end, 1.0) for spans in per_strategy.values() for start, end in _merge_intervals(spans)]
+
+
+_SLOT_HISTORY_BASIS = "full_size_home_market"
 
 
 def slot_state(equity: float | None, *, refresh: bool = False, store_cache: bool = True) -> dict | None:
@@ -1924,6 +1961,7 @@ def slot_state(equity: float | None, *, refresh: bool = False, store_cache: bool
     cached = kv_get(SLOTS_KV_KEY, None)
     fresh = (
         isinstance(cached, dict) and not refresh
+        and cached.get("history_basis") == _SLOT_HISTORY_BASIS
         and cached.get("signature") == [list(item) for item in signature]
         and cached.get("coverage_pct") == cfg["live_netting_slot_coverage_pct"]
         and time.time() - float(cached.get("computed_ts") or 0.0) < SLOT_REFRESH_SECONDS
@@ -1941,6 +1979,7 @@ def slot_state(equity: float | None, *, refresh: bool = False, store_cache: bool
             leverage=1.0, smallest_size_pct=smallest * 100.0,
         )
         plan.update(
+            history_basis=_SLOT_HISTORY_BASIS,
             signature=[list(item) for item in signature], coverage_pct=cfg["live_netting_slot_coverage_pct"],
             computed_ts=time.time(), computed_at=_iso(), equity_usd=round(eq, 2),
             cohort_size=len(weights), smallest_size_pct=round(smallest * 100.0, 2),

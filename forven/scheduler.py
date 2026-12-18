@@ -2886,6 +2886,34 @@ def _record_scheduler_tick_failure(error: Exception) -> int:
         return 1
 
 
+def _scheduler_sleep_seconds(max_seconds: float) -> float:
+    """Sleep up to ``max_seconds``, waking on time for the next bar-aligned scanner job
+    instead of adding up to ``max_seconds`` of poll jitter after a bar close."""
+    cap = max(1.0, float(max_seconds))
+    try:
+        placeholders = ",".join("?" for _ in _BAR_ALIGNED_JOB_IDS)
+        with get_db() as conn:
+            row = conn.execute(
+                f"SELECT MIN(next_run_at) AS soonest FROM scheduler_jobs "
+                f"WHERE enabled = 1 AND running_since IS NULL AND next_run_at IS NOT NULL "
+                f"AND id IN ({placeholders})",
+                tuple(sorted(_BAR_ALIGNED_JOB_IDS)),
+            ).fetchone()
+        raw = row["soonest"] if row else None
+        if not raw:
+            return cap
+        target = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if target.tzinfo is None:
+            target = target.replace(tzinfo=timezone.utc)
+        delta = (target - datetime.now(timezone.utc)).total_seconds()
+        if delta <= 0:
+            # Already due (e.g., skipped for backoff); avoid spinning in a tight loop.
+            return cap
+        return min(cap, max(1.0, delta + 0.1))
+    except Exception:
+        return cap
+
+
 async def run_scheduler_loop(interval_seconds: int = 30):
     """Main scheduler loop — checks jobs every interval."""
     await asyncio.to_thread(init_runtime_db, worker=True)
@@ -3007,7 +3035,7 @@ async def run_scheduler_loop(interval_seconds: int = 30):
                 except Exception as _notify_exc:
                     log.error("Failed to emit scheduler degraded alert: %s", _notify_exc)
 
-        await asyncio.sleep(interval_seconds)
+        await asyncio.sleep(await asyncio.to_thread(_scheduler_sleep_seconds, float(interval_seconds)))
 
 
 def seed_forven_jobs():

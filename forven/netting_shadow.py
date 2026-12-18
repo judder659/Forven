@@ -201,45 +201,46 @@ def slot_history_review(plan: dict) -> dict | None:
 def _review_intervals(
     profile: str, end: datetime, members: tuple[tuple[str, float], ...], coverage: float, expected: int,
 ) -> dict | None:
+    from forven.live_netting import _merge_intervals
     from forven.multi_coin import coin_key
 
     weights = dict(members)
     with get_db() as conn:
-        # Same legacy id fallback as live_netting._history_intervals. Seek the
-        # small cohort on the strategy indexes, without fetching trades' payloads.
+        # Same filter and legacy id fallback as live_netting._history_intervals.
+        # Seek the small cohort on the strategy indexes, without fetching payloads.
         rows = conn.execute(
             """SELECT COALESCE(t.strategy_id,t.strategy) AS sid, t.opened_at, t.closed_at,
-                      t.status, t.execution_type, t.asset, s.symbol
+                      t.status, t.execution_type, COALESCE(t.asset,t.symbol) AS trade_asset, s.symbol
                FROM trades t LEFT JOIN strategies s ON s.id=COALESCE(t.strategy_id,t.strategy)
-               WHERE t.opened_at >= :start AND
-                 (t.strategy_id IN (SELECT value FROM json_each(:members)) OR
+               WHERE t.opened_at >= :start
+                 AND UPPER(COALESCE(t.status, '')) IN ('OPEN', 'CLOSED')
+                 AND (t.strategy_id IN (SELECT value FROM json_each(:members)) OR
                  (t.strategy_id IS NULL AND t.strategy IN (SELECT value FROM json_each(:members))))""",
             {"start": (end - timedelta(days=HISTORY_DAYS)).isoformat(), "members": json.dumps(list(weights))},
         ).fetchall()
-    history, comparison = [], []
+    per_strategy: dict[str, list[tuple[datetime, datetime]]] = {}
     live_count = 0
     for row in rows:
+        kind = str(row["execution_type"] or "").lower()
+        if kind in {"paper", "paper_challenger"}:
+            home, actual = coin_key(row["symbol"]), coin_key(row["trade_asset"])
+            if home and actual and actual != home:
+                continue
         start = _parse_ts(row["opened_at"])
         close = end if str(row["status"]).upper() == "OPEN" else _parse_ts(row["closed_at"])
         if start is None or close is None or min(close, end) <= start:
             continue
-        interval = (start, min(close, end), weights[row["sid"]])
-        history.append(interval)
-        kind = str(row["execution_type"] or "").lower()
         if kind == "live":
             live_count += 1
-        if kind in {"paper", "paper_challenger"}:
-            home, actual = coin_key(row["symbol"]), coin_key(row["asset"])
-            if home and actual and actual != home:
-                continue
-        comparison.append(interval)
+        per_strategy.setdefault(str(row["sid"]), []).append((start, min(close, end)))
+    history = [(start, close, 1.0) for spans in per_strategy.values() for start, close in _merge_intervals(spans)]
     if not history or _slots_wanted(history, coverage) != expected:
         # The underlying ledger changed or the cached inputs cannot be
         # reproduced. A new plan will have its own review.
         return None
     return {
-        "intervals": len(history), "live_intervals": live_count, "other_market_paper": len(history) - len(comparison),
-        "without_other_markets": _slots_wanted(comparison, coverage) if comparison else None,
+        "intervals": len(history), "live_intervals": live_count, "other_market_paper": 0,
+        "without_other_markets": _slots_wanted(history, coverage),
     }
 
 
