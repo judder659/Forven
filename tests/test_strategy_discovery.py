@@ -218,6 +218,69 @@ def test_planner_uses_earliest_common_cutoff_and_skips_mismatched_market(
                and pd.Timestamp(kw["start_date"]) == START - d.WARMUP * d.BAR for kw in observed)
 
 
+def test_panel_uses_one_set_of_stage_durations_and_keeps_the_same_cutoff(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven.gauntlet.preview import generation_calendar
+    from tests.test_gauntlet_research_calendar import CREATED, SEAL, SETTINGS
+
+    calls: list[bool] = []
+
+    def settings() -> dict[str, int]:
+        calls.append(True)
+        return {"backtest_duration_days": 730, "quick_screen_duration_days": 365}
+
+    monkeypatch.setattr("forven.api_core.get_settings", settings)
+    monkeypatch.setattr("forven.gauntlet.settings.build_settings_snapshot", lambda: SETTINGS)
+    monkeypatch.setattr("forven.research_contract.get_effective_research_settings", lambda: {
+        "research_holdout": {"enabled": True, "roll": "manual", "cutoff": SEAL},
+    })
+    monkeypatch.setattr("forven.data.coverage_entry", lambda path: {"from": "2018-01-01"})
+    expected = generation_calendar(MARKETS[0], "4h", created_at=CREATED).validation_not_before
+    calls.clear()
+    ends: list[pd.Timestamp] = []
+
+    def candles(symbol: str, *, end_date: str, **kwargs: object) -> pd.DataFrame:
+        ends.append(pd.Timestamp(end_date) + d.BAR)
+        return pd.DataFrame()
+
+    monkeypatch.setattr("forven.strategies.backtest.load_backtest_candles", candles)
+    creation._research_panel(list(MARKETS), CREATED)
+    assert calls == [True]
+    assert ends == [expected] * len(MARKETS)
+
+
+@pytest.mark.parametrize("interruption", ["pause", "capacity", "budget", "cap"])
+def test_planning_rechecks_autonomy_and_available_slots(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch, interruption: str,
+) -> None:
+    from forven.system_pause import set_system_mode
+
+    set_system_mode("auto")
+    monkeypatch.setattr(creation, "creation_settings", lambda: {"daily_budget": 4, "max_in_flight": 2})
+    monkeypatch.setattr(creation_markets, "liquid_universe", lambda: list(MARKETS))
+    cap_error = None
+    monkeypatch.setattr("forven.strategies.candidate_checks.registration_cap_error", lambda: cap_error)
+
+    def plan(*args: object) -> dict:
+        nonlocal cap_error
+        if interruption == "pause":
+            set_system_mode("semi_auto")
+        elif interruption == "cap":
+            cap_error = "daily cap"
+        else:
+            monkeypatch.setattr(creation, "creation_task_counts", lambda: {
+                "created_today": int(interruption == "budget"), "in_flight": int(interruption == "capacity"),
+            })
+        return {}
+
+    monkeypatch.setattr(creation, "_plan_questions", plan)
+    result = creation.run_creation_cycle()
+    assert result["status"] == "skipped" and "during planning" in result["reason"]
+    with get_db() as conn:
+        assert not conn.execute("SELECT id FROM agent_tasks WHERE type=?", (creation.CREATION_TASK_TYPE,)).fetchall()
+
+
 def test_real_creation_records_assignments_and_preserves_outside_claims(
     forven_db: object, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

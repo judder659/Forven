@@ -98,6 +98,7 @@ def build_settings_snapshot() -> dict[str, Any]:
 def selection_inputs(
     symbol: str, timeframe: str, *, created_at: str, settings: dict | None,
     screen_days: int | None, include_sweep: bool,
+    stage_days: dict[str, int] | None = None,
 ) -> tuple[dict[str, Any], dict[str, object]]:
     """Snapshot the planner inputs and first candle dates without reading returns."""
     from forven.api_core import stage_backtest_duration_days
@@ -119,9 +120,13 @@ def selection_inputs(
     first_bars = {
         tf: (coverage_entry(parquet_path(market, tf)) or {}).get("from") for tf in intervals
     }
+
+    def duration(stage: str) -> int:
+        return stage_days[stage] if stage_days is not None else stage_backtest_duration_days(stage)
+
     return {
         "created_at": created_at, "cutoff": cutoff, "settings": snapshot,
-        "screen_days": screen_days or stage_backtest_duration_days("quick_screen"),
-        "optimization_days": stage_backtest_duration_days("optimization"),
-        "sweep_days": stage_backtest_duration_days("timeframe_sweep"),
+        "screen_days": screen_days or duration("quick_screen"),
+        "optimization_days": duration("optimization"),
+        "sweep_days": duration("timeframe_sweep"),
     }, first_bars
