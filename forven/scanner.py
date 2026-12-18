@@ -9746,6 +9746,34 @@ _SCAN_DEADLINE: "contextvars.ContextVar[float | None]" = contextvars.ContextVar(
 # pass, so a fleet too large for one pass is worked through in turn.
 _DEFERRED_PAPER_IDS: set[str] = set()
 _DEFERRED_PAPER_LOCK = threading.Lock()
+# Flat higher-timeframe paper strategies already evaluated in the current bar
+# bucket: strategy_id -> (timeframe, bar_bucket) where bar_bucket = int(now_ts // interval_s).
+# Empty on process start so the first scan after restart always evaluates.
+_MIDBAR_SKIP_MIN_INTERVAL_SECONDS = 3600
+_PAPER_FLAT_BAR_BUCKET: dict[str, tuple[str, int]] = {}
+_PAPER_FLAT_BAR_BUCKET_LOCK = threading.Lock()
+
+
+def _clear_paper_flat_bar_bucket() -> None:
+    """Clear the mid-bar flat-paper skip tracker (primarily for tests)."""
+    with _PAPER_FLAT_BAR_BUCKET_LOCK:
+        _PAPER_FLAT_BAR_BUCKET.clear()
+
+
+def _strategy_bar_interval(strat: dict) -> tuple[str, int]:
+    """Return ``(timeframe, interval_seconds)`` for a deployed strategy dict.
+
+    Returns ``(tf, 0)`` when the timeframe is absent or not in ``INTERVAL_TO_MS``
+    so unrecognized strategies are never skipped mid-bar.
+    """
+    params = strat.get("params") if isinstance(strat.get("params"), dict) else {}
+    tf = str(strat.get("timeframe") or params.get("timeframe") or "").strip().lower()
+    if not tf:
+        return ("", 0)
+    interval_ms = INTERVAL_TO_MS.get(tf, 0)
+    if interval_ms <= 0:
+        return (tf, 0)
+    return (tf, int(interval_ms // 1000))
 
 
 def _deferred_first(items: list[dict]) -> list[dict]:
@@ -10427,14 +10455,58 @@ def _run_scan_impl(*, execute_positions: bool = True, time_budget_seconds: float
     rest_strategies = active_strategies
     if handled_ids:
         rest_strategies = {k: v for k, v in active_strategies.items() if k not in handled_ids}
-    rest_signals, rest_rows = _evaluate_signal_matrix(
-        rest_strategies,
-        registry_active,
-        live_prices_for_scan,
-        asset_regimes,
-        relaxed_trade_filters=relaxed_trade_filters,
-        use_live_price_for_signal_price=use_live_price_for_signal_price,
+
+    # Skip flat higher-timeframe kernel-paper strategies that already ran cleanly
+    # inside the current bar bucket. Live/probation strategies, open-position exits,
+    # deferred strategies, sub-hourly timeframes, and the first scan after restart
+    # (when _PAPER_FLAT_BAR_BUCKET is empty) are never skipped.
+    midbar_skipped_ids: set[str] = set()
+    midbar_candidates: dict[str, tuple[str, int]] = {}
+    midbar_skip_enabled = (
+        execution_allowed
+        and not paper_test_high_activity
+        and _scanner_bool_setting("scanner_skip_flat_paper_midbar", True)
     )
+    if midbar_skip_enabled and rest_strategies:
+        scan_now_ts = get_now().timestamp()
+        with _DEFERRED_PAPER_LOCK:
+            deferred_ids = set(_DEFERRED_PAPER_IDS)
+        with _PAPER_FLAT_BAR_BUCKET_LOCK:
+            for stale_sid in list(_PAPER_FLAT_BAR_BUCKET):
+                if stale_sid not in active_strategies:
+                    del _PAPER_FLAT_BAR_BUCKET[stale_sid]
+            bucket_snapshot = dict(_PAPER_FLAT_BAR_BUCKET)
+        filtered_rest: dict[str, dict] = {}
+        for sid, strat in rest_strategies.items():
+            if _is_kernel_paper_strategy(strat):
+                tf, interval_s = _strategy_bar_interval(strat)
+                if interval_s >= _MIDBAR_SKIP_MIN_INTERVAL_SECONDS:
+                    current_bucket = int(scan_now_ts // interval_s)
+                    if sid not in deferred_ids and bucket_snapshot.get(sid) == (tf, current_bucket):
+                        midbar_skipped_ids.add(sid)
+                        continue
+                    midbar_candidates[sid] = (tf, current_bucket)
+            filtered_rest[sid] = strat
+        rest_strategies = filtered_rest
+        if midbar_skipped_ids:
+            exec_timings["midbar_skipped"] = len(midbar_skipped_ids)
+    else:
+        with _PAPER_FLAT_BAR_BUCKET_LOCK:
+            for stale_sid in list(_PAPER_FLAT_BAR_BUCKET):
+                if stale_sid not in active_strategies:
+                    del _PAPER_FLAT_BAR_BUCKET[stale_sid]
+
+    if rest_strategies:
+        rest_signals, rest_rows = _evaluate_signal_matrix(
+            rest_strategies,
+            registry_active,
+            live_prices_for_scan,
+            asset_regimes,
+            relaxed_trade_filters=relaxed_trade_filters,
+            use_live_price_for_signal_price=use_live_price_for_signal_price,
+        )
+    else:
+        rest_signals, rest_rows = {}, []
     _step("signals")
     all_signals = {**live_signals, **priority_signals, **rest_signals}
     signal_rows = live_rows + priority_rows + rest_rows
@@ -10456,6 +10528,11 @@ def _run_scan_impl(*, execute_positions: bool = True, time_budget_seconds: float
         loader_diagnostics,
         execution_allowed=execution_allowed,
     )
+    for sid in midbar_skipped_ids:
+        entry = scan_diagnostics.get(sid)
+        if isinstance(entry, dict):
+            entry["execution_decision"] = "skipped"
+            entry["blocked_reason"] = "midbar_skipped_same_bar"
 
     _step("diagnostics")
     all_actions: list[str] = list(live_actions) + list(priority_actions)
@@ -10466,6 +10543,14 @@ def _run_scan_impl(*, execute_positions: bool = True, time_budget_seconds: float
             all_actions.extend(_apply_execution_actions(rest_rows, execution_diagnostics))
         finally:
             _SCAN_DEADLINE.set(None)
+        if midbar_candidates:
+            evaluated_rest_ids = {str(r.get("strategy_id") or "") for r in rest_rows}
+            with _DEFERRED_PAPER_LOCK:
+                deferred_now = set(_DEFERRED_PAPER_IDS)
+            with _PAPER_FLAT_BAR_BUCKET_LOCK:
+                for sid, bucket in midbar_candidates.items():
+                    if sid in evaluated_rest_ids and sid not in deferred_now:
+                        _PAPER_FLAT_BAR_BUCKET[sid] = bucket
         _step("execution")
         scan_diagnostics.update(execution_diagnostics)
     elif requested_execution:
@@ -10600,6 +10685,8 @@ def _log_scan_timings(scan_mode: str, total: float, steps: dict[str, float], exe
         slowest = sorted(exec_timings.get("items", []), key=lambda pair: pair[1], reverse=True)[:5]
         if slowest:
             parts.append("slowest=" + ",".join(f"{sid}:{sec:.1f}s" for sid, sec in slowest))
+    if exec_timings.get("midbar_skipped"):
+        parts.append(f"midbar_skipped={int(exec_timings['midbar_skipped'])}")
     log.info("Scan timings (%s) total=%.1fs | %s", scan_mode, total, " ".join(parts))
 
 
