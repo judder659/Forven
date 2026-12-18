@@ -121,10 +121,10 @@ def _stub_gauntlet(monkeypatch, wfa_payload: dict) -> None:
     )
 
 
-_FAILING_WFA = {"status": "pass", "passed": True, "folds": 4, "pass_rate": 0.0}
+_FAILING_WFA = {"raw_verdict": "PASS", "status": "fail", "passed": False, "folds": 4, "pass_rate": 0.0}
 
 
-def test_research_door_records_a_failed_walk_forward(forven_db, monkeypatch):
+def test_research_door_records_a_low_rate_when_the_original_passes(forven_db, monkeypatch):
     _stub_gauntlet(monkeypatch, _FAILING_WFA)
     cfg = _config(gauntlet={"required_tests": []})
     with get_db() as conn:
@@ -270,6 +270,18 @@ def _insert_paper_strategy(conn, sid, *, symbol="ETH/USDT", name=None, days=10):
             (datetime.now(timezone.utc) - timedelta(days=days + 5)).isoformat(),
         ),
     )
+
+
+def test_readmission_report_excludes_a_measured_failure_on_both_walk_forward_grades(forven_db: object) -> None:
+    with get_db() as conn:
+        for sid, code in (("BOTH", "wfa_both_reject"), ("LEGACY", "wfa_reject")):
+            _insert_paper_strategy(conn, sid)
+            conn.execute("UPDATE strategies SET stage='archived' WHERE id=?", (sid,))
+            conn.execute(
+                "INSERT INTO gate_rejections(strategy_id,gate,reason_code,reason_text) VALUES (?,'gauntlet',?,?)",
+                (sid, code, "Walk-forward consistency below threshold"),
+            )
+        assert [r["strategy_id"] for r in paper_pool.readmit_candidates(conn)] == ["LEGACY"]
 
 
 def test_a_free_slot_admits_and_a_full_pool_queues(forven_db):

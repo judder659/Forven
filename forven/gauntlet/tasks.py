@@ -2878,10 +2878,8 @@ def _robustness_outcome(
             log.warning("Could not evaluate walk-forward evidence for %s", result_id, exc_info=True)
             legitimacy = {"ok": False, "reason": "Walk-forward measurements are unavailable. Retry validation."}
     is_required = _step_is_required(step_key, required_tests)
-    # 2026-10 gate plan (forven.paper_door): under the research door a measured
-    # FAIL of a recorded test is recorded
-    # for the paper->live gate instead of ending the workflow. The test must
-    # still have run and produced a legitimate, persisted result.
+    # A measured failure can be advisory. A failure of both walk-forward
+    # grades always stops the workflow, including older optional-test plans.
     recorded_at_door = _step_recorded_at_paper_door(step_key)
     not_applicable = step_key == "parameter_jitter" and response.get("not_applicable") is True
     response_issue = None
@@ -2937,10 +2935,16 @@ def _robustness_outcome(
     if verdict == "FAIL":
         # A live-tier failure can still meet the paper consistency threshold.
         # Use the exact projection the paper gate reads from the persisted row.
-        if wfa_review and wfa_review["passed"]:
+        if wfa_review is not None:
             rate = wfa_review["pass_rate"]
             evaluated = wfa_review["folds"]
             floor = policy.wfa_pass_rate_floor(thresholds, floors)
+            if issue := policy.paper_walk_forward_rejection(verdict, rate, floor):
+                return {
+                    "status": "failed_gate", "reason_code": issue.reason_code, "message": str(issue),
+                    "result_id": result_id, "verdict": verdict, "fold_pass_rate": rate,
+                    "n_folds": len(response.get("splits") or []), "payload": response,
+                }
             return {
                 "status": "passed", "result_id": result_id,
                 "message": (

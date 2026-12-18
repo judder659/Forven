@@ -2539,24 +2539,9 @@ def _validation_row_to_verdict_payload(
             # the de-noising never makes pass_rate worse than the old behavior.
             fold_count = len(splits)
             pass_rate = float(stats["raw_passed"] / fold_count) if fold_count > 0 else 0.0
-        # For walk_forward, 'passed' and 'status' MUST reflect actual fold pass rate,
-        # not just the raw verdict string (which may fail for non-fold reasons like
-        # negative avg IS Sharpe or IS->OOS degradation). If enough OOS folds are
-        # positive, the WFA counts as passed for paper promotion.
-        #
-        # Rationale: the WFA verdict in robustness.py uses strict absolute thresholds
-        # (avg_is > 0, degradation <= 0.35, avg_oos >= 0) designed for live money.
-        # At the paper stage we only care about OOS consistency across folds — the IS
-        # period that trained each fold is not "unseen" data, so IS Sharpe being
-        # negative in some folds is expected and not a rejection signal by itself.
-        # The paper->live gate (_strict_robustness_reject) enforces full strictness.
-        #
-        # Prior code had `False if status == "fail"` which short-circuited on ANY
-        # WFA verdict failure (including non-fold reasons), contradicting the stated
-        # intent. The ONLY paper-gate hard check on WFA is the fold consistency score.
+        # Keep the original grade and the consistency vote separate. Research
+        # paper can accept either one. Probation requires both.
         _fold_min = wfa_pass_rate_floor(thresholds, pipeline.get("safety_floors") or {})
-        # Use fold pass rate as the sole paper-gate criterion, regardless of the
-        # overall WFA verdict (which may fail for non-fold reasons like negative IS).
         if insufficient:
             # Not graded at all: passed=False keeps scoring conservative, and the
             # explicit marker routes the gate to an actionable "window too short"
@@ -2684,6 +2669,8 @@ def measured_validation_payload(
     validity = validate_robustness_payload(key, evidence)
     if not validity["ok"]:
         payload.update(status="invalid", passed=False, error=validity["reason"])
+    elif key == "walk_forward" and payload.get("raw_verdict") not in ("PASS", "FAIL") and not payload.get("error"):
+        payload.update(status="invalid", passed=False, error="The original walk-forward grade is missing. Re-run validation.")
     return payload
 
 
@@ -3135,6 +3122,8 @@ def evaluate_promotion(
 def _extract_reason_code(reason_text: str) -> str:
     """Extract a machine-readable reason code from gate rejection text."""
     text = reason_text.lower()
+    if text.removeprefix("gate failure: ").startswith("the original walk-forward test failed and "):
+        return "wfa_both_reject"
     if text.removeprefix("gate failure: ").startswith("multi-tf sweep incomplete:"):
         return "missing_evidence"
     # Research holdout (research_holdout.gate_message). Matched first because its
@@ -4579,13 +4568,24 @@ def wfa_pass_rate_floor(thresholds: dict, floors: dict) -> float:
     )
 
 
+def paper_walk_forward_rejection(raw_verdict: str, pass_rate: float, minimum: float) -> GateRejection | None:
+    """Apply only to a completed test with enough usable periods."""
+    if raw_verdict == "FAIL" and pass_rate < minimum:
+        return GateRejection(
+            f"The original walk-forward test failed and {pass_rate:.1%} of usable periods had positive "
+            f"out-of-sample Sharpe, below the {minimum:.1%} required for paper.",
+            reason_code="wfa_both_reject", validation_steps=("walk_forward",),
+        )
+    return None
+
+
 def _wfa_consistency_reason(
-    wfa_payload: dict, wfa_thresholds: dict, rob_thresholds: dict, floors: dict
+    wfa_payload: dict, wfa_thresholds: dict, rob_thresholds: dict, floors: dict, *, paper: bool = False,
 ) -> str | None:
     """The walk-forward OOS consistency check: enough judgeable folds, enough positive.
 
-    Shared by the paper door (where the research door records it) and the
-    paper->live gate (where it is always enforced, 2026-10 gate plan).
+    Research paper requires the rate when the original test failed.
+    Strict paper and probation always require the rate.
     """
     if wfa_payload.get("status") == "invalid":
         return GateRejection(
@@ -4633,9 +4633,11 @@ def _wfa_consistency_reason(
             reason_code="wfa_window_insufficient", validation_steps=("walk_forward",),
         )
     min_pass_rate = wfa_pass_rate_floor(rob_thresholds, floors)
-    record_comparison("wfa_pass_rate", "Walk-forward pass rate",
-                      wfa_pass_rate if "pass_rate" in wfa_payload else None, "gte", min_pass_rate, "ratio",
-                      criterion="walk_forward")
+    original = wfa_payload.get("raw_verdict", "")
+    record_comparison("wfa_pass_rate", "Walk-forward pass rate", wfa_pass_rate, "gte", min_pass_rate, "ratio",
+                      criterion="" if paper and original == "FAIL" else "walk_forward")
+    if paper and (issue := paper_walk_forward_rejection(original, wfa_pass_rate, min_pass_rate)):
+        return issue
     if wfa_pass_rate < min_pass_rate:
         return f"S00552 REJECT: Walk-forward pass rate {wfa_pass_rate:.0%} below {min_pass_rate:.0%} minimum"
     return None
@@ -4808,6 +4810,27 @@ def paper_admission_reason(
             record=record,
             keep_place=keep_place,
         )
+
+
+def paper_walk_forward_version(conn: sqlite3.Connection, strategy_id: str) -> tuple:
+    """Catch a new run, in-place edit, removal or rule change while the gate runs."""
+    with kv_read_scope(connection=conn):
+        config = _normalize_pipeline_config(kv_get("forven:pipeline_thresholds"))
+    floors = _paper_gate_floors(config)
+    thresholds = config["robustness_thresholds"]
+    # Compare the visible inputs, including pending reruns. Never open a
+    # second connection or score a backtest inside the promotion writer.
+    rows = conn.execute(
+        f"""SELECT br.result_id, br.metrics_json, br.config_json, br.symbol, br.timeframe, br.created_at
+            FROM backtest_results br WHERE br.strategy_id=? AND LOWER(TRIM(br.result_type))='walk_forward'
+            AND {VISIBLE_EVIDENCE_SQL} ORDER BY br.rowid""",
+        (strategy_id,),
+    )
+    return (
+        minimum_fold_trades(thresholds), _wfa_thresholds(config["gauntlet"], floors)["min_folds"],
+        wfa_pass_rate_floor(thresholds, floors), paper_door.enforced_at_paper(config, "walk_forward"),
+        tuple(rows),
+    )
 
 
 def prepare_paper_rank(conn: sqlite3.Connection, strategy_id: str) -> float | None:
@@ -5190,6 +5213,37 @@ def required_paper_tests(raw_thresholds: dict | None) -> set[str]:
     return _required_battery(_normalize_pipeline_config(raw_thresholds)["gauntlet"])
 
 
+def valid_paper_replay_tests(raw_thresholds: dict | None, required: set[str], tests: dict) -> bool:
+    """Check the replay against the admission policy on the host, outside the writer."""
+    if required != required_paper_tests(raw_thresholds):
+        return False
+    if "walk_forward" not in tests:
+        return "walk_forward" not in required
+    grade = tests["walk_forward"]
+    return isinstance(grade, dict) and valid_paper_walk_forward_receipt(grade, raw_thresholds)
+
+
+def valid_paper_walk_forward_receipt(test: dict, raw_thresholds: dict | None) -> bool:
+    """Verify a new replay against its frozen settings before renewing paper entries."""
+    original = test.get("raw_verdict")
+    folds, rate = test.get("folds"), test.get("pass_rate")
+    if (original not in ("PASS", "FAIL") or type(folds) is not int
+            or type(rate) not in (float, int) or not 0 <= rate <= 1):
+        return False
+    config = _normalize_pipeline_config(raw_thresholds)
+    floors = _paper_gate_floors(config)
+    if folds < _wfa_thresholds(config["gauntlet"], floors)["min_folds"]:
+        return False
+    minimum = wfa_pass_rate_floor(config["robustness_thresholds"], floors)
+    if paper_walk_forward_rejection(original, rate, minimum):
+        return False
+    if rate < minimum and paper_door.enforced_at_paper(config, "walk_forward"):
+        return False
+    # A raw pass stays a pass in the workflow. Only a raw failure can
+    # have been accepted on the strength of its measured periods.
+    return test.get("verdict") == "PASS" and test.get("rescued_by_fold_pass_rate") is (original == "FAIL")
+
+
 def _battery_evidence_reason(verdict_payloads: dict, required_tests: set[str]) -> GateRejection | None:
     available_tests = set(verdict_payloads)
     if not available_tests:
@@ -5489,7 +5543,7 @@ def _evaluate_gauntlet_gate(strategy_id: str, config: dict, *, dry_run: bool = F
     wfa_thresholds = _wfa_thresholds(gate, floors)
     wfa_payload = verdict_payloads.get("walk_forward")
     if wfa_payload:
-        wfa_reason = _wfa_consistency_reason(wfa_payload, wfa_thresholds, rob_thresholds, floors)
+        wfa_reason = _wfa_consistency_reason(wfa_payload, wfa_thresholds, rob_thresholds, floors, paper=True)
         if wfa_reason:
             if isinstance(wfa_reason, GateRejection) or paper_door.enforced_at_paper(config, "walk_forward"):
                 return False, wfa_reason

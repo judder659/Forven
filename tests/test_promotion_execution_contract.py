@@ -417,6 +417,42 @@ def test_fixed_sizing_reserves_margin_only_in_the_executing_book(forven_db: obje
     assert scanner._kernel_entry_fraction("S1", strat, {}, 10000, 1, execution_type="live") == 0.2
 
 
+@pytest.mark.parametrize("change", ["result", "threshold"])
+def test_paper_admission_rechecks_walk_forward_under_the_writer_lock(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    from forven import brain, db, policy
+    from forven.strategies import registry
+    from tests.test_forge_lifecycle_hardening import _allow_backtest_precondition, _insert_strategy
+
+    sid = "paper-walk-forward-race"
+    _insert_strategy(sid, stage="gauntlet")
+    _allow_backtest_precondition(monkeypatch)
+    monkeypatch.setattr(registry, "runtime_unloadable_reason", lambda *a: None)
+    monkeypatch.setattr(db, "find_duplicate_trading_strategy", lambda *a, **k: None)
+    monkeypatch.setattr(brain, "_requires_operator_promotion_approval", lambda *a: False)
+    policy.save_pipeline_config({"robustness_thresholds": {"wfa_fold_pass_rate_min": .6}})
+    with get_db() as conn:
+        conn.execute(
+            "INSERT INTO backtest_results(strategy_id, result_id, result_type, metrics_json) VALUES (?,?,?,?)",
+            (sid, "walk", "walk_forward", json.dumps({"verdict": "PASS"})),
+        )
+
+    def edit_after_evaluation(*args: Any, **kwargs: Any) -> tuple[bool, str]:
+        if change == "threshold":
+            policy.save_pipeline_config({"robustness_thresholds": {"wfa_fold_pass_rate_min": .8}})
+        else:
+            with get_db() as conn:
+                conn.execute("UPDATE backtest_results SET metrics_json=? WHERE result_id='walk'",
+                             (json.dumps({"verdict": "FAIL"}),))
+        return True, "previous walk-forward evidence passed"
+
+    monkeypatch.setattr(brain, "evaluate_promotion", edit_after_evaluation)
+    result = brain.transition_stage(sid, "paper", actor="system")
+    assert result["to"] == "gauntlet" and result["reason_code"] == "stale_validation"
+    assert "walk-forward" in result["blocked_reason"]
+
+
 @pytest.mark.parametrize("field,value", [("timeframe", "4h"), ("symbol", "SOL/USDT"), ("runtime_type", "ema_cross")])
 def test_execution_edit_during_promotion_cannot_commit_old_gate_result(
     forven_db: object, monkeypatch: pytest.MonkeyPatch, field: str, value: str,

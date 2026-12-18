@@ -459,6 +459,8 @@ def _confirmation(
 
 def _test_hold(kind: str, outcome: dict) -> str:
     """A sparse sample cannot be repaired by downloading the same bars again."""
+    if kind == "walk_forward" and outcome.get("reason_code") == "wfa_both_reject":
+        return "wfa_both_reject"
     if outcome.get("reason_code") in {"invalid_strategy_code", "runtime_unloadable"}:
         return "implementation"
     if outcome.get("reason_code") == "insufficient_evidence":
@@ -587,7 +589,8 @@ def _gate_hold(reason: object, comparisons: list[dict]) -> str:
         return "cost_stress"
     if code in {"insufficient_trades", "zero_trade"}:
         return "sample_insufficient"
-    if code in {"drawdown_reject", "return_reject", "profit_factor_reject", "sharpe_reject", "win_rate_reject"}:
+    if code in {"drawdown_reject", "return_reject", "profit_factor_reject", "sharpe_reject", "win_rate_reject",
+                "wfa_both_reject"}:
         return code
     return "robustness"
 

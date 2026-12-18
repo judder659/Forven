@@ -68,6 +68,8 @@ _CODES = {
                         "Review the regime split. The same sample cannot establish performance across conditions."),
     "fold_coverage": ("Too few walk-forward periods had usable evidence.",
                       "Review trading frequency and the time covered by each period."),
+    "wfa_both_reject": ("The original walk-forward test failed and too few usable periods were positive.",
+                        "Review the measured periods and validate any revised strategy through Gauntlet."),
     "sample_insufficient": ("Too few trades were available for the check.",
                             "Review the sample length before starting a new validation."),
     "unverified_test": ("A required check has no verifiable result.", "Inspect the validation evidence in Gauntlet."),
@@ -285,7 +287,7 @@ def discover(conn: sqlite3.Connection) -> int:
 
 _DB = Callable[[], AbstractContextManager[sqlite3.Connection]]
 _Key = Callable[[str, str], str]
-_Required = Callable[[dict | None], set[str]]
+_VerifyTests = Callable[[dict | None, set[str], dict], bool]
 _BUDGET = 900
 _MAX_FAILURES = 3
 _PASS_LOCK = threading.Lock()
@@ -642,7 +644,7 @@ def _result_reference(value: object) -> bool:
     return isinstance(value, str) and 0 < len(value) <= 128 and value.strip() == value and value.isprintable()
 
 
-def _verified(inputs: dict, proof: dict, required_tests: _Required) -> bool:
+def _verified(inputs: dict, proof: dict, verify_tests: _VerifyTests) -> bool:
     from forven.paper_door import recorded_tests
 
     required = proof.get("required")
@@ -655,8 +657,9 @@ def _verified(inputs: dict, proof: dict, required_tests: _Required) -> bool:
         and proof["result_id"] != inputs["result_id"]
         and isinstance(contract, dict) and contract == {**inputs["contract"], "engine_version": BACKTEST_ENGINE_VERSION}
         and isinstance(required, list) and required and all(isinstance(k, str) for k in required)
-        and len(set(required)) == len(required) and set(required) == required_tests(thresholds)
+        and len(set(required)) == len(required)
         and isinstance(tests, dict) and set(required) <= tests.keys() <= _TESTS
+        and verify_tests(thresholds, set(required), tests)
     ):
         return False
     seen = {inputs["result_id"], proof["result_id"]}
@@ -678,14 +681,14 @@ def _verified(inputs: dict, proof: dict, required_tests: _Required) -> bool:
 
 
 def finish(
-    conn: sqlite3.Connection, claim: dict, inputs: dict, proof: dict, divergence_key: _Key, required_tests: _Required,
+    conn: sqlite3.Connection, claim: dict, inputs: dict, proof: dict, divergence_key: _Key, verify_tests: _VerifyTests,
 ) -> str:
     """Late or superseded replay cannot change stage, allocation, pins, or live evidence."""
     sid = claim["strategy_id"]
     code = proof.get("reason_code")
     code = code if code in _CODES and code not in {"queued", "running"} else "runtime"
     if code == "passed":
-        if not inputs or not _verified(inputs, proof, required_tests):
+        if not inputs or not _verified(inputs, proof, verify_tests):
             code = "unverified_test"
         else:
             # Compute the source digest outside the SQLite writer lock.
@@ -825,7 +828,7 @@ def _run_isolated(inputs: dict, source: str, data_dir: Path) -> dict:
 
 
 def _process_one(
-    db: _DB, data_dir: Path, divergence_key: _Key, required_tests: _Required, register: Callable[[], None],
+    db: _DB, data_dir: Path, divergence_key: _Key, verify_tests: _VerifyTests, register: Callable[[], None],
     pass_id: str,
 ) -> bool:
     with db() as conn:
@@ -853,7 +856,7 @@ def _process_one(
         log.warning("Paper replay failed for %s (%s)", claim["strategy_id"], type(exc).__name__)
         proof = {"reason_code": "runtime"}
     with db() as conn:
-        finish(conn, claim, inputs, proof, divergence_key, required_tests)
+        finish(conn, claim, inputs, proof, divergence_key, verify_tests)
     return True
 
 
@@ -866,7 +869,7 @@ def _extra_replay_headroom() -> bool:
 
 
 def start_pass(
-    db: _DB, data_dir: Path, divergence_key: _Key, required_tests: _Required, register: Callable[[], None],
+    db: _DB, data_dir: Path, divergence_key: _Key, verify_tests: _VerifyTests, register: Callable[[], None],
     *, replay_slot: Callable[[bool], AbstractContextManager[bool]],
 ) -> None:
     """Scan once per scheduler tick and drain a bounded batch without blocking exits."""
@@ -884,7 +887,7 @@ def start_pass(
                     if not available:
                         break
                     with replay_slot(extra) as granted:
-                        if not granted or not _process_one(db, data_dir, divergence_key, required_tests, register, pass_id):
+                        if not granted or not _process_one(db, data_dir, divergence_key, verify_tests, register, pass_id):
                             break
         except Exception as exc:
             log.warning("Paper replay paused until the next scheduler tick (%s)", type(exc).__name__)
