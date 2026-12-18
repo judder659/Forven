@@ -12,6 +12,8 @@ from forven.config import get_execution_mode
 from forven.control_plane.manual_reconcile import ReconcileScope
 from forven.db import (
     _now,
+    get_daily_pnl,
+    get_daily_pnl_trades,
     get_db,
     get_open_trades,
     get_recent_trades,
@@ -920,6 +922,193 @@ def read_trades_stats(
         status, asset, strategy, direction, execution_type, opened_from, opened_to, search
     )
     return get_trades_stats(**filters)
+
+
+def _parse_month_bounds(month: str | None) -> tuple[str, str, str]:
+    """Return (YYYY-MM, start_iso_utc, next_month_start_iso_utc)."""
+    raw = str(month or "").strip()
+    if not raw:
+        now = datetime.now(timezone.utc)
+        start = datetime(now.year, now.month, 1, tzinfo=timezone.utc)
+    else:
+        try:
+            parsed = datetime.strptime(raw, "%Y-%m")
+        except ValueError as exc:
+            raise ValueError("month must be formatted as YYYY-MM") from exc
+        start = datetime(parsed.year, parsed.month, 1, tzinfo=timezone.utc)
+    if start.month == 12:
+        end = datetime(start.year + 1, 1, 1, tzinfo=timezone.utc)
+    else:
+        end = datetime(start.year, start.month + 1, 1, tzinfo=timezone.utc)
+    return start.strftime("%Y-%m"), start.isoformat(), end.isoformat()
+
+
+def _parse_day_bounds(date_str: str) -> tuple[str, str, str]:
+    """Return (YYYY-MM-DD, start_iso_utc, next_day_start_iso_utc)."""
+    raw = str(date_str or "").strip()
+    try:
+        parsed = datetime.strptime(raw, "%Y-%m-%d")
+    except ValueError as exc:
+        raise ValueError("date must be formatted as YYYY-MM-DD") from exc
+    start = datetime(parsed.year, parsed.month, parsed.day, tzinfo=timezone.utc)
+    end = start + timedelta(days=1)
+    return start.strftime("%Y-%m-%d"), start.isoformat(), end.isoformat()
+
+
+def read_daily_pnl(
+    month: str | None = None,
+    *,
+    asset: str | None = None,
+    strategy: str | None = None,
+    direction: str | None = None,
+    execution_type: str | None = None,
+) -> dict:
+    """Realized net/gross P&L per UTC day for one calendar month plus month summary."""
+    month_label, start_iso, end_iso = _parse_month_bounds(month)
+    filters = _normalize_trade_filters(
+        "CLOSED", asset, strategy, direction, execution_type, None, None, None
+    )
+    rows = get_daily_pnl(
+        start_iso,
+        end_iso,
+        asset=filters["asset"],
+        strategy=filters["strategy"],
+        direction=filters["direction"],
+        execution_type=filters["execution_type"],
+    )
+    days: list[dict] = []
+    total_net = 0.0
+    total_gross = 0.0
+    total_trades = 0
+    total_wins = 0
+    total_losses = 0
+    total_breakeven = 0
+    green_days = 0
+    red_days = 0
+    flat_days = 0
+    best_day: dict | None = None
+    worst_day: dict | None = None
+    max_abs_day_pnl = 0.0
+
+    for row in rows:
+        net = float(row.get("net_pnl") or 0.0)
+        gross = float(row.get("gross_pnl") or 0.0)
+        trades = int(row.get("trades") or 0)
+        wins = int(row.get("wins") or 0)
+        losses = int(row.get("losses") or 0)
+        breakeven = int(row.get("breakeven") or 0)
+        best = _coerce_optional_float(row.get("best"))
+        worst = _coerce_optional_float(row.get("worst"))
+        entry = {
+            "date": str(row["day"]),
+            "net_pnl": round(net, 4),
+            "gross_pnl": round(gross, 4),
+            "trades": trades,
+            "wins": wins,
+            "losses": losses,
+            "breakeven": breakeven,
+            "best": round(best, 4) if best is not None else None,
+            "worst": round(worst, 4) if worst is not None else None,
+        }
+        days.append(entry)
+        total_net += net
+        total_gross += gross
+        total_trades += trades
+        total_wins += wins
+        total_losses += losses
+        total_breakeven += breakeven
+        if net > 0:
+            green_days += 1
+        elif net < 0:
+            red_days += 1
+        else:
+            flat_days += 1
+        if abs(net) > max_abs_day_pnl:
+            max_abs_day_pnl = abs(net)
+        if best_day is None or net > best_day["net_pnl"]:
+            best_day = {"date": entry["date"], "net_pnl": entry["net_pnl"], "trades": trades}
+        if worst_day is None or net < worst_day["net_pnl"]:
+            worst_day = {"date": entry["date"], "net_pnl": entry["net_pnl"], "trades": trades}
+
+    return sanitize_json_floats({
+        "month": month_label,
+        "timezone": "UTC",
+        "days": days,
+        "summary": {
+            "net_pnl": round(total_net, 4),
+            "gross_pnl": round(total_gross, 4),
+            "trades": total_trades,
+            "wins": total_wins,
+            "losses": total_losses,
+            "breakeven": total_breakeven,
+            "trading_days": len(days),
+            "green_days": green_days,
+            "red_days": red_days,
+            "flat_days": flat_days,
+            "best_day": best_day,
+            "worst_day": worst_day,
+            "max_abs_day_pnl": round(max_abs_day_pnl, 4),
+        },
+    })
+
+
+def read_daily_pnl_trades(
+    date: str,
+    *,
+    asset: str | None = None,
+    strategy: str | None = None,
+    direction: str | None = None,
+    execution_type: str | None = None,
+    limit: int = 200,
+) -> dict:
+    """Closed trades for a single UTC calendar day, newest first, with net P&L."""
+    day_label, start_iso, end_iso = _parse_day_bounds(date)
+    filters = _normalize_trade_filters(
+        "CLOSED", asset, strategy, direction, execution_type, None, None, None
+    )
+    rows, total = get_daily_pnl_trades(
+        start_iso,
+        end_iso,
+        asset=filters["asset"],
+        strategy=filters["strategy"],
+        direction=filters["direction"],
+        execution_type=filters["execution_type"],
+        limit=limit,
+    )
+    trades: list[dict] = []
+    for row in rows:
+        sd = parse_trade_signal_data(row.get("signal_data"))
+        gross = _coerce_optional_float(row.get("gross_pnl_usd"))
+        net = _coerce_optional_float(row.get("net_pnl_usd"))
+        entry_px = _coerce_optional_float(row.get("fill_entry_price"))
+        if entry_px is None:
+            entry_px = _coerce_optional_float(row.get("entry_price"))
+        trades.append({
+            "id": row["id"],
+            "display_id": row.get("display_id"),
+            "strategy_id": row.get("strategy_id") or row.get("strategy"),
+            "strategy": row.get("strategy"),
+            "strategy_name": row.get("strategy_name"),
+            "asset": row.get("asset") or row.get("symbol"),
+            "direction": row.get("direction"),
+            "status": str(row.get("status") or "").upper(),
+            "execution_type": row.get("execution_type"),
+            "size": _coerce_optional_float(row.get("size")),
+            "leverage": _coerce_optional_float(row.get("leverage")),
+            "entry_price": entry_px,
+            "exit_price": _coerce_optional_float(row.get("exit_price")),
+            "opened_at": row.get("opened_at"),
+            "closed_at": row.get("closed_at"),
+            "gross_pnl_usd": round(gross, 4) if gross is not None else None,
+            "net_pnl_usd": round(net, 4) if net is not None else None,
+            "close_reason": sd.get("close_reason") if isinstance(sd, dict) else None,
+        })
+    return sanitize_json_floats({
+        "date": day_label,
+        "timezone": "UTC",
+        "trades": trades,
+        "total": total,
+    })
 
 
 def _resolve_live_timeframe(strategy_id: str) -> str | None:

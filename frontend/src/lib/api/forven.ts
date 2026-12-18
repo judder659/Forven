@@ -430,6 +430,83 @@ export interface ForvenTradesQuery {
 	sort_dir?: 'asc' | 'desc';
 }
 
+export interface ForvenDailyPnlEntry {
+	date: string;
+	net_pnl: number;
+	gross_pnl: number;
+	trades: number;
+	wins: number;
+	losses: number;
+	breakeven: number;
+	best: number | null;
+	worst: number | null;
+}
+
+export interface ForvenDailyPnlDayRef {
+	date: string;
+	net_pnl: number;
+	trades: number;
+}
+
+export interface ForvenDailyPnlSummary {
+	net_pnl: number;
+	gross_pnl: number;
+	trades: number;
+	wins: number;
+	losses: number;
+	breakeven: number;
+	trading_days: number;
+	green_days: number;
+	red_days: number;
+	flat_days: number;
+	best_day: ForvenDailyPnlDayRef | null;
+	worst_day: ForvenDailyPnlDayRef | null;
+	max_abs_day_pnl: number;
+}
+
+export interface ForvenDailyPnlResponse {
+	month: string;
+	timezone: string;
+	days: ForvenDailyPnlEntry[];
+	summary: ForvenDailyPnlSummary;
+}
+
+export interface ForvenDailyPnlTrade {
+	id: string;
+	display_id?: string | null;
+	strategy_id: string | null;
+	strategy?: string | null;
+	strategy_name?: string | null;
+	asset: string | null;
+	direction: string | null;
+	status: string;
+	execution_type: string | null;
+	size: number | null;
+	leverage: number | null;
+	entry_price: number | null;
+	exit_price: number | null;
+	opened_at: string | null;
+	closed_at: string | null;
+	gross_pnl_usd: number | null;
+	net_pnl_usd: number | null;
+	close_reason: string | null;
+}
+
+export interface ForvenDailyPnlTradesResponse {
+	date: string;
+	timezone: string;
+	trades: ForvenDailyPnlTrade[];
+	total: number;
+}
+
+export interface ForvenDailyPnlQuery {
+	month?: string;
+	asset?: string;
+	strategy?: string;
+	direction?: string;
+	execution_type?: string;
+}
+
 export interface ForvenStrategyPerformance {
 	strategy?: string;
 	total_trades?: number;
@@ -1043,6 +1120,32 @@ export async function getForvenTradesStats(
 	const params = tradesQueryParams(opts);
 	const qs = params.toString();
 	return fetchApi(`/api/trades/stats${qs ? `?${qs}` : ''}`);
+}
+
+export async function getForvenDailyPnl(
+	opts: ForvenDailyPnlQuery = {}
+): Promise<ForvenDailyPnlResponse> {
+	const params = new URLSearchParams();
+	if (opts.month) params.set('month', opts.month);
+	if (opts.asset) params.set('asset', opts.asset);
+	if (opts.strategy) params.set('strategy', opts.strategy);
+	if (opts.direction) params.set('direction', opts.direction);
+	if (opts.execution_type) params.set('execution_type', opts.execution_type);
+	const qs = params.toString();
+	return fetchApi(`/api/trades/daily-pnl${qs ? `?${qs}` : ''}`);
+}
+
+export async function getForvenDailyPnlTrades(
+	date: string,
+	opts: Omit<ForvenDailyPnlQuery, 'month'> & { limit?: number } = {}
+): Promise<ForvenDailyPnlTradesResponse> {
+	const params = new URLSearchParams({ date });
+	if (opts.asset) params.set('asset', opts.asset);
+	if (opts.strategy) params.set('strategy', opts.strategy);
+	if (opts.direction) params.set('direction', opts.direction);
+	if (opts.execution_type) params.set('execution_type', opts.execution_type);
+	if (opts.limit) params.set('limit', String(opts.limit));
+	return fetchApi(`/api/trades/daily-pnl/trades?${params.toString()}`);
 }
 
 export async function markForvenTradeFailed(

@@ -30,6 +30,7 @@
 			{ label: 'Paper Trades', href: '/paper-trades', hint: 'Monitor simulated positions', icon: 'M5 3h10l4 4v14H5zM14 3v5h5M9 12h6M9 16h4' },
 			{ label: 'Live Trades', href: '/live-trades', hint: 'Review exchange positions and orders', icon: 'M2 12h5l3-9 4 18 3-9h5' },
 			{ label: 'All Trades', href: '/all-trades', hint: 'Search trade history across accounts', icon: 'M3 4h18v16H3zM3 9h18M3 14h18M9 9v11' },
+			{ label: 'PnL Calendar', href: '/pnl-calendar', hint: 'See realized daily P&L on a monthly calendar', icon: 'M3 6h18v15H3zM3 11h18M8 3v6M16 3v6' },
 			{ label: 'Risk', href: '/risk', hint: 'Check limits, exposure and the kill switch', icon: 'm12 2 8 3v6q0 7-8 11-8-4-8-11V5zM8 12l3 3 5-6' },
 			{ label: 'Propr', href: '/propr', hint: 'Manage linked accounts', icon: 'M3 7h18v13H3zM8 7V4h8v3M3 12h18' },
 		]},

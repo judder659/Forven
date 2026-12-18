@@ -97,6 +97,7 @@ const KNOWN_INTERNAL_ROUTES = [
 	'/paper-trades',
 	'/live-trades',
 	'/all-trades',
+	'/pnl-calendar',
 	'/bot-factory/editor',
 	'/bot-factory/[A-Za-z0-9_-]+',
 	'/bot-factory',

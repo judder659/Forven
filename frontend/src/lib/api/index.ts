@@ -408,6 +408,8 @@ export {
 	getBackendSoakReport,
 	getForvenAllTrades,
 	getForvenTradesStats,
+	getForvenDailyPnl,
+	getForvenDailyPnlTrades,
 	markForvenTradeFailed,
 } from './forven';
 export {
@@ -514,6 +516,13 @@ export type {
 	ForvenTradesPage,
 	ForvenTradesStats,
 	ForvenTradesQuery,
+	ForvenDailyPnlEntry,
+	ForvenDailyPnlDayRef,
+	ForvenDailyPnlSummary,
+	ForvenDailyPnlResponse,
+	ForvenDailyPnlTrade,
+	ForvenDailyPnlTradesResponse,
+	ForvenDailyPnlQuery,
 	LiveSignalsResponse,
 } from './forven';
 
