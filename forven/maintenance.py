@@ -61,7 +61,7 @@ DEFAULT_RESULT_ARTIFACT_MIN_AGE_SECONDS = 3600
 DEFAULT_RETENTION_DAYS: dict[str, int] = {
     "retention_backtest_trash_days": 14,
     "retention_activity_log_days": 90,
-    "retention_scanner_results_days": 30,
+    "retention_scanner_results_days": 7,
     "retention_gate_rejections_days": 30,
     # Agent heartbeats are ~half of all activity_log writes (~23k rows/day) and
     # have no audit value beyond liveness debugging — prune them aggressively so

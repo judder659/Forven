@@ -169,6 +169,8 @@ def _reset_market_fetch_memos():
         scanner = sys.modules.get("forven.scanner")
         if scanner is not None:
             scanner._FETCH_MEMO.clear()
+            if hasattr(scanner, "_clear_paper_flat_bar_bucket"):
+                scanner._clear_paper_flat_bar_bucket()
         market_data = sys.modules.get("forven.market_data")
         if market_data is not None:
             market_data._BINANCE_COOLDOWN_UNTIL = 0.0

@@ -158,6 +158,7 @@ _DEFAULT_SETTINGS_PAYLOAD = {
     "scanner_signal_interval_minutes": 5,
     "scanner_execution_interval_minutes": 5,
     "scanner_allow_direct_market_fetch": True,
+    "scanner_skip_flat_paper_midbar": True,
     # Market-data exchange for paper data/prices/chart. 'binance' (the lead exchange,
     # default) makes paper trade on the SAME real series the backtest validates on;
     # 'hyperliquid' reverts to the HL feed. Execution stays in-app regardless.
@@ -276,7 +277,7 @@ _DEFAULT_PIPELINE_SETTINGS = {
     # Consumed by forven.maintenance.run_db_maintenance via this same payload.
     "retention_backtest_trash_days": 14,
     "retention_activity_log_days": 90,
-    "retention_scanner_results_days": 30,
+    "retention_scanner_results_days": 7,
     "retention_gate_rejections_days": 30,
     "maintenance_vacuum_enabled": False,
     # Result artifact storage guards (data/results). Consumed by

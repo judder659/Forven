@@ -4377,7 +4377,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     id: 'pipeline.retention_scanner_results_days',
     label: 'Keep scanner results for',
     unit: 'days',
-    default: 30,
+    default: 7,
     type: 'number',
     area: 'data',
     subsection: 'data-storage',

@@ -243,7 +243,7 @@
     "retention_archived_result_artifacts_days": 14,
     "retention_backtest_trash_days": 14,
     "retention_gate_rejections_days": 30,
-    "retention_scanner_results_days": 30,
+    "retention_scanner_results_days": 7,
     "robustness_thresholds.cost_stress_max_degradation_pct": 60.0,
     "robustness_thresholds.deflated_sharpe_gate_enabled": true,
     "robustness_thresholds.deflated_sharpe_trade_scope": "confirmation_window",
