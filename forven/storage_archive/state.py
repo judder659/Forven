@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import json
 import os
 import secrets
 import shutil
+import sys
 import tempfile
 import time
 from contextlib import contextmanager
@@ -47,20 +49,28 @@ def settings_lock() -> Iterator[None]:
 
 
 def read_json(name: str, default: Any = None) -> Any:
-    # An atomic save can replace the record between lstat and open. Retry
-    # the full path and handle checks only for that race, never a bad read.
+    # Retry the full path and handle checks if an atomic save races open.
+    # Parse only after opening succeeds, so a bad read is never retried.
     try:
         for attempt in range(3):
             try:
-                with open(local() / name, "rb", opener=open_result_file) as stream:
-                    return json.load(stream)
+                stream = open(local() / name, "rb", opener=open_result_file)
             except FileReplacedDuringOpen:
                 if attempt == 2:
                     raise
+            except PermissionError as exc:
+                # Windows can surface a rename in progress as plain EACCES
+                # from os.open, without a native sharing-violation code.
+                if sys.platform != "win32" or exc.errno != errno.EACCES or attempt == 2:
+                    raise
+                time.sleep(0.01 * 2**attempt)
             except FileNotFoundError:
                 if attempt:
                     raise  # The record disappeared after a verified replacement.
                 return default
+            else:
+                with stream:
+                    return json.load(stream)
     except (OSError, ValueError) as exc:
         raise ArchiveError("Local archive records are unreadable. Check disk permissions and the profile backup.") from exc
 
