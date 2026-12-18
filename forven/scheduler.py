@@ -2201,7 +2201,7 @@ async def run_job(job: dict) -> tuple[str, str | None]:
             from forven.db import get_db_best_effort
             from forven.gauntlet.engine import tick_active_gauntlet_workflows
             from forven.paper_revalidation import start_pass
-            from forven.policy import required_paper_tests
+            from forven.policy import valid_paper_replay_tests
             from forven.source_reconciliation import divergence_key
             from forven.strategies.concurrency import try_replay_slot
             from forven.strategies.registry import discover as register_strategies
@@ -2212,7 +2212,7 @@ async def run_job(job: dict) -> tuple[str, str | None]:
             # background thread to wait out short writes on busy upgrades.
             start_pass(
                 functools.partial(get_db_best_effort, timeout_seconds=5.0),
-                DATA_DIR, divergence_key, required_paper_tests, register_strategies,
+                DATA_DIR, divergence_key, valid_paper_replay_tests, register_strategies,
                 replay_slot=try_replay_slot,
             )
             # max_workflows: cover the full 50-slot gauntlet WIP cap so every active

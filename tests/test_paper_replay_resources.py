@@ -242,3 +242,21 @@ def test_paper_receipt_preserves_the_measured_walk_forward_failure(forven_db: ob
     assert report["verdict"] == "PASS"  # The separate paper decision.
     assert report["raw_verdict"] == "FAIL" and report["rescued_by_fold_pass_rate"]
     assert report["folds"] == 5 and report["pass_rate"] == 1.0
+
+
+@pytest.mark.gate_plan_defaults
+def test_reused_walk_forward_with_both_grades_failed_stops_paper_replay(forven_db: object) -> None:
+    from forven.db import get_db
+    from forven.gauntlet.store import create_or_get_workflow
+    from forven.paper_replay import _battery, _Hold
+    from tests.gauntlet_artifact_fixtures import insert_gauntlet_artifacts
+    from tests.test_quick_screen_fair_sample import _insert_strategy, _slice
+
+    _insert_strategy("S-BOTH", _slice(trades=30, sharpe=1.2))
+    workflow = create_or_get_workflow(strategy_id="S-BOTH", created_by="pytest")
+    with get_db() as conn:
+        insert_gauntlet_artifacts(conn, "S-BOTH", overrides={
+            "walk_forward": {"verdict": "FAIL", "splits": [{"oos_sharpe": -.5, "oos_trades": 8}] * 5},
+        })
+    with pytest.raises(_Hold, match="wfa_both_reject"):
+        _battery(workflow, {"walk_forward", "param_jitter"})

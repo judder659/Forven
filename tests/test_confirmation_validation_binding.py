@@ -79,6 +79,49 @@ def _gate(candidate: dict) -> tuple[bool, str]:
     return policy._evaluate_gauntlet_gate(candidate["strategy_id"], policy.load_pipeline_config(), dry_run=True)
 
 
+@pytest.mark.parametrize("grade,positive,allowed", [
+    ("FAIL", 2, False), ("FAIL", 3, True), ("PASS", 2, True), ("PASS", 3, True),
+])
+def test_paper_walk_forward_uses_both_grades_on_the_same_result(
+    candidate: dict, grade: str, positive: int, allowed: bool,
+) -> None:
+    from forven.pipeline_comparisons import capture
+
+    config = policy.load_pipeline_config()
+    config["robustness_thresholds"]["wfa_fold_pass_rate_min"] = .6
+    policy.save_pipeline_config(config)
+    metrics = passing_payloads()["walk_forward"]
+    metrics.update(verdict=grade, splits=[
+        {"oos_sharpe": 1.2 if i < positive else -.2, "oos_trades": 8} for i in range(5)
+    ])
+    with get_db() as conn:
+        conn.execute("UPDATE backtest_results SET metrics_json=? WHERE result_id='walk_forward'", (json.dumps(metrics),))
+        # A cached label cannot replace the original grade on the measured row.
+        conn.execute("UPDATE strategies SET verdict=? WHERE id=?", (
+            json.dumps({"tests": {"walk_forward": {"raw_verdict": "PASS", "passed": True}}}), candidate["strategy_id"],
+        ))
+    with capture() as comparisons:
+        passed, reason = _gate(candidate)
+    assert passed is allowed, reason
+    rate = next(c for c in comparisons if c["metric"] == "wfa_pass_rate")
+    assert rate["current"] == positive * 20 and rate["threshold"] == 60
+    assert bool(rate.get("advisory")) is (grade == "PASS")
+    if not allowed:
+        assert policy.classify_rejection_reason(reason) == ("wfa_both_reject", "merit")
+        assert policy._extract_reason_code(str(reason)) == "wfa_both_reject"
+        assert "original walk-forward test failed" in reason
+        assert "40.0%" in reason and "60.0%" in reason
+
+
+def test_missing_original_walk_forward_grade_is_not_a_measured_failure(candidate: dict) -> None:
+    metrics = passing_payloads()["walk_forward"]
+    del metrics["verdict"]
+    with get_db() as conn:
+        conn.execute("UPDATE backtest_results SET metrics_json=? WHERE result_id='walk_forward'", (json.dumps(metrics),))
+    passed, reason = _gate(candidate)
+    assert not passed and reason.reason_code == "missing_evidence"
+
+
 def _selected(candidate: dict) -> set[str]:
     with get_db() as conn:
         return {r["result_id"] for r, _ in validation_artifacts(conn, candidate["strategy_id"], params_fingerprint("{}"))}

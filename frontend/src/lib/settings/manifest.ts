@@ -1099,7 +1099,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     backendSection: 'pipeline',
     backendPath: 'paper_door.mode',
     description:
-      'Research mode checks confirmation results, drawdown, performance at double costs and usable robustness evidence. By default it records the walk-forward and market-regime grades for review. Probation requires a walk-forward pass. The market-regime grade is optional for probation unless enabled. Strict paper enforces the grades and moves the held-back check to paper entry.',
+      'Research mode checks confirmation results, drawdown, performance at double costs and usable robustness evidence. By default, the original walk-forward test or the share of positive periods must pass. If both fail, the strategy cannot enter paper. Probation requires both. Market-regime grading stays optional unless enabled. Strict paper enforces the configured grades and moves the held-back check to paper entry.',
     usedBy: ['forven.paper_door', 'forven.policy', 'forven.gauntlet.tasks'],
     order: 1,
   },
@@ -2249,7 +2249,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     backendSection: 'pipeline',
     backendPath: 'robustness_thresholds.wfa_fold_pass_rate_min',
     description:
-      'Minimum percentage of usable walk-forward periods with a Sharpe ratio above zero on later data. The higher of this value and the safety floor applies. Required for probation and strict paper. Advisory by default for research paper.',
+      'Minimum percentage of usable walk-forward periods with a Sharpe ratio above zero on later data. The higher of this value and the safety floor applies. Research paper requires this percentage if the original test fails. Strict paper and probation always require it.',
     usedBy: ['forven.policy'],
     order: 2,
   },

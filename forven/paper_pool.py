@@ -920,6 +920,10 @@ def readmit_candidates(conn, *, days: int = 30, limit: int = 100) -> list[dict[s
     out: list[dict[str, Any]] = []
     for row in rows:
         code = str(row["reason_code"] or "")
+        # This measured failure still blocks the research door. The legacy
+        # text matcher below also matches the words "walk-forward".
+        if code == "wfa_both_reject":
+            continue
         text = str(row["reason_text"] or "").lower()
         if code in _RECORD_ONLY_REASON_CODES or any(marker in text for marker in _RECORD_ONLY_TEXT):
             out.append({

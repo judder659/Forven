@@ -11,7 +11,7 @@ import pytest
 from forven import paper_revalidation as queue
 from forven.db import get_db
 from forven.engine_provenance import BACKTEST_ENGINE_VERSION
-from forven.policy import required_paper_tests
+from forven.policy import valid_paper_replay_tests
 from forven.source_reconciliation import divergence_key
 from forven.strategies import registry
 from forven.strategies.execution_contract import accepted_execution, execution_binding
@@ -69,14 +69,15 @@ def _claim(c: sqlite3.Connection) -> tuple[dict, dict]:
 
 def _reply(inputs: dict) -> dict:
     """Test the writer boundary independently of the actual numerical replay."""
+    tests = {kind: {"engine_version": BACKTEST_ENGINE_VERSION, "measured": True,
+                    "result_id": f"private-{kind}", "verdict": "PASS"} for kind in queue._TESTS}
+    tests["walk_forward"].update(raw_verdict="PASS", folds=5, pass_rate=.8, rescued_by_fold_pass_rate=False)
     return {
         "reason_code": "passed", "admitted": True, "result_id": "private-confirmation",
         "fingerprint": queue._fingerprint(inputs),
         "contract": {**inputs["contract"], "engine_version": BACKTEST_ENGINE_VERSION},
         "required": ["walk_forward", "param_jitter"],
-        "tests": {kind: {"engine_version": BACKTEST_ENGINE_VERSION, "measured": True,
-                         "result_id": f"private-{kind}", "verdict": "PASS"}
-                  for kind in queue._TESTS},
+        "tests": tests,
     }
 
 
@@ -109,7 +110,7 @@ def test_upgrade_scale_discovery_is_fair_idempotent_and_never_claims_live() -> N
         assert claim and claim["strategy_id"] == "S00000"
         assert queue.claim_next(c) is None
         assert queue._inputs(c, claim, divergence_key)[1] == "missing_history"
-        queue.finish(c, claim, {}, {"reason_code": "missing_history"}, divergence_key, required_paper_tests)
+        queue.finish(c, claim, {}, {"reason_code": "missing_history"}, divergence_key, valid_paper_replay_tests)
         assert queue.claim_next(c)["strategy_id"] == "S00001"
 
 
@@ -122,8 +123,8 @@ def test_proof_appends_paper_only_event_without_rewriting_prior_admission() -> N
         old = accepted_execution(c, "S01")
         assert "engine changed" in execution_binding(row, read_conn=c)[1]
         proof = _reply(inputs)
-        assert queue.finish(c, claim, inputs, proof, divergence_key, required_paper_tests) == "passed"
-        assert queue.finish(c, claim, inputs, proof, divergence_key, required_paper_tests) == "superseded"
+        assert queue.finish(c, claim, inputs, proof, divergence_key, valid_paper_replay_tests) == "passed"
+        assert queue.finish(c, claim, inputs, proof, divergence_key, valid_paper_replay_tests) == "superseded"
         assert queue.discover(c) == 0
         assert dict(c.execute("SELECT * FROM strategies WHERE id='S01'").fetchone()) == row
         assert c.execute("SELECT count(*) FROM strategy_events").fetchone()[0] == 2
@@ -166,7 +167,7 @@ def test_recheck_restarts_only_the_inactivity_clock(case: str, monkeypatch: pyte
         if case != "missing_count":
             count = {"sparse": 10.0, "invalid_count": 40.5}.get(case, 80.0)
             proof["comparisons"] = [{"metric": "trades", "unit": "trades", "passed": True, "current": count}]
-        assert queue.finish(c, claim, inputs, proof, divergence_key, required_paper_tests) == "passed"
+        assert queue.finish(c, claim, inputs, proof, divergence_key, valid_paper_replay_tests) == "passed"
         c.execute("UPDATE strategy_events SET created_at=? WHERE actor='paper_engine_revalidation'",
                   (resumed.isoformat(),))
         if case != "no_scan":
@@ -246,7 +247,7 @@ def test_paper_proof_binds_search_counts_and_only_the_confirmed_profile(mutation
         assert queue._selection_history(c, "S01", initial["result_id"]) == (inputs["selection_digest"], 16)
         c.execute(mutation)
         c.commit()
-        assert queue.finish(c, claim, inputs, _reply(inputs), divergence_key, required_paper_tests) == expected
+        assert queue.finish(c, claim, inputs, _reply(inputs), divergence_key, valid_paper_replay_tests) == expected
         assert c.execute("SELECT count(*) FROM strategy_events").fetchone()[0] == (2 if expected == "passed" else 1)
 
 
@@ -269,7 +270,7 @@ def test_racing_operator_changes_never_publish_approval(mutation: str, code: str
         claim, inputs = _claim(c)
         c.execute(mutation)
         c.commit()
-        assert queue.finish(c, claim, inputs, _reply(inputs), divergence_key, required_paper_tests) == code
+        assert queue.finish(c, claim, inputs, _reply(inputs), divergence_key, valid_paper_replay_tests) == code
         assert c.execute("SELECT count(*) FROM strategy_events").fetchone()[0] == 1
 
 
@@ -279,7 +280,7 @@ def test_open_positions_leave_exits_untouched_and_do_not_use_retry_budget(execut
         claim, inputs = _claim(c)
         _position(c, "S01", execution)
         c.commit()
-        assert queue.finish(c, claim, inputs, _reply(inputs), divergence_key, required_paper_tests) == "open_position"
+        assert queue.finish(c, claim, inputs, _reply(inputs), divergence_key, valid_paper_replay_tests) == "open_position"
         scheduled = queue.state_by_strategy(c)["S01"]
         assert scheduled["status"] == "retry" and scheduled["attempts"] == 0 and scheduled["next_attempt_at"]
         assert c.execute("SELECT status FROM trades").fetchone()[0] == "OPEN"
@@ -306,7 +307,7 @@ def test_partial_or_mixed_engine_replay_keeps_prior_entry_hold(change: str) -> N
             proof["fingerprint"] = "other-configuration"
         else:
             proof["admitted"] = False
-        assert queue.finish(c, claim, inputs, proof, divergence_key, required_paper_tests) == "unverified_test"
+        assert queue.finish(c, claim, inputs, proof, divergence_key, valid_paper_replay_tests) == "unverified_test"
         assert queue.state_by_strategy(c)["S01"]["status"] == "held"
         assert c.execute("SELECT count(*) FROM strategy_events").fetchone()[0] == 1
 
@@ -321,7 +322,7 @@ def test_invalid_replay_receipt_cannot_satisfy_a_measured_check(key: str, value:
         claim, inputs = _claim(c)
         proof = _reply(inputs)
         proof["tests"]["walk_forward"][key] = value
-        assert queue.finish(c, claim, inputs, proof, divergence_key, required_paper_tests) == "unverified_test"
+        assert queue.finish(c, claim, inputs, proof, divergence_key, valid_paper_replay_tests) == "unverified_test"
         assert c.execute("SELECT count(*) FROM strategy_events").fetchone()[0] == 1
 
 
@@ -329,11 +330,51 @@ def test_replay_preserves_recorded_failures_and_parameterless_strategies() -> No
     with get_db() as c:
         _, inputs = _claim(c)
         for mode, accepted in [("research", True), ("strict", False)]:
-            inputs["policy"]["forven:pipeline_thresholds"] = {"paper_door": {"mode": mode}}
+            inputs["policy"]["forven:pipeline_thresholds"] = {
+                "paper_door": {"mode": mode},
+                "gauntlet": {"required_tests": ["walk_forward", "param_jitter", "regime_split"]},
+            }
             proof = _reply(inputs)
             proof["tests"]["param_jitter"]["verdict"] = "NOT_APPLICABLE"
-            proof["tests"]["walk_forward"]["verdict"] = "FAIL"
-            assert queue._verified(inputs, proof, lambda _: {"walk_forward", "param_jitter"}) is accepted
+            proof["required"].append("regime_split")
+            proof["tests"]["regime_split"]["verdict"] = "FAIL"
+            assert queue._verified(inputs, proof, valid_paper_replay_tests) is accepted
+
+
+@pytest.mark.parametrize("change,expected", [
+    ({}, True),
+    ({"pass_rate": .4}, False),
+    ({"pass_rate": .4, "verdict": "FAIL", "rescued_by_fold_pass_rate": False}, False),
+    ({"pass_rate": .4, "raw_verdict": "PASS", "rescued_by_fold_pass_rate": False}, True),
+    ({"raw_verdict": None}, False),
+    ({"folds": 1}, False),
+    ({"pass_rate": True}, False),
+    ({"pass_rate": float("nan")}, False),
+    ({"rescued_by_fold_pass_rate": False}, False),
+])
+def test_paper_replay_verifies_walk_forward_against_frozen_thresholds(change: dict, expected: bool) -> None:
+    with get_db() as c:
+        _, inputs = _claim(c)
+        inputs["policy"]["forven:pipeline_thresholds"] = {
+            "paper_door": {"mode": "research"},
+            "robustness_thresholds": {"wfa_fold_pass_rate_min": .4},
+            "safety_floors": {"wfa_fold_pass_rate_min": .6},
+        }
+        proof = _reply(inputs)
+        grade = proof["tests"]["walk_forward"]
+        grade.update(raw_verdict="FAIL", rescued_by_fold_pass_rate=True, pass_rate=.6)
+        grade.update(change)
+        assert queue._verified(inputs, proof, valid_paper_replay_tests) is expected
+
+
+def test_double_walk_forward_failure_holds_paper_without_publishing_a_receipt() -> None:
+    with get_db() as c:
+        claim, inputs = _claim(c)
+        outcome = {"reason_code": "wfa_both_reject"}
+        assert queue.finish(c, claim, inputs, outcome, divergence_key, valid_paper_replay_tests) == "wfa_both_reject"
+        held = queue.state_by_strategy(c)["S01"]
+        assert held["status"] == "held" and held["reason_code"] == "wfa_both_reject"
+        assert c.execute("SELECT count(*) FROM strategy_events").fetchone()[0] == 1
 
 
 @pytest.mark.parametrize("mutation", [
@@ -354,7 +395,7 @@ def test_corrections_during_replay_invalidate_the_original_proof(mutation: str) 
         assert code is None
         c.execute(mutation)
         c.commit()
-        assert queue.finish(c, claim, inputs, _reply(inputs), divergence_key, required_paper_tests) == "policy_changed"
+        assert queue.finish(c, claim, inputs, _reply(inputs), divergence_key, valid_paper_replay_tests) == "policy_changed"
         assert c.execute("SELECT count(*) FROM strategy_events").fetchone()[0] == 1
 
 
@@ -369,8 +410,8 @@ def test_abandoned_leases_back_off_and_retry_without_admitting_late_results(monk
         assert queue.discover(c) == 1
         second = queue.claim_next(c)
         assert second and second["strategy_id"] == "S02"
-        assert queue.finish(c, initial, inputs, _reply(inputs), divergence_key, required_paper_tests) == "superseded"
-        queue.finish(c, second, {}, {"reason_code": "/private/path/secret"}, divergence_key, required_paper_tests)
+        assert queue.finish(c, initial, inputs, _reply(inputs), divergence_key, valid_paper_replay_tests) == "superseded"
+        queue.finish(c, second, {}, {"reason_code": "/private/path/secret"}, divergence_key, valid_paper_replay_tests)
         assert "private" not in json.dumps(queue.state_by_strategy(c))
         assert queue.claim_next(c) is None
         now += timedelta(hours=1)
@@ -378,7 +419,7 @@ def test_abandoned_leases_back_off_and_retry_without_admitting_late_results(monk
             claim = queue.claim_next(c)
             assert claim
             now += timedelta(hours=1)
-            queue.finish(c, claim, {}, {"reason_code": "runtime"}, divergence_key, required_paper_tests)
+            queue.finish(c, claim, {}, {"reason_code": "runtime"}, divergence_key, valid_paper_replay_tests)
         assert queue.claim_next(c) is None
         assert all(item["status"] == "held" and item["attempts"] == 3 for item in queue.state_by_strategy(c).values())
         assert queue.discover(c) == 0
@@ -459,7 +500,7 @@ def test_validation_submitted_mid_replay_cannot_be_bypassed() -> None:
                VALUES('still-running','S01','param_jitter','{"status":"running"}')""",
         )
         c.commit()
-        assert queue.finish(c, claim, inputs, _reply(inputs), divergence_key, required_paper_tests) == "validation_pending"
+        assert queue.finish(c, claim, inputs, _reply(inputs), divergence_key, valid_paper_replay_tests) == "validation_pending"
         assert c.execute("SELECT count(*) FROM strategy_events").fetchone()[0] == 1
 
 
@@ -478,7 +519,7 @@ def test_newer_deleted_or_replaced_artifact_cannot_supply_a_reused_proof() -> No
         assert not queue._reused_current(c, "S01", proof)
         c.execute("INSERT INTO backtest_result_trash VALUES ('fresh','today')")
         c.commit()
-        assert queue.finish(c, claim, inputs, proof, divergence_key, required_paper_tests) == "policy_changed"
+        assert queue.finish(c, claim, inputs, proof, divergence_key, valid_paper_replay_tests) == "policy_changed"
         assert c.execute("SELECT count(*) FROM strategy_events").fetchone()[0] == 1
 
 
@@ -604,7 +645,7 @@ def test_upgrade_recovers_legacy_warmup_holds_only_once() -> None:
                      WHERE strategy_id='S01'""")
         c.commit()
         assert queue._inputs(c, claim, divergence_key)[1] == "missing_history"
-        queue.finish(c, claim, inputs, {"reason_code": "missing_history"}, divergence_key, required_paper_tests)
+        queue.finish(c, claim, inputs, {"reason_code": "missing_history"}, divergence_key, valid_paper_replay_tests)
         c.execute("""UPDATE backtest_results SET metrics_json=json_set(metrics_json,'$.in_sample.total_trades',0)
                      WHERE strategy_id='S01'""")
         c.commit()
@@ -648,7 +689,7 @@ def test_next_serial_pass_recovers_failed_publication_without_claiming_another_p
         assert second and second["strategy_id"] == "S02"
         item = queue.state_by_strategy(c)["S01"]
         assert item["status"] == "retry" and item["reason_code"] == "open_position" and item["attempts"] == 0
-        assert queue.finish(c, abandoned, inputs, _reply(inputs), divergence_key, required_paper_tests) == "superseded"
+        assert queue.finish(c, abandoned, inputs, _reply(inputs), divergence_key, valid_paper_replay_tests) == "superseded"
 
 
 def test_upgrade_reads_legacy_infinite_regime_profit_factor_without_rewriting_report() -> None:
@@ -708,7 +749,7 @@ def test_parallel_pass_claims_once_and_keeps_both_leases_until_publication(
 
     def dispatch() -> None:
         queue.start_pass(
-            get_db, tmp_path, divergence_key, required_paper_tests, lambda: None,
+            get_db, tmp_path, divergence_key, valid_paper_replay_tests, lambda: None,
             replay_slot=concurrency.try_replay_slot,
         )
 

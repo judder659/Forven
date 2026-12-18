@@ -10,7 +10,9 @@ default ``research`` door they are RECORDED (shown on the strategy, ranked in
 the paper queue) and ENFORCED at the paper->live gate instead, where every guard
 against luck and selection bias belongs.
 
-The research door still enforces the sanity and catastrophe checks: a
+Research paper requires at least one walk-forward pass. A failed original
+grade must be backed by enough usable periods with positive out-of-sample
+Sharpe. The research door also requires a
 confirmation backtest with at least ``min_trades`` trades, a non-negative return,
 OOS profit factor >= ``min_oos_profit_factor`` and OOS Sharpe above
 ``min_oos_sharpe``; drawdown, implausible-metrics and Monte-Carlo tail-drawdown
@@ -128,7 +130,7 @@ def enforced_at_paper(config: Mapping[str, Any] | None, check: str) -> bool:
 
 
 def recorded_tests(config: Mapping[str, Any] | None) -> set[str]:
-    """Gauntlet tests whose FAIL verdict is recorded rather than blocking paper."""
+    """Checks that can be advisory once the mandatory paper requirements pass."""
     door = resolve(config)
     return {test for test in RECORDABLE_TESTS if door.get(test) == OBSERVE}
 
@@ -153,7 +155,7 @@ def test_for_step(step_key: str) -> str:
 
 
 def step_recorded(config: Mapping[str, Any] | None, step_key: str) -> bool:
-    """True when a FAIL of this gauntlet workflow step is recorded rather than blocking paper."""
+    """Whether a single failed grade can be recorded at this step."""
     return test_for_step(step_key) in recorded_tests(config)
 
 
@@ -172,10 +174,10 @@ def describe(config: Mapping[str, Any] | None) -> dict[str, Any]:
     enforced = [check for check in RECORDABLE_CHECKS if door.get(check) == ENFORCE]
     if door["mode"] == MODE_STRICT:
         label = "Strict paper (every check enforced before paper)"
-    elif enforced:
-        label = "Research door (some checks enforced before paper)"
+    elif door["walk_forward"] == ENFORCE:
+        label = "Research door (walk-forward consistency required)"
     else:
-        label = "Research door (selection-bias checks recorded, enforced before live)"
+        label = "Research door (at least one walk-forward grade must pass)"
     return {
         "mode": door["mode"],
         "label": label,

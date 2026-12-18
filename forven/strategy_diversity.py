@@ -471,7 +471,7 @@ def render_strategy_diversity_guard(
 _MEASURED_GATE_FAILURES = frozenset({
     "source_divergence_reject", "overfit_reject", "s00552_reject", "s00152_reject", "sharpe_reject",
     "drawdown_reject", "return_reject", "win_rate_reject", "profit_factor_reject", "robustness_reject",
-    "wfa_reject", "wfa_degradation", "monte_carlo_reject", "baseline_hurdle_reject", "live_evidence_fail",
+    "wfa_reject", "wfa_both_reject", "wfa_degradation", "monte_carlo_reject", "baseline_hurdle_reject", "live_evidence_fail",
 })
 
 

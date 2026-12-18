@@ -168,8 +168,7 @@ def _patch_fold_floor(monkeypatch, floor: float) -> None:
     monkeypatch.setattr(
         policy,
         "load_pipeline_config",
-        # The Strict paper door: a failed walk-forward ends the workflow (under the
-        # research door it is recorded for the live gate; tests/test_gate_plan.py).
+        # Exercise the strict preset separately from the research door.
         lambda: {
             "robustness_thresholds": {"wfa_min_fold_trades": 5, "wfa_fold_pass_rate_min": floor},
             "paper_door": {"mode": "strict"},
@@ -202,6 +201,29 @@ def test_fold_rescue_below_floor_still_fails_gate(robustness_env, monkeypatch):
     assert outcome["status"] == "failed_gate"
     assert outcome["verdict"] == "FAIL"
     assert "rescued_by_fold_pass_rate" not in outcome
+
+
+@pytest.mark.parametrize("required", [["walk_forward"], ["cost_stress"]])
+@pytest.mark.parametrize("positives,expected", [(2, "failed_gate"), (3, "passed")])
+def test_research_door_stops_both_failures_even_in_an_old_plan(
+    monkeypatch: pytest.MonkeyPatch, required: list[str], positives: int, expected: str,
+) -> None:
+    from forven import policy
+
+    monkeypatch.setattr(policy, "load_pipeline_config", lambda: {
+        "paper_door": {"mode": "research", "walk_forward": "observe"},
+        "robustness_thresholds": {"wfa_min_fold_trades": 5, "wfa_fold_pass_rate_min": .4},
+        "safety_floors": {"wfa_fold_pass_rate_min": .6},
+    })
+    response = _wfa_fail_response([1.] * positives + [-1.] * (5 - positives))
+    outcome = tasks._robustness_outcome("walk_forward", response, required_tests=required)
+    assert outcome["status"] == expected and outcome["result_id"] == "WF-RESCUE"
+    assert outcome["fold_pass_rate"] == pytest.approx(positives / 5)
+    if expected == "failed_gate":
+        assert outcome["reason_code"] == "wfa_both_reject" and outcome["verdict"] == "FAIL"
+        assert not outcome.get("recorded_at_paper_door")
+    else:
+        assert outcome["rescued_by_fold_pass_rate"] and outcome["wfa_verdict_raw"] == "FAIL"
 
 
 def test_outright_walk_forward_pass_has_no_rescue_markers(robustness_env, monkeypatch):

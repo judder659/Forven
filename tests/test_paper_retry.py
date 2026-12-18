@@ -23,7 +23,7 @@ def held(forven_db: object) -> str:
     registry.discover(include_custom=False)
     with db.get_db() as conn:
         claim, inputs = _claim(conn)
-        queue.finish(conn, claim, inputs, {"reason_code": "missing_data"}, divergence_key, policy.required_paper_tests)
+        queue.finish(conn, claim, inputs, {"reason_code": "missing_data"}, divergence_key, policy.valid_paper_replay_tests)
         [item] = queue.overview(conn)["items"]
         assert item == queue.state_by_strategy(conn, "S01")["S01"]
         assert item["retry_token"]
@@ -70,7 +70,7 @@ def test_retry_requires_both_keys_and_only_queues_the_selected_strategy(
         assert before == {table: list(conn.execute(f"SELECT * FROM {table}")) for table in tables}
         claim = queue.claim_next(conn)
         assert claim and claim["strategy_id"] == "S01" and claim["attempts"] == 2
-        queue.finish(conn, claim, {}, {"reason_code": "missing_data"}, divergence_key, policy.required_paper_tests)
+        queue.finish(conn, claim, {}, {"reason_code": "missing_data"}, divergence_key, policy.valid_paper_replay_tests)
         assert queue.state_by_strategy(conn)["S01"]["retry_token"] != held
     with pytest.raises(HTTPException) as stale:
         retry_paper_revalidation("S01", held)
@@ -94,7 +94,7 @@ def test_repaired_history_and_exhausted_worker_can_retry_once(held: str, code: s
     with db.get_db() as conn:
         claim = queue.claim_next(conn)
         assert claim and claim["attempts"] == 4
-        queue.finish(conn, claim, {}, {"reason_code": "runtime"}, divergence_key, policy.required_paper_tests)
+        queue.finish(conn, claim, {}, {"reason_code": "runtime"}, divergence_key, policy.valid_paper_replay_tests)
         assert queue.state_by_strategy(conn)["S01"]["status"] == "held"
 
 

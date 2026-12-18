@@ -2392,6 +2392,10 @@ def _transition_stage_impl(
         # The gate runs outside the writer lock. Keep the result ID and both
         # payloads so a replacement or in-place edit cannot inherit this pass.
         confirmation = workflow_confirmation(conn, strategy_id) if paper_admission else None
+        if paper_admission:
+            from forven.policy import paper_walk_forward_version
+
+            walk_forward_version = paper_walk_forward_version(conn, strategy_id)
         deferral: dict[str, Any] = {}
         # Direct API moves must pass the same Quick Screen policy as the
         # workflow. Re-check it read-only to avoid charging a duplicate strike.
@@ -2595,6 +2599,12 @@ def _transition_stage_impl(
         if paper_admission and confirmation != workflow_confirmation(conn, strategy_id):
             return _record_blocked_transition(
                 "The confirmation backtest changed during promotion. Recheck the current evidence.",
+                "stale_validation",
+            )
+
+        if paper_admission and walk_forward_version != paper_walk_forward_version(conn, strategy_id):
+            return _record_blocked_transition(
+                "The walk-forward results or requirements changed during promotion. Recheck the current evidence.",
                 "stale_validation",
             )
 
