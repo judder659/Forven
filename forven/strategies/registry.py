@@ -67,6 +67,7 @@ _BAD_ROW_LOGGED: set[tuple[str, str]] = set()
 _discovered = False
 _builtin_discovered = False
 _custom_discovered = False
+_single_custom_module: str | None = None
 _DISCOVERY_LOCK = threading.RLock()
 _CUSTOM_TYPE_DECLARATIONS: dict[tuple[str, int, int, int], frozenset[str]] = {}
 
@@ -391,7 +392,7 @@ def discover_for_single_module(modname: str, package: str = "custom") -> None:
     modules by name status, while imported/ modules only ever get namespaced
     keys, so none is registered for them here.
     """
-    global _custom_discovered, _discovered
+    global _custom_discovered, _discovered, _single_custom_module
     with _DISCOVERY_LOCK:
         _discover(include_custom=False)
         if _custom_discovered:
@@ -402,11 +403,43 @@ def discover_for_single_module(modname: str, package: str = "custom") -> None:
         if status == "active" or (status == "archived" and include_archived_custom_strategies()):
             try:
                 _load_custom_strategy_module(modname, package=package)
+                if status == "active" and modname.isidentifier():
+                    _single_custom_module = modname
             except (Exception, SystemExit) as exc:
                 _FAILED_CUSTOM_MODULES.add(modname)
                 log.warning("Skipping custom strategy module %s: %s", modname, exc)
         _custom_discovered = True
         _discovered = True
+
+
+def single_custom_source(runtime_type: str) -> tuple[str, str, str] | None:
+    """Propagate a one-module replay's exact registration to its spawned reruns."""
+    with _DISCOVERY_LOCK:
+        name = _single_custom_module
+        key = runtime_type.strip().lower()
+        if not name or key.startswith(IMPORTED_TYPE_PREFIX):
+            return None
+        cls = _TYPE_MAP.get(key)
+        if cls is None or cls.__module__ != f"forven.strategies.custom.{name}":
+            return None
+        digest = cls.__dict__.get("_forven_source_sha256")
+        if not digest:
+            return None
+        return name, key, digest
+
+
+def restore_single_custom_source(source: tuple[str, str, str]) -> None:
+    """Initialize a fresh subprocess from its parent's restricted registry."""
+    name, runtime_type, digest = source
+    if (not name.isidentifier() or custom_strategy_status(name) != "active"
+            or runtime_type.startswith(IMPORTED_TYPE_PREFIX)):
+        raise RegistryTypeError("Invalid single-module replay source")
+    text = assert_custom_module_safe(name, return_source=True)
+    if text is None or hashlib.sha256(text.encode("utf-8")).hexdigest() != digest:
+        raise RegistryTypeError("Strategy source changed before the replay worker started")
+    discover_for_single_module(name)
+    if single_custom_source(runtime_type) != source:
+        raise RegistryTypeError("Replay worker could not reproduce the strategy registration")
 
 
 def _discover(include_custom: bool = True) -> None:
@@ -1320,7 +1353,8 @@ def reset() -> None:
 
 
 def _reset() -> None:
-    global _builtin_discovered, _custom_discovered, _discovered
+    global _builtin_discovered, _custom_discovered, _discovered, _single_custom_module
+    _single_custom_module = None
     _registry.clear()
     _TYPE_MAP.clear()
     _DYNAMIC_REGIME_CLASS.clear()

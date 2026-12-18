@@ -5,8 +5,10 @@ the validation child: ~9,000 saved modules took longer than the 60s budget, so
 agent registrations failed with "isolated validation ... timed out after 60s".
 """
 
+import hashlib
 import json
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -49,6 +51,86 @@ def test_single_module_discovery_leaves_the_rest_of_the_library_alone(library):
     assert "candidate_type" in registry._TYPE_MAP
     assert BUILTIN_TYPE in registry._TYPE_MAP
     assert "unrelated_type" not in registry._TYPE_MAP
+
+
+def test_nested_backtest_loads_only_the_same_verified_custom_module(
+    library: Callable[[str, str], None], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven.strategies import backtest
+
+    library("candidate_under_validation", "candidate_type")
+    library("unrelated_library_module", "unrelated_type")
+    registry.discover_for_single_module("candidate_under_validation")
+    source = registry.single_custom_source("candidate_type")
+    assert source is not None
+    assert source[:2] == ("candidate_under_validation", "candidate_type")
+    assert registry.single_custom_source("imported__candidate_under_validation") is None
+    assert registry.single_custom_source("unrelated_type") is None
+    registry.reset()
+    assert registry.single_custom_source("candidate_type") is None
+    sys.modules.pop("forven.strategies.custom.candidate_under_validation")
+    priorities: list[str] = []
+    monkeypatch.setattr(backtest, "_lower_worker_priority", priorities.append)
+    backtest._init_strategy_worker(source)
+    cls = backtest._resolve_worker_strategy_class("candidate_type", "candidate_type")
+    assert cls is not None and cls.__module__ == "forven.strategies.custom.candidate_under_validation"
+    assert registry.single_custom_source("candidate_type") == source
+    assert "forven.strategies.custom.unrelated_library_module" not in sys.modules
+    assert priorities == ["gauntlet"]
+
+
+def test_full_discovery_does_not_restrict_normal_workers(
+    library: Callable[[str, str], None], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven.strategies import backtest
+
+    library("regular_candidate", "regular_type")
+    library("another_candidate", "another_type")
+    monkeypatch.setattr(registry, "_ensure_active_db_strategy_modules", lambda: None)
+    monkeypatch.setattr(backtest, "_lower_worker_priority", lambda _role: None)
+    backtest._init_strategy_worker(None)
+    registry.discover()
+    registry.discover_for_single_module("regular_candidate")
+    assert registry.single_custom_source("regular_type") is None
+    assert {"regular_type", "another_type"} <= registry._TYPE_MAP.keys()
+
+
+def test_replay_worker_rejects_edits_before_import_even_with_same_size(
+    library: Callable[[str, str], None],
+) -> None:
+    library("candidate_under_validation", "candidate_type")
+    registry.discover_for_single_module("candidate_under_validation")
+    source = registry.single_custom_source("candidate_type")
+    assert source
+    registry.reset()
+    key = "forven.strategies.custom.candidate_under_validation"
+    sys.modules.pop(key)
+    library("candidate_under_validation", "candidate_typo")
+    with pytest.raises(registry.RegistryTypeError, match="source changed"):
+        registry.restore_single_custom_source(source)
+    assert key not in sys.modules
+
+
+def test_replay_worker_requires_the_registered_type_and_safety_scan(
+    library: Callable[[str, str], None], tmp_path: Path,
+) -> None:
+    path = tmp_path / "custom" / "candidate_under_validation.py"
+    path.write_text("import subprocess\n", encoding="utf-8")
+    with pytest.raises(ImportError, match="AST security guard"):
+        registry.restore_single_custom_source((path.stem, "candidate_type", hashlib.sha256(path.read_bytes()).hexdigest()))
+    library(path.stem, "candidate_type")
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    with pytest.raises(registry.RegistryTypeError, match="registration"):
+        registry.restore_single_custom_source((path.stem, "other_type", digest))
+
+
+@pytest.mark.parametrize(("name", "key"), [
+    ("_private", "some_type"), ("candidate_v2", "some_type"), ("pkg.name", "some_type"),
+    ("../imported/name", "some_type"), ("name", "imported__name"),
+])
+def test_nested_replays_do_not_import_private_or_untrusted_names(name: str, key: str) -> None:
+    with pytest.raises(registry.RegistryTypeError, match="Invalid"):
+        registry.restore_single_custom_source((name, key, "0" * 64))
 
 
 def test_archived_names_and_imported_modules_match_a_full_scan(library):
