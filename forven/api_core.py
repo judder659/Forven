@@ -5467,7 +5467,7 @@ def update_strategy_default_params(
     ``None`` leaves the pin untouched.
     """
     with get_db() as conn:
-        row = conn.execute("SELECT id, type, params, stage FROM strategies WHERE id = ?", (strategy_id,)).fetchone()
+        row = conn.execute("SELECT id, type, runtime_type, params, stage FROM strategies WHERE id = ?", (strategy_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail=f"Strategy {strategy_id} not found")
 
@@ -5478,7 +5478,7 @@ def update_strategy_default_params(
     incoming_params = new_params if isinstance(new_params, dict) else {}
     merged_params = {**existing_params, **incoming_params}
 
-    certification = certify_execution_strategy(row["type"], merged_params)
+    certification = certify_execution_strategy(resolve_execution_strategy_type(row), merged_params)
     certification_error = certification.format_error(context="params")
     if certification_error:
         raise HTTPException(status_code=422, detail=certification_error)
@@ -6512,34 +6512,9 @@ def _resolve_backtesting_strategy_type(
 
 
 def resolve_execution_strategy_type(strategy_row: object) -> str | None:
-    """Return the column that names the EXECUTABLE type for a strategies row.
+    from forven.strategies.certification import resolve_execution_strategy_type as resolve_type
 
-    Dropzone/imported strategies carry a bare ``type`` (the author's TYPE_NAME)
-    plus a namespaced ``runtime_type`` (``imported__<module>``) that routes
-    execution through the sandbox worker. Execution entry points must resolve
-    the runtime_type: the bare type's source file was moved to ``imported/`` at
-    registration, so resolving it scans ``custom/`` and lands on the orphan
-    guard.
-    """
-    from forven.strategies.sandbox_proxy import is_sandbox_only_type
-
-    if strategy_row is None:
-        return None
-
-    def _column(key: str) -> object:
-        try:
-            if isinstance(strategy_row, dict):
-                return strategy_row.get(key)
-            return strategy_row[key]
-        except (IndexError, KeyError, TypeError):
-            return None
-
-    runtime_type = str(_column("runtime_type") or "").strip()
-    if runtime_type and is_sandbox_only_type(runtime_type):
-        return runtime_type
-    bare = _column("type")
-    text = str(bare).strip() if bare is not None else ""
-    return text or None
+    return resolve_type(strategy_row)
 
 
 def _infer_strategy_context_from_task_audit(strategy_id: str) -> dict | None:

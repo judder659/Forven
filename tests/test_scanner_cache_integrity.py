@@ -139,3 +139,20 @@ def test_invalid_execution_inputs_skip_with_a_revalidation_action(
     assert state["walks"] == 0
     assert "confirmation" in diagnostics[STRAT_ID]["reason"].lower()
     assert "contract" in diagnostics[STRAT_ID]["reason"].lower()
+
+
+def test_multi_coin_sweep_reuses_unchanged_paper_walks() -> None:
+    # One pass must fit even when several markets share a strategy ID.
+    frame = _frame(n=4)
+    result = KernelResult()
+    keys = [(str(sid), asset, "4h", ("closed",), "{}")
+            for sid in range(600) for asset in ("BTC", "ETH", "SOL")]
+    for key in keys:
+        scanner._kernel_walk_cache_put(key, frame, result)
+    hits = 0
+    for key in keys:
+        if scanner._kernel_walk_cache_get(key) is None:
+            scanner._kernel_walk_cache_put(key, frame, result)
+        else:
+            hits += 1
+    assert hits == len(keys)

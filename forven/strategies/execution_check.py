@@ -208,8 +208,9 @@ def _restore_target(row: dict[str, Any], accepted: dict[str, Any]) -> dict[str, 
     if not contract or not isinstance(contract.get("params"), dict):
         return None
     validated = dict(contract["params"])  # an empty set is valid: a strategy with no params
-    certification = importlib.import_module("forven.strategies.certification").certify_execution_strategy(
-        row.get("type") or row.get("runtime_type"), validated,
+    cert = importlib.import_module("forven.strategies.certification")
+    certification = cert.certify_execution_strategy(
+        cert.resolve_execution_strategy_type(row) or row.get("runtime_type"), validated,
     )
     if certification.format_error(context="params"):
         return None

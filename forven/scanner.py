@@ -3902,6 +3902,7 @@ def _report_execution_failure(strategy_id: str | None, action: str, trade_id: st
             title=f"Trade execution failed ({action})",
             summary=details,
             body=details,
+            metadata={"strategy_id": strategy_id, "action": action, "trade_id": trade_id},
             dedupe_key=f"trade_failed:{strategy_id}:{action}:{trade_id or ''}",
         )
     except Exception as exc:
@@ -8554,7 +8555,10 @@ def _resolve_kernel_strategy_instance(
 # expired together and the execution scan ran past its limit on a chain of
 # passes ~65 minutes apart after every 4h close (2026-11-05: 15 a day). A new
 # bar changes the key anyway, so staleness stays bounded by one bar.
-_KERNEL_WALK_CACHE_MAX_ENTRIES = 1024
+# Each coin in a paper container has its own walk. A sweep of ~1,700
+# legs evicted the previous sweep in order with a 1,024-entry LRU, forcing
+# unchanged bars to be simulated again before processing new signals.
+_KERNEL_WALK_CACHE_MAX_ENTRIES = 2048
 _KERNEL_WALK_CACHE: OrderedDict[tuple, tuple[float, tuple, pd.DataFrame, object]] = OrderedDict()
 _KERNEL_WALK_CACHE_LOCK = threading.Lock()
 _KERNEL_WALK_CACHE_TTL_SECONDS = 3600.0
@@ -8986,6 +8990,20 @@ def manage_positions_via_kernel(strat_id: str, strat: dict, *, account_equity=No
                 strat_id, label, timeframe, _age_since_close, _max_bars,
             )
 
+    # A bar-count cutoff can leave a pending 4h order eligible for hours.
+    # Match recorded positions first (a pending entry can identify a held
+    # trade), then expire only unfilled paper entries. Do not let a later
+    # catch-up or completed round trip recreate a missed entry as evidence.
+    expired_entries: list[dict] = []
+    if not is_live:
+        fresh_plan = []
+        for action in actions_plan:
+            if action.kind in {"open", "backfill"} and not check_signal_freshness(action.entry_time)[0]:
+                expired_entries.append({"direction": action.direction, "entry_time": action.entry_time})
+                continue
+            fresh_plan.append(action)
+        actions_plan = fresh_plan
+
     # A FILL-NOW entry opens at the REAL current price + wall-clock NOW (a market order placed
     # the moment we detect the signal), NOT the historical fill bar. The TIME is ALWAYS now; the
     # PRICE comes from _fill_now_mark, which anchors to the CANDLE feed (the chart's price) and
@@ -9175,6 +9193,11 @@ def manage_positions_via_kernel(strat_id: str, strat: dict, *, account_equity=No
                     )
                     out.append(f"BLOCKED {asset} — real account equity unavailable for live sizing")
                     continue
+                # Fetching a mark, closing a prior trade or waiting for the
+                # ledger can consume the remaining entry window.
+                if not is_live and not check_signal_freshness(a.entry_time)[0]:
+                    expired_entries.append({"direction": a.direction, "entry_time": a.entry_time})
+                    continue
                 msg = open_applier(strat_id, strat, a, sizing_equity=sizing_equity, leverage=leverage,
                                    current_price=hop_price, current_time=hop_time)
             elif a.kind in ("close", "backfill"):
@@ -9241,6 +9264,8 @@ def manage_positions_via_kernel(strat_id: str, strat: dict, *, account_equity=No
             "blocked_reason": strat.get("execution_identity_error"),
             "runtime_type": strategy_type, "actions": out,
         }
+        if expired_entries:
+            diagnostics[strat_id]["expired_paper_entries"] = expired_entries
     return out
 
 
@@ -9427,8 +9452,8 @@ def _scan_asset_group(
             # outage) would generate live signals and size/stop orders off
             # hours-old prices. Block this strategy for the cycle when the last
             # closed bar is older than N bar-durations past its own close (scales
-            # across 1m..1d). The dedicated check_signal_freshness() gate is dead
-            # code (never wired); this is the real gate. Default 2 bars of headroom
+            # across 1m..1d). Paper entry age is checked separately against
+            # the intended fill time. Default 2 bars of headroom
             # past close avoids false blocks during normal once-per-bar cadence.
             try:
                 _last_bar = strat_df.index[-1]
@@ -10815,12 +10840,8 @@ def check_signal_freshness(signal_timestamp: str | None, max_age_seconds: int = 
 
     Returns (is_fresh, age_seconds).
     """
-    if not signal_timestamp:
+    stamp = _parse_iso_ts(signal_timestamp)
+    if stamp is None:
         return False, float("inf")
-    try:
-        from datetime import datetime, timezone
-        sig_time = datetime.fromisoformat(signal_timestamp.replace("Z", "+00:00"))
-        age = (datetime.now(timezone.utc) - sig_time).total_seconds()
-        return age <= max_age_seconds, age
-    except Exception:
-        return False, float("inf")
+    age = (get_now() - stamp).total_seconds()
+    return 0 <= age <= max_age_seconds, age

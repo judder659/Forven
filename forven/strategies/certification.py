@@ -95,6 +95,37 @@ class StrategyExecutionCertification:
         return reason
 
 
+def resolve_execution_strategy_type(strategy_row: object) -> str | None:
+    """Return the column that names the EXECUTABLE type for a strategies row.
+
+    Dropzone/imported strategies carry a bare ``type`` (the author's TYPE_NAME)
+    plus a namespaced ``runtime_type`` (``imported__<module>``) that routes
+    execution through the sandbox worker. Execution entry points must resolve
+    the runtime_type: the bare type's source file was moved to ``imported/`` at
+    registration, so resolving it scans ``custom/`` and lands on the orphan
+    guard.
+    """
+    from forven.strategies.sandbox_proxy import is_sandbox_only_type
+
+    if strategy_row is None:
+        return None
+
+    def _column(key: str) -> object:
+        try:
+            if isinstance(strategy_row, dict):
+                return strategy_row.get(key)
+            return strategy_row[key]
+        except (IndexError, KeyError, TypeError):
+            return None
+
+    runtime_type = str(_column("runtime_type") or "").strip()
+    if runtime_type and is_sandbox_only_type(runtime_type):
+        return runtime_type
+    bare = _column("type")
+    text = str(bare).strip() if bare is not None else ""
+    return text or None
+
+
 def certify_execution_strategy(
     strategy_type: str | None,
     raw_params: dict | None,
@@ -190,5 +221,6 @@ __all__ = [
     "certification_status_reason",
     "certify_execution_strategy",
     "classify_failure_tier",
+    "resolve_execution_strategy_type",
     "resolve_initial_stage",
 ]
