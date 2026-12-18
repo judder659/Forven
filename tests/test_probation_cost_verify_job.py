@@ -204,9 +204,7 @@ def test_review_all_pending_holds_mismatch_without_aborting_siblings(
         notified.append({"event_type": event_type, **kwargs})
         raise RuntimeError("notification backend offline")
 
-    monkeypatch.setattr("forven.notifications.emit_notification", fake_notify)
-
-    summary = costs.review_all_pending()
+    summary = costs.review_all_pending(notify=fake_notify)
     assert summary == {
         "checked_strategies": 2,
         "verified_trades": 2,
@@ -396,4 +394,6 @@ def test_scheduler_registers_and_dispatches_probation_cost_verify(
     assert note == "2 verified, 1 held, 0 stale, 0 error(s)"
     assert len(seen) == 1
     assert seen[0][0] != main_thread
-    assert seen[0][1] == {}
+    assert set(seen[0][1]) == {"max_strategies", "notify"}
+    assert seen[0][1]["max_strategies"] == 50
+    assert callable(seen[0][1]["notify"])

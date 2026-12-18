@@ -2594,3 +2594,8 @@ def _refresh_ready(cfg: dict, k: dict, auto: dict, out: dict) -> None:
     # when it becomes ready again.
     still = sorted(e["strategy_id"] for e in ready if e["eligible"])
     _db().kv_set(READY_KV_KEY, _ready_payload(ready, k, cfg=cfg, notified=still))
+
+
+def review_pending_costs(*, max_strategies: int = 50, notify: Any = None) -> dict[str, Any]:
+    """Run the read-only netted-cost verification sweep via the lazy probation_costs boundary."""
+    return _mod("forven.probation_costs").review_all_pending(max_strategies=max_strategies, notify=notify)

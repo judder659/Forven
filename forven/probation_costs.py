@@ -247,14 +247,14 @@ def _reconcile_trades(
     return verified, held
 
 
-def _notify_held(sid: str, held: list[tuple[str, str]]) -> None:
+def _notify_held(sid: str, held: list[tuple[str, str]], notify: Callable[..., Any] | None) -> None:
+    if notify is None:
+        return
     reasons = sorted({reason for _, reason in held})
     trade_ids = [trade_id for trade_id, _ in held]
     dedupe_key = f"probation_cost_held:{sid}:{_digest(reasons)[:16]}"
     try:
-        from forven.notifications import emit_notification
-
-        emit_notification(
+        notify(
             "probation_cost_held",
             severity="warn",
             source="probation_costs",
@@ -303,7 +303,9 @@ def review(sid: str, version: str) -> dict:
     return {**probation.status(sid), "cost_review": {"verified": len(verified), "held": held}}
 
 
-def review_all_pending(*, max_strategies: int = 50) -> dict[str, Any]:
+def review_all_pending(
+    *, max_strategies: int = 50, notify: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
     """Read-only sweep verifying pending netted live closes across probation strategies.
 
     Fetches venue fills and funding once across the combined pending window outside
@@ -431,6 +433,6 @@ def review_all_pending(*, max_strategies: int = 50) -> dict[str, Any]:
 
         if held:
             summary["held_trades"] += len(held)
-            _notify_held(sid, held)
+            _notify_held(sid, held, notify)
 
     return summary

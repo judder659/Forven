@@ -1877,15 +1877,14 @@ async def run_job(job: dict) -> tuple[str, str | None]:
 
         # Read-only netted-cost verification for closed live probation trades.
         if kind == "probation_cost_verify":
-            from forven.probation_costs import review_all_pending
+            from forven.notifications import emit_notification
+            from forven.probation import review_pending_costs
 
-            kwargs = (
-                {"max_strategies": int(payload["max_strategies"])}
-                if isinstance(payload, dict) and payload.get("max_strategies") is not None
-                else {}
-            )
+            kwargs: dict[str, object] = {"notify": emit_notification}
+            if isinstance(payload, dict) and payload.get("max_strategies") is not None:
+                kwargs["max_strategies"] = int(payload["max_strategies"])
             result = await _run_sync_job(
-                review_all_pending,
+                review_pending_costs,
                 timeout_seconds=_PROBATION_COST_VERIFY_TIMEOUT,
                 **kwargs,
             )
