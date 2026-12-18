@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import sqlite3
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
@@ -831,7 +833,181 @@ def _research_panel(universe: list[str], created_at: str) -> tuple[list[Probe], 
     return studies, end.isoformat(), fee, slippage
 
 
-def _plan_questions(slots: list[tuple[int, str | None]], universe: list[str]) -> dict[int, Assignment]:
+def _finite_number(value: object) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
+
+
+def _load_cycle_discovery_feedback() -> dict[str, Any]:
+    """Load read-only live attribution and holdout-budget status for one creation cycle."""
+    from forven.creation_research import empty_discovery_feedback, load_discovery_feedback
+
+    try:
+        with get_db() as conn:
+            return load_discovery_feedback(conn)
+    except Exception:
+        log.warning("Discovery live/budget feedback unavailable. Keeping research open.", exc_info=True)
+        return empty_discovery_feedback()
+
+
+def format_discovery_feedback(feedback: Mapping[str, Any] | None) -> str:
+    """Render a concise, factual live-performance and budget note for explore tasks.
+
+    Returns an empty string when ``feedback`` has no actionable signal. Never
+    includes sealed holdout dates, scores, Sharpe ratios, PnL, or verdicts.
+    """
+    if not isinstance(feedback, Mapping) or not feedback:
+        return ""
+    from forven.creation_research import MIN_LIVE_DECAY_COUNT
+
+    bullets: list[str] = []
+
+    raw_exhausted = feedback.get("exhausted_families")
+    if isinstance(raw_exhausted, (list, tuple, set)):
+        counts = feedback.get("family_budget_counts")
+        counts_map = counts if isinstance(counts, Mapping) else {}
+        try:
+            limit = int(feedback.get("max_family_shots") or 0)
+        except (TypeError, ValueError):
+            limit = 0
+        items: list[str] = []
+        for family in raw_exhausted:
+            fam = str(family or "").strip()
+            if not fam:
+                continue
+            if limit > 0 and fam in counts_map:
+                try:
+                    spent = int(counts_map[fam])
+                    items.append(f"{fam} ({spent}/{limit})")
+                    continue
+                except (TypeError, ValueError):
+                    pass
+            items.append(fam)
+        if items:
+            bullets.append(
+                "Avoid proposing these strategy families this quarter — quarterly holdout budget exhausted: "
+                + ", ".join(items[:10])
+                + "."
+            )
+
+    raw_decay = feedback.get("family_decay")
+    if isinstance(raw_decay, Mapping):
+        negative: list[tuple[float, str, int]] = []
+        positive: list[tuple[float, str, int]] = []
+        for family, stats in raw_decay.items():
+            fam = str(family or "").strip()
+            if not fam or fam == "unknown" or not isinstance(stats, Mapping):
+                continue
+            raw_count = stats.get("live_count", stats.get("count", 0))
+            if isinstance(raw_count, bool):
+                continue
+            try:
+                live_count = int(raw_count or 0)
+            except (TypeError, ValueError):
+                continue
+            decay_bps = _finite_number(stats.get("decay_bps"))
+            if live_count < MIN_LIVE_DECAY_COUNT or decay_bps is None:
+                continue
+            if decay_bps < 0:
+                negative.append((decay_bps, fam, live_count))
+            else:
+                positive.append((decay_bps, fam, live_count))
+        if negative:
+            negative.sort(key=lambda item: (item[0], item[1]))
+            formatted = ", ".join(f"{fam} ({bps:+.1f} bps, {cnt} closes)" for bps, fam, cnt in negative[:5])
+            bullets.append(
+                f"Families with negative live-vs-confirmation decay (>={MIN_LIVE_DECAY_COUNT} verified closes): "
+                f"{formatted}."
+            )
+        if positive:
+            positive.sort(key=lambda item: (-item[0], item[1]))
+            formatted = ", ".join(f"{fam} ({bps:+.1f} bps, {cnt} closes)" for bps, fam, cnt in positive[:5])
+            bullets.append(
+                f"Families with non-negative live-vs-confirmation decay (>={MIN_LIVE_DECAY_COUNT} verified closes): "
+                f"{formatted}."
+            )
+
+    raw_close = feedback.get("close_reason_stats")
+    if isinstance(raw_close, Mapping):
+        lag_notes: list[tuple[int, float, str]] = []
+        for reason, stats in raw_close.items():
+            key = str(reason or "").strip().lower()
+            if not key or not isinstance(stats, Mapping):
+                continue
+            raw_count = stats.get("count", 0)
+            if isinstance(raw_count, bool):
+                continue
+            try:
+                count = int(raw_count or 0)
+            except (TypeError, ValueError):
+                continue
+            if count <= 0:
+                continue
+            med_lag = _finite_number(stats.get("median_exit_lag_bps"))
+            mean_lag = _finite_number(stats.get("mean_exit_lag_bps"))
+            lag = med_lag if med_lag is not None else mean_lag
+            label = "median" if med_lag is not None else "mean"
+            if lag is None:
+                continue
+            if key == "take_profit" or (count >= 3 and lag >= 5.0):
+                priority_rank = 0 if key == "take_profit" else 1
+                lag_notes.append((priority_rank, -lag, f"{key} ({count} closes, {label} exit lag {lag:.1f} bps)"))
+        if lag_notes:
+            lag_notes.sort(key=lambda item: (item[0], item[1], item[2]))
+            bullets.append(
+                "Exit-reason lag observations: " + ", ".join(note for _, _, note in lag_notes[:3]) + "."
+            )
+
+    raw_pairs = feedback.get("overlap_pairs")
+    if isinstance(raw_pairs, (list, tuple)):
+        pair_notes: list[str] = []
+        for item in raw_pairs[:5]:
+            if not isinstance(item, Mapping):
+                continue
+            strat_a = str(item.get("strategy_a") or "").strip()
+            strat_b = str(item.get("strategy_b") or "").strip()
+            raw_co = item.get("co_entries", 0)
+            if isinstance(raw_co, bool):
+                continue
+            try:
+                co_entries = int(raw_co or 0)
+            except (TypeError, ValueError):
+                continue
+            if not strat_a or not strat_b or co_entries <= 0:
+                continue
+            jaccard = _finite_number(item.get("jaccard_overlap"))
+            jaccard_text = f", Jaccard {jaccard:.2f}" if jaccard is not None else ""
+            asset = str(item.get("asset") or "").strip().upper()
+            direction = str(item.get("direction") or "").strip().lower()
+            if asset and direction in {"long", "short"}:
+                pair_notes.append(f"{asset} {direction} ({strat_a} / {strat_b}, {co_entries} co-entries{jaccard_text})")
+            else:
+                pair_notes.append(f"{strat_a} / {strat_b} ({co_entries} co-entries{jaccard_text})")
+        if pair_notes:
+            bullets.append(
+                "High-overlap active pairs to avoid cloning: " + "; ".join(pair_notes) + "."
+            )
+
+    if not bullets:
+        return ""
+    return (
+        "Recent live performance & budget context\n"
+        "Read-only summary of recent closed live trades and quarterly holdout budget counts "
+        "(no sealed holdout metrics).\n"
+        + "\n".join(f"- {bullet}" for bullet in bullets)
+    )
+
+
+def _plan_questions(
+    slots: list[tuple[int, str | None]],
+    universe: list[str],
+    discovery_feedback: Mapping[str, Any] | None = None,
+) -> dict[int, Assignment]:
     if not slots:
         return {}
     from forven.creation_research import assign_questions
@@ -839,10 +1015,10 @@ def _plan_questions(slots: list[tuple[int, str | None]], universe: list[str]) ->
 
     recent = _previous_questions()
     try:
-        feedback = mechanism_outcome_stats()
+        outcomes = mechanism_outcome_stats()
     except Exception:
         log.warning("Creation feedback unavailable. Keeping research open.", exc_info=True)
-        feedback = {}
+        outcomes = {}
     studies, end, fee, slip = [], "", 0.0, 0.0
     if len(universe) >= 3 and 2 * (sum(bool(item[2]) for item in recent) + 1) <= len(recent) + len(slots):
         try:
@@ -852,7 +1028,7 @@ def _plan_questions(slots: list[tuple[int, str | None]], universe: list[str]) ->
             # validation, extend a date range or cause an external data fetch.
             log.warning("No matched event study available for this creation cycle", exc_info=True)
     return assign_questions(slots, probes=studies, end=end, fee_bps=fee, slippage_bps=slip,
-                            recent=recent, outcomes=feedback)
+                            recent=recent, outcomes=outcomes, feedback=discovery_feedback)
 
 
 def _log_idle(message: str) -> None:
@@ -914,7 +1090,9 @@ def run_creation_cycle() -> dict[str, Any]:
         (i, market) for i, market in enumerate(markets, start=counts["created_today"] + 1)
         if not (outside_sources and _is_outside_slot(i, share_pct))
     ]
-    assignments = _plan_questions(internal, universe)
+    discovery_feedback = _load_cycle_discovery_feedback() if internal else None
+    feedback_section = format_discovery_feedback(discovery_feedback)
+    assignments = _plan_questions(internal, universe, discovery_feedback)
     # A panel can outlast a mode change, another submission or UTC midnight.
     # Leave the new slot allocation to the next tick if this plan is stale.
     if not autonomous_hypothesis_generation_allowed(get_system_mode()):
@@ -942,6 +1120,8 @@ def run_creation_cycle() -> dict[str, Any]:
             if question.record.get("kind") == "challenge":
                 _selection_date(question.record.get("end_exclusive"))
             description += f"\n\nResearch question\n{question.brief}"
+            if question.record.get("kind") == "explore" and feedback_section:
+                description += f"\n\n{feedback_section}"
             input_data["discovery"] = dict(question.record)
             peers = [m for m in universe if m != market]
             if market and peers:
