@@ -201,7 +201,11 @@ def _execution(order: _Order, units: Decimal, coin: str, fills: dict[int, list[d
     # calculate actual cash flows from the constituent fills at full precision.
     tolerance = order.price * Decimal("1e-10")
     if len(times) > 1:
-        tolerance = max(tolerance, min(order.price * Decimal("1e-6"), Decimal("1e-8")))
+        # Hyperliquid reports multi-fill avgPx rounded to 5 significant figures
+        # (half-ULP = 0.5 * 10^(adjusted - 4)); constituent fills still govern
+        # actual cash flows at full precision.
+        half_ulp = Decimal("0.5") * (Decimal(10) ** (order.price.adjusted() - 4))
+        tolerance = max(tolerance, half_ulp + tolerance)
     if abs(notional / quantity - order.price) > tolerance:
         raise _Hold("price_mismatch")
     return _Execution(min(times), max(times), notional, fees)
