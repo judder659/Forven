@@ -197,6 +197,18 @@ def resolve_notification_policy(
             send_to_discord=bool(prefs.get("trade_blocked_to_discord", True)),
             cooldown_seconds=3600,
         )
+    elif event_type == "probation_cost_held":
+        # The probation netted-cost sweep runs hourly; held trades persist
+        # until reviewed or fixed, so coalesce repeats to once per 24h per
+        # strategy/trade-set/reason key.
+        policy.update(
+            delivery_mode="discord_immediate",
+            channel_name=channel_name or "alerts",
+            send_to_discord=_category_discord_enabled(category, prefs),
+            cooldown_seconds=86400,
+        )
+        if not policy["send_to_discord"]:
+            policy["delivery_mode"] = "app_only"
     elif event_type == "agent_task_completed":
         send_to_discord = bool(prefs.get("agent_completion_to_discord", False)) or bool(
             metadata.get("needs_review") or metadata.get("approval_required")

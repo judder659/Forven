@@ -98,6 +98,25 @@ def test_splits_rebates_and_vwap_rounding() -> None:
     assert not reconcile(trade, [trade], [first, second, last], [])["ok"]
 
 
+def test_multi_fill_accepts_five_sig_fig_exchange_avg_px_rounding() -> None:
+    trade = _trade(size=-83, end=45)
+    trade["asset"] = "ADA"
+    trade["fill_entry_price"] = 0.12757
+    trade["fill_exit_price"] = 0.12937
+    entry_fill, exit_a = _fills(trade)
+    exit_a.update(sz="82.0", px="0.12937", fee="0.004582")
+    exit_b = {**exit_a, "tid": exit_a["tid"] + 1, "sz": "1.0", "px": "0.12938", "fee": "0.000055"}
+    result = reconcile(trade, [trade], [entry_fill, exit_a, exit_b], [])
+    assert result["ok"] is True
+    # Actual cash flows come from constituent fills (82 * 0.12937 + 1 * 0.12938), not rounded avgPx.
+    expected_gross = (0.12757 * 83.0) - (0.12937 * 82.0 + 0.12938 * 1.0)
+    expected_fees = 0.03 + 0.004582 + 0.000055
+    assert result["net_usd"] == pytest.approx(expected_gross - expected_fees)
+    # Off by a full 5th-sig-fig ULP (beyond half-ULP rounding) still fails closed.
+    trade["fill_exit_price"] = 0.12938
+    assert reconcile(trade, [trade], [entry_fill, exit_a, exit_b], []) == {"ok": False, "reason": "price_mismatch"}
+
+
 def test_other_assets_and_payments_outside_window_do_not_count() -> None:
     trade = _trade(start=70, end=80)
     payments = [_payment(60), _payment(120), {"delta": {"coin": "BTC"}}]

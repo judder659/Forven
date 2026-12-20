@@ -465,3 +465,66 @@ def test_capped_sweep_rotates_past_permanent_holds(forven_db: object, monkeypatc
     assert costs.review_all_pending(max_strategies=1)["held_trades"] == 1
     assert not db.kv_get(costs._KEY + first[0])
     assert "2" in db.kv_get(costs._KEY + second[0])
+
+
+def test_probation_cost_held_policy_dedupes_hourly_repeats_and_alerts_on_new_trade(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven.notification_policy import resolve_notification_policy
+    from forven.notifications import emit_notification
+
+    policy = resolve_notification_policy(
+        {"event_type": "probation_cost_held", "severity": "warn", "metadata": {"execution_type": "live"}}
+    )
+    assert policy["cooldown_seconds"] == 86400
+
+    sid, rep = _seed_probation_strategy(monkeypatch)
+    t1 = (_REVIEW + timedelta(hours=3)).replace(minute=5, second=4, microsecond=0)
+    fills1, funding1 = _add_netted_trade(
+        sid, rep, hour_id=1, start=t1, end=t1 + timedelta(minutes=70), entry_oid=10, exit_oid=12, include_fee=False,
+    )
+    monkeypatch.setattr(costs, "_account", lambda: (True, "a"))
+    monkeypatch.setattr(costs, "_read_account", lambda *a: (fills1, funding1))
+
+    # First sweep stores/emits; immediate repeat with same held trade + reason is suppressed.
+    costs.review_all_pending(notify=emit_notification)
+    costs.review_all_pending(notify=emit_notification)
+    with db.get_db() as conn:
+        statuses = [
+            r["status"]
+            for r in conn.execute(
+                "SELECT status FROM notifications WHERE event_type = 'probation_cost_held' ORDER BY id ASC"
+            ).fetchall()
+        ]
+    assert len(statuses) == 2
+    assert statuses[0] in ("stored", "delivered", "new")
+    assert statuses[1] == "suppressed"
+
+    # A second held trade on the same strategy gets a distinct dedupe key and alerts immediately.
+    t2 = (_REVIEW + timedelta(hours=6)).replace(minute=5, second=4, microsecond=0)
+    fills2, funding2 = _add_netted_trade(
+        sid, rep, hour_id=2, start=t2, end=t2 + timedelta(minutes=70), entry_oid=20, exit_oid=22, include_fee=False,
+    )
+    monkeypatch.setattr(costs, "_read_account", lambda *a: (fills1 + fills2, funding1 + funding2))
+    costs.review_all_pending(notify=emit_notification)
+    with db.get_db() as conn:
+        statuses = [
+            r["status"]
+            for r in conn.execute(
+                "SELECT status FROM notifications WHERE event_type = 'probation_cost_held' ORDER BY id ASC"
+            ).fetchall()
+        ]
+    assert len(statuses) == 3
+    assert statuses[2] in ("stored", "delivered", "new")
+
+    # Once both trades verify, open probation_cost_held notifications for the strategy auto-acknowledge.
+    fills1[0]["fee"] = "0.04"
+    fills2[0]["fee"] = "0.04"
+    summary = costs.review_all_pending(notify=emit_notification)
+    assert summary["verified_trades"] == 2 and summary["held_trades"] == 0
+    with db.get_db() as conn:
+        open_count = conn.execute(
+            "SELECT COUNT(*) FROM notifications WHERE event_type = 'probation_cost_held' "
+            "AND status NOT IN ('acknowledged', 'suppressed')"
+        ).fetchone()[0]
+    assert open_count == 0

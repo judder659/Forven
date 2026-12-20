@@ -282,7 +282,7 @@ def _notify_held(sid: str, held: list[tuple[str, str]], notify: Callable[..., An
         return
     reasons = sorted({reason for _, reason in held})
     trade_ids = [trade_id for trade_id, _ in held]
-    dedupe_key = f"probation_cost_held:{sid}:{_digest(reasons)[:16]}"
+    dedupe_key = f"probation_cost_held:{sid}:{_digest([sorted(trade_ids), reasons])[:16]}"
     try:
         notify(
             "probation_cost_held",
@@ -301,6 +301,15 @@ def _notify_held(sid: str, held: list[tuple[str, str]], notify: Callable[..., An
         )
     except Exception as exc:  # noqa: BLE001 — best-effort alert never fails the sweep
         log.warning("Probation cost-held notification failed for %s: %s", sid, exc)
+
+
+def _clear_held_notifications(sid: str) -> None:
+    try:
+        from forven.notifications import acknowledge_open_by_dedupe_key
+
+        acknowledge_open_by_dedupe_key(like=f"probation_cost_held:{sid}:%", event_type="probation_cost_held")
+    except Exception as exc:  # noqa: BLE001 — best-effort cleanup never fails the sweep
+        log.warning("Probation cost-held notification cleanup failed for %s: %s", sid, exc)
 
 
 def review(sid: str, version: str) -> dict:
@@ -467,5 +476,7 @@ def review_all_pending(
         if held:
             summary["held_trades"] += len(held)
             _notify_held(sid, held, notify)
+        elif verified and notify is not None:
+            _clear_held_notifications(sid)
 
     return summary
