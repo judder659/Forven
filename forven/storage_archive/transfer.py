@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import shutil
 import tempfile
@@ -19,6 +20,7 @@ from forven.storage_archive import codec, sources, state
 from forven.storage_archive.codec import ArchiveError, Receipt
 from forven.storage_archive.sources import Source
 
+log = logging.getLogger(__name__)
 CHANGED = "A file changed during verification. Keep your originals and preview the transfer again."
 
 
@@ -107,7 +109,7 @@ def _cache_snapshot(copy: Verified, settings: dict, key: bytes) -> int:
     size = copy.path.stat().st_size
     reserve = max(MIN_FREE_SPACE_RESERVE_BYTES, copy.receipt.size)
     if shutil.disk_usage(directory).free < reserve + size:
-        raise ArchiveError("Free space for a compressed local restore point, then retry. Local snapshots were kept.")
+        raise ArchiveError("Not enough free space for a compressed local restore point")
     with tempfile.TemporaryDirectory(dir=directory) as tmp:
         stage = Path(tmp) / "copy"
         with open(copy.path, "rb", opener=results.open_result_file) as src, stage.open("xb") as out:
@@ -149,9 +151,16 @@ def _remove_detached(paths: list[Path], copies: list[Verified]) -> int:
 
 
 def retire_snapshot(copy: Verified, settings: dict, key: bytes) -> int | None:
+    """Free the local snapshot once its copy on the archive drive has verified.
+
+    The local copy is removed BEFORE the compressed restore point is refreshed.
+    The restore point is a convenience for when the drive is offline; the
+    verified copy on the drive is the backup. Requiring room for the restore
+    point first meant a full disk kept every local snapshot, which is how the
+    disk filled and later snapshots were refused.
+    """
     if not settings["remove_local"] or not copy.source.backup:
         return None
-    cache_growth = _cache_snapshot(copy, settings, key)
     copy.recheck(state.target(settings))
     directory = copy.source.path.parent
     with FileLock(str(directory / ".database-backup.lock"), timeout=0), state.settings_lock():
@@ -159,7 +168,18 @@ def retire_snapshot(copy: Verified, settings: dict, key: bytes) -> int | None:
         if not copy.source.unchanged():
             return None
         paths = results._quarantine(directory, [copy.source.file])
-    return max(0, _remove_detached(paths, [copy]) - cache_growth) if paths else None
+    if not paths:
+        return None
+    freed = _remove_detached(paths, [copy])
+    try:
+        cache_growth = _cache_snapshot(copy, settings, key)
+    except (ArchiveError, OSError) as exc:
+        # Never fail a verified transfer over the optional local restore point.
+        # The previous restore point, if any, is left in place.
+        reason = str(exc) if isinstance(exc, ArchiveError) else type(exc).__name__
+        log.warning("Skipped refreshing the local restore point (%s). The copy on the archive drive verified.", reason)
+        cache_growth = 0
+    return max(0, freed - cache_growth)
 
 
 def retire_results(copies: list[Verified], settings: dict) -> tuple[int, int]:
