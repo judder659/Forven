@@ -500,3 +500,90 @@ def test_system_paused_refusals_stop_blocking_once_resumed(forven_db, monkeypatc
     monkeypatch.setattr(risk, "is_system_paused", lambda: False)
     row = _by_id(build_live_fleet(now=NOW))["S1"]
     assert row["state"] == "watching" and row["blocked_entries"]["count"] == 0
+
+
+def test_execution_contract_refusals_clear_once_binding_passes(forven_db, monkeypatch):
+    import forven.strategies.execution_contract as ec
+
+    engine_refusal = "Execution differs from its promotion backtest: engine changed; revalidation required"
+    paper_engine_refusal = f"BLOCKED BTC open — {engine_refusal}"
+    failed_open = "LIVE-KERNEL-OPEN BTC FAILED — refusing to open E7275 without a protective stop"
+
+    for sid in ("S1", "S2", "S3", "S4"):
+        _strategy(sid)
+        _scan(sid, _ago(minutes=1))
+    _strategy("P1", stage="paper")
+    _scan("P1", _ago(minutes=1))
+
+    # S1: engine-changed refusal only -> clears when binding passes, keeps history.
+    _blocked_entry("S1", _ago(days=1), engine_refusal)
+    # S2: older engine-changed refusal + drained failed-open refusal (S21229 shape).
+    _blocked_entry("S2", _ago(hours=26), engine_refusal)
+    _blocked_entry("S2", _ago(hours=22), failed_open)
+    # S3: engine-changed refusal + another unrelated active refusal -> stays blocked.
+    _blocked_entry("S3", _ago(days=1), engine_refusal)
+    _blocked_entry("S3", _ago(days=2), "BLOCKED BTC live — book budget: holds $272; adding $332")
+    # S4: open position whose exit was refused for unverified execution settings.
+    _trade("E4", "S4", status="OPEN", opened=_ago(hours=6))
+    _blocked_exit("S4", _ago(hours=2), "Live execution settings are unverified")
+    # P1: paper-prefixed refusal.
+    _blocked_entry("P1", _ago(days=1), paper_engine_refusal)
+
+    # Binding still failing: everything remains blocked / exit_blocked.
+    monkeypatch.setattr(ec, "execution_binding", lambda row, read_conn=None: ({}, engine_refusal))
+    rows_fail = _by_id(build_live_fleet(now=NOW))
+    assert rows_fail["S1"]["state"] == "blocked"
+    assert rows_fail["S2"]["state"] == "blocked"
+    assert rows_fail["S3"]["state"] == "blocked"
+    assert rows_fail["S4"]["state"] == "exit_blocked"
+
+    # Binding now passes (revalidated): S1, S2, S4, P1 clear while preserving history;
+    # S3 stays blocked on its unrelated active refusal.
+    monkeypatch.setattr(ec, "execution_binding", lambda row, read_conn=None: ({"version": 2}, None))
+    rows_ok = _by_id(build_live_fleet(now=NOW))
+    assert rows_ok["S1"]["state"] == "watching"
+    assert rows_ok["S1"]["blocked_entries"]["count"] == 1
+    assert rows_ok["S1"]["blocked_entries"]["in_force_at"] is None
+    assert rows_ok["S2"]["state"] == "watching"
+    assert rows_ok["S2"]["blocked_entries"]["count"] == 2
+    assert rows_ok["S3"]["state"] == "blocked"
+    assert rows_ok["S4"]["state"] == "in_position"
+    assert rows_ok["S4"]["blocked_exits"]["positioned_count"] == 1
+
+    from forven.api_domains.live_fleet import build_paper_fleet
+
+    paper_rows = _by_id(build_paper_fleet(now=NOW))
+    assert paper_rows["P1"]["state"] == "watching"
+    assert paper_rows["P1"]["blocked_entries"]["count"] == 1
+
+
+def test_execution_binding_check_fails_closed_on_error(forven_db, monkeypatch):
+    import forven.strategies.execution_contract as ec
+
+    _strategy("S1")
+    _scan("S1", _ago(minutes=1))
+    _blocked_entry("S1", _ago(days=1), "Execution differs from its promotion backtest: engine changed; revalidation required")
+
+    def boom(row, read_conn=None):
+        raise RuntimeError("db read failed")
+
+    monkeypatch.setattr(ec, "execution_binding", boom)
+    assert _by_id(build_live_fleet(now=NOW))["S1"]["state"] == "blocked"
+
+
+def test_worker_queue_timeout_clears_after_a_healthy_scan(forven_db):
+    queue_timeout = "run_strategy_execution failed: isolated signal worker queue timed out before execution"
+    _strategy("S1")
+    _strategy("S2")
+    _strategy("S3")
+    _blocked_entry("S1", _ago(days=3), queue_timeout)
+    _scan("S1", _ago(minutes=1))
+    _blocked_entry("S2", _ago(minutes=1), queue_timeout)
+    _blocked_entry("S3", _ago(days=3), "run_strategy_execution failed: ZeroDivisionError: division by zero")
+    _scan("S3", _ago(minutes=1))
+
+    rows = _by_id(build_live_fleet(now=NOW))
+    assert rows["S1"]["state"] == "watching"
+    assert rows["S1"]["blocked_entries"]["count"] == 0
+    assert rows["S2"]["state"] == "blocked"
+    assert rows["S3"]["state"] == "blocked"  # real execution errors never auto-clear

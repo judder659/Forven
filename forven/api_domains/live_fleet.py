@@ -72,11 +72,24 @@ _SCANNER_TS_FORMAT = "%Y-%m-%dT%H:%M:%S+00:00"
 # (order sizes rounded under the exchange minimum) had already been fixed.
 _RETRY_BRAKE_MARKERS = ("failed-open breaker", "failed-open cooldown")
 _DEFAULT_FAILED_OPEN_WINDOW = timedelta(hours=6)
+# Execution-contract refusals (strategies/execution_contract.py) emitted before
+# a strategy was revalidated or restored to its validated settings. Once the
+# strategy's current execution binding passes again, those older rows remain in
+# the 30-day history for the Why tab but no longer hold it in BLOCKED.
+_EXECUTION_CONTRACT_MARKERS = (
+    "execution differs from its promotion backtest:",
+    "live execution settings are unverified",
+    "promotion execution settings are unverified",
+)
 _NUMBER_RE = re.compile(r"\d[\d,]*(?:\.\d+)?")
 # Refusals where the scanner could not get candles to evaluate the strategy at
 # all. They are outages, not decisions: once a later scan of the same strategy
 # runs on fresh data, the outage is over and its refusals stop being alerts.
-TRANSIENT_REFUSAL_PREFIXES = ("candle fetch failed", "insufficient candle history")
+TRANSIENT_REFUSAL_PREFIXES = (
+    "candle fetch failed",
+    "insufficient candle history",
+    "run_strategy_execution failed: isolated signal worker queue timed out",
+)
 # Out-of-sample backtest fields the trading desk compares live results against.
 _BACKTEST_KEYS = (
     "total_trades", "wins", "losses", "win_rate", "profit_factor", "avg_trade_pct",
@@ -378,10 +391,39 @@ def _failed_open_window() -> timedelta:
     return timedelta(hours=hours) if hours > 0 else _DEFAULT_FAILED_OPEN_WINDOW
 
 
-def _in_force_at(rows: list[Any], now: datetime, brake_window: timedelta) -> str | None:
+def is_execution_contract_refusal(reason: object) -> bool:
+    """True for a refusal caused by an invalid or stale execution binding."""
+    text = str(reason or "").strip().lower()
+    return any(marker in text for marker in _EXECUTION_CONTRACT_MARKERS)
+
+
+def _execution_binding_ok(conn: Any, strategy_id: str) -> bool:
+    """True only when the strategy currently passes execution_binding (fail-closed)."""
+    try:
+        row = conn.execute("SELECT * FROM strategies WHERE id = ?", (strategy_id,)).fetchone()
+        if row is None:
+            return False
+        execution_binding = importlib.import_module("forven.strategies.execution_contract").execution_binding
+        _, error = execution_binding(dict(row), read_conn=conn)
+        return error is None
+    except Exception as exc:  # noqa: BLE001 — fail closed: keep the block visible if verification fails
+        log.debug("Live fleet: execution binding check failed for %s: %s", strategy_id, exc)
+        return False
+
+
+def _in_force_at(
+    rows: list[Any],
+    now: datetime,
+    brake_window: timedelta,
+    *,
+    execution_ok: bool = False,
+) -> str | None:
     """Time of the newest refusal still in force (rows are newest first)."""
     for row in rows:
-        if not is_retry_brake_refusal(row["block_reason"]):
+        reason = row["block_reason"]
+        if execution_ok and is_execution_contract_refusal(reason):
+            continue
+        if not is_retry_brake_refusal(reason):
             return row["ts"]
         at = _parse_ts(row["ts"])
         if at is not None and now - at <= brake_window:
@@ -390,7 +432,11 @@ def _in_force_at(rows: list[Any], now: datetime, brake_window: timedelta) -> str
 
 
 def _blocked_entries(
-    rows: list[Any], now: datetime | None = None, brake_window: timedelta | None = None
+    rows: list[Any],
+    now: datetime | None = None,
+    brake_window: timedelta | None = None,
+    *,
+    execution_ok: bool = False,
 ) -> dict[str, Any]:
     summary: dict[str, Any] = {
         "count": len(rows),
@@ -404,7 +450,14 @@ def _blocked_entries(
         return summary
     summary["last_at"] = rows[0]["ts"]
     summary["in_force_at"] = (
-        _in_force_at(rows, now, brake_window or _DEFAULT_FAILED_OPEN_WINDOW) if now is not None else rows[0]["ts"]
+        _in_force_at(
+            rows,
+            now,
+            brake_window or _DEFAULT_FAILED_OPEN_WINDOW,
+            execution_ok=execution_ok,
+        )
+        if now is not None
+        else rows[0]["ts"]
     )
     summary["last_reason"] = rows[0]["block_reason"]
     groups: dict[str, dict[str, Any]] = {}
@@ -421,6 +474,8 @@ def _blocked_entries(
 def _blocked_exits(
     rows: list[Any],
     intervals: list[tuple[datetime, datetime | None]],
+    *,
+    execution_ok: bool = False,
 ) -> dict[str, Any]:
     """Refused exit signals, split by whether a position was open at the time.
 
@@ -443,6 +498,8 @@ def _blocked_exits(
         if not held_at(intervals, _parse_ts(row["ts"])):
             continue
         summary["positioned_count"] += 1
+        if execution_ok and is_execution_contract_refusal(row["block_reason"]):
+            continue
         if summary["last_positioned_at"] is None:
             summary["last_positioned_at"] = row["ts"]
             summary["last_positioned_reason"] = row["block_reason"]
@@ -656,8 +713,17 @@ def build_fleet(mode: str = "live", now: datetime | None = None) -> dict[str, An
                 netting_on=netting_on,
                 system_paused=system_paused,
             )
-            blocked = _blocked_entries(refusals["entry"], now, brake_window)
-            blocked_exits = _blocked_exits(refusals["exit"], intervals_by_strategy[sid])
+            has_contract_refusal = any(
+                is_execution_contract_refusal(r["block_reason"])
+                for r in (*refusals["entry"], *refusals["exit"])
+            )
+            execution_ok = _execution_binding_ok(conn, sid) if has_contract_refusal else False
+            blocked = _blocked_entries(
+                refusals["entry"], now, brake_window, execution_ok=execution_ok
+            )
+            blocked_exits = _blocked_exits(
+                refusals["exit"], intervals_by_strategy[sid], execution_ok=execution_ok
+            )
             last_scan = _last_scan(conn, sid)
             trade_row = stats.get(sid, {})
             open_ids = [tid for tid in str(trade_row.get("open_ids") or "").split(",") if tid]
