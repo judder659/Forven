@@ -234,6 +234,20 @@ def _sse_data(line: str) -> str | None:
     return payload or None
 
 
+class ResponsesOverloaded(RuntimeError):
+    """The provider rejected this turn because capacity was unavailable."""
+
+
+def _response_error(event: dict) -> RuntimeError:
+    message = f"Responses API error: {_error_message(event)}"
+    response = event.get("response")
+    errors = (event, event.get("error"), response.get("error") if isinstance(response, dict) else None)
+    if any(isinstance(error, dict) and error.get("code") in ("overloaded", "server_overloaded", "model_overloaded")
+           for error in errors):
+        return ResponsesOverloaded(message)
+    return RuntimeError(message)
+
+
 def _error_message(event: dict) -> str:
     """Best-effort human message from an ``error`` / ``response.failed`` event."""
     err = event.get("error")
@@ -358,7 +372,7 @@ async def stream_responses(
                 etype = str(event.get("type") or "")
 
                 if etype == "error" or etype == "response.failed":
-                    raise RuntimeError(f"Responses API error: {_error_message(event)}")
+                    raise _response_error(event)
 
                 if etype.endswith("output_text.delta"):
                     delta = event.get("delta")

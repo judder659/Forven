@@ -577,6 +577,27 @@ def _reviewed_live_periods(
     return periods if periods[-1][2] == current else None
 
 
+def _entry_approval(
+    trade: dict, opened: datetime, sd: dict, coin: str, contract: dict,
+    periods: list[tuple[int, datetime, dict]],
+) -> tuple[dict, bool]:
+    """Match the accepted period at entry, including a switch away and back."""
+    binding, previous = contract, False
+    if periods:
+        period = next((item for item in reversed(periods) if item[1] <= opened), None)
+        if not period:
+            return {}, False
+        binding, previous = period[2], period[0] != periods[-1][0]
+    result_id, timeframe = binding.get("result_id"), binding.get("timeframe")
+    if (sd.get("kernel_managed") == 1 and result_id and sd.get("validation_result_id") == result_id
+            and (not sd.get("validation_timeframe") or sd["validation_timeframe"] == timeframe)
+            and coin and str(trade["asset"]).upper() == coin
+            and str(trade["direction"]).lower() in _allowed_sides(binding)
+            and timeframe and trade["timeframe"] == timeframe):
+        return binding, previous
+    return {}, False
+
+
 def _live_inputs(
     strategy_id: str, since: str | None, *, conn: Any = None, cfg: dict | None = None,
 ) -> tuple[list[dict], str, dict, list[tuple[int, datetime, dict]] | None, str]:
@@ -610,6 +631,17 @@ def _live_inputs(
         # Reaffirming the very same result changes the review evidence but
         # does not restart the earning period. A switch away and back does.
         periods = [period for i, period in enumerate(periods) if not i or period[2] != periods[i - 1][2]]
+        # A pre-receipt approval can only contribute to historical monitoring.
+        # Do not queue it for a modern receipt merely because it closed later.
+        costs = _mod("forven.probation_costs")
+        for trade in trades:
+            opened = _parse_ts(trade.get("opened_at"))
+            if not opened or not trade.get("cost_source") or "verified_costs" in trade:
+                continue
+            sd = _json(trade.get("signal_data"), {})
+            binding, prior = _entry_approval(trade, opened, sd, coin, contract, periods)
+            if prior and binding["engine_version"] < 14 and costs.costs_known(trade, sd, binding):
+                trade["historical_cost_only"] = trade.pop("cost_source")
     return trades, coin, contract, periods, _evidence_version(row, contract, coin, trades, gates)
 
 
@@ -922,21 +954,8 @@ def live_record(strategy_id: str, rec: dict | None, cfg: dict | None = None) -> 
         all_dollars.append(net)
         if periods is None:
             continue
-        # A position can close after a review. Attribute it to the accepted
-        # report at entry, including when a report ID was accepted twice.
-        binding, previous = contract, False
-        if periods:
-            period = next((item for item in reversed(periods) if item[1] <= opened), None)
-            if not period:
-                continue
-            binding, previous = period[2], period[0] != periods[-1][0]
-        result_id, timeframe = binding.get("result_id"), binding.get("timeframe")
-        if (sd.get("kernel_managed") == 1 and result_id and sd.get("validation_result_id") == result_id
-                and costs.costs_known(trade, sd, binding)
-                and (not sd.get("validation_timeframe") or sd["validation_timeframe"] == timeframe)
-                and coin and str(trade["asset"]).upper() == coin
-                and str(trade["direction"]).lower() in _allowed_sides(binding)
-                and timeframe and trade["timeframe"] == timeframe):
+        binding, previous = _entry_approval(trade, opened, sd, coin, contract, periods)
+        if binding and costs.costs_known(trade, sd, binding):
             if previous:
                 prior += 1
             else:

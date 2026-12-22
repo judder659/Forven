@@ -116,17 +116,18 @@ def _overlap(trade: dict, book: list[dict], account: str) -> list[dict]:
 
 
 def _history_start(trades: list[dict], books: dict[str, list[dict]], account: str) -> datetime:
-    """Include earlier entries sharing a flatten even if they are outside probation."""
+    """Fetch the earlier orders needed to prove shared and carried exposure."""
     first = min(evidence_timestamp(t["opened_at"]) for t in trades)
     for trade in trades:
         sd = _meta(trade)
-        if sd.get("netting_close_mode") not in ("disaster_stop", "kill_switch_flatten"):
-            continue
         for row in _overlap(trade, books[str(trade["asset"]).upper()], account):
             other = _meta(row)
-            if (other.get("netting_close_mode") == sd["netting_close_mode"]
-                    and other.get("exit_exchange_order_id") == sd.get("exit_exchange_order_id")
-                    and other.get("exit_exchange_order_ids") == sd.get("exit_exchange_order_ids")):
+            shared = (sd.get("netting_close_mode") in ("disaster_stop", "kill_switch_flatten")
+                      and other.get("netting_close_mode") == sd["netting_close_mode"]
+                      and other.get("exit_exchange_order_id") == sd.get("exit_exchange_order_id")
+                      and other.get("exit_exchange_order_ids") == sd.get("exit_exchange_order_ids"))
+            if shared or (other.get("netting_close_account") == account and (
+                    "netting_account" not in other or other.get("netting_close_mode") == "carried")):
                 opened = evidence_timestamp(row["opened_at"])
                 if opened and opened < first:
                     first = opened
@@ -232,6 +233,26 @@ def _read_account(network: bool, account: str, first: datetime, last: datetime) 
     return fills, _history(funding, start, stop, 500)
 
 
+def _market_funding(network: bool, trade: dict) -> list[dict]:
+    """Read the asset's settlement clock only. Market rates cannot replace account payments."""
+    from forven.exchange import hyperliquid as hl
+
+    coin = trade["asset"].upper()
+    start = int(evidence_timestamp(trade["opened_at"]).timestamp() * 1000) - 120_000
+    stop = int(evidence_timestamp(trade["closed_at"]).timestamp() * 1000) + 120_000
+    info = hl._get_public_info_client(testnet=network)
+    url = hl.constants.TESTNET_API_URL if network else hl.constants.MAINNET_API_URL
+    if str(info.base_url).rstrip("/") != url.rstrip("/"):
+        raise ValueError("Network changed.")
+
+    def fetch(left: int, right: int) -> Any:
+        if isinstance(info, hl._HyperliquidDirectInfoClient):
+            return info._post({"type": "fundingHistory", "coin": coin, "startTime": left, "endTime": right})
+        return info.funding_history(coin, left, right)
+
+    return _history(fetch, start, stop, 500)
+
+
 def _review_inputs(conn: sqlite3.Connection, sid: str, version: str) -> tuple[list[dict], str]:
     from forven import probation
 
@@ -256,6 +277,7 @@ def _reconcile_trades(
     account: str,
     fills: list[dict],
     funding: list[dict],
+    network: bool,
 ) -> tuple[dict[str, dict[str, Any]], list[tuple[str, str]]]:
     from forven.netted_costs import reconcile
 
@@ -264,6 +286,13 @@ def _reconcile_trades(
     for trade in trades:
         book = _overlap(trade, books[str(trade["asset"]).upper()], account)
         costs = reconcile(trade, book, fills, funding)
+        if costs.get("reason") == "need_funding_time":
+            try:
+                market = _market_funding(network, trade)
+            except Exception as exc:
+                log.warning("Market settlement clock unavailable for %s: %s", trade["id"], type(exc).__name__)
+                market = []
+            costs = reconcile(trade, book, fills, funding, market=market)
         if costs["ok"] is not True:
             held.append((str(trade["id"]), str(costs["reason"])))
             continue
@@ -331,7 +360,7 @@ def review(sid: str, version: str) -> dict:
         fills, funding = _read_account(network, account, first, last)
     except Exception:
         raise probation.ProbationError("Could not verify the account history. No costs were changed.") from None
-    verified, held_pairs = _reconcile_trades(trades, books, account, fills, funding)
+    verified, held_pairs = _reconcile_trades(trades, books, account, fills, funding, network)
     held = [reason for _, reason in held_pairs]
     if verified:
         with db.kv_write_scope() as conn:
@@ -339,6 +368,8 @@ def review(sid: str, version: str) -> dict:
             if current_entry != entry or _account() != (network, account):
                 raise probation.ProbationError("The probation period or netting account changed. Refresh the review.")
             db.kv_set(_KEY + sid, {**_stored(conn, sid), **verified})
+        if not held_pairs:
+            _clear_held_notifications(sid)
     return {**probation.status(sid), "cost_review": {"verified": len(verified), "held": held}}
 
 
@@ -367,6 +398,7 @@ def review_all_pending(
         return summary
 
     candidates: list[tuple[str, str, str, list[dict]]] = []
+    historical_keys: list[str] = []
     books: dict[str, list[dict]] = {}
     first: datetime | None = None
     last: datetime | None = None
@@ -403,6 +435,18 @@ def review_all_pending(
                 and _meta(t).get("netting_account") == account
             ]
             if not pending:
+                historical = {str(t["id"]) for t in trades if t.get("historical_cost_only")}
+                if historical and notify is not None:
+                    for key, metadata in conn.execute(
+                        """SELECT dedupe_key, metadata FROM notifications WHERE event_type='probation_cost_held'
+                           AND status NOT IN ('suppressed','acknowledged') AND dedupe_key LIKE ?""",
+                        (f"probation_cost_held:{sid}:%",),
+                    ):
+                        details = result_object(metadata) or {}
+                        ids = details.get("trade_ids")
+                        if (details.get("strategy_id") == sid and isinstance(ids, list) and ids
+                                and all(str(i) in historical for i in ids)):
+                            historical_keys.append(key)
                 continue
             if any(
                 t.get("cost_source") and "verified_costs" not in t and _meta(t).get("netting_account") != account
@@ -433,6 +477,14 @@ def review_all_pending(
             last = strat_last if last is None or strat_last > last else last
             candidates.append((sid, version, entry, pending))
 
+    if historical_keys:
+        try:
+            from forven.notifications import acknowledge_open_by_dedupe_key
+
+            acknowledge_open_by_dedupe_key(keys=historical_keys, event_type="probation_cost_held")
+        except Exception:
+            log.warning("Could not clear historical cost alerts", exc_info=True)
+
     if not candidates or first is None or last is None:
         return summary
 
@@ -450,7 +502,7 @@ def review_all_pending(
     for sid, version, entry, pending in candidates:
         summary["checked_strategies"] += 1
         try:
-            verified, held = _reconcile_trades(pending, books, account, fills, funding)
+            verified, held = _reconcile_trades(pending, books, account, fills, funding, network)
         except Exception as exc:  # noqa: BLE001
             log.warning("Probation cost verify failed reconciling %s: %s", sid, type(exc).__name__)
             summary["errors"] += 1

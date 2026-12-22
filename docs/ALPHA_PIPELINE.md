@@ -74,6 +74,10 @@ The probation record follows the execution settings in force **when the position
 
 For shared positions, **Probation → Check netted costs** compares recorded orders with the matching account's fills, fees and funding. It can save a verification for a closed trade. It sends no order and leaves the original ledger intact. Missing identifiers, ambiguous allocations and incomplete venue history can prevent verification. A later change to a relevant trade can invalidate an earlier match. Verified trades can count toward automatic size increases if enabled. Review that setting first.
 
+Opposing trades can leave the account flat at funding time. If the venue reports no payment, Forven checks that both the local positions and consecutive exchange fills show zero net exposure throughout the settlement window. If a fill falls inside the window, the verifier can use the same market's published settlement timestamp to check exposure at that instant. Only account payments count toward costs. A daily aggregate cannot replace missing hourly records.
+
+When a peer opened before account identifiers were recorded, both orders must match the closing wallet's fills. A below-minimum close can leave units on the exchange after the local close. Forven checks the peer's entry, any required release and the wallet position across settlements. The peer's estimated close cannot earn a size increase. Trades proven to belong to a previous approval under an engine older than version 14 remain in historical risk monitoring and do not require modern receipts.
+
 ## Waiting, retirement and re-entry
 
 - A full paper pool puts a qualified applicant in a queue. Rank reflects historical trading pace, timeframe and recorded evidence. Approval holds and expired evidence cannot reserve the next place. Review at most 25 offers per pass and check limits again when committing a transition. Waiting for space never counts as a failed test.

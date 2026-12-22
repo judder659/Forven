@@ -194,6 +194,59 @@ def test_missing_duplicate_or_unrelated_fills_and_funding() -> None:
         assert not reconcile(trade, [trade, peer], [first, last], funding)["ok"]
 
 
+def test_flat_wallet_proven_by_fills_and_preexisting_peer() -> None:
+    trade = _trade(size=0.00023, start=1, end=34 * 60 + 12)
+    peer = _trade(2, -0.00023, start=-1200, end=None)
+    first, last = _fills(trade)
+    first["startPosition"], last["startPosition"] = "-0.00023", "0.0"
+    result = reconcile(trade, [peer, trade], [last, first], [])
+    assert result["ok"] and result["funding_usd"] == 0 and result["settlements"] == 0
+    assert result["fees_usd"] == pytest.approx(0.06)
+    assert not reconcile(trade, [trade], [first, last], [])["ok"]
+    assert not reconcile(trade, [peer, trade], [first, last], [_payment()])["ok"]
+
+
+def test_partially_flat_wallet_counts_only_real_payments_and_orders_split_exit() -> None:
+    trade = _trade(size=-83, start=3, end=16 * 60 + 2)
+    peer = _trade(2, 83, start=8 * 60 + 4, end=None)
+    first, last = _fills(trade)
+    hedge = _fills(peer)[0]
+    first["startPosition"], hedge["startPosition"] = "0", "-83"
+    last.update(startPosition="0", sz="82")
+    split = {**last, "tid": last["tid"] + 1, "startPosition": "82", "sz": "1"}
+    fills = [split, hedge, last, first]
+    payments = [_payment(hour * 60, -83, 0.05) for hour in range(1, 9)]
+    result = reconcile(trade, [trade, peer], fills, payments)
+    assert result["ok"] and result["settlements"] == 8
+    assert result["funding_usd"] == pytest.approx(-0.4)
+    assert reconcile(trade, [trade, peer], fills, payments[:-1])["reason"] == "missing_settlements"
+    split["startPosition"] = "81"
+    assert not reconcile(trade, [trade, peer], fills, payments)["ok"]
+
+
+@pytest.mark.parametrize("fault", ["unknown", "missing", "wrong_before", "wrong_after", "ambiguous", "nonzero"])
+def test_missing_funding_needs_independent_flat_evidence(fault: str) -> None:
+    trade = _trade()
+    peer = _trade(2, -1, start=1, end=None)
+    first, last = _fills(trade)
+    first["startPosition"], last["startPosition"] = "-1", "0"
+    fills = [first, last]
+    if fault == "unknown":
+        fills.append({**first, "time": _time(50), "oid": 999, "tid": 999, "startPosition": "0"})
+    elif fault == "missing":
+        last.pop("startPosition")
+    elif fault == "wrong_before":
+        first["startPosition"] = "0"
+    elif fault == "wrong_after":
+        last["startPosition"] = "1"
+    elif fault == "ambiguous":
+        trade["closed_at"] = (_BASE + timedelta(minutes=60, seconds=20)).isoformat()
+        last["time"] = _time(60) + 20_000
+    elif fault == "nonzero":
+        first["startPosition"], last["startPosition"] = "0", "1"
+    assert not reconcile(trade, [peer, trade], fills, [])["ok"]
+
+
 def test_no_reuse_of_order_and_no_unknown_or_conflicting_book_rows() -> None:
     trade, peer = _trade(), _trade(2)
     payments = [_payment(60, 2, -0.2)]
@@ -348,3 +401,64 @@ def test_multi_ioc_kill_switch_needs_exact_order_set_and_aggregate_vwap() -> Non
     for ids in (["11", "11"], ["11", "10"], ["11", "12", "13"]):
         sd["exit_exchange_order_ids"] = ids
         assert not reconcile(trade, [trade], [first, close, retry], [])["ok"]
+
+
+def test_legacy_peer_requires_both_wallet_orders_and_exact_settlement_clock() -> None:
+    trade = _trade(end=140)
+    peer = _trade(2, -1, start=-120, end=60)
+    peer["signal_data"].pop("netting_account")
+    first, last = _fills(trade)
+    hedge, release = _fills(peer)
+    first.update(startPosition="-1")
+    release.update(startPosition="0", time=_time(60) + 43000)
+    last.update(startPosition="1")
+    fills = [hedge, first, release, last]
+    payments = [_payment(120)]
+    clock = [{"time": _time(60) + 44, "coin": "ETH"}]
+    book = [trade, peer]
+    assert reconcile(trade, book, fills, payments)["reason"] == "need_funding_time"
+    result = reconcile(trade, book, fills, payments, market=clock)
+    assert result["ok"] and result["settlements"] == 1 and result["funding_usd"] == 0.1
+    for bad in ([], clock * 2, [{"time": _time(60) + 44000, "coin": "ETH"}],
+                [{"time": _time(60) + 44, "coin": "BTC"}]):
+        assert not reconcile(trade, book, fills, payments, market=bad)["ok"]
+    for partial in (fills[1:], [hedge, first, last], [{**hedge, "px": 101}, *fills[1:]]):
+        assert not reconcile(trade, book, partial, payments, market=clock)["ok"]
+    assert not reconcile(peer, book, fills, payments, market=clock)["ok"]
+    assert "netting_account" not in peer["signal_data"]
+
+
+def test_daily_funding_cannot_stand_in_for_an_hour() -> None:
+    trade, payment = _trade(), _payment()
+    payment["delta"]["nSamples"] = 24
+    assert reconcile(trade, [trade], _fills(trade), [payment])["reason"] == "aggregated_funding"
+
+
+@pytest.mark.parametrize("delayed", [False, True])
+def test_carried_peer_proves_exposure_without_using_estimated_close(delayed: bool) -> None:
+    trade = _trade(size=-3, start=12, end=140)
+    peer = _trade(2, size=1, start=1, end=11 if delayed else 170)
+    entry, release = _fills(peer)
+    first, last = _fills(trade)
+    first.update(startPosition="1")
+    last.update(startPosition="-3" if delayed else "-2")
+    release.update(time=_time(90), startPosition="-2", px="150", fee="1")
+    peer["signal_data"].pop("exit_exchange_order_id")
+    peer["signal_data"].update(netting_close_mode="carried", netting_under_minimum_close=True,
+                               netting_fill_price_estimated=True)
+    fills = [entry, first, last] + ([release] if delayed else [])
+    payments = [_payment(60, -2, 0.2), _payment(120, -3 if delayed else -2, 0.3 if delayed else 0.2)]
+    book = [trade, peer]
+    original = deepcopy(book)
+    result = reconcile(trade, book, fills, payments)
+    assert result["ok"] and result["funding_usd"] == pytest.approx(-0.6)
+    assert result["fees_usd"] == pytest.approx(0.06)
+    assert book == original
+    assert not reconcile(peer, book, fills, payments)["ok"]
+    assert not reconcile(trade, book, fills[1:], payments)["ok"]
+    if delayed:
+        for additional in ([], [{**release, "sz": "0.5"}], [{**release, "side": "B"}],
+                           [{**release, "startPosition": "0"}], [release, {**release, "oid": 40, "tid": 901}]):
+            assert not reconcile(trade, book, fills[:-1] + additional, payments)["ok"]
+    peer["signal_data"]["partial_close"] = True
+    assert not reconcile(trade, book, fills, payments)["ok"]

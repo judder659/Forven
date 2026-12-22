@@ -260,6 +260,27 @@ def test_stream_codex_raises_on_error_event(monkeypatch):
         ))
 
 
+@pytest.mark.parametrize("payload, transient", [
+    ('{"type":"response.failed","response":{"error":{"message":"Our servers are currently overloaded. '
+     'Please try again later."}}}', True),
+    ('{"type":"error","code":"server_overloaded","message":"Busy"}', True),
+    ('{"type":"response.failed","response":{"error":{"code":"model_overloaded","message":"Busy"}}}', True),
+    ('{"type":"error","message":"Invalid input. Please try again later."}', False),
+    ('{"type":"error","message":"Invalid API key"}', False),
+])
+def test_stream_capacity_errors(monkeypatch: pytest.MonkeyPatch, payload: str, transient: bool) -> None:
+    from forven.ai import _is_quota_exhausted, _is_rate_limit_exception, is_transient_provider_exception
+
+    _patch_codex(monkeypatch, ["data: " + payload])
+    with pytest.raises(RuntimeError) as exc:
+        _drain(cr.stream_codex(
+            _oauth_token(), "gpt-5-codex", instructions=None, messages=[{"role": "user", "content": "hi"}],
+        ))
+    assert is_transient_provider_exception(exc.value) is transient
+    assert not _is_rate_limit_exception(exc.value)
+    assert not _is_quota_exhausted(exc.value)
+
+
 def test_stream_codex_raises_on_http_error(monkeypatch):
     _patch_codex(monkeypatch, [], status_code=401)
     with pytest.raises(RuntimeError, match="HTTP 401"):

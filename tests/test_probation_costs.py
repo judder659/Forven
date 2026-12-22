@@ -49,6 +49,24 @@ def netted(reviewed: tuple[str, str], monkeypatch: pytest.MonkeyPatch) -> tuple[
     return sid, fills, funding
 
 
+def test_flat_hour_receipt_depends_on_the_offsetting_peer(netted: tuple[str, list, list]) -> None:
+    sid, fills, funding = netted
+    funding.clear()
+    fills[0]["startPosition"], fills[1]["startPosition"] = "-1", "0"
+    with db.get_db() as conn:
+        conn.execute("""INSERT INTO trades(id,strategy,strategy_id,execution_type,asset,opened_at,status,
+                        direction,size,fill_entry_price,signal_data)
+                        SELECT 'hedge','other','other','live',asset,datetime(opened_at,'-1 hour'),'OPEN','short',1,100,?
+                        FROM trades WHERE id='1'""",
+                     (json.dumps({"netting": True, "netting_account": "a", "entry_exchange_order_id": "11"}),))
+    result = costs.review(sid, _record(sid)["evidence_version"])
+    assert result["cost_review"] == {"verified": 1, "held": []}
+    assert result["live"]["live_net_usd"] == pytest.approx(0.92)
+    with db.get_db() as conn:
+        conn.execute("UPDATE trades SET size=2 WHERE id='hedge'")
+    assert _record(sid)["cost_reviews_pending"] == 1
+
+
 def test_net_costs_are_separate_and_bound_to_the_book(netted: tuple[str, list, list]) -> None:
     sid, _, _ = netted
     before = _record(sid)
@@ -334,3 +352,62 @@ def test_same_coin_trade_closes_after_review_without_reusing_old_evidence(
     with db.get_db() as c:
         c.execute("UPDATE trades SET size=2 WHERE id='peer'")
     assert _record(sid)["unresolved_trades"] == 1
+
+
+@pytest.mark.parametrize("prior_engine, expected", [(10, 0), (14, 1)])
+def test_cost_queue_obeys_approval_at_entry(
+    reviewed: tuple[str, str], monkeypatch: pytest.MonkeyPatch, prior_engine: int, expected: int,
+) -> None:
+    sid, old = reviewed
+    monkeypatch.setattr(costs, "_account", lambda: (True, "a"))
+    _close(sid, old, -1, -1, end=1)
+    with db.get_db() as conn:
+        conn.execute("""UPDATE strategy_events SET details_json=json_set(details_json,
+                      '$.execution_validation.contract.engine_version', ?) WHERE reason='First report'""",
+                     (prior_engine,))
+        conn.execute("""UPDATE trades SET signal_data=json_set(signal_data, '$.netting',json('true'),
+                        '$.netting_account','a','$.netting_close_account','a','$.netting_close_mode','reduce',
+                        '$.entry_exchange_order_id','41','$.exit_exchange_order_id','42') WHERE id='-1'""")
+    record = _record(sid)
+    assert record["cost_reviews_pending"] == record["unresolved_trades"] == expected
+    assert record["prior_live_trades"] == 1 - expected
+    assert record["live_trades"] == record["cost_reviews_verified"] == 0
+    assert record["live_drawdown_pct"] > 0
+    if not expected:
+        monkeypatch.setattr(costs, "_read_account", lambda *a: pytest.fail("no modern cost review due"))
+        with db.get_db() as conn:
+            for suffix, ids in (("old", ["-1"]), ("mixed", ["-1", "other"])):
+                conn.execute("""INSERT INTO notifications(event_type,title,dedupe_key,metadata)
+                                VALUES ('probation_cost_held','Held',?,?)""",
+                             (f"probation_cost_held:{sid}:{suffix}", json.dumps({"strategy_id": sid, "trade_ids": ids})))
+        assert costs.review_all_pending(notify=lambda *a: None)["checked_strategies"] == 0
+        assert not db.kv_get(costs._KEY + sid)
+        with db.get_db() as conn:
+            states = [r[0] for r in conn.execute("SELECT status FROM notifications WHERE title='Held' ORDER BY id")]
+            assert states == ["acknowledged", "new"]
+            conn.execute("UPDATE trades SET signal_data=json_set(signal_data,'$.validation_result_id','unknown')")
+        assert _record(sid)["cost_reviews_pending"] == 1
+
+
+@pytest.mark.parametrize("carried", [False, True])
+def test_peer_history_includes_exposure_proof_and_public_clock_is_network_bound(
+    monkeypatch: pytest.MonkeyPatch, carried: bool,
+) -> None:
+    from forven.exchange import hyperliquid as hl
+
+    trade = {"asset": "ETH", "opened_at": _REVIEW.isoformat(), "closed_at": (_REVIEW + timedelta(hours=1)).isoformat()}
+    earlier = _REVIEW - timedelta(hours=10)
+    peer_sd = {"netting_close_account": "a"}
+    if carried:
+        peer_sd.update(netting_account="a", netting_close_mode="carried")
+    peer = {**trade, "opened_at": earlier.isoformat(), "signal_data": peer_sd}
+    assert costs._history_start([trade], {"ETH": [peer]}, "a") == earlier
+    info = hl._HyperliquidDirectInfoClient(hl.constants.TESTNET_API_URL)
+    calls = []
+    monkeypatch.setattr(hl, "_get_public_info_client", lambda **kw: info)
+    monkeypatch.setattr(info, "_post", lambda body: calls.append(body) or [])
+    assert costs._market_funding(True, trade) == []
+    assert calls[0]["type"] == "fundingHistory" and calls[0]["coin"] == "ETH" and "user" not in calls[0]
+    with pytest.raises(ValueError, match="Network changed"):
+        costs._market_funding(False, trade)
+    assert len(calls) == 1

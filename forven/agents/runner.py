@@ -17,6 +17,7 @@ from forven.ai import (
     _is_quota_exhausted,
     _is_rate_limit_exception,
     call_ai,  # noqa: F401 - compatibility for integrations patching the runner export
+    is_provider_overload,
     is_transient_provider_exception,
     normalize_provider_and_model,
 )
@@ -85,6 +86,7 @@ _QUOTA_EXHAUSTED_BACKOFF_MINUTES = (PROVIDER_PAUSE_MINUTES,)
 _PROVIDER_QUOTA_ALERT_COOLDOWN_MINUTES = 30
 _MAX_TRANSIENT_PROVIDER_RETRIES = 3
 _TRANSIENT_PROVIDER_BACKOFF_MINUTES = (2, 5, 10)
+_IN_MEMORY_OVERLOAD_DELAYS = (2, 5)
 # Missing/expired provider credentials are an OPERATOR-fixable condition, not a
 # task defect: wait and resume rather than permanently failing, so the loop
 # self-heals the moment credentials are added or an OAuth token refreshes.
@@ -712,9 +714,34 @@ async def _call_with_tools_single(
         # Spend-safety chokepoint for the tool-call path (no-op until enforced).
         from forven.model_selection import assert_callable
 
-        assert_callable(provider, model_id, slot=f"agent-tool-call:{provider}")
-        token = get_token(provider)
-        response = await impl.call(model_id, messages, system, active_tools, token)
+        # Brain calls have no durable agent checkpoint. After a tool ran, only
+        # the current model turn can be retried without replaying the tool.
+        in_memory = state is None and bool(progress and progress.get("tools_executed"))
+        delays = _IN_MEMORY_OVERLOAD_DELAYS if in_memory else ()
+        retry_failed = False
+        for attempt in range(len(delays) + 1):
+            try:
+                assert_callable(provider, model_id, slot=f"agent-tool-call:{provider}")
+                token = get_token(provider)
+                response = await impl.call(model_id, messages, system, active_tools, token)
+                break
+            except Exception as exc:
+                if not in_memory:
+                    raise
+                overload = is_provider_overload(exc)
+                if not attempt and not overload:
+                    raise
+                # A different error on the retry (e.g. timeout) also cannot
+                # safely restart the whole job from its original prompt.
+                record_call_failure(provider, exc)
+                if not overload or attempt == len(delays):
+                    retry_failed = True
+                    break
+                await asyncio.sleep(delays[attempt])
+        if retry_failed:
+            # Outside the exception handler so the worker cannot classify the
+            # original exception chain as permission to replay the entire job.
+            raise IncompleteTask("Provider overload retry failed after tools ran. Review completed actions before retrying.")
         _accum(response.usage)
         record_response(provider, model_id, response.usage)
         note_progress()
@@ -1969,10 +1996,10 @@ async def _run_agent_task_inner(
         except Exception:
             pass
 
-        # Trade-execution tasks must NOT be auto-requeued on transient/rate-limit
-        # errors: re-running the task can re-submit the order and open a duplicate
-        # position. Fail safe instead (fall through to status='failed' + early
-        # return below); the Brain/operator can re-evaluate explicitly.
+        # A legacy order task cannot be replayed safely on a provider failure.
+        if task_type == "trade_execution" or (agent_id == "execution-trader" and task_type == "execution"):
+            return block_task(task_id, f"Reconcile order outcome before any retry. {error_summary[:350]}")
+
         # Fail-closed spend-safety stop (no connected & selected model). Don't
         # dead-letter — it self-heals once the operator connects + selects a
         # model. Provider health is already recorded (keyed on the real provider)
@@ -2026,16 +2053,31 @@ async def _run_agent_task_inner(
             return {"error": error_summary}
 
         if is_transient_provider_exception(e):
-            _requeue_agent_task(
+            overloaded = is_provider_overload(e)
+            detail = "Provider unavailable due to overload" if overloaded else "Provider unavailable; requeued for retry"
+            requeued = _requeue_agent_task(
                 task_id,
                 agent_id,
                 task.get("title", ""),
-                f"Provider unavailable; requeued for retry: {error_summary[:350]}",
+                f"{detail}: {error_summary[:350]}",
                 backoff_minutes=_TRANSIENT_PROVIDER_BACKOFF_MINUTES,
                 max_retries=_MAX_TRANSIENT_PROVIDER_RETRIES,
                 exhausted_label="Provider retries exhausted",
             )
-            if task_type == "phantom_repair" and strategy_id:
+            if not requeued and overloaded:
+                from forven.reporter import broadcast_agent_task
+
+                await broadcast_agent_task(
+                    agent_id, "Task failed after provider overload retries",
+                    f"The model provider remained overloaded while processing '{task.get('title', 'Untitled')}'. "
+                    "Review completed tool actions before retrying.",
+                    task_id=int(task_id), task_display_id=task_display_id, task_type=task_type,
+                )
+            if task_type == "phantom_repair" and strategy_id and not requeued:
+                from forven.phantom_recovery import mark_phantom_recovery_exhausted
+
+                mark_phantom_recovery_exhausted(strategy_id, reason=error_summary[:350])
+            elif task_type == "phantom_repair" and strategy_id:
                 from forven.phantom_recovery import mark_phantom_recovery_repair_pending
 
                 mark_phantom_recovery_repair_pending(
