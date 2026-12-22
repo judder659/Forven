@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import math
+from bisect import bisect_left
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from decimal import Context, Decimal, localcontext
@@ -15,6 +16,7 @@ from decimal import Context, Decimal, localcontext
 from forven.execution_results import UNRESOLVED_COST_FLAGS
 
 _HOUR = 3_600_000
+_SETTLEMENT_LAG = 60_000
 _LAG = 120_000  # Maximum allowed distance from local order time, in ms.
 _FLATTEN_MODES = ("disaster_stop", "kill_switch_flatten")
 
@@ -230,7 +232,9 @@ def _payments(coin: str, funding: list[dict], start: _Execution,
         if stamp < start.first or stamp > end.last:
             continue
         hour, lag = divmod(stamp, _HOUR)
-        if (hour <= first_hour or hour in seen or lag > 60_000
+        if delta.get("nSamples") is not None and _integer(delta["nSamples"]) != 1:
+            raise _Hold("aggregated_funding")
+        if (hour <= first_hour or hour in seen or lag > _SETTLEMENT_LAG
                 or not start.last < stamp < end.first or delta["type"] != "funding"):
             raise _Hold("ambiguous_settlement")
         seen.add(hour)
@@ -238,9 +242,37 @@ def _payments(coin: str, funding: list[dict], start: _Execution,
         if not net or (credit and credit * net * rate >= 0):
             raise _Hold("invalid_settlement")
         payments[stamp] = (net, credit)
-    if len(payments) != end.first // _HOUR - first_hour:
-        raise _Hold("missing_settlements")
     return payments
+
+
+def _venue_positions(
+    orders: dict[int, list[dict]], known_ids: set[int], opening: _Execution, closing: _Execution,
+) -> list[tuple[int, int, Decimal]]:
+    """Prove venue exposure between adjacent fills, including split IOCs."""
+    tape = []
+    for oid, rows in orders.items():
+        for row in rows:
+            stamp = _integer(row["time"])
+            if not opening.first <= stamp <= closing.last:
+                continue
+            if oid not in known_ids or row.get("startPosition") is None:
+                raise _Hold("missing_settlements")
+            # Equal-time partial fills progress monotonically in execution
+            # direction. Different orders at one timestamp are ambiguous.
+            sign = 1 if row["side"] == "B" else -1
+            before = _number(row["startPosition"])
+            tape.append((stamp, oid, sign * before, before, sign * _number(row["sz"])))
+    intervals = []
+    previous = None
+    for stamp, oid, _, before, change in sorted(tape):
+        if previous is not None:
+            last, prior_oid, after = previous
+            if (stamp == last and oid != prior_oid) or before != after:
+                raise _Hold("exposure_mismatch")
+            if stamp > last:
+                intervals.append((last, stamp, before))
+        previous = (stamp, oid, before + change)
+    return intervals
 
 
 def _interval(order: _Order, units: Decimal, coin: str, fills: dict[int, list[dict]],
@@ -253,17 +285,59 @@ def _interval(order: _Order, units: Decimal, coin: str, fills: dict[int, list[di
     return leg.first, leg.last
 
 
+def _peer_position(
+    row: dict, position: _Position, coin: str, orders: dict[int, list[dict]],
+) -> tuple[_Position, int | None]:
+    """Recover only exposure for an identified peer, never costs for its own close."""
+    sd = row["signal_data"]
+    if isinstance(sd, str):
+        sd = json.loads(sd)
+    if row["id"] == position.key or row["status"] != "CLOSED":
+        return _position(row), None
+    if "netting_account" not in sd and sd.get("netting_close_account") == position.account:
+        # Pre-upgrade entry. The close account alone is insufficient: require
+        # both exact orders in this wallet's history, including the older entry.
+        peer = _position({**row, "signal_data": {**sd, "netting_account": position.account}})
+        if not peer.exit or isinstance(peer.exit, _Flatten):
+            raise _Hold("unverified_account")
+        entry = _execution(peer.entry, peer.units, coin, orders)
+        exit_fill = _execution(peer.exit, -peer.units, coin, orders)
+        if entry.last >= exit_fill.first:
+            raise _Hold("fill_chronology")
+        return peer, None
+    if sd.get("netting_close_mode") != "carried":
+        return _position(row), None
+    if (sd.get("netting_close_account") != position.account
+            or sd.get("netting_under_minimum_close") is not True
+            or sd.get("netting_fill_price_estimated") is not True
+            or sd.get("exit_exchange_order_id") or sd.get("exit_exchange_order_ids")):
+        raise _Hold("unsupported_fill")
+    # This mid-price bookkeeping event did not change the wallet. Parse and
+    # prove the entry independently. The real release, if needed, is below.
+    entry_sd = {k: v for k, v in sd.items() if k not in (
+        "netting_close_mode", "netting_under_minimum_close", "netting_fill_price_estimated",
+    )}
+    peer = _position({**row, "signal_data": entry_sd, "status": "OPEN", "closed_at": None, "fill_exit_price": None})
+    booked = _stamp(row["closed_at"])
+    if _execution(peer.entry, peer.units, coin, orders).last >= booked:
+        raise _Hold("fill_chronology")
+    return peer, booked
+
+
 def _members(
-    position: _Position, coin: str, book: list[dict],
-) -> tuple[list[_Position], dict[int, list[_Position]]]:
+    position: _Position, coin: str, book: list[dict], orders: dict[int, list[dict]],
+) -> tuple[list[_Position], dict[int, list[_Position]], dict[str, int]]:
     """IDs may be shared only by slices of the exact same emergency exit."""
     members: dict[str, _Position] = {}
     entries: set[int] = set()
     exits: dict[int, list[_Position]] = {}
+    carried = {}
     for row in book:
         if row["asset"].upper() != coin:
             continue
-        peer = _position(row)
+        peer, booked = _peer_position(row, position, coin, orders)
+        if booked is not None:
+            carried[peer.key] = booked
         if peer.account != position.account:
             raise _Hold("unverified_account")
         if peer.key in members or peer.entry.oid in entries or peer.entry.oid in exits:
@@ -286,23 +360,57 @@ def _members(
             group.append(peer)
     if members.get(position.key) != position:
         raise _Hold("book_mismatch")
-    return list(members.values()), exits
+    return list(members.values()), exits, carried
 
 
-def _reconcile(trade: dict, book: list[dict], fills: list[dict], funding: list[dict]) -> dict:
+def _carry_release(
+    peer: _Position, booked: int, stop: int, coin: str, known_ids: set[int], orders: dict[int, list[dict]],
+) -> tuple[int, int] | None:
+    if booked > stop:
+        return None
+    # Exactly one unassigned order can remove this entire residual. No
+    # splitting a combined carry, guessing between orders or pricing the peer.
+    candidates = [
+        oid for oid, rows in orders.items() if oid not in known_ids
+        and any(booked < _integer(row["time"]) <= stop for row in rows)
+    ]
+    if len(candidates) != 1 or len(orders[candidates[0]]) != 1:
+        raise _Hold("ambiguous_carry")
+    oid = candidates[0]
+    fill = orders[oid][0]
+    release = _Order(oid, _integer(fill["time"]), _number(fill["px"]))
+    leg = _execution(release, -peer.units, coin, orders)
+    if leg.last >= stop:
+        raise _Hold("ambiguous_carry")
+    known_ids.add(oid)
+    return leg.first, leg.last
+
+
+def _funding_time(coin: str, hour: int, market: list[dict] | None) -> int:
+    """Only the same market's actual settlement time can narrow a flat window."""
+    if market is None:
+        raise _Hold("need_funding_time")
+    stamps = [_integer(row["time"]) for row in market if row["coin"].upper() == coin
+              and _integer(row["time"]) // _HOUR == hour]
+    if len(stamps) != 1 or stamps[0] % _HOUR > _SETTLEMENT_LAG:
+        raise _Hold("ambiguous_settlement")
+    return stamps[0]
+
+
+def _reconcile(
+    trade: dict, book: list[dict], fills: list[dict], funding: list[dict], market: list[dict] | None,
+) -> dict:
     coin = trade["asset"].upper()
     position = _position(trade)
     if not coin.strip() or not position.exit:
         raise _Hold("invalid_trade")
     orders: dict[int, list[dict]] = {}
-    members, exits = _members(position, coin, book)
-    group = exits[position.exit.oid]
-    target_ids = {peer.entry.oid for peer in group}.union(position.exit.ids)
+    other_coins = set()
     seen = set()
     for row in fills:
         if row["coin"].upper() != coin:
-            if str(row.get("oid")).isdecimal() and int(row["oid"]) in target_ids:
-                raise _Hold("unsupported_fill")
+            if str(row.get("oid")).isdecimal():
+                other_coins.add(int(row["oid"]))
             continue
         oid = _integer(row["oid"])
         tid = _integer(row["tid"])
@@ -310,6 +418,11 @@ def _reconcile(trade: dict, book: list[dict], fills: list[dict], funding: list[d
             raise _Hold("duplicate_fill")
         seen.add(tid)
         orders.setdefault(oid, []).append(row)
+    members, exits, carried = _members(position, coin, book, orders)
+    known_ids = set(exits).union(peer.entry.oid for peer in members)
+    if other_coins & known_ids:
+        raise _Hold("unsupported_fill")
+    group = exits[position.exit.oid]
     opening = _execution(position.entry, position.units, coin, orders)
     net_units = sum((peer.units for peer in group), Decimal(0))
     closing = _execution(position.exit, -net_units, coin, orders)
@@ -328,30 +441,66 @@ def _reconcile(trade: dict, book: list[dict], fills: list[dict], funding: list[d
         closing = _Execution(closing.first, closing.last, closing.notional * abs(position.units / net_units),
                              closing.fees * abs(position.units) / gross_units)
     payments = _payments(coin, funding, opening, closing)
-    exposure = dict.fromkeys(payments, position.units)
+    first_hour = opening.first // _HOUR
+    last_hour = closing.first // _HOUR
+    if len(carried) > 1 or (carried and isinstance(position.exit, _Flatten)):
+        raise _Hold("ambiguous_carry")
+    peers = []
     for peer in members:
         if peer.key == position.key:
             continue
-        if not exposure and not isinstance(position.exit, _Flatten):
+        if first_hour == last_hour and not isinstance(position.exit, _Flatten):
             continue
         begin = _interval(peer.entry, peer.units, coin, orders, position.entry.time, position.exit.time)
         end = None
         if peer.exit:
             total = sum((p.units for p in exits[peer.exit.oid]), Decimal(0))
             end = _interval(peer.exit, -total, coin, orders, position.entry.time, position.exit.time)
+        elif peer.key in carried:
+            end = _carry_release(peer, carried[peer.key], closing.first, coin, known_ids, orders)
         if end and begin[0] >= end[1]:
             raise _Hold("fill_chronology")
         if (isinstance(position.exit, _Flatten) and peer not in group and begin[0] <= closing.last
                 and (not end or end[1] >= closing.first)):
             raise _Hold("incomplete_flatten")
-        for stamp in exposure:
-            if begin[0] <= stamp <= begin[1] or (end and end[0] <= stamp <= end[1]):
+        peers.append((begin, end, peer.units))
+
+    def exposure_at(left: int, right: int) -> Decimal:
+        units = position.units
+        for begin, end, quantity in peers:
+            if (begin[0] <= right and begin[1] >= left) or (end and end[0] <= right and end[1] >= left):
                 raise _Hold("ambiguous_settlement")
-            if begin[1] < stamp and (not end or stamp < end[0]):
-                exposure[stamp] += peer.units
+            if begin[1] < left and (not end or right < end[0]):
+                units += quantity
+        return units
+
+    gaps = len(payments) != last_hour - first_hour
+    if gaps or carried:
+        intervals = _venue_positions(orders, known_ids, opening, closing)
+    if gaps:
+        # A flat wallet can have no funding row. Without its exact timestamp,
+        # both the venue and the local book must prove zero for the full
+        # settlement window. Never synthesize a payment or divide by zero.
+        flat = [(start, stop) for start, stop, net in intervals if not net]
+        observed = {stamp // _HOUR for stamp in payments}
+        for hour in range(first_hour + 1, last_hour + 1):
+            if hour in observed:
+                continue
+            left = hour * _HOUR
+            right = left + _SETTLEMENT_LAG
+            i = bisect_left(flat, (left,)) - 1
+            if (i < 0 or flat[i][1] <= right) and any(a < right and b > left for a, b in flat):
+                left = right = _funding_time(coin, hour, market)
+                i = bisect_left(flat, (left,)) - 1
+            if i < 0 or flat[i][1] <= right or exposure_at(left, right) != 0:
+                raise _Hold("missing_settlements")
+
     paid = Decimal(0)
     for stamp, (net, credit) in payments.items():
-        if not exposure[stamp] or abs(net - exposure[stamp]) > abs(net) * Decimal("1e-12"):
+        if carried and not any(a < stamp < b and units == net for a, b, units in intervals):
+            raise _Hold("exposure_mismatch")
+        exposure = exposure_at(stamp, stamp)
+        if not exposure or abs(net - exposure) > abs(net) * Decimal("1e-12"):
             raise _Hold("exposure_mismatch")
         # userFunding.usdc is a signed credit for the net position. Opposing
         # slices receive opposite shares, which sum back to that single credit.
@@ -365,13 +514,15 @@ def _reconcile(trade: dict, book: list[dict], fills: list[dict], funding: list[d
             "net_usd": float(net_usd), "settlements": len(payments)}
 
 
-def reconcile(trade: dict, book: list[dict], fills: list[dict], funding: list[dict]) -> dict:
+def reconcile(
+    trade: dict, book: list[dict], fills: list[dict], funding: list[dict], *, market: list[dict] | None = None,
+) -> dict:
     """Return a verified net dollar result or a reason to keep the trade on hold."""
     if not all(isinstance(rows, list) for rows in (book, fills, funding)):
         return {"ok": False, "reason": "malformed_history"}
     try:
         with localcontext(Context(prec=36)):
-            return _reconcile(trade, book, fills, funding)
+            return _reconcile(trade, book, fills, funding, market)
     except _Hold as exc:
         return {"ok": False, "reason": str(exc)}
     except (KeyError, TypeError, AttributeError, ValueError, ArithmeticError, OSError):
