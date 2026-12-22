@@ -1,6 +1,7 @@
 """Real task rows, fake providers: no replay, honest stops, durable usage."""
 import asyncio
 from datetime import datetime, timezone
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -9,6 +10,8 @@ from forven.agents import runner
 from forven.agents.execution_state import current_execution, load_execution, record_response
 from forven.agents.providers import ProviderResponse, ToolCall
 from forven.db import get_db
+
+OVERLOAD = "Responses API error: Our servers are currently overloaded. Please try again later."
 
 
 class Provider:
@@ -20,6 +23,8 @@ class Provider:
     async def call(self, model_id, messages, system, tools, token):
         self.calls += 1
         if self.fail_second and self.calls == 2:
+            if isinstance(self.fail_second, Exception):
+                raise self.fail_second
             raise httpx.ReadTimeout("provider interrupted")
         self.saw_saved_result |= any(m.get("role") == "tool" for m in messages)
         return ProviderResponse(
@@ -104,9 +109,12 @@ def test_candidate_data_block_can_recheck_without_model_or_tool_calls(context, m
     assert 'without a registered strategy' in status(task)['error']
 
 
-def test_provider_retry_resumes_after_tool_without_replay(context, monkeypatch):
+@pytest.mark.parametrize('failure', [True, RuntimeError(OVERLOAD)])
+def test_provider_retry_resumes_after_tool_without_replay(
+    context: tuple, monkeypatch: pytest.MonkeyPatch, failure: bool | Exception,
+) -> None:
     agent, task = context
-    provider = Provider(fail_second=True)
+    provider = Provider(fail_second=failure)
     monkeypatch.setattr('forven.agents.providers.get_provider', lambda *a: provider)
     calls = []
     async def tool(*a):
@@ -115,6 +123,8 @@ def test_provider_retry_resumes_after_tool_without_replay(context, monkeypatch):
     monkeypatch.setattr(runner, '_execute_tool', tool)
     asyncio.run(runner.run_agent_task(agent, task))
     assert status(task)['status'] == 'pending'
+    assert status(task)['retry_count'] == 1
+    assert 'Provider unavailable' in status(task)['error']
     assert load_execution(task['id'], agent['id']).checkpoint['messages'][-1]['role'] == 'tool'
     asyncio.run(runner.run_agent_task(agent, status(task)))
     assert status(task)['status'] == 'done'
@@ -123,6 +133,67 @@ def test_provider_retry_resumes_after_tool_without_replay(context, monkeypatch):
     with get_db() as conn:
         assert conn.execute('SELECT COUNT(*) FROM agent_model_calls WHERE task_id=?',(task['id'],)).fetchone()[0] == 2
         assert conn.execute('SELECT input_tokens FROM agent_spend_daily WHERE agent_id=?',(agent['id'],)).fetchone()[0] == 200
+
+
+def test_overload_never_requeues_order_task(context: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
+    agent, task = context
+    task['type'] = 'trade_execution'
+    monkeypatch.setattr(runner, '_call_with_tools', AsyncMock(side_effect=RuntimeError(OVERLOAD)))
+    asyncio.run(runner.run_agent_task(agent, task))
+    assert status(task)['status'] == 'blocked'
+    assert status(task)['retry_count'] == 0
+
+
+def test_overload_exhaustion_reports_provider_once(context: tuple, monkeypatch: pytest.MonkeyPatch) -> None:
+    agent, task = context
+    report = AsyncMock()
+    monkeypatch.setattr('forven.reporter.broadcast_agent_task', report)
+    monkeypatch.setattr(runner, '_call_with_tools', AsyncMock(side_effect=RuntimeError(OVERLOAD)))
+    for attempt in range(1, 4):
+        asyncio.run(runner.run_agent_task(agent, status(task)))
+        row = status(task)
+        assert row['status'] == 'pending' and row['retry_count'] == attempt and row['retry_at']
+        report.assert_not_awaited()
+    asyncio.run(runner.run_agent_task(agent, status(task)))
+    assert status(task)['status'] == 'failed'
+    assert 'Provider retries exhausted' in status(task)['error']
+    report.assert_awaited_once()
+    assert 'provider overload' in report.await_args.args[1]
+    assert report.await_args.kwargs['task_id'] == task['id']
+
+
+@pytest.mark.parametrize('outcome', ['success', 'overload', 'timeout'])
+def test_brain_overload_retries_only_current_turn(
+    context: tuple, monkeypatch: pytest.MonkeyPatch, outcome: str,
+) -> None:
+    provider = Provider()
+    call = provider.call
+    turns = []
+
+    async def overloaded(model_id: str, messages: list[dict], system: str, tools: list, token: str) -> ProviderResponse:
+        turns.append(messages[-1]['role'])
+        if len(turns) == 2 or (outcome == 'overload' and len(turns) > 1):
+            raise RuntimeError(OVERLOAD)
+        if outcome == 'timeout' and len(turns) > 2:
+            raise httpx.ReadTimeout('interrupted retry')
+        return await call(model_id, messages, system, tools, token)
+
+    provider.call = overloaded
+    tool = AsyncMock(return_value='created')
+    monkeypatch.setattr('forven.agents.providers.get_provider', lambda *a: provider)
+    monkeypatch.setattr(runner, '_execute_tool', tool)
+    monkeypatch.setattr(runner, '_IN_MEMORY_OVERLOAD_DELAYS', (0, 0))
+    run = runner._call_with_tools('openai', 'gpt-5.2', [{'role': 'user', 'content': 'go'}], 'system',
+                                  tools=[{'name': 'artifact'}], agent_id='brain')
+    if outcome != 'success':
+        with pytest.raises(runner.IncompleteTask) as exc:
+            asyncio.run(run)
+        assert not runner.is_transient_provider_exception(exc.value)
+        assert turns == ['user'] + ['tool'] * (3 if outcome == 'overload' else 2)
+    else:
+        assert asyncio.run(run)[0] == 'finished'
+        assert turns == ['user', 'tool', 'tool']
+    tool.assert_awaited_once()
 
 
 def test_interrupted_tool_is_blocked_and_cannot_be_replayed(context, monkeypatch):

@@ -16,7 +16,7 @@ import httpx
 from forven.model_routing import get_model_routing_snapshot
 
 from forven.auth.store import get_profile, get_token
-from forven.codex_responses import is_openai_oauth_token
+from forven.codex_responses import ResponsesOverloaded, is_openai_oauth_token
 from forven.providers.frontier import chat_generation_params, claude_uses_fixed_sampling, uses_openai_responses
 from forven.model_routing import (
     get_default_model_for_provider,
@@ -711,9 +711,23 @@ def _is_quota_exhausted(error: Exception) -> bool:
     return False
 
 
+def is_provider_overload(error: Exception) -> bool:
+    """Responses streams can report overload inside an HTTP 200, without a code."""
+    for node in _walk_exception_chain(error):
+        if isinstance(node, ResponsesOverloaded):
+            return True
+        try:
+            message = str(node).lower()
+        except Exception:
+            continue
+        if "responses api error: our servers are currently overloaded" in message:
+            return True
+    return False
+
+
 def is_transient_provider_exception(error: Exception) -> bool:
     """Best-effort classifier for provider/network failures that should be retried."""
-    if _is_rate_limit_exception(error):
+    if _is_rate_limit_exception(error) or is_provider_overload(error):
         return True
     for current in _walk_exception_chain(error):
         if isinstance(current, (httpx.TimeoutException, httpx.TransportError)):
