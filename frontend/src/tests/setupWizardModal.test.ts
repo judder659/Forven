@@ -182,6 +182,55 @@ describe('Wallet setup', () => {
 		expect(updateSettingsSectionMock).not.toHaveBeenCalled();
 	});
 
+	it('shows the optional Mainnet referral on Hyperliquid selection even when Mainnet is disabled', async () => {
+		mountWizard({ settings: { mainnet_armed: false } });
+		await step(1);
+		button('Connect Hyperliquid').click();
+		await flush();
+		const link = target.querySelector('a[href="https://app.hyperliquid.xyz/join/FORVEN"]');
+		expect(link?.textContent).toContain('Mainnet');
+		expect(link?.closest('aside')?.textContent).toContain('You can skip this for Testnet');
+		expect(target.querySelector('a[href="https://app.hyperliquid-testnet.xyz/API"]')).toBeTruthy();
+		expect(button('Mainnet')).toBeUndefined();
+		expect(updateSettingsSectionMock).not.toHaveBeenCalled();
+	});
+
+	it('keeps the referral separate from network selection and authorization', async () => {
+		const url = 'https://app.hyperliquid.xyz/join/FORVEN';
+		const referral = () => target.querySelector<HTMLAnchorElement>(`a[href="${url}"]`);
+		const invoke = vi.fn().mockResolvedValue(undefined);
+		vi.stubGlobal('__TAURI__', { core: { invoke } });
+		try {
+			mountWizard({ settings: { mainnet_armed: true } });
+			await step(1);
+			expect(referral()).toBeNull();
+			button('Connect Hyperliquid').click();
+			await flush();
+			expect(referral()).toBeTruthy();
+			button('Mainnet').click();
+			await flush();
+			expect(target.textContent).not.toContain('You can skip this for Testnet');
+			expect(target.querySelector('a[href="https://app.hyperliquid.xyz/API"]')).toBeTruthy();
+			expect(referral()?.relList.contains('sponsored')).toBe(true);
+			expect(referral()?.closest('aside')?.textContent).toContain('Forven earns a share');
+			expect(invoke).not.toHaveBeenCalled();
+			referral()!.click();
+			await flush();
+			expect(invoke).toHaveBeenCalledExactlyOnceWith('plugin:opener|open_url', { url });
+			expect(field('[data-testid="confirm-mainnet"]').checked).toBe(false);
+			expect(updateSettingsSectionMock).not.toHaveBeenCalled();
+			expect(listWalletsMock).not.toHaveBeenCalled();
+			button('Testnet').click();
+			await flush();
+			expect(referral()?.closest('aside')?.textContent).toContain('You can skip this for Testnet');
+			button('Start with Paper').click();
+			await flush();
+			expect(referral()).toBeNull();
+		} finally {
+			vi.unstubAllGlobals();
+		}
+	});
+
 	it('requires explicit Mainnet confirmation even on keyboard submit', async () => {
 		mountWizard({ settings: { mainnet_armed: true } });
 		await step(1);

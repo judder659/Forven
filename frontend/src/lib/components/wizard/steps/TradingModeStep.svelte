@@ -2,6 +2,7 @@
 	import { updateSettingsSection } from '$lib/api';
 	import { listWallets, type WalletsSnapshot } from '$lib/api/wallets';
 	import { openExternal } from '$lib/external-open';
+	import HyperliquidReferral from '$lib/components/HyperliquidReferral.svelte';
 
 	export let settings: Record<string, unknown> = {};
 	export let mode: 'paper' | 'hyperliquid' = 'paper';
@@ -261,6 +262,7 @@
 			{/if}
 		</div>
 	{:else}
+		<HyperliquidReferral testnet={alreadyConfigured && !editingExisting ? savedTestnet : useTestnet} />
 		{#if alreadyConfigured && !editingExisting}
 			<div class="rounded-lg border border-emerald-500/30 bg-emerald-500/[0.05] p-4 space-y-3" data-testid="hyperliquid-connected-card">
 				<div class="flex flex-wrap items-center justify-between gap-3">
