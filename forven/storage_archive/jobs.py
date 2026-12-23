@@ -161,7 +161,10 @@ def start(revision: str, *, preview_id: str | None = None, automatic: bool = Fal
 
 
 def after_backup() -> None:
-    """Archiving failures must not invalidate a completed local snapshot."""
+    """Start the automatic transfer after the nightly snapshot, or after it was refused.
+
+    Archiving failures must not invalidate a completed local snapshot.
+    """
     try:
         if not (config.FORVEN_HOME / "storage-archive/settings.json").is_file():
             return
@@ -169,4 +172,4 @@ def after_backup() -> None:
         if settings.get("automatic") is True:
             start(settings["revision"], automatic=True)
     except Exception as exc:
-        log.warning("Archive dispatch deferred (%s). Local backup completed. See Settings > Data.", type(exc).__name__)
+        log.warning("Archive dispatch deferred (%s). See Settings > Data.", type(exc).__name__)
