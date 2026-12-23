@@ -1,4 +1,5 @@
 <script lang="ts">
+	import HyperliquidReferral from '$lib/components/HyperliquidReferral.svelte';
 	import WalletsManager from '$lib/components/settings/WalletsManager.svelte';
 
 	export let settings: Record<string, unknown>;
@@ -13,3 +14,6 @@
 </script>
 
 <WalletsManager {onMainnet} />
+{#if onMainnet && settings.mainnet_armed === true}
+	<HyperliquidReferral />
+{/if}

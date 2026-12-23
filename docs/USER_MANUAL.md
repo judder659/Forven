@@ -64,6 +64,8 @@ Missing evidence, pending work and infrastructure failures do not count as merit
 - Automatic entry and graduation are off by default. Automatic demotion is on by default. A recommendation alone cannot authorize graduation. Keep risk reductions and monitoring available while resolving a hold.
 - If an order or close is uncertain, check open orders, fills, quantities, balances and positions against the venue. Preserve the request details. **Do not repeat an uncertain request.** A stopped process or a local rollback cannot cancel an external order.
 
+**Optional Hyperliquid referral.** If you use [Forven’s referral link](https://app.hyperliquid.xyz/join/FORVEN), Forven earns a share of your trading fees. [Hyperliquid’s referral terms](https://hyperliquid.gitbook.io/hyperliquid-docs/referrals) give you 4% off fees on your first $25M in volume, excluding vaults and subaccounts. You can skip the referral without affecting setup or trading permissions.
+
 ## Test a bot and compare replays
 
 1. Choose **Bot Factory → New bot** (`/bot-factory/editor`). For a first test without provider costs, choose a rule bot. Grid, DCA and signal followers run on paper only. Save the market, cadence, position limits and risk settings.

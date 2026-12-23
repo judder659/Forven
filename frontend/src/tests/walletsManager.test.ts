@@ -14,6 +14,7 @@ vi.mock('$lib/api', () => api);
 vi.mock('$lib/stores/processTracker', () => ({ addToast: vi.fn() }));
 
 import WalletsManager from '../lib/components/settings/WalletsManager.svelte';
+import WalletsBlock from '../lib/components/settings/blocks/WalletsBlock.svelte';
 
 let target: HTMLElement;
 let instance: ReturnType<typeof mount> | null = null;
@@ -47,6 +48,21 @@ afterEach(() => {
 	instance = null;
 	target.remove();
 	vi.clearAllMocks();
+});
+
+describe('Exchange settings referral', () => {
+	it.each([
+		{ settings: {}, visible: false },
+		{ settings: { hyperliquid_testnet: false, mainnet_armed: false }, visible: false },
+		{ settings: { hyperliquid_testnet: true, mainnet_armed: true }, visible: false },
+		{ settings: { hyperliquid_testnet: false, mainnet_armed: true, risk_effective: { on_mainnet: false } }, visible: false },
+		{ settings: { hyperliquid_testnet: false, mainnet_armed: true }, visible: true },
+	])('uses the effective network and mainnet switch for $settings', async ({ settings, visible }) => {
+		instance = mount(WalletsBlock, { target, props: { settings } });
+		await flush();
+		const links = target.querySelectorAll('a[href="https://app.hyperliquid.xyz/join/FORVEN"]');
+		expect(links).toHaveLength(visible ? 1 : 0);
+	});
 });
 
 describe('WalletsManager fund moves', () => {
