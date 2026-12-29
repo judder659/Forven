@@ -1836,6 +1836,12 @@ async def run_job(job: dict) -> tuple[str, str | None]:
                 # as a job error so it shows up in the jobs UI — a silent skip
                 # here is how you discover a month later that you have no backups.
                 log.error("Scheduled DB backup skipped — %s", exc)
+                # Still hand earlier local snapshots to the archive drive, when
+                # one is set up to free local space. Otherwise snapshots kept
+                # while the drive was offline would fill the disk for good:
+                # no new snapshot, so no transfer, so no space, every night.
+                if _after_backup is not None:
+                    _after_backup()
                 return "error", str(exc)
             log.info("Scheduled DB backup written: %s", target)
             if _after_backup is not None:

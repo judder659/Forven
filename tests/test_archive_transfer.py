@@ -343,8 +343,53 @@ def test_scheduled_archive_starts_only_after_a_successful_snapshot(
         raise backups.InsufficientBackupSpace("test reserve")
 
     monkeypatch.setattr(backups, "create_managed_db_backup", fail)
-    monkeypatch.setattr(scheduler, "_after_backup", lambda: pytest.fail("failed backup dispatched archive"))
+    monkeypatch.setattr(scheduler, "_after_backup", None)
     assert asyncio.run(scheduler.run_job(job)) == ("error", "test reserve")
+
+
+def test_a_refused_snapshot_still_moves_earlier_local_snapshots_to_the_drive(
+    drive: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Snapshots kept while the drive was offline must not fill the disk for good."""
+    from forven import backups
+
+    saved = _connect(drive, monkeypatch, auto=True)
+    stranded = _backup(1)
+
+    def refuse(reason: str) -> None:
+        raise backups.InsufficientBackupSpace("test reserve")
+
+    monkeypatch.setattr(scheduler, "_after_backup", jobs.after_backup)
+    monkeypatch.setattr(backups, "create_managed_db_backup", refuse)
+    job = dict(id="backup", command="db_backup", name="Scheduled backup", payload=json.dumps({"kind": "db_backup"}))
+    assert asyncio.run(scheduler.run_job(job)) == ("error", "test reserve")
+    report = _wait(saved["revision"])
+    assert report["state"] == "complete" and report["verified_files"] == 1
+    assert not stranded.exists()
+    assert len(list(state.target(saved).glob("forven-scheduled-*.fva"))) == 1
+
+
+def test_a_full_disk_still_frees_snapshots_verified_on_the_drive(
+    drive: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """The local restore point is optional; the verified copy on the drive is the backup."""
+    saved = _connect(drive, monkeypatch)
+    snapshot = _backup(1)
+    expected = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+    real = transfer.shutil.disk_usage
+
+    def full(path):
+        usage = real(path)
+        return type(usage)(usage.total, usage.total, 0)
+
+    monkeypatch.setattr(transfer.shutil, "disk_usage", full)
+    job = _run(saved)
+    assert job["state"] == "complete" and job["verified_files"] == 1 and job["skipped_files"] == 0
+    assert not snapshot.exists()
+    assert job["freed_bytes"] == job["verified_bytes"]
+    assert not list((config.FORVEN_HOME / "backups/archive-cache").glob("*.fva"))
+    archived, = state.target(saved).glob("forven-scheduled-*.fva")
+    assert codec.restore(archived, tmp_path / "recover", PHRASE).sha256 == expected
 
 
 def test_result_selection_rechecks_incomplete_directory_metadata(
