@@ -1076,9 +1076,16 @@ def test_startup_maintenance_recovers_prunes_and_purges(env):
     from forven.api_domains.data_ops import run_startup_maintenance
     from forven.db import get_db
 
+    # Startup prunes by creation time after marking abandoned jobs interrupted.
+    now = pd.Timestamp.now(tz="UTC")
+    recent = (now - pd.Timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    expired = (now - pd.Timedelta(days=91)).strftime("%Y-%m-%dT%H:%M:%SZ")
     with get_db() as conn:
-        for job_id, status, created in (("dj-q", "queued", "2026-09-28T00:00:00Z"), ("dj-r", "running", "2026-09-28T00:00:00Z"),
-                                         ("dj-ancient", "succeeded", "2020-01-01T00:00:00Z")):
+        for job_id, status, created in (
+            ("dj-q", "queued", recent),
+            ("dj-r", "running", recent),
+            ("dj-ancient", "succeeded", expired),
+        ):
             conn.execute(
                 "INSERT INTO data_jobs (id, kind, title, status, created_at, updated_at) VALUES (?, 'download', 't', ?, ?, 'x')",
                 (job_id, status, created),
@@ -1088,7 +1095,7 @@ def test_startup_maintenance_recovers_prunes_and_purges(env):
     item = storage.trash_paths([target], kind="series", label="XRP", reason="test")
     manifest = env / ".trash" / item["id"] / "manifest.json"
     data = json.loads(manifest.read_text())
-    data["deleted_at"] = "2020-01-01T00:00:00Z"  # long past the retention
+    data["deleted_at"] = expired
     manifest.write_text(json.dumps(data))
 
     out = run_startup_maintenance()
