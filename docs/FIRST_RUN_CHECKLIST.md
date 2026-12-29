@@ -1,49 +1,60 @@
-# First run with Forven 1.0.0
+# First run with Forven
 
-This walkthrough uses a fresh local profile and paper mode. You can save a first report without an AI provider, exchange account or market download. Installing the software and dependencies usually requires a connection.
+Use this checklist for a fresh [Forven v1.2.0](https://github.com/judder659/Forven/releases/tag/v1.2.0) installation. The [illustrated walkthrough](https://forven.app/docs/walkthroughs/first-launch) shows each screen. Installing dependencies requires an internet connection. The bundled backtest runs without a model, exchange credentials or a market download.
 
-**Used Forven here before?** A new checkout can reopen an existing `FORVEN_HOME` and resume workers. Follow the [upgrade guide](UPGRADE.md) before launching. For a separate test installation, use a new profile, separate data and results locations, and unused ports. Keep the test environment free of credentials.
+**Used Forven here before?** A second checkout can open the same `FORVEN_HOME`, migrate databases and resume workers. [Review the upgrade steps](https://forven.app/docs/updating) before launching. For a separate test, isolate the profile, market data and results, use different ports and leave credentials unset.
 
 ## 1. Prepare the source installation
 
-- [ ] Install Git, Python 3.11.5 or later and Node.js 20.19+ on 20.x, 22.12+ on 22.x, or 24+.
-- [ ] Confirm which revision you intend to run. The default branch can change between releases.
-- [ ] Start in the repository root. For a new checkout, use the commands below.
-
-```bash
-git clone https://github.com/judder659/Forven.git
-cd Forven
-```
-
-Choose one launcher for your operating system. Use the default ports below only if they are free.
+- [ ] Install Git 2.23 or later, Python 3.11.5 or later and Node.js with npm (20.19+ on 20.x, 22.12+ on 22.x, or 24+).
+- [ ] For a new clone, start in a directory that has no `Forven` folder. Use only the block for your operating system. If you already ran the [README setup](../README.md#quick-start-from-source), skip to [the connection check](#2-check-the-connection).
+- [ ] Verify the release tag before continuing. The commands create a local `main` branch at that tag so the [updater](https://forven.app/docs/updating#in-app-updates) can work. An initial detached HEAD message is expected.
 
 ### Windows PowerShell
 
+Run the complete block in one window. The launcher sets up the virtual environment, checks dependencies and starts the services.
+
 ```powershell
-$env:FORVEN_BIND_HOST = '127.0.0.1'
-$env:FORVEN_EXECUTION_MODE = 'paper'
-$env:START_BOT = '0'
-$env:START_DAEMON = '0'
-powershell -ExecutionPolicy Bypass -File .\start_all.ps1
+& {
+  git clone --branch v1.2.0 https://github.com/judder659/Forven.git
+  if ($LASTEXITCODE) { return }
+  Set-Location Forven -ErrorAction Stop
+  git switch -c main
+  if ($LASTEXITCODE) { return }
+  $env:FORVEN_BIND_HOST = '127.0.0.1'
+  $env:FORVEN_EXECUTION_MODE = 'paper'
+  $env:START_BOT = '0'
+  $env:START_DAEMON = '0'
+  powershell -ExecutionPolicy Bypass -File .\start_all.ps1
+}
 ```
 
-The launcher reads the current process environment, prepares `.venv`, checks dependencies and starts the services. Set the values above in the same shell you launch from.
+For later starts, use the existing checkout. In a fresh PowerShell window, set the same environment variables before running the launcher.
 
 ### macOS and Linux
 
+Use Bash and make sure `python3` can create virtual environments. The launcher uses `curl` and reads a repository `.env` file if present. Check it first because it can override the shell settings.
+
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip
-python -m pip install -e .
-python -m forven.preflight
-(cd frontend && npm ci)
-FORVEN_BIND_HOST=127.0.0.1 FORVEN_EXECUTION_MODE=paper START_BOT=0 START_DAEMON=0 bash start_all.sh
+(
+  set -e
+  git clone --branch v1.2.0 https://github.com/judder659/Forven.git
+  cd Forven
+  git switch -c main
+  python3 -m venv .venv
+  source .venv/bin/activate
+  python -m pip install --upgrade pip
+  python -m pip install -e .
+  python -m forven.preflight
+  (cd frontend && npm ci)
+  export FORVEN_BIND_HOST=127.0.0.1 FORVEN_EXECUTION_MODE=paper
+  START_BOT=0 START_DAEMON=0 bash start_all.sh
+)
 ```
 
-The Bash launcher sources `.env` from the repository if present. Review it before starting so it cannot override the intended settings. A fresh setup needs no secrets. If preflight reports `orjson` or incompatible dependencies, recreate the virtual environment and leave the profile intact.
+For later starts, return to the checkout, activate `.venv` and use the same environment settings and launcher. If preflight reports `orjson` or incompatible dependencies, recreate the virtual environment and leave the profile intact.
 
-`START_BOT=0` skips the separate Discord process. `START_DAEMON=0` skips the separate daemon process. The API can still run scheduled tasks, monitor bots and recover work.
+Both launchers request paper trading on loopback. `START_BOT=0` skips the separate Discord bot and `START_DAEMON=0` skips the separate daemon. The API can still run scheduled tasks, monitor bots and recover work.
 
 ## 2. Check the connection
 
@@ -54,14 +65,14 @@ The Bash launcher sources `.env` from the repository if present. Review it befor
 
 ## 3. Run the offline example
 
-1. Choose **Get started** and **Continue with Paper Trading**. On the AI step select **Skip for now**. On the data step choose **Continue** without downloading anything.
+1. Choose **Get started**, select **Start with Paper Trading**, then choose **Continue with Paper Trading**. On the AI step select **Skip for now**. On **Market Data**, choose **Continue** without downloading anything.
 2. Choose **Run a Manual Backtest**. If setup is already closed, search the navigation for **Try an example** or open [the example](http://127.0.0.1:5173/backtest/new?example=1).
 3. Check the built-in strategy, BTC/USDT, one-hour candles and dates shown. If offered, select **Use bundled BTC history**. This installs local candles only when that market and interval are empty. If existing history is unreadable or too short, use **Check data** to inspect it. Preserve any existing files.
 4. Review the initial capital, fees and slippage. Select **Run backtest** once. If the request times out, check **Operations → Processes** and **Backtest history** before submitting again.
 5. Select **Open full report**. Look for **Offline example**. Compare the input dates with the scored dates and check the number of trades, fees and funding coverage. Warmup history is for indicator calculations. Missing funding can leave costs incomplete.
 6. Open **Research → Backtest history** (`/lab/backtests`), search for the result and reopen it. Use Back to check that your filters and page were retained.
 
-An example is a saved demonstration. You cannot pin it as a baseline or use it to satisfy promotion checks. The strategy’s count of evidence runs can still be zero.
+[Offline examples](https://forven.app/docs/walkthroughs/first-launch#read-the-result) stay in history. You cannot pin them as baselines or use them to satisfy promotion checks. The strategy’s count of evidence runs can still be zero.
 
 ## 4. Try a regular backtest
 
@@ -73,10 +84,12 @@ An example is a saved demonstration. You cannot pin it as a baseline or use it t
 ## 5. Connect optional services later
 
 - [ ] Open **Agents → Setup → Providers** (`/agents?tab=providers`) to connect a provider. Check the selected model in **Agent models** before starting paid work.
-- [ ] For exchange configuration, review **Settings → Exchange → Credentials & network**. Paper mode needs no exchange credentials. Keep automatic probation entry and graduation disabled during setup.
-- [ ] Read the [user manual](USER_MANUAL.md) before changing risk settings or enabling any automation. Probation is exchange execution and can risk real funds on mainnet from the first order.
+- [ ] Paper is the only supported mode and needs no exchange credentials. The [optional Hyperliquid referral](https://forven.app/docs/hyperliquid#optional-referral) appears during setup and in **Settings → Exchange**. It opens Mainnet and Forven earns a share of fees if you use it. Keep automatic probation entry and graduation disabled during setup.
+- [ ] Review the [active risk controls](https://forven.app/docs/risk-controls) before changing risk settings or enabling any automation. Probation is exchange execution and can risk real funds on mainnet from the first order.
 
 ## Troubleshooting
+
+A fresh, keyless installation can show an [exchange recovery notice](https://forven.app/docs/troubleshooting#trading-halted-startup-exchange-recovery-active). Read its reason under **Risk**. Leave exchange keys unset for the bundled backtest.
 
 | Symptom | Where to check |
 |---|---|
