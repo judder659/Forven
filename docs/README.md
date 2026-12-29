@@ -1,25 +1,32 @@
-# Forven Documentation
+# Forven documentation
 
-Use this folder as the source of truth for onboarding and day-to-day operation.
+[Install](https://forven.app/download) · [Walkthroughs](https://forven.app/docs/walkthroughs) · [Releases](https://forven.app/changelog)
 
-## Start Here
+If you already run Forven on this machine, [check the upgrade steps](https://forven.app/docs/updating) before launching a new checkout. A second copy can open the same profile.
 
-- [Desktop launcher](desktop-launcher.md): start, stop, restart, and inspect local services without a terminal
-- [HANDOFF_GUIDE.md](HANDOFF_GUIDE.md): best starting point for a new collaborator
-- [FIRST_RUN_CHECKLIST.md](FIRST_RUN_CHECKLIST.md): machine setup and first boot checklist
-- [USER_MANUAL.md](USER_MANUAL.md): product tour and common workflows
-- [ARCHITECTURE.md](ARCHITECTURE.md): backend, frontend, persistence, and runtime layout
+## Start with one experiment
 
-## Specialized Docs
+1. [Run the bundled Bitcoin example](FIRST_RUN_CHECKLIST.md) using a fresh profile. Keep paper trading selected and skip the optional services.
+2. [Read the report](https://forven.app/docs/walkthroughs/backtest). Compare dates, trading costs and the benchmark before changing a rule.
+3. [Build a strategy](https://forven.app/docs/walkthroughs/build-a-strategy) and trace one simulated trade to its entry signal.
+4. [Check the strategy in The Forge](https://forven.app/docs/walkthroughs/run-the-gauntlet) and [follow paper trades](https://forven.app/docs/walkthroughs/paper-trade) as new prices arrive.
 
-- [Application reliability improvements](app-reliability-improvements.md): research workflows, execution evidence, diagnostics, and restart behavior
-- [Strategy input preflight](strategy-input-preflight.md): check required research inputs before generating a candidate
-- [GITHUB_WEBHOOK_SETUP.md](GITHUB_WEBHOOK_SETUP.md): optional GitHub push webhook auto-update flow
-- [container-reset-runbook.md](container-reset-runbook.md): operational reset procedure
-- [THREE_DAY_HANDS_OFF_READINESS_CHECKLIST.md](THREE_DAY_HANDS_OFF_READINESS_CHECKLIST.md): operational readiness snapshot
-- [STRATEGY_CONTAINER_MASTER_PLAN.md](STRATEGY_CONTAINER_MASTER_PLAN.md): longer-horizon strategy container planning
+## Find a guide
 
-## Notes
+| Task | Guide |
+| --- | --- |
+| Start or stop services | [Desktop launcher](desktop-launcher.md) · [Troubleshooting](https://forven.app/docs/troubleshooting) |
+| Prepare market data | [Get prices](https://forven.app/docs/walkthroughs/get-data) · [Check inputs before generating a strategy](strategy-input-preflight.md) |
+| Review a result | [Backtest history](https://forven.app/docs/backtesting) · [PnL Calendar and All Trades](https://forven.app/docs/trade-history) |
+| Use research tools | [Optional AI providers](https://forven.app/docs/walkthroughs/agents) · [MCP server](mcp-server.md) · [Agent client](../forven/agent/README.md) |
+| Manage a workspace | [Settings](https://forven.app/docs/settings) · [Backups](https://forven.app/docs/maintenance) · [Security](../SECURITY.md) |
+| Work on the source | [Architecture](ARCHITECTURE.md) · [Development guide](../AGENTS.md) · [Release checks](RELEASING.md) |
 
-- Some files in this folder are design plans or audit snapshots rather than onboarding docs.
-- If a document conflicts with the README or the codebase, treat the codebase and the refreshed onboarding docs as authoritative.
+## Reference and operations
+
+- [User manual](USER_MANUAL.md) and [upgrade and recovery notes](UPGRADE.md) cover the 1.0.0 release. See [what changed since then](https://forven.app/docs/whats-new) and the [current documentation](https://forven.app/docs).
+- [Application reliability](app-reliability-improvements.md) covers strategy revisions, diagnostics and interrupted work.
+- [GitHub webhook setup](GITHUB_WEBHOOK_SETUP.md) describes optional updates triggered by a push.
+- [Container reset runbook](container-reset-runbook.md) covers recovery from inconsistent stored state. Check the scope and backups before using it.
+
+Design plans and audits describe the revision they reviewed. Check the [published releases](https://github.com/judder659/Forven/releases) when comparing instructions with an installation.
