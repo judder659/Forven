@@ -16,6 +16,7 @@ const hub = vi.hoisted(() => ({
 }));
 
 const api = vi.hoisted(() => ({
+	getApprovals: vi.fn(),
 	getForvenSchedulerJobs: vi.fn(),
 	updateForvenAgent: vi.fn(),
 	updateForvenAgentDocument: vi.fn(),
@@ -31,17 +32,20 @@ const api = vi.hoisted(() => ({
 }));
 
 const appState = vi.hoisted(() => ({ url: new URL('http://localhost/agents') }));
+const subscribers = vi.hoisted(() => new Set<(value: { url: URL }) => void>());
 const goto = vi.hoisted(() => vi.fn());
 
 vi.mock('$lib/api/agentsHub', () => hub);
 vi.mock('$lib/api', () => api);
+vi.mock('$lib/api/forven', async (original) => ({ ...await original<typeof import('$lib/api/forven')>(), getApprovals: api.getApprovals }));
 vi.mock('$lib/api/mcp', () => ({ listMCPServers: vi.fn(), listMCPGrants: vi.fn(), grantMCPServer: vi.fn(), revokeMCPServer: vi.fn() }));
 vi.mock('$app/navigation', () => ({ goto, beforeNavigate: vi.fn() }));
 vi.mock('$app/stores', () => ({
 	page: {
 		subscribe(callback: (value: { url: URL }) => void) {
 			callback({ url: appState.url });
-			return () => {};
+			subscribers.add(callback);
+			return () => { subscribers.delete(callback); };
 		},
 	},
 }));
@@ -50,6 +54,10 @@ vi.mock('$lib/utils/polling', () => ({ createPoller: vi.fn(() => ({ start: vi.fn
 vi.mock('$lib/stores/processTracker', () => ({ addToast: vi.fn() }));
 
 import AgentsPage from '../routes/agents/+page.svelte';
+import * as missions from '$lib/api/researchMissions';
+import * as findings from '$lib/api/researchFindings';
+import { ApiError } from '$lib/api/core';
+import { agentsConfig } from '$lib/stores/agentsConfig';
 
 const iso = (minutesAgo: number) => new Date(Date.now() - minutesAgo * 60_000).toISOString();
 
@@ -113,6 +121,7 @@ beforeEach(() => {
 	api.getForvenModelPolicy.mockResolvedValue({ fallback_chains: {} });
 	api.getForvenAgents.mockResolvedValue([{ id: 'brain', name: 'Brain', model: 'minimax', model_id: 'MiniMax-M3' }]);
 	api.getBrainAuxiliary.mockResolvedValue({ auxiliary: {} });
+	api.getApprovals.mockResolvedValue([]);
 	api.getSettings.mockResolvedValue({ backup_ai_provider: 'none', backup_ai_model: '' });
 	target = document.createElement('div');
 	document.body.appendChild(target);
@@ -122,6 +131,7 @@ afterEach(() => {
 	if (instance) unmount(instance);
 	instance = null;
 	target.remove();
+	vi.restoreAllMocks();
 });
 
 describe('Agents page', () => {
@@ -197,6 +207,34 @@ describe('Agents page', () => {
 		await flush();
 		expect(drawerButton('Remove unused token')).toBeDefined();
 		expect(api.updateForvenAgent).not.toHaveBeenCalled();
+	});
+
+	it('does not claim a complete count when pending approvals cannot be checked', async () => {
+		appState.url = new URL('http://localhost/agents');
+		api.getApprovals.mockRejectedValueOnce(new Error('Approvals offline'));
+		instance = mount(AgentsPage, { target });
+		await flush();
+		expect(target.textContent).toContain('Decisions unavailable');
+		expect(target.textContent).not.toContain('2 things need you.');
+		target.querySelector<HTMLButtonElement>('[data-testid="decisions-refresh"]')!.click();
+		await flush();
+		expect(target.textContent).toContain('2 things need you.');
+	});
+
+	it('ignores a late response from a superseded filter', async () => {
+		appState.url = new URL('http://localhost/agents?tab=tasks&status=blocked');
+		let finish!: (rows: unknown[]) => void;
+		const held = new Promise<unknown[]>(resolve => { finish = resolve; });
+		hub.listAgentRuns.mockImplementation(({ statuses }) => statuses.includes('blocked') ? held : Promise.reject(new Error('Failed list offline')));
+		instance = mount(AgentsPage, { target });
+		await flush();
+		[...target.querySelectorAll<HTMLButtonElement>('[aria-label="Run status"] button')].find(b => b.textContent?.startsWith('Failed'))!.click();
+		await flush();
+		finish([{ id: 8, display_id: 'T00008', agent_id: 'brain', status: 'blocked' }]);
+		await flush();
+		expect(target.textContent).toContain('Failed list offline');
+		expect(target.querySelector('[data-testid="agents-run-row"]')).toBeNull();
+		expect(hub.forEachRun).not.toHaveBeenCalled();
 	});
 
 	it('opens on the overview, even from the old ?tab=roster link, with the headline, roster and what needs you', async () => {
@@ -277,6 +315,93 @@ describe('Agents page', () => {
 		expect(buttons[0]?.getAttribute('aria-pressed')).toBe('true');
 	});
 
+	it('routes comparison decisions to Missions and keeps bulk run actions scoped to eligible tasks', async () => {
+		appState.url = new URL('http://localhost/agents?tab=tasks&status=blocked');
+		const missionId = 'a'.repeat(32);
+		const base = { agent_id: 'simulation-agent', status: 'blocked', type: 'research_comparison' };
+		hub.listAgentRuns.mockResolvedValue([
+			{ ...base, id: 1, display_id: 'T1', mission_id: missionId, mission_terminal: false },
+			{ ...base, id: 2, display_id: 'T2', mission_id: 'b'.repeat(32), mission_terminal: true },
+			{ ...base, id: 3, display_id: 'T3', type: 'analysis' },
+			{ ...base, id: 4, display_id: 'T4', type: 'analysis', mission_id: 'c'.repeat(32), mission_terminal: false },
+			{ ...base, id: 5, display_id: 'T5', type: 'review_experiment', agent_id: '@skeptic', mission_id: missionId, mission_terminal: false },
+			{ ...base, id: 6, display_id: 'T6', type: 'review_experiment', agent_id: '@skeptic' },
+			{ ...base, id: 7, display_id: 'T7', type: 'review_experiment', agent_id: '@skeptic', mission_id: missionId, mission_terminal: true, mission_dismissible: false },
+		]);
+		hub.forEachRun.mockResolvedValue({ ok: 1, failed: [] });
+		vi.spyOn(window, 'confirm').mockReturnValue(true);
+		instance = mount(AgentsPage, { target });
+		await flush();
+
+		const [active, history, ordinary, linked, review, unlinkedReview, projected] = target.querySelectorAll<HTMLTableRowElement>('[data-testid="agents-run-row"]');
+		const actions = (el: Element) => [...el.querySelectorAll('button')].map(button => button.textContent?.trim());
+		const missionLink = (el: Element) => [...el.querySelectorAll('a')].find(link => link.textContent?.trim() === 'Open mission');
+		expect(actions(active)).toEqual([]);
+		expect(active.querySelector('input')?.disabled).toBe(true);
+		expect(missionLink(active)?.getAttribute('href')).toBe(`/agents?tab=missions&missionId=${missionId}`);
+		expect(actions(history)).toEqual(['Dismiss']);
+		expect(actions(ordinary)).toEqual(['Resume', 'Dismiss']);
+		expect(actions(linked)).toEqual([]);
+		expect(actions(review)).toEqual([]);
+		expect(review).toHaveTextContent('Skeptic');
+		expect(missionLink(review)?.getAttribute('href')).toBe(`/agents?tab=missions&missionId=${missionId}`);
+		expect(actions(unlinkedReview)).toEqual([]);
+		expect(actions(projected)).toEqual([]);
+		expect(projected.querySelector('input')?.disabled).toBe(true);
+		active.click();
+		await flush();
+		const details = target.querySelector('[aria-label="Run details"]')!;
+		expect(missionLink(details)?.getAttribute('href')).toBe(`/agents?tab=missions&missionId=${missionId}`);
+		expect(actions(details)).toEqual([]);
+
+		const selectAll = target.querySelector<HTMLInputElement>('[aria-label="Select all shown runs"]')!;
+		selectAll.click();
+		await flush();
+		const bulk = () => target.querySelector('[data-testid="agents-runs-bulk"]')!;
+		expect(actions(bulk())).toEqual(['Resume 1', 'Dismiss 2', 'Clear']);
+		bulk().querySelectorAll('button')[0].click();
+		await flush();
+		expect(hub.forEachRun).toHaveBeenCalledTimes(0);
+		target.querySelector<HTMLButtonElement>('[data-testid="desk-confirm-go"]')!.click();
+		await flush();
+		expect(hub.forEachRun.mock.calls[0][0]).toEqual([3]);
+		selectAll.click();
+		await flush();
+		bulk().querySelectorAll('button')[1].click();
+		await flush();
+		expect(hub.forEachRun).toHaveBeenCalledTimes(1);
+		target.querySelector<HTMLButtonElement>('[data-testid="desk-confirm-go"]')!.click();
+		await flush();
+		expect(hub.forEachRun.mock.calls[1][0]).toEqual([2, 3]);
+	});
+
+	it('counts and filters Skeptic reviews in Runs without a roster entry or a matching row on the first page', async () => {
+		appState.url = new URL('http://localhost/agents?tab=tasks&status=blocked');
+		hub.getAgentFleet.mockResolvedValue({
+			...fleet(), has_reviews: true, run_counts: {
+				'@skeptic': { running: 1, blocked: 2, failed: 0 },
+				'strategy-developer': { running: 1, blocked: 9, failed: 0 },
+				'simulation-agent': { running: 0, blocked: 0, failed: 27 },
+			},
+		});
+		instance = mount(AgentsPage, { target });
+		await flush();
+		const counts = () => target.querySelector('[aria-label="Run status"]')!;
+		expect(counts()).toHaveTextContent(/Running\s*2/);
+		expect(counts()).toHaveTextContent(/Blocked\s*11/);
+		expect(counts()).toHaveTextContent(/Needs a look\s*38/);
+		const select = target.querySelector<HTMLSelectElement>('select[aria-label="Agent"]')!;
+		expect(select.querySelector('option[value="@skeptic"]')).toHaveTextContent('Skeptic');
+		select.value = '@skeptic';
+		select.dispatchEvent(new Event('change'));
+		await flush();
+		expect(hub.listAgentRuns).toHaveBeenLastCalledWith({ statuses: ['blocked'], agentId: '@skeptic', limit: 400 });
+		expect(counts()).toHaveTextContent(/Running\s*1/);
+		expect(counts()).toHaveTextContent(/Blocked\s*2/);
+		expect(counts()).toHaveTextContent(/Needs a look\s*2/);
+		expect(counts()).toHaveTextContent(/Failed\s*0/);
+	});
+
 	it('keeps the old Task Manager links: ?tab=tasks&status=failed lists failed runs', async () => {
 		appState.url = new URL('http://localhost/agents?tab=tasks&status=failed');
 		instance = mount(AgentsPage, { target });
@@ -303,5 +428,81 @@ describe('Agents page', () => {
 			unmount(instance);
 			instance = null;
 		}
+	});
+
+	it('keeps the selected mission private on denied access and clears its ID when switching to Runs', async () => {
+		const list = vi.spyOn(missions, 'listResearchMissions').mockRejectedValue(new ApiError(403, 'private detail'));
+		appState.url = new URL('http://localhost/agents?tab=missions&missionId=private');
+		instance = mount(AgentsPage, { target });
+		await flush();
+		expect(list).toHaveBeenCalledTimes(1);
+		const nav = target.querySelector('nav[aria-label="Agents sections"]')!;
+		expect(nav.querySelector('[aria-current="page"]')?.textContent?.trim()).toBe('Missions');
+		expect(target.querySelector('[data-testid="research-missions"]')?.textContent).toContain('Operator access');
+		expect(target.textContent).not.toContain('private detail');
+		[...nav.querySelectorAll('button')].find(button => button.textContent?.trim().startsWith('Runs'))!.click();
+		expect(goto).toHaveBeenCalledExactlyOnceWith('/agents?tab=tasks', { keepFocus: true, noScroll: true });
+	});
+
+	it('opens discovery links independently of the roster and removes both private IDs on tab changes', async () => {
+		const id = 'f'.repeat(64);
+		const read = vi.spyOn(findings, 'getResearchFinding').mockRejectedValue(new ApiError(403, 'private detail'));
+		appState.url = new URL(`http://localhost/agents?tab=discoveries&missionId=parent&finding=${id}`);
+		instance = mount(AgentsPage, { target });
+		await flush();
+		expect(read).toHaveBeenCalledExactlyOnceWith(id);
+		const nav = target.querySelector('nav[aria-label="Agents sections"]')!;
+		expect(nav.querySelector('[aria-current="page"]')).toHaveTextContent('Discoveries');
+		expect(target.querySelector('[data-testid="research-discoveries"]')).toHaveTextContent('Operator access');
+		expect(target.textContent).not.toContain('private detail');
+		expect(hub.getAgentFleet).not.toHaveBeenCalled();
+		expect(api.getForvenAgentModelOptions).not.toHaveBeenCalled();
+		expect(api.getProviderHealth).not.toHaveBeenCalled();
+		expect(api.getForvenSchedulerJobs).not.toHaveBeenCalled();
+		[...nav.querySelectorAll('button')].find(button => button.textContent?.trim() === 'Missions')!.click();
+		expect(goto).toHaveBeenCalledExactlyOnceWith('/agents?tab=missions', { keepFocus: true, noScroll: true });
+	});
+
+	it('suspends the roster and provider feeds only while reading Discoveries', async () => {
+		vi.spyOn(findings, 'listResearchFindings').mockResolvedValue({
+			enabled: false, disabled_reason: 'History is off.', items: [], next_cursor: null, publication_hold: '',
+		});
+		appState.url = new URL('http://localhost/agents?tab=discoveries');
+		instance = mount(AgentsPage, { target });
+		await flush();
+		const visit = async (tab: string) => {
+			appState.url = new URL('http://localhost/agents?tab=' + tab);
+			subscribers.forEach(update => update(appState));
+			await flush();
+		};
+		await visit('overview');
+		expect(hub.getAgentFleet).toHaveBeenCalledTimes(1);
+		expect(api.getProviderHealth).toHaveBeenCalledTimes(1);
+		await visit('discoveries');
+		expect(target.querySelector('[data-testid="research-discoveries"]')).toHaveTextContent('History is off.');
+		expect(hub.getAgentFleet).toHaveBeenCalledTimes(1);
+		expect(api.getProviderHealth).toHaveBeenCalledTimes(1);
+		await visit('overview');
+		expect(hub.getAgentFleet).toHaveBeenCalledTimes(2);
+		expect(api.getProviderHealth).toHaveBeenCalledTimes(2);
+		expect(target.querySelector('[data-testid="research-discoveries"]')).toBeNull();
+	});
+
+	it('keeps unsaved setup preferences when a switch to Missions is declined', async () => {
+		const discard = vi.spyOn(window, 'confirm').mockReturnValue(false);
+		api.getForvenAgentModelOptions.mockResolvedValue({ options: [
+			{ key: 'offline:sample', provider: 'offline', model_id: 'sample', label: 'Sample', enabled: true },
+		] });
+		await agentsConfig.load();
+		appState.url = new URL('http://localhost/agents?tab=models');
+		instance = mount(AgentsPage, { target });
+		await flush();
+		const buttons = () => [...target.querySelectorAll('button')];
+		buttons().find(button => button.textContent?.trim() === 'Remove them')!.click();
+		await tick();
+		buttons().find(button => button.textContent?.trim() === 'Missions')!.click();
+		expect(discard).toHaveBeenCalledTimes(1);
+		expect(goto).not.toHaveBeenCalled();
+		expect(target.querySelector('[data-testid="setup-shortlist"]')?.textContent).toContain('Save shortlist');
 	});
 });

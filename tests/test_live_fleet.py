@@ -289,7 +289,8 @@ def test_paper_fleet_uses_paper_stage_and_paper_trades(forven_db):
     for sid in ("S1", "P1", "P2", "A1"):
         _scan(sid, _ago(minutes=2))
     _trade("E1", "P1", execution_type="paper", status="OPEN", opened=_ago(hours=2))
-    _trade("E2", "P1", execution_type="paper", pnl_usd=12.0, opened=_ago(days=2))
+    _trade("E2", "P1", execution_type="paper", pnl_usd=12.0, opened=_ago(days=2),
+           signal_data='{"pnl_is_equity_fraction":true}')
     _trade("E3", "P1", execution_type="live", pnl_usd=99.0, opened=_ago(days=1))
     # Archived paper history stays out of the paper rollup.
     _trade("E4", "A1", execution_type="paper", pnl_usd=-500.0, opened=_ago(days=3))
@@ -587,3 +588,26 @@ def test_worker_queue_timeout_clears_after_a_healthy_scan(forven_db):
     assert rows["S1"]["blocked_entries"]["count"] == 0
     assert rows["S2"]["state"] == "blocked"
     assert rows["S3"]["state"] == "blocked"  # real execution errors never auto-clear
+
+
+def test_pool_retains_incumbent_size_history_but_not_its_authority() -> None:
+    from forven.api_domains.live_fleet import _blocked_entries
+
+    now = NOW.isoformat()
+    older = _ago(hours=2).isoformat()
+    size = {"ts": now, "block_reason": "below_minimum", "incumbent_size": 1}
+    real = {"ts": older, "block_reason": "below_minimum", "incumbent_size": 0}
+    assert _blocked_entries([size], NOW)["in_force_at"] == now
+    history = _blocked_entries([size], NOW, pool=True)
+    assert history["count"] == history["historical_sizing"] == 1
+    assert history["last_reason"] == history["top_reason"] == "below_minimum"
+    assert history["in_force_at"] is None
+    assert _blocked_entries([size, real], NOW, pool=True)["in_force_at"] == older
+
+
+def test_pool_does_not_dismiss_a_real_venue_minimum(forven_db, monkeypatch) -> None:
+    monkeypatch.setenv("FORVEN_ALLOCATION_MODE", "pool")
+    _strategy("S1")
+    _blocked_entry("S1", _ago(minutes=5), "below_minimum")
+    _scan("S1", _ago(minutes=1))
+    assert _by_id(build_live_fleet(now=NOW))["S1"]["state"] == "blocked"

@@ -3,7 +3,12 @@
 	import PipelineExplainBoard from '$lib/components/lifecycle/PipelineExplainBoard.svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/stores';
-	import { PROBATION_CONFIRM_PHRASE, getProbationBadges, startProbation, type ProbationBadges } from '$lib/api/probation';
+	import {
+		PROBATION_CONFIRM_PHRASE, getProbationBadges, getProbationStatus, reviewTrial, reviewedTrialReady,
+		startProbation, type ProbationBadges, type ProbationStatus, type TrialFit,
+	} from '$lib/api/probation';
+	import { probationPermissions } from '$lib/utils/probation';
+	import DeskConfirmDialog, { type ConfirmSpec } from '$lib/components/trading/desk/DeskConfirmDialog.svelte';
 	import TypedConfirmDialog from '$lib/components/probation/TypedConfirmDialog.svelte';
 	import ProbationBadge from '$lib/components/probation/ProbationBadge.svelte';
 	import {
@@ -49,7 +54,7 @@
 	import { buildExportFilename, copyJsonToClipboard, downloadJson } from '$lib/utils/strategyPortability';
 	import { forvenWsConnected } from '$lib/stores/forvenWebSocket';
 	import { RAIL_STAGES, graveyardTotal, stageTotals, summarizeFlows, type RailStage } from '$lib/utils/forge/flow';
-	import { STATUS_META, TONE_DOT, TONE_PILL, stageLabel, statusMeta, type ForgeStatusKey } from '$lib/utils/forge/status';
+	import { TONE_DOT, TONE_PILL, entryStatusMeta, stageLabel, type ForgeStatusKey } from '$lib/utils/forge/status';
 	import { CAUSES, CAUSE_ORDER, archivedFromStage, classifyArchive, tallyCauses, type Cause, type CauseKey } from '$lib/utils/forge/causes';
 	import { forwardIndex, liveTotals, paperTotals, type ForwardRecord } from '$lib/utils/forge/forward';
 	import { buildAttention } from '$lib/utils/forge/attention';
@@ -318,16 +323,10 @@
 	}
 
 	function toggleSelectAll() {
-		// Header tri-state checkbox: fully selected -> clear in-view, otherwise select all matching.
-		if (rowsInView.length > 0 && selectedInView === rowsInView.length) clearFiltered();
-		else selectFiltered();
-	}
-
-	function clearFiltered() {
-		const filteredIds = new Set(rowsInView.map((row) => row.id));
-		const next = new Set<string>();
-		for (const id of selectedIds) {
-			if (!filteredIds.has(id)) next.add(id);
+		const next = new Set(selectedIds);
+		for (const { id } of pageRows) {
+			if (selectAllChecked) next.delete(id);
+			else next.add(id);
 		}
 		selectedIds = next;
 	}
@@ -457,7 +456,7 @@
 	function activeSortValue(row: ManagerRow, field: SortField): number | null {
 		switch (field) {
 			case 'created': return Date.parse(row.created_at) || 0;
-			case 'status': return explainById.get(row.id) ? statusMeta(explainById.get(row.id)?.status).rank : null;
+			case 'status': return explainById.has(row.id) ? entryStatusMeta(explainById.get(row.id)).rank : null;
 			case 'in_stage': return daysInStage(row);
 			case 'forward': return forwardById.get(row.id)?.pnlUsd ?? null;
 			case 'months': return row.backtest_months;
@@ -506,7 +505,33 @@
 	function goPrevPage() { currentPage = Math.max(1, currentPage - 1); }
 	function goNextPage() { currentPage = Math.min(pageCount, currentPage + 1); }
 
+	const viewKey = 'forven.forge.view.v1';
+
+	function rememberView(id: string) {
+		try {
+			sessionStorage.setItem(viewKey, JSON.stringify({
+				id, bucket, search, symbolFilter, backtestDates, stageFilter, statusFilter, causeFilter,
+				sortBy, sortDirection, pageSize, currentPage, metrics,
+			}));
+		} catch { /* Storage may be disabled. */ }
+	}
+
+	function restoreView() {
+		try {
+			const state = JSON.parse(sessionStorage.getItem(viewKey) ?? 'null');
+			sessionStorage.removeItem(viewKey);
+			if (!state || !['active', 'trash'].includes(state.bucket)
+				|| ![state.id, state.search, state.symbolFilter, state.backtestDates, state.stageFilter, state.sortBy].every(v => typeof v === 'string')
+				|| !['asc', 'desc'].includes(state.sortDirection) || !STATUS_CHIPS.some(item => item.key === state.statusFilter)
+				|| !(state.causeFilter === 'all' || CAUSE_ORDER.includes(state.causeFilter))
+				|| ![50, 100, 200, 500].includes(state.pageSize) || !Number.isInteger(state.currentPage)) return;
+			({ bucket, search, symbolFilter, backtestDates, stageFilter, statusFilter, causeFilter, sortBy, sortDirection, pageSize, metrics } = state);
+			return { id: String(state.id), page: Number(state.currentPage) };
+		} catch { /* A stale session must not prevent loading the library. */ }
+	}
+
 	function openContainer(row: Pick<ManagerRow, 'id'>) {
+		rememberView(row.id);
 		goto(`/lab/strategy/${encodeURIComponent(row.id)}?returnTo=${encodeURIComponent('/lab')}`);
 	}
 
@@ -750,16 +775,45 @@
 		void loadExplain({ fresh: true });
 	}
 
-	async function runBatchAction(action: 'trash' | 'archive' | 'recover' | 'delete') {
-		const ids = rowsInView.map((row) => row.id).filter((id) => selectedIds.has(id));
-		if (ids.length === 0) return;
+	type BatchAction = 'trash' | 'archive' | 'recover' | 'delete';
+	let batchReview: ConfirmSpec | null = null;
+	let batchBusy = false;
+	let reviewedTargets = '';
+	$: targets = rowsInView.filter(row => selectedIds.has(row.id));
+	$: targetKey = JSON.stringify([lastViewSignature, ...targets.map(row => [row.id, row.stage, row.stage_changed_at])]);
+	$: if (batchReview && !batchBusy && reviewedTargets !== targetKey) {
+		batchReview = null;
+		error = 'The selection changed. Review the strategies again.';
+	}
 
+	function runBatchAction(action: BatchAction) {
+		if (!targets.length || batchBusy) return;
+		const ids = targets.map(row => row.id);
+		reviewedTargets = targetKey;
+		const verb = { trash: 'Move to Graveyard', archive: 'Archive', recover: 'Recover', delete: 'Delete permanently' }[action];
+		const filters = [bucket === 'trash' ? 'Graveyard' : 'Active', search && `Search “${search}”`, symbolFilter,
+			backtestDates, stageFilter, statusFilter, causeFilter].filter(value => value && value !== 'all');
+		batchReview = {
+			title: `${verb} · ${ids.length} selected`,
+			warn: action === 'delete' ? 'This permanently deletes the listed strategies and cannot be undone.'
+				: action === 'recover' ? 'Return the listed strategies to research.' : 'You can recover these strategies later.',
+			rows: [['Filters', filters.join(' · ')], ['Off this page', String(ids.length - selectedOnPage)], ['Strategy IDs', ids.join(', ')]],
+			cta: verb, danger: action !== 'recover',
+			run: async () => {
+				if (batchBusy || reviewedTargets !== targetKey) return;
+				batchBusy = true;
+				try { await applyBatchAction(action, ids); }
+				finally { batchReview = null; batchBusy = false; }
+			},
+		};
+	}
+
+	async function applyBatchAction(action: BatchAction, ids: string[]) {
 		error = null;
 		actionMsg = null;
 
 		try {
 			if (action === 'trash') {
-				if (!confirm(`Move ${ids.length} containers to graveyard?`)) return;
 				const { succeeded, failed, errors } = await runSequential(ids, (id) => transitionStage(id, 'graveyard', 'User moved to graveyard from Lab Manager', 'manual'));
 				actionMsg = `Moved ${succeeded} container${succeeded === 1 ? '' : 's'} to graveyard.`;
 				if (failed > 0) {
@@ -767,7 +821,6 @@
 					error = summarizeReasons(errors);
 				}
 			} else if (action === 'archive') {
-				if (!confirm(`Archive ${ids.length} strategies? They can be recovered later.`)) return;
 				const result = await batchTransitionStrategies(ids, 'archived', 'Batch archived from Lab Manager');
 				const count = result.transitioned.length;
 				actionMsg = `Archived ${count} strateg${count === 1 ? 'y' : 'ies'}.`;
@@ -787,7 +840,6 @@
 					error = summarizeReasons(errors);
 				}
 			} else if (action === 'delete') {
-				if (!confirm(`Permanently delete ${ids.length} strategies? This cannot be undone.`)) return;
 				const result = await batchDeleteStrategies(ids);
 				const count = result.deleted.length;
 				actionMsg = `Permanently deleted ${count} strateg${count === 1 ? 'y' : 'ies'}.`;
@@ -801,7 +853,7 @@
 	}
 
 	async function trashOne(id: string) {
-		if (!confirm('Move this container to graveyard? You can recover it later.')) return;
+		if (!confirm(`Move ${id} to the Graveyard? You can recover it later.`)) return;
 		try {
 			await transitionStage(id, 'graveyard', 'User moved to graveyard from Lab Manager', 'manual');
 			actionMsg = 'Container moved to graveyard.';
@@ -813,7 +865,7 @@
 	}
 
 	async function deleteOne(id: string) {
-		if (!confirm('Permanently delete this strategy? This cannot be undone.')) return;
+		if (!confirm(`Permanently delete ${id}? This cannot be undone.`)) return;
 		try {
 			await deleteStrategy(id);
 			actionMsg = 'Strategy permanently deleted.';
@@ -847,7 +899,7 @@
 		const label = stageLabel(normalizeStage(stage));
 		const returns = normalizeStage(stage) === 'gauntlet' && selected.some(s => normalizeStage(s.stage) === 'paper');
 		const note = returns ? ' Returning from paper restarts validation. Strategies stay in paper if they have open positions, unresolved approvals or no fresh confirmation dates. Gauntlet needs room for each return.' : '';
-		if ((returns || bulk) && !confirm(`Move ${rows.length === 1 ? rows[0].id : rows.length + ' strategies'} to ${label}?${note}`)) return;
+		if ((returns || bulk) && !confirm(`Move ${rows.length === 1 ? rows[0].id : rows.length + ' strategies'} to ${label}?${note}${rows.length > 1 ? '\n' + rows.map(row => row.id).join(', ') : ''}`)) return;
 
 		const failures: string[] = [];
 		let moved = 0;
@@ -915,23 +967,48 @@
 		}
 	}
 
-	// Bulk probation start: one typed PROBATION for the batch. Each strategy goes
-	// through the same entry checks as its own page; a refusal is listed, the
-	// rest still start.
-	let probationBatch: string[] | null = null;
+	// Freeze every displayed review before the batch confirmation. A changed
+	// offer must be skipped even if the replacement would also be eligible.
+	type BatchReview = { status: ProbationStatus; fit: TrialFit | null };
+	let probationBatch: Map<string, BatchReview> | null = null;
 	let probationBusy = false;
 	let probationError: string | null = null;
 
+	async function reviewProbationBatch(ids: string[]) {
+		if (probationBusy) return;
+		probationBusy = true;
+		probationError = null;
+		error = null;
+		const reviews = new Map<string, BatchReview>();
+		const { errors } = await runSequential(ids, async (id) => {
+			const initial = await getProbationStatus(id);
+			const review = initial.shared_pool_active
+				? await reviewTrial(id, initial) : { status: initial, fit: null };
+			const { status, fit } = review;
+			const permissions = probationPermissions(status);
+			if (status.strategy_id !== id || !permissions.start || !reviewedTrialReady(status, fit)) {
+				throw new Error(permissions.entry.warning || permissions.entry.failing[0]?.detail || 'Review this strategy before starting.');
+			}
+			reviews.set(id, review);
+		});
+		probationBusy = false;
+		if (errors.length) error = `Skipped ${errors.length}. ${summarizeReasons(errors)}`;
+		if (reviews.size) probationBatch = reviews;
+	}
+
 	async function startProbationBatch(phrase: string) {
-		const ids = probationBatch ?? [];
-		if (!ids.length || probationBusy) return;
+		const batch = probationBatch;
+		if (!batch?.size || probationBusy) return;
 		probationBusy = true;
 		probationError = null;
 		error = null;
 		actionMsg = null;
 		try {
-			const { succeeded, failed, errors } = await runSequential(ids, (id) => startProbation(id, { confirm: phrase }));
-			actionMsg = `Started probation for ${succeeded} strateg${succeeded === 1 ? 'y' : 'ies'}.`;
+			const { succeeded, failed, errors } = await runSequential([...batch.keys()], async (id) => {
+				const { status, fit } = batch.get(id)!;
+				return startProbation(id, { confirm: phrase }, status, fit);
+			});
+			actionMsg = `Started ${sharedPool ? 'live checks' : 'probation'} for ${succeeded} strateg${succeeded === 1 ? 'y' : 'ies'}.`;
 			if (failed > 0) {
 				actionMsg += ` ${failed} did not start.`;
 				error = summarizeReasons(errors);
@@ -940,7 +1017,7 @@
 			await afterMutation();
 			clearSelection();
 		} catch (e) {
-			probationError = e instanceof Error ? e.message : 'Could not start probation';
+			probationError = e instanceof Error ? e.message : 'Could not start live execution';
 		} finally {
 			probationBusy = false;
 		}
@@ -957,12 +1034,11 @@
 			return;
 		}
 		if (stage === 'probation') {
-			probationError = null;
-			probationBatch = ids;
+			await reviewProbationBatch(ids);
 			return;
 		}
 
-		if (!confirm(`Move ${ids.length} containers to ${stage}?`)) return;
+		if (!confirm(`Move ${ids.length} containers to ${stage}?\n${ids.join(', ')}`)) return;
 
 		error = null;
 		actionMsg = null;
@@ -1050,6 +1126,7 @@
 	// ── Derived overview ──────────────────────────────────────────────────────────
 	$: rowById = new Map([...trashResults, ...activeResults].map((row) => [row.id, row] as const));
 	$: activeIds = new Set(activeResults.map((row) => row.id));
+	$: sharedPool = explain?.gates?.paper_pool?.shared_pool_active === true;
 	$: explainById = new Map((explain?.strategies ?? []).map((entry) => [entry.id, entry] as const));
 	$: explainLoading = !explainLoaded;
 	// Reactive so every panel that names strategies re-renders once rows or the explainer land.
@@ -1085,7 +1162,7 @@
 			if (!entry) continue;
 			const stage = railStage(row, explainById) as RailStage;
 			if (!out[stage]) continue;
-			const key = statusMeta(entry.status).key;
+			const key = entryStatusMeta(entry).key;
 			out[stage][key] = (out[stage][key] ?? 0) + 1;
 		}
 		return out;
@@ -1256,6 +1333,7 @@
 		].join('|');
 		if (signature !== lastViewSignature) {
 			lastViewSignature = signature;
+			clearSelection();
 			currentPage = 1;
 		}
 	}
@@ -1273,8 +1351,15 @@
 			actionMsgTimer = null;
 		}, 5000);
 	}
-	$: selectAllChecked = rowsInView.length > 0 && selectedInView === rowsInView.length;
-	$: selectAllIndeterminate = selectedInView > 0 && selectedInView < rowsInView.length;
+	$: pageRows = bucket === 'active' ? activePageRows : trashPageRows;
+	$: selectedOnPage = pageRows.filter(row => selectedIds.has(row.id)).length;
+	$: selectAllChecked = pageRows.length > 0 && selectedOnPage === pageRows.length;
+	$: selectAllIndeterminate = selectedOnPage > 0 && selectedOnPage < pageRows.length;
+	$: if (selectedIds.size > selectedInView) pruneSelection(rowsInView);
+
+	function pruneSelection(rows: ManagerRow[]) {
+		selectedIds = new Set(rows.filter(row => selectedIds.has(row.id)).map(row => row.id));
+	}
 	$: graveyardCapped = !graveyardLoadAllOverride && graveyardStrategyLimitMode === 'capped' && trashResults.length >= graveyardStrategyLimit;
 
 	$: symbolOptions = ['all', ...new Set(activeResults.flatMap((row) => rowSymbols(row, forwardById)).sort())];
@@ -1319,7 +1404,17 @@
 			now = Date.now();
 		}, 30_000);
 		const highlightParam = $page?.url?.searchParams?.get('highlight') ?? null;
+		const previous = highlightParam ? null : restoreView();
 		await refreshAll();
+		if (previous && !highlightParam) {
+			await tick();
+			const index = rowsInView.findIndex(row => row.id === previous.id);
+			currentPage = index >= 0 ? Math.floor(index / pageSize) + 1 : Math.max(1, Math.min(previous.page, pageCount));
+			await tick();
+			const row = Array.from(document.querySelectorAll<HTMLElement>('[data-strategy-id]')).find(el => el.dataset.strategyId === previous.id);
+			row?.querySelector('a')?.focus({ preventScroll: true });
+			row?.scrollIntoView?.({ block: 'center' });
+		}
 		if (highlightParam) {
 			void triggerHighlight(highlightParam);
 		}
@@ -1410,6 +1505,10 @@
 	});
 </script>
 
+{#if batchReview}
+	<DeskConfirmDialog spec={batchReview} busy={batchBusy} on:cancel={() => batchReview = null} on:confirm={() => batchReview?.run()} />
+{/if}
+
 {#snippet periodDates(row: ManagerRow)}
 	{#if row.backtest_start && row.backtest_end}
 		{@const dates = datesLabel(row)}
@@ -1439,7 +1538,7 @@
 						title={$forvenWsConnected ? 'Streaming pipeline events; panels refresh as strategies move.' : 'Live stream offline; panels poll instead.'}
 					>
 						<span class={`h-1.5 w-1.5 rounded-full ${$forvenWsConnected ? 'animate-pulse bg-[#3cc48f]' : 'bg-[#e7b24a]'}`} aria-hidden="true"></span>
-						{$forvenWsConnected ? 'Live' : 'Polling'}{#if lastRefreshAt} · updated {ago(lastRefreshAt, now)}{/if}
+						{$forvenWsConnected ? 'Streaming' : 'Polling'}{#if lastRefreshAt} · updated {ago(lastRefreshAt, now)}{/if}
 					</span>
 				</div>
 				{#if explainLoaded && attention.length}
@@ -1502,6 +1601,7 @@
 		</div>
 
 		<PipelineRail
+			{sharedPool}
 			detailed={stageDetails}
 			counts={stageCounts}
 			{statusByStage}
@@ -1518,7 +1618,7 @@
 		/>
 		<details class="text-[13px] text-sc-ink2">
 			<summary class="cursor-pointer">How each strategy moves through the pipeline</summary>
-			<p class="my-3 max-w-prose text-sc-ink2">Quick Screen checks an idea against historical data. The Gauntlet tests resilience. Paper tracks simulated trades. Probation measures a limited deployment before full size.</p>
+			<p class="my-3 max-w-prose text-sc-ink2">Quick Screen checks an idea against historical data. The Gauntlet tests resilience. Paper tracks simulated trades. Review the first live execution and risk limits before increasing exposure.</p>
 			<p class="mb-3 text-sc-ink2">OOS = out of sample · DD = drawdown · PF = profit factor · CAGR = compound annual growth rate.</p>
 			<PipelineExplainBoard shared={explain} sharedError={explainError} />
 		</details>
@@ -1677,7 +1777,7 @@
 				{/if}
 				<div class="ml-auto flex flex-wrap items-center gap-2 text-xs text-sc-ink3">
 					<span>
-						{rowsInView.length.toLocaleString('en-US')} shown
+						{rowsInView.length ? (currentPage - 1) * pageSize + 1 : 0}–{Math.min(currentPage * pageSize, rowsInView.length)} of {rowsInView.length.toLocaleString('en-US')}
 						{#if bucket === 'trash' && trashResults.length > 0}
 							· newest {trashResults.length.toLocaleString('en-US')} loaded{#if oldestTrashAt} (since {shortDateTime(oldestTrashAt)}){/if}
 						{/if}
@@ -1710,14 +1810,16 @@
 
 			{#if selectedInView > 0}
 				<div class="flex flex-wrap items-center gap-3 rounded-md border border-sc-line2 bg-sc-panel2 px-3 py-1.5 text-[12px]">
-					<span class="font-medium text-sc-ink">{selectedInView} selected</span>
-					<button type="button" class="text-sc-ink2 transition-colors hover:text-sc-ink" on:click={selectFiltered}>Select all {rowsInView.length} matching</button>
+					<span class="font-medium text-sc-ink">{selectedInView} selected{#if selectedInView > selectedOnPage}{' '}· {selectedInView - selectedOnPage} off this page{/if}</span>
+					{#if selectedInView < rowsInView.length}
+						<button type="button" class="text-sc-ink2 transition-colors hover:text-sc-ink" on:click={selectFiltered}>Select all {rowsInView.length} matching</button>
+					{/if}
 					<button type="button" class="text-sc-ink2 transition-colors hover:text-sc-ink" on:click={clearSelection}>Clear</button>
 					<div class="ml-auto flex items-center gap-2">
 						{#if bucket === 'active'}
 							<select
 								aria-label="Move selected strategies to stage"
-								disabled={movingStage}
+								disabled={movingStage || probationBusy}
 								class="cursor-pointer rounded-md border border-sc-line2 bg-sc-panel2 px-2 py-1 text-[12px] text-sc-ink2 outline-none"
 								on:change={(e) => moveBatchToStage(e.currentTarget.value, e.currentTarget)}
 							>
@@ -1725,7 +1827,7 @@
 								<option value="researching">Quick screen</option>
 								<option value="backtesting">Gauntlet</option>
 								<option value="paper_trading">Paper</option>
-								<option value="probation">Start probation (live, reduced size)</option>
+								<option value="probation">{sharedPool ? 'Start first live check (real money)' : 'Start probation (live, reduced size)'}</option>
 								<option value="deployed">Live</option>
 								<option value="rejected">Rejected</option>
 							</select>
@@ -1792,7 +1894,7 @@
 								<input
 									type="checkbox"
 									class="h-3 w-3 accent-white align-middle"
-									aria-label="Select all matching strategies"
+									aria-label="Select all strategies on this page"
 									checked={selectAllChecked}
 									indeterminate={selectAllIndeterminate}
 									on:change={toggleSelectAll}
@@ -1859,7 +1961,7 @@
 									<td class="border-b border-sc-line px-2 py-2 align-top">
 										<div class="min-w-0">
 											<a
-												href={buildStrategyHref(row.id, { returnTo: '/lab' })}
+												on:click={() => rememberView(row.id)} href={buildStrategyHref(row.id, { returnTo: '/lab' })}
 												class="block truncate text-[13px] font-medium text-sc-ink hover:underline"
 												title={`${row.name} — open the strategy page`}
 											>{titleOf(row)}</a>
@@ -1879,7 +1981,7 @@
 											{#if probationBadges[row.id] || multiCoin || (metrics && row.hypothesis_id) || row.source === 'ai_dropzone' || !row.has_backtest_results || row.recovery_status}
 												<div class="mt-1 flex flex-wrap gap-1">
 													{#if probationBadges[row.id]}
-														<ProbationBadge state={probationBadges[row.id].state} sizePct={probationBadges[row.id].size_pct} compact />
+														<ProbationBadge {sharedPool} state={probationBadges[row.id].state} sizePct={probationBadges[row.id].size_pct} compact />
 													{/if}
 													{#if multiCoin}
 														<span
@@ -1983,7 +2085,7 @@
 								<input
 									type="checkbox"
 									class="h-3 w-3 accent-white align-middle"
-									aria-label="Select all matching strategies"
+									aria-label="Select all strategies on this page"
 									checked={selectAllChecked}
 									indeterminate={selectAllIndeterminate}
 									on:change={toggleSelectAll}
@@ -2021,7 +2123,7 @@
 										<input type="checkbox" class="h-3 w-3 accent-white" aria-label={`Select ${titleOf(row)}`} checked={selectedIds.has(row.id)} on:change={() => toggleSelect(row.id)} />
 									</td>
 									<td class="border-b border-sc-line px-2 py-2 align-top">
-										<a href={buildStrategyHref(row.id, { returnTo: '/lab' })} class="block truncate text-[13px] font-medium text-sc-ink2 hover:text-sc-ink hover:underline" title={`${row.name} — open the strategy page`}>{titleOf(row)}</a>
+										<a on:click={() => rememberView(row.id)} href={buildStrategyHref(row.id, { returnTo: '/lab' })} class="block truncate text-[13px] font-medium text-sc-ink2 hover:text-sc-ink hover:underline" title={`${row.name} — open the strategy page`}>{titleOf(row)}</a>
 										<div class="mt-0.5 truncate font-plex-mono text-[10.5px] text-sc-ink3">{row.id} · {row.symbol} · {row.timeframe}</div>
 									</td>
 									<td class="border-b border-sc-line px-2 py-2 align-top">
@@ -2167,10 +2269,14 @@
 
 {#if probationBatch}
 	<TypedConfirmDialog
-		title={`Start live probation for ${probationBatch.length} strateg${probationBatch.length === 1 ? 'y' : 'ies'}?`}
+		title={`Start ${sharedPool ? 'first live checks' : 'live probation'} for ${probationBatch.size} strateg${probationBatch.size === 1 ? 'y' : 'ies'}?`}
 		phrase={PROBATION_CONFIRM_PHRASE}
-		confirmLabel="Start probation"
-		message={`Probation trades real money at the configured starting size on each home market. Review individual strategy pages for sizes and evidence. Enabled automation can increase size or graduate strategies without another confirmation. Each strategy needs a verified walk-forward pass and all other entry checks. Strategies that fail a check are skipped.`}
+		confirmLabel={sharedPool ? 'Start live checks' : 'Start probation'}
+		message="These strategies will trade real money at the starting sizes shown. Enabled automation can increase size or graduate strategies without another confirmation. Strategies that fail a check or whose offers change are skipped."
+		notes={[...probationBatch].map(([id, { status, fit }]) =>
+			`${id} · ${fit?.asset ?? status.entry?.home_coin ?? 'Home market'} · ${fit?.recommended_tier_pct ?? status.ladder.start_size_pct}% of normal size · ${status.entry?.confirmation.matched}/${status.entry?.need_trades ?? '—'} verified trades` +
+			(fit ? ` · Account ${fit.account_scope.slice(0, 12)} · $${fit.equity_usd.toFixed(2)} equity · $${fit.normal_notional_usd.toFixed(2)} projected at normal size` : '')
+		)}
 		busy={probationBusy}
 		errorMessage={probationError}
 		on:cancel={() => { if (!probationBusy) probationBatch = null; }}

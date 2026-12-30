@@ -25,6 +25,7 @@ from forven.agents.context import reset_tool_context, set_tool_context
 from forven.agents.mcp_client import _mcp_tool_name
 from forven.agents.tool_registry import (
     ToolDef,
+    CONFIGURABLE_CONTEXTS,
     VALID_CONTEXTS,
     apply_default_categorization,
     compute_effective_toolset,
@@ -116,7 +117,8 @@ def _add_override(agent_id: str, context: str, tool_name: str, *, enabled: bool)
 def test_valid_contexts_set() -> None:
     # 'develop' added in audit P1.1: the context for code-authoring autonomous
     # tasks (develop_candidate) — denies catastrophic, keeps codegen/research.
-    assert set(VALID_CONTEXTS) == {"scheduled", "interactive", "recovery", "research", "develop"}
+    assert set(CONFIGURABLE_CONTEXTS) == {"scheduled", "interactive", "recovery", "research", "develop"}
+    assert set(VALID_CONTEXTS) == {*CONFIGURABLE_CONTEXTS, "review_experiment"}
 
 
 # --- P1.1: inject→register trigger gating ---------------------------------

@@ -356,6 +356,9 @@ def _update_daemon_recovery_from_reconcile(
             state.pop("recovery_account_scope", None)
         state["last_reconcile"] = _now()
         state["last_reconcile_status"] = str(state.get("recovery_status") or "unknown")
+        state.pop("last_reconcile_scope", None)
+        if not scope.wallet.testnet and state["last_reconcile_status"] in {"ok", "resolved"}:
+            state["last_reconcile_scope"] = scope.wallet.scope
         state["last_reconcile_error"] = str(reconcile_result.get("error") or "").strip() or None
         state["reconciliation_issues"] = int(state.get("recovery_discrepancy_count", 0) or 0)
         state["recovery_operator_revision"] = uuid4().hex
@@ -390,6 +393,7 @@ def _mark_recovery_batch_rolled_back(batch_id: str, rollback_result: dict[str, o
         )
         state["last_reconcile"] = checked_at
         state["last_reconcile_status"] = "rolled_back"
+        state.pop("last_reconcile_scope", None)
         state["last_reconcile_error"] = summary
         state["reconciliation_issues"] = max(1, rolled_back_count)
         state["recovery_operator_revision"] = uuid4().hex
@@ -1079,6 +1083,11 @@ def post_kill_switch_toggle(body: dict) -> dict[str, object]:
 def post_emergency_halt(body: ConfirmBody) -> dict[str, object]:
     if body.confirm is not True:
         return {"error": "Confirmation required", "ok": False}
+
+    from forven.portfolio import ownership, pool_emergency
+
+    if ownership.incumbent_hold():
+        return pool_emergency.request(set_system_paused, get_system_pause_state)
 
     from forven.emergency_ledger import summarize_exits
 

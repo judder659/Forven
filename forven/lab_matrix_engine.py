@@ -19,6 +19,7 @@ from forven.data import load_parquet
 from forven.lab_db import (
     LabJobState,
     append_strategy_regime_observations,
+    apply_champion_promotion as apply_champion_promotion,
     claim_next_lab_job,
     get_blacklisted_strategy_ids,
     get_lab_experiment,
@@ -1328,26 +1329,6 @@ def _create_champion_approval(
         {"approval_id": approval_id, "model_version_id": model_version_id, "changes": champion_changes},
     )
     return approval_id
-
-
-def apply_champion_promotion(approval_id: int, payload: dict[str, Any]) -> dict[str, Any]:
-    """Execute the container write after human approval. Called from approvals.py."""
-    program_id = payload.get("program_id")
-    model_version_id = str(payload["model_version_id"])
-    score_version = str(payload.get("score_version") or "v1")
-    container_payloads = list(payload["container_payloads"])
-
-    containers_persisted = replace_regime_containers(
-        program_id=program_id,
-        model_version_id=model_version_id,
-        score_version=score_version,
-        regimes=container_payloads,
-    )
-    return {
-        "containers_persisted": containers_persisted,
-        "model_version_id": model_version_id,
-        "champion_changes": payload.get("champion_changes") or [],
-    }
 
 
 def run_matrix_job(

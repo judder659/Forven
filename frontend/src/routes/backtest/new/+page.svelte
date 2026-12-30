@@ -662,7 +662,11 @@
 		}
 	}
 
-	const draftKey = offlineExample ? EXAMPLE_KEY : DRAFT_KEY;
+	const requestedStrategy = query.get('strategy')?.trim() ?? '';
+	// An explicit report link gets its own draft. Leaving the editor must
+	// never replace an unrelated manual draft, even when lookup failed.
+	const draftKey = offlineExample ? EXAMPLE_KEY : requestedStrategy ? DRAFT_KEY + ':' + requestedStrategy : DRAFT_KEY;
+	let previousDraft = '';
 	let restored = false;
 	function rememberDraft() {
 		if (!draftReady) return;
@@ -678,15 +682,21 @@
 
 	async function restoreDraft() {
 		let raw: string | null = null;
-		try { raw = sessionStorage.getItem(draftKey); } catch { /* storage disabled */ }
+		try {
+			raw = sessionStorage.getItem(draftKey);
+			if (requestedStrategy && !offlineExample) {
+				const previous = JSON.parse(sessionStorage.getItem(DRAFT_KEY) ?? 'null');
+				if (validDraft(previous) && previous.selectedKey !== requestedStrategy) previousDraft = previous.selectedKey;
+			}
+		} catch { /* storage disabled */ }
 		if (raw) {
 			try {
 				const d = JSON.parse(raw);
-				const sameDraft = query.has('resume') || (!query.has('strategy') && !query.has('example')) || d.query === openedQuery;
+				const sameDraft = requestedStrategy ? d.query === openedQuery : query.has('resume') || !offlineExample || d.query === openedQuery;
 				if (sameDraft && validDraft(d)) {
 					if (d.source === 'mine') await setSource('mine');
 					const strategy = allStrategies().find(s => strategyKey(s) === d.selectedKey);
-					if (strategy && d.paramsDraft && d.profileDraft) {
+					if (strategy && (!requestedStrategy || strategyKey(strategy) === requestedStrategy || strategy.display_id === requestedStrategy) && d.paramsDraft && d.profileDraft) {
 						applyStrategy(strategy);
 						({ symbol, timeframe, startDate, endDate, paramsDraft, initialCapital, feeBps,
 							slippageBps, leverage, tradeMode, overrideProfile, profileDraft, showExecution } = d);
@@ -794,6 +804,12 @@
 </svelte:head>
 
 <div class="mx-auto max-w-[1120px] px-4 py-6 sm:px-6 sm:py-9">
+	{#if previousDraft}
+		<p class="mb-3 break-words text-xs text-sc-ink2">
+			Your separate draft for {previousDraft} is still saved.
+			<a href="/backtest/new?resume=1" data-sveltekit-reload class="underline">Resume that draft</a>
+		</p>
+	{/if}
 	{#if restored}
 		<div class="mb-3 flex items-center justify-between gap-2 text-sm" role="status">
 			Resumed your last test. Check market readiness before running.
@@ -1179,10 +1195,10 @@
 									<th class="px-2 py-1.5 text-left font-medium">Market</th>
 									<th class="px-2 py-1.5 text-left font-medium">Window</th>
 									<th class="px-2 py-1.5 text-left font-medium">Changes</th>
-									<th class="px-2 py-1.5 text-right font-medium">Return</th>
-									<th class="px-2 py-1.5 text-right font-medium">Sharpe</th>
-									<th class="px-2 py-1.5 text-right font-medium">Max DD</th>
-									<th class="px-2 py-1.5 text-right font-medium">Trades</th>
+									<th class="px-2 py-1.5 text-right font-medium">OOS return</th>
+									<th class="px-2 py-1.5 text-right font-medium">OOS Sharpe</th>
+									<th class="px-2 py-1.5 text-right font-medium">OOS max DD</th>
+									<th class="px-2 py-1.5 text-right font-medium">OOS trades</th>
 								</tr>
 							</thead>
 							<tbody class="font-mono text-sc-ink2">
@@ -1234,7 +1250,7 @@
 						</div>
 						<div class="flex items-center gap-2">
 							<button type="button" on:click={() => scrollToId('bt-config')}
-								class="terminal-button text-[12px]">Adjust &amp; re-run</button>
+								class="terminal-button text-[12px]">Return to current form</button>
 							{#if viewedResult}
 								<button type="button" on:click={openFullReport}
 									class="terminal-button-primary text-[12px]">Open full report →</button>
@@ -1298,11 +1314,11 @@
 										<thead class="text-sc-ink3">
 											<tr class="border-b border-sc-line">
 												<th class="px-2 py-1 text-left font-medium">Period</th>
-												<th class="px-2 py-1 text-right font-medium">Return</th>
-												<th class="px-2 py-1 text-right font-medium">Sharpe</th>
-												<th class="px-2 py-1 text-right font-medium">Max DD</th>
+												<th class="px-2 py-1 text-right font-medium">OOS return</th>
+												<th class="px-2 py-1 text-right font-medium">OOS Sharpe</th>
+												<th class="px-2 py-1 text-right font-medium">OOS max DD</th>
 												<th class="px-2 py-1 text-right font-medium">Win rate</th>
-												<th class="px-2 py-1 text-right font-medium">Trades</th>
+												<th class="px-2 py-1 text-right font-medium">OOS trades</th>
 											</tr>
 										</thead>
 										<tbody class="font-mono text-sc-ink2">

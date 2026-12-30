@@ -1,6 +1,7 @@
 <script lang="ts">
 	import {
 		dirtyFields,
+		researchGuard,
 		originalValues,
 		pendingValues,
 		savingSettings,
@@ -37,7 +38,7 @@
 	}
 
 	async function saveAll() {
-		if ($savingSettings || !$dirtyFields.size) return;
+		if ($researchGuard.saving || $savingSettings || !$dirtyFields.size) return;
 		error = null;
 		const snapshot = changes();
 		// Refuse to submit empty numeric fields — a persisted null silently
@@ -124,17 +125,19 @@
 
 {#if !hidden}
 	<div
-		class="fixed bottom-0 inset-x-0 z-40 bg-sc-panel border-t border-sc-line py-3 px-3 sm:px-6 flex flex-wrap items-center justify-between gap-2 max-h-[45dvh] overflow-auto"
+		style:right="var(--helper-space, 0px)"
+		class="fixed bottom-0 left-0 z-40 bg-sc-panel border-t border-sc-line py-3 px-3 sm:px-6 flex flex-wrap items-center justify-between gap-2 max-h-[45dvh] overflow-auto"
 	>
 		<span class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-yellow-400"
-			>{count} unsaved change{count === 1 ? '' : 's'}</span
+			>{count} unsaved change{count === 1 ? '' : 's'}
+			{#if $researchGuard.dirty} · Excludes the Research panel. Save it separately.{/if}</span
 		>
 		<div class="flex min-w-0 flex-wrap items-center gap-2">
 			{#if error}<span role="alert" class="text-xs text-red-400 [overflow-wrap:anywhere]">{error}</span>{/if}
 			<button
 				type="button"
 				on:click={revertAll}
-				disabled={saving}
+				disabled={saving || $researchGuard.saving}
 				class="terminal-button text-[12px]"
 			>
 				Revert all
@@ -142,7 +145,7 @@
 			<button
 				type="button"
 				on:click={requestSave}
-				disabled={saving}
+				disabled={saving || $researchGuard.saving}
 				class="terminal-button-primary text-[12px]"
 			>
 				{saving ? 'Saving…' : 'Save all'}

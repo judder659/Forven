@@ -81,9 +81,15 @@
 		expanded = next;
 	}
 
+	let readVersion = 0;
+	let lastRead: Date | null = null;
 	async function refreshInbox(): Promise<void> {
+		const version = ++readVersion;
+		if (!lastRead) loading = true;
 		try {
 			const feed = await getNotificationFeed({ limit: FETCH_LIMIT, actionable: true });
+			if (version !== readVersion) return;
+			lastRead = new Date();
 			items = feed.items ?? [];
 			error = '';
 			const maxId = items.reduce((acc, item) => Math.max(acc, item.id), 0);
@@ -93,9 +99,9 @@
 			}
 			persistLastSeenNotificationId(maxId);
 		} catch (err) {
-			error = err instanceof Error ? err.message : 'Failed to load notifications.';
+			if (version === readVersion) error = err instanceof Error ? err.message : 'Failed to load notifications.';
 		} finally {
-			loading = false;
+			if (version === readVersion) loading = false;
 		}
 	}
 
@@ -166,6 +172,8 @@
 		seenBaseline = loadLastSeenNotificationId();
 		poller = createRealtimeRefresh(refreshInbox, {
 			fallbackMs: REFRESH_FALLBACK_MS,
+			pollWhenWsOfflineOnly: false,
+			wsEvents: ['notification', 'risk_alert', 'approval_created', 'approval_resolved', 'task_failed', 'kill_switch_activated', 'kill_switch_cleared'],
 			wsDebounceMs: 1_500,
 		});
 		poller.start();
@@ -223,12 +231,15 @@
 
 	{#if activeTab === 'inbox'}
 		{#if error}
-			<div class="px-4 py-3 text-xs text-red-400 border-b border-sc-line">{error}</div>
+			<div role="alert" class="px-4 py-3 text-xs text-red-400 border-b border-sc-line">
+				{error} {#if lastRead}Last checked at {lastRead.toLocaleTimeString()}.{/if}
+				<button type="button" class="underline" disabled={loading} on:click={() => void refreshInbox()}>Retry</button>
+			</div>
 		{/if}
 
 		{#if loading}
 			<div class="px-4 py-6 text-center text-xs text-sc-ink3">Loading notifications…</div>
-		{:else if items.length === 0}
+		{:else if items.length === 0 && !error}
 			<div class="px-4 py-6 text-center text-xs text-sc-ink3">
 				No actionable notifications. Recovered health alerts are in the log.
 			</div>

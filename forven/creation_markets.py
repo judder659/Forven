@@ -28,9 +28,12 @@ log = logging.getLogger("forven.creation_markets")
 
 # Liquid majors with deep exchange history, in tie-break order.
 CANDIDATE_BASES = (
-    "BTC", "ETH", "SOL", "XRP", "BNB", "ADA", "LINK", "LTC",
-    "BCH", "TRX", "NEAR", "AVAX", "DOGE", "SUI", "DOT",
+    "BTC", "ETH", "SOL", "ZEC", "XRP", "NEAR", "UNI", "BNB",
+    "ADA", "AAVE", "LINK", "LTC", "AVAX", "DOGE", "SUI",
+    "BCH", "TRX", "DOT",
 )
+# Top-liquidity venues with tight enough spreads for 1h intraday strategies.
+TOP_INTRADAY_BASES = frozenset({"BTC", "ETH", "SOL", "ZEC", "XRP", "NEAR"})
 QUOTE = "USDT"
 MIN_HISTORY_DAYS = 365
 BALANCE_DAYS = 7
@@ -77,12 +80,31 @@ def _parse_ts(value: object) -> datetime | None:
     return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
 
 
+def _meets_live_volume_floor(base: str) -> bool:
+    """True unless Hyperliquid 24h volume is measured below the live floor.
+
+    Fails open when volume telemetry is unavailable (offline/tests/guard off)
+    so unit tests and offline installs keep their dataset-based universe.
+    """
+    try:
+        info = importlib.import_module("forven.live_liquidity").volume_floor(base)
+    except Exception:
+        return True
+    if isinstance(info, Mapping) and info.get("ok") is False:
+        return False
+    return True
+
+
 def liquid_universe(datasets: Iterable[Mapping[str, Any]] | None = None) -> list[str]:
     """``BASE/USDT`` markets from ``CANDIDATE_BASES`` this install can test.
 
     A market qualifies with a stored 1h or 4h series of ``MIN_HISTORY_DAYS``+
-    days that is not a dead market (``forven.dataeng.dead_markets``).
+    days that is not a dead market (``forven.dataeng.dead_markets``). When
+    scanning live datasets (``datasets is None``), coins measured below the
+    live Hyperliquid 24h volume floor are also excluded so creation compute is
+    not spent on markets that cannot graduate to live.
     """
+    live_scan = datasets is None
     try:
         if datasets is None:
             datasets = importlib.import_module("forven.data").scan_datasets()
@@ -104,7 +126,22 @@ def liquid_universe(datasets: Iterable[Mapping[str, Any]] | None = None) -> list
         base, _, quote = symbol.partition("-")
         if quote == QUOTE:
             deep.add(base)
-    return [f"{base}/{QUOTE}" for base in CANDIDATE_BASES if base in deep]
+    candidates = [f"{base}/{QUOTE}" for base in CANDIDATE_BASES if base in deep]
+    if live_scan and candidates:
+        liquid = [m for m in candidates if _meets_live_volume_floor(_base(m))]
+        if liquid:
+            return liquid
+    return candidates
+
+
+def pick_creation_timeframe(market: str, ordinal: int) -> str:
+    """Diversify explore creation timeframes (~70% 4h, ~20% 1h on top-liquid coins, ~10% 1d)."""
+    slot = int(ordinal) % 10
+    if slot == 9:
+        return "1d"
+    if _base(market) in TOP_INTRADAY_BASES and slot in (2, 7):
+        return "1h"
+    return "4h"
 
 
 def recent_agent_counts(days: int = BALANCE_DAYS) -> dict[str, int]:
@@ -161,6 +198,14 @@ def pick_creation_markets(count: int, *, universe: list[str] | None = None) -> l
     except Exception as exc:
         log.warning("creation markets: recent counts unavailable: %s", exc)
         used = {}
+    # Also weight existing live/paper cohort coin counts so autonomous discovery
+    # prioritizes under-represented markets instead of piling onto crowded coins.
+    try:
+        pf = importlib.import_module("forven.gauntlet.portfolio_fit")
+        for coin, n_active in (pf.active_portfolio_coin_counts(include_paper=True) or {}).items():
+            used[coin] = used.get(coin, 0) + int(n_active)
+    except Exception:
+        pass
     order = {market: index for index, market in enumerate(universe)}
     picks: list[str | None] = []
     for _ in range(count):
@@ -171,15 +216,31 @@ def pick_creation_markets(count: int, *, universe: list[str] | None = None) -> l
 
 
 def market_assignment_text(
-    market: str, universe: list[str], *, comparison: str | None = None, assigned_only: bool = False,
+    market: str,
+    universe: list[str],
+    *,
+    comparison: str | None = None,
+    assigned_only: bool = False,
+    timeframe: str | None = None,
+    preview_only: bool = False,
 ) -> str:
     """Task-description paragraph assigning ``market`` to a creation task."""
+    if preview_only:
+        return (
+            f"Use {market} as the primary market and {comparison} for comparison only. "
+            "BTC is a reference input only. Report the paired results and stop."
+        )
+    tf_note = (
+        f' Target timeframe: build and register on {timeframe} (set `_timeframe` to "{timeframe}").'
+        if timeframe
+        else ""
+    )
     if comparison or assigned_only:
         peer = f"Treat {comparison} as a comparison only. " if comparison else ""
         return (
             f"Market: build this strategy on {market} (set its asset to {market}). "
             f"{peer}Register only the predeclared implementation on {market}. "
-            "If the primary result is weak or unavailable, report it and keep the original assignment."
+            f"If the primary result is weak or unavailable, report it and keep the original assignment.{tf_note}"
         )
     others = ", ".join(m for m in universe if m != market)
     return (
@@ -187,5 +248,5 @@ def market_assignment_text(
         "assigned so ideas spread across liquid coins instead of piling onto BTC, the "
         "most-searched market. If the idea cannot work on it, use another liquid market"
         + (f" ({others})" if others else "")
-        + " and say why."
+        + f" and say why.{tf_note}"
     )

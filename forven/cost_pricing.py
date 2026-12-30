@@ -91,6 +91,11 @@ _OPENROUTER_FREE_VARIANT = "free"
 
 # (provider, model_id) → (input_per_million_usd, output_per_million_usd)
 _PRICING: dict[tuple[str, str], tuple[float, float]] = {
+    # An in-process research fixture. This is not a routable model or an endpoint.
+    ("local_fixture", "directed-rule-v1"): (0.0, 0.0),
+    ("local_fixture", "review-replay-v1"): (0.0, 0.0),
+    # One pinned CPU process in the disposable Skeptic qualification harness.
+    ("local_skeptic", "qwen3-8b-q4_k_m-b13810-v1"): (0.0, 0.0),
     # ---- OpenAI ----
     ("openai", "gpt-4o"): (2.50, 10.00),
     ("openai", "gpt-4o-mini"): (0.15, 0.60),

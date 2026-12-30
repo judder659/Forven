@@ -57,6 +57,11 @@ export function reviewMode(dashboard: Dashboard, target: SystemMode): void {
 }
 
 export function describeHalt(result: EmergencyHaltResponse): { ok: boolean; message: string } {
+	if(result.execution_owner==='pool') {
+		const paused=result.system_paused===true?'Application paused.':'Application pause unconfirmed.';
+		const request=result.request_stored===true?'The emergency request was recorded.':'Emergency delivery unconfirmed.';
+		return {ok:false,message:paused+' '+request+' Pool exits remain unconfirmed. Use the operator console to verify reductions and check positions, orders and stops directly at the exchange.'};
+	}
 	const count = Array.isArray(result.closed) && result.closed.every(row =>
 		typeof row?.coin === 'string' && row.coin.trim().length > 0 && Number.isFinite(row.size) && row.size > 0
 		&& (row.side === 'buy' || row.side === 'sell')

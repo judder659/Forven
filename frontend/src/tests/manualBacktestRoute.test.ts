@@ -350,6 +350,23 @@ describe('Manual Backtest page', () => {
 		expect(kelly.disabled).toBe(true);
 	});
 
+	it('opens the requested strategy without replacing a different saved draft', async () => {
+		await start();
+		await choose('stochastic');
+		await unmount(app!);
+		app = null;
+		const key = 'forven.manualBacktest.draft.v1';
+		const original = sessionStorage.getItem(key);
+		expect(original).toContain('stochastic');
+		await start('http://localhost/backtest/new?strategy=ema_cross_eth_15m');
+		expect(target.querySelector<HTMLSelectElement>('#bt-strategy')?.value).toBe('ema_cross_eth_15m');
+		expect(text()).toContain('Resume that draft');
+		await unmount(app!);
+		app = null;
+		expect(sessionStorage.getItem(key)).toEqual(original);
+		expect(api.submitBacktest).not.toHaveBeenCalled();
+	});
+
 	it('preselects a strategy from the link', async () => {
 		await start('http://localhost/backtest/new?strategy=S07239');
 		expect(api.getStrategies).toHaveBeenCalled();

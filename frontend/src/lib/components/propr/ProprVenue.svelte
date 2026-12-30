@@ -10,10 +10,10 @@
 	type Section = 'positions' | 'orders' | 'trades';
 	type Raw = Record<string, unknown>;
 	type Cell = { value: string; tone?: string };
-	type Action =
+	type Action = { snapshot?: string } & (
 		| { kind: 'close'; asset: string; side: 'long' | 'short'; quantity: number; positionId: string }
 		| { kind: 'cancel'; asset: string; orderId: string; type: string; side: string; status: string;
-			quantity: string; price: string; filled: string; reduceOnly: boolean };
+			quantity: string; price: string; filled: string; reduceOnly: boolean });
 	type Item = { cells: Cell[]; action?: Action | null };
 	type Review = { snapshot: ProprOverview; account: string; action: Action; spec: ConfirmDialogSpec };
 
@@ -88,7 +88,8 @@
 				pnl(amount(row, 'unrealizedPnl', 'unrealized_pnl')),
 			],
 			action: side && absolute && /^\w[\w.:/-]*$/.test(asset) && !/^(0|null|undefined)$/i.test(asset)
-				? { kind: 'close', asset, side, quantity: absolute, positionId: text(row, 'positionId', 'position_id', 'id') }
+				? { kind: 'close', asset, side, quantity: absolute, positionId: text(row, 'positionId', 'position_id', 'id'),
+					snapshot: text(row, 'review_snapshot') || undefined }
 				: null,
 		};
 	}
@@ -97,7 +98,7 @@
 		const status = text(row, 'status').toLowerCase().replace(/[\s-]/g, '_');
 		if (['filled', 'cancelled', 'canceled', 'rejected', 'expired', 'closed', 'failed'].includes(status)) return null;
 		const label = status === 'partially_filled' || status === 'partiallyfilled' ? 'Partially filled'
-			: status === 'open' ? 'Open' : status === 'pending' ? 'Pending' : 'Unverified';
+			: status === 'open' || status === 'new' ? 'Open' : status === 'pending' ? 'Pending' : 'Unverified';
 		const rawId = row.orderId ?? row.order_id ?? row.id;
 		const orderId = typeof rawId === 'string' || Number.isSafeInteger(rawId) ? String(rawId) : '';
 		const type = text(row, 'type', 'orderType', 'order_type').replaceAll('_', ' ');
@@ -112,7 +113,8 @@
 			cells: [cell(asset), cell(type), cell(side), cell(size), cell(priceLabel), cell(label)],
 			action: label !== 'Unverified' && /^[\w-][\w.:-]*$/.test(orderId) && !/^(0|null|undefined)$/i.test(orderId)
 				? { kind: 'cancel', asset, orderId, type, side, status: label, quantity: size, price: priceLabel,
-					filled: text(row, 'cumulativeQuantity', 'filled_size'), reduceOnly }
+					filled: text(row, 'cumulativeQuantity', 'filled_size'), reduceOnly,
+					snapshot: text(row, 'review_snapshot') || undefined }
 				: null,
 		};
 	}
@@ -200,7 +202,8 @@
 		busy = true;
 		const action = pending.action;
 		const { account_id, credential_revision, attempt_id } = pending.snapshot.status;
-		const reviewed = { account_id: account_id!, credential_revision: credential_revision!, attempt_id: attempt_id ?? null };
+		const reviewed = { account_id: account_id!, credential_revision: credential_revision!, attempt_id: attempt_id ?? null,
+			...(action.snapshot ? { snapshot: action.snapshot } : {}) };
 		const uncertain = 'The venue outcome is unconfirmed. Check positions and orders at Propr before trying again.';
 		warning = true;
 		try {
@@ -208,10 +211,12 @@
 				const response = await closeProprPosition(action.asset, action.side, action.quantity, reviewed);
 				const result = response?.result;
 				const filled = result && amount(result, 'filled_size');
+				const price = result && amount(result, 'exit_price');
 				if (response?.ok && result && !result.error && filled && filled > 0 && filled <= action.quantity
+					&& price && price > 0
 					&& (!result.account_id || result.account_id === pending.snapshot.status.account_id)) {
 					warning = filled < action.quantity;
-					notice = `${warning ? 'Partial fill' : 'Fill reported'} · ${quantity(filled)} of ${quantity(action.quantity)} ${action.asset}. Check the refreshed position.`;
+					notice = `${warning ? 'Partial fill' : 'Fill reported'} · ${quantity(filled)} of ${quantity(action.quantity)} ${action.asset} at ${money(price)}. Check the refreshed position.`;
 				}
 			} else {
 				const response = await cancelProprOrder(action.orderId, reviewed);
@@ -225,9 +230,11 @@
 					}
 				}
 			}
-		} catch {
+		} catch (error) {
 			// A lost response is ambiguous. Do not echo the upstream error or replay an order.
-			notice = uncertain;
+			notice = (error as { status?: number })?.status === 409
+				? 'The account or order changed, or a mirror run is in progress. Review the refreshed position and orders.'
+				: uncertain;
 		} finally {
 			if (!notice) notice = uncertain;
 			review = null;

@@ -13,6 +13,7 @@ import os
 import struct
 import tempfile
 import zlib
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
@@ -65,36 +66,44 @@ def _validate_name(name: str) -> None:
 def seal(source: Path, destination: Path, key: bytes, salt: bytes) -> Receipt:
     """Write an exclusive staging file. The caller verifies and publishes it."""
     _validate_name(source.name)
+    with open(source, "rb", opener=open_result_file) as src, destination.open("xb") as out:
+        return seal_blocks(source.name, os.fstat(src.fileno()).st_size,
+                           iter(lambda: src.read(_CHUNK), b""), out, key, salt)
+
+
+def seal_blocks(
+    name: str, size: int, blocks: Iterable[bytes], out: BinaryIO, key: bytes, salt: bytes,
+) -> Receipt:
+    """Seal a fixed-size, bounded stream using the same recoverable archive format."""
+    _validate_name(name)
     if len(key) != 32 or len(salt) != 16:
         raise ArchiveError("The archive key is invalid. Reconnect the folder using your recovery passphrase.")
     prefix = _MAGIC + salt + os.urandom(16)
     cipher = _cipher(key, prefix)
     digest = hashlib.sha256()
     count = 0
-    with open(source, "rb", opener=open_result_file) as src, destination.open("xb") as out:
-        out.write(prefix)
+    out.write(prefix)
 
-        def write(index: int, data: bytes) -> None:
-            record = cipher.encrypt(index.to_bytes(12, "big"), data, prefix)
-            out.write(_LENGTH.pack(len(record)))
-            out.write(record)
+    def write(index: int, data: bytes) -> None:
+        record = cipher.encrypt(index.to_bytes(12, "big"), data, prefix)
+        out.write(_LENGTH.pack(len(record)))
+        out.write(record)
 
-        size = os.fstat(src.fileno()).st_size
-        write(0, _SIZE.pack(size) + source.name.encode("ascii"))
-        seq = 1
-        while block := src.read(_CHUNK):
-            count += len(block)
-            if count > size:
-                raise ArchiveError("The local file changed during the copy. Review it and try again.")
-            digest.update(block)
-            write(seq, zlib.compress(block, level=1))
-            seq += 1
-        if count != size:
+    write(0, _SIZE.pack(size) + name.encode("ascii"))
+    seq = 1
+    for block in blocks:
+        if not block or len(block) != min(_CHUNK, size - count):
             raise ArchiveError("The local file changed during the copy. Review it and try again.")
-        write(seq, digest.digest())
-        out.flush()
-        os.fsync(out.fileno())
-    return Receipt(source.name, count, digest.hexdigest())
+        count += len(block)
+        digest.update(block)
+        write(seq, zlib.compress(block, level=1))
+        seq += 1
+    if count != size:
+        raise ArchiveError("The local file changed during the copy. Review it and try again.")
+    write(seq, digest.digest())
+    out.flush()
+    os.fsync(out.fileno())
+    return Receipt(name, count, digest.hexdigest())
 
 
 def _read_exact(stream: BinaryIO, size: int) -> bytes:

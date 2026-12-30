@@ -8,7 +8,7 @@ import json
 import sqlite3
 from typing import Any
 
-from forven.probation_rules import IN_PROBATION
+from forven.probation_rules import IN_PROBATION, NO_NEW_ENTRIES
 from forven.util import normalize_stage
 
 ACTIVE_STAGES = ("quick_screen", "gauntlet", "paper", "live_graduated")
@@ -32,6 +32,13 @@ _MAX_SAMPLE_AGE_SECONDS = 90
 _ConnectionFactory = Callable[[], AbstractContextManager[sqlite3.Connection]]
 
 
+def pool_probation_badge(state: str, label: tuple[str, str | None] | None) -> dict[str, Any] | None:
+    """Only a current trial or an explicit pause/demotion belongs in the pool's probation list."""
+    if state not in NO_NEW_ENTRIES and (not label or label[0] != "first_live_check"):
+        return None
+    return {"state": state, "size_pct": float(label[1]) if label and label[1] else None}
+
+
 def active_rows(
     conn: sqlite3.Connection, *, details: bool = False, newest_first: bool = False,
 ) -> list[dict[str, Any]]:
@@ -47,6 +54,15 @@ def active_rows(
             {order}""",
         _EXCLUDED,
     )
+    rows = list(rows)
+    from forven import shared_pool
+    from forven.portfolio import pool_access
+
+    live_candidates = {str(r["id"]) for r in rows if r["probation_state"] in IN_PROBATION}
+    pool_on = bool(live_candidates) and shared_pool.pool_active(pool_access.kv(conn, "forven:settings"))
+    pool_labels: dict[str, tuple[str, str | None]] = {}
+    if pool_on:
+        pool_labels = pool_access.reporting_stages(conn, live_candidates) or {}
     result = []
     for raw in rows:
         row = dict(raw)
@@ -55,6 +71,9 @@ def active_rows(
             continue
         row["stage"] = stage
         in_probation = stage == "live_graduated" and row["probation_state"] in IN_PROBATION
+        if in_probation and pool_on:
+            label = pool_labels.get(str(row["id"]))
+            in_probation = pool_probation_badge(row["probation_state"], label) is not None
         row["pipeline_stage"] = "probation" if in_probation else stage
         result.append(row)
     return result

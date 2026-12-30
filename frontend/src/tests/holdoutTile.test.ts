@@ -44,6 +44,20 @@ describe('HoldoutTile', () => {
 		expect(target.querySelector('[data-testid="holdout-tile"]')).toBeNull();
 	});
 
+	it('holds research on an invalid cutoff and never offers a new draw', async () => {
+		api.getHoldoutSummary.mockResolvedValue({
+			enabled: true, cutoff: null, state: 'configuration_hold', reason: 'Verify the protected cutoff.',
+			latest: { result_id: 'old', result: { verdict: 'PASS', out_of_sample: { total_return_pct: 0.78 } } },
+		});
+		app = mount(HoldoutTile, { target, props: { strategyId: 'S1' } });
+		await settle();
+		expect(target.textContent).toContain('CHECK SETTINGS');
+		expect(target.textContent).toContain('Verify the protected cutoff.');
+		expect(target.textContent).not.toMatch(/78.0%|PASSED|FAILED|OFF/);
+		expect(target.querySelector('[data-testid="holdout-run"]')).toBeNull();
+		expect(api.submitHoldout).not.toHaveBeenCalled();
+	});
+
 	it('keeps the test sealed in a supervised paper session', async () => {
 		api.getHoldoutSummary.mockResolvedValue({
 			enabled: true, cutoff: '2026-01-01', paper_mode: 'enforce', holdout_stage: 'live', state: 'read_only',

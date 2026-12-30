@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
-	import { onDestroy } from 'svelte';
+	import { onDestroy, tick } from 'svelte';
 	import { dismissable } from '$lib/actions/dismissable';
 	import {
 		addToast,
@@ -14,13 +14,20 @@
 		type ToastItem,
 	} from '$lib/stores/toasts';
 	import { getCategory } from '$lib/notifications/catalog';
-	import { setNotificationPrefs } from '$lib/stores/notificationPrefs';
+	import { notificationPrefs, popupEnabled, setNotificationPrefs } from '$lib/stores/notificationPrefs';
 
 	const SETTINGS_HREF = '/settings#notifications';
 	const LOG_HREF = '/diagnostics';
 
 	let open = false;
 	let showSnoozeMenu = false;
+	let pendingMute: ToastItem | null = null;
+	let undoMute: ToastItem | null = null;
+	let savingMute = false;
+	let muteButton: HTMLButtonElement;
+	let cancelMute: HTMLButtonElement;
+	let undoButton: HTMLButtonElement;
+	let trigger: HTMLButtonElement;
 	const snoozeOptions = getSnoozeOptions();
 
 	let now = Date.now();
@@ -42,12 +49,13 @@
 
 	function togglePanel() {
 		open = !open;
-		if (!open) showSnoozeMenu = false;
+		if (!open) closePanel();
 		else now = Date.now();
 	}
 
 	function closePanel() {
 		open = false;
+		pendingMute = null;
 		showSnoozeMenu = false;
 	}
 
@@ -69,16 +77,28 @@
 		return popup && !popup.locked && popup.key ? popup.key : null;
 	}
 
-	async function mute(t: ToastItem) {
+	async function reviewMute(t: ToastItem, opener: HTMLButtonElement) {
+		pendingMute = t;
+		muteButton = opener;
+		await tick();
+		cancelMute?.focus();
+	}
+
+	async function changeMute(t: ToastItem, enabled: boolean) {
 		const key = muteKey(t);
-		if (!key) return;
-		dismiss(t);
-		const label = getCategory(t.category)?.label ?? 'These';
+		if (!key || savingMute) return;
+		savingMute = true;
 		try {
-			await setNotificationPrefs({ [key]: false });
-			addToast(`${label} notifications are off. Turn them back on in Settings → Notifications.`, 'info', SETTINGS_HREF);
+			await setNotificationPrefs({ [key]: enabled });
+			if (popupEnabled($notificationPrefs, t.category!) !== enabled) throw new Error('Preference was not applied.');
+			pendingMute = null;
+			undoMute = enabled ? null : t;
 		} catch (err) {
-			addToast(`Could not mute ${label.toLowerCase()} notifications: ${err instanceof Error ? err.message : 'unknown error'}`, 'error');
+			addToast(err instanceof Error ? err.message : 'Could not change notification preferences.', 'error');
+		} finally {
+			savingMute = false;
+			await tick();
+			if (open) (pendingMute ? cancelMute : undoMute ? undoButton : trigger)?.focus();
 		}
 	}
 
@@ -155,9 +175,10 @@
 	</div>
 {/snippet}
 
-<div class="relative inline-flex items-center" use:dismissable={closePanel}>
+<div class="inline-flex items-center sm:relative" use:dismissable={closePanel}>
 	<button
 		type="button"
+		bind:this={trigger}
 		data-testid="notification-center-trigger"
 		class="rounded-md relative inline-flex h-7 w-7 items-center justify-center border transition-colors {open
 			? 'border-sc-ink bg-sc-panel2 text-sc-ink'
@@ -196,7 +217,7 @@
 			data-testid="notification-center-panel"
 			role="dialog"
 			aria-label="Notifications"
-			class="font-sans normal-case tracking-normal font-normal absolute right-0 top-full mt-2 z-[9999] w-[380px] max-w-[calc(100vw-2rem)] max-h-[70vh] rounded-md border border-sc-line2 bg-sc-panel shadow-xl flex flex-col overflow-hidden"
+			class="font-sans normal-case tracking-normal font-normal absolute right-3 sm:right-0 top-full mt-2 z-[9999] w-[380px] max-w-[calc(100vw-2rem)] max-h-[70vh] rounded-md border border-sc-line2 bg-sc-panel shadow-xl flex flex-col overflow-hidden"
 		>
 			<div class="px-3 py-2.5 border-b border-sc-line flex items-center justify-between gap-2 shrink-0">
 				<div class="flex items-center gap-2 min-w-0">
@@ -267,6 +288,21 @@
 				</div>
 			{/if}
 
+			{#if pendingMute}
+				<div class="flex flex-wrap items-center gap-2 border-b border-sc-line bg-sc-panel2 p-3 text-xs">
+					<span class="w-full">Mute “{getCategory(pendingMute.category)?.label}” pop-ups?</span>
+					<button class="terminal-button" bind:this={cancelMute} disabled={savingMute}
+						on:click={() => { pendingMute = null; muteButton?.focus(); }}>Cancel</button>
+					<button class="terminal-button-primary" disabled={savingMute}
+						on:click={() => pendingMute && changeMute(pendingMute, false)}>Mute category</button>
+				</div>
+			{:else if undoMute}
+				<div role="status" class="flex flex-wrap items-center justify-between gap-2 border-b border-sc-line p-3 text-xs">
+					{getCategory(undoMute.category)?.label} pop-ups muted
+					<button class="terminal-button" bind:this={undoButton} disabled={savingMute}
+						on:click={() => undoMute && changeMute(undoMute, true)}>Undo</button>
+				</div>
+			{/if}
 			<div
 				data-testid="notification-list"
 				class="flex-1 min-h-0 overflow-y-auto divide-y divide-sc-line"
@@ -318,12 +354,13 @@
 							{/if}
 
 							<div class="flex-shrink-0 flex items-center gap-0.5">
-								{#if muteKey(t)}
+								{#if muteKey(t) && t.category && popupEnabled($notificationPrefs, t.category)}
 									<button
 										type="button"
-										class="opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity text-[11px] text-sc-ink3 hover:text-sc-ink px-1.5 py-0.5 rounded"
-										title="Stop receiving notifications like this one"
-										on:click|stopPropagation={() => void mute(t)}
+										class="min-h-8 rounded px-2 text-[11px] text-sc-ink2 hover:bg-sc-raise hover:text-sc-ink"
+										disabled={savingMute}
+										title={`Mute ${getCategory(t.category)?.label} pop-ups…`}
+										on:click|stopPropagation={(event) => void reviewMute(t, event.currentTarget)}
 									>
 										Mute
 									</button>

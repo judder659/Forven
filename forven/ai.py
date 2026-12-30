@@ -874,13 +874,22 @@ async def _call_single_with_budget_retry(
     model that would otherwise return nothing. Non-truncation emptiness and all
     other errors propagate unchanged so the fallback chain can fail over.
     """
+    from forven.agent_billing import text_attempt, tool_text
+    from forven.agent_claims import current_tool
+
     budget = int(max_tokens)
+    if current_tool.get():
+        return await tool_text(
+            provider, model, messages, system, max_tokens=budget, temperature=temperature,
+            response_schema=response_schema, response_schema_name=response_schema_name,
+        )
     while True:
         try:
-            return await _call_single(
-                provider, model, messages, budget, temperature, system,
-                response_schema=response_schema, response_schema_name=response_schema_name,
-            )
+            with text_attempt(provider, model):
+                return await _call_single(
+                    provider, model, messages, budget, temperature, system,
+                    response_schema=response_schema, response_schema_name=response_schema_name,
+                )
         except EmptyProviderResponse as exc:
             nxt = _next_truncation_budget(budget)
             if not exc.truncated or nxt <= budget:
@@ -916,6 +925,9 @@ async def call_ai(
     in order — no policy chain, no normalize defaults — so per-slot fallbacks
     actually execute at runtime.
     """
+    from forven.agent_billing import BillingHold
+    from forven.agent_claims import ClaimLost
+
     provider, model = normalize_provider_and_model(provider, model)
 
     if not model:
@@ -948,6 +960,8 @@ async def call_ai(
                 response_schema=response_schema,
                 response_schema_name=response_schema_name,
             )
+        except (BillingHold, ClaimLost):
+            raise
         except Exception as e:
             _record_call_health(provider, e)
             raise
@@ -987,6 +1001,8 @@ async def call_ai(
                 log.warning("Fallback succeeded: %s/%s (after %d failures)", fb_provider, fb_model, i)
                 _record_fallback_event(primary_fb, fb_provider)
             return result
+        except (BillingHold, ClaimLost):
+            raise
         except Exception as e:
             last_error = e
             if i < len(chain) - 1:
@@ -1369,7 +1385,9 @@ async def _call_lmstudio(
         )
         system_prompt = f"{system_prompt}\n\n{schema_instruction}" if system_prompt else schema_instruction
 
-    endpoint = f"{_get_lmstudio_base_url()}{_LMSTUDIO_CHAT_ENDPOINT}"
+    from forven.agent_billing import admitted_local_endpoint
+
+    endpoint = f"{admitted_local_endpoint() or _get_lmstudio_base_url()}{_LMSTUDIO_CHAT_ENDPOINT}"
     last_error: Exception | None = None
     for attempt in range(1, 4):
         body = {

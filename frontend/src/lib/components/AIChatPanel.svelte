@@ -631,6 +631,9 @@
 	<!-- Panel: no backdrop — the layout pushes the page content over (padding-right
 	     in +layout.svelte) so the app stays fully usable alongside the chat. -->
 	<div
+		data-helper-panel
+		on:outrostart={(event) => { event.currentTarget.inert = true; event.currentTarget.style.pointerEvents = 'none'; }}
+		on:introstart={(event) => { event.currentTarget.inert = false; event.currentTarget.style.pointerEvents = ''; }}
 		style:top={`${topInset}px`} class="fixed bottom-0 right-0 max-w-[92vw] bg-sc-panel border-l border-sc-line z-[9999] flex flex-col"
 		style:width={`${panelWidth}px`}
 		transition:fly={{ x: panelWidth, duration: 220 }}

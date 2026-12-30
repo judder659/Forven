@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -11,6 +12,7 @@ from forven import db, regime, scanner
 from forven.api_domains import bot_factory as domain
 from forven.bot_factory import live_exec
 from forven.exchange import books, risk
+from forven.portfolio import binding
 from forven.scanner import _execute_direct
 from tests.test_bot_replay_evidence import _forward_record, _record
 
@@ -277,13 +279,14 @@ def test_mode_changed_before_reservation_never_creates_a_live_intent(
     armed: tuple[dict, Mock], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     bot, send = armed
-    original = db.execute_bot_trade
+    # Inject before the writer lock. Trade creation now runs inside the binding transaction.
+    original = binding.bind
 
     def changed(*args: object, **kwargs: object) -> str:
         db.kv_set("forven:settings", {"paper_test_mode_enabled": True})
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(db, "execute_bot_trade", changed)
+    monkeypatch.setattr(binding, "bind", changed)
     position, message = _attempt(bot)
     assert position is None and "paper test" in message.lower()
     send.assert_not_called()
@@ -294,14 +297,15 @@ def test_broker_cannot_open_a_bot_switched_to_a_paper_only_type_before_the_write
     armed: tuple[dict, Mock], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     bot, send = armed
-    original = db.execute_bot_trade
+    # Inject before the writer lock. Trade creation now runs inside the binding transaction.
+    original = binding.bind
 
     def changed(*args: object, **kwargs: object) -> str:
         with db.get_db() as conn:
             conn.execute("UPDATE bot_configs SET bot_type='grid' WHERE id=?", (bot["id"],))
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(db, "execute_bot_trade", changed)
+    monkeypatch.setattr(binding, "bind", changed)
     position, message = _attempt(bot)
     assert position is None and "paper only" in message
     send.assert_not_called()
@@ -330,3 +334,76 @@ def test_rule_bot_refuses_new_entries_but_keeps_protective_close_during_paper_te
     assert send.call_args.args[:2] == ("close", trade_id)
     assert send.call_args.args[-1] == 100.0
     assert db.get_open_bot_positions(bot["id"])[0]["trade_id"] == trade_id
+
+
+@pytest.mark.parametrize("fail_after_insert", [False, True])
+def test_position_and_trade_are_committed_together(
+    armed: tuple[dict, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    fail_after_insert: bool,
+) -> None:
+    bot, send = armed
+    original = risk.register
+    inspected = []
+
+    def register(trade_id: str, *args: object, **kwargs: object) -> None:
+        original(trade_id, *args, **kwargs)
+        with db.get_db() as reader:
+            assert not reader.execute("SELECT id FROM trades WHERE id=?", (trade_id,)).fetchone()
+            assert not reader.execute(
+                "SELECT trade_id FROM portfolio_positions WHERE trade_id=?", (trade_id,)
+            ).fetchone()
+        inspected.append(trade_id)
+        if fail_after_insert:
+            raise RuntimeError("registration did not finish")
+
+    monkeypatch.setattr(risk, "register", register)
+    _attempt(bot)
+    [tid] = inspected
+    with db.get_db() as reader:
+        row = reader.execute(
+            "SELECT t.status,p.trade_id FROM trades t LEFT JOIN portfolio_positions p ON p.trade_id=t.id WHERE t.id=?",
+            (tid,),
+        ).fetchone()
+    assert tuple(row) == (("FAILED", None) if fail_after_insert else ("OPEN", tid))
+    assert send.call_count == int(not fail_after_insert)
+
+
+@pytest.mark.parametrize(
+    "decimals,quantity,expected", [(1, 1, 0.9), (2, 0.339, 0.33), (0, 1, None), (None, 1, None)]
+)
+def test_mainnet_bot_reserves_exact_lots_at_the_valuation_bound(
+    armed: tuple[dict, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    decimals: int | None,
+    quantity: float,
+    expected: float | None,
+) -> None:
+    from forven.exchange import hyperliquid as hl
+
+    bot, send = armed
+    monkeypatch.setattr(scanner, "_resolve_hyperliquid_testnet", lambda: False)
+    monkeypatch.setattr(hl, "_get_sz_decimals", lambda url: {} if decimals is None else {"BTC": decimals})
+    _attempt(bot, qty=quantity, request_id="approval", requested_ms=time.time_ns() // 1_000_000)
+    if expected is None:
+        send.assert_not_called()
+        assert not db.get_open_bot_positions(bot["id"])
+    else:
+        send.assert_called_once()
+        assert send.call_args.args[5] == expected
+        assert db.get_open_bot_positions(bot["id"])[0]["qty"] == expected
+
+
+@pytest.mark.parametrize("request_id,delay_ms", [(None, 0), (" ", 0), ("fresh", -60_000), ("old", 120_000)])
+def test_mainnet_bot_rejects_missing_or_stale_broker_identity(
+    armed: tuple[dict, Mock],
+    monkeypatch: pytest.MonkeyPatch,
+    request_id: str | None,
+    delay_ms: int,
+) -> None:
+    bot, send = armed
+    monkeypatch.setattr(scanner, "_resolve_hyperliquid_testnet", lambda: False)
+    result, reason = _attempt(bot, request_id=request_id, requested_ms=time.time_ns() // 1_000_000 - delay_ms)
+    assert result is None and "stale bot request" in reason
+    send.assert_not_called()
+    assert not db.get_open_bot_positions(bot["id"])

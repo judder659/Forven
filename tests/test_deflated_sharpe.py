@@ -90,12 +90,12 @@ def test_dsr_scale_invariant():
 # --- wiring ------------------------------------------------------------------
 
 @pytest.mark.dsr_gate_default
-def test_dsr_gate_defaults_on():
-    # Gate ships ON since the 2026-10 live-capital readiness review; threshold present and sane.
+def test_dsr_gate_defaults_to_ranking_without_enforcement() -> None:
+    # DSR is computed and surfaced as a ranking signal; hard gate ships OFF by default.
     from forven.policy import DEFAULT_PIPELINE_CONFIG
 
     rob = DEFAULT_PIPELINE_CONFIG["robustness_thresholds"]
-    assert rob["deflated_sharpe_gate_enabled"] is True
+    assert rob["deflated_sharpe_gate_enabled"] is False
     assert 0.0 < float(rob["min_deflated_sharpe"]) <= 1.0
     assert int(rob["deflated_sharpe_default_trials"]) >= 1
 

@@ -32,7 +32,7 @@ from statistics import mean
 from typing import Any
 
 from forven.db import get_db, kv_get, kv_set_best_effort
-from forven.trade_accounting import net_pnl_sql
+from forven.trade_accounting import missing_reference_sql, net_pnl_sql
 from forven.transition_evidence import PAPER_FORWARD_SQL
 
 log = logging.getLogger("forven.live_graduation")
@@ -117,6 +117,7 @@ def measured_execution_skew(
                   AND execution_type IN ({placeholders})
                   AND typeof(entry_slippage_bps) IN ('integer', 'real')
                   AND typeof(exit_slippage_bps) IN ('integer', 'real')
+                  AND NOT ({missing_reference_sql()})
                   {paper_filter}""",
             args,
         ).fetchall()
@@ -225,6 +226,7 @@ def _soak_days(stage_changed_at: str | None) -> float:
 def evaluate_graduation_candidate(strategy: dict, settings: dict | None = None) -> dict[str, Any]:
     """Fail-closed eligibility ladder for one paper strategy."""
     from forven.policy import check_paper_live_readiness
+    from forven.portfolio.ownership import incumbent_hold
 
     settings = settings if settings is not None else _settings()
     sid = str(strategy["id"])
@@ -247,7 +249,8 @@ def evaluate_graduation_candidate(strategy: dict, settings: dict | None = None) 
     if forward["paper_pnl_sum"] <= 0:
         reasons.append("paper forward PnL is not positive")
 
-    readiness = check_paper_live_readiness(sid)
+    readiness = (check_paper_live_readiness(sid, include_gate=True) if incumbent_hold()
+                 else check_paper_live_readiness(sid))
     evidence["strict_checklist_ready"] = bool(readiness.get("ready"))
     evidence["strict_checklist_failed"] = [
         s.get("name") for s in readiness.get("steps", []) if s.get("status") == "failed"

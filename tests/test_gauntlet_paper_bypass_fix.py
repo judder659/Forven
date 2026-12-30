@@ -74,6 +74,9 @@ def _stub_prereqs(monkeypatch, payloads, *, fill_required=True):
         "regime_split": {"status": "pass", "passed": True},
     } if fill_required else {}
     effective_payloads.update(payloads)
+    from tests.gauntlet_artifact_fixtures import stub_paper_observations
+
+    stub_paper_observations(monkeypatch)
     monkeypatch.setattr(policy, "_load_gauntlet_artifact_counts", lambda sid: {"optimization": 1, "walk_forward": 1})
     monkeypatch.setattr(policy, "_check_artifact_ordering", lambda sid, req=None: (True, "ok"))
     monkeypatch.setattr(policy, "_check_validation_freshness", lambda sid, req=None: (True, "ok"))
@@ -120,9 +123,9 @@ def test_pipeline_presets_resolve():
     assert d["quick_screen"]["min_trades"] == 20
     assert r["quick_screen"]["min_trades"] == 5
     assert s["quick_screen"]["min_trades"] == 30
-    assert d["gauntlet"]["required_tests"] == ["walk_forward", "param_jitter"]
+    assert d["gauntlet"]["required_tests"] == ["walk_forward", "param_jitter", "monte_carlo", "cost_stress"]
     assert r["gauntlet"]["required_tests"] == ["walk_forward"]
-    assert "cost_stress" in s["gauntlet"]["required_tests"]
+    assert s["gauntlet"]["required_tests"] == d["gauntlet"]["required_tests"]
     assert d["paper_trading"]["min_closed_trades"] == 10
     assert r["paper_trading"]["min_closed_trades"] == 5
     assert s["paper_trading"]["min_closed_trades"] == 50

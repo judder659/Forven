@@ -529,7 +529,8 @@ def test_cost_stress_reruns_disable_strategy_state_sync(forven_db, monkeypatch):
 
 
 def test_recalculate_robustness_score_reconciles_gauntlet_to_paper(forven_db):
-    from tests.gauntlet_artifact_fixtures import bind_validation_steps, bound_walk_forward
+    from forven.data_provenance import stamp_data_fingerprint
+    from tests.gauntlet_artifact_fixtures import bind_validation_steps, bound_walk_forward, confirmation_config, passing_payloads
 
     strategy_id = _create_strategy()
     measured = {
@@ -538,9 +539,10 @@ def test_recalculate_robustness_score_reconciles_gauntlet_to_paper(forven_db):
         "total_return_pct": 0.14,
         "max_drawdown_pct": 0.08,
         "win_rate": 0.55,
-        "total_trades": 42,
+        "total_trades": 42, "avg_trade_pct": .002,
+        "start_date": "2024-01-01T00:00:00Z", "end_date": "2024-12-31T00:00:00Z",
     }
-    confirmation = {**measured, "in_sample": {"sharpe": 1.4, "profit_factor": 1.6}, "out_of_sample": measured}
+    confirmation = {**measured, "scored_window": "whole", "in_sample": {"total_trades": 0}, "out_of_sample": measured}
     with get_db() as conn:
         conn.execute(
             "INSERT OR REPLACE INTO kv (key, value) VALUES (?, ?)",
@@ -598,7 +600,7 @@ def test_recalculate_robustness_score_reconciles_gauntlet_to_paper(forven_db):
         result_id="confirmation-promotable",
         result_type="backtest",
         metrics=confirmation,
-        config={"status": "succeeded", "execution_contract": contract, "whole_window": True},
+        config=confirmation_config(contract, "BTC/USDT", whole_window=True),
     )
     metrics, job = bound_walk_forward(
         {
@@ -610,7 +612,8 @@ def test_recalculate_robustness_score_reconciles_gauntlet_to_paper(forven_db):
         },
         contract=contract, baseline_result_id="confirmation-promotable", start="2024-01-01", end="2024-12-31",
     )
-    _insert_result(strategy_id, result_id="wfa-promotable", result_type="walk_forward", metrics=metrics, config=job)
+    _insert_result(strategy_id, result_id="wfa-promotable", result_type="walk_forward", metrics=metrics,
+                   config=stamp_data_fingerprint(job, "BTC/USDT", "1h"))
     _insert_result(
         strategy_id,
         result_id="jitter-promotable",
@@ -618,13 +621,11 @@ def test_recalculate_robustness_score_reconciles_gauntlet_to_paper(forven_db):
         metrics={"verdict": "PASS", "n_iterations": 50, "pass_rate": 0.9},
         config={"status": "succeeded"},
     )
-    _insert_result(
-        strategy_id,
-        result_id="cost-promotable",
-        result_type="cost_stress",
-        metrics={"verdict": "PASS", "stressed_sharpe": 0.6},
-        config={"status": "succeeded"},
-    )
+    for kind in ("cost_stress", "monte_carlo"):
+        _insert_result(
+            strategy_id, result_id=f"{kind}-promotable", result_type=kind,
+            metrics=passing_payloads()[kind], config={"status": "succeeded"},
+        )
 
     workflow = create_or_get_workflow(strategy_id=strategy_id, settings_snapshot={})
     with get_db() as conn:
@@ -663,7 +664,10 @@ def test_recalculate_robustness_score_reconciles_gauntlet_to_paper(forven_db):
     assert metrics["composite_robustness_score"] == 100.0
 
 
-def test_low_sample_monte_carlo_and_failed_optimization_do_not_promote(forven_db):
+def test_low_sample_monte_carlo_and_failed_optimization_do_not_promote(forven_db, monkeypatch):
+    from tests.gauntlet_artifact_fixtures import stub_paper_observations
+
+    stub_paper_observations(monkeypatch)
     from forven.policy import evaluate_promotion
 
     strategy_id = _create_strategy()
@@ -762,6 +766,5 @@ def test_low_sample_monte_carlo_and_failed_optimization_do_not_promote(forven_db
     # The robustness floor is now an EDITABLE safety floor (this config sets it to 0),
     # so the non-promotion comes from the MC baseline-trade safety floor (1 < min)
     # rather than the robustness floor — either way the strategy does NOT promote,
-    # which is the contract. (required_tests is also self-healed to the launch default
-    # [walk_forward, param_jitter] since MC-only gating starves graduation.)
+    # which is the contract. The invalid MC-only list also restores the default grades.
     assert ("robustness too low" in reason.lower()) or ("monte carlo baseline" in reason.lower())

@@ -5,7 +5,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 
 from forven.db import get_db, init_runtime_db
-from forven.ai import call_ai
+from forven.agent_billing import BillingHold, agent_text
 from forven.workspace import append_workspace
 from forven.reporter import post_daily_summary
 
@@ -69,12 +69,15 @@ async def run_daily_learning() -> None:
         provider, model = get_primary_provider_model()
         log.info("Calling AI to synthesize daily learning (%s/%s)...", provider, model)
         try:
-            summary = await call_ai(
+            summary = await agent_text(
                 provider=provider,
                 model=model,
                 prompt=prompt,
                 fallback=False,
             )
+        except BillingHold as exc:
+            log.warning("Skipping daily learning because of the agent budget (%s)", exc)
+            return
         except UnconfiguredRouteError as exc:
             log.warning("Skipping daily learning: no connected & selected LLM configured (%s)", exc)
             return

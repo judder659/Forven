@@ -102,7 +102,7 @@ describe('Key changes', () => {
 		api.getProprStatus.mockResolvedValueOnce(initial).mockResolvedValueOnce(connected);
 		await fireEvent.click(button('Save key'));
 		expect(await screen.findByText(/Propr key saved/)).toBeTruthy();
-		expect(api.setProprApiKey).toHaveBeenCalledExactlyOnceWith(sensitive);
+		expect(api.setProprApiKey).toHaveBeenCalledExactlyOnceWith(sensitive, '');
 		expect(api.getProprStatus.mock.calls).toEqual([[false], [false]]);
 		expect(refresh).toHaveBeenCalledOnce();
 		expect(input().value).toBe('');
@@ -127,7 +127,7 @@ describe('Key changes', () => {
 		await fireEvent.click(button('Replace key'));
 		await fireEvent.click(confirm());
 		await waitFor(() => expect(refresh).toHaveBeenCalledOnce());
-		expect(api.setProprApiKey).toHaveBeenCalledExactlyOnceWith(sensitive);
+		expect(api.setProprApiKey).toHaveBeenCalledExactlyOnceWith(sensitive, 'revision-one');
 		expect(input().value).toBe('');
 		noLeak();
 	});

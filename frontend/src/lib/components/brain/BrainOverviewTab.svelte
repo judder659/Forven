@@ -219,7 +219,7 @@
 						<span class={`${PILL} border-sc-line2 bg-sc-raise text-sc-ink2`}>{pendingCycles} queued</span>
 					{/if}
 					<span class="text-[11px] text-sc-ink3">
-						{$forvenWsConnected ? 'Live' : 'Polling'}
+						{$forvenWsConnected ? 'Streaming' : 'Polling'}
 					</span>
 				</div>
 				<div class="flex flex-wrap items-center gap-x-4 gap-y-1 text-[12.5px] text-sc-ink2">

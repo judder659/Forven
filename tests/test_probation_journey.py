@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from forven import breadth, db, live_liquidity, probation, research_holdout
+from forven import breadth, db, live_liquidity, policy, probation, research_holdout
 from forven.engine_provenance import BACKTEST_ENGINE_VERSION
 from forven.gauntlet.store import create_or_get_workflow
 from forven.robustness.engine import holdout_settings, holdout_state
@@ -75,6 +75,8 @@ def _paper_candidate(sid: str, *, slow: bool, narrow_returns: bool = False) -> N
     assert cutoff is not None
     start, end = (cutoff - timedelta(days=180)).isoformat(), (cutoff - timedelta(hours=1)).isoformat()
     cfg: dict[str, Any] = {"engine_version": BACKTEST_ENGINE_VERSION, "status": "succeeded"}
+    # The paper and live fills below use one unit of exposure per unit of margin.
+    contract = _contract(leverage=1.0)
     with db.get_db() as conn:
         conn.execute(
             """INSERT INTO strategies
@@ -85,7 +87,7 @@ def _paper_candidate(sid: str, *, slow: bool, narrow_returns: bool = False) -> N
             (sid, sid, json.dumps(metrics), since, rid, since, since),
         )
         for result_id, kind, scores, meta in (
-            (rid, "backtest", metrics, {**cfg, "params": {}, "whole_window": True, "execution_contract": _contract()}),
+            (rid, "backtest", metrics, {**cfg, "params": {}, "whole_window": True, "execution_contract": contract}),
             ("search-" + sid, "optimization", {"n_trials": 100}, cfg),
             ("sealed-" + sid, "holdout", {"verdict": "PASS", "cutoff": cutoff.isoformat(),
                                           "out_of_sample": {"total_trades": 20, "total_return_pct": .063}},
@@ -100,7 +102,7 @@ def _paper_candidate(sid: str, *, slow: bool, narrow_returns: bool = False) -> N
         conn.execute("UPDATE backtest_results SET start_date=?, end_date=? WHERE result_id=?", (start, end, rid))
         measured, job = bound_walk_forward(
             {**passing_payloads()["walk_forward"], "baseline_hurdle": {"n_days": 180, "alpha_pct": 3.0}},
-            contract=_contract(), baseline_result_id=rid, start=start, end=end,
+            contract=contract, baseline_result_id=rid, start=start, end=end,
         )
         insert_gauntlet_artifacts(conn, sid, symbol="ETH/USDT", created_at=since, overrides={"walk_forward": measured})
         conn.execute("UPDATE backtest_results SET config_json=? WHERE result_id=?",
@@ -162,8 +164,22 @@ def _trade(sid: str, i: int, *, live: bool, loss: bool = False, narrow_returns: 
         )
 
 
+def test_conflicting_paper_leverage_holds_even_with_the_right_result_id(offline: list[str]) -> None:
+    sid = "S-LEVERAGE"
+    _paper_candidate(sid, slow=False)
+    assert probation.entry_check(sid)["confirmation"]["matched"] == 5
+    with db.get_db() as conn:
+        conn.execute("UPDATE trades SET leverage=2 WHERE strategy_id=?", (sid,))
+    report = probation.entry_check(sid)
+    assert not report["eligible"] and report["confirmation"]["matched"] == 0
+    assert any(c.get("code") == "unresolved_paper_trades" for c in report["failing"])
+    assert offline == []
+
+
 @pytest.mark.parametrize("slow", [False, True])
 def test_verified_paper_to_probation_graduation_and_demotion(offline: list[str], slow: bool) -> None:
+    policy.save_pipeline_config({"robustness_thresholds": {"deflated_sharpe_gate_enabled": True}})
+    probation.set_automation({"auto_demote": True}, actor="test")
     sid = "S-SLOW" if slow else "S-STANDARD"
     _paper_candidate(sid, slow=slow)
     report = probation.entry_check(sid)
@@ -220,6 +236,7 @@ def test_verified_paper_to_probation_graduation_and_demotion(offline: list[str],
 
 
 def test_low_dsr_after_slow_confirmation_never_authorizes_new_entries(offline: list[str]) -> None:
+    policy.save_pipeline_config({"robustness_thresholds": {"deflated_sharpe_gate_enabled": True}})
     sid = "S-LOW-DSR"
     _paper_candidate(sid, slow=True, narrow_returns=True)
     report = probation.entry_check(sid)

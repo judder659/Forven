@@ -1,6 +1,9 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { page } from '$app/stores';
+	import { exposure } from '$lib/stores/exposure';
+	import { pilot } from '$lib/stores/pilot';
+	import { paperMonitoring } from '$lib/utils/monitoringScope';
 	import { markNavSeen, navBadges, navIndicators } from '$lib/stores/navMetrics';
 	import NavBadge from '$lib/components/NavBadge.svelte';
 
@@ -64,6 +67,8 @@
 		{ label: 'Data jobs', href: '/data/jobs', hint: 'Track downloads and imports' },
 		{ label: 'Approvals', href: '/agents#decisions', hint: 'Review pending decisions' },
 		{ label: 'Agent runs', href: '/agents?tab=tasks', hint: 'Find tasks and failures' },
+		{ label: 'Research missions', href: '/agents?tab=missions', hint: 'Compare a rule with a control on paper' },
+		{ label: 'Discoveries', href: '/agents?tab=discoveries', hint: 'Search saved research comparisons and evidence' },
 		{ label: 'Schedules', href: '/agents?tab=schedules', hint: 'Review scheduled jobs' },
 		{ label: 'AI providers', href: '/agents?tab=providers', hint: 'Manage model connections' },
 		{ label: 'Code Review', href: '/pipeline?tab=code-review', hint: 'Read agent suggestions' },
@@ -90,6 +95,7 @@
 		}
 	});
 
+	$: paper = paperMonitoring($page.url, $exposure.paperOnly && ($pilot.mode === 'slots' || $pilot.mode === 'compare'));
 	$: groups = sections.map(group => ({
 		...group, links: group.links.filter(link => proprEnabled || link.href !== '/propr'),
 	}));
@@ -119,7 +125,8 @@
 {#snippet navLinks(links: Destination[])}
 	{#each links as link (link.href)}
 		{@const current = active?.href === link.href}
-		<a href={link.href} on:click={() => { markNavSeen(link.href); query = ''; onNavigate?.(); }}
+		{@const scoped = paper && (link.href === '/risk' || link.href === '/pnl-calendar')}
+		<a href={scoped ? link.href + '?scope=paper' : link.href} on:click={() => { markNavSeen(link.href); query = ''; onNavigate?.(); }}
 			data-sveltekit-preload-data="hover" aria-label={link.label} aria-current={current ? 'page' : undefined}
 			title={link.hint} class="flex min-h-[42px] lg:min-h-[37px] items-center gap-2.5 rounded-md px-3 py-1 text-sm font-medium transition-colors {current ? 'bg-sc-accent/15 text-sc-accent' : 'text-sc-ink2 hover:bg-sc-raise hover:text-sc-ink'}">
 			{#if !term && link.icon}

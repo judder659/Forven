@@ -5,7 +5,12 @@ export const measured = (v: Value): v is number => typeof v === 'number' && Numb
 export const fmtUsd = (v: Value) => measured(v) ? (v < 0 ? '−$' : '$') + cash.format(Math.abs(v)) : '—';
 export const signedUsd = (v: Value) => (measured(v) && v > 0 ? '+' : '') + fmtUsd(v);
 export const fmtNum = (v: Value, digits = 2) => measured(v) ? v.toFixed(digits) : '—';
-export const fmtR = (v: Value, digits = 2) => measured(v) ? (v > 0 ? '+' : '') + fmtNum(v, digits) + 'R' : '—';
+export function fmtR(v: Value, digits = 2): string {
+	if (!measured(v)) return '—';
+	// Fees on a small or flat result can be meaningful even below 0.01 R.
+	const precision = v && Math.abs(v) < 10 ** -digits ? Math.max(digits, 3) : digits;
+	return (v > 0 ? '+' : '') + fmtNum(v, precision) + 'R';
+}
 export const toneOf = (v: Value) => !measured(v) || !v ? 'text-sc-ink2' : v > 0 ? 'text-emerald-400' : 'text-red-400';
 export function timestamp(value: unknown): number {
 	if (typeof value !== 'number' && typeof value !== 'string') return NaN;

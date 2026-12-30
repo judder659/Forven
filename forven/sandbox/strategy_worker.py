@@ -47,6 +47,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+from contextlib import ExitStack
 from pathlib import Path
 
 import pandas as pd
@@ -649,14 +650,19 @@ def _request_signals(
     closed — never a silent in-process fallback, which would defeat the isolation)."""
     from forven.work_budget import remaining_time
 
-    with tempfile.TemporaryDirectory(prefix="forven_strat_") as tmp:
-        workdir = Path(tmp)
+    def prepare(stack: ExitStack) -> Path:
+        # A dead child may have left a response behind before its ack was
+        # lost. Never let a replacement worker reuse its inputs or output.
+        workdir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="forven_strat_")))
         try:
             df.to_parquet(workdir / "in.parquet")
         except Exception as exc:  # a non-serializable frame is a programming error
             raise StrategyWorkerError(f"failed to serialize input frame: {exc}") from exc
         (workdir / "request.json").write_text(json.dumps(request), encoding="utf-8")
+        return workdir
 
+    with ExitStack() as stack:
+        workdir = prepare(stack)
         if not _worker_lock.acquire(timeout=remaining_time(timeout)):
             raise StrategyWorkerError("isolated signal worker queue timed out before execution")
         try:
@@ -674,7 +680,9 @@ def _request_signals(
                     raise StrategyWorkerError(
                         f"isolated signal generation for {strategy_type!r} timed out after {timeout}s"
                     )
-                except StrategyWorkerError:
+                except (StrategyWorkerError, BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    # The process may disappear between alive() and the pipe
+                    # write or flush. Only retry isolated signal computation.
                     tail = worker.stderr_tail()
                     exit_note = worker.exit_description()
                     _reset_worker()
@@ -684,6 +692,8 @@ def _request_signals(
                             + (f" ({exit_note})" if exit_note else "")
                             + (f": {tail}" if tail else "")
                         )
+                    remaining_time(timeout)
+                    workdir = prepare(stack)
         finally:
             _worker_lock.release()
 

@@ -1,6 +1,5 @@
 /**
- * Live unrealized P&L math shared by the All Trades blotter and the global
- * header P&L ticker: mark an OPEN trade to the latest WS tick price.
+ * Live unrealized P&L shared by the dashboard, trading desk, blotter and ticker.
  */
 import type { ForvenTrade } from '$lib/api';
 
@@ -27,6 +26,11 @@ export function livePrice(asset: string | undefined, prices: Record<string, numb
 	return null;
 }
 
+/** Mark one strategy fill independently of the wallet's net position. */
+export function markedPnlUsd(entry: number, mark: number, size: number, direction: string): number {
+	return (mark - entry) * size * (direction.toLowerCase() === 'short' ? -1 : 1);
+}
+
 /** Live unrealized $ P&L for an OPEN trade (price move × size, direction-signed).
  * Null when no live price is available. */
 export function liveUnrealizedUsd(t: ForvenTrade, prices: Record<string, number>): number | null {
@@ -34,6 +38,5 @@ export function liveUnrealizedUsd(t: ForvenTrade, prices: Record<string, number>
 	const size = toNumber(t.size);
 	const px = livePrice(t.asset, prices);
 	if (entry === null || size === null || px === null) return null;
-	const sign = String(t.direction ?? '').toLowerCase() === 'short' ? -1 : 1;
-	return (px - entry) * size * sign;
+	return markedPnlUsd(entry, px, size, String(t.direction ?? ''));
 }

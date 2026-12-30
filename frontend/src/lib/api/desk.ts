@@ -8,6 +8,7 @@
  */
 import { fetchApi } from './core';
 import type { LiveFleet } from './dashboard';
+import type { NetMeasurement } from './netMeasurement';
 
 export type DeskMode = 'live' | 'paper';
 
@@ -19,7 +20,7 @@ export async function getFleet(mode: DeskMode): Promise<LiveFleet> {
 
 export type JournalKind = 'opened' | 'closed' | 'failed' | 'entry_refused' | 'exit_refused' | 'regime_flag';
 
-export interface JournalEvent {
+export interface JournalEvent extends NetMeasurement {
 	kind: JournalKind;
 	/** Event time; for a collapsed refusal episode, its last refusal. */
 	at: string;
@@ -43,6 +44,7 @@ export interface JournalEvent {
 	exit_recovered_from?: string | null;
 	failure_reason?: string | null;
 	// Refusal episodes
+	portfolio_decision_id?: string;
 	first_at?: string;
 	count?: number;
 	reason?: string;
@@ -84,7 +86,7 @@ export async function getJournal(
 
 // ---- Compact fills ----
 
-export interface DeskFill {
+export interface DeskFill extends NetMeasurement {
 	id: string;
 	strategy_id: string;
 	asset: string | null;

@@ -68,6 +68,19 @@ describe('ExecutionCheckPanel', () => {
 	});
 	afterEach(() => cleanup());
 
+	it('directs retained engine approvals to Operations and hides the individual actions', async () => {
+		api.getExecutionCheck.mockResolvedValue(check({
+			kind: 'engine_changed', pool_review: true, candidate_block: 'Review the shared pool in Operations.',
+			changes: [], candidates: [], actions: { accept_backtest: false, restore: false, gauntlet: false },
+		}));
+		render(ExecutionCheckPanel, { strategyId: 'S05665', forgeHref: '/lab' });
+		const link = await screen.findByRole('link', { name: /Review shared-pool replays/ });
+		expect(link.getAttribute('href')).toBe('/pipeline#live-engine-review');
+		expect(screen.queryByText(/Open the Forge/)).toBeNull();
+		expect(screen.queryByTestId('execution-check-accept')).toBeNull();
+		expect(api.acceptExecutionBacktest).not.toHaveBeenCalled();
+	});
+
 	it('distinguishes a missing stop from a report waiting for approval', async () => {
 		api.getExecutionCheck.mockResolvedValue(check({
 			kind: 'protective_stop_missing', changes: [], candidates: [],

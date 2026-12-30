@@ -106,6 +106,9 @@ def _insert_gauntlet_strategy(conn, sid: str, metrics: dict | None = None):
 
 def _stub_gate_prereqs(monkeypatch, payloads=None):
     """Stub everything around the in-flight check so it is the deciding factor."""
+    from tests.gauntlet_artifact_fixtures import stub_paper_observations
+
+    stub_paper_observations(monkeypatch)
     monkeypatch.setattr(policy, "_load_gauntlet_artifact_counts", lambda sid: {"optimization": 1, "walk_forward": 1})
     monkeypatch.setattr(policy, "_check_artifact_ordering", lambda sid, req=None: (True, "ok"))
     monkeypatch.setattr(policy, "_check_validation_freshness", lambda sid, req=None: (True, "ok"))
@@ -200,10 +203,11 @@ def test_gate_rejects_while_validation_in_flight(forven_db, monkeypatch):
 
 
 def test_gate_passes_once_validation_lands(forven_db, monkeypatch):
-    _stub_gate_prereqs(monkeypatch, payloads={
-        "walk_forward": {"status": "pass", "passed": True, "verdict": "PASS", "folds": 4, "pass_rate": 0.75},
-        "param_jitter": {"status": "pass", "passed": True, "verdict": "PASS", "pass_rate": 0.9},
-    })
+    from tests.gauntlet_artifact_fixtures import passing_payloads
+
+    payloads = passing_payloads()
+    payloads["walk_forward"].update(folds=5, pass_rate=0.8)
+    _stub_gate_prereqs(monkeypatch, payloads=payloads)
     with get_db() as conn:
         _insert_gauntlet_strategy(conn, "s-gate-landed")
         _insert_validation_row(conn, "s-gate-landed", "param_jitter", "succeeded", verdict="PASS")
@@ -282,7 +286,7 @@ def test_evolution_testing_step_defers_to_active_workflow(forven_db, monkeypatch
         "symbol": "ETH/USDT",
         "timeframe": "1h",
     }
-    monkeypatch.setattr(evolution, "get_strategies", lambda: [candidate])
+    monkeypatch.setattr(evolution, "_testing_candidates", lambda: [candidate])
     monkeypatch.setattr(evolution, "_is_pipeline_candidate_strategy", lambda s: True)
     monkeypatch.setattr(
         evolution, "_resolve_pipeline_execution_plan",
@@ -325,7 +329,7 @@ def test_evolution_fast_path_blocked_by_terminally_failed_workflow(forven_db, mo
         "symbol": "ETH/USDT",
         "timeframe": "1h",
     }
-    monkeypatch.setattr(evolution, "get_strategies", lambda: [candidate])
+    monkeypatch.setattr(evolution, "_testing_candidates", lambda: [candidate])
     monkeypatch.setattr(evolution, "_is_pipeline_candidate_strategy", lambda s: True)
     monkeypatch.setattr(
         evolution, "_resolve_pipeline_execution_plan",

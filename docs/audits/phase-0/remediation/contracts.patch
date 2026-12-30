@@ -1,0 +1,103 @@
+--- a/tests/test_independent_admission.py
++++ b/tests/test_independent_admission.py
+@@ -231,7 +231,12 @@
+         conn.execute(
+             "UPDATE trades SET signal_data=json_set(signal_data,'$.kernel_requested_size_fraction',?)", (fraction,)
+         )
+-    probation.start("S1", actor="api", confirm="PROBATION")
++    reviewed = probation.entry_check("S1")
++    assert reviewed["eligible"]
++    probation.start(
++        "S1", actor="api", confirm="PROBATION", terms=reviewed["trial_offer"]["terms"],
++        evidence_version=reviewed["version"],
++    )
+     assert probation.entry_permission("S1")[1] == tier / 100
+     with db.get_db() as conn:
+         row = pipeline_activity.active_rows(conn)[0]
+--- a/tests/test_independent_offer.py
++++ b/tests/test_independent_offer.py
+@@ -57,19 +57,21 @@
+     assert initial["eligible"], initial["failing"]
+     quote = routes.read_strategy_trial_fit("S1")
+     assert quote["recommended_tier_pct"] == 25
+-    return quote
++    return {**quote, "evidence_version": initial["version"]}
+ 
+ 
+-def _submit() -> dict:
++def _submit(offer: dict) -> dict:
+     """This is the body sent by the typed client after the operator confirms."""
+     return routes.start_strategy_probation(
+-        "S1", routes.ProbationStartBody(confirm="PROBATION")
++        "S1", routes.ProbationStartBody(
++            confirm="PROBATION", terms=offer["terms"], evidence_version=offer["evidence_version"],
++        )
+     )
+ 
+ 
+-def _assert_held() -> None:
++def _assert_held(offer: dict) -> None:
+     try:
+-        _submit()
++        _submit(offer)
+     except HTTPException as exc:
+         assert exc.status_code in (400, 409, 422)
+     with db.get_db() as conn:
+@@ -82,7 +84,7 @@
+ 
+ 
+ def test_unchanged_offer_control(offer: dict) -> None:
+-    result = _submit()
++    result = _submit(offer)
+     assert result["stage"] == "live_graduated"
+     assert result["first_live_trial"]["offer"]["terms"] == offer["terms"]
+ 
+@@ -98,7 +100,7 @@
+         return transition(*args, **kwargs)
+ 
+     monkeypatch.setattr(brain, "transition_stage", changed_before_commit)
+-    _assert_held()
++    _assert_held(offer)
+ 
+ 
+ @pytest.mark.parametrize(("equity", "new_tier"), [(3000, 25), (1000, 75)])
+@@ -110,7 +112,7 @@
+     assert updated["account_scope"] != offer["account_scope"]
+     assert updated["terms"] != offer["terms"]
+     assert updated["recommended_tier_pct"] == new_tier
+-    _assert_held()
++    _assert_held(offer)
+ 
+ 
+ def test_current_settings_cannot_replace_reviewed_terms(
+@@ -129,4 +131,4 @@
+     assert revised["account_scope"] == offer["account_scope"]
+     assert revised["recommended_tier_pct"] == 75
+     assert revised["terms"] != offer["terms"]
+-    _assert_held()
++    _assert_held(offer)
+--- a/tests/test_independent_recovery.py
++++ b/tests/test_independent_recovery.py
+@@ -25,7 +25,7 @@
+         monkeypatch.setattr("socket." + name, deny)
+ 
+ 
+-@pytest.mark.parametrize("transient_reads", [0, 2, 3])
++@pytest.mark.parametrize("transient_reads", [0, 2, 3, 5, 6])
+ def test_archive_status_after_damaged_snapshot(
+     archive_drive: Path, monkeypatch: pytest.MonkeyPatch, transient_reads: int,
+ ) -> None:
+@@ -63,11 +63,11 @@
+         return lookup(path)
+ 
+     monkeypatch.setattr(Path, "lstat", stale_metadata)
+-    if transient_reads == 3:
++    if transient_reads == 6:
+         with pytest.raises(HTTPException) as rejected:
+             storage.handle("status")
+         assert rejected.value.status_code == 400 and "unreadable" in rejected.value.detail
+-        assert calls == 3
++        assert calls == 6
+     report = storage.handle("status")["job"]
+     assert calls == transient_reads + 1
+     assert report["id"] == transfer["id"] and report["state"] == "error"

@@ -5,6 +5,7 @@
 	import type { DeskRow } from '$lib/utils/tradingDesk/rows';
 
 	export let mode: DeskMode;
+	export let readOnly = false;
 	export let row: DeskRow;
 
 	$: exp = row.expectation;
@@ -15,6 +16,11 @@
 	$: pin = exp?.odds !== null && exp?.odds !== undefined ? Math.max(0, Math.min(100, exp.odds * 100)) : null;
 	$: noun = mode === 'live' ? 'Live' : 'Paper';
 
+	function percentage(value: unknown, digits: number, signed = true): string {
+		const fraction = num(value);
+		return fmtPct(fraction === null ? null : fraction * 100, digits, signed);
+	}
+
 	const PILL: Record<string, string> = {
 		ok: 'border-[#3cc48f]/40 bg-[#3cc48f]/10 text-[#3cc48f]',
 		caution: 'border-[#e7b24a]/40 bg-[#e7b24a]/10 text-[#e7b24a]',
@@ -23,10 +29,15 @@
 	};
 </script>
 
-{#if !exp || !bt}
+{#if stats.coverage}
+	<div class="grid gap-1 py-6 text-center text-[12.5px] text-sc-ink3">
+		<b class="font-medium text-amber-300">Comparison unavailable</b>
+		{stats.coverage}. Comparing against the backtest requires a complete close history.
+	</div>
+{:else if !exp || !bt}
 	<div class="grid gap-1 py-6 text-center text-[12.5px] text-sc-ink3">
 		<b class="font-medium text-sc-ink2">No backtest to compare against</b>
-		This strategy has no stored out-of-sample result.
+		This strategy has no complete out-of-sample comparison.
 	</div>
 {:else}
 	<div class="grid gap-3" data-testid="desk-expectation">
@@ -50,16 +61,16 @@
 			<tbody class="font-plex-mono tabular-nums">
 				<tr class="border-b border-sc-line"><td class="py-1.5 font-sans text-sc-ink2">Trades</td><td class="text-right">{bt.total_trades} in {num(bt.backtest_months)?.toFixed(1)} mo</td><td class="text-right">{stats.n} in {exp.months !== null ? exp.months.toFixed(1) : '—'} mo</td></tr>
 				<tr class="border-b border-sc-line"><td class="py-1.5 font-sans text-sc-ink2">Per month</td><td class="text-right">{exp.rate.toFixed(1)}</td><td class="text-right">{liveRate !== null ? liveRate.toFixed(1) : '—'}</td></tr>
-				<tr class="border-b border-sc-line"><td class="py-1.5 font-sans text-sc-ink2">Win rate</td><td class="text-right">{fmtPct((num(bt.win_rate) ?? 0) * 100, 1, false)}</td><td class="text-right">{stats.n ? fmtPct((stats.wins / stats.n) * 100, 1, false) : '—'}</td></tr>
+				<tr class="border-b border-sc-line"><td class="py-1.5 font-sans text-sc-ink2">Win rate, all closes</td><td class="text-right">{percentage(bt.win_rate, 1, false)}</td><td class="text-right">{percentage(row.perf.winRate, 1, false)}</td></tr>
 				<tr class="border-b border-sc-line"><td class="py-1.5 font-sans text-sc-ink2">Profit factor</td><td class="text-right">{num(bt.profit_factor)?.toFixed(2) ?? '—'}</td><td class="text-right">{stats.profitFactor !== null ? stats.profitFactor.toFixed(2) : '—'}</td></tr>
-				<tr class="border-b border-sc-line"><td class="py-1.5 font-sans text-sc-ink2">Avg trade, % of capital</td><td class="text-right">{fmtPct((num(bt.avg_trade_pct) ?? 0) * 100, 2)}</td><td class="text-right">{fmtPct(stats.avgPctOfCapital, 2)}</td></tr>
+				<tr class="border-b border-sc-line"><td class="py-1.5 font-sans text-sc-ink2">Avg trade, % of capital</td><td class="text-right">{percentage(bt.avg_trade_pct, 2)}</td><td class="text-right">{fmtPct(stats.avgPctOfCapital, 2)}</td></tr>
 				<tr class="border-b border-sc-line"><td class="py-1.5 font-sans text-sc-ink2">Avg hold</td><td class="text-right">{num(bt.avg_bars_held) ?? '—'} bars</td><td class="text-right">{holdBars !== null ? `${holdBars.toFixed(1)} bars` : '—'}</td></tr>
-				<tr class="border-b border-sc-line"><td class="py-1.5 font-sans text-sc-ink2">Max drawdown</td><td class="text-right">{fmtPct((num(bt.max_drawdown_pct) ?? 0) * 100, 1, false)}</td><td class="text-right">{fmtPct(row.perf.maxDrawdownPct, 1, false)}</td></tr>
-				<tr><td class="py-1.5 font-sans text-sc-ink2">Return</td><td class="text-right">{fmtPct((num(bt.total_return_pct) ?? 0) * 100, 1)}</td><td class="text-right" title={`${fmtUsd(row.perf.total, { signed: true })} since inception, open P&L included`}>{fmtPct(row.perf.returnPct, 1)}</td></tr>
+				<tr class="border-b border-sc-line"><td class="py-1.5 font-sans text-sc-ink2">Max drawdown</td><td class="text-right">{percentage(bt.max_drawdown_pct, 1, false)}</td><td class="text-right">{fmtPct(row.perf.maxDrawdownPct, 1, false)}</td></tr>
+				<tr><td class="py-1.5 font-sans text-sc-ink2">Return</td><td class="text-right">{percentage(bt.total_return_pct, 1)}</td><td class="text-right" title={`${fmtUsd(row.perf.total, { signed: true })} since inception, open P&L included`}>{fmtPct(row.perf.returnPct, 1)}</td></tr>
 			</tbody>
 		</table>
 		<p class="text-[12px] text-sc-ink3">
-			{mode === 'live' ? 'Live capital per trade is the strategy’s slice of the account' : 'Paper trades size off the strategy’s own book'}, so "% of capital" compares like with like. Win rate is the steadiest comparison at small samples; profit factor swings on a single trade.{stats.failed ? ` ${stats.failed} failed entr${stats.failed === 1 ? 'y is' : 'ies are'} left out.` : ''}
+			{#if readOnly}Historical returns use the capital recorded for those trades. No new allocation is implied.{:else}{mode === 'live' ? 'Live capital per trade is the strategy’s slice of the account' : 'Paper trades size off the strategy’s own book'}, so "% of capital" compares like with like.{/if} Win rate is the steadiest comparison at small samples; profit factor swings on a single trade.{stats.failed ? ` ${stats.failed} failed entr${stats.failed === 1 ? 'y is' : 'ies are'} left out.` : ''}
 			{#if stats.avgHoldHours !== null}{` Average hold ${dur(stats.avgHoldHours * 3_600_000)}.`}{/if}
 			{' The backtest return covers its whole window; the forward return covers the time since inception.'}
 		</p>

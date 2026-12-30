@@ -6,12 +6,23 @@ import logging
 import math
 import os
 import re
+import sqlite3
 import time
+from collections.abc import Callable
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
+from typing import TYPE_CHECKING
 
+from forven.agent_claims import (
+    AgentPaused, CallbackExpired, ClaimLost, brain_claim, callback_target, completed_callback_task,
+    current_claim, finish_brain_task, release_paused_claim, require_claim,
+)
 from forven.config import FORVEN_HOME, supervised_paper
+from forven.db import agent_enabled
 from forven.service_lock import ServiceLock
+
+if TYPE_CHECKING:
+    from forven.bot import ForvenBot
 
 log = logging.getLogger("forven.runtime_worker")
 
@@ -20,6 +31,8 @@ _runtime_worker_lock_fd: ServiceLock | None = None
 _agent_claim_cursor = 0
 _agent_claim_lock: asyncio.Lock | None = None
 _active_agent_tasks: set[asyncio.Task] = set()
+_mission_handlers: tuple[Callable[[], bool], Callable[[], bool]] | None = None
+_mission_turn = True
 BOT_TASK_WORKER_HEARTBEAT_KEY = "bot:task_worker:last_seen"
 API_TASK_WORKER_HEARTBEAT_KEY = "api:task_worker:last_seen"
 _BOT_REQUIRED_TASK_LOOPS = ("agent", "brain")
@@ -100,75 +113,79 @@ def _agent_callback_title_from_message(message: str) -> str:
     return str(match.group("title")).strip() if match else ""
 
 
-def _completed_agent_tasks_for_brain_callback(payload: dict) -> list[dict]:
-    """Return the exact completed agent task for an automatic callback when possible."""
-    from forven.db import get_db
+def _bind_legacy_callback(task: dict, payload: dict) -> None:
+    """Pin a unique legacy target before dispatch so a retry cannot change it."""
+    from forven.db import get_db_immediate
 
-    task_id_raw = payload.get("agent_task_id") or payload.get("task_id")
-    try:
-        task_id = int(task_id_raw)
-    except (TypeError, ValueError):
-        task_id = 0
-
+    target = callback_target(payload)
+    if target is not None and (target[1] or not target[0]):
+        return
+    source = str(payload.get("source") or "").strip()
+    message = str(payload.get("message") or "")
     agent_id = str(payload.get("agent_id") or "").strip()
     title = str(payload.get("task_title") or "").strip()
-    if not title:
-        title = _agent_callback_title_from_message(str(payload.get("message") or ""))
+    display = ""
+    if source == "user_action" and target is None:
+        # Older manual completions recorded only the task reference in this
+        # generated sentence. Ordinary user actions are not task callbacks.
+        if not message.startswith("The user (operator) just completed task '"):
+            return
+        match = re.match(
+            r"^The user \(operator\) just completed task '(.+?)' \((T?[0-9]+)\) manually\. ",
+            message, re.DOTALL,
+        )
+        if match:
+            title, display = match.groups()
+        else:
+            target = (0, "")
+    elif source == "agent_callback":
+        title = title or _agent_callback_title_from_message(message)
+        author = re.match(r"^Agent ([A-Za-z0-9_-]+) just completed task ", message)
+        if not agent_id and author:
+            agent_id = author.group(1)
+        if target is None and not (agent_id or title):
+            return
 
-    with get_db() as conn:
-        if task_id:
-            row = conn.execute(
-                "SELECT * FROM agent_tasks WHERE id = ? AND status = 'done'",
-                (task_id,),
-            ).fetchone()
+    with get_db_immediate() as conn:
+        if target is not None:
+            row = completed_callback_task(conn, (target[0], agent_id))
+        else:
+            rows = conn.execute(
+                "SELECT t.id,t.agent_id FROM agent_tasks t JOIN agents a ON a.id=t.agent_id "
+                "WHERE t.status='done' AND t.dismissed_at IS NULL "
+                "AND (?='' OR t.agent_id=?) AND (?='' OR t.title=?) "
+                "AND (?='' OR ((t.display_id=? OR CAST(t.id AS TEXT)=?) AND CASE WHEN json_valid(t.output_data) "
+                "THEN json_extract(t.output_data,'$.completed_by')='user' END)) LIMIT 2",
+                (agent_id, agent_id, title, title, display, display, display),
+            ).fetchall()
+            row = rows[0] if len(rows) == 1 else None
             if row:
-                return [dict(row)]
-
-        if agent_id and title:
-            rows = conn.execute(
-                """
-                SELECT * FROM agent_tasks
-                WHERE status = 'done' AND agent_id = ? AND title = ?
-                ORDER BY completed_at DESC LIMIT 1
-                """,
-                (agent_id, title),
-            ).fetchall()
-            if rows:
-                return [dict(row) for row in rows]
-
-        if title:
-            rows = conn.execute(
-                """
-                SELECT * FROM agent_tasks
-                WHERE status = 'done' AND title = ?
-                ORDER BY completed_at DESC LIMIT 1
-                """,
-                (title,),
-            ).fetchall()
-            if rows:
-                return [dict(row) for row in rows]
-
-        rows = conn.execute(
-            """
-            SELECT * FROM agent_tasks
-            WHERE status = 'done'
-            ORDER BY completed_at DESC LIMIT 3
-            """
-        ).fetchall()
-        return [dict(row) for row in rows]
+                row = completed_callback_task(conn, (row["id"], row["agent_id"]))
+        if row:
+            bound = {**payload, "agent_id": row["agent_id"], "agent_task_id": row["id"]}
+            encoded = json.dumps(bound)
+            changed = conn.execute(
+                "UPDATE tasks SET payload=? WHERE id=? AND type='brain_invoke' AND status='running' "
+                "AND claimed_at=? AND dismissed_at IS NULL AND payload=?",
+                (encoded, task["id"], task.get("claimed_at"), task.get("payload")),
+            ).rowcount
+        if not row or not changed:
+            # Preserve the original evidence in storage, but fail closed for this claim.
+            bound = {**payload, "agent_task_id": 0}
+            encoded = json.dumps(bound)
+        payload.update(bound)
+        task["payload"] = encoded
 
 
-def _mark_agent_callback_reviewed(payload: dict) -> list[int]:
-    from forven.brain import mark_agent_tasks_reviewed
+def _completed_agent_tasks_for_brain_callback(payload: dict) -> list[dict]:
+    from forven.db import get_db
 
-    review_ids = [
-        int(row["id"])
-        for row in _completed_agent_tasks_for_brain_callback(payload)
-        if row.get("id") is not None
-    ]
-    if review_ids:
-        mark_agent_tasks_reviewed(review_ids)
-    return review_ids
+    target = callback_target(payload)
+    if target is None:
+        return []
+    with get_db() as conn:
+        row = completed_callback_task(conn, target, include_output=True)
+        return [dict(row)] if row else []
 
 
 def _resolve_agent_task_timeout_seconds(task: dict) -> int:
@@ -260,6 +277,7 @@ def _recover_durable_completed_creation_tasks() -> int:
             FROM agent_tasks
             WHERE status = 'running'
               AND type IN ('generate_strategies', 'develop_candidate')
+              AND NOT EXISTS (SELECT 1 FROM research_attempts WHERE task_id=agent_tasks.id)
               AND started_at IS NOT NULL
             ORDER BY started_at ASC
             LIMIT 20
@@ -310,9 +328,9 @@ def _recover_durable_completed_creation_tasks() -> int:
                     output_data = ?,
                     completed_at = ?,
                     error = NULL
-                WHERE id = ? AND status = 'running'
+                WHERE id = ? AND status = 'running' AND started_at IS ?
                 """,
-                (json.dumps(output, default=str), now, task_id),
+                (json.dumps(output, default=str), now, task_id, row["started_at"]),
             )
             if int(cursor.rowcount or 0) <= 0:
                 continue
@@ -452,7 +470,11 @@ def _bot_runtime_active() -> bool:
         return False
 
     heartbeat = get_bot_task_worker_status()
-    if heartbeat.get("fresh"):
+    pid = status.get("active_pid")
+    same_process = bool(pid and heartbeat.get("pid") == pid)
+    if same_process and heartbeat.get("role") == "gateway":
+        return False
+    if heartbeat.get("fresh") and (same_process or not pid or not heartbeat.get("pid")):
         return True
 
     now = time.monotonic()
@@ -490,6 +512,11 @@ def get_bot_task_worker_status(*, stale_seconds: int | None = None) -> dict[str,
         return status
 
     if not isinstance(payload, dict):
+        return status
+
+    if payload.get("role") == "gateway":
+        # An announcement is not proof of a running queue worker.
+        status.update(role="gateway", pid=payload.get("pid"))
         return status
 
     loops_payload = payload.get("loops")
@@ -720,9 +747,8 @@ def _brain_response_text(response: object) -> str:
 def _record_brain_spend(provider: str, model: str | None, response: object) -> None:
     """Persist Brain-cycle token usage into the daily spend rollup.
 
-    Worker agent tasks account every call in agent_tasks/agent_spend_daily, but
-    the Brain loop discarded its usage tuple — its (large, memory-heavy) context
-    cost was invisible everywhere. Best-effort, never the critical path.
+    The current runner settles every provider call directly. Count the cycle
+    here without charging that usage again. Keep older runner compatibility.
     """
     usage = response[1] if isinstance(response, tuple) and len(response) > 1 else None
     if not isinstance(usage, dict):
@@ -731,11 +757,12 @@ def _record_brain_spend(provider: str, model: str | None, response: object) -> N
         from forven.cost_pricing import estimate_cost_usd
         from forven.db import record_agent_spend
 
+        metered = usage.get("_metered") is True
         record_agent_spend(
             "brain",
-            cost_usd=estimate_cost_usd(provider, model, usage),
-            input_tokens=usage.get("input_tokens", 0),
-            output_tokens=usage.get("output_tokens", 0),
+            cost_usd=0 if metered else estimate_cost_usd(provider, model, usage),
+            input_tokens=0 if metered else usage.get("input_tokens", 0),
+            output_tokens=0 if metered else usage.get("output_tokens", 0),
         )
     except Exception:
         log.debug("brain spend accounting skipped", exc_info=True)
@@ -783,15 +810,60 @@ async def _run_agent_task(agent: dict, task: dict) -> dict:
     return await run_agent_task(agent, task)
 
 
-async def _run_brain_task(task: dict) -> None:
-    from forven.agents.runner import (
-        AGENT_TOOLS,
-        BACKTESTING_TOOLS,
-        BRAIN_TOOLS,
-        _call_with_tools,
-        reset_tool_context,
-        set_tool_context,
-    )
+async def _run_brain_task(task: dict) -> str | None:
+    from forven.agents.execution_state import IncompleteTask, current_execution, load_execution
+    from forven.db import get_db, get_db_immediate, tool_outcome_unknown, unresolved_agent_call
+
+    claim = brain_claim(task, _task_payload_dict(task))
+    token = current_claim.set(claim)
+    try:
+        with get_db() as conn:
+            require_claim(conn, -int(task["id"]), dispatch=True)
+            if not agent_enabled(conn, "brain"):
+                return None
+            if claim and tool_outcome_unknown(conn, claim.task_id):
+                raise IncompleteTask("Interrupted Brain tool. Reconcile the outcome before retrying.")
+        execution = load_execution(claim.task_id, "brain") if claim else None
+        state_token = current_execution.set(execution)
+        try:
+            return await _run_claimed_brain_task(task)
+        finally:
+            current_execution.reset(state_token)
+    except AgentPaused as exc:
+        if claim:
+            release_paused_claim(claim, exc)
+    except CallbackExpired as exc:
+        # A deleted or already-reviewed task cannot authorize a fresh turn.
+        # Keep an interrupted action held even when the callback is now stale.
+        with get_db_immediate() as conn:
+            task_id = -int(task["id"])
+            pending = tool_outcome_unknown(conn, task_id) or unresolved_agent_call(conn, task_id)
+            status = "blocked" if pending else "cancelled"
+            error = str(exc) + (" Review interrupted work before resuming." if pending else "")
+            held = finish_brain_task(conn, task, status=status, error=error)
+        if held:
+            from forven.brain_decisions import OUTCOME_FAILED
+
+            _close_brain_decision_after_failure(task, OUTCOME_FAILED, error)
+    except IncompleteTask as exc:
+        with get_db() as conn:
+            held = finish_brain_task(conn, task, status="blocked", error=str(exc)[:500])
+        if held:
+            from forven.brain_decisions import OUTCOME_FAILED
+
+            _close_brain_decision_after_failure(task, OUTCOME_FAILED, str(exc))
+    except ClaimLost:
+        log.info("Discarded a stale Brain result for task %s", task["id"])
+    finally:
+        current_claim.reset(token)
+    return None
+
+
+async def _run_claimed_brain_task(task: dict) -> str | None:
+    from forven.agent_context import IncompleteTask, experiment_review_active
+    from forven.roster import is_experiment_review
+    from forven.agents.runner import _call_with_tools, reset_tool_context, set_tool_context
+    from forven.agents.tool_definitions import brain_chat_tools, brain_cycle_tools
     from forven.brain import (
         _clear_post_mortems,
         _get_completed_agent_tasks,
@@ -800,9 +872,14 @@ async def _run_brain_task(task: dict) -> None:
         resolve_brain_provider_model,
     )
     from forven.context import build_brain_context, build_chat_context
-    from forven.db import get_db
+    from forven.db import get_db, get_db_immediate, kv_write_scope
 
     payload = _task_payload_dict(task)
+    # Check even imported callbacks before bootstrap/chat can replace their
+    # context or pull any workspace material into a general Brain turn.
+    if (experiment_review_active(payload.get("agent_id"), payload.get("tools_context"))
+            or is_experiment_review(None, payload.get("task_type"))):
+        raise IncompleteTask("Experiment reviews can only run through Missions.")
 
     provider, model = resolve_brain_provider_model(
         payload.get("provider"),
@@ -817,24 +894,19 @@ async def _run_brain_task(task: dict) -> None:
     if source == "bootstrap":
         from forven.brain import assign_research_cycle
 
+        # This branch mutates the queue without a provider/tool round.
+        from forven.agents.execution_state import current_execution
+
+        execution = current_execution.get()
+        if execution:
+            execution.save(inflight=True, intent={"name": "assign_research_cycle"})
         assign_research_cycle()
-        with get_db() as conn:
-            conn.execute(
-                "UPDATE tasks SET status='done', completed_at=?, result=? WHERE id=?",
-                (
-                    datetime.now(timezone.utc).isoformat(),
-                    json.dumps(
-                        {
-                            "response": (
-                                "Bootstrap dispatched the strategy-developer research swarm "
-                                "to create first-class hypotheses and initial strategy candidates."
-                            )
-                        }
-                    ),
-                    task["id"],
-                ),
-            )
-        return
+        response_text = (
+            "Bootstrap dispatched the strategy-developer research swarm "
+            "to create first-class hypotheses and initial strategy candidates."
+        )
+        with get_db_immediate() as conn:
+            return response_text if finish_brain_task(conn, task, result={"response": response_text}) else None
 
     if is_chat:
         context = build_chat_context()
@@ -860,13 +932,7 @@ async def _run_brain_task(task: dict) -> None:
                 messages.append({"role": role, "content": content})
         messages.append({"role": "user", "content": message})
 
-        from forven.agents.tool_definitions import CHAT_ACT_TOOL_NAMES
-
-        chat_tools = [
-            tool
-            for tool in AGENT_TOOLS + BRAIN_TOOLS + BACKTESTING_TOOLS
-            if tool["name"] in CHAT_ACT_TOOL_NAMES
-        ]
+        chat_tools = brain_chat_tools(actions=True)
         if chat_tools:
             context += (
                 "\n\n---\n\n# TOOLS\n"
@@ -877,28 +943,26 @@ async def _run_brain_task(task: dict) -> None:
         # Chat is operator-interactive — no context default-deny applies.
         tool_tokens = set_tool_context("brain", f"B{int(task['id']):04d}", tools_context="interactive")
         try:
-            response = await _call_with_tools(provider, model, messages, context, tools=chat_tools or None)
+            response = await _call_with_tools(provider, model, messages, context, tools=chat_tools)
         finally:
             reset_tool_context(tool_tokens)
 
         _record_brain_spend(provider, model, response)
         response_text = _brain_response_text(response)
-        with get_db() as conn:
-            conn.execute(
-                "UPDATE tasks SET status='done', completed_at=?, result=? WHERE id=?",
-                (datetime.now(timezone.utc).isoformat(), json.dumps({"response": response_text}), task["id"]),
-            )
-        return
+        with get_db_immediate() as conn:
+            return response_text if finish_brain_task(conn, task, result={"response": response_text}) else None
 
     ui_context = str(payload.get("context") or "").strip()
     if ui_context:
         message = f"[UI Context: {ui_context}]\n\n{message}"
 
     context = build_brain_context("worker" if is_agent_callback else "main")
-    context += (
-        "\n\n---\n\n# TOOLS\n"
-        "You have full operational tools. Use them, assign follow-up work, and update the system state when needed."
-    )
+    brain_tools_context, brain_tools = brain_cycle_tools(payload.get("tools_context"))
+    if brain_tools:
+        context += (
+            "\n\n---\n\n# TOOLS\n"
+            "Use the tools available in this cycle to review current work and follow up as needed."
+        )
     if is_agent_callback:
         context += (
             "\n\n---\n\n# AUTOMATIC AGENT CALLBACK\n"
@@ -906,11 +970,14 @@ async def _run_brain_task(task: dict) -> None:
             "Do not repeat expensive validation that is already present unless the task output clearly requires it."
         )
 
+    target = callback_target(payload)
     completed_tasks = (
         _completed_agent_tasks_for_brain_callback(payload)
-        if is_agent_callback
+        if is_agent_callback or target is not None
         else _get_completed_agent_tasks()
     )
+    if target is not None and not completed_tasks:
+        raise CallbackExpired("The original completed task or its owner is no longer available for review.")
     review_ids: list[int] = []
     output_snippet_chars = (
         _AGENT_CALLBACK_OUTPUT_SNIPPET_CHARS
@@ -939,23 +1006,6 @@ async def _run_brain_task(task: dict) -> None:
                 f"Direction: {post_mortem.get('direction', '?')} | "
                 f"PnL: {post_mortem.get('pnl_pct', 0):+.2%}\n"
             )
-
-    # Phase 5 / P5-T05: honor the payload's tools_context so the
-    # operator-set per-context default-deny (e.g. scheduled => no research tools)
-    # actually binds. A brain task WITHOUT one is still being
-    # processed by the headless loop — autonomous by definition — so it
-    # defaults to "scheduled" rather than ungated: an unlabeled brain_invoke
-    # previously ran with the full toolset including factory_reset, which is
-    # exactly the payload an injected string in agent output would reach for
-    # (audit B-9/B-10). Operator chat runs through the separate interactive
-    # path above and is unaffected.
-    from forven.agents.tool_registry import VALID_CONTEXTS, filter_tools_for_context
-
-    raw_ctx = str(payload.get("tools_context") or "").strip().lower()
-    brain_tools_context = raw_ctx if raw_ctx in VALID_CONTEXTS else "scheduled"
-    brain_tools = filter_tools_for_context(
-        AGENT_TOOLS + BRAIN_TOOLS + BACKTESTING_TOOLS, "brain", brain_tools_context
-    )
 
     # P1-T06 (wired to the LIVE path): record a brain_decisions row for every
     # autonomous cycle. brain.invoke was the only writer before, but production
@@ -1011,6 +1061,9 @@ async def _run_brain_task(task: dict) -> None:
 
     _record_brain_spend(provider, model, response)
 
+    with get_db() as conn:
+        require_claim(conn, -int(task["id"]))
+
     if decision_id:
         try:
             update_action_taken(decision_id, {
@@ -1023,11 +1076,6 @@ async def _run_brain_task(task: dict) -> None:
         except Exception:
             log.debug("brain_decisions: update_action_taken failed for task %s", task.get("id"), exc_info=True)
 
-    if review_ids:
-        mark_agent_tasks_reviewed(review_ids)
-    if post_mortems:
-        _clear_post_mortems()
-
     from forven.redact import redact_dict
 
     # Scrub any secret-shaped content from the persisted Brain request before it lands
@@ -1037,50 +1085,49 @@ async def _run_brain_task(task: dict) -> None:
         "system": (context or "")[:12000],
         "messages": [{"role": "user", "content": message}],
     })
-    with get_db() as conn:
-        conn.execute(
-            "UPDATE tasks SET status='done', completed_at=?, result=? WHERE id=?",
-            (
-                datetime.now(timezone.utc).isoformat(),
-                json.dumps({
-                    "response": _brain_response_text(response),
-                    "request": _brain_request,
-                    "ai_trace": brain_trace,
-                }),
-                task["id"],
-            ),
-        )
+    with kv_write_scope() as conn:
+        if not finish_brain_task(conn, task, result={
+            "response": _brain_response_text(response),
+            "request": _brain_request,
+            "ai_trace": brain_trace,
+        }):
+            return None
+        if review_ids:
+            mark_agent_tasks_reviewed(review_ids, conn)
+        if post_mortems and _get_pending_post_mortems() == post_mortems:
+            _clear_post_mortems()
+    return _brain_response_text(response)
 
-    # Deliver the response to Discord when the payload names a channel
-    # (scheduled brain jobs). The bot task-worker path
-    # posts payload.channel itself, but THIS is the API fallback worker —
-    # without this, scheduled responses silently stop at tasks.result whenever
-    # the gateway isn't consuming the queue. send_sync is Discord REST, so it
-    # works from this process; run it in a thread to keep the loop unblocked.
+
+async def _deliver_brain_reply(
+    task: dict, payload: dict, response: str, gateway: ForvenBot | None,
+) -> None:
+    """Deliver only after the active worker committed this task's result."""
+    from forven.bot import _render_operational_discord_reply, _sanitize_response, send_sync
+    from forven.notifications import discord_delivery_allowed
+
     delivery_channel = str(payload.get("channel") or "").strip()
-    if delivery_channel:
-        def _post_to_discord() -> bool:
-            from forven.bot import (
-                _render_operational_discord_reply,
-                _sanitize_response,
-                send_sync,
-            )
+    source = str(payload.get("source") or "").strip()
+    if not delivery_channel or (gateway is None and source in {"bootstrap", "ui_chat"}):
+        return
 
+    try:
+        outbound = _sanitize_response(response)
+        if source != "ui_chat":
             outbound = _render_operational_discord_reply(
-                _sanitize_response(_brain_response_text(response)),
-                source=source,
-                task_message=message,
+                outbound, source=source, task_message=str(payload.get("message") or "Run your cycle."),
             )
-            return bool(send_sync(delivery_channel, outbound))
+        if gateway is not None:
+            await gateway._send_worker_response(delivery_channel, outbound, "brain_response")
+            return
 
-        try:
-            if not await asyncio.to_thread(_post_to_discord):
+        def _post_to_discord() -> None:
+            if discord_delivery_allowed("brain_response", delivery_channel) and not send_sync(delivery_channel, outbound):
                 raise RuntimeError("send returned false (channel circuit open or missing access)")
-        except Exception as exc:
-            log.warning(
-                "Brain task %s: Discord delivery to %r failed: %s",
-                task.get("id"), delivery_channel, exc,
-            )
+
+        await asyncio.to_thread(_post_to_discord)
+    except Exception as exc:
+        log.warning("Brain task %s: Discord delivery to %r failed: %s", task.get("id"), delivery_channel, exc)
 
 
 def acquire_runtime_worker_lock(lock_name: str = "api_runtime_worker.lock") -> bool:
@@ -1108,14 +1155,52 @@ def release_runtime_worker_lock() -> None:
         lock.release()
 
 
+def on_research_missions(has_work: Callable[[], bool], process_one: Callable[[], bool]) -> None:
+    """Install the bounded comparison handler when the runtime owner starts."""
+    global _mission_handlers
+    _mission_handlers = (has_work, process_one)
+
+
+async def ready_research_step() -> Callable[[], bool] | None:
+    """Look for work off the event loop. Only the worker may take a lease."""
+    from forven.async_utils import contain_process_exit
+
+    if _mission_handlers is None:
+        return None
+    has_work, process_one = _mission_handlers
+    try:
+        if await contain_process_exit(asyncio.to_thread(has_work)):
+            return process_one
+    except Exception:
+        log.exception("Could not inspect directed comparisons")
+    return None
+
+
+async def run_research_step(process_one: Callable[[], bool]) -> bool:
+    """Use the existing agent pool. Recovery remains with the mission owner."""
+    from forven.async_utils import contain_process_exit
+
+    try:
+        return await contain_process_exit(asyncio.to_thread(process_one))
+    except Exception:
+        log.exception("Directed comparison stopped before its next checkpoint")
+        return False
+
+
 async def process_agent_tasks_once(concurrency: int = 5) -> int:
     """Claim and execute one round of pending agent tasks."""
     from forven.db import claim_pending_agent_tasks, get_db
 
-    global _agent_claim_cursor, _agent_claim_lock
+    global _agent_claim_cursor, _agent_claim_lock, _mission_turn
 
-    if not _headless_task_processing_allowed():
-        return 0
+    legacy = _headless_task_processing_allowed()
+    # Manual mode still permits explicit operator comparisons. A gateway
+    # heartbeat reserves both queues, including in Manual.
+    if not legacy:
+        from forven.system_pause import is_autonomy_paused
+
+        if _mission_handlers is None or not is_autonomy_paused() or _bot_runtime_active():
+            return 0
 
     if _agent_claim_lock is None:
         _agent_claim_lock = asyncio.Lock()
@@ -1137,11 +1222,11 @@ async def process_agent_tasks_once(concurrency: int = 5) -> int:
             log.exception("Headless agent task crashed outside guarded runner")
 
     async with _agent_claim_lock:
-        recovered = await asyncio.to_thread(_recover_durable_completed_creation_tasks)
+        recovered = await asyncio.to_thread(_recover_durable_completed_creation_tasks) if legacy else 0
         if recovered:
             log.warning("Recovered %d durable completed strategy-creation task(s)", recovered)
 
-        preempted_result = await asyncio.to_thread(_preempt_research_for_waiting_creation_tasks)
+        preempted_result = await asyncio.to_thread(_preempt_research_for_waiting_creation_tasks) if legacy else 0
         if isinstance(preempted_result, int):
             preempted_task_ids: set[int] = set()
             preempted_count = int(preempted_result)
@@ -1197,12 +1282,19 @@ async def process_agent_tasks_once(concurrency: int = 5) -> int:
             if not task.done()
         }
         active_agent_ids.discard("")
+        research = None if "simulation-agent" in active_agent_ids else await ready_research_step()
+        # Alternate first refusal when both queues want one worker. If the
+        # preferred queue has no eligible work the other uses the spare slot.
+        reserve = research is not None and _mission_turn
+        if reserve:
+            active_agent_ids.add("simulation-agent")
+            available_slots -= 1
 
         # Sync DB calls are routed through a worker thread so the event loop keeps
         # servicing other coroutines (heartbeats, scheduler ticks, UI requests)
         # even when the DB is briefly contended. Previously these ran inline and
         # any WAL stall would freeze the entire async runtime.
-        agents = await asyncio.to_thread(_load_enabled_agents)
+        agents = await asyncio.to_thread(_load_enabled_agents) if legacy and available_slots else []
 
         claimed: list[tuple[dict, dict]] = []
         if agents:
@@ -1220,7 +1312,7 @@ async def process_agent_tasks_once(concurrency: int = 5) -> int:
         else:
             ordered_agents = []
 
-        claim_budget = max(1, int(available_slots))
+        claim_budget = available_slots
         claimed_agent_ids: set[str] = set()
         exhausted_agent_ids: set[str] = set()
         while len(claimed) < claim_budget:
@@ -1246,19 +1338,27 @@ async def process_agent_tasks_once(concurrency: int = 5) -> int:
         if agents:
             _agent_claim_cursor = (_agent_claim_cursor + max(1, len(claimed))) % len(agents)
 
-        if not claimed:
+        if research is not None and not reserve:
+            if len(claimed) >= claim_budget or "simulation-agent" in claimed_agent_ids:
+                research = None
+                _mission_turn = True
+        if not claimed and research is None:
             return 0
 
         sem = asyncio.Semaphore(max(1, int(concurrency)))
 
-        def _persist_task_failure(task_id: int, agent_id: str, error_text: str, exc_type: str) -> None:
+        def _persist_task_failure(
+            task_id: int, agent_id: str, error_text: str, exc_type: str, started_at: str | None,
+        ) -> None:
             try:
                 with get_db() as conn:
-                    conn.execute(
+                    changed = conn.execute(
                         "UPDATE agent_tasks SET status='failed', error=?, completed_at=? "
-                        "WHERE id=? AND status NOT IN ('done', 'failed')",
-                        (error_text, datetime.now(timezone.utc).isoformat(), task_id),
-                    )
+                        "WHERE id=? AND agent_id=? AND status='running' AND started_at IS ?",
+                        (error_text, datetime.now(timezone.utc).isoformat(), task_id, agent_id, started_at),
+                    ).rowcount
+                    if not changed:
+                        return
                     # H-O1: record the failure in the task audit_log
                     # so the per-task history shows the error cause.
                     try:
@@ -1278,7 +1378,9 @@ async def process_agent_tasks_once(concurrency: int = 5) -> int:
             except Exception:
                 log.exception("Failed to persist failure status for task=%s", task_id)
 
-        def _requeue_agent_task_transient(task_id: int, error_text: str, max_retries: int = 3) -> bool:
+        def _requeue_agent_task_transient(
+            task_id: int, error_text: str, started_at: str | None, max_retries: int = 3,
+        ) -> bool:
             """Requeue a transiently-failed agent task with bounded retries.
 
             Returns True when requeued, False when retries are exhausted (the
@@ -1300,12 +1402,12 @@ async def process_agent_tasks_once(concurrency: int = 5) -> int:
                     cur = conn.execute(
                         "UPDATE agent_tasks SET status='pending', started_at=NULL, "
                         "completed_at=NULL, retry_at=?, retry_count=?, error=? "
-                        "WHERE id=? AND status NOT IN ('done', 'failed')",
+                        "WHERE id=? AND status='running' AND started_at IS ?",
                         (
                             retry_at.isoformat(),
                             retry_count + 1,
                             f"Transient retry {retry_count + 1}/{max_retries}: {error_text}"[:500],
-                            task_id,
+                            task_id, started_at,
                         ),
                     )
                     if cur.rowcount == 0:
@@ -1343,6 +1445,7 @@ async def process_agent_tasks_once(concurrency: int = 5) -> int:
                                 _requeue_agent_task_transient,
                                 int(task.get("id") or 0),
                                 error_text,
+                                task.get("_run_started_at", task.get("started_at")),
                             )
                             if requeued:
                                 log.warning(
@@ -1368,9 +1471,18 @@ async def process_agent_tasks_once(concurrency: int = 5) -> int:
                         str(agent.get("id") or ""),
                         error_text,
                         type(exc).__name__,
+                        task.get("_run_started_at", task.get("started_at")),
                     )
 
         started_tasks: list[asyncio.Task] = []
+        comparison: asyncio.Task[bool] | None = None
+        if research is not None:
+            _mission_turn = False
+            comparison = asyncio.create_task(run_research_step(research), name="headless-research-comparison")
+            setattr(comparison, "_forven_agent_id", "simulation-agent")
+            _active_agent_tasks.add(comparison)
+            comparison.add_done_callback(_forget_agent_task)
+            started_tasks.append(comparison)
         for agent, task in claimed:
             active = asyncio.create_task(
                 _run_one(agent, task),
@@ -1384,26 +1496,30 @@ async def process_agent_tasks_once(concurrency: int = 5) -> int:
 
     if started_tasks:
         await asyncio.wait(started_tasks, timeout=_AGENT_TASK_COMPLETION_GRACE_SECONDS)
-    return len(claimed)
+    # Another owner may have taken the last ready attempt between the read
+    # and the writer. Do not report work that the poll already knows it lost.
+    if comparison and comparison.done() and (comparison.cancelled() or not comparison.result()):
+        return len(claimed)
+    return len(started_tasks)
 
 
-def _seconds_since_last_brain_cycle(conn) -> float | None:
-    """Seconds since the most recent brain_invoke (created/claimed/completed), or
-    None if there has never been one."""
+def _last_brain_cycle(conn: sqlite3.Connection) -> tuple[float | None, str | None]:
+    """Return idle time and outcome from the same row, including legacy UTC timestamps."""
     row = conn.execute(
-        "SELECT MAX(COALESCE(completed_at, claimed_at, created_at)) AS t "
-        "FROM tasks WHERE type='brain_invoke'"
+        "SELECT COALESCE(completed_at, claimed_at, created_at) AS t, status "
+        "FROM tasks WHERE type='brain_invoke' ORDER BY julianday(t) DESC, id DESC LIMIT 1"
     ).fetchone()
     raw = row["t"] if row else None
+    previous = row["status"] if row else None
     if not raw:
-        return None
+        return None, previous
     try:
         ts = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
         if ts.tzinfo is None:
             ts = ts.replace(tzinfo=timezone.utc)
-        return (datetime.now(timezone.utc) - ts).total_seconds()
+        return (datetime.now(timezone.utc) - ts).total_seconds(), previous
     except Exception:
-        return None
+        return None, previous
 
 
 def ensure_brain_keepalive() -> bool:
@@ -1422,19 +1538,21 @@ def ensure_brain_keepalive() -> bool:
     if supervised_paper():
         return False
     try:
-        from forven.db import create_pending_task, get_db
+        from forven.db import create_pending_task, get_db_immediate
         from forven.system_pause import is_autonomy_paused
 
         if is_autonomy_paused():
             return False
-        with get_db() as conn:
+        with get_db_immediate() as conn:
+            if not agent_enabled(conn, "brain"):
+                return False
             pending = conn.execute(
                 "SELECT COUNT(*) AS n FROM tasks "
                 "WHERE type='brain_invoke' AND status NOT IN ('done','cancelled','failed')"
             ).fetchone()["n"]
             if pending:
                 return False  # work already queued/running — not stranded
-            idle = _seconds_since_last_brain_cycle(conn)
+            idle, previous = _last_brain_cycle(conn)
             if idle is not None and idle < _BRAIN_KEEPALIVE_SECONDS:
                 return False
             create_pending_task(
@@ -1450,11 +1568,10 @@ def ensure_brain_keepalive() -> bool:
                 priority=0,
                 source="system",
             )
-        log.warning(
-            "Brain keepalive: re-seeded a brain cycle after %.0fs of silence "
-            "(the callback chain had stalled).",
-            idle if idle is not None else -1.0,
-        )
+        if previous in {"failed", "cancelled"}:
+            log.warning("Brain keepalive restarted work after a %s cycle", previous)
+        else:
+            log.info("Brain keepalive started an idle cycle (prior outcome %s)", previous or "none")
         return True
     except Exception:
         log.debug("Brain keepalive check failed", exc_info=True)
@@ -1473,13 +1590,16 @@ async def _run_with_progress_watchdog(coro):
     )
 
 
-async def process_brain_tasks_once(limit: int | None = None) -> int:
+async def process_brain_tasks_once(limit: int | None = None, *, gateway: ForvenBot | None = None) -> int:
     """Claim and execute one round of pending brain tasks."""
     from forven.ai import _is_rate_limit_exception, is_transient_provider_exception
-    from forven.db import claim_pending_tasks, get_db, requeue_brain_task
+    from forven.db import (
+        claim_pending_tasks, get_db, get_db_immediate, requeue_brain_task, tool_outcome_unknown,
+        unresolved_agent_call,
+    )
 
     # Defer entirely if another runtime (the Discord bot) owns task processing.
-    if _bot_runtime_active():
+    if gateway is None and _bot_runtime_active():
         return 0
     # Do NOT block on manual/paused autonomy here. claim_pending_tasks() already
     # restricts the claim to user-source tasks in manual mode, so operator-
@@ -1507,10 +1627,16 @@ async def process_brain_tasks_once(limit: int | None = None) -> int:
         payload = _task_payload_dict(task)
         cycle_source = str(payload.get("source") or "").strip()
         is_agent_callback = cycle_source == "agent_callback"
+        if gateway is not None:
+            gateway._active_brain_task_ids.add(int(task["id"]))
         try:
             from forven.async_utils import contain_process_exit
 
-            await _run_with_progress_watchdog(contain_process_exit(_run_brain_task(task)))
+            if cycle_source in {"agent_callback", "user_action"}:
+                _bind_legacy_callback(task, payload)
+            response = await _run_with_progress_watchdog(contain_process_exit(_run_brain_task(task)))
+            if response and payload.get("channel"):
+                await _deliver_brain_reply(task, payload, response, gateway)
         except Exception as exc:
             elapsed = _time.monotonic() - start_ts
             from forven.agents.progress import ProgressStalled
@@ -1537,11 +1663,26 @@ async def process_brain_tasks_once(limit: int | None = None) -> int:
             )
             from forven.brain_decisions import OUTCOME_FAILED, OUTCOME_TIMED_OUT
 
+            # A watchdog can cancel a tool coroutine while its worker thread
+            # is still writing. Do not acknowledge, review or requeue it.
+            with get_db_immediate() as conn:
+                task_id = -int(task["id"])
+                ambiguous = tool_outcome_unknown(conn, task_id) or unresolved_agent_call(conn, task_id)
+                if ambiguous:
+                    held = finish_brain_task(
+                        conn, task, status="blocked",
+                        error=f"Reconcile interrupted tool or provider work before retrying. {error_detail}"[:500],
+                    )
+            if ambiguous:
+                if held:
+                    _close_brain_decision_after_failure(task, OUTCOME_FAILED, error_detail)
+                continue
+
             if isinstance(exc, asyncio.TimeoutError) and cycle_source in _BRAIN_NO_TIMEOUT_RETRY_SOURCES:
                 reviewed_ids: list = []
                 if is_agent_callback:
                     try:
-                        reviewed_ids = _mark_agent_callback_reviewed(payload)
+                        reviewed_ids = [int(row["id"]) for row in _completed_agent_tasks_for_brain_callback(payload)]
                     except Exception:
                         log.exception(
                             "Failed to mark agent callback task(s) reviewed after brain timeout for task=%s",
@@ -1564,21 +1705,20 @@ async def process_brain_tasks_once(limit: int | None = None) -> int:
                         "Periodic Brain cycle timed out; retry suppressed to avoid "
                         "replaying tool actions."
                     )
-                with get_db() as conn:
-                    conn.execute(
-                        "UPDATE tasks SET status='cancelled', error=?, completed_at=?, result=? WHERE id=?",
-                        (
-                            suppressed[:500],
-                            datetime.now(timezone.utc).isoformat(),
-                            json.dumps(
-                                {
-                                    "response": result_text,
-                                    "reviewed_agent_task_ids": reviewed_ids,
-                                }
-                            ),
-                            task["id"],
-                        ),
-                    )
+                with get_db_immediate() as conn:
+                    target = callback_target(payload)
+                    if target is not None and not completed_callback_task(conn, target):
+                        reviewed_ids = []
+                        suppressed = f"{error_detail}; original callback task no longer available."
+                    if not finish_brain_task(
+                        conn, task, status="cancelled", error=suppressed[:500],
+                        result={"response": result_text, "reviewed_agent_task_ids": reviewed_ids},
+                    ):
+                        continue
+                    if reviewed_ids and agent_enabled(conn, "brain"):
+                        from forven.brain import mark_agent_tasks_reviewed
+
+                        mark_agent_tasks_reviewed(reviewed_ids, conn)
                 _close_brain_decision_after_failure(task, OUTCOME_TIMED_OUT, error_detail)
             elif isinstance(exc, asyncio.TimeoutError):
                 if not requeue_brain_task(
@@ -1586,6 +1726,7 @@ async def process_brain_tasks_once(limit: int | None = None) -> int:
                     error_detail,
                     backoff_seconds=_BRAIN_TRANSIENT_BACKOFF_SECONDS,
                     max_retries=_MAX_BRAIN_PROVIDER_RETRIES,
+                    claimed_at=task.get("claimed_at"),
                     exhausted_label="Brain task timeout retries exhausted",
                 ):
                     _close_brain_decision_after_failure(task, OUTCOME_TIMED_OUT, error_detail)
@@ -1595,6 +1736,7 @@ async def process_brain_tasks_once(limit: int | None = None) -> int:
                     f"Rate-limited by provider: {error_detail[:350]}",
                     backoff_seconds=_BRAIN_RATE_LIMIT_BACKOFF_SECONDS,
                     max_retries=_MAX_BRAIN_PROVIDER_RETRIES,
+                    claimed_at=task.get("claimed_at"),
                     exhausted_label="Rate-limit retries exhausted",
                 ):
                     _close_brain_decision_after_failure(task, OUTCOME_FAILED, error_detail)
@@ -1604,16 +1746,18 @@ async def process_brain_tasks_once(limit: int | None = None) -> int:
                     f"Provider unavailable; requeued for retry: {error_detail[:350]}",
                     backoff_seconds=_BRAIN_TRANSIENT_BACKOFF_SECONDS,
                     max_retries=_MAX_BRAIN_PROVIDER_RETRIES,
+                    claimed_at=task.get("claimed_at"),
                     exhausted_label="Provider retries exhausted",
                 ):
                     _close_brain_decision_after_failure(task, OUTCOME_FAILED, error_detail)
             else:
                 with get_db() as conn:
-                    conn.execute(
-                        "UPDATE tasks SET status='failed', error=?, completed_at=? WHERE id=?",
-                        (error_detail[:500], datetime.now(timezone.utc).isoformat(), task["id"]),
-                    )
+                    if not finish_brain_task(conn, task, status="failed", error=error_detail[:500]):
+                        continue
                 _close_brain_decision_after_failure(task, OUTCOME_FAILED, error_detail)
+        finally:
+            if gateway is not None:
+                gateway._active_brain_task_ids.discard(int(task["id"]))
     return len(claimed)
 
 

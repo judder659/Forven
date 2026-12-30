@@ -60,6 +60,13 @@ def dashboard_live_fleet() -> dict[str, Any]:
     return live_fleet_domain.build_live_fleet()
 
 
+@router.get("/api/dashboard/wallet-pnl")
+def dashboard_wallet_pnl() -> dict[str, Any]:
+    from forven.api_domains.wallet_pnl import wallet_pnl
+
+    return wallet_pnl()
+
+
 @router.get("/api/dashboard/paper-fleet")
 def dashboard_paper_fleet() -> dict[str, Any]:
     return live_fleet_domain.build_paper_fleet()

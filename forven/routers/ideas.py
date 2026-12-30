@@ -9,6 +9,7 @@ router = APIRouter(tags=["ideas"], dependencies=[Depends(require_operator_access
 
 
 class IdeaSubmitRequest(BaseModel):
+    submission_id: str | None = Field(default=None, pattern=strategy_creation.SUBMISSION_ID_PATTERN)
     text: str | None = Field(default=None, max_length=20_000)
     title: str | None = Field(default=None, max_length=300)
     market_thesis: str | None = Field(default=None, max_length=5_000)
@@ -25,7 +26,10 @@ class IdeaUrlPreviewRequest(BaseModel):
 
 @router.post("/api/ideas")
 def submit_idea(body: IdeaSubmitRequest) -> dict:
-    return strategy_creation.submit_idea(**body.model_dump())
+    receipt = strategy_creation.submit_idea(**body.model_dump())
+    if receipt.get("error_code") == "submission_conflict":
+        raise HTTPException(status_code=409, detail=receipt["error"])
+    return receipt
 
 
 @router.post("/api/ideas/preview_url")

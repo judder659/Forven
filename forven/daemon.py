@@ -750,6 +750,17 @@ def _normalize_exchange_account_snapshot(
         "books": dict(account_snapshot.get("books") or {}) if isinstance(account_snapshot.get("books"), dict) else {},
         "synced_at": synced,
     }
+    if not testnet:
+        from forven.portfolio.limits import wallet_evidence
+
+        # A display default of zero is not a margin receipt. Keep the raw
+        # per-wallet amounts from this tick, never the last-known-good cache.
+        if snapshot["source"] == "exchange":
+            receipt = wallet_evidence(account_snapshot)
+            snapshot["entry_wallets"] = {"main": receipt}
+            snapshot["exposure_verified"] = receipt is not None
+        elif snapshot["source"] in {"books_only", "books_aggregate"}:
+            snapshot["entry_wallets"] = account_snapshot.get("entry_wallets") or {}
     if account_snapshot.get("account_scope"):
         snapshot["account_scope"] = account_snapshot["account_scope"]
     return snapshot
@@ -1165,6 +1176,10 @@ def run_startup_recovery_preflight(state: dict) -> dict[str, object]:
     mode = str(get_execution_mode() or "paper").strip().lower()
     testnet = _get_testnet()
     network = _network_label(testnet)
+    # Bind a successful reconciliation to the wallet observed on both
+    # sides of the read. Display-only position refreshes cannot renew it.
+    state.pop("last_reconcile_scope", None)
+    checked_scope = account_scope(False) if not testnet else None
     batch_id = f"startup-{uuid4().hex[:12]}"
     started_at = _iso_now()
 
@@ -1255,7 +1270,8 @@ def run_startup_recovery_preflight(state: dict) -> dict[str, object]:
                 recovery_summary="Network changed during startup. Check the exchange network and reconcile again.",
                 recovery_last_checked_at=_iso_now(),
             )
-        if not _recovery_wallet_matches(state, testnet):
+        if (not _recovery_wallet_matches(state, testnet)
+                or (checked_scope and checked_scope != account_scope(False))):
             return _set_recovery_state(
                 state, recovery_active=True, recovery_status="error", recovery_requires_operator=True,
                 recovery_summary=_WRONG_RECOVERY_WALLET, recovery_last_checked_at=_iso_now(),
@@ -1355,6 +1371,8 @@ def run_startup_recovery_preflight(state: dict) -> dict[str, object]:
     active = discrepancy_count > 0
     if not active:
         state.pop("recovery_account_scope", None)
+        if checked_scope and recon.get("testnet") is False and checked_scope == account_scope(False):
+            state["last_reconcile_scope"] = checked_scope
     return _set_recovery_state(
         state,
         recovery_active=active,
@@ -1618,7 +1636,11 @@ def _book_aware_account_value(testnet: bool = True) -> dict | None:
             balances = _BOOK_EQUITY_CACHE.copy() if reuse else {}
             streaks = _BOOK_CLEAN_ZERO_STREAK.copy() if reuse else {}
         include_master = _equity_includes_master()
-        wallet_entries = ([("master", None)] if include_master else []) + list(books.active_book_addresses())
+        wallet_entries = list(books.active_book_addresses())
+        # If the long book already uses the master, keep its trading label.
+        # Adding a reserve alias first would hide the spendable long wallet.
+        if include_master and not any(not addr for _, addr in wallet_entries):
+            wallet_entries.insert(0, ("master", None))
         wallets: list[tuple[str, str | None]] = []
         seen: set[str] = set()
         for label, addr in wallet_entries:
@@ -1644,6 +1666,7 @@ def _book_aware_account_value(testnet: bool = True) -> dict | None:
         # so the per-book budget gate and the risk page can see each wallet's
         # capacity without extra exchange round-trips.
         books_equity: dict[str, float] = {}
+        entry_wallets: dict[str, dict[str, str] | None] = {}
         for label, addr in wallets:
             key = (str(addr).strip().lower() if addr else "__master__")
             slot = label if addr else "__master__"
@@ -1663,6 +1686,10 @@ def _book_aware_account_value(testnet: bool = True) -> dict | None:
                 acc = get_account_value(testnet=testnet, require_connection=True, **kwargs)
                 if not isinstance(acc, dict) or acc.get("degraded", False) is not False or acc.get("source") == "paper":
                     raise ValueError("Unverified wallet response")
+                if not testnet:
+                    from forven.portfolio.limits import wallet_evidence
+
+                    entry_wallets[label] = wallet_evidence(acc)
                 val = _wallet_amount(acc.get("accountValue"))
                 margin = _wallet_amount(acc.get("totalMarginUsed", 0))
                 notional = _wallet_amount(acc.get("totalNtlPos", 0))
@@ -1769,6 +1796,7 @@ def _book_aware_account_value(testnet: bool = True) -> dict | None:
             "totalRawUsd": total_val,
             "source": source_label,
             "books": books_equity,
+            **({"entry_wallets": entry_wallets} if not testnet else {}),
             # DRAIN-1: signals update_equity to re-baseline the (lower) step-down
             # instead of computing a drawdown against the pre-drain HWM.
             "drain_accepted": drain_accepted,
@@ -2269,6 +2297,7 @@ async def _run_tick(state: dict, prices: dict[str, float], source: str, last_rec
         owner = state
         state = dict(owner)
         state["last_reconcile_attempt"] = _iso_now()
+        state.pop("last_reconcile_scope", None)
         try:
             mode = str(get_execution_mode() or "paper").strip().lower()
             creds_available, creds_error = _exchange_credentials_status()
@@ -2297,6 +2326,7 @@ async def _run_tick(state: dict, prices: dict[str, float], source: str, last_rec
             else:
                 checked_testnet = _get_testnet()
                 checked_network = _network_label(checked_testnet)
+                checked_scope = account_scope(False) if not checked_testnet else None
                 prior_network = state.get("recovery_network")
                 if _recovery_hold(state) and prior_network and prior_network != checked_network:
                     recon = {"error": f"Reconcile the outstanding {prior_network} hold before switching networks.", "invalid": True}
@@ -2312,7 +2342,8 @@ async def _run_tick(state: dict, prices: dict[str, float], source: str, last_rec
                     )
                     if checked_testnet != _get_testnet():
                         recon = {"error": "Network changed during reconciliation. Verify the original network.", "invalid": True}
-                    elif not _recovery_wallet_matches(state, checked_testnet):
+                    elif (not _recovery_wallet_matches(state, checked_testnet)
+                          or (checked_scope and checked_scope != account_scope(False))):
                         recon = {"error": _WRONG_RECOVERY_WALLET, "invalid": True}
                 recon = _checked_reconciliation(recon, checked_network)
                 _update_recovery_state_from_reconcile(state, recon, source="periodic")
@@ -2346,6 +2377,8 @@ async def _run_tick(state: dict, prices: dict[str, float], source: str, last_rec
                 elif isinstance(recon, dict):
                     state["last_reconcile"] = _iso_now()
                     state["last_reconcile_status"] = "ok"
+                    if checked_scope and recon.get("testnet") is False and checked_scope == account_scope(False):
+                        state["last_reconcile_scope"] = checked_scope
                     state["last_reconcile_error"] = None
                     state["reconciliation_issues"] = 0
         except Exception as e:
@@ -2383,37 +2416,49 @@ async def _run_heartbeat_loop(state: dict, prices: dict, last_heartbeat: float) 
     return last_heartbeat
 
 
+_CANDLE_REFRESH_CONCURRENCY = 6
+_BAR_CLOSE_REFRESH_DELAY_SECONDS = 1.5
+
+
 async def _refresh_candle_cache(state: dict) -> None:
-    """Refresh shared OHLCV cache for scanner/evaluation workers."""
+    """Refresh shared OHLCV cache for scanner/evaluation workers in parallel."""
+    coins = list(_active_coins())
+    if not coins:
+        return
+    sem = asyncio.Semaphore(_CANDLE_REFRESH_CONCURRENCY)
     updated_assets: dict[str, int] = {}
-    for coin in _active_coins():
-        try:
-            df = await _to_thread_with_timeout(
-                f"daemon.fetch_market_candles.{coin}",
-                CANDLE_FETCH_TIMEOUT_SECONDS,
-                fetch_market_candles,  # source-aware: Binance by default
-                coin,
-                bars=CANDLE_CACHE_BARS,
-                interval="1h",
-            )
-            if df is None:
-                continue
-            rows = dataframe_to_ohlcv_rows(df, max_rows=CANDLE_CACHE_BARS)
-            publish_result = await _to_thread_with_timeout(
-                f"daemon.publish_candle_snapshot.{coin}",
-                CANDLE_FETCH_TIMEOUT_SECONDS,
-                publish_candle_snapshot,
-                coin,
-                rows,
-                "daemon",
-                interval="1h",
-                max_rows=CANDLE_CACHE_BARS,
-            )
-            if publish_result is None:
-                continue
-            updated_assets[coin] = len(rows)
-        except Exception as exc:
-            log.debug("Candle cache refresh failed for %s: %s", coin, exc)
+
+    async def _fetch_one(coin: str) -> None:
+        async with sem:
+            try:
+                df = await _to_thread_with_timeout(
+                    f"daemon.fetch_market_candles.{coin}",
+                    CANDLE_FETCH_TIMEOUT_SECONDS,
+                    fetch_market_candles,  # source-aware: Binance by default
+                    coin,
+                    bars=CANDLE_CACHE_BARS,
+                    interval="1h",
+                )
+                if df is None:
+                    return
+                rows = dataframe_to_ohlcv_rows(df, max_rows=CANDLE_CACHE_BARS)
+                publish_result = await _to_thread_with_timeout(
+                    f"daemon.publish_candle_snapshot.{coin}",
+                    CANDLE_FETCH_TIMEOUT_SECONDS,
+                    publish_candle_snapshot,
+                    coin,
+                    rows,
+                    "daemon",
+                    interval="1h",
+                    max_rows=CANDLE_CACHE_BARS,
+                )
+                if publish_result is None:
+                    return
+                updated_assets[coin] = len(rows)
+            except Exception as exc:
+                log.debug("Candle cache refresh failed for %s: %s", coin, exc)
+
+    await asyncio.gather(*(_fetch_one(coin) for coin in coins), return_exceptions=True)
 
     if updated_assets:
         state["last_candle_sync"] = _iso_now()
@@ -2421,6 +2466,30 @@ async def _refresh_candle_cache(state: dict) -> None:
         state["candle_cache_rows"] = updated_assets
         state["candle_cache_interval_seconds"] = _runtime_candle_refresh_interval()
         await asyncio.to_thread(_persist_daemon_state, state)
+
+
+async def _trigger_bar_close_live_scan() -> None:
+    """Run a fast live-only scan right after hourly/4h bar-close candles publish."""
+    try:
+        from forven import scanner as _scanner
+
+        if not _scanner._scanner_execution_enabled():
+            return
+        res = await _to_thread_with_timeout(
+            "daemon.bar_close_live_scan",
+            90.0,
+            _scanner.run_scan,
+            execute_positions=True,
+            live_only=True,
+        )
+        if isinstance(res, dict):
+            log.info(
+                "Bar-close live fast scan complete: actions=%d steps=%s",
+                len(res.get("actions") or []),
+                res.get("step_seconds"),
+            )
+    except Exception as exc:
+        log.debug("Bar-close live fast scan skipped/failed: %s", exc)
 
 
 async def _price_consumer(price_queue: asyncio.Queue, state: dict):
@@ -2545,6 +2614,8 @@ async def async_market_loop(state: dict):
 
     last_fallback_poll = 0.0
     last_candle_refresh = 0.0
+    last_bar_close_hour = int(time.time() // 3600)
+    bar_close_scan_task: asyncio.Task | None = None
     stale_poll_warned = False  # STALE-REPUBLISH-1: one warning per price-API outage
     try:
         while not shutdown.is_set():
@@ -2613,7 +2684,24 @@ async def async_market_loop(state: dict):
 
                 refresh_interval = _runtime_candle_refresh_interval()
                 state["candle_cache_interval_seconds"] = refresh_interval
-                if now - last_candle_refresh >= refresh_interval:
+                now_hour = int(now // 3600)
+                bar_close_due = (
+                    now_hour > last_bar_close_hour
+                    and (now % 3600.0) >= _BAR_CLOSE_REFRESH_DELAY_SECONDS
+                )
+                if bar_close_due:
+                    last_bar_close_hour = now_hour
+                    # Fire bar-close live scan immediately (live kernel fetches its own
+                    # deep-history frames directly and pre-warms them in parallel), while
+                    # refreshing the shared 1h SQLite cache concurrently.
+                    if bar_close_scan_task is None or bar_close_scan_task.done():
+                        bar_close_scan_task = spawn(
+                            _trigger_bar_close_live_scan(),
+                            name="daemon-bar-close-live-scan",
+                        )
+                    await _refresh_candle_cache(state)
+                    last_candle_refresh = now
+                elif now - last_candle_refresh >= refresh_interval:
                     await _refresh_candle_cache(state)
                     last_candle_refresh = now
 

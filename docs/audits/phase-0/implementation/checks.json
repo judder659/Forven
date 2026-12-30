@@ -1,0 +1,299 @@
+{
+  "affected_files": {
+    "passed": 972,
+    "seconds": 181.16,
+    "skipped": 1,
+    "warnings": 0
+  },
+  "allowed_import_cycle": 180,
+  "archive_reproduction": {
+    "short_review": {
+      "passed": 157,
+      "seconds": 78.43,
+      "skipped": 0,
+      "warnings": 0
+    },
+    "wheel": {
+      "all_payloads_matching": 736,
+      "archive_build_sha256": "2c0202bf582f48611b87341b22e56326abc255d81c76187871d113f3d4b13b07",
+      "archive_builds_matching": 3,
+      "direct_export_sha256": "e4ac97dc1c6e22e895e793f10994d068e4e02566caad92a51a5c127b8b5913d7",
+      "mode_differences": {
+        "0o100600 to 0o100644": 1,
+        "0o100664 to 0o100644": 18
+      }
+    }
+  },
+  "archive_sha256": "72df1785278da80423ee9bba512659769480eac4987311d6aea96053d000408b",
+  "backend": {
+    "main": {
+      "passed": 15505,
+      "seconds": 783.59,
+      "skipped": 4,
+      "warnings": 5
+    },
+    "ruff": "passed",
+    "serial": {
+      "passed": 22,
+      "seconds": 10.42,
+      "skipped": 0,
+      "warnings": 0
+    },
+    "skipped": [
+      "tests/test_bollinger_rsi_mean_reversion.py:14",
+      "tests/test_custom_strategy_vectorization.py:7",
+      "tests/test_data_next_ops.py:722",
+      "tests/test_obv_divergence_mr.py:9"
+    ],
+    "total_passed": 15527
+  },
+  "base": "4781bd38efd6aae1c4716dd9e59b76e7a804bbbc",
+  "comparison": {
+    "added": 41,
+    "bytes": 1612697,
+    "changed": 228,
+    "deletions": 4447,
+    "insertions": 16895,
+    "path": ".tmp/phase-0-21eb7311bf0177fa/forven-phase-0-since-start.patch",
+    "paths": 269,
+    "removed": 0,
+    "replayed": true,
+    "sha256": "28d8698f23385a0052fe4797f01054cb109ac755a6e27428be7cbb9e7f376bea",
+    "starting_export": "7d2b5e0f1528f1c2f5e985947e55f189e2d260e9a97a30893a72c523145e73aa",
+    "target_export": "21eb7311bf0177fa119ce0e0be7f06f9dfbbe8fa673455b33a7a753f12752a73"
+  },
+  "date_utc": "2026-12-29",
+  "development_gate": "hold",
+  "evidence_sha256": {
+    "bounds.json": "22a1e7fa273ba86ff1bbf109643556eaaae809563cb6516350c1dbf1039e92f4",
+    "failures.csv": "b0f8a024e1484ea1af8ee54a133048deddf7e40e73d35232cca6ec39d3f5125c",
+    "inclusion.csv": "734fb7b9aed6f8aba91c75b56261f91a45cefb8c99229eefac183cd6054de8d9",
+    "manifest.sha256": "6e0d1326b5d5b6f87cba89ab21357a491dc8c14ca3b25b4406eb35ea39d8becb",
+    "observations.json": "4f0dd0fc0386c8b8df297200b4657352bf7955c1e6a51a52a89d9832e512a73f",
+    "review-tests.txt": "a3decabb2dc2a042eb5dc589a0c2630d34a3ef8333192ee163f1b5ead1a24297",
+    "test_data_journey.py": "c1ec0e9606c45dd9d273e45ba5695e3c5e4463c4efa512b19bfae1ef4112e164",
+    "untracked.txt": "c3eea66d19baca65941a4930303ef48a25a375526b2a16029ebc17708325afc3",
+    "verify_installed_access.py": "17b893ccddf9cadf5f10a144c8ea5a4df6d218ff09ed296977fe94099cb0b91d"
+  },
+  "files": 2730,
+  "frontend": {
+    "check_errors": 0,
+    "check_warnings": 0,
+    "development": {
+      "passed": 86,
+      "time": "3.0m",
+      "workers": 2
+    },
+    "inline_scripts": 35,
+    "local_assets": 173,
+    "packaged": {
+      "passed": 87,
+      "time": "3.5m",
+      "workers": 2
+    },
+    "pages": 35,
+    "unit_files": 150,
+    "unit_tests": 1609
+  },
+  "installed_keyed_access": {
+    "checkpoint_redacted": true,
+    "denied_http_actions": 6,
+    "network_connections": 0,
+    "protected_read": true,
+    "task_unchanged": true,
+    "version": "1.0.0",
+    "websocket_paths_checked": 2
+  },
+  "integrated_data_test": {
+    "passed": 1,
+    "seconds": 9.18,
+    "skipped": 0,
+    "warnings": 0
+  },
+  "largest_import_cycle": 179,
+  "operator_profile_used": false,
+  "package": {
+    "boot": {
+      "dynamic": 5,
+      "files": 240,
+      "health": "degraded",
+      "issues": [
+        "scheduler heartbeat missing",
+        "api task-worker heartbeat stale"
+      ],
+      "pages": 35,
+      "phase": "first",
+      "portfolio_report": "96f09b4a5be4acbb287077338c4972f5726b6034c73482f648a57121af1dd00f",
+      "rejected": 3,
+      "version": "1.0.0"
+    },
+    "installed_packages": 119,
+    "orjson": false,
+    "restart": {
+      "dynamic": 5,
+      "files": 240,
+      "health": "degraded",
+      "issues": [
+        "scheduler heartbeat missing",
+        "api task-worker heartbeat stale"
+      ],
+      "pages": 35,
+      "phase": "restart",
+      "portfolio_report": "96f09b4a5be4acbb287077338c4972f5726b6034c73482f648a57121af1dd00f",
+      "rejected": 3,
+      "version": "1.0.0"
+    },
+    "wheel_bytes": 7344091,
+    "wheel_name": "forven-1.0.0-py3-none-any.whl",
+    "wheel_sha256": "2c0202bf582f48611b87341b22e56326abc255d81c76187871d113f3d4b13b07"
+  },
+  "paper_default": true,
+  "parity": {
+    "cases": [
+      {
+        "closed_trades": 4387,
+        "digest": "eaf7f31bae244d948aa8615e68d0582a0cd4adcfc4630c147767279746b30d88",
+        "gaps": 28,
+        "input_sha256": "0a070153116b290a68e7f22e5e1d8c03f0331041072fba6ab89ca269eb0c9305",
+        "market": "BTC-USDT",
+        "period": "1h",
+        "rows": 75960,
+        "windows": 190
+      },
+      {
+        "closed_trades": 981,
+        "digest": "c99b46316560c02c275747151c79e31e0de3782953cc82949d55cccf07eda369",
+        "gaps": 8,
+        "input_sha256": "7cc3ed1770d86f51e32128b59b1643db3fbc285a1fda0f70ef1b6b491c44c7fc",
+        "market": "BTC-USDT",
+        "period": "4h",
+        "rows": 19008,
+        "windows": 48
+      },
+      {
+        "closed_trades": 158,
+        "digest": "1310143f1e34c8f3ee9bdee8ac2919798635c5466b3f2582caae5f8caf534bc0",
+        "gaps": 0,
+        "input_sha256": "25305699401dc5811f38139e3e71b0beb8143e37916dd9fa835e969137bfc76c",
+        "market": "BTC-USDT",
+        "period": "1d",
+        "rows": 3170,
+        "windows": 8
+      },
+      {
+        "closed_trades": 4277,
+        "digest": "ec16fd011e4628d0232598fd5b345b04f16393f2605053428ce996a8c1012a52",
+        "gaps": 28,
+        "input_sha256": "80bcfdde86edce2dfa9df0a478664e790df3275c087f9779569ab78e5f172e83",
+        "market": "ETH-USDT",
+        "period": "1h",
+        "rows": 75940,
+        "windows": 190
+      },
+      {
+        "closed_trades": 971,
+        "digest": "4d5c5e2773b3b682f585b895987edeef58a16663685e62b30b01cef178991a72",
+        "gaps": 8,
+        "input_sha256": "e9dfad58260f6c4f60d2e84141afdf66b2ac1d9f633f31f18158c94e63dc29b3",
+        "market": "ETH-USDT",
+        "period": "4h",
+        "rows": 19007,
+        "windows": 48
+      },
+      {
+        "closed_trades": 152,
+        "digest": "8ff143b46d51e78b54f91e74152ac58428cea744e99e00fd77f48569ffff637d",
+        "gaps": 0,
+        "input_sha256": "655c0b5556fdb14678b190be7b70b8341eb1de801f745d5ae180390b500031b1",
+        "market": "ETH-USDT",
+        "period": "1d",
+        "rows": 3168,
+        "windows": 8
+      }
+    ],
+    "total": {
+      "closed_trades": 10926,
+      "engine": 15,
+      "gaps": 72,
+      "rows": 196253,
+      "version": "1.0.0",
+      "windows": 492
+    }
+  },
+  "portfolio": {
+    "bounds_batches": 3000,
+    "manifest_unchanged": true,
+    "observations_match": true,
+    "seed": 20261223
+  },
+  "powershell_infrastructure": {
+    "passed": 40,
+    "seconds": 12.15,
+    "skipped": 0,
+    "warnings": 0
+  },
+  "recovery": {
+    "portfolio_receipts": 4,
+    "revisions": {
+      "v0.6.0": "c5c8e5fc5b1d7245d9bc6498eba3368a26945ff0",
+      "v0.7.0": "e15479c802b733baa81ccd32b928e61374ae7b87"
+    },
+    "stage_rows": {
+      "forward": 5002,
+      "original": 5001,
+      "restore": 5002,
+      "rollback": 5001,
+      "upgrade": 5002
+    },
+    "unresolved_hold_preserved": true
+  },
+  "reference_failures": {
+    "current_passes": 66,
+    "diagnostic_remaining": 15,
+    "files": 26,
+    "first_reproduction_passes": 14992,
+    "first_reproduction_skips": 10,
+    "original": 64
+  },
+  "release_gate": "open",
+  "remote_order_calls": 0,
+  "review": {
+    "close_files": {
+      "tests/test_close_emergency_ownership.py": 21,
+      "tests/test_netting_mismatch_ownership.py": 18,
+      "tests/test_shared_close_ownership.py": 33
+    },
+    "passed": 157,
+    "seconds": 66.13,
+    "selectors": 36,
+    "skipped": 0,
+    "warnings": 0
+  },
+  "short_simulation": {
+    "cycles": 31,
+    "digest": "8c5cb9e89893d3e5256e20bcb69f16429e309819f171eae65fa03a1914833c93",
+    "restores": 2,
+    "rss_max_bytes": 213983232,
+    "rss_min_bytes": 213975040,
+    "search_max_ms": 56.5,
+    "search_median_ms": 34.17,
+    "seconds": 300.12,
+    "trades_per_cycle": 23
+  },
+  "source": {
+    "archive_bytes": 70907557,
+    "bytes": 97835278,
+    "compared_to_base": {
+      "additions": 331,
+      "changed": 339
+    },
+    "compared_to_starting_export": {
+      "additions": 41,
+      "changed": 228
+    },
+    "negative_controls": true,
+    "untracked_files": 324,
+    "verified_export": true
+  },
+  "source_sha256": "21eb7311bf0177fa119ce0e0be7f06f9dfbbe8fa673455b33a7a753f12752a73"
+}

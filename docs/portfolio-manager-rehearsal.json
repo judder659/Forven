@@ -1,0 +1,369 @@
+{
+  "activation_allowed": false,
+  "allocations": [
+    {
+      "minimum_units": "0.005",
+      "outcome": "proposed",
+      "reasons": [
+        "stage_risk"
+      ],
+      "risk_usd": "1.88",
+      "strategy_id": "B04",
+      "units": "0.02"
+    },
+    {
+      "minimum_units": "5.2",
+      "outcome": "skipped",
+      "reasons": [
+        "below_minimum",
+        "stage_risk"
+      ],
+      "risk_usd": "0",
+      "strategy_id": "A17",
+      "units": "0"
+    },
+    {
+      "minimum_units": "103",
+      "outcome": "proposed",
+      "reasons": [
+        "asset:DOGE"
+      ],
+      "risk_usd": "0.9",
+      "strategy_id": "A23",
+      "units": "125"
+    },
+    {
+      "minimum_units": "103",
+      "outcome": "skipped",
+      "reasons": [
+        "ranked_out",
+        "asset:DOGE"
+      ],
+      "risk_usd": "0",
+      "strategy_id": "A31",
+      "units": "0"
+    }
+  ],
+  "comparison": {
+    "activation_allowed": false,
+    "adverse_daily_gain_usd": "-0.108292736725",
+    "benchmark": "strict",
+    "block_days": 1,
+    "comparisons": 5,
+    "daily_gain_usd": "-0.0764889933625",
+    "days": 4,
+    "diagnostics": [
+      {
+        "adverse_daily_usd": "-0.108292736725",
+        "ahead": 0,
+        "available": true,
+        "behind": 4,
+        "benchmark": "strict",
+        "best_day": 20834,
+        "best_usd": "-0.03861798205",
+        "daily_usd": "-0.0764889933625",
+        "excluding_best_usd": "-0.0891126638",
+        "tied": 0,
+        "worst_usd": "-0.16356173205"
+      },
+      {
+        "adverse_daily_usd": "-0.01",
+        "ahead": 0,
+        "available": true,
+        "behind": 4,
+        "benchmark": "equal",
+        "best_day": 20833,
+        "best_usd": "-0.01",
+        "daily_usd": "-0.01",
+        "excluding_best_usd": "-0.01",
+        "tied": 0,
+        "worst_usd": "-0.01"
+      },
+      {
+        "adverse_daily_usd": "-0.140291296725",
+        "ahead": 2,
+        "available": true,
+        "behind": 2,
+        "benchmark": "cash",
+        "best_day": 20833,
+        "best_usd": "0.0977094508",
+        "daily_usd": "-0.0940882733625",
+        "excluding_best_usd": "-0.158020848083333333333333333333333333333333333333",
+        "tied": 0,
+        "worst_usd": "-0.34106501925"
+      }
+    ],
+    "effective_blocks": 4,
+    "expected_scans": 12,
+    "lower_95_usd": "-0.137466544775",
+    "missing_days": [],
+    "missing_scans": [],
+    "primary": "constrained",
+    "reasons": [
+      "adverse_cost_sensitivity",
+      "cash_not_beaten",
+      "exploratory_data",
+      "lower_bound_insufficient",
+      "too_few_blocks",
+      "too_few_regimes"
+    ],
+    "received_scans": 12,
+    "regimes": 2,
+    "result": "inconclusive",
+    "unexpected_scans": []
+  },
+  "engine": "portfolio-1",
+  "provenance": "synthetic",
+  "recovery": {
+    "calls": [
+      "leverage",
+      "order"
+    ],
+    "duplicate_counted": false,
+    "events": 19,
+    "fill": "40",
+    "limit_usd": "1",
+    "quantity": "100",
+    "risk_per_unit_usd": "0.008",
+    "steps": [
+      {
+        "generation": 2,
+        "open_usd": "0",
+        "owner": "rehearsal",
+        "policy": "r1",
+        "protection": false,
+        "reserved_usd": "0.8",
+        "stage": "claimed",
+        "uncertain": 0
+      },
+      {
+        "generation": 9,
+        "open_usd": "0.32",
+        "owner": "rehearsal",
+        "policy": "r1",
+        "protection": true,
+        "reserved_usd": "0.48",
+        "stage": "partial",
+        "uncertain": 1
+      },
+      {
+        "generation": 11,
+        "open_usd": "0.32",
+        "owner": "management_only",
+        "policy": "r2",
+        "protection": true,
+        "reserved_usd": "0.48",
+        "stage": "rollback",
+        "uncertain": 1
+      },
+      {
+        "generation": 12,
+        "open_usd": "0.32",
+        "owner": "management_only",
+        "policy": "r2",
+        "protection": true,
+        "reserved_usd": "0.48",
+        "stage": "recovered",
+        "uncertain": 1
+      },
+      {
+        "generation": 13,
+        "open_usd": "0.32",
+        "owner": "management_only",
+        "policy": "r2",
+        "protection": true,
+        "reserved_usd": "0",
+        "stage": "cancelled",
+        "uncertain": 0
+      },
+      {
+        "generation": 14,
+        "open_usd": "0",
+        "owner": "management_only",
+        "policy": "r2",
+        "protection": false,
+        "reserved_usd": "0",
+        "stage": "protected_exit",
+        "uncertain": 0
+      }
+    ]
+  },
+  "replay": {
+    "adverse_fee_bps": "9",
+    "fee_bps": "4.5",
+    "frames": 12,
+    "outcomes": [
+      {
+        "arm": "strict",
+        "candidates": 16,
+        "closes": 4,
+        "entry_signals": 16,
+        "exit_triggers": {
+          "signal": 4
+        },
+        "fees_usd": "0.05759712",
+        "fills": 4,
+        "funding_usd": "0.0064",
+        "held": 0,
+        "higher_fees_net_usd": "-0.12799424",
+        "net_usd": "-0.07039712",
+        "skipped": 12,
+        "suppressed": {},
+        "turnover_usd": "127.9936"
+      },
+      {
+        "arm": "reference",
+        "candidates": 16,
+        "closes": 8,
+        "entry_signals": 16,
+        "exit_triggers": {
+          "signal": 8
+        },
+        "fees_usd": "0.18481209345",
+        "fills": 8,
+        "funding_usd": "0.016",
+        "held": 0,
+        "higher_fees_net_usd": "-0.5211651869",
+        "net_usd": "-0.33635309345",
+        "skipped": 8,
+        "suppressed": {},
+        "turnover_usd": "410.693541"
+      },
+      {
+        "arm": "equal",
+        "candidates": 16,
+        "closes": 8,
+        "entry_signals": 16,
+        "exit_triggers": {
+          "signal": 8
+        },
+        "fees_usd": "0.18481209345",
+        "fills": 8,
+        "funding_usd": "0.016",
+        "held": 0,
+        "higher_fees_net_usd": "-0.5211651869",
+        "net_usd": "-0.33635309345",
+        "skipped": 8,
+        "suppressed": {},
+        "turnover_usd": "410.693541"
+      },
+      {
+        "arm": "constrained",
+        "candidates": 16,
+        "closes": 8,
+        "entry_signals": 16,
+        "exit_triggers": {
+          "signal": 8
+        },
+        "fees_usd": "0.18481209345",
+        "fills": 8,
+        "funding_usd": "0.016",
+        "held": 0,
+        "higher_fees_net_usd": "-0.5211651869",
+        "net_usd": "-0.33635309345",
+        "skipped": 8,
+        "suppressed": {},
+        "turnover_usd": "410.693541"
+      },
+      {
+        "arm": "ranked",
+        "candidates": 16,
+        "closes": 8,
+        "entry_signals": 16,
+        "exit_triggers": {
+          "signal": 8
+        },
+        "fees_usd": "0.18481209345",
+        "fills": 8,
+        "funding_usd": "0.016",
+        "held": 0,
+        "higher_fees_net_usd": "-0.5211651869",
+        "net_usd": "-0.33635309345",
+        "skipped": 8,
+        "suppressed": {},
+        "turnover_usd": "410.693541"
+      },
+      {
+        "arm": "drawdown",
+        "candidates": 16,
+        "closes": 8,
+        "entry_signals": 16,
+        "exit_triggers": {
+          "signal": 8
+        },
+        "fees_usd": "0.18481209345",
+        "fills": 8,
+        "funding_usd": "0.016",
+        "held": 0,
+        "higher_fees_net_usd": "-0.5211651869",
+        "net_usd": "-0.33635309345",
+        "skipped": 8,
+        "suppressed": {},
+        "turnover_usd": "410.693541"
+      }
+    ],
+    "retired_minimum": {
+      "above_full": 0,
+      "cap_refusals": 0,
+      "events": 12,
+      "increased": 4,
+      "largest_increases": [
+        {
+          "above_full": false,
+          "asset": "NEAR",
+          "at_ms": 1800000000000,
+          "difference_usd": "0.234",
+          "requested_usd": "0.72",
+          "retired_usd": "0.954",
+          "strategy_id": "A17"
+        },
+        {
+          "above_full": false,
+          "asset": "NEAR",
+          "at_ms": 1800086400000,
+          "difference_usd": "0.234",
+          "requested_usd": "0.72",
+          "retired_usd": "0.954",
+          "strategy_id": "A17"
+        },
+        {
+          "above_full": false,
+          "asset": "NEAR",
+          "at_ms": 1800172800000,
+          "difference_usd": "0.234",
+          "requested_usd": "0.72",
+          "retired_usd": "0.954",
+          "strategy_id": "A17"
+        },
+        {
+          "above_full": false,
+          "asset": "NEAR",
+          "at_ms": 1800259200000,
+          "difference_usd": "0.234",
+          "requested_usd": "0.72",
+          "retired_usd": "0.954",
+          "strategy_id": "A17"
+        }
+      ],
+      "missing": 0,
+      "repeated": 0,
+      "requested_mean_usd": "0.72",
+      "retired_mean_usd": "0.954",
+      "unchanged": 8
+    },
+    "run_id": "446a639cd56b986fbbb8458725bdd0d4e865e8a1925498d01785b4761a5d83e4",
+    "signal_basis": "raw_triggers"
+  },
+  "report_id": "96f09b4a5be4acbb287077338c4972f5726b6034c73482f648a57121af1dd00f",
+  "schema_version": 1,
+  "target": {
+    "after_fill_units": "0",
+    "fees_usd": "0.01",
+    "fresh_approval_required": true,
+    "initial_units": "6",
+    "order_units": "-6",
+    "remainder": "-4",
+    "state": "disconnected",
+    "target_units": "-4"
+  }
+}

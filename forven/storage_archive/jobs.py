@@ -11,12 +11,12 @@ from filelock import FileLock, Timeout
 
 from forven import config
 from forven.result_artifacts import MAX_MOVES
-from forven.storage_archive import sources, state, transfer, usage
+from forven.storage_archive import sources, state, store, transfer, usage
 from forven.storage_archive.codec import ArchiveError
+from forven.storage_archive.store import BUSY
 
 log = logging.getLogger(__name__)
 PREVIEW_CHANGED = "The preview has changed or expired. Run a new preview before transferring files."
-BUSY = "An archive job is running. Wait for it to finish and refresh."
 STOPPED = "The transfer stopped. Check the archive connection and free space, then preview again."
 
 
@@ -25,7 +25,7 @@ def _now() -> str:
 
 
 def _lock() -> FileLock:
-    return FileLock(str(state.local() / ".job.lock"), timeout=0, thread_local=False)
+    return state.profile().job_lock()
 
 
 def _save(job: dict) -> None:
@@ -83,11 +83,16 @@ def _transfer(settings: dict, job: dict, items: list[sources.Source], key: bytes
         finish_batch()
 
 
-def _worker(settings: dict, job: dict, lock: FileLock, preview_id: str | None) -> None:
+def _worker(
+    settings: dict, job: dict, lock: FileLock, preview_id: str | None, automatic: bool = False,
+) -> None:
     try:
         key = state.archive_key(settings)
         state.target(settings)
-        items = sources.select(settings)
+        # With direct snapshots the scheduled job already verified its file.
+        # Leave pre-existing local backups for explicit operator preview.
+        results_only = automatic and store.direct_backups(settings)
+        items = sources.select(dict(settings, backups=False) if results_only else settings)
         state.current(settings["revision"])
         if preview_id is not None:
             plan = state.read_json("preview.json", {})
@@ -152,7 +157,7 @@ def start(revision: str, *, preview_id: str | None = None, automatic: bool = Fal
         )
         _save(job)
         initial = {k: v for k, v in job.items() if k != "revision"}
-        threading.Thread(target=_worker, args=(settings, job, lock, preview_id),
+        threading.Thread(target=_worker, args=(settings, job, lock, preview_id, automatic),
                          name="forven-storage-archive", daemon=True).start()
         return initial
     except BaseException:
@@ -161,12 +166,14 @@ def start(revision: str, *, preview_id: str | None = None, automatic: bool = Fal
 
 
 def after_backup() -> None:
-    """Archiving failures must not invalidate a completed local snapshot."""
+    """An optional archive pass is separate from the verified database backup."""
     try:
         if not (config.FORVEN_HOME / "storage-archive/settings.json").is_file():
             return
         settings = state.current()
+        if store.direct_backups(settings) and not settings["results"]:
+            return
         if settings.get("automatic") is True:
             start(settings["revision"], automatic=True)
     except Exception as exc:
-        log.warning("Archive dispatch deferred (%s). Local backup completed. See Settings > Data.", type(exc).__name__)
+        log.warning("Archive dispatch deferred (%s). Backup completed. See Settings > Data.", type(exc).__name__)

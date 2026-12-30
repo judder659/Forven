@@ -111,7 +111,13 @@
 				<p class="text-amber-300">Pool counts are unavailable. Retry to check the impact.</p>
 			{:else if counts}
 				{#if capacity}<p>{occupancy('Paper', counts.in_paper, 'paper_pool.max_strategies', capacity)} {counts.waiting} waiting.</p>{/if}
-				{#if progression}<p>{occupancy('Probation', counts.in_probation, 'probation.max_strategies', progression)}</p>{/if}
+				{#if progression}
+					{#if counts.shared_pool_active && counts.admission_count != null}
+						<p>{occupancy('The live admission register', counts.admission_count, 'probation.max_strategies', progression)}</p>
+					{:else}
+						<p>{occupancy('Probation', counts.in_probation, 'probation.max_strategies', progression)}</p>
+					{/if}
+				{/if}
 			{/if}
 		</div>
 		{#if intake}
@@ -140,9 +146,9 @@
 		{/if}
 		{#if progression}
 			<div class="space-y-2 border-t border-sc-line pt-3">
-				<h4 class="font-medium text-sc-ink">Probation and full size</h4>
+				<h4 class="font-medium text-sc-ink">Live admission checks</h4>
 				<p class="text-sc-ink2">
-					Probation uses real money. Require 10 matching paper trades,
+					Shared Pool uses its paper policy and first live check. The following size ladder applies only to slot sizing. Require 10 matching paper trades,
 					or 5 and 30 days for slow strategies. Require twice the trading costs in gross edge,
 					Deflated Sharpe, cost stress, parameter jitter and Monte Carlo.
 					Walk-forward must already pass before probation. The market-regime setting stays unchanged.

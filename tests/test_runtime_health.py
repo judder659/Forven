@@ -12,6 +12,20 @@ from forven.db import kv_set
 from forven.runtime_health import normalize_daemon_state, pid_exists
 
 
+def test_runtime_fingerprint_tracks_execution_and_backup_code(monkeypatch: pytest.MonkeyPatch) -> None:
+    manifest = runtime_health.compute_runtime_code_fingerprint()
+    assert {"forven/migrations.py", "forven/portfolio/guards.py", "forven/storage_archive/direct.py",
+            "forven/scanner.py", "forven/portfolio/schema.py"} <= set(manifest["files"])
+    assert runtime_health.portfolio_runtime(manifest["fingerprint"])["daemon_matches_disk"] is True
+    assert runtime_health.portfolio_runtime(None)["daemon_matches_disk"] is None
+    assert runtime_health.portfolio_runtime("sensitive value")["daemon"] is None
+    monkeypatch.setattr(runtime_health, "compute_runtime_code_fingerprint", lambda: {"fingerprint": "b"*64})
+    changed = runtime_health.portfolio_runtime(manifest["fingerprint"])
+    assert changed["api_matches_disk"] is changed["daemon_matches_disk"] is False
+    monkeypatch.setattr(runtime_health, "compute_runtime_code_fingerprint", lambda: {"fingerprint": None})
+    assert runtime_health.portfolio_runtime(manifest["fingerprint"])["api_matches_disk"] is None
+
+
 def test_protection_health_reports_missing_and_stale_checks_without_private_data() -> None:
     from forven.control_plane.status import _protection_health
 

@@ -39,6 +39,7 @@ Safety rules (operator decisions):
 
 import json
 import logging
+import sqlite3
 import math
 from contextvars import ContextVar
 
@@ -50,6 +51,8 @@ from forven.db import get_db, get_db_immediate, kv_get, next_container_id
 from forven.execution_results import definitive_open_refusal, parse_close_receipt, parse_open_receipt
 from forven.exchange import books as books_mod
 from forven.exchange import risk as risk_mod
+from forven.portfolio import maker_close
+from forven.portfolio.stop_change import Authorization as StopAuthorization, Tightening
 from forven.sim.clock import get_now
 from forven.trade_state import (
     _coerce_optional_float,
@@ -450,7 +453,11 @@ def _live_close_trade(trade: dict, *, close_reason: str, note: str | None = None
     from forven import live_netting
     from forven.exchange.hyperliquid import close_position
 
+    from forven.db import get_db_best_effort
+    from forven.portfolio.timeline import exit_start, exit_report
+
     _recheck_before_action(trade)
+    exit_requested = exit_start(testnet, asset)
     try:
         if live_netting.active_for(vault):
             # NETTING-1: the coin's position is shared; the engine sends the order
@@ -459,23 +466,35 @@ def _live_close_trade(trade: dict, *, close_reason: str, note: str | None = None
                 asset, size, close_side, testnet=testnet, trade_id=str(trade.get("id") or "") or None,
             )
         else:
-            result = close_position(asset, size, close_side, testnet=testnet, vault_address=vault)
+            result = close_position(
+                asset, size, close_side, testnet=testnet, vault_address=vault,
+                close_lot=(str(trade["id"]), size),
+            )
     except Exception as exc:  # noqa: BLE001
+        exit_report(get_db_best_effort, str(trade["id"]), exit_requested, None, "unknown", size)
         raise _uncertain_close(str(trade["id"]), close_reason, size) from exc
     if not isinstance(result, dict):
         result = {}
     if result.get("error"):
+        exit_report(get_db_best_effort, str(trade["id"]), exit_requested, None, "unknown", size)
+        if result.get("execution_mode") == "maker_unconfirmed":
+            return _pending_close_status(str(trade["id"]))
         raise _uncertain_close(str(trade["id"]), close_reason, size)
 
     order_id = result.get("order_id") or result.get("oid")
     receipt = parse_close_receipt(result, size)
+    timing = exit_report(get_db_best_effort, str(trade["id"]), exit_requested, result, receipt.outcome, size)
     fill = receipt.fill_price
     extra = {
         "source": "manual",
         "manually_closed_at": _iso_now(),
         "manual_close_note": note,
+        **({"portfolio_exit_execution": timing} if timing else {}),
         "exit_exchange_order_id": str(order_id) if order_id is not None else None,
     }
+    confirmed = maker_close.manual_fill(result)
+    if confirmed is not None and confirmed.amount < size:
+        return _confirmed_manual_partial(trade, size, confirmed)
     if receipt.outcome == "filled" and fill is not None:
         closed = close_trade_record(
             str(trade["id"]),
@@ -485,6 +504,7 @@ def _live_close_trade(trade: dict, *, close_reason: str, note: str | None = None
             close_price_source="manual_live_close",
             closed_at=_iso_now(),
             extra_signal_data=extra,
+            close_receipt=confirmed,
         )
         if not closed or not closed.get("updated"):
             raise HTTPException(status_code=502, detail="Exchange closed but failed to persist close.")
@@ -576,16 +596,21 @@ def partial_close_paper_position(session_id: str, qty=None, pct=None) -> dict:
         return close_paper_position(session_id, reason="manual_partial_close (full)")
 
     booked_close_qty = close_qty
+    confirmed = None
     if _trade_is_live(trade):
         live_fill = _live_reduce(trade, close_qty)
         if live_fill is None:
             return {**_refresh(session_id), **_pending_close_status(str(trade["id"]))}
-        fill, booked_close_qty = live_fill
+        if isinstance(live_fill, maker_close.Confirmation):
+            confirmed = live_fill
+            fill, booked_close_qty = confirmed.price, confirmed.amount
+        else:
+            fill, booked_close_qty = live_fill
     else:
         fill = _fresh_manual_mark(session, trade)
         _recheck_before_action(trade)
 
-    _record_manual_reduction(trade, close_qty, booked_close_qty, fill)
+    _record_manual_reduction(trade, close_qty, booked_close_qty, fill, confirmed=confirmed)
     result = {**_refresh(session_id), "requested_close_size": close_qty, "closed_size": booked_close_qty}
     if booked_close_qty < close_qty:
         warning = (
@@ -596,7 +621,34 @@ def partial_close_paper_position(session_id: str, qty=None, pct=None) -> dict:
     return result
 
 
-def _record_manual_reduction(trade: dict, close_qty: float, booked_close_qty: float, fill: float) -> None:
+def _confirmed_manual_partial(trade: dict, size: float, confirmed: maker_close.Confirmation) -> dict:
+    """A matched IOC filled only a slice. Keep protection and never proceed with a flip."""
+    from forven.portfolio.sizing import decimal
+
+    _record_manual_reduction(trade, size, confirmed.amount, confirmed.price, confirmed=confirmed)
+    return {
+        "partial_close": True, "filled_size": confirmed.amount,
+        "residual_size": float(decimal(size) - decimal(confirmed.amount)),
+        "warning": "Only part of the position closed. Verify the remaining position before trading again.",
+    }
+
+
+def _record_manual_reduction(
+    trade: dict, close_qty: float, booked_close_qty: float, fill: float, *,
+    confirmed: maker_close.Confirmation | None = None,
+) -> None:
+    """Account for a netted slice until its parent and child have both committed."""
+    _commit_manual_reduction(trade, close_qty, booked_close_qty, fill, confirmed=confirmed)
+    if _trade_is_live(trade):
+        from forven import live_netting
+
+        live_netting.reduction_booked(str(trade["id"]), booked_close_qty)
+
+
+def _commit_manual_reduction(
+    trade: dict, close_qty: float, booked_close_qty: float, fill: float, *,
+    confirmed: maker_close.Confirmation | None = None,
+) -> None:
     """Book the confirmed slice and shrink its parent together, retaining pending state."""
     size = abs(float(trade["size"]))
     entry = (
@@ -634,6 +686,18 @@ def _record_manual_reduction(trade: dict, close_qty: float, booked_close_qty: fl
         # Exchange-adopted trade IDs can be ahead of the local counter.
         while conn.execute("SELECT 1 FROM trades WHERE id=?", (child_id,)).fetchone():
             child_id = next_container_id(conn, "E")
+        parent_sd = parse_trade_signal_data(parent["signal_data"])
+        if confirmed is not None:
+            claim = parent_sd.get(maker_close.KEY)
+            if (not isinstance(claim, dict) or confirmed.amount != booked_close_qty or confirmed.price != fill):
+                raise HTTPException(status_code=409, detail="The confirmed reduction changed. Check reconciliation.")
+            try:
+                maker_close.release(conn, parent_id, claim, fill=confirmed, child_id=child_id, manual_request=close_qty)
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail="The close claim changed. Check reconciliation.") from exc
+            return
+        if maker_close.KEY in parent_sd:
+            raise HTTPException(status_code=409, detail="An earlier close needs reconciliation.")
         conn.execute(
             """INSERT INTO trades
             (id, strategy, strategy_id, asset, symbol, direction, entry_price,
@@ -668,20 +732,22 @@ def _record_manual_reduction(trade: dict, close_qty: float, booked_close_qty: fl
             ),
         )
 
-        residual_size = round(max(size - booked_close_qty, 0.0), 8)
+        # Keep the full confirmed residual, even when it is below eight decimals.
+        from forven.portfolio.sizing import decimal
+
+        residual_size = float(max(decimal(size) - decimal(booked_close_qty), 0))
         # Shrink the parent and append an audit entry. The parent's `source` is left
         # untouched: a partial close does not hand the residual to the operator (use
         # Pause for that) — the strategy keeps managing what's left. A live position's
         # resting reduce-only stop is sized at-or-above the residual, so it still
         # protects the smaller position (reduce-only can't exceed it).
-        parent_sd = parse_trade_signal_data(parent["signal_data"])
         audit = parent_sd.get("partial_closes")
         audit = list(audit) if isinstance(audit, list) else []
         audit.append(
             {
                 "child_id": child_id,
-                "qty": round(booked_close_qty, 8),
-                "requested_qty": round(close_qty, 8),
+                "qty": booked_close_qty,
+                "requested_qty": close_qty,
                 "exit_price": fill,
                 "pnl_usd": round(pnl_usd, 4),
                 "at": closed_at,
@@ -694,7 +760,7 @@ def _record_manual_reduction(trade: dict, close_qty: float, booked_close_qty: fl
         )
 
 
-def _live_reduce(trade: dict, close_qty: float) -> tuple[float, float] | None:
+def _live_reduce(trade: dict, close_qty: float) -> tuple[float, float] | maker_close.Confirmation | None:
     """Reduce a live position and return confirmed ``(price, filled_size)``.
 
     Ambiguous and unfilled responses are left for reconciliation so an operator
@@ -709,19 +775,34 @@ def _live_reduce(trade: dict, close_qty: float) -> tuple[float, float] | None:
     from forven import live_netting
     from forven.exchange.hyperliquid import close_position
 
+    from forven.db import get_db_best_effort
+    from forven.portfolio.timeline import exit_start, exit_report
+
     _recheck_before_action(trade)
+    exit_requested = exit_start(testnet, asset)
     try:
         if live_netting.active_for(vault):
-            result = live_netting.close_position(asset, close_qty, close_side, testnet=testnet)  # NETTING-1
+            result = live_netting.close_position(
+                asset, close_qty, close_side, testnet=testnet, trade_id=str(trade["id"]),
+                lot_size=float(trade["size"]),
+            )
         else:
-            result = close_position(asset, close_qty, close_side, testnet=testnet, vault_address=vault)
+            result = close_position(
+                asset, close_qty, close_side, testnet=testnet, vault_address=vault,
+                close_lot=(str(trade["id"]), float(trade["size"])),
+            )
     except Exception as exc:  # noqa: BLE001
+        exit_report(get_db_best_effort, str(trade["id"]), exit_requested, None, "unknown", close_qty)
         raise _uncertain_close(str(trade["id"]), "manual_partial_close", close_qty) from exc
     if not isinstance(result, dict):
         result = {}
     if result.get("error"):
+        exit_report(get_db_best_effort, str(trade["id"]), exit_requested, None, "unknown", close_qty)
+        if result.get("execution_mode") == "maker_unconfirmed":
+            return None
         raise _uncertain_close(str(trade["id"]), "manual_partial_close", close_qty)
     receipt = parse_close_receipt(result, close_qty)
+    exit_report(get_db_best_effort, str(trade["id"]), exit_requested, result, receipt.outcome, close_qty)
     if receipt.outcome in {"unknown", "unfilled"} or receipt.fill_price is None or not receipt.filled_size:
         mark_trade_pending_close_reconcile(
             str(trade["id"]),
@@ -736,7 +817,7 @@ def _live_reduce(trade: dict, close_qty: float) -> tuple[float, float] | None:
             },
         )
         return None
-    return float(receipt.fill_price), float(receipt.filled_size)
+    return maker_close.manual_fill(result) or (float(receipt.fill_price), float(receipt.filled_size))
 
 
 # --------------------------------------------------------------------------- #
@@ -835,8 +916,10 @@ def open_manual_position(
 
 
 def _assert_live_open_bounds(
-    strategy_id, asset, direction, *, size, ref_price, stop_price, book,
-    testnet, exclude_trade_ids=None, context: str = "", leverage=None,
+    strategy_id: str, asset: str, direction: str, *, size: float, ref_price: float, stop_price: float,
+    book: str | None, testnet: bool, exclude_trade_ids: set[str] | None = None, context: str = "",
+    leverage: float | None = None, take_profit: float | None = None,
+    risk_fraction: float | None = None, ticket_usd: str | None = None, request_id: str | None = None,
 ) -> None:
     """ORDER-BOUND-1: the three money bounds every REAL open must satisfy.
 
@@ -885,6 +968,101 @@ def _assert_live_open_bounds(
     if not ok:
         raise HTTPException(status_code=409, detail=f"{context}Blocked by portfolio budget: {why}")
 
+    from forven.db import get_db_best_effort
+    from forven.portfolio.guards import entry_hold
+
+    if hold := entry_hold(get_db_best_effort, exclude=exclude_trade_ids or ()):
+        raise HTTPException(status_code=409, detail=f"{context}{hold}. Reconcile live positions first.")
+
+    import time
+
+    from forven import daemon, live_netting
+    from forven.exchange.hyperliquid import strict_bound
+    from forven.portfolio.book import current_equity
+    from forven.portfolio.sizing import positive
+
+    try:
+        vault = books_mod.book_address(book)
+        netted = live_netting.active_for(vault)
+        scope = daemon.account_scope(testnet)
+        with get_db_best_effort() as conn:
+            verified = current_equity(conn, network="mainnet", account_scope=scope,
+                                      now_ms=time.time_ns()//1_000_000, netted=netted)
+        if verified != positive(real_equity):
+            raise ValueError("equity_changed")
+        bound = strict_bound(
+            trade_id="preflight", strategy_id=strategy_id, asset=asset, direction=direction, units=size,
+            reference=ref_price, stop=stop_price, testnet=testnet, vault=vault,
+            netted=netted, manual=True, take_profit=take_profit,
+        )
+        if risk_fraction is not None and bound.adverse_risk > positive(risk_fraction) * verified:
+            raise ValueError("allocation_exceeded")
+        if ticket_usd is not None and bound.adverse_risk > positive(ticket_usd):
+            raise ValueError("ticket_budget_exceeded")
+        if request_id:
+            from forven.portfolio.guards import entry_identity
+
+            event = entry_identity(
+                account=bound.account_tag, strategy=strategy_id, asset=asset, side=direction,
+                data={"source": "manual", "manual_open_idempotency_key": request_id},
+                now_ms=time.time_ns() // 1_000_000,
+            )
+            with get_db_best_effort() as conn:
+                if conn.execute("SELECT 1 FROM portfolio_strict_intents WHERE event_key=?", (event,)).fetchone():
+                    raise ValueError("entry_event_already_claimed")
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=f"{context}Order bounds unavailable ({exc}).") from exc
+    except Exception as exc:
+        raise HTTPException(status_code=409, detail=f"{context}Cannot verify the order bounds.") from exc
+    for passed, detail in (
+        risk_mod.check_live_loss_at_stop(
+            size=size, price=float(bound.worst_price), stop_loss=float(bound.stop), equity=real_equity,
+        ),
+        risk_mod.check_live_strategy_ceiling(strategy_id, float(bound.valuation)),
+        risk_mod.check_live_portfolio_budget(
+            asset, direction, add_risk_usd=float(bound.adverse_risk), add_notional_usd=float(bound.valuation),
+            equity=real_equity, book=book, exclude_trade_ids=exclude_trade_ids, leverage=leverage, require_mainnet=True,
+        ),
+    ):
+        if not passed:
+            raise HTTPException(status_code=409, detail=f"{context}Blocked at the IOC limit: {detail}")
+
+
+def _size_manual_risk(
+    asset: str,
+    direction: str,
+    equity: float,
+    risk_fraction: float,
+    reference: float,
+    stop: float,
+    leverage: float,
+) -> tuple[float, str]:
+    """A percentage ticket fixes a maximum loss, never an exact number of lots."""
+    from forven.exchange import hyperliquid as hl
+    from forven.portfolio.sizing import bounded_units, fmt, positive
+    from forven.scanner import _live_size_step
+
+    try:
+        url = hl.constants.MAINNET_API_URL
+        step = positive(_live_size_step(asset, url))
+        worst, upper = hl.entry_prices(asset, reference, buy=direction == "long", url=url)
+        risk = positive(equity) * positive(risk_fraction)
+        quantity = bounded_units(
+            risk_usd=risk,
+            worst=positive(worst),
+            upper=positive(upper),
+            stop=positive(hl.round_to_tick(stop, asset, url)),
+            step=step,
+            notional_usd=positive(equity) * positive(leverage),
+        )
+        if quantity <= 0 or positive(float(quantity)) != quantity:
+            raise ValueError("lot_unavailable")
+        return float(quantity), fmt(risk)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=409, detail="Cannot fit a verified lot into the requested risk."
+        ) from exc
+
 
 def _live_open(
     session_id: str, strategy_id: str, asset: str, direction: str, *, size: float | None,
@@ -931,6 +1109,11 @@ def _live_open(
     testnet = _live_testnet()
     from forven.exchange.hyperliquid import get_account_value, market_order, set_leverage
 
+    from forven.sim.clock import is_sim_active as _is_sim_active
+
+    ticket_usd = None
+    normalized_idempotency_key = str(idempotency_key or "").strip() or None
+    reserved_risk = min(allocation, risk_fraction) if risk_fraction else allocation
     resolved_size = _coerce_optional_float(size)
     if resolved_size is None or resolved_size <= 0:
         if risk_fraction is None:
@@ -947,13 +1130,19 @@ def _live_open(
                 or account.get("source") != "exchange" or account.get("degraded", False) is not False):
             raise HTTPException(status_code=502, detail="Percentage sizing needs a current, positive wallet balance.")
         verify_review_target(live=True)
-        risk_fraction = min(allocation, risk_fraction)
         reference_price = _fresh_manual_mark(_resolve_session(session_id))
-        resolved_size, _ = risk_mod.calculate_position_size(
-            asset=asset, direction=direction, entry_price=reference_price,
-            stop_loss_price=stop_loss_price, account_equity=equity,
-            risk_pct=risk_fraction, leverage=leverage,
-        )
+        if not testnet and not _is_sim_active():
+            if reserved_risk < risk_fraction:
+                raise HTTPException(status_code=409, detail="Available risk has changed. Review a smaller ticket.")
+            resolved_size, ticket_usd = _size_manual_risk(
+                asset, direction, equity, reserved_risk, reference_price, _parsed_stop, leverage,
+            )
+        else:
+            resolved_size, _ = risk_mod.calculate_position_size(
+                asset=asset, direction=direction, entry_price=reference_price,
+                stop_loss_price=stop_loss_price, account_equity=equity,
+                risk_pct=reserved_risk, leverage=leverage,
+            )
     if resolved_size is None or not math.isfinite(resolved_size) or resolved_size <= 0:
         raise HTTPException(status_code=400, detail="Position size must be finite and positive.")
 
@@ -975,7 +1164,6 @@ def _live_open(
     # same helper before its close leg, so this call is the backstop for it, not the
     # first look. The sim/testnet skip is repeated here purely so the exempt paths
     # do not pay for a mark fetch the bounds would discard.
-    from forven.sim.clock import is_sim_active as _is_sim_active
 
     if not testnet and not _is_sim_active():
         reference_price = _fresh_manual_mark(_resolve_session(session_id))
@@ -983,7 +1171,8 @@ def _live_open(
             strategy_id, asset, direction,
             size=float(resolved_size), ref_price=reference_price,
             stop_price=float(_parsed_stop), book=book, testnet=testnet,
-            exclude_trade_ids=exclude_trade_ids, leverage=leverage,
+            exclude_trade_ids=exclude_trade_ids, leverage=leverage, take_profit=take_profit_price,
+            risk_fraction=reserved_risk, ticket_usd=ticket_usd, request_id=normalized_idempotency_key,
         )
 
     if not math.isfinite(reference_price) or reference_price <= 0:
@@ -992,20 +1181,11 @@ def _live_open(
     if take_profit_price is not None:
         _validate_protective_level("take_profit", take_profit_price, reference_price, direction)
     _recheck_open_target(session_id, strategy_id, asset, live=True, flipping=bool(exclude_trade_ids))
-    try:
-        leverage_result = set_leverage(
-            asset, float(leverage), testnet=testnet, vault_address=vault
-        )
-    except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"Could not set exchange leverage: {exc}") from exc
-    if isinstance(leverage_result, dict) and leverage_result.get("error"):
-        raise HTTPException(
-            status_code=502,
-            detail=f"Could not set exchange leverage: {leverage_result.get('error')}",
-        )
-
     side = "buy" if direction == "long" else "sell"
-    normalized_idempotency_key = str(idempotency_key or "").strip()[:160] or None
+    if not normalized_idempotency_key and not testnet and not _is_sim_active():
+        raise HTTPException(status_code=422, detail="A mainnet opening order requires an Idempotency-Key.")
+    if normalized_idempotency_key and len(normalized_idempotency_key) > 160:
+        raise HTTPException(status_code=422, detail="The request ID exceeds 160 characters.")
     # NETTING-1: through the engine the entry carries no stop/target order of its
     # own. Forven enforces the levels and the coin keeps one disaster stop.
     from forven import live_netting
@@ -1026,19 +1206,29 @@ def _live_open(
         signal["manual_open_idempotency_key"] = normalized_idempotency_key
     if netted:
         signal["netting"] = True
+        signal["netting_account"] = live_netting._stop_account(testnet)
     if take_profit_price is not None:
         signal.update(take_profit_price=take_profit_price, take_profit_source="manual")
-    reserved_risk = min(allocation, risk_fraction) if risk_fraction else allocation
-    trade_id = _open_trade_db_safe(
-        strategy_id=strategy_id, asset=asset, direction=direction, entry=reference_price,
-        size=float(resolved_size), risk_pct=reserved_risk,
-        leverage=leverage, signal_data=signal, execution_type="live", book=book,
-    )
+    if ticket_usd is not None:
+        signal["manual_risk_budget_usd"] = ticket_usd
+    from forven.portfolio import binding
+
     try:
-        risk_mod.register(
-            trade_id, asset, direction, strategy_id, reserved_risk,
-            reference_price, execution_type="live", book=book,
+        trade_id = risk_mod.bind_position(
+            lambda conn: _open_trade_db_safe(
+                strategy_id=strategy_id, asset=asset, direction=direction, entry=reference_price,
+                size=float(resolved_size), risk_pct=reserved_risk, leverage=leverage,
+                signal_data=signal, execution_type="live", book=book, _conn=conn,
+            ),
+            lambda tid, conn: risk_mod.register(
+                tid, asset, direction, strategy_id, reserved_risk, reference_price,
+                execution_type="live", book=book, _conn=conn,
+            ),
         )
+    except binding.RegistrationFailure as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    entry_options = {}
+    try:
         # An operator can halt trading or switch the account while the local
         # reservation is being written. Recheck before the first order attempt.
         verify_review_target(live=True)
@@ -1047,8 +1237,55 @@ def _live_open(
         allowed, reason = risk_mod.is_trading_allowed()
         if not allowed:
             raise HTTPException(status_code=409, detail=f"Trading halted — {reason}")
+        if not testnet and not _is_sim_active():
+            from forven.exchange.hyperliquid import strict_bound
+            from forven.exchange.risk import recheck_entry as recheck
+
+            entry_options["entry_bound"] = strict_bound(
+                trade_id=trade_id, strategy_id=strategy_id, asset=asset, direction=direction,
+                units=resolved_size, reference=reference_price, stop=_parsed_stop, testnet=testnet,
+                vault=vault, netted=netted, manual=True, take_profit=take_profit_price,
+                manual_request=normalized_idempotency_key,
+            )
+            try:
+                recheck(entry_options["entry_bound"], (
+                    f"manual-open:{normalized_idempotency_key}" if normalized_idempotency_key else f"{trade_id}:open"
+                ))
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=f"Entry authorization changed ({exc}).") from exc
+        try:
+            leverage_result = set_leverage(
+                asset, float(leverage), testnet=testnet, vault_address=vault, **entry_options,
+            )
+        except risk_mod.SubmissionPending:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=502, detail=f"Could not set exchange leverage: {exc}") from exc
+        if entry_options and (not isinstance(leverage_result, dict) or leverage_result.get("status") != "ok"):
+            raise HTTPException(status_code=502, detail="The exchange did not confirm leverage.")
+        if isinstance(leverage_result, dict) and leverage_result.get("error"):
+            raise HTTPException(
+                status_code=502,
+                detail=f"Could not set exchange leverage: {leverage_result.get('error')}",
+            )
+        verify_review_target(live=True)
+        if reviewed_account.get() is not None or reviewed_session.get() is not None:
+            # Our provisional row is already visible. Re-read the reviewed
+            # identity here without treating that row as a second position.
+            fresh_session = _resolve_action_session(session_id)
+            symbol = str(fresh_session.get("symbol") or "").strip().upper()
+            if (fresh_session.get("strategy_id") != strategy_id or not _session_is_live(fresh_session)
+                    or (trading_domain._normalize_asset_key(symbol) or symbol.split("/", 1)[0]) != asset):
+                raise HTTPException(status_code=409, detail="The strategy changed. Refresh and review the action again.")
+        allowed, reason = risk_mod.is_trading_allowed()
+        if not allowed:
+            raise HTTPException(status_code=409, detail=f"Trading halted — {reason}")
+    except risk_mod.SubmissionPending as exc:
+        raise HTTPException(status_code=409, detail="Entry already claimed. Reconcile the original order.") from exc
     except Exception as exc:
         reason = "Live risk registration failed. Check Diagnostics before retrying."
+        if entry_options:
+            risk_mod.confirm_entry_refusal(entry_options["entry_bound"])
         _fail_unfilled_open_trade(trade_id, str(exc.detail) if isinstance(exc, HTTPException) else reason)
         if isinstance(exc, HTTPException):
             raise
@@ -1062,8 +1299,9 @@ def _live_open(
                 idempotency_key=(
                     f"manual-open:{normalized_idempotency_key}"
                     if normalized_idempotency_key
-                    else None
+                    else f"{trade_id}:open"
                 ),
+                **entry_options,
             )
         else:
             result = market_order(
@@ -1073,13 +1311,16 @@ def _live_open(
                 idempotency_key=(
                     f"manual-open:{normalized_idempotency_key}"
                     if normalized_idempotency_key
-                    else None
+                    else f"{trade_id}:open"
                 ),
+                **entry_options,
             )
     except Exception as exc:
         result = exc
     refusal = definitive_open_refusal(result)
     if refusal:
+        if entry_options:
+            risk_mod.confirm_entry_refusal(entry_options["entry_bound"])
         _fail_unfilled_open_trade(trade_id, refusal)
         raise HTTPException(status_code=502, detail=refusal)
     if not isinstance(result, dict) or result.get("error"):
@@ -1091,6 +1332,10 @@ def _live_open(
     stop_oid = result.get("stop_order_id")
     tp_oid = result.get("take_profit_order_id")
     updates = {}
+    if result.get("portfolio_execution"):
+        from forven.portfolio.execution import clean_receipt
+
+        updates["portfolio_execution"] = clean_receipt(result["portfolio_execution"])
     if entry_oid is not None:
         updates.update(entry_exchange_order_id=str(entry_oid), exchange_order_id=str(entry_oid))
     if stop_oid is not None:
@@ -1221,7 +1466,7 @@ def _recover_unpersisted_manual_entry(
 
 def _open_trade_db_safe(
     *, strategy_id, asset, direction, entry, size, risk_pct, leverage, signal_data,
-    execution_type, book=None,
+    execution_type, book=None, _conn: sqlite3.Connection | None = None,
 ) -> str:
     """Open a trade via the canonical path (unique-open index = one-per-asset)."""
     from forven.scanner import _open_trade_db
@@ -1236,7 +1481,7 @@ def _open_trade_db_safe(
             strat_id=strategy_id, asset=asset, direction=direction, entry=entry,
             size=size, risk_pct=risk_pct, leverage=leverage,
             signal_data=signal_data, execution_type=execution_type, book=book,
-            cross_strategy_dedup=False,
+            cross_strategy_dedup=False, _conn=_conn,
         )
     except Exception as exc:  # noqa: BLE001
         if "idx_trades_unique_open" in str(exc):
@@ -1267,6 +1512,199 @@ _PROTECTIVE_FIELDS = {
 }
 
 
+def _check_stop_change(trade: dict, proposed: float | None) -> StopAuthorization | Tightening | None:
+    """Widening a mainnet stop spends risk. Restoring or tightening one must stay possible."""
+    from forven.sim.clock import is_sim_active
+
+    if not _trade_is_live(trade) or is_sim_active() or _live_testnet():
+        return
+    if proposed is None:
+        raise HTTPException(status_code=409, detail="A live position must retain its protective stop.")
+    from forven.portfolio.sizing import positive
+    from forven.portfolio.protection import stop_price
+    from forven.portfolio.stop_change import same_position
+
+    sd = parse_trade_signal_data(trade.get("signal_data"))
+    side = _normalize_trade_direction(trade.get("direction"))
+    sign = 1 if side == "long" else -1
+    current = _coerce_optional_float(stop_price(sd))
+    # Check the full replacement, excluding the old charge once. Include
+    # additional loss from the current mark when giving back locked profits.
+    from forven import daemon
+    from forven.db import get_db_best_effort
+    from forven.portfolio.book import current_equity
+    from forven.portfolio.guards import entry_hold, generation
+    from forven.scanner import _get_real_account_equity
+
+    try:
+        trade_id = str(trade["id"])
+        strategy = str(trade.get("strategy_id") or trade.get("strategy") or "")
+        scope = daemon.account_scope(False)
+        stop = positive(proposed)
+        if not sd.get("netting"):
+            from forven.exchange import hyperliquid as hl
+
+            stop = positive(hl.round_to_tick(float(stop), trade["asset"], hl.constants.MAINNET_API_URL))
+        if not current or current <= 0 or sign * (stop - positive(current)) >= 0:
+            return Tightening(trade_id, scope, stop, bool(sd.get("netting")))
+        with get_db_best_effort() as conn:
+            from forven.portfolio.book import kv
+            from forven.price_snapshot import PRICE_MAX_AGE_SECONDS
+            from forven.portfolio.book import timestamp
+
+            conn.execute("BEGIN")
+            same_position(conn, trade)
+            token = generation(conn, strategy)
+            now = int(get_now().timestamp() * 1000)
+            equity = current_equity(
+                conn, network="mainnet", account_scope=scope, now_ms=now, netted=bool(sd.get("netting"))
+            )
+            state = kv(conn, "daemon_state")
+            checked = timestamp(state.get("last_tick_ts"))
+            if not checked or not 0 <= now - checked <= PRICE_MAX_AGE_SECONDS * 1000:
+                raise ValueError("stale_mark")
+            mark = positive(state["last_prices"][trade["asset"]])
+        if hold := entry_hold(get_db_best_effort):
+            raise ValueError(hold)
+        if not risk_mod.is_trading_allowed()[0]:
+            raise ValueError("trading_halted")
+        if positive(_get_real_account_equity()) != equity:
+            raise ValueError("equity_changed")
+        entry = positive(trade.get("fill_entry_price"))
+        qty = positive(trade.get("size"))
+        charge = qty * max(sign * (entry - stop), sign * (mark - stop))
+        if (
+            sign * (mark - stop) <= 0
+            or charge > positive(risk_mod.resolve_live_per_trade_risk_cap()) * equity
+        ):
+            raise ValueError("per_trade_cap")
+        ok, why = risk_mod.check_live_portfolio_budget(
+            trade["asset"],
+            side,
+            add_risk_usd=float(charge),
+            add_notional_usd=float(max(mark, entry) * qty),
+            equity=float(equity),
+            book=trade.get("book"),
+            exclude_trade_ids={trade_id},
+            leverage=sd.get("exchange_leverage", trade.get("leverage")),
+        )
+        if not ok:
+            raise HTTPException(status_code=409, detail=f"Stop unchanged. {why}")
+        return StopAuthorization(
+            trade_id,
+            strategy,
+            token,
+            scope,
+            equity,
+            mark,
+            stop,
+            charge,
+            positive(current),
+            bool(sd.get("netting")),
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        reason = str(exc) if isinstance(exc, ValueError) else "risk evidence unavailable"
+        raise HTTPException(
+            status_code=409, detail=f"Stop unchanged. Cannot authorize a wider stop ({reason})."
+        ) from exc
+
+
+def _commit_protective_stop(
+    approval: StopAuthorization | Tightening,
+    trade: dict,
+    *,
+    source: str,
+    vault: str | None,
+) -> None:
+    """Install reduce-only protection, commit its risk and only then retire the prior stop."""
+    from forven import daemon, live_netting
+    from forven.mark_watcher import invalidate_armed_cache
+    from forven.portfolio.stop_change import note_cancellation
+
+    sd = parse_trade_signal_data(trade["signal_data"])
+    existing = sd.get("exchange_stop_order_id")
+    asset = trade["asset"]
+    new_oid = None
+    updates = {
+        "stop_loss_price": float(approval.stop),
+        "stop_loss": float(approval.stop),
+        "stop_loss_source": source,
+        "sl_adjusted_at": _iso_now(),
+    }
+
+    def same_wallet() -> bool:
+        return (
+            not _live_testnet()
+            and daemon.account_scope(False) == approval.account
+            and _live_vault_for_trade(trade) == vault
+            and (
+                not approval.netted
+                or isinstance(approval, Tightening)
+                or live_netting._stop_account(False) == sd.get("netting_account")
+            )
+        )
+
+    def cancel_or_track(oid: object) -> None:
+        try:
+            cleared = same_wallet() and _cancel_live_order(asset, oid, vault)
+            with get_db_immediate(timeout_seconds=0.5) as conn:
+                latest = conn.execute(
+                    "SELECT signal_data FROM trades WHERE id=?", (approval.trade_id,)
+                ).fetchone()
+                if latest:
+                    data = parse_trade_signal_data(latest["signal_data"])
+                    note_cancellation(data, str(oid), pending=not cleared)
+                    conn.execute(
+                        "UPDATE trades SET signal_data=? WHERE id=?", (json.dumps(data), approval.trade_id)
+                    )
+        except Exception:
+            log.error(
+                "Unverified reduce-only stop after edit on %s. Reconcile before adding risk.",
+                approval.trade_id,
+                exc_info=True,
+            )
+
+    try:
+        _recheck_before_action(trade)
+        if not same_wallet():
+            raise ValueError("account_changed")
+        if approval.netted:
+            updates["effective_stop_price"] = float(approval.stop)
+        else:
+            new_oid = _place_live_protective("stop_loss", trade, float(approval.stop), vault)
+            if not new_oid or str(new_oid) == str(existing):
+                new_oid = None
+                raise ValueError("replacement_not_confirmed")
+            updates.update(
+                exchange_stop_order_id=str(new_oid),
+                exchange_stop_requested=True,
+                exchange_stop_price=float(approval.stop),
+            )
+        _recheck_before_action(trade)
+        if not same_wallet() or (
+            isinstance(approval, StopAuthorization) and not risk_mod.is_trading_allowed()[0]
+        ):
+            raise ValueError("authorization_changed")
+        with get_db_immediate(timeout_seconds=0.5) as conn:
+            approval.commit(conn, trade, updates, now_ms=int(get_now().timestamp() * 1000))
+    except Exception as exc:
+        if new_oid:
+            cancel_or_track(new_oid)
+        if isinstance(exc, HTTPException):
+            raise
+        reason = str(exc) if isinstance(exc, ValueError) else "risk evidence unavailable"
+        raise HTTPException(
+            status_code=409, detail=f"Stop unchanged. Refresh and review ({reason})."
+        ) from exc
+    if approval.netted:
+        invalidate_armed_cache()
+        live_netting.after_fill(asset, testnet=False)
+    elif existing:
+        cancel_or_track(existing)
+
+
 def _adjust_protective(session_id: str, session: dict, trade: dict, kind: str, price) -> dict:
     price_key, source_key, ts_key, oid_key = _PROTECTIVE_FIELDS[kind]
     parsed = _manual_number(price, kind.replace("_", " ").capitalize())
@@ -1282,6 +1720,8 @@ def _adjust_protective(session_id: str, session: dict, trade: dict, kind: str, p
     vault = _live_vault_for_trade(trade) if live else None
     _recheck_before_action(trade)
 
+    approval = _check_stop_change(trade, parsed) if kind == "stop_loss" else None
+
     if parsed is None:
         # Clear the level (and cancel the resting exchange order, if live).
         if live and existing_oid and not _cancel_live_order(trade.get("asset"), existing_oid, vault):
@@ -1296,6 +1736,9 @@ def _adjust_protective(session_id: str, session: dict, trade: dict, kind: str, p
 
     mid = _paper_mid(session, trade)
     _validate_protective_level(kind, parsed, mid, direction)
+    if approval:
+        _commit_protective_stop(approval, trade, source="manual", vault=vault)
+        return _refresh(session_id)
 
     updates = {price_key: float(parsed), source_key: "manual", ts_key: _iso_now()}
     if live:
@@ -1482,7 +1925,8 @@ def flip_position(session_id: str) -> dict:
             strategy_id, asset, opposite,
             size=size, ref_price=rev_mark, stop_price=rev_stop,
             book=open_book, testnet=_live_testnet(),
-            exclude_trade_ids={old_id}, context="Flip blocked — ", leverage=leverage,
+            exclude_trade_ids={old_id}, context="Flip blocked — ", leverage=leverage, take_profit=rev_target,
+            risk_fraction=budget, request_id=f"flip:{old_id}",
         )
         pending_close = _live_close_trade(trade, close_reason="manual_flip_close")
         if pending_close:
@@ -1492,6 +1936,7 @@ def flip_position(session_id: str) -> dict:
             size=size, risk_pct=None, leverage=leverage,
             stop_loss_price=rev_stop,
             take_profit_price=rev_target,
+            idempotency_key=f"flip:{old_id}",
             exclude_trade_ids={old_id},
         )
         return {**_refresh(session_id), **(pending or {})}
@@ -1639,8 +2084,11 @@ def _apply_levels_to_open_trade(trade: dict, levels: dict) -> dict:
 
     updates: dict = {}
     if new_sl is not None and new_sl > 0:
-        applied = True
-        if live:
+        approval = _check_stop_change(trade, new_sl)
+        if approval:
+            _commit_protective_stop(approval, trade, source="execution_profile", vault=vault)
+        applied = approval is None
+        if live and not approval:
             old_oid = sd.get("exchange_stop_order_id")
             # PLACE-BEFORE-CANCEL: confirm the NEW resting stop on the exchange BEFORE
             # cancelling the old one. If the replacement is rejected (returns None or raises),

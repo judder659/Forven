@@ -17,8 +17,8 @@ passes through (hyperliquid.market_order), with four microstructure checks:
 Liquidity truth is always the MAINNET public info API — testnet books are
 empty mirrors, and liquidity is a property of the real market. Reads are
 unauthenticated. FAIL CLOSED: if market data cannot be fetched, the open is
-refused (closes never route through this guard — market_order is open-only;
-closes use close_position's reduce-only path).
+refused. Reduce-only exits use close_position independently. Non-reduce-only
+netting adjustments can increase the opposite position and keep this guard.
 
 All thresholds are operator-editable via the risk settings section.
 """
@@ -43,10 +43,10 @@ _INFO_TIMEOUT_SECONDS = 10
 
 _LIQUIDITY_DEFAULTS = {
     "live_min_daily_volume_usd": 5_000_000.0,
-    "live_max_spread_bps": 50.0,
+    "live_max_spread_bps": 20.0,
     "live_book_depth_window_bps": 100.0,
     "live_max_book_participation_pct": 25.0,
-    "live_max_price_impact_bps": 50.0,
+    "live_max_price_impact_bps": 25.0,
 }
 
 # metaAndAssetCtxs is one payload for the whole universe — cache it briefly so
@@ -131,23 +131,29 @@ def fetch_l2_book(asset: str) -> tuple[list[dict], list[dict]] | None:
     try:
         resp = _post_info({"type": "l2Book", "coin": asset_u})
         levels = (resp or {}).get("levels") if isinstance(resp, dict) else None
-        if not isinstance(levels, list) or len(levels) < 2:
+        if not isinstance(levels, list) or len(levels) != 2 or resp.get("coin", asset_u) != asset_u:
             return None
         parsed: list[list[dict]] = []
-        for side in levels[:2]:
+        for index, side in enumerate(levels):
+            if not isinstance(side, list) or not side:
+                return None
             rows = []
-            for lvl in side or []:
-                try:
-                    px = float(lvl.get("px"))
-                    sz = float(lvl.get("sz"))
-                except (TypeError, ValueError, AttributeError):
-                    continue
-                if px > 0 and sz > 0:
-                    rows.append({"px": px, "sz": sz})
+            for lvl in side:
+                if not isinstance(lvl, dict) or any(isinstance(lvl.get(k), bool) for k in ("px", "sz")):
+                    return None
+                px, sz = float(lvl["px"]), float(lvl["sz"])
+                if not math.isfinite(px * sz) or px <= 0 or sz <= 0:
+                    return None
+                if rows and (px >= rows[-1]["px"] if index == 0 else px <= rows[-1]["px"]):
+                    return None
+                rows.append({"px": px, "sz": sz})
             parsed.append(rows)
-        bids, asks = parsed[0], parsed[1]
-        if not bids or not asks:
+        bids, asks = parsed
+        if bids[0]["px"] >= asks[0]["px"]:
             return None
+        from forven.portfolio.execution import record_book
+
+        record_book(levels[0][0], levels[1][0], resp.get("time"), asset=asset_u)
         return bids, asks
     except Exception as exc:
         log.warning("Liquidity guard: l2Book fetch failed for %s: %s", asset_u, exc)
@@ -216,7 +222,7 @@ def check_order_liquidity(asset: str, is_buy: bool, size: float, mid: float) -> 
         order_notional = max(float(size), 0.0) * max(float(mid), 0.0)
     except (TypeError, ValueError):
         order_notional = 0.0
-    if order_notional <= 0:
+    if not math.isfinite(order_notional) or order_notional <= 0:
         return False, f"liquidity guard: cannot dollar-size the {asset_u} order (size={size}, mid={mid})"
     detail["order_notional_usd"] = round(order_notional, 2)
 
@@ -260,14 +266,28 @@ def check_order_liquidity(asset: str, is_buy: bool, size: float, mid: float) -> 
     bids, asks = book
     best_bid, best_ask = bids[0]["px"], asks[0]["px"]
     book_mid = (best_bid + best_ask) / 2.0
-    if book_mid <= 0 or best_ask <= best_bid * 0.5:
+    if not math.isfinite(book_mid) or book_mid <= 0 or best_ask <= best_bid:
         reason = f"liquidity guard: {asset_u} book is degenerate (bid={best_bid}, ask={best_ask})"
         _record(asset_u, is_buy, False, reason, detail)
         return False, reason
 
     spread_bps = (best_ask - best_bid) / book_mid * 1e4
-    detail["spread_bps"] = round(spread_bps, 2)
     max_spread = _setting(settings, "live_max_spread_bps")
+    # Bar-close air-pocket guard: if spread momentarily blows out right at candle close,
+    # pause briefly once and re-read L2 so market makers can refill before rejecting.
+    if spread_bps > max_spread:
+        time.sleep(1.5)
+        refreshed = fetch_l2_book(asset_u)
+        if refreshed is not None:
+            r_bids, r_asks = refreshed
+            r_bid, r_ask = r_bids[0]["px"], r_asks[0]["px"]
+            r_mid = (r_bid + r_ask) / 2.0
+            if math.isfinite(r_mid) and r_mid > 0 and r_ask > r_bid:
+                bids, asks = r_bids, r_asks
+                best_bid, best_ask, book_mid = r_bid, r_ask, r_mid
+                spread_bps = (best_ask - best_bid) / book_mid * 1e4
+                detail["air_pocket_retried"] = True
+    detail["spread_bps"] = round(spread_bps, 2)
     if spread_bps > max_spread:
         reason = (
             f"liquidity guard: {asset_u} spread {spread_bps:,.1f}bps exceeds the "

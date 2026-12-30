@@ -7,7 +7,7 @@
 	import { replaceOriginals } from '$lib/settings/values';
 	import { focusSettingsSection } from '$lib/settings/navigation';
 	import { SETTINGS_AREAS, SETTINGS_MANIFEST, type SettingsAreaId } from '$lib/settings/manifest';
-	import { clearDirty, dirtyFields, savingSettings } from '$lib/settings/dirty';
+	import { clearDirty, dirtyFields, savingSettings, researchGuard } from '$lib/settings/dirty';
 	import { STORAGE_GUARD, type StorageGuard } from '$lib/settings/storage';
 	import { openWizard } from '$lib/stores/setupWizard';
 
@@ -112,8 +112,10 @@
 	}
 
 	function allowArea(hash: string): boolean {
-		if (parseHash(hash) === 'data' || (!archive.dirty && !archive.saving)) return true;
-		if (!archive.saving) {
+		const next = parseHash(hash);
+		if ((next === 'data' || (!archive.dirty && !archive.saving))
+			&& (next === 'backtesting' || (!$researchGuard.dirty && !$researchGuard.saving))) return true;
+		if (!archive.saving && !$researchGuard.saving) {
 			pendingAreaHash = hash;
 			pendingLeaveUrl = null;
 			leavePromptOpen = true;
@@ -186,7 +188,7 @@
 
 	// A reload or closed tab can't use the in-app prompt; ask the browser to warn.
 	function handleBeforeUnload(event: BeforeUnloadEvent): void {
-		if (!archive.dirty && !archive.saving && get(dirtyFields).size === 0 && !get(savingSettings)) return;
+		if (!$researchGuard.dirty && !$researchGuard.saving && !archive.dirty && !archive.saving && get(dirtyFields).size === 0 && !get(savingSettings)) return;
 		event.preventDefault();
 		event.returnValue = '';
 	}
@@ -197,11 +199,11 @@
 			confirmedLeave = false;
 			return;
 		}
-		if (archive.saving || get(savingSettings)) {
+		if (archive.saving || $researchGuard.saving || get(savingSettings)) {
 			navigation.cancel();
 			return;
 		}
-		if (!archive.dirty && get(dirtyFields).size === 0) return;
+		if (!$researchGuard.dirty && !archive.dirty && get(dirtyFields).size === 0) return;
 		// Cancel and surface a styled in-app prompt instead of a native dialog.
 		navigation.cancel();
 		pendingAreaHash = null;
@@ -218,7 +220,7 @@
 	function confirmLeave(): void {
 		leavePromptOpen = false;
 		if (pendingAreaHash !== null) {
-			// Only the archive panel unmounts. Keep unrelated global edits.
+			// Only the local panel unmounts. Keep unrelated global edits.
 			const hash = pendingAreaHash;
 			pendingAreaHash = null;
 			archive = { dirty: false, saving: false };
@@ -327,7 +329,8 @@
 				</h2>
 				<p class="text-xs text-sc-ink2">
 					{#if pendingAreaHash !== null}
-						Leaving Data will discard your unsaved archive edits. Other settings edits will be kept.
+						{#if $researchGuard.dirty}Leaving Research will discard unsaved changes in the Research panel.
+						{:else}Leaving Data will discard your unsaved archive edits.{/if} Other settings edits will be kept.
 					{:else}
 						You have unsaved settings changes. Leaving this page will discard them.
 					{/if}

@@ -1,0 +1,89 @@
+{
+  "billing": {
+    "guard": [
+      false,
+      "Daily LLM cost cap reached: $0.07 spent (incl. $0.07 estimated for unpriced models) >= $0.05 cap. Agent tasks are paused until tomorrow or until the cap is raised (settings.agent_daily_cost_cap_usd)."
+    ],
+    "usage": {
+      "cost_usd": 0,
+      "input_tokens": 10000,
+      "model_id": "unpriced-model",
+      "n": 1,
+      "output_tokens": 1000,
+      "provider": "test-provider",
+      "total_tokens": 11000
+    },
+    "yield_spend": {
+      "strategy-developer": 0.0
+    }
+  },
+  "cached_return_ids": [],
+  "fit_selected": "older1",
+  "guard_on_read_error": [
+    true,
+    "within cap: $0.00/$0.05"
+  ],
+  "leg_text": "Losing side leg in bidirectional strategy: long leg (21 trades, -0.05%, PF 0.70). Fix that direction or register a single-direction strategy.",
+  "net": -1.0,
+  "no_data": {
+    "direction_priority": "balanced",
+    "effective_bets": 2.0,
+    "long_trade_share": 0.5,
+    "mean_pairwise_corr": 0.0
+  },
+  "overnight": {
+    "entries": 1,
+    "exits": 1,
+    "total_pnl_usd": 1.0
+  },
+  "performance": [
+    {
+      "avg_pnl": 0.001,
+      "best_trade": 0.001,
+      "losses": 0,
+      "open_count": 0,
+      "strategy": "S01",
+      "total_pnl_usd": 1.0,
+      "total_trades": 1,
+      "wins": 1,
+      "worst_trade": 0.001
+    }
+  ],
+  "return_count_from_two_points": 90,
+  "sparse_pair": 1.0,
+  "submissions": [
+    {
+      "ok": true,
+      "task_id": 1
+    },
+    {
+      "ok": true,
+      "task_id": 1
+    },
+    [
+      {
+        "id": 1,
+        "status": "pending",
+        "text": "First distinct idea"
+      }
+    ]
+  ],
+  "unmatched_peer": {
+    "base_share_pct": 20.0,
+    "basis_usd": 250.0,
+    "effective_share_pct": 25.0,
+    "multiplier": 1.25,
+    "open_corr_sum": 0.0,
+    "open_peers_matched": 0,
+    "reason": "open_book_corr"
+  },
+  "visible_results": [
+    "current1"
+  ],
+  "window": {
+    "audit_spend": null,
+    "since": "2026-09-01T01:00:00+00:00",
+    "strategy_count": 1
+  },
+  "zero_sharpe": 2.01
+}

@@ -1,5 +1,7 @@
 /** Open-position legs, their live P&L and the stop · entry · mark · target ladder. */
+import type { DeskMode } from '$lib/api/desk';
 import type { PaperPosition, PaperTradingSession } from '$lib/api/paper';
+import { markedPnlUsd } from '$lib/utils/livePnl';
 import { num, parseTs, timeframeMs } from './format';
 import { assetOf } from './market';
 
@@ -23,7 +25,7 @@ export interface Leg {
 	book: string | null;
 	manualPause: boolean;
 	source: string | null;
-	/** Server's mark and unrealized P&L at its last refresh; ticks adjust from here. */
+	/** Snapshot values. Only paper books carry forward the server P&L offset. */
 	serverMark: number | null;
 	serverPnl: number | null;
 	/** The leg the manual controls act on (the backend targets the first open leg). */
@@ -84,7 +86,7 @@ export function legsOf(session: PaperTradingSession | null | undefined): Leg[] {
 export interface LegMath {
 	mark: number;
 	pnl: number;
-	/** Loss if the stop fills, in dollars (positive). */
+	/** Absolute entry-to-stop distance in dollars, used to calculate R. */
 	risk: number | null;
 	/** P&L in multiples of the risk to the stop. */
 	r: number | null;
@@ -99,12 +101,12 @@ export interface LegMath {
 	inProfit: boolean;
 }
 
-export function legMath(leg: Leg, mark: number, leverage: number, timeframe: string, now: number): LegMath {
-	const sign = leg.side === 'short' ? -1 : 1;
-	// Keep the server's unrealized figure (it can include costs) and move it with the mark.
-	const pnl = leg.serverPnl !== null && leg.serverMark !== null
-		? leg.serverPnl + (mark - leg.serverMark) * leg.size * sign
-		: (mark - leg.entry) * leg.size * sign;
+export function legMath(leg: Leg, mark: number, leverage: number, timeframe: string, now: number, mode: DeskMode): LegMath {
+	// Paper books can include costs. Live exchange snapshots may cover several
+	// strategies or a different mark, so always price the individual fill.
+	const pnl = mode === 'paper' && leg.serverPnl !== null && leg.serverMark !== null
+		? leg.serverPnl + markedPnlUsd(leg.serverMark, mark, leg.size, leg.side)
+		: markedPnlUsd(leg.entry, mark, leg.size, leg.side);
 	const risk = leg.stop !== null ? Math.abs(leg.entry - leg.stop) * leg.size : null;
 	const lev = leverage > 0 ? leverage : 1;
 	const margin = (leg.entry * leg.size) / lev;
@@ -123,6 +125,13 @@ export function legMath(leg: Leg, mark: number, leverage: number, timeframe: str
 		barsHeld: heldMs !== null ? Math.floor(heldMs / timeframeMs(timeframe)) : null,
 		inProfit: leg.side === 'short' ? mark < leg.entry : mark > leg.entry,
 	};
+}
+
+/** Reprice the current leg at a stop, retaining any costs already in paper P&L. */
+export function stopPnlUsd(leg: Leg, math: LegMath | null, stop: number | null): number | null {
+	if (!math || !(math.mark > 0) || stop === null || stop <= 0 || leg.entryUnconfirmed) return null;
+	const estimate = math.pnl + markedPnlUsd(math.mark, stop, leg.size, leg.side);
+	return Number.isFinite(estimate) ? estimate : null;
 }
 
 export interface LadderMark {

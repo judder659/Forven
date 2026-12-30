@@ -85,7 +85,8 @@ def extrapolate_strategy_spec(
     """Reconstruct a structured, tagged StrategySpec from source text.
 
     Returns {ok, spec?, inferred_fields?, assumptions?, claimed_edge?, error_code?}.
-    Never raises.
+    Provider failures are returned as data. A worker's billing/ownership
+    hold must reach its runner before any follow-up writes can be attempted.
     """
     text = str(artifact_text or "").strip()
     if not text:
@@ -99,6 +100,10 @@ def extrapolate_strategy_spec(
     try:
         raw = caller(prompt)
     except Exception as exc:  # pragma: no cover — provider failure
+        from forven.agent_context import BillingHold, ClaimLost, current_claim
+
+        if current_claim.get() and isinstance(exc, (BillingHold, ClaimLost)):
+            raise
         log.warning("extrapolation LLM call failed: %s", exc)
         return {"ok": False, "error_code": "llm_unavailable", "error": str(exc)}
 

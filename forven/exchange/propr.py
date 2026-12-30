@@ -77,6 +77,7 @@ import requests
 from forven.circuit_breaker import propr_account_breaker, propr_trade_breaker
 from forven.config import load_config, propr_enabled
 from forven.db import kv_get
+from forven.exchange.entry_guard import require_incumbent_signer
 
 log = logging.getLogger("forven.exchange.propr")
 
@@ -166,6 +167,7 @@ def _assert_propr_open_allowed() -> None:
     refuses, which is the safe direction for an entry (and cannot strand a
     position, because exits go through _assert_propr_reduce_allowed instead).
     """
+    require_incumbent_signer()
     _assert_propr_integration_enabled()
     if allow_live():
         return
@@ -205,6 +207,7 @@ def _assert_propr_reduce_allowed() -> None:
     The integration flag still applies: with FORVEN_PROPR_ENABLED unset there
     is no Propr session to be exiting from in the first place.
     """
+    require_incumbent_signer()
     _assert_propr_integration_enabled()
 
 
@@ -326,7 +329,9 @@ def get_base_url() -> str:
 
 def _request(method: str, path: str, *, breaker, body=None, params=None,
              timeout: float = _REQUEST_TIMEOUT_S, retries: int = 2):
-    """Breaker-guarded Propr REST call. Raises ProprApiError on any failure."""
+    """Breaker-guarded Propr REST call. Deny mirror writes outside incumbent mode."""
+    if method != "GET":
+        require_incumbent_signer()
     key = get_api_key()
     if not key:
         raise ProprApiError(
@@ -339,6 +344,8 @@ def _request(method: str, path: str, *, breaker, body=None, params=None,
         if not breaker.can_execute():
             raise ProprApiError(0, f"circuit breaker '{breaker.name}' is open")
         try:
+            if method != "GET":
+                require_incumbent_signer()
             resp = requests.request(
                 method,
                 url,

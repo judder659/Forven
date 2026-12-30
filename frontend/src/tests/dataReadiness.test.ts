@@ -6,6 +6,7 @@ vi.mock('$lib/api/core', () => ({ fetchApi: core.fetchApi }));
 import {
 	checkReadiness,
 	getSeriesFingerprint,
+	downloadHref,
 	getStrategyReadiness,
 	getVenueDivergence,
 	readinessFixHref,
@@ -48,6 +49,12 @@ describe('data readiness client', () => {
 		).toBe('/data/get?symbol=ETH-USDT&timeframe=4h&venue=hyperliquid%3Aperp&history=all');
 		expect(readinessFixHref({ action: 'none', label: 'x' })).toBeNull();
 		expect(readinessFixHref(null)).toBeNull();
+	});
+
+	it('preserves the requested series and distinguishes candles only from default add-ons', () => {
+		const series = { symbol: 'ETH-USDT', timeframe: '4h', venue: 'okx:perp', history: { mode: 'all' as const } };
+		expect(downloadHref({ ...series, streams: [] })).toBe('/data/get?symbol=ETH-USDT&timeframe=4h&venue=okx%3Aperp&history=all&streams=');
+		expect(downloadHref({ ...series, venue: 'canonical', streams: ['oi'] })).toContain('&streams=oi');
 	});
 
 	it('derives the streams a rule spec reads', () => {

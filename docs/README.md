@@ -12,6 +12,10 @@ Use this folder as the source of truth for onboarding and day-to-day operation.
 
 ## Specialized Docs
 
+- [Hyperliquid reporting receipts](EXCHANGE_RECEIPTS.md) covers historical backfills, the optional capture timer and reconciliation limits.
+- [Research missions and agent redesign](agent-research-implementation-plan.md) sets out the five phases, dependencies, operator demonstrations and rollout decisions.
+- [Discoveries pilot](agent-research/phase-3-pilot.md) walks through saving and checking a completed comparison after changing agents or disconnecting models.
+- [Phase 0 audit](audits/phase-0/README.md), [development readiness](phase-0-implementation-plan.md) and [release readiness](agent-research/release-readiness.md) distinguish the evidence needed for an isolated paper pilot from qualification for distribution.
 - [Application reliability improvements](app-reliability-improvements.md): research workflows, execution evidence, diagnostics, and restart behavior
 - [Strategy input preflight](strategy-input-preflight.md): check required research inputs before generating a candidate
 - [GITHUB_WEBHOOK_SETUP.md](GITHUB_WEBHOOK_SETUP.md): optional GitHub push webhook auto-update flow

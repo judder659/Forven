@@ -347,3 +347,30 @@ def test_identity_fault_is_not_recorded_as_a_refused_exit(forven_db) -> None:
             "SELECT signal_type, block_reason FROM scanner_signal_results WHERE id IN (?, ?)", (exit_id, entry_id))}
     assert rows["exit"] == "no_actionable_position_or_order"
     assert rows["entry"] == reason
+
+
+def test_missing_exit_reference_survives_fill_finalization_and_old_echoes(forven_db: Path) -> None:
+    from datetime import datetime, timezone
+
+    from forven.api_domains import trading_journal
+    from forven.monitoring import run_slippage_monitor
+    from forven.trade_state import close_trade_record, mark_trade_pending_close_reconcile
+
+    _trade("exit-no-price", status="OPEN", opened_at=datetime.now(timezone.utc).isoformat(),
+           signal_data=json.dumps({"exit_reference_unavailable": True}))
+    pending = mark_trade_pending_close_reconcile("exit-no-price",signal_exit_price=102)
+    assert pending["signal_exit_price"] is None
+    assert pending["signal_data"]["pending_close_requested_exit_price"] == 102
+    scanner._update_trade_fill("exit-no-price",103,"exit",signal_price=102,mark_price=102)
+    result = close_trade_record("exit-no-price",signal_exit_price=103,exit_price=103,close_reason="signal")
+    assert result["signal_exit_price"] is None
+    with get_db() as conn:
+        row = conn.execute("SELECT * FROM trades WHERE id='exit-no-price'").fetchone()
+        assert row["exit_price"] == row["fill_exit_price"] == 103
+        assert row["pnl_usd"] == 6 and row["signal_exit_price"] is None
+        # Old records may contain the fill as its own benchmark.
+        conn.execute("UPDATE trades SET signal_exit_price=103,exit_slippage_bps=0 WHERE id='exit-no-price'")
+    assert run_slippage_monitor()["candidate_samples"] == 0
+    fill = trading_journal.build_fills("live")["fills"][0]
+    assert fill["signal_exit_price"] is fill["exit_slippage_bps"] is None
+    assert fill["exit_price"] == 103

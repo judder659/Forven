@@ -1,21 +1,24 @@
 <script lang="ts">
 	import { createEventDispatcher, onDestroy, onMount } from 'svelte';
+	import DeskConfirmDialog, { type ConfirmSpec } from '$lib/components/trading/desk/DeskConfirmDialog.svelte';
+	import { runReview } from '$lib/utils/agentsHub/runReview';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/stores';
-	import type { TaskContainer } from '$lib/api';
 	import {
 		dismissAgentRun,
 		forEachRun,
 		listAgentRuns,
 		resumeAgentRun,
 		type AgentFleet,
+		type AgentRun,
 	} from '$lib/api/agentsHub';
 	import { addToast } from '$lib/stores/processTracker';
 	import { createRealtimeRefresh } from '$lib/utils/realtime';
 	import { typeLabel } from '$lib/utils/agentsHub/agents';
-	import { fmtCost, fmtSeconds, fmtTokens, plural } from '$lib/utils/agentsHub/format';
+	import { fmtCost, fmtSpend, fmtSeconds, fmtTokens, plural } from '$lib/utils/agentsHub/format';
 	import { TONE_PILL, type Tone } from '$lib/utils/forge/status';
 	import { ago, parseUtc, shortDateTime } from '$lib/utils/forge/time';
+	import { missionHref, missionOwned, runStatusLabel as statusLabel } from './missions/display';
 
 	export let fleet: AgentFleet | null = null;
 	export let now = Date.now();
@@ -25,8 +28,8 @@
 	type Bucket = 'all' | 'running' | 'pending' | 'attention' | 'blocked' | 'failed' | 'done' | 'stopped';
 	const BUCKETS: Array<{ id: Bucket; label: string; statuses: string[] }> = [
 		{ id: 'all', label: 'All', statuses: [] },
-		{ id: 'running', label: 'Running', statuses: ['running'] },
-		{ id: 'pending', label: 'Queued', statuses: ['pending', 'paused_manual'] },
+		{ id: 'running', label: 'Running', statuses: ['running', 'mission_running'] },
+		{ id: 'pending', label: 'Queued', statuses: ['pending', 'paused_manual', 'mission_pending', 'mission_paused'] },
 		{ id: 'attention', label: 'Needs a look', statuses: ['blocked', 'failed', 'error'] },
 		{ id: 'blocked', label: 'Blocked', statuses: ['blocked'] },
 		{ id: 'failed', label: 'Failed', statuses: ['failed', 'error'] },
@@ -34,17 +37,38 @@
 		{ id: 'stopped', label: 'Cancelled', statuses: ['cancelled', 'rejected'] },
 	];
 	// Old deep links (?status=failed from the dashboard, the Brain page, the roster).
-	const STATUS_ALIASES: Record<string, Bucket> = { error: 'failed', paused_manual: 'pending', reviewed: 'done', cancelled: 'stopped', rejected: 'stopped' };
+	const STATUS_ALIASES: Record<string, Bucket> = {
+		error: 'failed', paused_manual: 'pending', reviewed: 'done', cancelled: 'stopped', rejected: 'stopped',
+		mission_running: 'running', mission_pending: 'pending', mission_paused: 'pending',
+	};
 	const DISMISSIBLE = new Set(['failed', 'error', 'cancelled', 'blocked', 'rejected']);
+
+	function agentName(row: AgentRun, names: Record<string, string>) {
+		if (row.type === 'review_experiment' || row.agent_id === '@skeptic') return 'Skeptic';
+		return names[row.agent_id] ?? (row.agent_id || 'MCP');
+	}
+
+	function canResume(row: AgentRun): boolean {
+		return row.status === 'blocked' && !missionOwned(row);
+	}
+
+	function canDismiss(row: AgentRun): boolean {
+		return DISMISSIBLE.has(row.status) && (!missionOwned(row) ||
+			(row.mission_terminal === true && row.mission_dismissible !== false));
+	}
+
+	function selectable(row: AgentRun): boolean {
+		return !missionOwned(row) || canDismiss(row);
+	}
 
 	let bucket: Bucket = 'all';
 	let agentFilter = '';
 	let search = '';
-	let rows: TaskContainer[] = [];
+	let rows: AgentRun[] = [];
 	let loading = true;
 	let error: string | null = null;
 	let selected = new Set<number>();
-	let inspect: TaskContainer | null = null;
+	let inspect: AgentRun | null = null;
 	let busy: string | null = null;
 
 	function readUrl() {
@@ -71,18 +95,35 @@
 		void goto(`${url.pathname}${url.search}`, { replaceState: true, keepFocus: true, noScroll: true });
 	}
 
+	let revision = 0;
+	let review: ConfirmSpec | null = null;
+	let refusal = '';
+
+	function invalidate() {
+		rows = [];
+		inspect = null;
+		selected = new Set();
+		if (!busy) review = null;
+	}
+
 	async function load() {
+		const request = ++revision;
+		if (loading) { invalidate(); refusal = ''; }
 		const spec = BUCKETS.find((item) => item.id === bucket) ?? BUCKETS[0];
 		error = null;
 		try {
-			rows = await listAgentRuns({ statuses: spec.statuses, agentId: agentFilter || undefined, limit: 400 });
+			const next = await listAgentRuns({ statuses: spec.statuses, agentId: agentFilter || undefined, limit: 400 });
+			if (request !== revision) return;
+			rows = next;
 			const ids = new Set(rows.map((row) => row.id));
 			selected = new Set([...selected].filter((id) => ids.has(id)));
 			if (inspect) inspect = rows.find((row) => row.id === inspect?.id) ?? null;
 		} catch (err) {
+			if (request !== revision) return;
+			invalidate();
 			error = err instanceof Error ? err.message : 'Could not load runs.';
 		} finally {
-			loading = false;
+			if (request === revision) loading = false;
 		}
 	}
 
@@ -114,11 +155,18 @@
 		void load();
 		realtime.start();
 	});
-	onDestroy(() => realtime.stop());
+	onDestroy(() => { revision++; realtime.stop(); });
 
 	/** Totals from the fleet summary (server-side, dismissed runs excluded); none for open-ended buckets. */
 	function count(id: Bucket, source: AgentFleet | null, agentId: string): number | null {
 		if (!source) return null;
+		if (source.run_counts) {
+			if (id !== 'running' && id !== 'blocked' && id !== 'failed' && id !== 'attention') return null;
+			return Object.entries(source.run_counts).reduce((total, [key, counts]) => {
+				if (agentId && key !== agentId) return total;
+				return total + (id === 'attention' ? counts.blocked + counts.failed : counts[id]);
+			}, 0);
+		}
 		const agents = agentId ? source.agents.filter((item) => item.id === agentId) : source.agents;
 		const sum = (pick: (agent: (typeof agents)[number]) => number) => agents.reduce((total, agent) => total + pick(agent), 0);
 		if (id === 'blocked') return sum((agent) => agent.blocked);
@@ -134,18 +182,23 @@
 		if (value === 'done' || value === 'completed' || value === 'reviewed') return 'ok';
 		if (value === 'failed' || value === 'error') return 'fail';
 		if (value === 'blocked') return 'caution';
-		if (value === 'running') return 'info';
-		if (value === 'pending' || value === 'paused_manual') return 'wait';
+		if (value === 'running' || value === 'mission_running') return 'info';
+		if (['pending', 'paused_manual', 'mission_pending', 'mission_paused'].includes(value)) return 'wait';
 		return 'idle';
 	}
 
-	function seconds(row: TaskContainer, clock: number): number | null {
+	function seconds(row: AgentRun, clock: number): number | null {
 		const start = parseUtc(row.started_at);
-		const end = parseUtc(row.completed_at) ?? (String(row.status) === 'running' ? clock : null);
+		const end = parseUtc(row.completed_at) ?? (statusLabel(row.status) === 'running' ? clock : null);
 		return start !== null && end !== null && end >= start ? (end - start) / 1000 : null;
 	}
 
-	function when(row: TaskContainer): unknown {
+	function runCost(row: AgentRun): string {
+		if (row.spend_details) return fmtSpend(row.spend_details);
+		return typeof row.cost_usd === 'number' && row.cost_usd > 0 ? fmtCost(row.cost_usd) : '—';
+	}
+
+	function when(row: AgentRun): unknown {
 		return row.completed_at ?? row.started_at ?? row.created_at;
 	}
 
@@ -159,10 +212,12 @@
 					.includes(query),
 			)
 		: rows;
-	$: selectedRows = shown.filter((row) => selected.has(row.id));
-	$: resumableSelected = selectedRows.filter((row) => row.status === 'blocked').map((row) => row.id);
-	$: dismissibleSelected = selectedRows.filter((row) => DISMISSIBLE.has(String(row.status))).map((row) => row.id);
-	$: allShownSelected = shown.length > 0 && shown.every((row) => selected.has(row.id));
+	$: if (inspect && !shown.some(row => row.id === inspect?.id)) inspect = null;
+	$: selectableRows = shown.filter(selectable);
+	$: selectedRows = selectableRows.filter((row) => selected.has(row.id));
+	$: resumableSelected = selectedRows.filter(canResume).map((row) => row.id);
+	$: dismissibleSelected = selectedRows.filter(canDismiss).map((row) => row.id);
+	$: allShownSelected = selectableRows.length > 0 && selectableRows.every((row) => selected.has(row.id));
 
 	function toggleRow(id: number) {
 		const next = new Set(selected);
@@ -172,18 +227,39 @@
 	}
 
 	function toggleAll() {
-		selected = allShownSelected ? new Set() : new Set(shown.map((row) => row.id));
+		selected = allShownSelected ? new Set() : new Set(selectableRows.map((row) => row.id));
 	}
 
-	async function run(kind: 'resume' | 'dismiss', ids: number[]) {
-		if (ids.length === 0) return;
-		const verb = kind === 'resume' ? 'Resume' : 'Dismiss';
-		if (ids.length > 1 && !confirm(`${verb} ${plural(ids.length, 'run')}?${kind === 'resume' ? ' Each continues from its saved checkpoint and uses model spend.' : ' They leave the attention list; the history keeps them.'}`)) return;
+	function run(kind: 'resume' | 'dismiss', ids: number[]) {
+		if (!ids.length || busy || loading || error) return;
+		const eligible = kind === 'resume' ? canResume : canDismiss;
+		const snapshot = shown.filter(row => ids.includes(row.id) && eligible(row));
+		if (snapshot.length !== ids.length) return;
+		const key = (row: AgentRun) => JSON.stringify([row.id, row.agent_id, row.status, row.error, row.mission_id]);
+		const keys = snapshot.map(key);
+		refusal = '';
+		review = runReview(kind, ids, snapshot.map(row => [
+			row.display_id || '#' + row.id,
+			[agentName(row, names), row.error || statusLabel(row.status), 'Spent so far ' + runCost(row)].join(' · '),
+		]), async () => {
+			if (busy) return;
+			const current = shown.filter(row => ids.includes(row.id) && eligible(row)).map(key);
+			if (loading || error || keys.some(value => !current.includes(value))) {
+				refusal = 'The runs changed. Review the current list before trying again.';
+				review = null;
+				return;
+			}
+			try { await apply(kind, ids); }
+			finally { busy = null; review = null; }
+		});
+	}
+
+	async function apply(kind: 'resume' | 'dismiss', ids: number[]) {
 		busy = kind;
 		const result = await forEachRun(ids, (id) => (kind === 'resume' ? resumeAgentRun(id) : dismissAgentRun(id)));
-		busy = null;
 		if (result.ok > 0) addToast(`${kind === 'resume' ? 'Resumed' : 'Dismissed'} ${plural(result.ok, 'run')}.`, 'success');
 		if (result.failed.length > 0) {
+			refusal = result.failed.map(item => `#${item.id} · ${item.error}`).join(' / ');
 			addToast(`${plural(result.failed.length, 'run')} could not be ${kind === 'resume' ? 'resumed' : 'dismissed'}: ${result.failed[0].error}`, 'error', undefined, 9000);
 		}
 		selected = new Set();
@@ -211,6 +287,9 @@
 				{#each fleet?.agents ?? [] as agent (agent.id)}
 					<option value={agent.id}>{agent.name}</option>
 				{/each}
+				{#if (fleet?.has_reviews || agentFilter === '@skeptic' || rows.some(row => row.agent_id === '@skeptic')) && !fleet?.agents.some(agent => agent.id === '@skeptic')}
+					<option value="@skeptic">Skeptic</option>
+				{/if}
 			</select>
 			<input type="search" class="w-56 rounded-md border border-sc-line2 bg-sc-panel px-2.5 py-1 text-[12px] text-sc-ink outline-none placeholder:text-sc-ink4 focus:border-sc-ink4" placeholder="Search title, strategy, model, error…" bind:value={search} aria-label="Search runs" />
 		</div>
@@ -225,8 +304,9 @@
 		</div>
 	{/if}
 
+	{#if refusal}<p role="alert" class="break-words text-xs text-red-400">{refusal}</p>{/if}
 	{#if error}
-		<p class="m-0 rounded-md border border-[#e5574f]/40 bg-[#e5574f]/10 px-3 py-2 text-[12px] text-[#f2956f]">{error}</p>
+		<p role="alert" class="m-0 rounded-md border border-[#e5574f]/40 bg-[#e5574f]/10 px-3 py-2 text-[12px] text-[#f2956f]">{error} <button type="button" class="underline" on:click={() => { loading = true; void load(); }}>Retry</button></p>
 	{/if}
 
 	<div class="grid gap-3 xl:grid-cols-[minmax(0,1fr)_360px]">
@@ -234,7 +314,7 @@
 			<table class="w-full min-w-[860px] border-collapse text-left text-[12px]">
 				<thead>
 					<tr class="border-b border-sc-line text-[11px] text-sc-ink3">
-						<th class="w-8 px-3 py-2"><input type="checkbox" class="accent-[#7fb2ff]" checked={allShownSelected} on:change={toggleAll} aria-label="Select all shown runs" /></th>
+						<th class="w-8 px-3 py-2"><input type="checkbox" class="accent-[#7fb2ff]" disabled={!selectableRows.length} checked={allShownSelected} on:change={toggleAll} aria-label="Select all shown runs" /></th>
 						<th class="px-2 py-2 font-medium">Run</th>
 						<th class="px-2 py-2 font-medium">Agent</th>
 						<th class="px-2 py-2 font-medium">What</th>
@@ -250,20 +330,20 @@
 						{#each [0, 1, 2, 3, 4, 5] as i (i)}
 							<tr><td colspan="9" class="px-3 py-2"><div class="h-6 animate-pulse rounded bg-sc-raise/60"></div></td></tr>
 						{/each}
-					{:else if shown.length === 0}
+					{:else if shown.length === 0 && !error}
 						<tr><td colspan="9" class="px-3 py-8 text-center text-sc-ink3">{bucket === 'attention' ? 'Nothing blocked or failed. Nothing needs a look.' : 'No runs match this view.'}</td></tr>
 					{:else}
 						{#each shown as row (row.id)}
 							{@const status = String(row.status)}
 							{@const took = seconds(row, now)}
 							<tr class={`cursor-pointer align-top hover:bg-sc-hover ${inspect?.id === row.id ? 'bg-sc-raise/60' : ''}`} on:click={() => (inspect = row)} data-testid="agents-run-row">
-								<td class="px-3 py-2" on:click|stopPropagation><input type="checkbox" class="accent-[#7fb2ff]" checked={selected.has(row.id)} on:change={() => toggleRow(row.id)} aria-label={`Select ${row.display_id}`} /></td>
+								<td class="px-3 py-2" on:click|stopPropagation><input type="checkbox" class="accent-[#7fb2ff]" disabled={!selectable(row)} checked={selectable(row) && selected.has(row.id)} on:change={() => toggleRow(row.id)} aria-label={`Select ${row.display_id}`} /></td>
 								<td class="whitespace-nowrap px-2 py-2 font-plex-mono">
 									{#if row.display_id}
 										<a class="text-sc-ink hover:underline" href={`/tasks/${encodeURIComponent(row.display_id)}?returnTo=${encodeURIComponent('/agents?tab=tasks')}`} on:click|stopPropagation>{row.display_id}</a>
 									{:else}<span class="text-sc-ink3">#{row.id}</span>{/if}
 								</td>
-								<td class="whitespace-nowrap px-2 py-2 text-sc-ink2">{names[row.agent_id] ?? (row.agent_id || 'MCP')}</td>
+								<td class="whitespace-nowrap px-2 py-2 text-sc-ink2">{agentName(row, names)}</td>
 								<td class="max-w-[360px] px-2 py-2">
 									<span class="block truncate text-sc-ink" title={row.title}>{row.title || typeLabel(String(row.type ?? ''))}</span>
 									{#if row.error && (status === 'failed' || status === 'blocked' || status === 'error')}
@@ -272,15 +352,17 @@
 										<span class="block truncate text-[11px] text-sc-ink3">{typeLabel(String(row.type ?? ''))}{row.strategy_display_id || row.strategy_id ? ` · ${row.strategy_display_id || row.strategy_id}` : ''}</span>
 									{/if}
 								</td>
-								<td class="px-2 py-2"><span class={`inline-flex rounded border px-1.5 py-px text-[11px] ${TONE_PILL[tone(status)]}`}>{status === 'paused_manual' ? 'paused' : status}</span></td>
+								<td class="px-2 py-2"><span class={`inline-flex rounded border px-1.5 py-px text-[11px] ${TONE_PILL[tone(status)]}`}>{statusLabel(status)}</span></td>
 								<td class="whitespace-nowrap px-2 py-2 text-sc-ink3" title={shortDateTime(when(row))}>{ago(when(row), now)}</td>
 								<td class="whitespace-nowrap px-2 py-2 text-right font-plex-mono text-sc-ink2">{took !== null ? fmtSeconds(took) : '—'}</td>
-								<td class="whitespace-nowrap px-2 py-2 text-right font-plex-mono text-sc-ink2">{typeof row.cost_usd === 'number' && row.cost_usd > 0 ? fmtCost(row.cost_usd) : '—'}</td>
+								<td class="whitespace-nowrap px-2 py-2 text-right font-plex-mono text-sc-ink2">{runCost(row)}</td>
 								<td class="whitespace-nowrap px-3 py-2 text-right" on:click|stopPropagation>
-									{#if status === 'blocked'}
+									{#if missionOwned(row)}
+										<a class="text-[11.5px] text-[#a9cbff] hover:underline" href={missionHref(row.mission_id)}>Open mission</a>
+									{:else if canResume(row)}
 										<button type="button" class="text-[11.5px] text-[#a9cbff] hover:underline disabled:opacity-40" disabled={busy !== null} on:click={() => run('resume', [row.id])}>Resume</button>
 									{/if}
-									{#if DISMISSIBLE.has(status)}
+									{#if canDismiss(row)}
 										<button type="button" class="ml-2 text-[11.5px] text-sc-ink3 hover:text-sc-ink disabled:opacity-40" disabled={busy !== null} on:click={() => run('dismiss', [row.id])}>Dismiss</button>
 									{/if}
 								</td>
@@ -303,19 +385,19 @@
 					<div class="min-w-0">
 						<div class="flex items-center justify-between gap-2">
 							<span class="font-plex-mono text-[12px] text-sc-ink">{inspect.display_id ?? `#${inspect.id}`}</span>
-							<span class={`inline-flex rounded border px-1.5 py-px text-[11px] ${TONE_PILL[tone(status)]}`}>{status}</span>
+							<span class={`inline-flex rounded border px-1.5 py-px text-[11px] ${TONE_PILL[tone(status)]}`}>{statusLabel(status)}</span>
 						</div>
 						<p class="m-0 mt-1 text-[12.5px] text-sc-ink">{inspect.title || typeLabel(String(inspect.type ?? ''))}</p>
 					</div>
 					<dl class="m-0 grid grid-cols-[88px_minmax(0,1fr)] gap-x-2 gap-y-1 text-[11.5px]">
-						<dt class="text-sc-ink3">Agent</dt><dd class="m-0 text-sc-ink2">{names[inspect.agent_id] ?? inspect.agent_id}</dd>
+						<dt class="text-sc-ink3">Agent</dt><dd class="m-0 text-sc-ink2">{agentName(inspect, names)}</dd>
 						<dt class="text-sc-ink3">Kind</dt><dd class="m-0 text-sc-ink2">{typeLabel(String(inspect.type ?? ''))}</dd>
 						{#if inspect.strategy_id}<dt class="text-sc-ink3">Strategy</dt><dd class="m-0"><a class="font-plex-mono text-sc-ink hover:underline" href={`/lab/strategy/${encodeURIComponent(String(inspect.strategy_id))}`}>{inspect.strategy_display_id || inspect.strategy_id}</a>{#if inspect.strategy_stage}<span class="text-sc-ink3"> · {inspect.strategy_stage}</span>{/if}</dd>{/if}
 						<dt class="text-sc-ink3">Queued</dt><dd class="m-0 text-sc-ink2">{shortDateTime(inspect.created_at)}</dd>
 						<dt class="text-sc-ink3">Finished</dt><dd class="m-0 text-sc-ink2">{inspect.completed_at ? shortDateTime(inspect.completed_at) : '—'}</dd>
 						<dt class="text-sc-ink3">Took</dt><dd class="m-0 text-sc-ink2">{fmtSeconds(seconds(inspect, now))}</dd>
 						<dt class="text-sc-ink3">Model</dt><dd class="m-0 font-plex-mono text-sc-ink2">{[inspect.provider, inspect.model_id].filter(Boolean).join(' / ') || '—'}</dd>
-						<dt class="text-sc-ink3">Usage</dt><dd class="m-0 text-sc-ink2">{fmtTokens(Number(inspect.total_tokens ?? 0))} tokens · {typeof inspect.cost_usd === 'number' ? fmtCost(inspect.cost_usd) : '—'}</dd>
+						<dt class="text-sc-ink3">Usage</dt><dd class="m-0 text-sc-ink2">{fmtTokens(Number(inspect.total_tokens ?? 0))} tokens · {runCost(inspect)}</dd>
 						{#if Number(inspect.retry_count ?? 0) > 0}<dt class="text-sc-ink3">Retries</dt><dd class="m-0 text-sc-ink2">{inspect.retry_count}</dd>{/if}
 					</dl>
 					{#if inspect.error}
@@ -334,10 +416,12 @@
 						{#if inspect.display_id}
 							<a class="rounded-md bg-sc-ink px-3 py-1 text-[12px] font-medium text-black hover:bg-white" href={`/tasks/${encodeURIComponent(inspect.display_id)}?returnTo=${encodeURIComponent('/agents?tab=tasks')}`}>Open transcript</a>
 						{/if}
-						{#if status === 'blocked'}
+						{#if missionOwned(inspect)}
+							<a class="rounded-md border border-[#7fb2ff]/45 px-3 py-1 text-[12px] text-[#a9cbff] hover:border-[#7fb2ff]" href={missionHref(inspect.mission_id)}>Open mission</a>
+						{:else if canResume(inspect)}
 							<button type="button" class="rounded-md border border-[#7fb2ff]/45 px-3 py-1 text-[12px] text-[#a9cbff] hover:border-[#7fb2ff] disabled:opacity-40" disabled={busy !== null} on:click={() => inspect && run('resume', [inspect.id])}>Resume</button>
 						{/if}
-						{#if DISMISSIBLE.has(status)}
+						{#if canDismiss(inspect)}
 							<button type="button" class="rounded-md border border-sc-line2 px-3 py-1 text-[12px] text-sc-ink2 hover:border-sc-ink3 hover:text-sc-ink disabled:opacity-40" disabled={busy !== null} on:click={() => inspect && run('dismiss', [inspect.id])}>Dismiss</button>
 						{/if}
 					</div>
@@ -346,3 +430,7 @@
 		</aside>
 	</div>
 </div>
+
+{#if review}
+	<DeskConfirmDialog spec={review} busy={busy !== null} on:cancel={() => review = null} on:confirm={() => review?.run()} />
+{/if}

@@ -38,14 +38,17 @@ export function getVenueDivergence(symbol: string, timeframe = '1h'): Promise<Ve
 /** The Get-data page, pre-filled with a fix's download request:
  *  /data/get?symbol=&timeframe=&venue=&history=(all | <N>d | <start>..<end>)&streams=a,b */
 export function readinessFixHref(fix: ReadinessRequirement['fix']): string | null {
-	const item: DownloadRequestItem | undefined = fix?.request;
-	if (!item) return null;
+	return fix?.request ? downloadHref(fix.request) : null;
+}
+
+/** An explicit empty streams list means candles only, overriding wizard defaults. */
+export function downloadHref(item: DownloadRequestItem): string {
 	const history =
 		item.history.mode === 'all' ? 'all'
 		: item.history.mode === 'days' ? `${item.history.days}d`
 		: `${item.history.start}..${item.history.end}`;
 	const params = new URLSearchParams({ symbol: item.symbol, timeframe: item.timeframe, venue: item.venue, history });
-	if (item.streams?.length) params.set('streams', item.streams.join(','));
+	if (item.streams) params.set('streams', item.streams.join(','));
 	return `/data/get?${params.toString()}`;
 }
 

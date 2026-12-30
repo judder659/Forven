@@ -18,7 +18,8 @@ test('paper setup through the first offline result, search and report', async ({
 	expect(settings.mainnet_armed).toBe(false);
 	await page.goto('/');
 	const next = page.getByTestId('wizard-next-btn');
-	await expect(next).toHaveText(/Get started/);
+	await expect(page.getByRole('button', { name: 'Try the offline example' })).toBeVisible();
+	await expect(next).toHaveText(/Continue setup/);
 	await next.click();
 	await expect(next).toHaveText(/Continue with Paper Trading/);
 	await next.click();
@@ -81,6 +82,12 @@ test('paper setup through the first offline result, search and report', async ({
 	await page.reload();
 	await expect(page.getByText('Offline example', { exact: true })).toBeVisible();
 	await expect(page.getByRole('heading', { name: /adl/i }).first()).toBeVisible();
+	await expect(page.getByTestId('run-facts-id')).toHaveText(job.result_id);
+	await expect(page.getByTestId('report-oos')).toBeVisible();
+	await expect(page.locator('#runs-new-backtest')).toBeHidden();
+	await expect(page.getByRole('link', { name: 'Run a backtest', exact: true })).toHaveAttribute('href', '/backtest/new?strategy=adl');
+	await page.getByText('Set up another run', { exact: true }).click();
+	await expect(page.locator('#runs-new-backtest')).toBeVisible();
 	await page.goBack();
 	await expect(search).toHaveValue(job.result_id);
 	await page.goto('/data');

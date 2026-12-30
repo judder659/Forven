@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
+from decimal import Decimal, ROUND_DOWN
 from typing import Any
 
 import pandas as pd
@@ -105,39 +106,70 @@ def test_paper_equity_uses_the_accepted_starting_capital(forven_db: object) -> N
 
 
 @pytest.mark.parametrize("mode", ["full", "fixed", "fraction", "atr", "kelly"])
-@pytest.mark.parametrize("equity,leverage", [(500., 1.), (10000., 2.), (25000., 3.), (2500., 1.3)])
+@pytest.mark.parametrize("equity,leverage", [(500.0, 1.0), (10000.0, 2.0), (25000.0, 3.0), (2500.0, 1.3)])
 @pytest.mark.parametrize("direction", ["long", "short"])
-def test_sizing_formula_reaches_paper_and_live_unchanged(
-    forven_db: object, monkeypatch: pytest.MonkeyPatch, mode: str, equity: float, leverage: float, direction: str,
+def test_sizing_formula_preserved_before_live_lot_rounding(
+    forven_db: object,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    equity: float,
+    leverage: float,
+    direction: str,
 ) -> None:
-    controls = sizing.normalize_execution_controls({"sizing_mode": mode, "fixed_size": 125,
-                                                    "stop_loss_pct": 5, "risk_per_trade": .01,
-                                                    "atr_stop_multiplier": 2, "kelly_multiplier": .5})
-    price, distance = 103.1234567, .05
+    controls = sizing.normalize_execution_controls(
+        {
+            "sizing_mode": mode,
+            "fixed_size": 125,
+            "stop_loss_pct": 5,
+            "risk_per_trade": 0.01,
+            "atr_stop_multiplier": 2,
+            "kelly_multiplier": 0.5,
+        }
+    )
+    price, distance = 103.1234567, 0.05
     if mode == "full":
         expected_margin = equity
     elif mode == "fixed":
         expected_margin = 125
     elif mode == "kelly":
         # Two wins of 10%, one loss of 5%: half Kelly = .25.
-        expected_margin = equity * .25
+        expected_margin = equity * 0.25
     else:
-        expected_margin = equity * .01 / (distance * leverage)
-    fraction = sizing.size_fraction(controls, distance, leverage=leverage, initial_capital=equity,
-                                    current_equity=equity, closed_gross=[.1, -.05, .1])
+        expected_margin = equity * 0.01 / (distance * leverage)
+    fraction = sizing.size_fraction(
+        controls,
+        distance,
+        leverage=leverage,
+        initial_capital=equity,
+        current_equity=equity,
+        closed_gross=[0.1, -0.05, 0.1],
+    )
     assert equity * fraction == pytest.approx(expected_margin)
     expected_units = expected_margin * leverage / price
     strat = {"asset": "ETH", "params": {"execution_profile": controls}}
-    pos = {"entry_price": price, "size_fraction": fraction,
-           "stop_price": price * (1 - (1 if direction == "long" else -1) * distance)}
+    pos = {
+        "entry_price": price,
+        "size_fraction": fraction,
+        "stop_price": price * (1 - (1 if direction == "long" else -1) * distance),
+    }
     action = ReconcileAction("open", direction, "2026-09-08T12:00:00+00:00", position=pos)
     calls = _live_capture(monkeypatch, equity=equity, live_id="LIVE")
-    assert scanner._kernel_open_paper_trade("PAPER", strat, deepcopy(action), sizing_equity=equity, leverage=leverage)
-    assert scanner._kernel_open_live_trade("LIVE", strat, deepcopy(action), sizing_equity=equity, leverage=leverage)
+    assert scanner._kernel_open_paper_trade(
+        "PAPER", strat, deepcopy(action), sizing_equity=equity, leverage=leverage
+    )
+    assert scanner._kernel_open_live_trade(
+        "LIVE", strat, deepcopy(action), sizing_equity=equity, leverage=leverage
+    )
     assert _read_trade("PAPER", "paper")["size"] == pytest.approx(expected_units, rel=1e-12)
-    assert calls[0]["size"] == pytest.approx(expected_units, rel=1e-12)
+    # The request remains identical. ETH has four size decimals on this fake venue.
     sd = json.loads(_read_trade("LIVE", "live")["signal_data"])
-    assert sd["sizing_margin_usd"] == pytest.approx(expected_margin)
+    assert sd["sizing_requested_units"] == pytest.approx(expected_units, rel=1e-12)
+    stepped = float(
+        Decimal(str(sd["sizing_requested_units"])).quantize(Decimal(".0001"), rounding=ROUND_DOWN)
+    )
+    assert calls[0]["size"] == sd["sizing_submitted_units"] == stepped
+    assert sd["sizing_margin_usd"] == pytest.approx(stepped * price / leverage)
+    assert 0 <= expected_margin - sd["sizing_margin_usd"] + 1e-10 < 0.0001 * price / leverage
 
 
 @pytest.mark.parametrize("mode", ["fixed", "full", "fraction"])

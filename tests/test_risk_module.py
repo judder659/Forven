@@ -4,7 +4,7 @@ import json
 from datetime import timedelta
 from unittest.mock import patch
 
-from forven.db import get_db, kv_set
+from forven.db import get_db, kv_get, kv_set
 
 from forven.exchange.risk import (
     _get_risk_limits,
@@ -43,8 +43,8 @@ class TestModeAwareRiskLimits:
     def test_testnet_limits(self):
         with patch("forven.config.get_execution_mode", return_value="paper"):
             limits = _get_risk_limits()
-        assert limits["max_drawdown"] == 0.10
-        assert limits["daily_loss_limit"] == 0.05
+        assert limits["max_drawdown"] == 0.25
+        assert limits["daily_loss_limit"] == 0.08
         assert limits["max_risk_per_trade"] == 0.02
 
     def test_live_uses_testnet_limits(self):
@@ -55,8 +55,8 @@ class TestModeAwareRiskLimits:
     def test_mainnet_limits_are_tighter(self):
         with patch("forven.config.get_execution_mode", return_value="mainnet"):
             limits = _get_risk_limits()
-        assert limits["max_drawdown"] == 0.05
-        assert limits["daily_loss_limit"] == 0.03
+        assert limits["max_drawdown"] == 0.20
+        assert limits["daily_loss_limit"] == 0.06
         assert limits["max_risk_per_trade"] == 0.01
         assert limits["portfolio_budget"] == 0.01
 
@@ -202,6 +202,12 @@ class TestPositionSizing:
         assert cost_meta["risk_per_unit"] > plain_meta["risk_per_unit"]
 
 
+# Synthetic $10,000 accounts. A 26% drop breaches both network drawdown
+# profiles. A 9% drop breaches only the daily limit on either network.
+_DRAWDOWN_BREACH = 7_400.0
+_DAILY_BREACH = 9_100.0
+
+
 class TestKillSwitch:
     """Kill-switch triggers and resets."""
 
@@ -209,11 +215,11 @@ class TestKillSwitch:
         # Set HWM high, then report low equity. HALT-CONFIRM-1: a single
         # breaching tick must NOT latch — 3 consecutive breaches fire it.
         update_equity(10000.0)  # sets HWM
-        first = update_equity(8900.0)  # 11% drawdown > 10% limit (breach 1/3)
+        first = update_equity(_DRAWDOWN_BREACH)  # 26% drawdown (breach 1/3)
         assert first["kill_switch"] is False and first["action"] is None
-        second = update_equity(8900.0)  # breach 2/3
+        second = update_equity(_DRAWDOWN_BREACH)  # breach 2/3
         assert second["kill_switch"] is False and second["action"] is None
-        result = update_equity(8900.0)  # breach 3/3 — latches
+        result = update_equity(_DRAWDOWN_BREACH)  # breach 3/3 — latches
         assert result["action"] == "kill_switch"
         assert result["kill_switch"] is True
 
@@ -221,19 +227,21 @@ class TestKillSwitch:
         # HALT-CONFIRM-1: a clean tick between breaches resets the streak, so
         # isolated phantom reads can never accumulate into a latch.
         update_equity(10000.0)
-        update_equity(8900.0)  # breach 1/3
-        update_equity(8900.0)  # breach 2/3
+        update_equity(_DRAWDOWN_BREACH)  # breach 1/3
+        update_equity(_DRAWDOWN_BREACH)  # breach 2/3
+        assert kv_get("risk_state")["kill_switch_breach_streak"] == 2
         recovered = update_equity(9800.0)  # clean tick — streak resets
         assert recovered["kill_switch"] is False
-        update_equity(8900.0)  # breach 1/3 again
-        result = update_equity(8900.0)  # breach 2/3 — must still be unlatched
+        assert kv_get("risk_state")["kill_switch_breach_streak"] == 0
+        update_equity(_DRAWDOWN_BREACH)  # breach 1/3 again
+        result = update_equity(_DRAWDOWN_BREACH)  # breach 2/3 — must still be unlatched
         assert result["kill_switch"] is False and result["action"] is None
 
     def test_kill_switch_stays_active(self, forven_db):
         update_equity(10000.0)
-        update_equity(8900.0)  # breach 1/3
-        update_equity(8900.0)  # breach 2/3
-        update_equity(8900.0)  # breach 3/3 — triggers
+        update_equity(_DRAWDOWN_BREACH)  # breach 1/3
+        update_equity(_DRAWDOWN_BREACH)  # breach 2/3
+        update_equity(_DRAWDOWN_BREACH)  # breach 3/3 — triggers
         # Subsequent calls should still show kill_switch=True
         result = update_equity(9500.0)
         assert result["kill_switch"] is True
@@ -242,7 +250,7 @@ class TestKillSwitch:
     def test_kill_switch_blocks_trading(self, forven_db):
         update_equity(10000.0)
         for _ in range(3):  # HALT-CONFIRM-1: 3 breaches latch
-            update_equity(8900.0)
+            update_equity(_DRAWDOWN_BREACH)
         allowed, reason = is_trading_allowed()
         assert allowed is False
         assert "Kill-switch" in reason
@@ -254,7 +262,7 @@ class TestKillSwitch:
         # real-wallet read would freeze all paper research. Live is still blocked.
         update_equity(10000.0)
         for _ in range(3):  # HALT-CONFIRM-1: 3 breaches latch
-            update_equity(8900.0)  # trips the kill-switch
+            update_equity(_DRAWDOWN_BREACH)  # trips the kill-switch
         assert is_trading_allowed()[0] is False  # gate is genuinely active
 
         live_ok, _, live_why = can_open(
@@ -271,18 +279,19 @@ class TestKillSwitch:
     def test_kill_switch_reset(self, forven_db):
         update_equity(10000.0)
         for _ in range(3):  # HALT-CONFIRM-1: 3 breaches latch
-            update_equity(8900.0)  # triggers kill switch (11% drawdown)
+            update_equity(_DRAWDOWN_BREACH)  # triggers kill switch (26% drawdown)
+        assert kv_get("risk_state")["kill_switch_active"] is True
         reset_kill_switch()
         allowed, _ = is_trading_allowed()
         assert allowed is True
 
         # Verify HWM was re-baselined — the critical regression check.
         # After reset, update_equity with the same low value must NOT re-trigger,
-        # because HWM should now be ~8900 (the last_equity), not 10000.
-        result = update_equity(8900.0)
+        # because the HWM should match the last persisted equity.
+        result = update_equity(_DRAWDOWN_BREACH)
         assert result["kill_switch"] is False
         assert result["action"] is None
-        assert result["high_water_mark"] == 8900.0
+        assert result["high_water_mark"] == _DRAWDOWN_BREACH
 
     def test_kill_switch_reset_prevents_retrigger(self, forven_db):
         """After a gradual drawdown triggers the kill switch, resetting
@@ -309,12 +318,13 @@ class TestKillSwitch:
 
         update_equity(10000.0)
         for _ in range(3):  # HALT-CONFIRM-1: 3 breaches latch
-            update_equity(8900.0)  # triggers kill switch
+            update_equity(_DRAWDOWN_BREACH)  # triggers kill switch
 
         # Manually set daily halt to simulate both being active
         state = kv_get("risk_state", {})
+        assert state["kill_switch_active"] is True
         state["daily_loss_halt"] = True
-        state["daily_loss_halt_date"] = "2026-03-09"
+        state["daily_loss_halt_date"] = get_now().date().isoformat()
         kv_set("risk_state", state)
 
         reset_kill_switch()
@@ -366,17 +376,19 @@ class TestKillSwitch:
     def test_exchange_to_exchange_still_triggers(self, forven_db):
         """Real drawdown on the exchange still triggers the kill switch."""
         update_equity(10000.0, source="exchange")
-        update_equity(8900.0, source="exchange")  # 11% drawdown, breach 1/3
-        update_equity(8900.0, source="exchange")  # breach 2/3
-        result = update_equity(8900.0, source="exchange")  # breach 3/3
+        update_equity(_DRAWDOWN_BREACH, source="exchange")  # 26% drawdown, breach 1/3
+        update_equity(_DRAWDOWN_BREACH, source="exchange")  # breach 2/3
+        result = update_equity(_DRAWDOWN_BREACH, source="exchange")  # breach 3/3
         assert result["kill_switch"] is True
         assert result["action"] == "kill_switch"
 
     def test_no_trigger_within_threshold(self, forven_db):
         update_equity(10000.0)
-        result = update_equity(9600.0)  # 4% drawdown < 10%, 4% daily loss < 5%
-        assert result["action"] is None
-        assert result["kill_switch"] is False
+        for _ in range(3):
+            result = update_equity(9600.0)  # 4% is below both network defaults.
+            assert result["action"] is None
+            assert result["kill_switch"] is False
+            assert result["daily_halt"] is False
 
     def test_books_aggregate_to_exchange_rebaselines_no_false_kill(self, forven_db):
         """RISK-STATE-2: disabling books collapses aggregate->master equity. Without a
@@ -436,19 +448,21 @@ class TestKillSwitchToggle:
         """When kill switch is disabled, drawdown does NOT trigger it."""
         set_kill_switch_enabled(False)
         update_equity(10000.0)
-        result = update_equity(8900.0)  # 11% drawdown > 10% limit
-        assert result["kill_switch"] is False
-        assert result["action"] != "kill_switch"  # may be daily_halt, but NOT kill_switch
+        for _ in range(3):
+            result = update_equity(_DRAWDOWN_BREACH)
+            assert result["kill_switch"] is False
+        assert result["action"] == "daily_halt"  # the independent daily limit still applies
 
     def test_reenable_allows_trigger(self, forven_db):
         """After re-enabling, kill switch can trigger again."""
         set_kill_switch_enabled(False)
         update_equity(10000.0)
-        update_equity(8900.0)  # does not trigger while disabled
+        for _ in range(3):
+            assert update_equity(_DRAWDOWN_BREACH)["kill_switch"] is False
         set_kill_switch_enabled(True)
-        update_equity(8800.0)  # 12% drawdown, now enabled — breach 1/3
-        update_equity(8800.0)  # breach 2/3
-        result = update_equity(8800.0)  # breach 3/3 — latches
+        assert update_equity(7_300.0)["kill_switch"] is False  # counted breach 1/3
+        assert update_equity(7_300.0)["kill_switch"] is False  # counted breach 2/3
+        result = update_equity(7_300.0)  # breach 3/3 — latches
         assert result["kill_switch"] is True
         assert result["action"] == "kill_switch"
 
@@ -466,7 +480,7 @@ class TestKillSwitchToggle:
         """With kill switch disabled, HWM and drawdown are still tracked."""
         set_kill_switch_enabled(False)
         update_equity(10000.0)
-        result = update_equity(8900.0)
+        result = update_equity(_DRAWDOWN_BREACH)
         assert result["drawdown_pct"] > 0  # drawdown is tracked
         assert result["high_water_mark"] == 10000.0  # HWM updated
         assert result["kill_switch"] is False  # just not triggered
@@ -477,16 +491,16 @@ class TestDailyLossLimit:
 
     def test_daily_loss_triggers(self, forven_db):
         update_equity(10000.0)  # sets daily start
-        update_equity(9400.0)  # -6% > 5% limit — breach 1/3
-        update_equity(9400.0)  # breach 2/3
-        result = update_equity(9400.0)  # breach 3/3 — latches
+        update_equity(_DAILY_BREACH)  # -9% daily loss, breach 1/3
+        update_equity(_DAILY_BREACH)  # breach 2/3
+        result = update_equity(_DAILY_BREACH)  # breach 3/3 — latches
         assert result["action"] == "daily_halt"
         assert result["daily_halt"] is True
 
     def test_daily_loss_blocks_trading(self, forven_db):
         update_equity(10000.0)
         for _ in range(3):  # HALT-CONFIRM-1: 3 breaches latch
-            update_equity(9400.0)
+            update_equity(_DAILY_BREACH)
         allowed, reason = is_trading_allowed()
         assert allowed is False
         assert "Daily loss" in reason
@@ -584,7 +598,7 @@ class TestCanOpen:
     def test_blocks_when_kill_switch_active(self, forven_db):
         update_equity(10000.0)
         for _ in range(3):  # HALT-CONFIRM-1: 3 breaches latch
-            update_equity(8900.0)  # trigger kill switch
+            update_equity(_DRAWDOWN_BREACH)  # trigger kill switch
         allowed, risk, reason = can_open("BTC", "long", "test_strat")
         assert allowed is False
         assert "Kill-switch" in reason
@@ -909,7 +923,7 @@ class TestCloseAllPositionsPartialFailure:
 
         def _error_response(coin, size, side, **kwargs):
             attempts["count"] += 1
-            return {"error": f"{coin} exchange unavailable"}
+            return {"error": f"{coin} exchange unavailable", "ioc_rejected": True}
 
         fake_hl = types.ModuleType("forven.exchange.hyperliquid")
         fake_hl.get_positions = lambda: mock_positions
@@ -936,7 +950,7 @@ class TestCloseAllPositionsPartialFailure:
         assert signal_data["kill_switch_close_error"] == "SOL exchange unavailable"
         assert signal_data["kill_switch_close_attempts"] == 3
 
-    def test_transient_close_error_retries_then_closes_trade(self, forven_db):
+    def test_rejected_ioc_retries_then_closes_trade(self, forven_db):
         from forven.db import get_db
         from datetime import datetime, timezone
         import sys
@@ -955,7 +969,7 @@ class TestCloseAllPositionsPartialFailure:
             }]
         }
         responses = [
-            {"error": "temporary timeout"},
+            {"error": "IOC could not match", "ioc_rejected": True},
             # filled_size confirms the venue quantity — without it the retry loop
             # correctly reads the close as unconfirmed and keeps widening.
             {"close_price": 1.29, "exit_price": 1.25, "mid": 1.249, "status": "ok",
@@ -1008,7 +1022,11 @@ def test_clamp_logs_once_but_enforces_every_time(forven_db, monkeypatch, caplog)
 
     monkeypatch.setattr(risk, "_clamp_warnings", {})
     monkeypatch.setattr(risk, "_orders_resolve_to_mainnet", lambda: True)
-    for drawdown in [30, 30, 20, 20]:
+    # Two distinct overshoots each warn once. Exactly 20% needs no clamp.
+    for drawdown in [30, 30, 25, 25, 20, 20]:
         kv_set("forven:settings", {"max_drawdown_pct": drawdown})
         assert risk._get_risk_limits()["max_drawdown"] == risk._MAINNET_LIMITS["max_drawdown"]
-    assert sum("Risk override max_drawdown=" in r.message for r in caplog.records) == 2
+    warnings = [r.message for r in caplog.records if "Risk override max_drawdown=" in r.message]
+    assert len(warnings) == 2
+    assert "max_drawdown=0.3000" in warnings[0]
+    assert "max_drawdown=0.2500" in warnings[1]

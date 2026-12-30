@@ -76,7 +76,7 @@ export function createProprReader() {
 		}, Math.min(2_000 * 2 ** attempts++, 10_000));
 	}
 
-	async function read(name: Read) {
+	async function read(name: Read, force = false) {
 		if (stopped || active.has(name)) return;
 		if (name !== 'access' && (state.access.error || !state.access.data?.enabled)) return;
 		if ((name === 'performance' || name === 'overview') && !state.access.data?.api_key_configured) return;
@@ -116,7 +116,10 @@ export function createProprReader() {
 				if (!current()) return;
 				if (!overview?.status?.enabled) throw new Error();
 				const previous = state.overview.data?.status;
-				if (previous?.account_id && overview.status.account_id && previous.account_id !== overview.status.account_id) {
+				if (overview.status.credential_revision !== undefined &&
+					overview.status.credential_revision !== state.access.data?.credential_revision) throw new Error();
+				if (previous?.account_id && overview.status.account_id &&
+					(previous.account_id !== overview.status.account_id || previous.attempt_id !== overview.status.attempt_id)) {
 					reset();
 					void read('access');
 					return;
@@ -130,7 +133,7 @@ export function createProprReader() {
 				if (!state.access.data?.background_scorecard) throw new Error();
 				const include = needsRecords();
 				projection = include;
-				const card = await getProprPerformance(include, signal);
+				const card = force ? await getProprPerformance(include, signal, true) : await getProprPerformance(include, signal);
 				if (!current()) return;
 				if ('pending' in card) {
 					update({ pending: true, performance: { ...state.performance, busy: false, error: '' } });
@@ -181,13 +184,14 @@ export function createProprReader() {
 		}
 		for (const name of ['overview', 'mirror', 'performance'] as const) cancel(name);
 		update({
-			mirror: kind === 'mirror' ? empty<ProprMirror>() : state.mirror,
+			mirror: kind === 'mirror' ? empty<ProprMirror>() : { ...state.mirror, busy: false },
+			overview: { ...state.overview, busy: false, checked: 0 },
 			performance: empty<ProprScorecard>(),
 			pending: false
 		});
 		void read('mirror');
 		void read('overview');
-		void read('performance');
+		void read('performance', true);
 	}
 
 	function onVisibility() {
@@ -205,7 +209,7 @@ export function createProprReader() {
 				checkCard = undefined;
 				attempts = 0;
 			}
-			void read(name);
+			void read(name, name === 'performance');
 		},
 		showRecords(value: boolean) {
 			if (details === value) return;

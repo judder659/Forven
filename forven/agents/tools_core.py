@@ -223,11 +223,20 @@ def _tool_write_file(path: str, content: str, append: bool = True) -> str:
     # re-read because the divergent-roots resolution hid them).
     from forven.workspace import read_workspace
 
+    def unverified(message: str) -> str:
+        from forven.agent_claims import current_claim
+
+        if current_claim.get():
+            # The write already ran. A normal tool reply could prompt a
+            # second append before the first outcome has been reconciled.
+            raise RuntimeError(message)
+        return message
+
     if append:
         append_workspace(path, content)
         after = read_workspace(path, optional=True) or ""
         if content and content.strip() and content.strip() not in after:
-            return (
+            return unverified(
                 f"Error: append to {path} did not persist "
                 "(post-write verification could not find the content on re-read)"
             )
@@ -237,7 +246,7 @@ def _tool_write_file(path: str, content: str, append: bool = True) -> str:
         write_workspace(path, content)
         after = read_workspace(path, optional=True) or ""
         if after != content:
-            return (
+            return unverified(
                 f"Error: write to {path} did not persist "
                 f"(post-write verification read {len(after)} chars, expected {len(content)})"
             )

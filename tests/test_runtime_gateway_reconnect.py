@@ -11,6 +11,53 @@ import pytest
 from forven import bot, db, runtime_worker, scheduler, system_mode_policy
 
 
+def test_gateway_announcement_never_owns_work_or_produces_a_false_stall(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    import os
+
+    monkeypatch.delenv("FORVEN_BOT_OWNS_RUNTIME", raising=False)
+    monkeypatch.setattr(bot, "_owner_guard_enabled", lambda: True)
+    monkeypatch.setattr(bot, "seed_default_agents", Mock())
+    monkeypatch.setattr(runtime_worker, "_last_bot_stale_warning_at", -1000)
+    lock = {"active_pid": os.getpid(), "lock_held": True, "active_pid_running": True}
+    monkeypatch.setattr(runtime_worker, "_get_bot_lock_status", lambda: lock)
+    gateway = SimpleNamespace(
+        user=SimpleNamespace(name="fixture", id=1), agent_id=None,
+        _ready_event=asyncio.Event(), _publish_available_channels=Mock(),
+    )
+    asyncio.run(bot.ForvenBot.on_ready(gateway))
+    status = runtime_worker.get_bot_task_worker_status()
+    assert status["role"] == "gateway" and not status["fresh"]
+    assert not runtime_worker._bot_runtime_active()
+    assert "heartbeat is stale" not in caplog.text
+    # The next process must declare its own role. A missing worker still warns.
+    lock["active_pid"] = os.getpid() + 1
+    assert not runtime_worker._bot_runtime_active()
+    assert "heartbeat is stale" in caplog.text
+
+
+def test_queue_heartbeat_must_belong_to_the_current_process(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    from datetime import datetime, timezone
+
+    pid = os.getpid()
+    now = datetime.now(timezone.utc).isoformat()
+    db.kv_set(bot._TASK_WORKER_HEARTBEAT_KEY, {
+        "pid": pid+1, "loops": {"brain": now, "agent": now}, "updated_at": now,
+    })
+    lock = {"active_pid": pid, "lock_held": True, "active_pid_running": True}
+    monkeypatch.setattr(runtime_worker, "_get_bot_lock_status", lambda: lock)
+    assert not runtime_worker._bot_runtime_active()
+    worker = SimpleNamespace(agent_id=None)
+    bot.ForvenBot._record_task_worker_heartbeat(worker, "agent")
+    assert not runtime_worker._bot_runtime_active()
+    bot.ForvenBot._record_task_worker_heartbeat(worker, "brain")
+    assert runtime_worker._bot_runtime_active()
+
+
 @pytest.mark.parametrize("api_active", [False, True])
 def test_gateway_reconnect_keeps_inflight_work(
     monkeypatch: pytest.MonkeyPatch, api_active: bool,

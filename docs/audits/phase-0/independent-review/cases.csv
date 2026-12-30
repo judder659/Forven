@@ -1,0 +1,175 @@
+finding_or_control,source,line,test_id,before_7d2b5e0f,archive_21eb7311,review_748264ef,engine_3d588cbb,recheck_fc5a0bed,data_db524f5d
+D01,probes/door_regression.py,47,tests/test_independent_door.py::test_enforced_paper_tests[defaults-absent-cost_stress],not run,failed,failed,failed,failed,failed
+D01,probes/door_regression.py,47,tests/test_independent_door.py::test_enforced_paper_tests[defaults-absent-monte_carlo],not run,failed,failed,failed,failed,failed
+D01,probes/door_regression.py,47,tests/test_independent_door.py::test_enforced_paper_tests[defaults-failed-cost_stress],not run,failed,failed,failed,failed,failed
+D01,probes/door_regression.py,47,tests/test_independent_door.py::test_enforced_paper_tests[defaults-failed-monte_carlo],not run,failed,failed,failed,failed,failed
+D01,probes/door_regression.py,47,tests/test_independent_door.py::test_enforced_paper_tests[defaults-passed-cost_stress],not run,passed,passed,passed,passed,passed
+D01,probes/door_regression.py,47,tests/test_independent_door.py::test_enforced_paper_tests[defaults-passed-monte_carlo],not run,passed,passed,passed,passed,passed
+D01,probes/door_regression.py,47,tests/test_independent_door.py::test_enforced_paper_tests[explicit_all-absent-cost_stress],not run,passed,passed,passed,passed,passed
+D01,probes/door_regression.py,47,tests/test_independent_door.py::test_enforced_paper_tests[explicit_all-absent-monte_carlo],not run,passed,passed,passed,passed,passed
+D01,probes/door_regression.py,47,tests/test_independent_door.py::test_enforced_paper_tests[explicit_all-failed-cost_stress],not run,passed,passed,passed,passed,passed
+D01,probes/door_regression.py,47,tests/test_independent_door.py::test_enforced_paper_tests[explicit_all-failed-monte_carlo],not run,passed,passed,passed,passed,passed
+D01,probes/door_regression.py,47,tests/test_independent_door.py::test_enforced_paper_tests[explicit_all-passed-cost_stress],not run,passed,passed,passed,passed,passed
+D01,probes/door_regression.py,47,tests/test_independent_door.py::test_enforced_paper_tests[explicit_all-passed-monte_carlo],not run,passed,passed,passed,passed,passed
+D01,probes/door_regression.py,100,tests/test_independent_door.py::test_default_workflow_must_block_missing_evidence[cost_stress],not run,failed,failed,failed,failed,failed
+D01,probes/door_regression.py,100,tests/test_independent_door.py::test_default_workflow_must_block_missing_evidence[monte_carlo],not run,failed,failed,failed,failed,failed
+D01,probes/gates_regression.py,50,tests/test_independent_gates.py::test_additional_paper_gates[absent-cost_coverage],not run,passed,passed,passed,passed,passed
+D01,probes/gates_regression.py,50,tests/test_independent_gates.py::test_additional_paper_gates[absent-param_jitter],not run,passed,passed,passed,passed,passed
+D01,probes/gates_regression.py,50,tests/test_independent_gates.py::test_additional_paper_gates[absent-portfolio_correlation],not run,passed,passed,passed,passed,passed
+D01,probes/gates_regression.py,50,tests/test_independent_gates.py::test_additional_paper_gates[absent-side_expectancy],not run,passed,passed,passed,passed,passed
+D01,probes/gates_regression.py,50,tests/test_independent_gates.py::test_additional_paper_gates[absent-walk_forward],not run,passed,passed,passed,passed,passed
+D01,probes/gates_regression.py,50,tests/test_independent_gates.py::test_additional_paper_gates[failed-cost_coverage],not run,passed,passed,passed,passed,passed
+D01,probes/gates_regression.py,50,tests/test_independent_gates.py::test_additional_paper_gates[failed-param_jitter],not run,passed,passed,passed,passed,passed
+D01,probes/gates_regression.py,50,tests/test_independent_gates.py::test_additional_paper_gates[failed-portfolio_correlation],not run,passed,passed,passed,passed,passed
+D01,probes/gates_regression.py,50,tests/test_independent_gates.py::test_additional_paper_gates[failed-side_expectancy],not run,passed,passed,passed,passed,passed
+D01,probes/gates_regression.py,50,tests/test_independent_gates.py::test_additional_paper_gates[failed-walk_forward],not run,passed,passed,passed,passed,passed
+D01,probes/gates_regression.py,50,tests/test_independent_gates.py::test_additional_paper_gates[passed-cost_coverage],not run,passed,passed,passed,passed,passed
+D01,probes/gates_regression.py,50,tests/test_independent_gates.py::test_additional_paper_gates[passed-param_jitter],not run,passed,passed,passed,passed,passed
+D01,probes/gates_regression.py,50,tests/test_independent_gates.py::test_additional_paper_gates[passed-portfolio_correlation],not run,passed,passed,passed,passed,passed
+D01,probes/gates_regression.py,50,tests/test_independent_gates.py::test_additional_paper_gates[passed-side_expectancy],not run,passed,passed,passed,passed,passed
+D01,probes/gates_regression.py,50,tests/test_independent_gates.py::test_additional_paper_gates[passed-walk_forward],not run,passed,passed,passed,passed,passed
+D02,probes/holdout_regression.py,45,tests/test_independent_holdout.py::test_enabled_manual_cutoff_retains_protection[2026-01-01],passed,passed,passed,passed,passed,passed
+D02,probes/holdout_regression.py,45,tests/test_independent_holdout.py::test_enabled_manual_cutoff_retains_protection[],failed,failed,failed,failed,failed,failed
+D02,probes/holdout_regression.py,45,tests/test_independent_holdout.py::test_enabled_manual_cutoff_retains_protection[not-a-date],failed,failed,failed,failed,failed,failed
+D03,probes/controls_regression.py,30,tests/test_independent_controls.py::test_preserve_existing_risk_limits[explicit_percent-read-mainnet],passed,passed,passed,passed,passed,passed
+D03,probes/controls_regression.py,30,tests/test_independent_controls.py::test_preserve_existing_risk_limits[explicit_percent-read-testnet],passed,passed,passed,passed,passed,passed
+D03,probes/controls_regression.py,30,tests/test_independent_controls.py::test_preserve_existing_risk_limits[explicit_percent-seed-mainnet],passed,passed,passed,passed,passed,passed
+D03,probes/controls_regression.py,30,tests/test_independent_controls.py::test_preserve_existing_risk_limits[explicit_percent-seed-testnet],passed,passed,passed,passed,passed,passed
+D03,probes/controls_regression.py,30,tests/test_independent_controls.py::test_preserve_existing_risk_limits[explicit_percent-unrelated_save-mainnet],passed,passed,passed,passed,passed,passed
+D03,probes/controls_regression.py,30,tests/test_independent_controls.py::test_preserve_existing_risk_limits[explicit_percent-unrelated_save-testnet],passed,passed,passed,passed,passed,passed
+D03,probes/controls_regression.py,30,tests/test_independent_controls.py::test_preserve_existing_risk_limits[legacy_usd-read-mainnet],passed,passed,passed,passed,passed,passed
+D03,probes/controls_regression.py,30,tests/test_independent_controls.py::test_preserve_existing_risk_limits[legacy_usd-read-testnet],passed,passed,passed,passed,passed,passed
+D03,probes/controls_regression.py,30,tests/test_independent_controls.py::test_preserve_existing_risk_limits[legacy_usd-seed-mainnet],failed,failed,failed,failed,failed,failed
+D03,probes/controls_regression.py,30,tests/test_independent_controls.py::test_preserve_existing_risk_limits[legacy_usd-seed-testnet],failed,failed,failed,failed,failed,failed
+D03,probes/controls_regression.py,30,tests/test_independent_controls.py::test_preserve_existing_risk_limits[legacy_usd-unrelated_save-mainnet],failed,failed,failed,failed,failed,failed
+D03,probes/controls_regression.py,30,tests/test_independent_controls.py::test_preserve_existing_risk_limits[legacy_usd-unrelated_save-testnet],failed,failed,failed,failed,failed,failed
+D04,probes/orders_regression.py,379,tests/test_independent_orders.py::test_operator_repair_cannot_open_exposure_during_halt[active],not run,passed,passed,passed,passed,passed
+D04,probes/orders_regression.py,379,tests/test_independent_orders.py::test_operator_repair_cannot_open_exposure_during_halt[daily_halt],not run,failed,failed,failed,failed,failed
+D04,probes/orders_regression.py,379,tests/test_independent_orders.py::test_operator_repair_cannot_open_exposure_during_halt[halt_after_429],not run,failed,failed,failed,failed,failed
+D04,probes/orders_regression.py,379,tests/test_independent_orders.py::test_operator_repair_cannot_open_exposure_during_halt[kill_switch],not run,failed,failed,failed,failed,failed
+D04,probes/orders_regression.py,379,tests/test_independent_orders.py::test_operator_repair_cannot_open_exposure_during_halt[pause],not run,failed,failed,failed,failed,failed
+D04,probes/orders_regression.py,379,tests/test_independent_orders.py::test_operator_repair_cannot_open_exposure_during_halt[recovery],not run,failed,failed,failed,failed,failed
+D04,probes/orders_regression.py,470,tests/test_independent_orders.py::test_operator_can_still_reduce_under_halt,not run,passed,passed,passed,passed,passed
+D05,probes/orders_regression.py,152,tests/test_independent_orders.py::test_legacy_entry_refresh_cannot_erase_a_racing_close,not run,failed,failed,failed,failed,failed
+D05,probes/orders_regression.py,176,tests/test_independent_orders.py::test_stop_metadata_refresh_cannot_erase_a_racing_close[legacy],not run,failed,failed,failed,failed,failed
+D05,probes/orders_regression.py,176,tests/test_independent_orders.py::test_stop_metadata_refresh_cannot_erase_a_racing_close[strict],not run,failed,failed,failed,failed,failed
+D05,probes/orders_regression.py,209,tests/test_independent_orders.py::test_legacy_partial_exit_waits_for_its_own_receipt[receipt_first],not run,passed,passed,passed,passed,passed
+D05,probes/orders_regression.py,209,tests/test_independent_orders.py::test_legacy_partial_exit_waits_for_its_own_receipt[wallet_first],not run,failed,failed,failed,failed,failed
+D06,probes/orders_regression.py,94,tests/test_independent_orders.py::test_exit_binds_strict_entry_wallet[replacement_wallet-force],not run,failed,failed,failed,failed,failed
+D06,probes/orders_regression.py,94,tests/test_independent_orders.py::test_exit_binds_strict_entry_wallet[replacement_wallet-kernel],not run,failed,failed,failed,failed,failed
+D06,probes/orders_regression.py,94,tests/test_independent_orders.py::test_exit_binds_strict_entry_wallet[replacement_wallet-manual],not run,failed,failed,failed,failed,failed
+D06,probes/orders_regression.py,94,tests/test_independent_orders.py::test_exit_binds_strict_entry_wallet[same_wallet-force],not run,passed,passed,passed,passed,passed
+D06,probes/orders_regression.py,94,tests/test_independent_orders.py::test_exit_binds_strict_entry_wallet[same_wallet-kernel],not run,passed,passed,passed,passed,passed
+D06,probes/orders_regression.py,94,tests/test_independent_orders.py::test_exit_binds_strict_entry_wallet[same_wallet-manual],not run,passed,passed,passed,passed,passed
+D06,probes/orders_regression.py,239,tests/test_independent_orders.py::test_emergency_flatten_preserves_unrelated_claims[changed_wallet],not run,failed,failed,failed,failed,failed
+D06,probes/orders_regression.py,239,tests/test_independent_orders.py::test_emergency_flatten_preserves_unrelated_claims[matched],not run,passed,passed,passed,passed,passed
+D06,probes/orders_regression.py,239,tests/test_independent_orders.py::test_emergency_flatten_preserves_unrelated_claims[wrong_instrument],not run,failed,failed,failed,failed,failed
+D06,probes/orders_regression.py,427,tests/test_independent_orders.py::test_carry_sweep_checks_account_retries_and_receipt[changed_wallet],not run,failed,failed,failed,failed,failed
+D06,probes/orders_regression.py,427,tests/test_independent_orders.py::test_carry_sweep_checks_account_retries_and_receipt[matched],not run,passed,passed,passed,passed,passed
+D06,probes/orders_regression.py,427,tests/test_independent_orders.py::test_carry_sweep_checks_account_retries_and_receipt[wrong_instrument],not run,failed,failed,failed,failed,failed
+D07,probes/orders_regression.py,331,tests/test_independent_orders.py::test_manual_repair_waits_for_ambiguous_order[increase],not run,failed,failed,failed,failed,failed
+D07,probes/orders_regression.py,331,tests/test_independent_orders.py::test_manual_repair_waits_for_ambiguous_order[reduce],not run,failed,failed,failed,failed,failed
+D07,probes/orders_regression.py,427,tests/test_independent_orders.py::test_carry_sweep_checks_account_retries_and_receipt[confirmed_429],not run,passed,passed,passed,passed,passed
+D07,probes/orders_regression.py,427,tests/test_independent_orders.py::test_carry_sweep_checks_account_retries_and_receipt[lost_429],not run,failed,failed,failed,failed,failed
+D08,probes/counterdata_regression.py,139,tests/test_independent_counterdata.py::test_default_paper_review,not run,failed,failed,failed,failed,failed
+D08,probes/counterdata_regression.py,159,tests/test_independent_counterdata.py::test_generated_results_paper_review,not run,failed,failed,failed,failed,failed
+D08,probes/portfolio_regression.py,41,tests/test_independent_portfolio.py::test_substitution_cannot_clear_enforced_paper_comparison,not run,failed,failed,failed,failed,failed
+D09,probes/portfolio_regression.py,103,tests/test_independent_portfolio.py::test_final_sdk_size[empty],not run,passed,passed,passed,passed,passed
+D09,probes/portfolio_regression.py,103,tests/test_independent_portfolio.py::test_final_sdk_size[lost_curve_during_quote],not run,failed,failed,failed,failed,failed
+D09,probes/portfolio_regression.py,103,tests/test_independent_portfolio.py::test_final_sdk_size[lower_share_during_quote],not run,failed,failed,failed,failed,failed
+D09,probes/portfolio_regression.py,103,tests/test_independent_portfolio.py::test_final_sdk_size[new_fill_during_quote],not run,failed,failed,failed,failed,failed
+D09,probes/portfolio_regression.py,103,tests/test_independent_portfolio.py::test_final_sdk_size[opposite],not run,passed,passed,passed,passed,passed
+D09,probes/portfolio_regression.py,103,tests/test_independent_portfolio.py::test_final_sdk_size[rate_limited],not run,failed,failed,failed,failed,failed
+D09,probes/portfolio_regression.py,103,tests/test_independent_portfolio.py::test_final_sdk_size[same],not run,passed,passed,passed,passed,passed
+D09,probes/portfolio_regression.py,103,tests/test_independent_portfolio.py::test_final_sdk_size[unowned],not run,failed,failed,failed,failed,failed
+D09,probes/portfolio_regression.py,103,tests/test_independent_portfolio.py::test_final_sdk_size[wrong_asset],not run,failed,failed,failed,failed,failed
+D09,probes/portfolio_regression.py,103,tests/test_independent_portfolio.py::test_final_sdk_size[wrong_curve],not run,failed,failed,failed,failed,failed
+D09,probes/portfolio_regression.py,103,tests/test_independent_portfolio.py::test_final_sdk_size[wrong_result],not run,failed,failed,failed,failed,failed
+D10,probes/counterdata_regression.py,56,tests/test_independent_counterdata.py::test_dated_gauntlet_backfill,not run,failed,failed,failed,failed,failed
+D10,probes/counterdata_regression.py,113,tests/test_independent_counterdata.py::test_manual_as_of,not run,failed,failed,failed,failed,failed
+D10,probes/history_regression.py,91,tests/test_independent_history.py::test_workflow_cannot_score_a_newly_closed_bar[0],failed,failed,failed,failed,failed,failed
+D10,probes/history_regression.py,91,tests/test_independent_history.py::test_workflow_cannot_score_a_newly_closed_bar[30],failed,failed,failed,failed,failed,failed
+D10,probes/history_regression.py,91,tests/test_independent_history.py::test_workflow_cannot_score_a_newly_closed_bar[59],failed,failed,failed,failed,failed,failed
+D10,probes/history_regression.py,104,tests/test_independent_history.py::test_backfill_cannot_change_a_prior_workflow,failed,failed,failed,failed,failed,failed
+D10,probes/history_regression.py,114,tests/test_independent_history.py::test_existing_value_correction_control,passed,passed,passed,passed,passed,passed
+D10,probes/history_regression.py,127,tests/test_independent_history.py::test_closed_history_control,passed,passed,passed,passed,passed,passed
+D11,probes/admission_regression.py,145,tests/test_independent_admission.py::test_stricter_policy_during_quote_invalidates_preflight,failed,failed,failed,failed,failed,failed
+D11,probes/offer.test.ts,34,src/tests/independentOffer.test.ts > keeps start unavailable when the offer belongs to a different strategy,not run,passed,passed,passed,passed,not run
+D11,probes/offer.test.ts,41,src/tests/independentOffer.test.ts > includes the displayed offer binding when confirming the first live tier,not run,failed,failed,failed,failed,not run
+D11,probes/offer_regression.py,84,tests/test_independent_offer.py::test_unchanged_offer_control,passed,passed,passed,passed,passed,passed
+D11,probes/offer_regression.py,90,tests/test_independent_offer.py::test_change_after_server_preflight_control,passed,passed,passed,passed,passed,passed
+D11,probes/offer_regression.py,105,tests/test_independent_offer.py::test_offer_must_still_match_at_confirmation[1000-75],failed,failed,failed,failed,failed,failed
+D11,probes/offer_regression.py,105,tests/test_independent_offer.py::test_offer_must_still_match_at_confirmation[3000-25],failed,failed,failed,failed,failed,failed
+D11,probes/offer_regression.py,116,tests/test_independent_offer.py::test_current_settings_cannot_replace_reviewed_terms,failed,failed,failed,failed,failed,failed
+D12,probes/admission_regression.py,164,tests/test_independent_admission.py::test_ambiguous_paper_receipt_cannot_authorize_trial[defect0],failed,failed,failed,failed,failed,failed
+D12,probes/admission_regression.py,164,tests/test_independent_admission.py::test_ambiguous_paper_receipt_cannot_authorize_trial[defect1],failed,failed,failed,failed,failed,failed
+D12,probes/admission_regression.py,164,tests/test_independent_admission.py::test_ambiguous_paper_receipt_cannot_authorize_trial[defect2],failed,failed,failed,failed,failed,failed
+D12,probes/admission_regression.py,176,tests/test_independent_admission.py::test_unresolved_paper_cannot_request_a_protected_run[defect0],passed,passed,passed,passed,passed,passed
+D12,probes/admission_regression.py,176,tests/test_independent_admission.py::test_unresolved_paper_cannot_request_a_protected_run[defect1],failed,failed,failed,failed,failed,failed
+D12,probes/admission_regression.py,472,tests/test_independent_admission.py::test_strict_ack_must_match_the_order_that_was_costed,failed,failed,failed,failed,failed,failed
+D12,probes/admission_regression.py,484,tests/test_independent_admission.py::test_verified_permission_requires_current_receipts[False],passed,passed,passed,passed,passed,passed
+D12,probes/admission_regression.py,484,tests/test_independent_admission.py::test_verified_permission_requires_current_receipts[True],failed,failed,failed,failed,failed,failed
+D13,probes/admission_regression.py,200,tests/test_independent_admission.py::test_no_permitted_size_cannot_report_ready_for_first_live_check[missing_stop],failed,failed,failed,failed,failed,failed
+D13,probes/admission_regression.py,200,tests/test_independent_admission.py::test_no_permitted_size_cannot_report_ready_for_first_live_check[small_balance],failed,failed,failed,failed,failed,failed
+D13,probes/admission_regression.py,229,tests/test_independent_admission.py::test_all_permitted_trial_tiers_remain_visible[0.1-75.0],failed,failed,failed,failed,failed,failed
+D13,probes/admission_regression.py,229,tests/test_independent_admission.py::test_all_permitted_trial_tiers_remain_visible[0.15-50.0],passed,passed,passed,passed,passed,passed
+D13,probes/admission_regression.py,279,tests/test_independent_admission.py::test_modeled_win_does_not_override_actual_net_or_missing_fee[False],not run,not run,failed,failed,failed,failed
+D13,probes/admission_regression.py,279,tests/test_independent_admission.py::test_modeled_win_does_not_override_actual_net_or_missing_fee[True],not run,not run,failed,failed,failed,failed
+D13,probes/admission_regression.py,307,tests/test_independent_admission.py::test_auto_resolution_does_not_silence_a_new_hold,not run,not run,failed,failed,failed,failed
+D13,probes/admission_regression.py,323,tests/test_independent_admission.py::test_operator_acknowledgement_still_silences_retries,not run,not run,passed,passed,passed,passed
+D13,probes/admission_regression.py,335,tests/test_independent_admission.py::test_demoting_during_read_invalidates_a_sweep[False],not run,not run,passed,passed,passed,passed
+D13,probes/admission_regression.py,335,tests/test_independent_admission.py::test_demoting_during_read_invalidates_a_sweep[True],not run,not run,failed,failed,failed,failed
+D13,probes/admission_regression.py,358,tests/test_independent_admission.py::test_late_fill_or_order_evidence_invalidates_local_refusal[late0],not run,not run,passed,passed,passed,passed
+D13,probes/admission_regression.py,358,tests/test_independent_admission.py::test_late_fill_or_order_evidence_invalidates_local_refusal[late1],not run,not run,failed,failed,failed,failed
+D13,probes/admission_regression.py,358,tests/test_independent_admission.py::test_late_fill_or_order_evidence_invalidates_local_refusal[late2],not run,not run,failed,failed,failed,failed
+D13,probes/admission_regression.py,358,tests/test_independent_admission.py::test_late_fill_or_order_evidence_invalidates_local_refusal[late3],not run,not run,failed,failed,failed,failed
+D13,probes/admission_regression.py,358,tests/test_independent_admission.py::test_late_fill_or_order_evidence_invalidates_local_refusal[late4],not run,not run,failed,failed,failed,failed
+D14,probes/agentcontrol_regression.py,197,tests/test_independent_agentcontrol.py::test_cached_artifact_respects_exhausted_agent_cap[disabled],not run,passed,passed,passed,passed,passed
+D14,probes/agentcontrol_regression.py,197,tests/test_independent_agentcontrol.py::test_cached_artifact_respects_exhausted_agent_cap[disconnect_paid],not run,passed,passed,passed,passed,passed
+D14,probes/agentcontrol_regression.py,197,tests/test_independent_agentcontrol.py::test_cached_artifact_respects_exhausted_agent_cap[empty],not run,passed,passed,passed,passed,passed
+D14,probes/agentcontrol_regression.py,197,tests/test_independent_agentcontrol.py::test_cached_artifact_respects_exhausted_agent_cap[manual],not run,passed,passed,passed,passed,passed
+D14,probes/agentcontrol_regression.py,197,tests/test_independent_agentcontrol.py::test_cached_artifact_respects_exhausted_agent_cap[normal],not run,failed,failed,failed,failed,failed
+D14,probes/agents_regression.py,319,tests/test_independent_agents.py::test_free_worker_cannot_dispatch_paid_artifact_tool,not run,failed,failed,failed,failed,failed
+D15,probes/agentcontrol_regression.py,317,tests/test_independent_agentcontrol.py::test_brain_keeps_one_append[ambiguous],not run,passed,passed,passed,passed,passed
+D15,probes/agentcontrol_regression.py,317,tests/test_independent_agentcontrol.py::test_brain_keeps_one_append[clean],not run,passed,passed,passed,passed,passed
+D15,probes/agentcontrol_regression.py,317,tests/test_independent_agentcontrol.py::test_brain_keeps_one_append[disconnect],not run,failed,failed,failed,failed,failed
+D15,probes/agentcontrol_regression.py,317,tests/test_independent_agentcontrol.py::test_brain_keeps_one_append[operator_clean],not run,passed,passed,passed,passed,passed
+D15,probes/agentcontrol_regression.py,317,tests/test_independent_agentcontrol.py::test_brain_keeps_one_append[operator_disconnect],not run,failed,failed,failed,failed,failed
+D15,probes/agentcontrol_regression.py,317,tests/test_independent_agentcontrol.py::test_brain_keeps_one_append[restart],not run,failed,failed,failed,failed,failed
+D15,probes/agentcontrol_regression.py,317,tests/test_independent_agentcontrol.py::test_brain_keeps_one_append[stale],not run,failed,failed,failed,failed,failed
+D15,probes/agentcontrol_regression.py,431,tests/test_independent_agentcontrol.py::test_worker_no_retry_when_append_ack_times_out,not run,failed,failed,failed,failed,failed
+D15,probes/agents_regression.py,262,tests/test_independent_agents.py::test_brain_effect_is_not_replayed[disconnect],not run,failed,failed,failed,failed,failed
+D15,probes/agents_regression.py,262,tests/test_independent_agents.py::test_brain_effect_is_not_replayed[none],not run,passed,passed,passed,passed,passed
+D15,probes/agents_regression.py,262,tests/test_independent_agents.py::test_brain_effect_is_not_replayed[restart],not run,failed,failed,failed,failed,failed
+D15,probes/agents_regression.py,289,tests/test_independent_agents.py::test_brain_checks_ownership_before_each_tool,not run,failed,failed,failed,failed,failed
+D15,probes/agents_regression.py,306,tests/test_independent_agents.py::test_worker_holds_uncertain_write,not run,failed,failed,failed,failed,failed
+D16,probes/integration_regression.py,53,tests/test_independent_integration.py::test_previously_accepted_cycle_respects_pause[False-bot],not run,passed,passed,passed,passed,passed
+D16,probes/integration_regression.py,53,tests/test_independent_integration.py::test_previously_accepted_cycle_respects_pause[False-headless],not run,passed,passed,passed,passed,passed
+D16,probes/integration_regression.py,53,tests/test_independent_integration.py::test_previously_accepted_cycle_respects_pause[True-bot],not run,failed,failed,failed,failed,failed
+D16,probes/integration_regression.py,53,tests/test_independent_integration.py::test_previously_accepted_cycle_respects_pause[True-headless],not run,failed,failed,failed,failed,failed
+D16,probes/integration_regression.py,178,tests/test_independent_integration.py::test_disabled_brain_does_not_seed_and_dispatch_new_work[manual-False],not run,passed,passed,passed,passed,passed
+D16,probes/integration_regression.py,178,tests/test_independent_integration.py::test_disabled_brain_does_not_seed_and_dispatch_new_work[semi_auto-False],not run,failed,failed,failed,failed,failed
+D16,probes/integration_regression.py,178,tests/test_independent_integration.py::test_disabled_brain_does_not_seed_and_dispatch_new_work[semi_auto-True],not run,passed,passed,passed,passed,passed
+D16,probes/integration_regression.py,206,tests/test_independent_integration.py::test_disabled_provider_and_operator_pause_survive_bot_recovery,not run,passed,passed,passed,passed,passed
+D17,probes/integration_regression.py,21,tests/test_independent_integration.py::test_orphaned_approval_cannot_create_work[False],not run,passed,passed,passed,passed,passed
+D17,probes/integration_regression.py,21,tests/test_independent_integration.py::test_orphaned_approval_cannot_create_work[True],not run,failed,failed,failed,failed,failed
+D17,probes/integration_regression.py,118,tests/test_independent_integration.py::test_saved_discord_master_switch_gates_scheduled_delivery[bot-False],not run,failed,failed,failed,failed,failed
+D17,probes/integration_regression.py,118,tests/test_independent_integration.py::test_saved_discord_master_switch_gates_scheduled_delivery[bot-True],not run,failed,failed,failed,failed,failed
+D17,probes/integration_regression.py,118,tests/test_independent_integration.py::test_saved_discord_master_switch_gates_scheduled_delivery[headless-False],not run,passed,passed,passed,passed,passed
+D17,probes/integration_regression.py,118,tests/test_independent_integration.py::test_saved_discord_master_switch_gates_scheduled_delivery[headless-True],not run,failed,failed,failed,failed,failed
+D17,probes/integration_regression.py,231,tests/test_independent_integration.py::test_manual_approval_callback_obeys_discord_master_setting[False],not run,passed,passed,passed,passed,passed
+D17,probes/integration_regression.py,231,tests/test_independent_integration.py::test_manual_approval_callback_obeys_discord_master_setting[True],not run,failed,failed,failed,failed,failed
+D18,probes/agents_regression.py,91,tests/test_independent_agents.py::test_one_enqueue_per_due_slot[clean],not run,passed,passed,passed,passed,passed
+D18,probes/agents_regression.py,91,tests/test_independent_agents.py::test_one_enqueue_per_due_slot[interrupted],not run,failed,failed,failed,failed,failed
+D18,probes/agents_regression.py,113,tests/test_independent_agents.py::test_manual_mode_stops_unclaimed_jobs_in_current_batch,not run,failed,failed,failed,failed,failed
+D19,probes/defaults_regression.py,67,tests/test_independent_defaults.py::test_reading_missing_defaults_does_not_change_migration[fresh-False],passed,passed,passed,passed,passed,passed
+D19,probes/defaults_regression.py,67,tests/test_independent_defaults.py::test_reading_missing_defaults_does_not_change_migration[fresh-True],passed,passed,passed,passed,passed,passed
+D19,probes/defaults_regression.py,67,tests/test_independent_defaults.py::test_reading_missing_defaults_does_not_change_migration[migrated-False],passed,passed,passed,passed,passed,passed
+D19,probes/defaults_regression.py,67,tests/test_independent_defaults.py::test_reading_missing_defaults_does_not_change_migration[migrated-True],passed,passed,passed,passed,passed,passed
+D19,probes/defaults_regression.py,67,tests/test_independent_defaults.py::test_reading_missing_defaults_does_not_change_migration[partial-False],passed,passed,passed,passed,passed,passed
+D19,probes/defaults_regression.py,67,tests/test_independent_defaults.py::test_reading_missing_defaults_does_not_change_migration[partial-True],failed,failed,failed,failed,failed,failed
+D20,probes/recovery_regression.py,29,tests/test_independent_recovery.py::test_archive_status_after_damaged_snapshot[0],passed,passed,passed,passed,passed,passed
+D20,probes/recovery_regression.py,29,tests/test_independent_recovery.py::test_archive_status_after_damaged_snapshot[2],passed,passed,passed,passed,passed,passed
+D20,probes/recovery_regression.py,29,tests/test_independent_recovery.py::test_archive_status_after_damaged_snapshot[3],passed,passed,passed,passed,passed,passed
+F07,probes/agents_regression.py,343,tests/test_independent_agents.py::test_idea_receipt_survives_restart_without_merging_a_new_key,not run,passed,passed,passed,passed,passed
+F15,probes/defaults_regression.py,30,tests/test_independent_defaults.py::test_terminal_clock,failed,passed,passed,passed,passed,passed

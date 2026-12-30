@@ -3,6 +3,7 @@
 // these shapes carry the frozen coin list and each coin's share of the record.
 // Sent on GET /paper/summary sessions and GET /strategies/{id}/container.
 
+import { parseRealized, type NetMeasurement } from './netMeasurement';
 import { asArray, asRecord, fetchApi } from './core';
 
 export interface MultiCoinInfo {
@@ -25,7 +26,7 @@ export interface MultiCoinInfo {
 	by_coin: CoinForward[];
 }
 
-export interface CoinForward {
+export interface CoinForward extends NetMeasurement {
 	coin: string;
 	home: boolean;
 	/** False for a coin traded outside the frozen list (before the freeze). */
@@ -33,7 +34,7 @@ export interface CoinForward {
 	closed_count: number;
 	wins: number;
 	win_rate_pct: number | null;
-	realized_pnl_usd: number;
+	realized_pnl_usd: number | null;
 	open_count: number;
 	open_sides: string[];
 	/** Paper summary only; 0 on the strategy container payload. */
@@ -62,7 +63,7 @@ export function parseCoinBreakdown(value: unknown): CoinForward[] {
 			closed_count: num(rec.closed_count),
 			wins: num(rec.wins),
 			win_rate_pct: rec.win_rate_pct == null ? null : num(rec.win_rate_pct, Number.NaN),
-			realized_pnl_usd: num(rec.realized_pnl_usd),
+			...parseRealized(rec),
 			open_count: num(rec.open_count),
 			open_sides: asArray(rec.open_sides).map((side) => String(side)),
 			unrealized_pnl_usd: num(rec.unrealized_pnl_usd),

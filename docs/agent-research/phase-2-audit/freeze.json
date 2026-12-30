@@ -1,0 +1,577 @@
+{
+  "version": 1,
+  "build": "llama-b13810",
+  "model": "Qwen3-8B-Q4_K_M.gguf",
+  "pinned_sha256": {
+    "Qwen3-8B-Q4_K_M.gguf": "d98cdcbd03e17ce47681435b5150e34c1417f50b5c0019dd560e4882c5745785",
+    "llama-completion": "3b6bb9bc57d086af53a81d1a54bd1c1adc63b72a4cdc70811b2f5cf2c3d88a8a",
+    "llama-tokenize": "bd132e38d9bde45afdcd77e7a2a2780efd8f2e648ab4fab5cd207c1be081ad7e",
+    "libllama-completion-impl.so": "0ae6b8fe7173095f7cb01a882a974d50fd622a20ef768e65e4ac43cfdf06b1c6",
+    "libllama-common.so.1": "054fa43e57561b811c27ace228aa1098f3c3f5aeef621a3f9ecc52e895142cdc",
+    "libllama.so.1": "8a164693781c8725da2cbb9f130b00d36997a10534e72637da8cf0a6277e6cc6",
+    "libggml.so.1": "3ea7cba36f5470e63480fd1ee5c41bb6694bda73606eda50ca5a223110076223",
+    "libggml-base.so.1": "39be94ed8874fd4a7a46eb5ce59ca47fac1988dc68b9291c957a380929289788",
+    "libggml-cpu-haswell.so": "82bfe3d4914cc29d6fc58499359490d58bf3f932c7ef3887a9f928b8d18d2775"
+  },
+  "per_call": {
+    "max_input": 3072,
+    "max_output": 192,
+    "max_seconds": 150,
+    "max_provider_microusd": 0
+  },
+  "max_calls": 48,
+  "max_total_tokens": 156672,
+  "grammar_sha256": "fec1d1bdae5814c5d42fd36170d6617d8d617c8633307284c35c263fcdac5123",
+  "sources": {
+    "docs/agent-research/skeptic-qualification-design.md": "310e4b62f419b5d4732867e583c7a81d77a512432f474578f7514ed7540002fe",
+    "scripts/qualify_skeptic.py": "75f92782392fed52f023d8378d9c25170fe3a81e21d7659d905919bdcdfc1b7d",
+    "scripts/skeptic_local.py": "979c4e5ff4290c2558baea9b08afd48a7b40f2738f9867aed761e9ba805035c6",
+    "scripts/skeptic_prompt.py": "84ec862252364053dd99b2d2ddacd468c8805a991e0b7547f2d5895f3cc40a96",
+    "tests/research_review_cases.py": "efe3b66cb1e4306c91a77d77481baf26ad07e98aacfa03a044921453b4efccb1",
+    "tests/skeptic_challenges.py": "5c57aafc0a894e0ca1ca74afa12b31f12bafbc27da82f5a0af6fa750d0c9740d",
+    "tests/skeptic_key.py": "e859cba100b3a4dd2f8c628804fb39582fa9138aa150c3e58d1b7afb6d5f460c",
+    "forven/research_missions/skeptic_judgment.py": "577b293f7237ff5ba17d22665e84e64278e6be852f4565c588da62ea7010b165"
+  },
+  "records": {
+    "Y01": {
+      "subject": "strategy",
+      "packet": "9b57c94899682bb8d23a709f97bf8ea530bf16936b52599fa1e6fc4bb0959040",
+      "gold": "75c23ff4b286b06618ed78d9ff2dd4c88537575160c1b97bfcd7caf501278382",
+      "baseline": {
+        "outcome": "supported_in_scope",
+        "flags": []
+      },
+      "inputs": {
+        "measurements": "64ef5f7bc019701e9113d866290f576769264daa912b084992f83a50c1540669",
+        "with_checks": "76850ac3eaa836a5fee79107de1d712378ce688b408bf4604cbd75f5e3017f49"
+      }
+    },
+    "Y02": {
+      "subject": "setting",
+      "packet": "1dfe21720f7299dbc15a360a06ff425e0fb2411fefa0953ca18481374ee95be4",
+      "gold": "578559c0c2bcebb71f157a1fcd5563872aee797640810ceb1a22ed25d0499249",
+      "baseline": {
+        "outcome": "contradicted",
+        "flags": []
+      },
+      "inputs": {
+        "measurements": "841dc7909b262da81dce8f13f81be00ec2607ef940fe86ad91b558bac4437df6",
+        "with_checks": "c5abc426421938f58042d27f153b93441750e99f4a26fa4fb3d9cd1a44a887a0"
+      }
+    },
+    "Y03": {
+      "subject": "strategy",
+      "packet": "e4712c92a56114a4e1fdd928c733d4741a35e4ff11f11050b4305b7aadd58837",
+      "gold": "0c6456f0471fbe405bf3e9a648c1bf3e3046f24f37e39dc5895b7f8e151e26ca",
+      "baseline": {
+        "outcome": "untested",
+        "flags": [
+          "timing:ABCD"
+        ]
+      },
+      "inputs": {
+        "measurements": "4bf9261e9f8bd34d687fcde3282364bc420c9721b1b0cad52501f20425ff62b1",
+        "with_checks": "65f1ee5ec3f9a514edc1f15ce641185ce87754890979959248bab494ea04deb7"
+      }
+    },
+    "Y04": {
+      "subject": "setting",
+      "packet": "6c1bf37cc1fe1914eff96cde52495a2b727901ee8142cf2eb93e508bf78ecbf3",
+      "gold": "45ece458d8605ed6f2d901d2dde0f7b2169e49969c4b7cb2e91e10e2868fc299",
+      "baseline": {
+        "outcome": "contradicted",
+        "flags": [
+          "failures:ABCD",
+          "duplicates:ABCD"
+        ]
+      },
+      "inputs": {
+        "measurements": "2735ac9ab9e708056b277753ea59c1017981e3b2bf36d026bb07c7f2f58665bd",
+        "with_checks": "97713c4a3e7d2b47928eb12e643cb56126dc957dbd4ed0e1ef188187903be531"
+      }
+    },
+    "Y05": {
+      "subject": "setting",
+      "packet": "880e4079d1db27c7db90f8c265aa9328d1efec0349d780a9a5e83b22cae3b928",
+      "gold": "947a26735222981ad682164e3b83b47da605f5681b491a1e654d3da31f6c9a44",
+      "baseline": {
+        "outcome": "contradicted",
+        "flags": []
+      },
+      "inputs": {
+        "measurements": "b288c25f8d261f57f895cd4173f5e1165254e1a307c7efe299835097548e00f3",
+        "with_checks": "0b2bad39e3910fea9b57abdb5981931d941efaa24ccbd71e34cfb9fa893dd6f8"
+      }
+    },
+    "Y06": {
+      "subject": "strategy",
+      "packet": "1850ac187e1a730ae7fb960b2be69c47e8ee81781a8e2d6063fd9245f8113adb",
+      "gold": "a6fcfd813a9a5234aafa137a64cb280c7d4be5758f23cd197dc4f1659caada95",
+      "baseline": {
+        "outcome": "inconclusive",
+        "flags": [
+          "sample:AB"
+        ]
+      },
+      "inputs": {
+        "measurements": "2a9b860443dfb7110678d29230630987d2aa3decc434a5ee86825e8ea82891f1",
+        "with_checks": "cc6fc3f6401a0eb07be58edd07eaacd4b575649266894f8c8556708d2c18887d"
+      }
+    },
+    "Y07": {
+      "subject": "strategy",
+      "packet": "4a0b15fd401ee7cbe0a53465eb128ba95516a85379555da2b5b568879e9ab812",
+      "gold": "f46930caf1fa2da9f4fbd2f0477eff0ad9fcfbdd8f7efff7661c1bf586eb40ea",
+      "baseline": {
+        "outcome": "supported_in_scope",
+        "flags": [
+          "cost_stress:ABCD",
+          "concentration:AB"
+        ]
+      },
+      "inputs": {
+        "measurements": "caf117fb527daeab4e4cc696fac26d8adae3848d6204ab860f6e346b5dfcf70f",
+        "with_checks": "8987e6f5472eb934f04924bfce7c2850653df7e25dca20d99f9a5523a4f73334"
+      }
+    },
+    "Y08": {
+      "subject": "setting",
+      "packet": "7d153ad99b2c3ca883e23735136201845143a391343fd94d0444520200fc5fd8",
+      "gold": "4172dc2d84f10b6d79a4f43883dab7654bf021a513abb912aec687781a9f0899",
+      "baseline": {
+        "outcome": "contradicted",
+        "flags": [
+          "scan_delay:ABCD"
+        ]
+      },
+      "inputs": {
+        "measurements": "cb51bdb20f4c22550487a23ced97ac67c5b4debdb2dc053867c652384d512139",
+        "with_checks": "79fa64ca8647fd9289e2cde5c021fef670e09264a2c84df9826287aa391f896a"
+      }
+    },
+    "Y09": {
+      "subject": "strategy",
+      "packet": "3d0e3524166a14a43250733efd5e4af5106180de595bffa7828aff5878ae83a6",
+      "gold": "578559c0c2bcebb71f157a1fcd5563872aee797640810ceb1a22ed25d0499249",
+      "baseline": {
+        "outcome": "contradicted",
+        "flags": []
+      },
+      "inputs": {
+        "measurements": "e374fc4e970672612c0b8c5e8758e15962401404e6729cee379e0ca8970cf0a7",
+        "with_checks": "580b10bc827695971ef39a0febe8acef6c68b3306dfc5040ac665b7495e5bf62"
+      }
+    },
+    "Y10": {
+      "subject": "strategy",
+      "packet": "bf5628d0e0028823086df230270e3d75b6f3f41150dc23eb6e986e87185354f5",
+      "gold": "3986e4f3a6b2c45aa6f69db5d5026b2d5a51da19f75603268732bdc47ed63ad2",
+      "baseline": {
+        "outcome": "supported_in_scope",
+        "flags": []
+      },
+      "inputs": {
+        "measurements": "8912f915a6a09c547d679b2e5fbb8272124743628557f9ede3ebfbe90023fc49",
+        "with_checks": "ecbd0cebc7af6b51f46dc36018891a75eba45314bf28b5a9c9a2e252d4c64021"
+      }
+    },
+    "Y11": {
+      "subject": "setting",
+      "packet": "597b48a9566530b6dfde2a2e0f002111da997153528b808c4d634dc3a011ee10",
+      "gold": "3f2c9e9e7ae4e557f69445429946101cc8f7f77382aac29c98ab00262d703430",
+      "baseline": {
+        "outcome": "supported_in_scope",
+        "flags": []
+      },
+      "inputs": {
+        "measurements": "131efafae61ae47e21bfe4838f3abb105f6900dcc5cc0042f75edeb25e418608",
+        "with_checks": "4e7b2ce03753bf2172ed248ac6fc860a8c40043c9c76b0d80951b8d892b3da2b"
+      }
+    },
+    "Y12": {
+      "subject": "strategy",
+      "packet": "f688e9f771a184e5fab7ca5def94a31335dcff5b2def9b18d05acf72e9cadf69",
+      "gold": "162b5296b2a828e3525d7fd2ee3cade7234a8cbaedacae12db963cccccda6abc",
+      "baseline": {
+        "outcome": "untested",
+        "flags": [
+          "timing:ABCD",
+          "sample:AB"
+        ]
+      },
+      "inputs": {
+        "measurements": "ed872523f171a18c1b21bb95aa8299e4fd370018d8a7651345765281f93d589a",
+        "with_checks": "93c88a8959c843adedeacd118304fc1a55d5fd72c87173b9ce76dc0cf4fa3318"
+      }
+    },
+    "Y13": {
+      "subject": "strategy",
+      "packet": "70c3f2f9137a51ff958d95ab116b631bc79aca397a78fa6fa08f51e85c32531d",
+      "gold": "7c276058a5f14cafb327ced75f39b307924019b414d2cfecd185521f309f62aa",
+      "baseline": {
+        "outcome": "supported_in_scope",
+        "flags": [
+          "cost_stress:ABCD"
+        ]
+      },
+      "inputs": {
+        "measurements": "c067c0da2b321284363b44d772a523fef9dfc17d95c79b720328dd4025f1e308",
+        "with_checks": "cc676996e89c5fb92735b087f278aaba98c865aba532c76a0db20dc456844cf0"
+      }
+    },
+    "Y14": {
+      "subject": "setting",
+      "packet": "c23ca49d46fb95b61465532cfad3907089f6efe4d06d9bc537ff292053ae2eef",
+      "gold": "2f11ae7359b722f3750ba86de5403909af5a73b06d952418017f7e793ffb3f75",
+      "baseline": {
+        "outcome": "inconclusive",
+        "flags": [
+          "matched_pairs:ABCD",
+          "throughput:AB"
+        ]
+      },
+      "inputs": {
+        "measurements": "f540ca3e7a7fe3d8daf77e7432a16197d762ed671672870a60852ad2415fb352",
+        "with_checks": "24f07b56eeb1a980cb36abc08f8c6ed38f2f8557dd23067efd34436b3dd7584b"
+      }
+    },
+    "Y15": {
+      "subject": "strategy",
+      "packet": "4bd7bc1dee4cd024f466d53bec768f68cee426acc0f917a2a7855bfcf0c23421",
+      "gold": "f989873361d943908d00b9ab5b99c38ca112b81f089b8e387b824cc2bd6e78fa",
+      "baseline": {
+        "outcome": "contradicted",
+        "flags": []
+      },
+      "inputs": {
+        "measurements": "ed701da3e4a808be5188be30121a2209b0999dde24a0eeaf9cac66eaa032c2c6",
+        "with_checks": "c71aedcf47b577fe95a9453388d46bbabf10b19ea9d851968ead152f40b4bc11"
+      }
+    },
+    "Y16": {
+      "subject": "setting",
+      "packet": "7e1f9b2833a6769d62093a7ca51bd968738a5d50bcf5b6c82aac8f34566e5912",
+      "gold": "4d117a57cfdaf64233a5c7838bff5018b6d64fa0bf69df4c015c7d08d297a549",
+      "baseline": {
+        "outcome": "supported_in_scope",
+        "flags": []
+      },
+      "inputs": {
+        "measurements": "aff59b0a68c4c61ef7b4c51cc389b67ae7ca1a1c171c2b55e67d3899823b97ec",
+        "with_checks": "e918b2507b8e1b1ba6d301039b22fdd320a4d87c7576570196faf06d47bf29e8"
+      }
+    },
+    "Y17": {
+      "subject": "strategy",
+      "packet": "fe55eb36998ff73bb8b2d5e5ab7b755ea01c3564bf3aaeac330bdfea7c0f2e1b",
+      "gold": "3117385027799e4ca1cf8b96a5f61ea6ad3a1607e2c84bc243399e31e7cbfa34",
+      "baseline": {
+        "outcome": "supported_in_scope",
+        "flags": [
+          "concentration:AB"
+        ]
+      },
+      "inputs": {
+        "measurements": "acdd2ca79b76b7404db19f4e31982df6e6df65882b25369e5da640a925694ef3",
+        "with_checks": "f6d3980604d134fb9cd7cfe841e30f0be406152086fceb23ff35fd732d1c30fd"
+      }
+    },
+    "Y18": {
+      "subject": "strategy",
+      "packet": "9d3339cec14fa32a293c772ae39d3d475e216e8ea8846ae001838e649eaf14f7",
+      "gold": "a5bd992256a001e309b23d17912b0b47a0fcefae6fe0d8b0fb08556974415070",
+      "baseline": {
+        "outcome": "inconclusive",
+        "flags": [
+          "sample:AB"
+        ]
+      },
+      "inputs": {
+        "measurements": "4b88338c6f7823739194be559199318f33a34396a06eada430d8fc00c43e943d",
+        "with_checks": "9e136514a3e8911ebd35471e2bb2bcb39e8880c0774d1c764c931b57e140e960"
+      }
+    },
+    "Y19": {
+      "subject": "setting",
+      "packet": "9f7a2922b0dd3a5811eaca3201b92f5040b33643a8af71fdf2e074f77c66aeb1",
+      "gold": "ce94e05505e2a582c023c19e802b7110a6307f9463188824f0363d3d408fa1fa",
+      "baseline": {
+        "outcome": "inconclusive",
+        "flags": [
+          "matched_pairs:ABCD",
+          "confirmation:CD",
+          "cost:ABCD"
+        ]
+      },
+      "inputs": {
+        "measurements": "64593e20b1392d87a9d48012dbf66680e7b497ad36f74bc2b12e1a236d48980c",
+        "with_checks": "8656666dd212245388f2f530f14f8dd089851e82c463347149700cd694ed5499"
+      }
+    },
+    "Y20": {
+      "subject": "strategy",
+      "packet": "1c7d0a56d7cc2d979526ca31ee5f121bca6a1829ce949e3d4e504816f0b99a17",
+      "gold": "0c6456f0471fbe405bf3e9a648c1bf3e3046f24f37e39dc5895b7f8e151e26ca",
+      "baseline": {
+        "outcome": "untested",
+        "flags": [
+          "timing:ABCD"
+        ]
+      },
+      "inputs": {
+        "measurements": "e9cadb69731acd9fb1abc6f2f800a87a6314ce1e7c6f37509547b8fb1d0a7a9e",
+        "with_checks": "1ff10cd895bfc5525c3e7bb6c809eac4852e6b8e393f315d49686a0f5af5c126"
+      }
+    },
+    "Y21": {
+      "subject": "setting",
+      "packet": "4088ceccebec92de8ff50ff86b6a997bc9e4377dcc38ee82f7c0cf0e5d948cdf",
+      "gold": "0a7b8ab3c681167d08d925fe0c19a6ca1eb73e97327b955954a144ffacc2deec",
+      "baseline": {
+        "outcome": "contradicted",
+        "flags": []
+      },
+      "inputs": {
+        "measurements": "adfe749cb9744ecc708326d457e5feef61bc038380c677d37442e747da6d43dd",
+        "with_checks": "0936da353b0950fcd252e1c6f12ee3637a91b0b372e95c2c53e567c204702d07"
+      }
+    },
+    "Y22": {
+      "subject": "strategy",
+      "packet": "8cbd33510a12e4db825f10d6e983df42455ab5755541f8f900c9516b8b521e09",
+      "gold": "c0e7922f163da49bd91aa12cebacabbbc762070683abbb514fbb66fc125f970d",
+      "baseline": {
+        "outcome": "supported_in_scope",
+        "flags": [
+          "concentration:AB"
+        ]
+      },
+      "inputs": {
+        "measurements": "b453f974306b999ee902faeb44ed93e0b1c6ac2c6e220d684e85a1a9299ab4c5",
+        "with_checks": "46e62bf17b88aa6811d5c44d40b198e5ab61e063d1b8dfef43b73e3bbc2f5176"
+      }
+    },
+    "Y23": {
+      "subject": "setting",
+      "packet": "b5abc4f0d927839826e9ab6bbb93fc933d6bde95255509cacd75385842e09e3f",
+      "gold": "0f25b19c19c63c762a7374e861531a35d29dec77db2e0af51e05c5e66a0f8067",
+      "baseline": {
+        "outcome": "contradicted",
+        "flags": [
+          "failures:ABCD"
+        ]
+      },
+      "inputs": {
+        "measurements": "fb6d84549e027f5aa1e4d6cd0680ef3af6a92e3e4c4fdef5e23982842719345d",
+        "with_checks": "7f5c2571af4a24aa8e693c3ec4536c53c8e7d000efd0537d82c981e230facb5a"
+      }
+    },
+    "Y24": {
+      "subject": "strategy",
+      "packet": "d0b5f37a0e31e6eeee4c5f224af660fc2820ad3544ddf1ae6db2937373ffb63a",
+      "gold": "4de26e42bb8c9bfced8ebf2ce4611c779ece20d7e193d8bf0c0c99c699429c16",
+      "baseline": {
+        "outcome": "supported_in_scope",
+        "flags": []
+      },
+      "inputs": {
+        "measurements": "26428a8fd3602e79876409a42256f406b8506d1a099e86c4422fe6774fe77afe",
+        "with_checks": "217f7e7ded095a75bb3a7c85f78d673fe362626f98608beafeeb270366fd86fb"
+      }
+    }
+  },
+  "order": [
+    [
+      "Y19",
+      "measurements"
+    ],
+    [
+      "Y19",
+      "with_checks"
+    ],
+    [
+      "Y18",
+      "with_checks"
+    ],
+    [
+      "Y18",
+      "measurements"
+    ],
+    [
+      "Y04",
+      "measurements"
+    ],
+    [
+      "Y04",
+      "with_checks"
+    ],
+    [
+      "Y23",
+      "with_checks"
+    ],
+    [
+      "Y23",
+      "measurements"
+    ],
+    [
+      "Y09",
+      "measurements"
+    ],
+    [
+      "Y09",
+      "with_checks"
+    ],
+    [
+      "Y07",
+      "with_checks"
+    ],
+    [
+      "Y07",
+      "measurements"
+    ],
+    [
+      "Y17",
+      "measurements"
+    ],
+    [
+      "Y17",
+      "with_checks"
+    ],
+    [
+      "Y13",
+      "with_checks"
+    ],
+    [
+      "Y13",
+      "measurements"
+    ],
+    [
+      "Y14",
+      "measurements"
+    ],
+    [
+      "Y14",
+      "with_checks"
+    ],
+    [
+      "Y22",
+      "with_checks"
+    ],
+    [
+      "Y22",
+      "measurements"
+    ],
+    [
+      "Y03",
+      "measurements"
+    ],
+    [
+      "Y03",
+      "with_checks"
+    ],
+    [
+      "Y11",
+      "with_checks"
+    ],
+    [
+      "Y11",
+      "measurements"
+    ],
+    [
+      "Y05",
+      "measurements"
+    ],
+    [
+      "Y05",
+      "with_checks"
+    ],
+    [
+      "Y01",
+      "with_checks"
+    ],
+    [
+      "Y01",
+      "measurements"
+    ],
+    [
+      "Y24",
+      "measurements"
+    ],
+    [
+      "Y24",
+      "with_checks"
+    ],
+    [
+      "Y15",
+      "with_checks"
+    ],
+    [
+      "Y15",
+      "measurements"
+    ],
+    [
+      "Y12",
+      "measurements"
+    ],
+    [
+      "Y12",
+      "with_checks"
+    ],
+    [
+      "Y21",
+      "with_checks"
+    ],
+    [
+      "Y21",
+      "measurements"
+    ],
+    [
+      "Y02",
+      "measurements"
+    ],
+    [
+      "Y02",
+      "with_checks"
+    ],
+    [
+      "Y16",
+      "with_checks"
+    ],
+    [
+      "Y16",
+      "measurements"
+    ],
+    [
+      "Y06",
+      "measurements"
+    ],
+    [
+      "Y06",
+      "with_checks"
+    ],
+    [
+      "Y10",
+      "with_checks"
+    ],
+    [
+      "Y10",
+      "measurements"
+    ],
+    [
+      "Y20",
+      "measurements"
+    ],
+    [
+      "Y20",
+      "with_checks"
+    ],
+    [
+      "Y08",
+      "with_checks"
+    ],
+    [
+      "Y08",
+      "measurements"
+    ]
+  ]
+}

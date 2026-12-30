@@ -29,6 +29,33 @@ describe('Gauntlet status evidence and approvals', () => {
 	});
 	afterEach(cleanup);
 
+	it('distinguishes missing measurements from verified inapplicability', async () => {
+		api.status.mockResolvedValue({ ...report,
+			cost_coverage: { status: 'unavailable', coverage: null, reason: 'missing_average_trade' },
+			portfolio_fit: { status: 'not_applicable', reason: 'empty_peer_set',
+				side_expectancy: { status: 'error', bidirectional: true, verdict: null } }
+		});
+		card();
+		expect((await screen.findByTestId('gauntlet-cost-coverage')).textContent).toContain('Gross cost coverage unavailable');
+		expect(screen.getByTestId('gauntlet-portfolio-fit').textContent).toContain('No eligible peers');
+		expect(screen.getByTestId('gauntlet-side-balance').textContent).toContain('Evidence lookup failed');
+		expect(screen.queryByText('Balanced')).toBeNull();
+	});
+
+	it('reports net and gross units, partial peer coverage and side returns', async () => {
+		api.status.mockResolvedValue({ ...report,
+			cost_coverage: { coverage: 2, round_trip_cost: .0013, avg_trade_pct: .0013, verdict: 'PASS' },
+			portfolio_fit: { status: 'unavailable', max_peer_corr: .2, peer_count: 2, matched_peer_count: 1,
+				side_expectancy: { status: 'measured', bidirectional: true, verdict: 'FAIL', short: { trades: 28, return_pct: -.05 } } }
+		});
+		card();
+		const gross = await screen.findByTestId('gauntlet-cost-coverage');
+		expect(gross.title).toContain('Gross average trade covers 2.00x the 0.13% reference cost');
+		expect(gross.textContent).toContain('+0.13% net/trade');
+		expect(screen.getByTestId('gauntlet-portfolio-fit').textContent).toContain('1 of 2 peers matched');
+		expect(screen.getByTestId('gauntlet-side-balance').textContent).toContain('28t −5.0%');
+	});
+
 	it('only retries an ended review on an explicit click and checks for the new approval', async () => {
 		api.status.mockResolvedValueOnce({
 			...report, ready_for_paper: true, promotion_reason: 'Paper approval #27 was denied.',

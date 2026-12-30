@@ -44,7 +44,7 @@
 	<div class="grid grid-cols-[minmax(0,1fr)_auto] items-baseline gap-x-2.5 border-b border-sc-line py-2" data-testid="standing-held-back">
 		<span class="text-[12px] text-sc-ink2">Held-back test</span>
 		<span class={`text-[15px] font-medium ${heldBack?.verdict === 'PASS' ? 'text-[#3cc48f]' : heldBack?.verdict === 'FAIL' ? 'text-[#e5574f]' : 'text-sc-ink2'}`}>{heldLabel}</span>
-		{#if heldBack?.state === 'review'}
+		{#if heldBack?.state === 'review' || heldBack?.state === 'configuration_hold'}
 			<span class="col-span-2 text-xs text-amber-200">{heldBack.guidance}</span>
 		{:else if heldBack?.start}
 			<span class="col-span-2 text-[12px] text-sc-ink3">

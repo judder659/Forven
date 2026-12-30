@@ -23,6 +23,7 @@
 		nlToSpec,
 		nlEditSpec,
 		listStrategyLibrary,
+		getLibraryStrategy,
 		createLibraryStrategy,
 		updateLibraryStrategy,
 		deleteLibraryStrategy,
@@ -229,7 +230,7 @@
 		strategyName = t.name;
 		strategyDescription = t.description;
 		setMode('visual');
-		currentLibraryId = null;
+		savedEntry = null;
 		launcherOpen = false;
 		if (!quiet) addToast(`Loaded template “${t.name}”`, 'info');
 	}
@@ -246,7 +247,7 @@
 		});
 		strategyName = 'My Strategy';
 		strategyDescription = '';
-		currentLibraryId = null;
+		savedEntry = null;
 		launcherOpen = false;
 		setMode('visual');
 	}
@@ -417,7 +418,7 @@ TYPE_NAME = "my_strategy"
 				aiError = `${unsupported} Describe the idea with simpler condition groups and generate again.`;
 			} else if (res.spec) {
 				currentSpec = clone(res.spec as unknown as RuleSpec);
-				currentLibraryId = null;
+				savedEntry = null;
 				setMode('visual');
 				if (res.valid) {
 					addToast('Generated a strategy from your description — review & tweak it.', 'success');
@@ -587,8 +588,6 @@ TYPE_NAME = "my_strategy"
 	onDestroy(() => clearTimeout(previewTimer));
 
 	$: exitReasons = Object.entries(previewCtx?.exit_reasons ?? {}).sort((a, b) => b[1] - a[1]);
-	// The chart shows an older draft while the builder has errors.
-	$: previewStale = !!previewCtx && !liveValid;
 	$: previewTrades = previewCtx?.trades ?? [];
 	$: chartLabels = specSeriesLabels(previewSpec, metaByKind);
 	$: chartThresholds = specThresholds(previewSpec, metaByKind);
@@ -599,7 +598,7 @@ TYPE_NAME = "my_strategy"
 	const MAX_VARIANTS = 60;
 	let variants: Variant[] = [];
 	let versionCount = 0;
-	$: currentVariantKey = liveSpec ? hashSpec(liveSpec) : '';
+	$: currentVariantKey = previewCtx ? previewKey : '';
 
 	// Every result the author has looked at this session: each version of the
 	// rules on each market, and every stress-test, heatmap and market-grid cell.
@@ -620,6 +619,9 @@ TYPE_NAME = "my_strategy"
 	function recordVariant(spec: Record<string, unknown>, ctx: PreviewChartContext) {
 		const key = hashSpec(spec);
 		const stats = {
+			previewKey,
+			window: `${symbol.trim()} ${timeframe} · ${startDate} → ${endDate}`,
+			settings: `${executionSummary} · ${effectiveTradeMode} · ${feeBps} bps fees · ${slippageBps} bps slippage`,
 			ins: ctx.vitals?.in_sample ?? null,
 			oos: ctx.vitals?.out_of_sample ?? null,
 			dsr: ctx.vitals?.deflated_sharpe?.probability ?? null,
@@ -660,6 +662,7 @@ TYPE_NAME = "my_strategy"
 	}
 	async function runPreview() {
 		if (mode !== 'visual' || !liveValid || !liveSpec) return;
+		clearTimeout(previewTimer);
 		// Only the latest request may land; an older, slower one would show a stale draft.
 		const seq = ++previewSeq;
 		const spec = liveSpec;
@@ -681,7 +684,11 @@ TYPE_NAME = "my_strategy"
 			selectedTrade = (keepEntry && trades.find((t) => t.entry_time === keepEntry)?.n) || (trades[trades.length - 1]?.n ?? null);
 			fitToken += 1;
 		} catch (err) {
-			if (seq === previewSeq) previewError = err instanceof Error ? err.message : 'Preview failed';
+			if (seq === previewSeq) {
+				previewCtx = null;
+				previewSpec = null;
+				previewError = err instanceof Error ? err.message : 'Preview failed';
+			}
 		} finally {
 			if (seq === previewSeq) previewLoading = false;
 		}
@@ -695,13 +702,22 @@ TYPE_NAME = "my_strategy"
 				? Number.isFinite(value) && (value > 0 || (value === 0 && key.endsWith('_bps')))
 				: value != null)
 	);
-	// Auto-refresh the preview when the visual spec, market scope or execution settings change.
-	$: if (mode === 'visual' && liveValid && liveSpec) {
-		const key = JSON.stringify({ s: liveSpec, symbol, timeframe, startDate, endDate, tm: effectiveTradeMode, x: previewExecution });
-		if (key !== previewKey) {
-			previewKey = key;
-			schedulePreview();
-		}
+	// Invalidate before the debounce so a slow response or failed refresh cannot
+	// leave the previous market's chart, trades, or vitals under new settings.
+	$: previewKey = mode === 'visual' && liveValid && liveSpec
+		? JSON.stringify({ liveSpec, symbol, timeframe, startDate, endDate, effectiveTradeMode, previewExecution })
+		: '';
+	$: invalidatePreview(previewKey);
+
+	function invalidatePreview(key: string) {
+		clearTimeout(previewTimer);
+		previewSeq += 1;
+		previewCtx = null;
+		previewSpec = null;
+		previewLoading = false;
+		previewError = '';
+		selectedTrade = null;
+		if (key) schedulePreview();
 	}
 
 	// ---- Inspecting trades -----------------------------------------------------------
@@ -906,7 +922,10 @@ TYPE_NAME = "my_strategy"
 	// Library
 	let library: LibraryStrategy[] = [];
 	let libraryLoading = false;
-	let currentLibraryId: string | null = null;
+	// Only opening or writing this exact revision advances the editor's base.
+	// Refreshing the library updates the launcher independently.
+	let savedEntry: LibraryStrategy | null = null;
+	$: currentLibraryId = savedEntry?.id ?? null;
 	let saving = false;
 
 	// Launcher: templates, the library and the system's strategies in one place
@@ -983,7 +1002,7 @@ TYPE_NAME = "my_strategy"
 				strategyName = `${detail.name || displayName} (copy)`;
 				strategyDescription = '';
 				restoreExecution(detail.params || {});
-				currentLibraryId = null; // editing a system strategy → Save creates a new library entry
+				savedEntry = null; // editing a system strategy → Save creates a new library entry
 				setMode('visual');
 				addToast(`Loaded “${detail.name || displayName}” — edits save as a new strategy.`, 'info');
 				return;
@@ -1010,7 +1029,6 @@ TYPE_NAME = "my_strategy"
 		description: strategyDescription, code: mode === 'code' ? customCode : null,
 		spec: mode === 'code' ? null : liveSpec, symbol: symbol.trim(), timeframe, params: savedParams,
 	};
-	$: savedEntry = library.find((entry) => entry.id === currentLibraryId);
 	$: draftSnapshot = editableSnapshot(draftPayload);
 	$: dirty = !savedEntry || draftSnapshot !== editableSnapshot(savedEntry);
 	function payloadForSave() { return draftPayload; }
@@ -1039,6 +1057,24 @@ TYPE_NAME = "my_strategy"
 
 	let savePromptOpen = false;
 	let saveAsName = '';
+	let saveError = '';
+	let conflict = false;
+
+	async function reloadRevision() {
+		if (saving || !savedEntry) return;
+		saving = true;
+		try {
+			const latest = await getLibraryStrategy(savedEntry.id);
+			guard.replaceDraft(() => {
+				savePromptOpen = false;
+				openLibraryEntry(latest);
+			});
+		} catch (err) {
+			saveError = err instanceof Error ? err.message : 'Unable to reload this strategy.';
+		} finally {
+			saving = false;
+		}
+	}
 
 	function requestSave() {
 		if (saving) return;
@@ -1050,28 +1086,41 @@ TYPE_NAME = "my_strategy"
 			addToast('Write some strategy code before saving.', 'error');
 			return;
 		}
+		saveError = '';
+		conflict = false;
 		saveAsName = currentLibraryId ? `${strategyName} (copy)` : strategyName || 'My Strategy';
 		savePromptOpen = true;
 	}
 
 	async function doSave(overwrite: boolean) {
+		if (saving) return;
+		saveError = '';
 		saving = true;
 		try {
 			const payload = payloadForSave();
 			let row: LibraryStrategy;
-			if (overwrite && currentLibraryId) {
-				row = await updateLibraryStrategy(currentLibraryId, { ...payload, expected_version: savedEntry?.version });
+			if (overwrite) {
+				if (!savedEntry || conflict || !Number.isInteger(savedEntry.version)) {
+					saveError = 'Reload the saved strategy or save your changes as a new strategy.';
+					return;
+				}
+				row = await updateLibraryStrategy(savedEntry.id, { ...payload, expected_version: savedEntry.version });
 				addToast(`Overwrote “${row.name}”`, 'success');
 			} else {
 				row = await createLibraryStrategy({ ...payload, name: saveAsName.trim() || payload.name });
-				currentLibraryId = row.id;
 				strategyName = row.name;
 				addToast(`Saved “${row.name}” as a new strategy`, 'success');
 			}
+			savedEntry = row;
 			savePromptOpen = false;
 			await loadLibrary();
 		} catch (err) {
-			addToast(err instanceof Error ? err.message : 'Save failed', 'error');
+			if (overwrite && err instanceof Error && 'status' in err && err.status === 409) {
+				conflict = true;
+				saveError = 'The saved revision changed. Your edits are still here. Save as new to keep them or reload the latest revision.';
+			} else {
+				saveError = err instanceof Error ? err.message : 'Save failed';
+			}
 		} finally {
 			saving = false;
 		}
@@ -1089,7 +1138,7 @@ TYPE_NAME = "my_strategy"
 		strategyDescription = entry.description || '';
 		symbol = entry.symbol || symbol;
 		timeframe = entry.timeframe || timeframe;
-		currentLibraryId = entry.id;
+		savedEntry = entry;
 		restoreExecution(entry.params || {});
 		if (entry.kind === 'code') {
 			mode = 'code';
@@ -1121,7 +1170,7 @@ TYPE_NAME = "my_strategy"
 		if (!confirm(`Delete “${entry.name}” from your library?`)) return;
 		try {
 			await deleteLibraryStrategy(entry.id);
-			if (currentLibraryId === entry.id) currentLibraryId = null;
+			if (currentLibraryId === entry.id) savedEntry = null;
 			await loadLibrary();
 			addToast(`Deleted “${entry.name}”`, 'info');
 		} catch (err) {
@@ -1140,6 +1189,7 @@ TYPE_NAME = "my_strategy"
 		forging = true;
 		try {
 			const res = await sendLibraryStrategyToForge(entry.id, entry.version);
+			if (savedEntry?.id === entry.id && savedEntry.version === entry.version) savedEntry = res.strategy;
 			await loadLibrary();
 			const link = `/lab/strategy/${encodeURIComponent(res.forge.strategy_id)}`;
 			if (res.already_in_forge) {
@@ -1211,6 +1261,7 @@ TYPE_NAME = "my_strategy"
 	async function persistTestedStatus(libraryId: string, resultId: string, version: number) {
 		try {
 			const updated = await updateLibraryStrategy(libraryId, { status: 'tested', last_result_id: resultId, expected_version: version });
+			if (savedEntry?.id === libraryId && savedEntry.version === version) savedEntry = updated;
 			library = library.map((entry) => entry.id === libraryId && entry.version === version ? updated : entry);
 		} catch (err) {
 			addToast(err instanceof Error ? err.message : 'Result was not attached to the saved revision.', 'warning');
@@ -1259,7 +1310,7 @@ TYPE_NAME = "my_strategy"
 	}
 
 	function openFullReport() {
-		if (lastStrategyId) goto(`/lab/strategy/${encodeURIComponent(lastStrategyId)}?returnTo=/strategy-creator`);
+		if (lastStrategyId && lastResultId) goto(`/lab/strategy/${encodeURIComponent(lastStrategyId)}?resultId=${encodeURIComponent(lastResultId)}&returnTo=/strategy-creator`);
 	}
 
 	$: tabs = [
@@ -1391,7 +1442,7 @@ TYPE_NAME = "my_strategy"
 				<a href={`/lab/strategy/${encodeURIComponent(savedEntry.forge_strategy_id)}`}
 					class="terminal-button text-[10px]" title="This saved revision is already in the Forge">Open in Forge →</a>
 			{:else}
-				<button type="button" on:click={(e) => { const entry = library.find((l) => l.id === currentLibraryId); if (entry) forgeEntry(entry, e); }}
+				<button type="button" on:click={(e) => savedEntry && forgeEntry(savedEntry, e)}
 					disabled={!currentLibraryId || dirty || forging || saving || busy}
 					class="terminal-button text-[12px] disabled:opacity-40"
 					title={!currentLibraryId ? 'Save to your library to enable Send to Forge' : dirty ? 'Save your changes first' : 'Send this saved revision to Forge'}>Send to Forge →</button>
@@ -1510,7 +1561,7 @@ TYPE_NAME = "my_strategy"
 
 			{#if mode === 'visual'}
 				<StrategyBuilder {indicators} initialSpec={currentSpec} disabled={busy} on:change={onBuilderChange}
-					signalBars={previewCtx && !previewStale ? previewCtx.signal_bars ?? {} : {}} barCount={previewCtx?.bars.length ?? 0} />
+					signalBars={previewCtx?.signal_bars ?? {}} barCount={previewCtx?.bars.length ?? 0} />
 			{:else}
 				<section class="rounded-md space-y-2 border border-sc-line bg-sc-panel p-3" aria-label="Python strategy">
 					<p class="text-[11px] text-sc-ink3">
@@ -1648,11 +1699,6 @@ TYPE_NAME = "my_strategy"
 						{/if}
 					</div>
 					<div class="space-y-1.5 border-t border-sc-line px-3 py-2">
-						{#if previewStale}
-							<div class="rounded-md border border-sc-line2 bg-sc-panel2 px-3 py-1.5 text-[11px] text-sc-ink2" role="status">
-								The chart shows the last valid draft. Fix the builder errors to update it.
-							</div>
-						{/if}
 						{#if previewError}
 							<div class="border border-red-900 bg-red-500/5 px-3 py-1.5 text-[11px] text-red-400">{previewError}</div>
 						{:else if previewCtx}
@@ -1730,17 +1776,22 @@ TYPE_NAME = "my_strategy"
 
 <!-- Save prompt: overwrite the opened strategy or create a new one -->
 {#if savePromptOpen}
-	<button type="button" class="fixed inset-0 z-40 bg-sc-bg/50" on:click={() => (savePromptOpen = false)} aria-label="Cancel save"></button>
+	<button type="button" disabled={saving} class="fixed inset-0 z-40 bg-sc-bg/50" on:click={() => (savePromptOpen = false)} aria-label="Cancel save"></button>
 	<div class="rounded-md fixed left-1/2 top-1/2 z-50 w-full max-w-md -translate-x-1/2 -translate-y-1/2 border border-sc-line2 bg-sc-panel p-5">
 		<h3 class="text-[13px] font-semibold border-b border-sc-line pb-3 text-sc-ink">Save strategy</h3>
-		{#if currentLibraryId}
+		{#if saveError}<p role="alert" class="mt-3 text-[12px] text-amber-400">{saveError}</p>{/if}
+		{#if savedEntry}
 			<p class="mt-3 text-[12px] text-sc-ink3">
-				You're editing <span class="text-sc-ink">{strategyName}</span>. Overwrite it, or save your changes as a new strategy?
+				You're editing <span class="text-sc-ink">{savedEntry.name} · v{savedEntry.version}</span>. Overwrite it, or save your changes as a new strategy?
 			</p>
-			<button type="button" on:click={() => doSave(true)} disabled={saving}
-				class="terminal-button-primary mt-4 w-full text-[12px] disabled:opacity-40">
-				{saving ? 'Saving…' : `Overwrite “${strategyName}”`}
-			</button>
+			{#if conflict}
+				<button type="button" class="terminal-button mt-4 w-full text-[12px]" disabled={saving} on:click={reloadRevision}>Reload latest revision…</button>
+			{:else}
+				<button type="button" on:click={() => doSave(true)} disabled={saving}
+					class="terminal-button-primary mt-4 w-full text-[12px] disabled:opacity-40">
+					{saving ? 'Saving…' : `Overwrite “${strategyName}”`}
+				</button>
+			{/if}
 			<div class="my-3 flex items-center gap-2 text-[11px] text-sc-ink3">
 				<span class="h-px flex-1 bg-sc-raise"></span>or<span class="h-px flex-1 bg-sc-raise"></span>
 			</div>
@@ -1751,7 +1802,7 @@ TYPE_NAME = "my_strategy"
 		<input id="sc-saveas-name" bind:value={saveAsName} placeholder="Strategy name"
 			class="terminal-input mt-1.5" />
 		<div class="mt-4 flex items-center justify-end gap-2">
-			<button type="button" on:click={() => (savePromptOpen = false)}
+			<button type="button" disabled={saving} on:click={() => (savePromptOpen = false)}
 				class="terminal-button text-[12px]">Cancel</button>
 			<button type="button" on:click={() => doSave(false)} disabled={saving || !saveAsName.trim()}
 				class="terminal-button-primary text-[12px] disabled:opacity-40">

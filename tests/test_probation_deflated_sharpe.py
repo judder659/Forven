@@ -15,6 +15,8 @@ pytestmark = [pytest.mark.dsr_gate_default, pytest.mark.gate_plan_defaults]
 
 
 def _ready() -> None:
+    # These cases exercise an operator who requires confidence before admission.
+    policy.save_pipeline_config({"robustness_thresholds": {"deflated_sharpe_gate_enabled": True}})
     _strategy("S1", days_in_stage=45)
     for i in range(5):
         _trade("S1", tid=f"m{i}")

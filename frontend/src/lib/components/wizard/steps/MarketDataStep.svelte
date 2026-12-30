@@ -4,9 +4,10 @@
 	import { getCatalog, listJobs, startDownloads } from '$lib/api/dataManager';
 	import type { CatalogRow, DataJob, DownloadRequestItem } from '$lib/api/dataManagerTypes';
 
-	export let onStatusChange:
-		| ((status: { datasetCount: number; activeJobs: number; starterStarted: boolean }) => void)
-		| undefined = undefined;
+	export let onStatusChange: (count: number) => void;
+	export let starting = false;
+	export let starterJobs: DataJob[] = [];
+	export let onStarted: (jobs: DataJob[]) => void;
 
 	interface StarterCoin {
 		symbol: string;
@@ -35,15 +36,13 @@
 	let selectedSymbols = new Set<string>(
 		STARTER_COINS.filter((c) => c.defaultSelected).map((c) => c.symbol),
 	);
-	let starting = false;
 	let startError: string | null = null;
-	let starterStarted = false;
 	let pollTimer: ReturnType<typeof setInterval> | null = null;
 	let disposed = false;
 	let refreshing = false;
 
-	$: activeJobs = jobs.filter((j) => j.status === 'running' || j.status === 'queued');
-	$: trackedJobs = jobs.slice(0, 6);
+	$: trackedJobs = starterJobs.length ? starterJobs : jobs.filter(j => j.status === 'running' || j.status === 'queued').slice(0, 6);
+	$: activeJobs = trackedJobs.filter((j) => j.status === 'running' || j.status === 'queued');
 
 	$: existingBySymbol = (() => {
 		const map = new Map<string, string[]>();
@@ -58,14 +57,6 @@
 
 	$: existingSymbolSet = new Set(rows.map((r) => r.symbol.toUpperCase()));
 	$: hasAllCoreStarters = ['BTC-USDT', 'ETH-USDT', 'SOL-USDT'].every((s) => existingSymbolSet.has(s));
-
-	function emitStatus(): void {
-		onStatusChange?.({
-			datasetCount: totalSeries,
-			activeJobs: jobs.filter(job => job.status === 'running' || job.status === 'queued').length,
-			starterStarted,
-		});
-	}
 
 	function stopPoll(): void {
 		if (pollTimer !== null) {
@@ -98,7 +89,7 @@
 			rows = catalog?.rows ?? [];
 			totalSeries = typeof catalog?.total === 'number' ? catalog.total : rows.length;
 			jobs = jobList?.jobs ?? [];
-			emitStatus();
+			onStatusChange(totalSeries);
 			if (jobs.some((j) => j.status === 'running' || j.status === 'queued')) {
 				ensurePolling();
 			} else {
@@ -125,13 +116,14 @@
 	}
 
 	async function downloadStarterPack(): Promise<void> {
-		if (selectedSymbols.size === 0 || starting) return;
+		if (selectedSymbols.size === 0 || starting || (starterJobs.length && activeJobs.length)) return;
 		const symbols = [...selectedSymbols];
 		starting = true;
 		startError = null;
 		try {
 			const items: DownloadRequestItem[] = [];
 			const defaults = await getManualBacktestDefaults().catch(() => null);
+			if (disposed) return;
 			const cutoff = Date.parse(defaults?.holdout_cutoff ?? '');
 			const heldDays = Number.isFinite(cutoff) ? Math.max(0, Math.ceil((Date.now() - cutoff) / 86400000)) : 0;
 			for (const symbol of symbols) {
@@ -147,14 +139,10 @@
 			const res = await startDownloads(items);
 			if (disposed) return;
 			const created = res?.jobs ?? [];
-			if (created.length > 0) {
-				const existingIds = new Set(created.map((j) => j.id));
-				jobs = [...created, ...jobs.filter((j) => !existingIds.has(j.id))];
-			}
-			starterStarted = created.length > 0;
-			emitStatus();
-			if (created.length) ensurePolling();
-			else startError = 'No downloads were queued. Check existing jobs in Data before trying again.';
+			if (created.length) {
+				onStarted(created);
+				ensurePolling();
+			} else startError = 'No downloads were queued. Check existing jobs in Data before trying again.';
 		} catch (err) {
 			startError =
 				err instanceof Error
@@ -257,6 +245,7 @@
 						<button
 							type="button"
 							aria-pressed={checked}
+							disabled={starting}
 							class="rounded-md border px-3 py-2 text-left transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-sc-ink3
 								{checked
 									? 'border-emerald-500/60 bg-emerald-500/[0.08] text-sc-ink'
@@ -284,7 +273,7 @@
 					<button
 						type="button"
 						class="terminal-button-primary text-[12px]"
-						disabled={starting || selectedSymbols.size === 0}
+						disabled={starting || selectedSymbols.size === 0 || (starterJobs.length > 0 && activeJobs.length > 0)}
 						data-testid="download-starter-btn"
 						on:click={downloadStarterPack}
 					>
@@ -295,19 +284,17 @@
 						{/if}
 					</button>
 					<span class="text-[11px] text-sc-ink3">
-						Runs in the background — you can click Next right away.
+						Once queued, downloads continue in the background.
 					</span>
 				</div>
 			</section>
 		{/if}
 
-		{#if trackedJobs.length > 0 && (starterStarted || activeJobs.length > 0)}
+		{#if trackedJobs.length > 0}
 			<section class="rounded-lg border border-sc-line bg-sc-panel2/60 p-4 space-y-2.5" data-testid="data-jobs-list">
 				<div class="flex items-center justify-between gap-2">
 					<h3 class="text-xs font-semibold text-sc-ink">
-						{activeJobs.length > 0
-							? `Background downloads running (${activeJobs.length} active)`
-							: 'Starter downloads finished'}
+						{starterJobs.length ? 'Your starter downloads' : 'Other background downloads'} · {activeJobs.length} active
 					</h3>
 					{#if activeJobs.length > 0}
 						<span class="text-[11px] text-emerald-400">Safe to continue — won’t interrupt downloads</span>

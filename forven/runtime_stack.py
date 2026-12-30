@@ -166,11 +166,27 @@ def spawn_supervised_runtime_thread(
 def configure_scheduler() -> None:
     """Register application handlers for the API worker and Discord gateway."""
     from forven.live_attribution import refresh_daily_summary
-    from forven.scheduler import on_live_attribution, on_scheduled_backup
+    from forven.portfolio.engine_replay import run_pass
+    from forven.runtime_worker import on_research_missions
+    from forven.scheduler import on_live_attribution, on_live_engine_replay, on_scheduled_backup
     from forven.storage_archive.jobs import after_backup
 
     on_scheduled_backup(after_backup)
     on_live_attribution(refresh_daily_summary)
+    on_live_engine_replay(run_pass)
+
+    def comparison_ready() -> bool:
+        # Keep the comparison engine off the API and gateway startup paths.
+        from forven.research_missions.worker import has_work
+
+        return not STOPPING.is_set() and has_work()
+
+    def run_comparison() -> bool:
+        from forven.research_missions.worker import process_one
+
+        return not STOPPING.is_set() and process_one()
+
+    on_research_missions(comparison_ready, run_comparison)
 
 
 def prepare_runtime() -> None:

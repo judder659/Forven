@@ -21,6 +21,18 @@ def test_partial_close_preserves_residual():
     assert receipt.residual_size == pytest.approx(0.6)
 
 
+@pytest.mark.parametrize(("requested", "filled", "remaining"), [
+    (4_000_000.0, 3_999_997.0, 3.0), (0.3, 0.2, 0.1), (0.00001, 0.0000099999, 0.0000000001),
+    (10_000_000.0, 1.0, 9_999_999.0),
+])
+def test_every_confirmed_partial_preserves_the_decimal_residual(
+    requested: float, filled: float, remaining: float,
+) -> None:
+    receipt = parse_close_receipt({"exit_price": 90, "filled_size": filled}, requested)
+    assert receipt.outcome == "partial"
+    assert receipt.residual_size == remaining
+
+
 def test_missing_filled_size_is_unknown_not_complete():
     receipt = parse_close_receipt(
         {"close_price": 97.0, "mid": 100.0}, requested_size=1.0

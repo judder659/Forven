@@ -32,6 +32,7 @@ const dashboardMocks = vi.hoisted(() => ({
 
 const probationMocks = vi.hoisted(() => ({
 	getProbationBadges: vi.fn(),
+	request: vi.fn(),
 }));
 
 const realtimeController = vi.hoisted(() => ({
@@ -48,6 +49,10 @@ vi.mock('$lib/api', () => apiMocks);
 vi.mock('$lib/api/forven', () => healthMocks);
 vi.mock('$lib/api/lifecycle', () => lifecycleMocks);
 vi.mock('$lib/api/dashboard', () => dashboardMocks);
+vi.mock('$lib/api/core', async (importOriginal) => ({
+	...(await importOriginal<typeof import('$lib/api/core')>()),
+	fetchApi: probationMocks.request,
+}));
 vi.mock('$lib/api/probation', async (importOriginal) => ({
 	...(await importOriginal<typeof import('$lib/api/probation')>()),
 	getProbationBadges: probationMocks.getProbationBadges,
@@ -226,6 +231,26 @@ describe('/lab — the Forge', () => {
 		vi.unstubAllGlobals();
 	});
 
+	it('selects a page before all matching rows and reviews the frozen IDs before deleting', async () => {
+		apiMocks.getForvenStrategiesQuery.mockImplementation(async ({ status }: { status: string }) =>
+			status === 'paper' ? Array.from({ length: 101 }, (_, i) => strategyRow('S' + (i + 1), status)) : []);
+		app = mount(LabPage, { target });
+		await flush();
+		target.querySelector<HTMLInputElement>('input[aria-label="Select all strategies on this page"]')!.click();
+		await flush();
+		expect(target.textContent).toContain('100 selected');
+		const click = (name: string) => Array.from(target.querySelectorAll('button')).find(b => b.textContent?.trim() === name)!.click();
+		click('Select all 101 matching');
+		await flush();
+		expect(target.textContent).toContain('101 selected · 1 off this page');
+		click('Delete');
+		await flush();
+		expect(target.querySelector('[role=dialog]')?.textContent).toContain('S101');
+		click('Cancel');
+		await flush();
+		expect(apiMocks.batchDeleteStrategies).not.toHaveBeenCalled();
+	});
+
 	it('sends one reviewed Gauntlet batch and reports the held paper stay', async () => {
 		apiMocks.getForvenStrategiesQuery.mockImplementation(async ({ status }: { status: string }) =>
 			status === 'paper' ? [strategyRow('S1', status), strategyRow('S2', status)] : []);
@@ -236,7 +261,7 @@ describe('/lab — the Forge', () => {
 		vi.stubGlobal('confirm', confirm);
 		app = mount(LabPage, { target });
 		await flush();
-		target.querySelector<HTMLInputElement>('input[aria-label="Select all matching strategies"]')!.click();
+		target.querySelector<HTMLInputElement>('input[aria-label="Select all strategies on this page"]')!.click();
 		await flush();
 		const menu = target.querySelector<HTMLSelectElement>('select[aria-label="Move selected strategies to stage"]')!;
 		for (const proceed of [false, true]) {
@@ -254,6 +279,61 @@ describe('/lab — the Forge', () => {
 		expect(apiMocks.transitionStage).not.toHaveBeenCalled();
 		await vi.waitFor(() => expect(target.textContent).toContain('Confirmed 1 of 2'));
 		expect(target.textContent).toContain('S2 · The selected stage changed.');
+	});
+
+	it('reviews each shared-pool offer before batch confirmation and sends only the displayed terms', async () => {
+		const ids = ['S1', 'S2', 'S3'];
+		apiMocks.getForvenStrategiesQuery.mockImplementation(async ({ status }: { status: string }) =>
+			status === 'paper' ? ids.map(id => strategyRow(id, status)) : []);
+		const submitted: Record<string, unknown> = {};
+		probationMocks.request.mockImplementation(async (path: string, options?: RequestInit) => {
+			const [, , , id, action] = path.split('/');
+			if (action === 'start') {
+				submitted[id] = JSON.parse(String(options?.body));
+				if (id === 'S2') throw new Error('Trial terms changed');
+				return {};
+			}
+			const fit = {
+				strategy_id: id, terms: `terms-${id}`, strategy_version: 'v1', account_scope: 'wallet-alias',
+				fit: 'trial_fits', asset: 'BTC', recommended_tier_pct: id === 'S1' ? 25 : 75,
+				equity_usd: 3000, normal_notional_usd: 60,
+			};
+			if (action === 'trial-fit') return id === 'S3' ? { ...fit, terms: 'changed' } : fit;
+			return {
+				strategy_id: id, shared_pool_active: true, stage: 'paper', in_probation: false,
+				ladder: { start_size_pct: 25 },
+				entry: {
+					strategy_id: id, eligible: true, version: `evidence-${id}`, trial_offer: fit,
+					checks: [{ key: 'robustness', ok: true, passed_tests: ['walk_forward'] }],
+					confirmation: { matched: 5 }, need_trades: 5, failing: [],
+				},
+			};
+		});
+		app = mount(LabPage, { target });
+		await flush();
+		target.querySelector<HTMLInputElement>('input[aria-label="Select all strategies on this page"]')!.click();
+		await flush();
+		const menu = target.querySelector<HTMLSelectElement>('select[aria-label="Move selected strategies to stage"]')!;
+		menu.value = 'probation';
+		menu.dispatchEvent(new Event('change', { bubbles: true }));
+		await vi.waitFor(() => expect(target.querySelector('dialog')).toBeTruthy());
+		const dialog = target.querySelector('dialog')!;
+		expect(dialog.textContent).toContain('S1 · BTC · 25%');
+		expect(dialog.textContent).toContain('S2 · BTC · 75%');
+		expect(dialog.textContent).not.toContain('S3');
+		expect(submitted).toEqual({});
+		const phrase = dialog.querySelector<HTMLInputElement>('[data-testid="typed-confirm-phrase"]')!;
+		phrase.value = 'PROBATION';
+		phrase.dispatchEvent(new Event('input', { bubbles: true }));
+		await flush();
+		dialog.querySelector<HTMLButtonElement>('[data-testid="typed-confirm-submit"]')!.click();
+		await vi.waitFor(() => expect(target.textContent).toContain('1 did not start'));
+		expect(submitted).toEqual({
+			S1: { confirm: 'PROBATION', terms: 'terms-S1', evidence_version: 'evidence-S1' },
+			S2: { confirm: 'PROBATION', terms: 'terms-S2', evidence_version: 'evidence-S2' },
+		});
+		expect(apiMocks.transitionStage).not.toHaveBeenCalled();
+		expect(apiMocks.batchTransitionStrategies).not.toHaveBeenCalled();
 	});
 
 	it('shows backtest performance next to realized results and sorts missing values last in both directions', async () => {
@@ -464,6 +544,34 @@ describe('/lab — the Forge', () => {
 		} finally {
 			vi.useRealTimers();
 		}
+	});
+
+	it('keeps a shared-capital entry hold visible alongside an existing live position', async () => {
+		const hold = 'Shared capital approval held (account_unverified)';
+		apiMocks.getForvenStrategiesQuery.mockImplementation(async ({ status }: { status: string }) =>
+			status === 'live_graduated' ? [strategyRow('S12276', status)] : [],
+		);
+		lifecycleMocks.explainPipeline.mockResolvedValue({
+			...await lifecycleMocks.explainPipeline(),
+			strategies: [explainEntry('S12276', {
+				stage: 'live_graduated', pipeline_stage: 'live_graduated', status: 'live',
+				gate_reason: hold, evidence: { live_entry_block: hold },
+			})],
+		});
+		dashboardMocks.getLiveFleet.mockResolvedValue({
+			...await dashboardMocks.getLiveFleet(),
+			strategies: [{ strategy_id: 'S12276', state: 'in_position', open_trade_ids: ['trade-1'] }],
+		});
+		app = mount(LabPage, { target });
+		await flush(8);
+
+		const row = target.querySelector('tr[data-strategy-id="S12276"]');
+		expect(row?.textContent).toContain('New entries held');
+		expect(row?.textContent).toContain('Shared capital account unverified');
+		expect(row?.querySelector(`[title="${hold}"]`)).not.toBeNull();
+		expect(row?.textContent).toContain('In position');
+		expect(row?.textContent).not.toContain('Probation');
+		expect(target.querySelector('[data-testid="forge-stage-live_graduated"]')?.textContent).toContain('1 held');
 	});
 
 	it('counts probation strategies from their badges while the gate explainer loads', async () => {

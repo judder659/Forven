@@ -187,7 +187,10 @@ def test_agent_run_backtest_resolves_a_sandbox_registration_to_its_runtime(forve
     assert seen == ["imported__dropzone_btc_fresh_idea_abc"]
 
 
-def test_agent_verdict_persistence_normalizes_gauntlet_aliases(forven_db):
+def test_agent_verdict_persistence_normalizes_gauntlet_aliases(forven_db, monkeypatch):
+    from tests.gauntlet_artifact_fixtures import stub_paper_observations
+
+    stub_paper_observations(monkeypatch)
     from forven.engine_provenance import BACKTEST_ENGINE_VERSION
     from forven.policy import _check_multi_tf_backtests
 
@@ -275,6 +278,8 @@ def test_agent_verdict_persistence_normalizes_gauntlet_aliases(forven_db):
         "cost_stress": {
             "status": "pass",
             "verdict": "PASS",
+            "original": {"sharpe_ratio": 0.9 / 0.88, "total_trades": 45},
+            "stressed": {"sharpe_ratio": 0.9, "total_trades": 45},
             "stressed_sharpe": 0.9,
             "degradation_pct": 12.0,
         },
@@ -895,3 +900,64 @@ def test_quick_screen_preview_matches_the_fair_sample_rule():
     assert any("robustness below 0" in failure for failure in failures)
 
     assert quick_screen_preview({}) == ("", [])
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_withdrawal_after_workflow_selection_is_audited_without_masking_missing_records(
+    forven_db: Path, monkeypatch: pytest.MonkeyPatch, workers: int,
+) -> None:
+    from forven.gauntlet import engine
+    from forven.gauntlet.settings import build_settings_snapshot
+    from forven.gauntlet.store import create_or_get_workflow
+
+    sid, display = "s-withdraw", "T0320"
+    _insert_strategy(sid, stage="quick_screen")
+    _candidate_task(display, sid)
+    _silent(monkeypatch)
+    wf_id = create_or_get_workflow(strategy_id=sid, settings_snapshot=build_settings_snapshot())["id"]
+
+    def select_then_withdraw(*, max_workflows: int) -> list[str]:
+        assert _gate(sid, display).startswith("Error: candidate s-withdraw was NOT registered")
+        return [wf_id, "really-missing"]
+
+    monkeypatch.setattr(engine, "list_active_workflow_ids", select_then_withdraw)
+    monkeypatch.setattr(engine, "_resolve_gauntlet_drain_workers", lambda: workers)
+    report = engine.tick_active_gauntlet_workflows(runner=lambda *_: pytest.fail("must not run"))
+    assert report["withdrawn"] == 1 and report["advanced"] == 0
+    assert [err["workflow_id"] for err in report["errors"]] == ["really-missing"]
+    with pytest.raises(ValueError, match="not found"):
+        engine.claim_next_step(wf_id)
+    with get_db() as conn:
+        audit = conn.execute(
+            "SELECT input_json FROM task_audit_log WHERE task_id=? AND tool_name='withdraw_no_signal_candidate'",
+            (display,),
+        ).fetchone()
+        assert json.loads(audit[0]) == {"workflow_id": wf_id, "strategy_id": sid, "trades": 3, "minimum": 20}
+        task = conn.execute("SELECT strategy_id,input_data FROM agent_tasks WHERE display_id=?", (display,)).fetchone()
+        assert task[0] is None and json.loads(task[1])["no_signal_attempts"] == 1
+        assert not list(conn.execute("PRAGMA foreign_key_check"))
+
+
+def test_withdrawal_receipt_and_attempt_roll_back_together(
+    forven_db: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+
+    from forven.gauntlet.settings import build_settings_snapshot
+    from forven.gauntlet.store import create_or_get_workflow
+
+    sid, display = "s-rollback", "T0321"
+    _insert_strategy(sid, stage="quick_screen")
+    _candidate_task(display, sid)
+    _silent(monkeypatch)
+    wf_id = create_or_get_workflow(strategy_id=sid, settings_snapshot=build_settings_snapshot())["id"]
+    with get_db() as conn:
+        conn.execute("""CREATE TRIGGER simulate_failure BEFORE DELETE ON strategies
+                        BEGIN SELECT RAISE(ABORT, 'fixture failure'); END""")
+    with pytest.raises(sqlite3.IntegrityError, match="fixture failure"):
+        _gate(sid, display)
+    with get_db() as conn:
+        assert conn.execute("SELECT id FROM gauntlet_workflows WHERE id=?", (wf_id,)).fetchone()
+        assert not conn.execute("SELECT 1 FROM task_audit_log WHERE task_id=?", (display,)).fetchone()
+        task = conn.execute("SELECT strategy_id,input_data FROM agent_tasks WHERE display_id=?", (display,)).fetchone()
+        assert task[0] == sid and "no_signal_attempts" not in json.loads(task[1])

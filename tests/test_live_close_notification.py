@@ -38,7 +38,20 @@ def test_live_stop_filled_on_exchange_is_announced(forven_db):
     assert note["metadata"]["trade_id"] == "E-LIVE-1"
     assert "closed on the exchange" in note["summary"]
     assert "LOSS" in note["summary"]
+    assert "net unavailable" in note["summary"]
     assert note["title"].startswith("LIVE trade closed")
+
+
+def test_unverified_shared_close_cannot_announce_a_modeled_win(forven_db: object) -> None:
+    _open("E-MODEL", "live")
+    close_trade_record(
+        "E-MODEL", exit_price=100, close_reason="kernel_exit",
+        extra_signal_data={"netting": True, "netting_account": "fixture"},
+        pnl_override={"pnl_pct": 0.0188, "net_pnl_pct": 0.0188, "pnl_usd": 0.94},
+    )
+    note, = _closed_notes()
+    assert "net unavailable" in note["summary"]
+    assert "WIN" not in note["body"] and "0.94" not in note["body"]
 
 
 def test_a_second_close_call_does_not_announce_again(forven_db):

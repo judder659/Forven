@@ -235,7 +235,7 @@
 				<section class="grid gap-1.5 border-b border-sc-line px-4 py-3">
 					<h3 class="m-0 font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">{forward.book === 'live' ? 'Live results (wallet $)' : forward.multiCoin ? `Paper results, all ${forward.multiCoin.coins.length} coins (paper book)` : 'Paper results (paper book)'}</h3>
 					<div class="grid grid-cols-4 gap-2">
-						<div><span class="block text-[10.5px] text-sc-ink3">Realized</span><b class={`font-plex-mono text-[13px] font-medium ${signClass(forward.pnlUsd)}`}>{fmtUsd(forward.pnlUsd, forward.book === 'live' ? 2 : 0)}</b></div>
+						<div><span class="block text-[10.5px] text-sc-ink3">Realized</span><b class={`font-plex-mono text-[13px] font-medium ${signClass(forward.pnlUsd)}`}>{forward.coverage || fmtUsd(forward.pnlUsd, forward.book === 'live' ? 2 : 0)}</b></div>
 						<div><span class="block text-[10.5px] text-sc-ink3">Closed</span><b class="font-plex-mono text-[13px] font-medium text-sc-ink">{forward.closed}</b></div>
 						<div><span class="block text-[10.5px] text-sc-ink3">Win rate</span><b class="font-plex-mono text-[13px] font-medium text-sc-ink">{forward.winRate === null ? '—' : `${Math.round(forward.winRate)}%`}</b></div>
 						<div><span class="block text-[10.5px] text-sc-ink3">Now</span><span class={`text-[12px] ${TONE_TEXT[forward.tone]}`}>{forward.stateLabel}</span></div>

@@ -574,26 +574,21 @@ def _tool_get_ops_overview() -> str:
         out["scheduler_error"] = str(exc)
 
     try:
-        from forven.health_monitor import get_health_monitor
+        from forven.health_alerts import recent_alerts
 
-        monitor = get_health_monitor()
-        if monitor is not None:
-            alerts = monitor.state.get_alerts(limit=5) or []
-            out["recent_alerts"] = [a.to_dict() for a in alerts]
-        else:
-            out["recent_alerts"] = []
+        out["recent_alerts"] = recent_alerts(limit=5)
     except Exception as exc:
         out["alerts_error"] = str(exc)
 
     try:
-        from forven.control_plane.notifications import get_notifications_list
+        from forven.notifications import get_notification_stats, list_notifications
 
-        notif = get_notifications_list(limit=5, actionable=True) or {}
+        items = list_notifications(limit=5, actionable=True)
         out["notifications"] = {
-            "stats": notif.get("stats"),
+            "stats": get_notification_stats(),
             "actionable": [
                 {"title": n.get("title"), "severity": n.get("severity"), "created_at": n.get("created_at")}
-                for n in (notif.get("items") or [])[:5]
+                for n in (items or [])[:5]
             ],
         }
     except Exception as exc:
@@ -663,9 +658,10 @@ def _tool_list_hypotheses(search: str = "", limit: int = 20, **_ignored) -> str:
     permissions={"brain", "role:risk-manager", None},
 )
 def _tool_list_bots() -> str:
-    from forven.api_domains.bot_factory import api_list_bots
+    # The UI adds model checks and wallet equity. Neither belongs in this read.
+    from forven.db import list_bots
 
-    bots = api_list_bots() or []
+    bots = list_bots() or []
     out = [
         {
             "id": b.get("id"),

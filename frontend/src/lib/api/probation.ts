@@ -58,7 +58,8 @@ export interface ProbationHistoryEvent {
 export interface ProbationRecord {
 	strategy_id: string;
 	state: ProbationState;
-	size_pct: number;
+	/** Legacy ladder only. Pool sizing comes from the live allocation and trial. */
+	size_pct: number | null;
 	size_locked: boolean;
 	entered_at: string | null;
 	entered_by: string | null;
@@ -99,6 +100,8 @@ export interface MarketVolumeEvidence {
 
 export interface ProbationEntryReport {
 	strategy_id?: string;
+	version?: string | null;
+	trial_offer?: TrialFit | null;
 	coin_volume?: MarketVolumeEvidence | null;
 	home_coin?: string;
 	paper_return_pct?: number | null;
@@ -125,6 +128,7 @@ export interface ProbationSkip {
 export interface ProbationStatus {
 	cost_review?: { verified: number; held: string[] };
 	entry_block?: string | null;
+	shared_pool_active?: boolean;
 	strategy_id: string;
 	stage: string;
 	record: ProbationRecord | null;
@@ -140,6 +144,102 @@ export interface ProbationStatus {
 	size_increase_block?: string | null;
 	graduation?: { eligible: boolean; checks: ProbationCheck[]; failing: ProbationCheck[] };
 	entry?: ProbationEntryReport;
+	first_live_trial?: FirstLiveTrial | null;
+	normal_size_exception?: NormalSizeException | null;
+	paper_policy?: PaperPolicy | null;
+	r_metrics?: RCycleMetrics | null;
+}
+
+export interface PaperPolicy {
+	preset: 'balanced' | 'faster' | 'stricter' | 'legacy' | 'custom';
+	fast_pace_per_month: number;
+	fast_trades: number;
+	fast_days: number;
+	regular_pace_per_month: number;
+	regular_trades: number;
+	regular_days: number;
+	slow_trades: number;
+	slow_days: number;
+	first_live_cycles: number;
+	trial_tiers_pct: number[];
+	r_loss_holds_enabled: boolean;
+	max_cumulative_r_loss: number;
+	max_peak_drawdown_r: number;
+	max_cost_overrun_streak: number;
+	adverse_stop_slip_pct: number;
+	enforce_adverse_stop_stress: boolean;
+	version_id: string;
+	saved_at?: string;
+	actor?: string;
+}
+
+export interface PaperPolicyResponse {
+	policy: PaperPolicy;
+	presets: Record<string, PaperPolicy>;
+	history: PaperPolicy[];
+}
+
+export interface PaperPolicyPreview {
+	previewed_at: string;
+	total_paper_strategies: number;
+	current_policy: PaperPolicy;
+	candidate_policy: PaperPolicy;
+	current_qualifying_count: number;
+	candidate_qualifying_count: number;
+	delta: number;
+	newly_qualified: Array<{ strategy_id: string; symbol: string; tier: string; closed_trades: number; monitored_days: number }>;
+	newly_blocked: Array<{ strategy_id: string; symbol: string; tier: string; reason: string; closed_trades: number; monitored_days: number }>;
+	candidate_block_reasons: Record<string, number>;
+}
+
+export interface PaperEvidenceAudit {
+	audited_at: string;
+	counts: {
+		total_paper: number;
+		paper_only_reference: number;
+		engine_mismatch: number;
+		stale_validation: number;
+		current_ready: number;
+		with_qualifying_paper_trades: number;
+	};
+	examples: Record<string, Array<{ strategy_id: string; symbol: string; timeframe: string; paper_days: number; closed_paper_trades: number; reason: string | null }>>;
+}
+
+export interface FirstLiveTrial {
+	strategy_id: string;
+	state: 'pending_trial' | 'awaiting_normal_exception' | 'verified';
+	tier_pct: number;
+	required_cycles: number;
+	completed_cycles: number;
+	entered_at: string;
+	verified_at: string | null;
+	normal_exception_id: string | null;
+	policy_version: string;
+}
+
+export interface NormalSizeException {
+	exception_id: string;
+	strategy_id: string;
+	account_scope: string;
+	strategy_version: string;
+	policy_version: string;
+	max_loss_usd: number;
+	granted_at: string;
+	expires_at: string;
+	revoked_at: string | null;
+	consumed_at: string | null;
+}
+
+export interface RCycleMetrics {
+	cycles: number;
+	cumulative_r: number;
+	peak_r: number;
+	max_drawdown_r: number;
+	cost_overrun_streak: number;
+	holds_enforced: boolean;
+	holds: string[];
+	warnings: string[];
+	missing_denominator: boolean;
 }
 
 export interface ProbationOverviewRow {
@@ -149,7 +249,8 @@ export interface ProbationOverviewRow {
 	symbol: string;
 	timeframe: string;
 	state: ProbationState;
-	size_pct: number;
+	/** Legacy ladder only. Pool sizing comes from the live allocation and trial. */
+	size_pct: number | null;
 	size_locked: boolean;
 	entered_at: string | null;
 	live_trades: number;
@@ -181,6 +282,7 @@ export interface ProbationReadyRow {
 }
 
 export interface ProbationOverview {
+	shared_pool_active?: boolean;
 	strategies: ProbationOverviewRow[];
 	ladder: ProbationLadder;
 	max_strategies: number;
@@ -188,7 +290,7 @@ export interface ProbationOverview {
 	ready: { checked_at: string | null; strategies: ProbationReadyRow[] };
 }
 
-export type ProbationBadges = Record<string, { state: ProbationState; size_pct: number }>;
+export type ProbationBadges = Record<string, { state: ProbationState; size_pct: number | null }>;
 
 /** The refusal the backend sends: a message plus the checks that failed. */
 export interface ProbationRefusal {
@@ -225,6 +327,42 @@ export const getProbationOverview = () => fetchApi<ProbationOverview>('/probatio
 export const getProbationBadges = () => fetchApi<ProbationBadges>('/probation/badges');
 export const getProbationStatus = (id: string) => fetchApi<ProbationStatus>(strategyPath(id));
 
+export const getPaperPolicy = () => fetchApi<PaperPolicyResponse>('/probation/paper-policy');
+export const previewPaperPolicy = (patch: Partial<PaperPolicy>) =>
+	post<PaperPolicyPreview>('/probation/paper-policy/preview', patch);
+export const savePaperPolicy = (patch: Partial<PaperPolicy>) =>
+	post<{ policy: PaperPolicy; history: PaperPolicy[] }>('/probation/paper-policy', patch);
+export const rollbackPaperPolicy = (versionId: string) =>
+	post<{ policy: PaperPolicy; history: PaperPolicy[] }>('/probation/paper-policy/rollback', { version_id: versionId });
+export const getPaperEvidenceAudit = () => fetchApi<PaperEvidenceAudit>('/probation/evidence-audit');
+export interface TrialFit {
+    terms: string;
+    policy_version: string;
+    exception_id?: string;
+    strategy_id: string;
+    asset: string;
+    side: string;
+    fit: 'trial_fits' | 'normal_only' | 'neither_fits';
+    recommended_tier_pct: number | null;
+    account_scope: string;
+    strategy_version: string;
+    normal_notional_usd: number;
+    sizing_basis_usd: number;
+    equity_usd: number;
+    normal_stress_risk_usd: number;
+    active_exception?: NormalSizeException | null;
+    reason?: string | null;
+}
+export const getTrialFit = (id: string) => fetchApi<TrialFit>(strategyPath(id, 'trial-fit'));
+export const grantNormalSizeException = (
+	id: string,
+	body: { terms: string; account_scope: string; strategy_version: string; max_loss_usd: number; ttl_hours?: number; confirm: string }
+) => post<{ exception: NormalSizeException; trial: FirstLiveTrial | null }>(strategyPath(id, 'normal-size-exception'), body);
+export const revokeNormalSizeException = (id: string) =>
+	fetchApi<{ revoked: NormalSizeException | null; trial: FirstLiveTrial | null }>(strategyPath(id, 'normal-size-exception'), {
+		method: 'DELETE',
+	});
+
 export const reviewProbationCosts = (id: string, evidenceVersion: string) =>
 	fetchApi<ProbationStatus>(strategyPath(id, 'reconcile-costs'), {
 		method: 'POST',
@@ -233,10 +371,44 @@ export const reviewProbationCosts = (id: string, evidenceVersion: string) =>
 		timeoutMs: 120_000,
 	});
 
-/** Single starts use the displayed review. Bulk starts read each strategy before its own request.
- * The server independently repeats the gate before moving any real funds. */
+export async function reviewTrial(id: string, status: ProbationStatus) {
+	const fit = await getTrialFit(id);
+	if (fit?.strategy_id !== id || !fit.terms || !fit.account_scope || !fit.strategy_version) {
+		throw new Error('Refresh the offer for this strategy.');
+	}
+	// Explicit sizing can populate the metadata cache. Ask the server to
+	// repeat the full gate before letting a cold-cache hold become ready.
+	if (status.entry?.failing?.some(check => check.code === 'market_lot_unavailable')) {
+		status = await getProbationStatus(id);
+	}
+	if (status.strategy_id !== id || !status.shared_pool_active ||
+		(status.entry?.strategy_id !== undefined && status.entry.strategy_id !== id) ||
+		(status.entry?.trial_offer && status.entry.trial_offer.terms !== fit.terms)) {
+		throw new Error('The trial offer changed. Refresh sizing and review the new terms.');
+	}
+	return { status, fit };
+}
+
+export function reviewedTrialReady(status: ProbationStatus | null, fit?: TrialFit | null): boolean {
+	if (!status?.shared_pool_active) return !fit;
+	if (!status.entry?.version || !fit?.terms || !fit.account_scope || !fit.strategy_version ||
+		fit.strategy_id !== status.strategy_id ||
+		(status.entry.trial_offer && status.entry.trial_offer.terms !== fit.terms)) return false;
+	const tier = fit.recommended_tier_pct;
+	if (fit.fit === 'trial_fits') return typeof tier === 'number' && tier > 0 && tier < 100;
+	const exception = fit.active_exception;
+	return fit.fit === 'normal_only' && tier === 100 && Boolean(exception &&
+		exception.exception_id === fit.exception_id && exception.strategy_id === fit.strategy_id &&
+		exception.strategy_version === fit.strategy_version && exception.account_scope === fit.account_scope &&
+		exception.policy_version === fit.policy_version && exception.max_loss_usd === fit.normal_stress_risk_usd &&
+		!exception.consumed_at && !exception.revoked_at && Date.parse(exception.expires_at) > Date.now());
+}
+
+/** Shared-pool starts use only the offer shown before the operator typed the phrase.
+ * The server independently repeats the gate before granting permission. */
 export function startProbation(
 	id: string, body: { confirm: string; reason?: string }, reviewed?: ProbationStatus,
+	fit?: TrialFit | null,
 ): Promise<ProbationStatus> {
 	const path = strategyPath(id, 'start');
 	const submit = (status: ProbationStatus) => {
@@ -247,7 +419,13 @@ export function startProbation(
 		if (!start) {
 			throw new Error(status.entry_block || entry.warning || entry.failing[0]?.detail || 'Refresh probation checks before entry.');
 		}
-		return post<ProbationStatus>(path, { confirm: body.confirm, reason: body.reason });
+		if (!reviewedTrialReady(status, fit) || (status.shared_pool_active && !reviewed)) {
+			throw new Error('Refresh the trial offer and confirm the displayed terms.');
+		}
+		return post<ProbationStatus>(path, {
+			confirm: body.confirm, reason: body.reason,
+			...(fit ? { terms: fit.terms, evidence_version: status.entry?.version } : {}),
+		});
 	};
 	return reviewed ? submit(reviewed) : getProbationStatus(id).then(submit);
 }

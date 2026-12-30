@@ -470,7 +470,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     backendSection: 'risk',
     backendPath: 'max_daily_loss_pct',
     description:
-      'Share of equity lost in one day (closed plus open trades) after which no new live trades open until tomorrow. On mainnet the engine never allows more than 3%.',
+      'Share of equity lost in one day (closed plus open trades) after which no new live trades open until tomorrow. The hard ceiling is 6% on mainnet and 8% on testnet. A lower saved limit still applies.',
     usedBy: ['forven.exchange.risk', 'forven.runtime_worker', 'forven.monitoring'],
     deepLinkTo: '/risk',
     order: 1,
@@ -487,7 +487,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     backendSection: 'risk',
     backendPath: 'max_drawdown_pct',
     description:
-      'Drop from the equity peak that trips the kill switch and stops live trading. On mainnet the engine never allows more than 5%.',
+      'Drop from the equity peak that trips the kill switch and stops live trading. The hard ceiling is 20% on mainnet and 25% on testnet. A lower saved limit still applies.',
     usedBy: ['forven.exchange.risk', 'forven.runtime_worker', 'forven.monitoring'],
     deepLinkTo: '/risk',
     order: 2,
@@ -816,7 +816,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     id: 'risk.live_max_spread_bps',
     label: 'Max spread',
     unit: 'bps',
-    default: 50,
+    default: 20,
     type: 'number',
     area: 'trading',
     subsection: 'trading-order-safety',
@@ -868,7 +868,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     id: 'risk.live_max_price_impact_bps',
     label: 'Max price impact',
     unit: 'bps',
-    default: 50,
+    default: 25,
     type: 'number',
     area: 'trading',
     subsection: 'trading-order-safety',
@@ -1035,7 +1035,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     backendSection: 'risk',
     backendPath: 'propr_mirror_risk_pct',
     description:
-      'What a mirrored trade loses at its stop, as a percent of that strategy\'s equal share of the challenge account. Six stop-outs at 2% across a six-strategy roster lose about 4% of the account.',
+      'Base risk at the stop as a percent of each strategy\'s equal share. At 2% with six strategies, one fully sized stop-out per strategy totals 2% of the account before fees and slippage. Challenge limits can reduce the size or block entries.',
     usedBy: ['forven.propr_mirror'],
     deepLinkTo: '/propr',
     order: 1,
@@ -1078,7 +1078,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     backendSection: 'pipeline',
     backendPath: 'pipeline_preset',
     description:
-      'Relaxed, Default and Strict require 5, 20 and 30 quick-screen trades respectively. Strict also requires cost stress. Editing a preset threshold selects Custom. The quick-screen rule, paper admission mode, probation and safety floors stay as configured.',
+      'Relaxed, Default and Strict require 5, 20 and 30 quick-screen trades respectively. Both Default and Strict require walk-forward, parameter jitter, Monte Carlo and cost stress. Editing a preset threshold selects Custom. The quick-screen rule, paper admission mode, probation and safety floors stay as configured.',
     usedBy: ['forven.policy'],
     hidden: true,
   },
@@ -1099,7 +1099,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     backendSection: 'pipeline',
     backendPath: 'paper_door.mode',
     description:
-      'Research mode checks confirmation results, drawdown, performance at double costs and usable robustness evidence. By default, the original walk-forward test or the share of positive periods must pass. If both fail, the strategy cannot enter paper. Probation requires both. Market-regime grading stays optional unless enabled. Strict paper enforces the configured grades and moves the held-back check to paper entry.',
+      'Research mode checks confirmation results, drawdown, performance at double costs and usable robustness evidence. By default, walk-forward consistency, parameter jitter, Monte Carlo, cost stress, cost coverage, peer correlation and losing-side checks block paper entry. Market-regime grading stays optional unless enabled. Strict paper enforces the configured grades and moves the held-back check to paper entry.',
     usedBy: ['forven.paper_door', 'forven.policy', 'forven.gauntlet.tasks'],
     order: 1,
   },
@@ -1159,6 +1159,99 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     description: 'When the held-back test is required, the default is to wait until other probation checks pass, including walk-forward. Strict paper moves the check to paper entry.',
     usedBy: ['forven.paper_door', 'forven.policy'],
     order: 5,
+  },
+  {
+    id: 'pipeline.paper_door.cost_coverage',
+    label: 'Edge vs. trading costs gate',
+    default: 'enforce',
+    type: 'select',
+    options: [
+      { value: 'enforce', label: 'Enforce at paper door (default)' },
+      { value: 'observe', label: 'Record as warning only' },
+    ],
+    area: 'lab',
+    subsection: 'lab-pipeline-paper-door',
+    backendSection: 'pipeline',
+    backendPath: 'paper_door.cost_coverage',
+    description: 'Block thin-edge strategies whose average trade barely clears round-trip fees and slippage from entering paper trading.',
+    usedBy: ['forven.paper_door', 'forven.policy', 'forven.gauntlet.status'],
+    order: 6,
+  },
+  {
+    id: 'pipeline.paper_door.min_cost_coverage',
+    label: 'Min edge-to-cost multiple',
+    unit: '× costs',
+    default: 2.0,
+    type: 'number',
+    area: 'lab',
+    subsection: 'lab-pipeline-paper-door',
+    backendSection: 'pipeline',
+    backendPath: 'paper_door.min_cost_coverage',
+    description: 'Minimum multiple of round-trip trading costs (0.13%) that the gross average trade must cover (2.0× requires at least +0.13% net profit per trade).',
+    usedBy: ['forven.paper_door', 'forven.policy', 'forven.gauntlet.status'],
+    order: 7,
+  },
+  {
+    id: 'pipeline.paper_door.portfolio_correlation',
+    label: 'Portfolio correlation gate',
+    default: 'enforce',
+    type: 'select',
+    options: [
+      { value: 'enforce', label: 'Enforce at paper door (default)' },
+      { value: 'observe', label: 'Record as warning only' },
+    ],
+    area: 'lab',
+    subsection: 'lab-pipeline-paper-door',
+    backendSection: 'pipeline',
+    backendPath: 'paper_door.portfolio_correlation',
+    description: 'Check for near-duplicates among active strategies. A candidate above the correlation limit must meet the replacement Sharpe requirement.',
+    usedBy: ['forven.paper_door', 'forven.policy', 'forven.gauntlet.portfolio_fit'],
+    order: 8,
+  },
+  {
+    id: 'pipeline.paper_door.max_peer_correlation',
+    label: 'Max peer correlation',
+    unit: 'ρ',
+    default: 0.6,
+    type: 'number',
+    area: 'lab',
+    subsection: 'lab-pipeline-paper-door',
+    backendSection: 'pipeline',
+    backendPath: 'paper_door.max_peer_correlation',
+    description: 'Daily return correlation above this limit triggers a comparison with the correlated strategy.',
+    usedBy: ['forven.paper_door', 'forven.gauntlet.portfolio_fit'],
+    order: 9,
+  },
+  {
+    id: 'pipeline.paper_door.min_replacement_sharpe_lift',
+    label: 'Minimum replacement Sharpe multiple',
+    unit: '× peer Sharpe',
+    default: 1.25,
+    type: 'number',
+    area: 'lab',
+    subsection: 'lab-pipeline-paper-door',
+    backendSection: 'pipeline',
+    backendPath: 'paper_door.min_replacement_sharpe_lift',
+    description: 'Minimum Sharpe multiple for a correlated replacement candidate. A value of 1.25 requires a 25% improvement over a positive peer Sharpe.',
+    usedBy: ['forven.paper_door', 'forven.gauntlet.portfolio_fit'],
+    order: 10,
+  },
+  {
+    id: 'pipeline.paper_door.side_expectancy',
+    label: 'Per-side expectancy gate',
+    default: 'enforce',
+    type: 'select',
+    options: [
+      { value: 'enforce', label: 'Enforce at paper door (default)' },
+      { value: 'observe', label: 'Record as warning only' },
+    ],
+    area: 'lab',
+    subsection: 'lab-pipeline-paper-door',
+    backendSection: 'pipeline',
+    backendPath: 'paper_door.side_expectancy',
+    description: 'Block bidirectional strategies where one side persistently loses money across IS and OOS (>=15 trades) or shows aggregate negative return with profit factor below 0.85 (>=20 trades).',
+    usedBy: ['forven.paper_door', 'forven.policy', 'forven.gauntlet.portfolio_fit'],
+    order: 11,
   },
   // -------------------- LAB: PAPER POOL (2026-10 gate plan) --------------------
   {
@@ -1315,7 +1408,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
     id: 'pipeline.paper_pool.auto_port_max',
     label: 'Auto-ports per paper strategy',
     unit: 'coins',
-    default: 5,
+    default: 2,
     type: 'number',
     area: 'lab',
     subsection: 'lab-pipeline-paper-pool',
@@ -2097,16 +2190,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
   {
     id: 'pipeline.gauntlet.required_tests',
     label: 'Required tests',
-    // Mirror the backend's enforced default (DEFAULT_PIPELINE_CONFIG). Checking all five
-    // would make monte_carlo and regime_split MANDATORY-present hard gates, newly
-    // blocking strategies that lack those artifacts. Those two remain non-required by
-    // default; their safety floors (MC tail-drawdown, regime profitability) still fire
-    // whenever the test actually ran.
-    // ARCH-05: cost_stress was listed here but is NOT in the backend's Default preset —
-    // it is a strict-LIVE concern deferred to the paper->live gate (the Strict preset
-    // re-adds it at the gauntlet). Listing it made the page claim a ->paper gate the
-    // engine does not run.
-    default: ['walk_forward', 'param_jitter'],
+    default: ['walk_forward', 'param_jitter', 'monte_carlo', 'cost_stress'],
     type: 'csv',
     // Canonical test names from forven.policy._GAUNTLET_VALIDATION_TYPES —
     // providing options renders this as checkboxes instead of a free-text CSV.
@@ -2273,7 +2357,7 @@ export const SETTINGS_MANIFEST: SettingsEntry[] = [
   {
     id: 'pipeline.robustness_thresholds.deflated_sharpe_gate_enabled',
     label: 'Luck check (Deflated Sharpe)',
-    default: true,
+    default: false,
     type: 'toggle',
     area: 'lab',
     subsection: 'lab-gauntlet-dsr',

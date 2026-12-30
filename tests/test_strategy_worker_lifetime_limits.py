@@ -92,3 +92,31 @@ def test_repeated_worker_death_fails_closed_and_says_how(monkeypatch):
     monkeypatch.setattr(sw, "_reset_worker", lambda: None)
     with pytest.raises(sw.StrategyWorkerError, match=r"died \(killed by SIGXCPU\)"):
         sw._request_signals(_frame(), {"mode": "vectorized"}, "x", 5)
+
+
+@pytest.mark.parametrize("persistent", [True, False])
+def test_dead_signal_pipe_uses_one_clean_retry(monkeypatch: pytest.MonkeyPatch, persistent: bool) -> None:
+    from pathlib import Path
+    from unittest.mock import Mock
+
+    seen: list[Path] = []
+
+    class Disconnected(_DyingWorker):
+        def request(self, workdir: Path, timeout: float) -> dict:
+            assert workdir not in seen and not (workdir / "out.parquet").exists()
+            seen.append(workdir)
+            if persistent or len(seen) == 1:
+                (workdir / "out.parquet").write_bytes(b"discard")
+                raise BrokenPipeError(32, "Broken pipe")
+            return {"ok": True, "produced": False}
+
+    reset = Mock()
+    monkeypatch.setattr(sw, "_get_worker", lambda: Disconnected([]))
+    monkeypatch.setattr(sw, "_reset_worker", reset)
+    if persistent:
+        with pytest.raises(sw.StrategyWorkerError, match="worker.*died"):
+            sw._request_signals(_frame(), {"mode": "vectorized"}, "x", 5)
+    else:
+        assert sw._request_signals(_frame(), {"mode": "vectorized"}, "x", 5) is None
+    assert len(seen) == 2 and reset.call_count == (2 if persistent else 1)
+    assert not any(path.exists() for path in seen)

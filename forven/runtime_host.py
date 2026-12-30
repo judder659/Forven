@@ -12,8 +12,8 @@ that runs the same stack (forven.runtime_stack). It works the same on Windows,
 macOS and Linux and needs no change to how Forven is started:
 
 * API workers compete for a supervisor lock; the holder starts the runtime
-  process and restarts it if it exits, with a backoff. The others retry every
-  30s in case the holder dies.
+  process and restarts it if it exits, with a backoff. A replacement checks
+  every second for the first 20 seconds, then at the normal standby interval.
 * The runtime process takes the existing runtime worker lock itself, so it never
   runs twice; a new one waits for an old one to let go.
 * It watches a pipe from its parent: when the API worker stops, or dies without
@@ -160,19 +160,25 @@ class RuntimeProcessSupervisor:
 
     def _run(self) -> None:
         announced = False
+        # Bound the gap during a rolling API reload without ever taking
+        # ownership away from a running supervisor or changing child backoff.
+        handoff_until = time.monotonic() + 20.0
         while not self._stop.is_set():
             try:
                 if self._lock.try_acquire():
                     break
             except OSError as exc:
+                handoff_until = 0
                 log.warning("Runtime supervisor lock unavailable: %s", exc)
             if not announced:
                 log.info(
-                    "Another API worker supervises the runtime process; retrying every %.0fs "
-                    "in case it stops.", self._lock_retry_seconds,
+                    "Runtime supervisor lock not acquired. Waiting for handoff.",
                 )
                 announced = True
-            self._stop.wait(self._lock_retry_seconds)
+            delay = self._lock_retry_seconds
+            if time.monotonic() < handoff_until:
+                delay = min(delay, 1.0)
+            self._stop.wait(delay)
         try:
             if self._stop.is_set():
                 return

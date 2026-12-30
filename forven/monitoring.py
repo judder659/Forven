@@ -3,11 +3,13 @@
 import json
 import logging
 import math
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from statistics import mean, pstdev
 
 from forven.db import get_db, kv_get, kv_set, log_activity
 from forven.policy import load_pipeline_config
+from forven.trade_accounting import missing_reference_sql, round_trip_bps
 
 # P4-8: Shadow-mainnet acceptable gap thresholds
 _SHADOW_MAX_SLIPPAGE_BPS = 15.0  # Max acceptable slippage delta
@@ -586,7 +588,7 @@ def run_slippage_monitor(
         candidates = conn.execute(
             """SELECT id, COALESCE(strategy_id, strategy) as strategy_id, asset, direction,
                       signal_entry_price, fill_entry_price,
-                      signal_exit_price, fill_exit_price
+                      signal_exit_price, fill_exit_price, signal_data
                  FROM trades
                 WHERE datetime(COALESCE(closed_at, opened_at)) >= datetime(?)
                   AND (
@@ -616,6 +618,7 @@ def run_slippage_monitor(
             direction = (trade.get("direction") or "long").lower()
             strategy = trade.get("strategy_id") or trade.get("strategy") or "unknown"
             asset = (trade.get("asset") or "").upper()
+            evidence = _parse_json_obj(trade.get("signal_data"))
 
             legs = [
                 ("entry", _to_float(trade.get("signal_entry_price")), _to_float(trade.get("fill_entry_price"))),
@@ -623,6 +626,8 @@ def run_slippage_monitor(
             ]
 
             for leg, signal_price, fill_price in legs:
+                if evidence.get(f"{leg}_reference_unavailable"):
+                    continue
                 if signal_price is None or fill_price is None or signal_price <= 0:
                     continue
 
@@ -741,7 +746,8 @@ def run_slippage_monitor(
 
 
 def _notify_execution_quality(
-    flagged: list[dict], previous_flagged: set[tuple[str, str]], lookback_days: int
+    flagged: list[dict], previous_flagged: set[tuple[str, str]], lookback_days: int,
+    pending_review: set[tuple[str, str]],
 ) -> None:
     """Tell the operator once when a strategy goes over budget; clear it when it recovers.
 
@@ -760,7 +766,7 @@ def _notify_execution_quality(
 
     current = {(f["strategy_id"], f["bucket"]) for f in flagged}
     try:
-        recovered = [f"exec_quality:{sid}:live" for sid, bucket in previous_flagged - current if bucket == "live"]
+        recovered = [f"exec_quality:{sid}:live" for sid, bucket in previous_flagged - current - pending_review if bucket == "live"]
         if recovered:
             acknowledge_open_by_dedupe_key(keys=recovered, event_type="execution_quality")
         # Per-strategy paper rows came from older code; the summary replaces them.
@@ -774,6 +780,8 @@ def _notify_execution_quality(
         sid = stat["strategy_id"]
         skew = stat["mean_round_trip_skew_bps"]
         lag = stat["mean_lag_bps"]
+        components = (f"Decision lag averaged {lag:.1f} bps and venue slippage {skew - lag:.1f} bps."
+                      if lag is not None else "The split between decision lag and venue slippage is unavailable.")
         budget = stat["budget_round_trip_bps"]
         try:
             emit_notification(
@@ -783,15 +791,14 @@ def _notify_execution_quality(
                 title=f"Execution skew over cost budget: {sid} (live)",
                 summary=(
                     f"Mean round-trip fill skew {skew:.1f} bps exceeds the modeled cost budget "
-                    f"{budget:.1f} bps over {stat['trades']} live trades in the last {lookback_days}d "
-                    f"(lag {lag:.1f} bps + venue slippage {skew - lag:.1f} bps)."
+                    f"{budget:.1f} bps over {stat['trades']} live trades in the last {lookback_days}d. "
+                    f"{components}"
                 ),
                 body=(
                     f"{sid} (live): realized fills are drifting from backtest assumptions by more "
                     f"than the entire modeled round-trip cost budget (2 x (fee {stat['fee_bps']:.1f} + "
                     f"slippage {stat['slippage_bps']:.1f}) = {budget:.1f} bps). This skew is on TOP of "
                     f"modeled costs, so live results for this strategy no longer predict its backtest. "
-                    f"Decomposition: decision lag {lag:.1f} bps, venue slippage {skew - lag:.1f} bps. "
                     "This clears by itself once the skew is back under budget."
                 ),
                 metadata=stat,
@@ -809,20 +816,24 @@ def _notify_execution_quality(
     new_paper = [f for f in paper if (f["strategy_id"], "paper") not in previous_flagged]
     try:
         if not paper:
+            if any(bucket == "paper" for _, bucket in pending_review):
+                return
             acknowledge_open_by_dedupe_key(keys=[summary_key], event_type="execution_quality")
             return
         if not new_paper:
             return
         acknowledge_open_by_dedupe_key(keys=[summary_key], event_type="execution_quality")
         worst = ", ".join(f"{f['strategy_id']} {f['mean_round_trip_skew_bps']:.0f}" for f in paper[:5])
-        mean_lag = mean(f["mean_lag_bps"] for f in paper)
+        lags = [f["mean_lag_bps"] for f in paper if f["mean_lag_bps"] is not None]
+        lag_summary = (f"Mean decision lag {mean(lags):.0f} bps." if len(lags) == len(paper)
+                       else "Decision lag coverage is incomplete.")
         emit_notification(
             "execution_quality",
             severity="warning",
             source="watchdog",
             title=f"Paper fills drift past the cost budget on {len(paper)} strategies",
             summary=(
-                f"Last {lookback_days} days. {len(new_paper)} newly over budget. Mean decision lag {mean_lag:.0f} bps. "
+                f"Last {lookback_days} days. {len(new_paper)} newly over budget. {lag_summary} "
                 f"Worst round trips (bps): {worst}."
             ),
             body=(
@@ -864,27 +875,36 @@ def run_execution_quality_watchdog(lookback_days: int = 30, min_trades: int = 5)
     previous = kv_get("execution_quality_watchdog_state") or {}
     previous_flagged = {
         (str(item.get("strategy_id")), str(item.get("bucket")))
-        for item in (previous.get("flagged") or [] if isinstance(previous, dict) else [])
+        for item in ([*(previous.get("flagged") or []), *(previous.get("pending_review") or [])]
+                     if isinstance(previous, dict) else [])
         if isinstance(item, dict)
     }
 
-    groups: dict[tuple[str, str], list[dict]] = {}
+    groups: dict[tuple[str, str], list[tuple[float, float | None]]] = {}
+    incomplete: Counter[tuple[str, str]] = Counter()
     params_by_sid: dict[str, dict] = {}
     with get_db() as conn:
         rows = conn.execute(
-            """SELECT COALESCE(strategy_id, strategy) AS sid, execution_type,
-                      entry_slippage_bps, exit_slippage_bps, entry_lag_bps, exit_lag_bps
+            f"""SELECT COALESCE(strategy_id, strategy) AS sid, execution_type,
+                      entry_slippage_bps, exit_slippage_bps, entry_lag_bps, exit_lag_bps,
+                      ({missing_reference_sql()}) AS reference_missing
                  FROM trades
                 WHERE status = 'CLOSED'
                   AND datetime(COALESCE(closed_at, opened_at)) >= datetime(?)
-                  AND execution_type IN ('paper', 'paper_challenger', 'live')
-                  AND (entry_slippage_bps IS NOT NULL OR exit_slippage_bps IS NOT NULL)""",
+                  AND execution_type IN ('paper', 'paper_challenger', 'live')""",
             (cutoff,),
         ).fetchall()
         for row in rows:
             sid = str(row["sid"] or "unknown")
             bucket = "live" if str(row["execution_type"] or "").strip().lower() == "live" else "paper"
-            groups.setdefault((sid, bucket), []).append(dict(row))
+            # A missing leg is not a zero-cost leg. Keep partially observed
+            # trades out of both the mean and the minimum sample count.
+            trade = dict(row)
+            skew = round_trip_bps(trade)
+            if skew is None:
+                incomplete[sid, bucket] += 1
+                continue
+            groups.setdefault((sid, bucket), []).append((skew, round_trip_bps(trade, lag=True)))
         for sid, _bucket in list(groups):
             if sid in params_by_sid:
                 continue
@@ -895,18 +915,10 @@ def run_execution_quality_watchdog(lookback_days: int = 30, min_trades: int = 5)
     flagged: list[dict] = []
     for (sid, bucket), trades in sorted(groups.items()):
         n = len(trades)
-        round_trip = [
-            (_to_float(t.get("entry_slippage_bps"), 0.0) or 0.0)
-            + (_to_float(t.get("exit_slippage_bps"), 0.0) or 0.0)
-            for t in trades
-        ]
-        lag = [
-            (_to_float(t.get("entry_lag_bps"), 0.0) or 0.0)
-            + (_to_float(t.get("exit_lag_bps"), 0.0) or 0.0)
-            for t in trades
-        ]
+        round_trip = [skew for skew, _ in trades]
+        lag = [value for _, value in trades if value is not None]
         mean_skew = mean(round_trip)
-        mean_lag = mean(lag)
+        mean_lag = mean(lag) if len(lag) == n else None
         _, fee_bps, slip_bps = _resolve_trade_assumptions(params_by_sid.get(sid) or {})
         budget_bps = 2.0 * (fee_bps + slip_bps)
         stat = {
@@ -914,8 +926,9 @@ def run_execution_quality_watchdog(lookback_days: int = 30, min_trades: int = 5)
             "bucket": bucket,
             "trades": n,
             "mean_round_trip_skew_bps": round(mean_skew, 4),
-            "mean_lag_bps": round(mean_lag, 4),
-            "mean_venue_slippage_bps": round(mean_skew - mean_lag, 4),
+            "unmeasured_trades": incomplete[sid, bucket],
+            "mean_lag_bps": round(mean_lag, 4) if mean_lag is not None else None,
+            "mean_venue_slippage_bps": round(mean_skew - mean_lag, 4) if mean_lag is not None else None,
             "budget_round_trip_bps": round(budget_bps, 4),
             "over_budget": bool(n >= min_trades and mean_skew > budget_bps),
         }
@@ -925,13 +938,16 @@ def run_execution_quality_watchdog(lookback_days: int = 30, min_trades: int = 5)
         if stat["over_budget"]:
             flagged.append(stat)
 
-    _notify_execution_quality(flagged, previous_flagged, lookback_days)
+    pending = {key for key in previous_flagged if incomplete[key] and len(groups.get(key, [])) < min_trades}
+    _notify_execution_quality(flagged, previous_flagged, lookback_days, pending)
 
     summary = {
         "ran_at": ran_at,
         "lookback_days": lookback_days,
         "min_trades": min_trades,
         "groups_checked": len(checked),
+        "unmeasured_round_trips": sum(incomplete.values()),
+        "pending_review": [{"strategy_id": s, "bucket": b} for s, b in sorted(pending)],
         "flagged_count": len(flagged),
         "flagged": flagged,
         "groups": checked,

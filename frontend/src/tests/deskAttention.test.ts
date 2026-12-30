@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/svelte';
 import DeskAttention from '../lib/components/trading/desk/DeskAttention.svelte';
-import type { AttentionItem } from '../lib/utils/tradingDesk/attention';
+import { buildAttention, type AttentionItem } from '../lib/utils/tradingDesk/attention';
 
 const items: AttentionItem[] = [
 	{ id: 'a', severity: 'fail', title: 'S1: exit refused while in position', body: 'The stop still rests on the exchange.', strategyId: 'S1', tab: 'why' },
@@ -103,4 +103,23 @@ describe('DeskAttention revalidation', () => {
 		await rerender({ mode: 'paper', items: [] });
 		expect(screen.queryByText('637 strategies')).toBeNull();
 	});
+});
+
+it('shows the latest shared limit instead of a historical cooldown or legacy slot message', () => {
+	const now = Date.now();
+	const input = {
+		mode: 'live', dashboard: null, journal: [], expectations: {}, now,
+		risk: { portfolio_budget_live: { allocator: 'pool', ceilings_missing: ['S1'] } },
+		fleet: { strategies: [{
+			strategy_id: 'S1', state: 'blocked', open_trade_ids: [],
+			blocked_entries: {
+				window_days: 30, count: 4, top_count: 3, top_reason: 'Old cooldown',
+				last_at: new Date(now).toISOString(),
+				last_reason: 'BLOCKED DOGE live — shared pool: total open risk under stress $28.84 exceeds $25.10'
+			}
+		}] }
+	} as unknown as Parameters<typeof buildAttention>[0];
+	const notes = buildAttention(input);
+	expect(notes.find(row => row.id === 'blocked-S1')?.body).toContain('$28.84 exceeds $25.10');
+	expect(JSON.stringify(notes)).not.toMatch(/Old cooldown|one slot/);
 });

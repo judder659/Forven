@@ -30,6 +30,7 @@ from forven.lab_db import (
     set_lab_meta,
 )
 from forven.lab_matrix_engine import MATRIX_JOB_TYPE, run_matrix_job
+from forven.lab_models import PIPELINE_PROGRESS_META_KEY, WORKER_STATUS_META_KEY
 from forven.lab_orchestrator import (
     ORCHESTRATOR_JOB_TYPE,
     handle_orchestrator_failure,
@@ -46,7 +47,6 @@ from forven.lab_regime_engine import (
 
 log = logging.getLogger("forven.lab_worker_service")
 
-WORKER_STATUS_META_KEY = "lab_worker_status"
 DEFAULT_POLL_INTERVAL_SECONDS = 3.0
 
 # Circuit breaker — mirrors scheduler pattern (scheduler.py:1119-1121)
@@ -76,7 +76,6 @@ CPU_GATE_MAX_SKIP_MINUTES = 15
 CPU_GATE_ALERT_MINUTES = 30
 CPU_GATE_FORCE_RESTART_MINUTES = 60
 
-PIPELINE_PROGRESS_META_KEY = "pipeline_progress"
 MAX_HEARTBEAT_FAILURES_BEFORE_ESCALATION = 5
 
 _resource_gate_stats: dict[str, int] = {"skips": 0, "reductions": 0, "full": 0}

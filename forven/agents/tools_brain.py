@@ -10,7 +10,7 @@ from forven.db import get_db
 from forven.agents.context import _current_agent_id_var, _current_task_display_id_var
 from forven.agents.tool_definitions import BRAIN_AGENT_IDS
 from forven.agents.tool_registry import register_tool
-from forven.roster import normalize_agent_id as _normalize_agent_id
+from forven.roster import is_experiment_review, normalize_agent_id as _normalize_agent_id
 
 log = logging.getLogger("forven.agents.tools_brain")
 
@@ -111,6 +111,8 @@ def _tool_assign_agent_task(params: dict) -> str:
 
     agent_id = _normalize_agent_id(params["agent_id"])
     task_type = params.get("task_type", "general")
+    if is_experiment_review(agent_id, task_type):
+        return "Permission denied: start experiment reviews through Missions."
     title = params["title"]
     description = params["description"]
     strategy_id = params.get("strategy_id") or None
@@ -311,6 +313,13 @@ def _tool_create_strategy(params: dict) -> str:
     registration_error = validate_agent_registration(agent_id, task_display_id, symbol=params.get("symbol") or "")
     if registration_error:
         return f"Error creating strategy: {registration_error}"
+    from forven.strategy_creation import current_challenge
+
+    try:
+        if current_challenge(task_display_id):
+            return "Error creating strategy: the frozen prototype must use forven_create_strategy."
+    except ValueError as exc:
+        return f"Error creating strategy: {exc}"
     from forven.creation_markets import non_market_reason
     from forven.dataeng.dead_markets import dead_market_error, dead_market_reason
 

@@ -88,7 +88,7 @@ describe('SettingsDangerZone factory reset', () => {
 		await flush();
 
 		expect(target.textContent).toContain('Confirm factory reset');
-		expect(target.querySelector('[role="dialog"]')).not.toBeNull();
+		expect(target.querySelector('dialog')).not.toBeNull();
 		// Nothing is wiped until the operator confirms.
 		expect(mockReset).not.toHaveBeenCalled();
 	});
@@ -110,14 +110,14 @@ describe('SettingsDangerZone factory reset', () => {
 		trigger!.click();
 		await flush();
 
-		const input = target.querySelector('[role="dialog"] input[type="text"]') as HTMLInputElement;
+		const input = target.querySelector('dialog input[type="text"]') as HTMLInputElement;
 		expect(input).toBeTruthy();
 		input.value = FACTORY_RESET_CONFIRM_PHRASE;
 		input.dispatchEvent(new Event('input', { bubbles: true }));
 		await flush();
 
 		const confirm = Array.from(
-			target.querySelectorAll('[role="dialog"] button'),
+			target.querySelectorAll('dialog button'),
 		).find((b) => /wipe|confirm|reset/i.test(b.textContent || '') && !(b as HTMLButtonElement).disabled);
 		expect(confirm, 'confirm button should arm once the exact phrase is typed').toBeTruthy();
 		(confirm as HTMLButtonElement).click();

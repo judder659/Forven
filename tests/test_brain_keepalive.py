@@ -35,6 +35,17 @@ def _nonterminal_brain_count() -> int:
         ).fetchone()["n"]
 
 
+@pytest.mark.parametrize("outcome", ["done", "failed"])
+def test_keepalive_distinguishes_idle_from_failed(
+    forven_db: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, outcome: str,
+) -> None:
+    monkeypatch.setattr(system_pause, "is_autonomy_paused", lambda: False)
+    _insert_brain_task(outcome, (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat())
+    assert rw.ensure_brain_keepalive()
+    assert ("Brain keepalive" in caplog.text) == (outcome == "failed")
+    assert _nonterminal_brain_count() == 1
+
+
 def test_keepalive_seeds_when_brain_silent(forven_db, monkeypatch):
     monkeypatch.setattr(system_pause, "is_autonomy_paused", lambda: False)
     # No brain cycle has ever run -> stranded -> re-seed.

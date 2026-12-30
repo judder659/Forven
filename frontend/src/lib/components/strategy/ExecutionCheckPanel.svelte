@@ -14,6 +14,7 @@
 		type ExecutionCandidate,
 	} from '$lib/api/executionCheck';
 	import { explainCheck, formatSetting, isLiveStage } from '$lib/utils/executionCheck';
+	import EngineReviewLink from '$lib/components/lifecycle/EngineReviewLink.svelte';
 
 	export let strategyId: string;
 	/** Refetch whenever this changes (e.g. the stored params after a save). */
@@ -143,9 +144,9 @@
 		(!c.include_funding || c.funding_complete === true)
 	));
 	$: selected = candidates.find((c) => c.result_id === selectedResultId);
-	$: canAccept = Boolean(live && check?.actions.accept_backtest && !check.candidate_block && candidates.length);
+	$: canAccept = Boolean(live && check?.actions.accept_backtest && !check.pool_review && !check.candidate_block && candidates.length);
 	$: canRestore = Boolean(check?.actions.restore && !check.restore_block && (!versioned || validReview(check.restore_review_id)));
-	$: needsForge = Boolean(check && blocked && !canAccept && (live ? check.kind !== 'unavailable' : check.actions.gauntlet && !replay && check.kind !== 'engine_changed'));
+	$: needsForge = Boolean(check && blocked && !check.pool_review && !canAccept && (live ? check.kind !== 'unavailable' : check.actions.gauntlet && !replay && check.kind !== 'engine_changed'));
 	$: validatedLeverage = check?.accepted?.leverage ?? null;
 	$: requiresConfirmation = versioned || Boolean(step === 'restore' ? check?.restore_review_id : selected?.review_id);
 	$: ready = !busy && !loading && !loadError && Boolean(reason.trim()) && (!requiresConfirmation || confirmed) &&
@@ -203,6 +204,7 @@
 		{/if}
 
 		{#if check.candidate_block}<p class="text-[12px] text-sc-ink2">{check.candidate_block}</p>{/if}
+		{#if check.pool_review}<EngineReviewLink />{/if}
 		{#if check.restore_block}<p class="text-[12px] text-sc-ink2">{check.restore_block}</p>{/if}
 		{#if explanation.fix && !check.candidate_block && !check.restore_block}
 			<p class="text-[12px] text-sc-ink2">{explanation.fix}</p>

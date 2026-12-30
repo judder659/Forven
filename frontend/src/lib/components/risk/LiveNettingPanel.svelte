@@ -14,6 +14,7 @@
 		type NettingStatus
 	} from '$lib/api/liveNetting';
 
+	export let alertsOnly = false;
 	let status: NettingStatus | null = null;
 	let loadError = '';
 	let actionError = '';
@@ -103,9 +104,22 @@
 	});
 
 	$: slots = status?.slots ?? null;
+	$: held = status?.entry_holds?.strategies.length ?? 0;
 	$: problems = (status?.coins ?? []).filter((coin) => coin.mismatch?.confirmed);
 </script>
 
+{#if alertsOnly}
+	{#if loadError || status?.error || problems.length || held}
+		<div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-800 bg-amber-950/20 px-4 py-3 text-amber-200" role="status">
+			<div>
+				{#if loadError || status?.error}<p>Live netting checks unavailable. {loadError || status?.error}</p>{/if}
+				{#if problems.length}<p>Exchange mismatch on {problems.map(item => item.coin).join(', ')}. Review open positions.</p>{/if}
+				{#if held}<p>The last scan held entries for {held} strategies.{status?.entry_holds?.stale ? ' This scan is over 20 minutes old.' : ''}</p>{/if}
+			</div>
+			<a class="underline" href="/risk?scope=live#netting">Review netting and entry holds →</a>
+		</div>
+	{/if}
+{:else}
 <div class="rounded-md border border-sc-line bg-sc-panel p-4 space-y-3" data-testid="live-netting-panel">
 	<div class="flex flex-wrap items-center justify-between gap-2">
 		<h2 class="text-[14px] font-semibold text-sc-ink2">
@@ -236,7 +250,7 @@
 				</div>
 			{/if}
 
-			<LiveEntryHolds report={status.entry_holds} />
+			<LiveEntryHolds report={status.entry_holds} pool={status.allocator === 'pool'} />
 			<div class="rounded-md flex flex-wrap items-end gap-6 border border-sc-line bg-sc-panel px-3 py-2">
 				<div>
 					<span class="block font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sc-ink3">Slots in use</span>
@@ -336,3 +350,4 @@
 		{/if}
 	{/if}
 </div>
+{/if}

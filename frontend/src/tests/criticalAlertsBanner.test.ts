@@ -107,16 +107,23 @@ describe('CriticalAlertsBanner', () => {
 		expect(target.querySelector('[data-testid="critical-alerts-list"]')).toBeNull();
 	});
 
-	it('omits the expand toggle for a single alert', async () => {
+	it('expands one alert for its timestamp, response and diagnostics link', async () => {
 		apiMock.getCriticalHealthAlerts.mockResolvedValue({
-			alerts: [alert('scheduler', 'Scheduler heartbeat lost')],
+			alerts: [{ ...alert('scheduler', 'Scheduler heartbeat lost'), action_taken: 'Scheduler restart requested' }],
 			count: 1,
 		});
 		mountBanner();
 		await flush();
 
 		expect(target.querySelector('[data-testid="critical-alerts-banner"]')).toBeTruthy();
-		expect(target.querySelector('[data-testid="critical-alerts-toggle"]')).toBeNull();
+		const toggle = target.querySelector<HTMLButtonElement>('[data-testid="critical-alerts-toggle"]')!;
+		expect(toggle.textContent).toContain('Details');
+		toggle.click();
+		await flush();
+		expect(toggle.getAttribute('aria-expanded')).toBe('true');
+		expect(target.querySelector('time')?.dateTime).toBe('2026-06-10T00:00:00+00:00');
+		expect(target.textContent).toContain('Scheduler restart requested');
+		expect(target.querySelector('a')?.getAttribute('href')).toBe('/diagnostics');
 	});
 
 	it('dismiss removes the banner until a new alert arrives', async () => {

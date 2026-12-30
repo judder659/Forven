@@ -42,10 +42,27 @@ export interface FleetWindowStats {
 	types: Record<string, number>;
 }
 
+export interface SpendDetails {
+	cost_usd: number | null;
+	cost_status: 'priced' | 'estimated' | 'pending' | 'unavailable' | 'day_only' | 'free' | 'no_usage';
+	recorded_cost_usd: number;
+	estimated_cost_usd: number;
+	day_only_usd: number;
+	reserved_cost_usd: number;
+	pending_calls: number;
+	unavailable_calls: number;
+	free_calls: number;
+}
+
+type SpendPeriods = Record<'today' | 'd7' | 'd30' | 'window', SpendDetails>;
+
 export interface FleetSpend {
-	today: number;
-	d7: number;
-	d30: number;
+	today: number | null;
+	d7: number | null;
+	d30: number | null;
+	window?: number | null;
+	details?: SpendPeriods;
+	tokens_window?: number;
 	tokens_today: number;
 	tokens_d7: number;
 }
@@ -115,9 +132,11 @@ export interface FleetTotals {
 	ok: number;
 	failed: number;
 	tokens: number;
-	spend_today: number;
-	spend_d7: number;
-	spend_d30: number;
+	spend_today: number | null;
+	spend_d7: number | null;
+	spend_d30: number | null;
+	spend_window?: number | null;
+	spend_details?: SpendPeriods;
 }
 
 export interface AgentFleet {
@@ -126,6 +145,8 @@ export interface AgentFleet {
 	window_start: string;
 	bucket_seconds: number;
 	agents: FleetAgent[];
+	run_counts?: Record<string, { running: number; blocked: number; failed: number }>;
+	has_reviews?: boolean;
 	totals: FleetTotals;
 	attention: {
 		stuck: FleetStuckRun[];
@@ -154,10 +175,17 @@ export interface AgentYield {
 	since: string;
 	strategies: YieldStrategy[];
 	ideas: Record<string, number>;
-	spend: Record<string, number>;
+	until?: string;
+	spend: Record<string, number | null>;
+	spend_details?: Record<string, SpendDetails>;
 }
 
+export type AgentRun = TaskContainer & {
+	spend_details?: SpendDetails;
+};
+
 export interface ActivityRun extends FleetRunRef {
+	spend_details?: SpendDetails | null;
 	agent_id: string;
 	status: string;
 	outcome: RunOutcome;
@@ -172,6 +200,7 @@ export interface ActivityRun extends FleetRunRef {
 }
 
 export interface AgentWorkspaceRun {
+	spend_details?: SpendDetails;
 	id: number;
 	display_id: string | null;
 	type: string | null;
@@ -254,13 +283,14 @@ export interface RunQuery {
 }
 
 /** Agent runs, newest first; dismissed runs are left out by the server. */
-export async function listAgentRuns(query: RunQuery = {}): Promise<TaskContainer[]> {
+export async function listAgentRuns(query: RunQuery = {}): Promise<AgentRun[]> {
 	const params = new URLSearchParams();
 	params.set('limit', String(query.limit ?? 400));
 	if (query.statuses?.length) params.set('status', query.statuses.join(','));
 	if (query.agentId) params.set('agent_id', query.agentId);
-	const payload = await fetchApi<{ tasks: TaskContainer[] }>(`/pipeline/task-containers?${params.toString()}`);
-	return Array.isArray(payload?.tasks) ? payload.tasks : [];
+	const payload = await fetchApi<{ tasks: AgentRun[] }>(`/pipeline/task-containers?${params.toString()}`);
+	if (!Array.isArray(payload?.tasks)) throw new Error('Run list is unavailable. Retry to verify this view.');
+	return payload.tasks;
 }
 
 export interface BulkResult {
@@ -279,7 +309,10 @@ export async function forEachRun(
 	async function worker() {
 		for (let id = queue.shift(); id !== undefined; id = queue.shift()) {
 			try {
-				await action(id);
+				const reply = await action(id);
+				if (reply && typeof reply === 'object' && 'ok' in reply && reply.ok === false) {
+					throw new Error('error' in reply ? String(reply.error) : 'The server refused this action.');
+				}
 				result.ok += 1;
 			} catch (error) {
 				result.failed.push({ id, error: error instanceof Error ? error.message : String(error) });

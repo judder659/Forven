@@ -23,6 +23,7 @@ those tests updated in the same change.
 """
 
 import logging
+import math
 import sqlite3
 import threading
 from collections.abc import Iterator
@@ -394,6 +395,25 @@ def _default_settings_payload() -> dict:
     return payload
 
 
+def _resolve_legacy_risk_limits(raw: dict) -> dict:
+    """Resolve the same precedence and units as risk._get_risk_limits before seeding defaults."""
+    saved = dict(raw)
+    if raw.get("max_risk_per_trade_pct") is None and "max_position_size_pct" in raw:
+        position = _coerce_float(raw["max_position_size_pct"], 0.0)
+        if math.isfinite(position) and position > 0:
+            saved["max_risk_per_trade_pct"] = position
+    if "max_daily_loss_pct" not in raw and "max_daily_loss" in raw:
+        capital = _coerce_float(raw.get("initial_capital"), 0.0)
+        daily = _coerce_float(raw["max_daily_loss"], 0.0)
+        if capital > 0 and daily > 0:
+            # Rounding this value for storage can loosen a small dollar cap or
+            # round it to zero, which would disable the override altogether.
+            percent = daily / capital * 100.0
+            if math.isfinite(percent) and percent > 0:
+                saved["max_daily_loss_pct"] = percent
+    return saved
+
+
 def _default_data_engine_settings_payload() -> dict:
     from forven.dataeng.settings import default_data_engine_settings_payload
 
@@ -456,6 +476,14 @@ def _merge_research_settings_payload(value) -> dict:
     for key, current_value in value.items():
         if key not in merged:
             merged[key] = current_value
+    if "research_holdout" in value:
+        # This is a flat policy. Preserve explicit invalid values on reads,
+        # startup and unrelated edits until the operator repairs the policy.
+        # Replacing a null roll or allowance could open a different window.
+        block = value["research_holdout"]
+        merged["research_holdout"] = (
+            {**defaults["research_holdout"], **block} if isinstance(block, dict) else block
+        )
     from forven.research_contract import drop_retired_research_keys
 
     return drop_retired_research_keys(merged, value)

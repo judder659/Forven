@@ -100,6 +100,10 @@ export function resumeBacktestHref(): string | null {
 	try {
 		const example = sessionStorage.getItem(EXAMPLE_KEY);
 		const normal = sessionStorage.getItem(DRAFT_KEY);
+		const last = sessionStorage.getItem(LAST_DRAFT_KEY);
+		if (last?.startsWith(DRAFT_KEY + ':') && sessionStorage.getItem(last)) {
+			return '/backtest/new?strategy=' + encodeURIComponent(last.slice(DRAFT_KEY.length + 1));
+		}
 		if (example && (!normal || sessionStorage.getItem(LAST_DRAFT_KEY) === EXAMPLE_KEY)) {
 			return '/backtest/new?example=1&resume=1';
 		}

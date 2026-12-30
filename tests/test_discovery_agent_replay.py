@@ -47,7 +47,11 @@ def test_assigned_challenge_reaches_real_worker_and_kernel(
     frames[peer] = _pattern(-3., -3.)
     start = END - discovery.FIT
     step = discovery.BAR
-    monkeypatch.setattr("forven.system_pause.get_system_mode", lambda: "auto")
+    # Both generation and the queue must see auto mode. The worker correctly
+    # refuses a manually paused task even when invoked directly.
+    from forven.system_pause import set_system_mode
+
+    set_system_mode("auto")
     monkeypatch.setattr(strategy_creation, "creation_settings", lambda: {
         "daily_budget": 2, "max_in_flight": 2, "outside_idea_share_pct": 0,
     })

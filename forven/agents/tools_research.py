@@ -466,7 +466,7 @@ def _normalize_youtube_inspect_result(raw_result: Any) -> dict[str, Any]:
         "exploits (market_thesis), why that edge exists and who is on the other side "
         "(mechanism), the result that would show it is wrong (disproof), and the markets and "
         "timeframes to test. Returns the idea's hypothesis_id; pass it to register_strategy. "
-        "Variants of the same idea reuse the id."
+        "Follow the assigned protocol. A scheduled paired challenge permits only its primary registration."
     ),
     input_schema={
         "type": "object",
@@ -474,6 +474,10 @@ def _normalize_youtube_inspect_result(raw_result: Any) -> dict[str, Any]:
             "title": {"type": "string"},
             "market_thesis": {"type": "string"},
             "mechanism": {"type": "string"},
+            "competing_explanation": {
+                "type": "string",
+                "description": "Required for an assigned Phase 2 challenge. What else could explain the observation?",
+            },
             "disproof": {
                 "type": "string",
                 "description": "The backtest or forward result that would show the idea is wrong.",
@@ -665,7 +669,7 @@ def _tool_create_hypothesis(params: dict) -> str:
             feasibility=params.get("feasibility") if isinstance(params.get("feasibility"), dict) else None,
         )
         if plan:
-            hypothesis = declare_discovery_idea(ref, fields)
+            hypothesis = declare_discovery_idea(ref, fields, competing_explanation=params.get("competing_explanation"))
             if not hypothesis:
                 raise ValueError("Cannot verify the original assignment. Review the running task.")
         else:

@@ -172,7 +172,10 @@ def _edit_system_state(*, select_mode: bool = False) -> Iterator[dict[str, Any]]
     _bump_kv_write_generation()
 
 
-def set_system_paused(paused: bool, *, paused_at: str | None = None) -> dict[str, Any]:
+def set_system_paused(
+    paused: bool, *, paused_at: str | None = None,
+    pool_emergency: dict[str, str | int] | None = None,
+) -> dict[str, Any]:
     """Persist the canonical pause state and bridge the legacy key during rollout.
 
     The trading halt flag is orthogonal to the pipeline autonomy mode (see
@@ -188,6 +191,10 @@ def set_system_paused(paused: bool, *, paused_at: str | None = None) -> dict[str
         normalized_paused_at = None
         if normalized_paused:
             normalized_paused_at = str(paused_at or state.get("paused_at") or _now()).strip() or _now()
+        # Resume does not erase this request. Only the signer can acknowledge
+        # it, even if an operator resets the profile before the next read.
+        if normalized_paused and pool_emergency:
+            state["pool_emergency"] = pool_emergency
         state["paused"] = normalized_paused
         state["paused_at"] = normalized_paused_at
         state["system_mode_at"] = state.get("system_mode_at") or normalized_paused_at or _now()

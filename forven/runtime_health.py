@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import hashlib
+from functools import lru_cache
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,23 @@ _RUNTIME_FINGERPRINT_FILES = (
     "forven/exchange/risk.py",
     "forven/exchange/hyperliquid.py",
     "forven/scanner.py",
+    "forven/exchange/entry_guard.py",
+    "forven/runtime_health.py",
+    "forven/runtime_worker.py",
+    "forven/scheduler.py",
+    "forven/backups.py",
+    "forven/live_netting.py",
+    "forven/mark_watcher.py",
+    "forven/trade_state.py",
+    "forven/execution_observations.py",
+    "forven/sandbox/strategy_worker.py",
+    "forven/monitoring.py",
+    "forven/trade_accounting.py",
+    "forven/live_graduation.py",
+    "forven/probation.py",
+    "forven/secret_storage.py",
+    "forven/db.py",
+    "forven/migrations.py",
 )
 
 
@@ -185,25 +203,62 @@ def normalize_daemon_state(
     return derived
 
 
+@lru_cache(maxsize=192)
+def _source_digest(path: Path, version: tuple[int, ...]) -> bytes:
+    # Rehash changed files only. The inode and change time also catch atomic
+    # replacement and same-size changes with a preserved modification time.
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").digest()
+
+
 def compute_runtime_code_fingerprint(paths: tuple[str, ...] | None = None) -> dict[str, Any]:
+    """Compare startup and disk manifests. This cannot attest loaded bytecode."""
     repo_root = Path(__file__).resolve().parent.parent
-    selected_paths = tuple(paths or _RUNTIME_FINGERPRINT_FILES)
     digest = hashlib.sha256()
-    included_files: list[str] = []
-
-    for rel_path in selected_paths:
-        path = repo_root / rel_path
-        if not path.exists() or not path.is_file():
-            continue
-        included_files.append(rel_path)
-        digest.update(rel_path.encode("utf-8"))
+    included: list[str] = []
+    available = True
+    if paths is None:
+        components = ("portfolio", "storage_archive")
+        extra = []
+        for component in components:
+            modules = sorted((repo_root / "forven" / component).glob("*.py"))
+            if not modules:
+                available = False
+            extra.extend(path.relative_to(repo_root).as_posix() for path in modules)
+        paths = (*_RUNTIME_FINGERPRINT_FILES, *extra)
+    for relative in paths:
+        path = repo_root / relative
         try:
-            digest.update(path.read_bytes())
-        except Exception:
-            digest.update(str(path.stat().st_mtime_ns).encode("utf-8"))
-
+            info = path.stat()
+            version = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            content = _source_digest(path, version)
+        except OSError:
+            available = False
+            continue
+        included.append(relative)
+        digest.update(relative.encode("utf-8"))
+        digest.update(content)
     return {
-        "fingerprint": digest.hexdigest(),
-        "files": included_files,
+        "fingerprint": digest.hexdigest() if available and included else None,
+        "files": included,
         "generated_at": _now_iso(),
+    }
+
+
+STARTUP_CODE = compute_runtime_code_fingerprint()
+
+
+def portfolio_runtime(daemon_fingerprint: object) -> dict:
+    """Expose short source fingerprints only. Missing evidence never counts as a match."""
+    current = compute_runtime_code_fingerprint().get("fingerprint")
+    api = STARTUP_CODE.get("fingerprint")
+    daemon = daemon_fingerprint if isinstance(daemon_fingerprint, str) else None
+    if not daemon or len(daemon) != 64 or any(c not in "0123456789abcdef" for c in daemon):
+        daemon = None
+    return {
+        "api": api[:12] if api else None,
+        "daemon": daemon[:12] if daemon else None,
+        "disk": current[:12] if current else None,
+        "api_matches_disk": api == current if api and current else None,
+        "daemon_matches_disk": daemon == current if daemon and current else None,
     }

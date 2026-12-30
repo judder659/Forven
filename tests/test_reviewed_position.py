@@ -284,4 +284,8 @@ def test_recheck_after_simulated_leverage_change(desk: TestClient, monkeypatch: 
     result = desk.post(URL + "/open-position", headers={"X-Forven-Account-Scope": scope},
                        json={"direction": "long", "size": 1, "stop_loss_price": 95})
     assert result.status_code == 409 and calls == ["leverage"]
-    assert not get_recent_trades(1)
+    # The unsent FAILED row is retained for audit and the retry brake.
+    [refusal] = get_recent_trades(1)
+    assert refusal["status"] == "FAILED" and refusal["fill_entry_price"] is None
+    with get_db() as conn:
+        assert not conn.execute("SELECT 1 FROM portfolio_positions WHERE trade_id=?", (refusal["id"],)).fetchone()

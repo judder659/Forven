@@ -46,7 +46,7 @@ describe('position evidence in the trading desk', () => {
 	it('keeps confirmed legs visible while another market has no quote', () => {
 		const absent = { ...confirmed, id: 'live-b', symbol: 'ETH/USDT', current_price: 0 };
 		const row = desk([confirmed, absent], { BTC: 115 });
-		expect(row.legMath[0]?.pnl).toBe(29);
+		expect(row.legMath[0]?.pnl).toBe(30);
 		expect(row.legMath[1]).toBeNull();
 		expect(row.openPnl).toBeNull();
 	});
@@ -58,7 +58,8 @@ describe('position evidence in the trading desk', () => {
 		expect(row.legs[0].primary).toBe(false);
 	});
 
-	it('preserves the server cost basis when confirmed marks move', () => {
-		expect(desk([confirmed], { BTC: 115 }).openPnl).toBe(29);
+	it('marks even a single live fill from its entry without carrying over the wallet offset', () => {
+		expect(desk([confirmed], { BTC: 100 }).openPnl).toBe(0);
+		expect(desk([confirmed], { BTC: 115 }).openPnl).toBe(30);
 	});
 });

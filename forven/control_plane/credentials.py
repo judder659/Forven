@@ -56,13 +56,20 @@ def propr_connection_info() -> dict:
     }
 
 
-def change_propr_key(value: str | None) -> None:
+def change_propr_key(value: str | None, *, expected_revision: str | None = None) -> None:
     """Update or clear only the reviewed credential, leaving all others usable."""
+    from forven import propr_mirror as mirror
+
     if value is not None:
         value = value.strip()
         if not value or is_encrypted_secret(value):
             raise HTTPException(status_code=422, detail="Enter the original Propr API key and retry.")
     with credential_access(), _SETTINGS_MUTATION_LOCK, kv_write_scope() as conn:
+        current = propr_connection_info()
+        if current["environment_key"]:
+            raise HTTPException(409, "The server environment controls the Propr key.")
+        if expected_revision is not None and expected_revision != current["credential_revision"]:
+            raise HTTPException(409, "The saved key changed. Refresh before changing the connection again.")
         protected, changed = _protected_snapshot(conn)
         if value is None:
             if "propr_api_key" not in protected and not changed:
@@ -72,6 +79,10 @@ def change_propr_key(value: str | None) -> None:
             protected["propr_api_key"] = encrypt_secret(value)
         kv_set(_SETTINGS_SECRET_STORAGE_KEY, protected)
         kv_set(_PROPR_REVISION, uuid.uuid4().hex)
+        # Older profiles may still have an enabled roster with no account
+        # binding. A replacement key must never inherit that authorization.
+        if mirror.mirror_enabled() and not kv_get(mirror.BINDING_KEY, {}):
+            kv_set(mirror.ACCOUNT_REVIEW_KEY, True)
 
     from forven.propr_scorecard import invalidate_scorecard
 

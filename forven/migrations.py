@@ -33,6 +33,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from forven.portfolio.scanner_reporting import install as _install_scanner_reporting
+from forven.portfolio.schema import install as _install_portfolio
 from forven.strategy_references import saved_reference_id
 
 log = logging.getLogger("forven.migrations")
@@ -999,6 +1001,43 @@ def _m_2026_10_retire_routines(conn: sqlite3.Connection) -> None:
         log.info("Closed %d routine proposal(s)", cur.rowcount or 0)
 
 
+def _install_agent_call_reservations(conn: sqlite3.Connection) -> None:
+    from forven.agent_billing_schema import install_schema
+
+    install_schema(conn)
+
+
+def _install_research_missions(conn: sqlite3.Connection) -> None:
+    from forven.research_missions.schema import install_schema
+
+    install_schema(conn)
+
+
+def _install_research_reviews(conn: sqlite3.Connection) -> None:
+    from forven.research_missions.review_schema import install_schema
+
+    install_schema(conn)
+
+
+def _install_research_findings(conn: sqlite3.Connection) -> None:
+    from forven.research_missions.finding_schema import install_schema
+
+    install_schema(conn)
+
+
+def _install_idea_submissions(conn: sqlite3.Connection) -> None:
+    # Receipts outlive task history. Pruning a task must never make a retry a new request.
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS idea_submissions (
+            submission_id TEXT PRIMARY KEY NOT NULL,
+            request_digest TEXT NOT NULL,
+            task_id INTEGER NOT NULL UNIQUE,
+            rejection TEXT,
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+        )"""
+    )
+
+
 # Append new migrations to the END of this list. Never reorder, rename, or
 # delete existing entries — doing so will cause migrations to re-run on
 # databases that already applied them under the old name, or to silently
@@ -1072,6 +1111,17 @@ MIGRATIONS: list[Migration] = [
         up=_m_2026_10_close_paper_live_promotion_approvals,
     ),
     Migration(name="2026_10_retire_routines", up=_m_2026_10_retire_routines),
+    Migration(name="2026_12_portfolio_evidence_v1", up=_install_portfolio),
+    # Some profiles recorded v1 before the strict execution and trial tables
+    # existed. Replay the additive installer under its own immutable name.
+    Migration(name="2026_12_portfolio_evidence_v2", up=_install_portfolio),
+    Migration(name="2026_12_scanner_sizing_receipts", up=_install_scanner_reporting),
+    Migration(name="2026_12_execution_pool_r8", up=_install_portfolio),
+    Migration(name="2026_12_agent_call_reservations", up=_install_agent_call_reservations),
+    Migration(name="2026_12_idea_submissions", up=_install_idea_submissions),
+    Migration(name="2026_12_directed_research_missions", up=_install_research_missions),
+    Migration(name="2026_12_research_reviews", up=_install_research_reviews),
+    Migration(name="2026_12_research_findings", up=_install_research_findings),
 ]
 
 

@@ -2,6 +2,16 @@
 
 Use a planned maintenance window for this migration. Read this page before starting a newer checkout, even if you intend to use a different port. It can open the same profile, apply migrations and resume workers. Earlier launchers keep their original update behavior until replaced.
 
+For shared capital, run the [existing-account compatibility check](EXECUTION_UPGRADE.md) before stopping a running owner or switching allocation modes.
+
+### Phase 0 candidate
+
+Keep this candidate in an isolated paper profile until it has been approved. Engine 15 changes how long a direct open-interest observation is usable. Stamped results from earlier engines become stale. The existing sweeper can requeue eligible research and reconsider eligible failed-gate archives. Pre-14 archives continue to require manual review. Do not treat a recheck as permission to repeat a held-back test.
+
+Record the effective limits and the saved settings separately. This build caps drawdown and daily loss at 20% and 6% on mainnet and 25% and 8% on testnet. A previously saved larger limit stays stored. Check whether the existing one-time readiness migration ran. On profiles missing its marker, it can enable a stored disabled confidence gate and research holdout on first startup. Record the previous choices before any upgrade.
+
+Preserve [agent reservations and late receipts](agent-research/agent-billing-recovery.md), explicit idea submission IDs, and [unconfirmed maker closes](EXECUTION_UPGRADE.md#unconfirmed-maker-closes) with the database. An older application may ignore these holds. If a request might have been sent, stop new work and reconcile it before resuming on either version. Restoring a database cannot undo an external effect.
+
 ## 1. Record the starting state
 
 - Record the exact revision, package version, active profile, data and result locations, environment, network and last successful reconciliation. Keep this record private.
@@ -26,6 +36,8 @@ If encrypted data exists and the matching key is unavailable, restore that key b
 ## 3. Rehearse recovery
 
 If you use [Storage & archives](USER_MANUAL.md#store-backups-and-older-results-on-another-drive), keep the archive, private catalog and recovery passphrase. Decrypt each required file into a new local folder before verification. Keep scheduled transfers off in rehearsal profiles to protect the original archive. For missing Gauntlet parent records, see [offline recovery](REPAIR_DETACHED_GAUNTLET.md).
+
+**Check the backup route before upgrading.** A profile set to automatically move scheduled backups to a separate mounted archive requires that same volume and its marker, the original profile encryption key, enough local write-log space, and the SQLite shell bundled with the pinned APSW wheel. Use a fresh environment with the updated dependencies. A direct pre-migration backup is encrypted and verified on the server before schema changes begin. A failed attempt stops the upgrade. Preserve the previous verified archive and fix the cause before retrying. The Settings receipt describes the last attempt recorded by the running version. A local manual backup or an earlier receipt cannot prove the current connection works.
 
 1. Keep the backup untouched. Restore a separate working copy in isolation. Verify file hashes, result identifiers and counts, custom strategy source, settings and workspace documents before allowing any writes.
 2. Run SQLite `PRAGMA integrity_check` and `PRAGMA foreign_key_check` on each restored database. Require `ok` and no foreign-key violations. Investigate any difference before continuing.

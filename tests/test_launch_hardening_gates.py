@@ -144,8 +144,7 @@ def test_required_tests_guard_restores_walk_forward():
     from forven.policy import _normalize_pipeline_config
 
     drift = _normalize_pipeline_config({"gauntlet": {"required_tests": ["monte_carlo"]}})
-    assert "walk_forward" in drift["gauntlet"]["required_tests"]
-    assert "monte_carlo" not in drift["gauntlet"]["required_tests"]
+    assert drift["gauntlet"]["required_tests"] == ["walk_forward", "param_jitter", "monte_carlo", "cost_stress"]
 
     # A valid set that already includes walk_forward is preserved verbatim.
     keep = _normalize_pipeline_config({"gauntlet": {"required_tests": ["walk_forward", "monte_carlo"]}})

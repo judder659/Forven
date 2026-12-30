@@ -256,6 +256,8 @@ def run_testnet_execution_harness(
         if mid <= 0:
             return False, f"no mid price for {asset}"
         size = notional / mid
+        if resolve_configured_testnet(True) is not True:
+            return False, "network changed before submission. Harness refuses mainnet."
         result = hl.market_order(
             asset, "buy", size, testnet=True, vault_address=vault,
             idempotency_key=f"testnet-harness-{int(time.time())}",

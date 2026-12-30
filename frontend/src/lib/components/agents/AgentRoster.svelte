@@ -4,7 +4,7 @@
 	import Sparkbars from './Sparkbars.svelte';
 	import { STATE_META, agentJob, canPause, fallbackNote, modelParts, stateLine } from '$lib/utils/agentsHub/agents';
 	import type { FailoverContext } from '$lib/utils/agentsHub/failover';
-	import { fmtCost, fmtRate, fmtSeconds, fmtTokens, plural } from '$lib/utils/agentsHub/format';
+	import { fmtSpend, fmtRate, fmtSeconds, fmtTokens, plural } from '$lib/utils/agentsHub/format';
 	import { TONE_DOT, TONE_PILL, TONE_TEXT } from '$lib/utils/forge/status';
 
 	export let agents: FleetAgent[] = [];
@@ -48,7 +48,7 @@
 					<th class="px-3 py-2 font-medium">Now</th>
 					<th class="px-3 py-2 font-medium">Runs · {window}</th>
 					<th class="px-3 py-2 font-medium">Needs a look</th>
-					<th class="whitespace-nowrap px-3 py-2 text-right font-medium">Spend · {window === '7d' ? '7d' : 'today'}</th>
+					<th class="whitespace-nowrap px-3 py-2 text-right font-medium">Spend · {window}</th>
 					<th class="px-3 py-2 font-medium">Model</th>
 					<th class="px-3.5 py-2 text-right font-medium"><span class="sr-only">Actions</span></th>
 				</tr>
@@ -102,7 +102,7 @@
 								{:else}
 									<div class="grid gap-0.5">
 										{#if agent.blocked > 0}
-											<a class="text-[#e7b24a] hover:underline" href={runsHref(agent.id, 'blocked')} title="Runs that stopped short and wait for a resume or a dismiss">{agent.blocked.toLocaleString('en-US')} blocked</a>
+											<a class="text-[#e7b24a] hover:underline" href={runsHref(agent.id, 'blocked')} title="Review the blocker in Runs. Open the mission for directed comparisons.">{agent.blocked.toLocaleString('en-US')} blocked</a>
 										{/if}
 										{#if agent.failed_open > 0}
 											<a class="text-[#f2956f] hover:underline" href={runsHref(agent.id, 'failed')} title="Failed runs you have not dismissed yet, from any date">{agent.failed_open.toLocaleString('en-US')} failed</a>
@@ -111,9 +111,9 @@
 								{/if}
 							</td>
 							<td class="whitespace-nowrap px-3 py-2.5 text-right">
-								<span class="compact-label text-sc-ink3">Spend · {window === '7d' ? '7d' : 'today'}</span>
-								<div class="font-plex-mono text-[12px] text-sc-ink">{fmtCost(window === '7d' ? agent.spend.d7 : agent.spend.today)}</div>
-								<div class="text-[11px] text-sc-ink3" title="Tokens used">{fmtTokens(window === '7d' ? agent.spend.tokens_d7 : agent.spend.tokens_today)} tok</div>
+								<span class="compact-label text-sc-ink3">Spend · {window}</span>
+								<div class="font-plex-mono text-[12px] text-sc-ink">{fmtSpend(agent.spend.details?.window, agent.spend.window)}</div>
+								<div class="text-[11px] text-sc-ink3" title="Tokens used">{fmtTokens(agent.spend.tokens_window ?? (window === '7d' ? agent.spend.tokens_d7 : agent.spend.tokens_today))} tok</div>
 							</td>
 							<td class="px-3 py-2.5">
 								<span class="compact-label text-sc-ink3">Model</span>

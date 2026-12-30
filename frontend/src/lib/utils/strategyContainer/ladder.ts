@@ -1,6 +1,7 @@
 // The evidence ladder: the same metrics on each body of evidence, from the fitted
 // in-sample slice to live money, so decay is visible as the evidence gets harder.
 
+import type { StrategyExecutionTrade } from '$lib/api/lifecycle';
 import type { HeldBack, WalkForwardEvidence } from './evidence';
 import type { Slice } from './metrics';
 import { readSlice } from './metrics';
@@ -16,13 +17,61 @@ export function tradeBook(row: Record<string, unknown>): Book {
 }
 
 /**
- * A closed trade: marked CLOSED, or carrying a close time and not marked OPEN. The
- * uncapped growth endpoint returns closed rows with no status at all.
+ * Older versions of the uncapped growth endpoint omitted the close status.
+ * Failed orders and excluded simulations never enter performance figures.
  */
 export function isClosedTrade(row: Record<string, unknown>): boolean {
 	const status = String(row.status ?? '').trim().toUpperCase();
-	if (status === 'OPEN') return false;
-	return status === 'CLOSED' || (typeof row.closed_at === 'string' && row.closed_at.trim() !== '');
+	if (row.report_included === false || row.report_included === 0) return false;
+	if (status) return status === 'CLOSED';
+	return typeof row.closed_at === 'string' && row.closed_at.trim() !== '';
+}
+
+/** Older API payloads have a single recorded amount. Once the server reports
+ * measurement status, never fill an unknown net with a raw dollar amount. */
+export function tradeNetUsd(row: Record<string, unknown>): number | null {
+	if (!isClosedTrade(row)) return null;
+	if ('measurement_status' in row && row.measurement_status !== 'complete') return null;
+	if ('net_pnl_usd' in row || 'measurement_status' in row) return toNumber(row.net_pnl_usd);
+	return toNumber(row.pnl_usd) ?? toNumber(row.pnl);
+}
+
+/** Return percentage points for the table, summary and cost comparison.
+ * Only the legacy payload lacks the measured fields and uses recorded rates. */
+export function tradePercentages(row: StrategyExecutionTrade) {
+	const missing = { netPct: null, basis: null, feesPct: null, fundingPct: null, costPct: null };
+	if (tradeNetUsd(row) === null) return missing;
+	if ('measured_return' in row || 'measurement_status' in row || 'net_pnl_usd' in row) {
+		const basis = row.return_basis;
+		const net = row.measured_return;
+		if ((basis !== 'equity' && basis !== 'margin') || typeof net !== 'number' || !Number.isFinite(net)) return missing;
+		const fee = row.measured_fee_fraction;
+		const funding = row.measured_funding_fraction;
+		const feesPct = basis === 'margin' && typeof fee === 'number' && Number.isFinite(fee) ? fee * 100 : null;
+		const fundingPct = basis === 'margin' && typeof funding === 'number' && Number.isFinite(funding) ? funding * 100 : null;
+		return {
+			netPct: net * 100, basis, feesPct, fundingPct,
+			costPct: feesPct !== null && fundingPct !== null ? feesPct + fundingPct : null,
+		};
+	}
+	const net = toNumber(row.net_pnl_pct);
+	const gross = toNumber(row.pnl_pct);
+	const fee = toNumber(row.fees_pct);
+	return {
+		...missing,
+		netPct: net !== null ? net * 100 : null,
+		feesPct: fee !== null ? fee * 100 : null,
+		costPct: fee !== null && gross !== null && net !== null ? (gross - net) * 100 : null,
+	};
+}
+
+export function missingCloses(trades: Record<string, unknown>[], book: Book): number {
+	return trades.filter((row) => tradeBook(row) === book && isClosedTrade(row) && tradeNetUsd(row) === null).length;
+}
+
+export function hasUndatedClose(trades: Record<string, unknown>[], book: Book): boolean {
+	return trades.some((row) => tradeBook(row) === book && isClosedTrade(row)
+		&& !Number.isFinite(Date.parse(String(row.closed_at ?? ''))));
 }
 
 export interface BookStats {
@@ -40,9 +89,10 @@ export interface BookStats {
 
 /** Realized stats of one book's CLOSED trades (never mixing paper and live dollars). */
 export function bookStats(trades: Record<string, unknown>[], book: Book): BookStats | null {
+	if (missingCloses(trades, book)) return null;
 	const closed = trades
 		.filter((row) => tradeBook(row) === book && isClosedTrade(row))
-		.map((row) => ({ pnl: toNumber(row.pnl_usd) ?? toNumber(row.pnl), closedAt: Date.parse(String(row.closed_at ?? '')), openedAt: typeof row.opened_at === 'string' ? row.opened_at : null }))
+		.map((row) => ({ pnl: tradeNetUsd(row), closedAt: Date.parse(String(row.closed_at ?? '')), openedAt: typeof row.opened_at === 'string' ? row.opened_at : null }))
 		.filter((row): row is { pnl: number; closedAt: number; openedAt: string | null } => row.pnl !== null)
 		.sort((a, b) => (Number.isFinite(a.closedAt) ? a.closedAt : 0) - (Number.isFinite(b.closedAt) ? b.closedAt : 0));
 	if (closed.length === 0) return null;
@@ -67,16 +117,17 @@ export function bookStats(trades: Record<string, unknown>[], book: Book): BookSt
 		pnl,
 		profitFactor: grossLoss > 0 ? grossWin / grossLoss : null,
 		totalReturn: book === 'paper' ? pnl / PAPER_START_EQUITY : null,
-		maxDrawdown: book === 'paper' ? maxDd : null,
+		maxDrawdown: book === 'paper' && !hasUndatedClose(trades, book) ? maxDd : null,
 		firstOpened,
 	};
 }
 
 /** Paper book equity after each closed trade, from the $10k start, oldest first. */
 export function paperEquityPath(trades: Record<string, unknown>[]): number[] {
+	if (missingCloses(trades, 'paper') || hasUndatedClose(trades, 'paper')) return [];
 	const pnls = trades
 		.filter((row) => tradeBook(row) === 'paper' && isClosedTrade(row))
-		.map((row) => ({ pnl: toNumber(row.pnl_usd) ?? toNumber(row.pnl), closedAt: Date.parse(String(row.closed_at ?? '')) }))
+		.map((row) => ({ pnl: tradeNetUsd(row), closedAt: Date.parse(String(row.closed_at ?? '')) }))
 		.filter((row): row is { pnl: number; closedAt: number } => row.pnl !== null)
 		.sort((a, b) => (Number.isFinite(a.closedAt) ? a.closedAt : 0) - (Number.isFinite(b.closedAt) ? b.closedAt : 0));
 	let equity = PAPER_START_EQUITY;

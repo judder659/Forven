@@ -184,6 +184,7 @@ async def _invoke_llm(messages: list[dict], strategy_id: str) -> dict:
     On provider/network failure, falls back to a text-only ``call_ai``
     so the chat at least stays responsive (no tool use possible).
     """
+    from forven.agent_billing import BillingHold, agent_text, provider_attempt, settle_response
     from forven.agents.providers import get_provider
     from forven.auth.store import get_token
     from forven.cost_pricing import estimate_cost_usd
@@ -210,27 +211,23 @@ async def _invoke_llm(messages: list[dict], strategy_id: str) -> dict:
     token = get_token(provider) or ""
 
     try:
-        response = await impl.call(
-            model, provider_messages, system, deepdive_tools, token,
-        )
+        with provider_attempt(provider, model, task_id=0, agent_id="brain", token=token) as call:
+            response = await impl.call(model, provider_messages, system, deepdive_tools, token)
+            settle_response(call, response.usage)
+    except BillingHold as exc:
+        return {"content": str(exc), "tool_calls": [], "cost_usd": None, "model": f"{provider}/{model}"}
     except Exception as exc:
         log.warning(
             "deepdive provider call failed (%s/%s): %s — falling back to text-only",
             provider, model, exc,
         )
-        from forven.ai import call_ai
         text_messages = [
             {"role": str(m.get("role", "user")), "content": str(m.get("content", ""))}
             for m in body
             if m.get("role") in {"user", "assistant"}
         ]
         try:
-            text = await call_ai(
-                provider=provider,
-                model=model,
-                messages=text_messages,
-                system=system or None,
-            )
+            text = await agent_text(provider, model, messages=text_messages, system=system or None)
         except Exception as fallback_exc:
             return {
                 "content": f"(deepdive provider error: {fallback_exc})",

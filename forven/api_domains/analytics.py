@@ -7,6 +7,7 @@ from forven import api_core as core
 from forven.db import _now, get_db, get_strategies, table_counts
 from forven.exchange.risk import is_trading_allowed
 from forven.runtime_health import normalize_daemon_state
+from forven.trade_accounting import trade_reports
 from forven.util import normalize_stage, sanitize_json_floats
 
 # Backtest metrics move slowly. A TTL equal to the dashboard's 30s poll rebuilt
@@ -674,25 +675,9 @@ def get_dashboard_equity_curves_stub(scan_id: str | None = None, n: int = 5) -> 
 
 
 def get_strategy_performance() -> list[dict[str, object]]:
-    """Aggregate trade stats grouped by strategy."""
+    """Realized strategy outcomes by stable ID, asset and execution type."""
     with get_db() as conn:
-        rows = conn.execute(
-            """
-            SELECT strategy,
-                   COUNT(*) as total_trades,
-                   SUM(CASE WHEN pnl_pct > 0 THEN 1 ELSE 0 END) as wins,
-                   SUM(CASE WHEN pnl_pct <= 0 THEN 1 ELSE 0 END) as losses,
-                   AVG(pnl_pct) as avg_pnl,
-                   SUM(pnl_usd) as total_pnl_usd,
-                   MAX(pnl_pct) as best_trade,
-                   MIN(pnl_pct) as worst_trade,
-                   COUNT(CASE WHEN status = 'OPEN' THEN 1 END) as open_count
-            FROM trades
-            WHERE COALESCE(source, '') NOT LIKE 'bot:%'
-            GROUP BY strategy
-            """
-        ).fetchall()
-        return [dict(row) for row in rows]
+        return trade_reports(conn)
 
 
 def dashboard_funnel_stub() -> list[dict[str, object]]:

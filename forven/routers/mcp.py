@@ -48,6 +48,7 @@ from forven.api_domains.mcp_servers import (
 )
 from forven.api_security import require_operator_access
 from forven.db import get_db
+from forven.roster import is_experiment_review
 
 log = logging.getLogger("forven.routers.mcp")
 
@@ -275,6 +276,8 @@ def list_agent_grants(agent_id: str) -> dict:
 
 @router.post("/api/mcp/agents/{agent_id}/grants", status_code=201)
 def create_grant(agent_id: str, body: GrantBody) -> dict:
+    if is_experiment_review(agent_id):
+        raise HTTPException(403, "The Skeptic cannot receive MCP grants.")
     with get_db() as conn:
         server_row = conn.execute(
             "SELECT name FROM mcp_servers WHERE name = ?", (body.server_name,)

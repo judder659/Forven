@@ -15,8 +15,9 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from typing import Any
+from typing import Any, cast
 
+from forven import health_alerts
 from forven.async_utils import spawn
 from forven.system_mode_policy import autonomous_runtime_allowed
 
@@ -906,7 +907,7 @@ def check_lab_worker() -> ComponentStatus:
     """Check lab worker heartbeat via KV store."""
     try:
         from forven.lab_db import get_lab_meta
-        from forven.lab_worker_service import WORKER_STATUS_META_KEY
+        from forven.lab_models import WORKER_STATUS_META_KEY
         meta = get_lab_meta(WORKER_STATUS_META_KEY, {})
         if not isinstance(meta, dict) or not meta:
             return ComponentStatus(
@@ -1482,7 +1483,7 @@ def check_pipeline_throughput() -> ComponentStatus:
     """
     try:
         from forven.lab_db import get_lab_meta, list_lab_jobs, LabJobState
-        from forven.lab_worker_service import PIPELINE_PROGRESS_META_KEY, WORKER_STATUS_META_KEY
+        from forven.lab_models import PIPELINE_PROGRESS_META_KEY, WORKER_STATUS_META_KEY
 
         # Check if worker is active
         worker_meta = get_lab_meta(WORKER_STATUS_META_KEY, {})
@@ -1562,9 +1563,6 @@ def check_pipeline_throughput() -> ComponentStatus:
 # HealthMonitor — polling loop
 # ---------------------------------------------------------------------------
 
-_health_monitor: HealthMonitor | None = None
-
-
 class HealthMonitor:
     """Background health monitor that polls services and dispatches alerts."""
 
@@ -1580,6 +1578,9 @@ class HealthMonitor:
         self._heartbeat_task: asyncio.Task | None = None
         self._data_check_task: asyncio.Task | None = None
         self._running = False
+
+    def recent_alerts(self, limit: int) -> list[dict[str, Any]]:
+        return [alert.to_dict() for alert in self.state.get_alerts(limit=limit)]
 
     async def start(self) -> None:
         if self._running:
@@ -1756,9 +1757,8 @@ class HealthMonitor:
 
 
 def get_health_monitor() -> HealthMonitor | None:
-    return _health_monitor
+    return cast(HealthMonitor | None, health_alerts.active_monitor)
 
 
-def set_health_monitor(monitor: HealthMonitor) -> None:
-    global _health_monitor
-    _health_monitor = monitor
+def set_health_monitor(monitor: HealthMonitor | None) -> None:
+    health_alerts.active_monitor = monitor

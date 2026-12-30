@@ -339,6 +339,7 @@ def test_tick_skips_intake_job_when_autonomy_backpressure_is_active(monkeypatch,
     job = {
         "id": "forven-auto-intake",
         "name": "Auto Intake",
+        "next_run_at": now.isoformat(),
         "schedule_type": "interval",
         "schedule_expr": "60000",
         "timezone": "UTC",
@@ -359,6 +360,7 @@ def test_tick_skips_intake_job_when_autonomy_backpressure_is_active(monkeypatch,
                 "status": "backpressure",
                 "reason": "Autonomy backpressure: recent SQLite lock failures detected",
                 "next_run": "2026-04-21T01:00:00+00:00",
+                "unclaimed_due": now.isoformat(),
             },
         )
     ]

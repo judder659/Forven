@@ -16,7 +16,7 @@
 	import type { AttentionAction, AttentionItem } from '$lib/utils/agentsHub/attention';
 	import { STATE_META, agentJob, canPause, fallbackNote, modelParts, stateLine, typeLabel } from '$lib/utils/agentsHub/agents';
 	import type { FailoverContext } from '$lib/utils/agentsHub/failover';
-	import { fmtCost, fmtRate, fmtSeconds, fmtTokens, plural } from '$lib/utils/agentsHub/format';
+	import { fmtSpend, fmtRate, fmtSeconds, fmtTokens, plural } from '$lib/utils/agentsHub/format';
 	import { TONE_PILL, TONE_TEXT } from '$lib/utils/forge/status';
 	import { ago, parseUtc, shortDateTime } from '$lib/utils/forge/time';
 	import NeedsYouPanel from './NeedsYouPanel.svelte';
@@ -349,7 +349,7 @@
 							[`Runs · ${window}`, stats.runs.toLocaleString('en-US'), `${stats.ok} done · ${stats.failed} failed · ${stats.blocked} blocked`],
 							['Succeeded', fmtRate(stats.success_rate), 'cancelled runs not counted'],
 							['Median run', fmtSeconds(stats.median_seconds), 'successful runs'],
-							[window === '7d' ? 'Spend · 7d' : 'Spend · today', fmtCost(window === '7d' ? agent.spend.d7 : agent.spend.today), `${fmtCost(agent.spend.d30)} over 30 days`],
+							['Spend · ' + window, fmtSpend(agent.spend.details?.window, agent.spend.window), `${fmtSpend(agent.spend.details?.d30, agent.spend.d30)} over 30 days`],
 						] as [label, value, sub] (label)}
 							<div class="bg-sc-panel px-3 py-2.5">
 								<dt class="text-[11px] text-sc-ink3">{label}</dt>
@@ -407,7 +407,7 @@
 								<div class="min-w-0">
 									<a class="block truncate text-[12px] text-sc-ink hover:underline" href={taskHref(run, '/agents')}>{run.title || typeLabel(run.type)}</a>
 									<span class="block truncate text-[11px] text-sc-ink3">
-										<span class={TONE_TEXT[runStatusTone(run.status)]}>{run.status}</span> · {typeLabel(run.type)}{seconds !== null ? ` · ${fmtSeconds(seconds)}` : ''}{run.total_tokens ? ` · ${fmtTokens(run.total_tokens)} tok` : ''}{run.cost_usd ? ` · ${fmtCost(run.cost_usd)}` : ''}{run.model_id ? ` · ${run.model_id}` : ''}
+										<span class={TONE_TEXT[runStatusTone(run.status)]}>{run.status}</span> · {typeLabel(run.type)}{seconds !== null ? ` · ${fmtSeconds(seconds)}` : ''}{run.total_tokens ? ` · ${fmtTokens(run.total_tokens)} tok` : ''}{run.spend_details || run.cost_usd != null ? ` · ${fmtSpend(run.spend_details, run.cost_usd)}` : ''}{run.model_id ? ` · ${run.model_id}` : ''}
 									</span>
 									{#if run.error}<span class="block truncate font-plex-mono text-[11px] text-[#f2956f]" title={run.error}>{run.error}</span>{/if}
 								</div>

@@ -241,17 +241,36 @@ def test_errored_runs_retry_a_bounded_number_of_times(forven_db, holdout_on):
 
 
 def test_family_budget_caps_sibling_shots(forven_db, holdout_on):
+    holdout_on["max_family_shots"] = 3  # Saved pre-change policy.
     for idx in range(3):
         _insert_holdout(f"S-SIB{idx}", status="succeeded", verdict="FAIL", rid=f"sib-{idx}")
     _insert_strategy("S-H3")
     assert engine.holdout_state("S-H3")["state"] == "budget_exhausted"
-    # A new cutoff (the next quarterly roll) is a fresh budget.
-    with get_db() as conn:
-        conn.execute("DELETE FROM backtest_results WHERE result_id LIKE 'sib-%'")
-        conn.commit()
-    for idx in range(3):
-        _insert_holdout(f"S-OLD{idx}", status="succeeded", verdict="FAIL", cutoff=pd.Timestamp("2025-10-01", tz="UTC"), rid=f"old-{idx}")
+    # A fresh cutoff leaves the previous sealed history intact.
+    holdout_on["cutoff"] = "2026-04-01"
     assert engine.holdout_state("S-H3")["state"] == "missing"
+    assert engine.holdout_family_shots("donchian", CUTOFF) == 3
+
+
+@pytest.mark.gate_plan_defaults
+@pytest.mark.dsr_gate_default
+def test_current_allowance_is_read_only_and_a_saved_ceiling_remains_exhausted(
+    forven_db: object, holdout_on: dict, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(engine, "run_holdout_submit", lambda *a, **kw: pytest.fail("draw attempted"))
+    assert holdout_on["max_family_shots"] == 5
+    _insert_strategy("S-READ")
+    for idx in range(5):
+        assert engine.holdout_state("S-READ")["state"] == "missing"
+        _insert_holdout(f"S-SIB{idx}", status="succeeded", verdict="FAIL", rid=f"receipt-{idx}")
+    for limit in (5, 3, 5):
+        holdout_on["max_family_shots"] = limit
+        assert engine.holdout_state("S-READ")["state"] == "budget_exhausted"
+        assert engine.holdout_family_shots("donchian", CUTOFF) == 5
+    with get_db() as conn:
+        assert [r[0] for r in conn.execute(
+            "SELECT result_id FROM backtest_results WHERE result_type='holdout' ORDER BY result_id"
+        )] == [f"receipt-{i}" for i in range(5)]
 
 
 def test_family_comes_from_the_design(forven_db):
@@ -524,7 +543,7 @@ def _set_holdout(sid, state):
         for attempt in range(rh.MAX_ATTEMPTS):
             _insert_holdout(sid, status="failed", rid=f"{sid}-err-{attempt}")
     elif state == "budget_exhausted":
-        for idx in range(3):
+        for idx in range(engine.holdout_settings()["max_family_shots"]):
             _insert_holdout(f"{sid}-SIB{idx}", status="succeeded", verdict="FAIL", rid=f"{sid}-sib-{idx}")
     elif state == "fail":
         _insert_holdout(sid, status="succeeded", verdict="FAIL")

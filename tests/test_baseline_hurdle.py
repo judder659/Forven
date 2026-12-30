@@ -226,6 +226,9 @@ def _stub_paper_gate(monkeypatch, wfa_payload: dict) -> None:
         "cost_stress": {"status": "pass", "passed": True},
         "regime_split": {"status": "pass", "passed": True},
     }
+    from tests.gauntlet_artifact_fixtures import stub_paper_observations
+
+    stub_paper_observations(monkeypatch)
     monkeypatch.setattr(policy, "_load_gauntlet_artifact_counts", lambda sid: {"optimization": 1, "walk_forward": 1})
     monkeypatch.setattr(policy, "_check_artifact_ordering", lambda sid, req=None: (True, "ok"))
     monkeypatch.setattr(policy, "_check_validation_freshness", lambda sid, req=None: (True, "ok"))

@@ -140,8 +140,29 @@ def _snapshot(log_id: int | None, notification_id: int | None) -> _Snapshot:
     # A fill can arrive between two identical quotes, or while the feed is down.
     trades = _read(get_open_trades)
     if isinstance(trades, list) and all(isinstance(t, dict) and t.get("id") is not None for t in trades):
-        frame.trades = {str(t["id"]): t for t in trades}
+        # The scanner registers OPEN before order submission. This is a
+        # notification baseline, never the risk ledger. A reservation that
+        # later fails must not generate an open and an invented close.
+        frame.trades = {str(t["id"]): t for t in trades if _confirmed_trade(t)}
     return frame
+
+
+def _confirmed_trade(trade: dict, *, closing: bool = False) -> bool:
+    if str(trade.get("execution_type") or "").lower() != "live":
+        return True
+    price = finite_number(trade.get("fill_exit_price" if closing else "fill_entry_price"))
+    if price is None or price <= 0 or trade.get("status") != ("CLOSED" if closing else "OPEN"):
+        return False
+    raw = trade.get("signal_data")
+    try:
+        sd = raw if isinstance(raw, dict) else json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return False
+    return isinstance(sd, dict) and not (
+        sd.get("pending_open_reconcile") or sd.get("fill_persistence_failed")
+        or sd.get("entry_finalization_state") in {"order_pending", "pending_reconciliation", "reconcile_required"}
+        or (closing and (sd.get("emergency_ledger_adjustment") or sd.get("pending_close_reconcile")))
+    )
 
 
 def _position_pnl(trades: dict[str, dict] | None, prices: dict[str, float]) -> list[dict]:
@@ -165,9 +186,9 @@ def _read_closed_trades(trade_ids: list[str]) -> list[dict]:
     placeholders = ",".join("?" for _ in trade_ids)
     with core.get_db() as conn:
         rows = conn.execute(
-            "SELECT id, display_id, asset, direction, strategy, execution_type, source, "
-            "entry_price, exit_price, pnl_pct, net_pnl_pct, status "
-            f"FROM trades WHERE id IN ({placeholders})",
+            # Older paper ledgers lack fill columns. Only _trade_summary's
+            # explicit allowlist is sent to the websocket.
+            f"SELECT * FROM trades WHERE id IN ({placeholders})",
             trade_ids,
         ).fetchall()
     return [dict(r) for r in rows]
@@ -276,11 +297,18 @@ async def _trade_event(current: dict[str, dict], previous: dict[str, dict]) -> d
             closed_rows = {str(row["id"]): row for row in rows}
         except (sqlite3.Error, OSError, TypeError, ValueError):
             core.log.debug("Could not enrich live trade changes", exc_info=True)
+    confirmed_closed = []
+    for key in closed_ids:
+        row = closed_rows.get(key)
+        if str(previous[key].get("execution_type") or "").lower() == "live":
+            if not row or row.get("execution_type") != "live" or not _confirmed_trade(row, closing=True):
+                continue
+        confirmed_closed.append(_trade_summary(row or previous[key]))
     return {
         "type": "trade",
         "data": {
             "opened": [_trade_summary(current[key]) for key in opened],
-            "closed": [_trade_summary(closed_rows.get(key) or previous[key]) for key in closed_ids],
+            "closed": confirmed_closed,
         },
     }
 
@@ -360,7 +388,9 @@ async def websocket_endpoint(ws: WebSocket) -> None:
             # read establishes it without inventing orders, closures or approvals.
             if frame.trades is not None:
                 if trades is not None and frame.trades.keys() != trades.keys():
-                    messages.append(await _trade_event(frame.trades, trades))
+                    change = await _trade_event(frame.trades, trades)
+                    if change["data"]["opened"] or change["data"]["closed"]:
+                        messages.append(change)
                 trades = frame.trades
             positions = _position_pnl(trades, prices)
             if positions != pnl:

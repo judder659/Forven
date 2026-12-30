@@ -1,0 +1,402 @@
+{
+  "schema": 1,
+  "date_utc": "2026-12-30",
+  "project": "Forven 1.0.0",
+  "decision": "Isolated directed paper pilot. Default off. Operator and maintainer acceptance pending.",
+  "owner": "Codex implementation and verification",
+  "reviews": [
+    "runtime and accounting integrity",
+    "comparison validity and registration",
+    "operator interface and Runs"
+  ],
+  "revision": {
+    "base_commit": "4781bd38efd6aae1c4716dd9e59b76e7a804bbbc",
+    "phase0_record": "78d17f04304d1437",
+    "phase0_manifest": "docs/audits/phase-0/remediation/manifest.sha256",
+    "phase0_manifest_sha256": "469529dc5aa28a68e5995fc999e27ee2822d6f09d8797dc0b9dbbd6c8d06432e",
+    "starting_tree_sha256": "18992e1a0773f414cb1b9bd61f7ab0ec74eb28812dcfd1154e09e237d0b7aaa8",
+    "candidate_sha256": "f1c0e0ef767bf318b4eb46e706fe9c475ece4623d3b3281c5a9b76932b3dc6cb",
+    "candidate_files": 2814,
+    "phase1_files": 87,
+    "new_files": 47,
+    "algorithm": "Read the Phase 0 manifest into a path-to-SHA256 map. Overlay preexisting_sha256_by_path, then phase1_sha256_by_path. For each digest sort by path and hash the concatenation of UTF-8 lines with the lowercase file hash, two spaces, path and LF. Exclude this JSON and the accompanying pilot report written after the freeze.",
+    "exchange_delta": [],
+    "preexisting_sha256_by_path": {
+      "forven/api_domains/paper.py": "20c4ba46caeeb24a276cc3dc6fda57bb252399878965bd20875c28515c8aec7f",
+      "frontend/src/lib/utils/livePnl.ts": "bb6911e5d93fa24a3f823ea533f9f8e47c2398121fabefdbd74fd123dcea287b",
+      "frontend/src/lib/utils/tradingDesk/position.ts": "7fb5a9557345d920c7ec373a7f4d58286113c68870565d14364bf0224cb48304",
+      "frontend/src/lib/utils/tradingDesk/rows.ts": "db59e3e40d416f081c1c01ae7524108aa0b52eeacb15415bd34d1767ce9d8b0b",
+      "frontend/src/tests/deskPortfolio.test.ts": "9fe40b13febe6f480464322d6d37bf1427b32bee82fdbd5885ad9660930c875d",
+      "frontend/src/tests/deskReconciliation.test.ts": "1f1e1107b3930953f368e5aebe10781f79642dcc16dd08d4f994fd02c7fb0fba",
+      "frontend/src/tests/tradingDesk.test.ts": "1bb7cf5f8f11f689b7c1ce3c09d8eb4e6439ba8591646c16070d11e4bd4d6281",
+      "tests/test_live_session_real_balance.py": "bfa2863f3aaf9aa50d4388df05af032c813c766d231a68e9d201cc1e43961021"
+    },
+    "phase1_sha256_by_path": {
+      ".env.example": "aeaa66ddc6ce2e0e18f74c3571f98309b270505bdca972f3746cf040d6ba7915",
+      "docs/agent-research-implementation-plan.md": "1ef2e70127cb4f2aee499e5247d8de8e0443ece2dae788ec77f82bdb8b1df415",
+      "docs/agent-research/phase-1-directed-missions.md": "d71c9781cf6294ed695fc0b4e884df74ccdffe673eb4905eb5499950239a2d91",
+      "docs/agent-research/phase-1-runtime.md": "0026a36704a56427a318005dd7bb86b784ca0e017720ae9c5db0cb078cb6ff16",
+      "forven/agent_billing.py": "cf467a0ac13c39f4736bab6d9b0cfddb9d73c6d398a0b6fa9077365a19f1d48f",
+      "forven/agent_claims.py": "760893baafb1d6132a797479cec63798613e3866092d99aa6370e3dde638b9df",
+      "forven/agent_queue.py": "e00f007fbc69aa3e5cf9b92fde3efd23cceb00ddd174187d0009938b9cd201c7",
+      "forven/agents/execution_state.py": "8ff574cc08565fa60b009e5bfd0bebfee83adb0d4c38055fe16656c4f629c90d",
+      "forven/agents/runner.py": "30849995aeb259ba40ae323c074ad00a00d4da3786fa0418609bcb9b97a1b7ea",
+      "forven/agents/tool_registry.py": "634c19d6b501494139e5cff4b2eaa9e7e57a42e2980b715abe2da3abbea3c61a",
+      "forven/agents/tools_backtesting.py": "66507616332b21b37fc289f15923000b6146467d920d29cf4d8b4c2ca66bbe4e",
+      "forven/api.py": "a9b8d2fa5cb5cefc1b4667a44ad60d1c6bfa0c700e2bddb99734d10f1879d691",
+      "forven/api_core.py": "e63fc13879e418f741792f2e7394cc87e3e6fab4a5ed42cc8c935f57d123797c",
+      "forven/api_domains/agents_fleet.py": "25a10030408afce60a7de79cbdb2ac8a04ad714b063853717e96cf1a382f07b6",
+      "forven/api_domains/tasks.py": "8d87349f813311ec0eaba15a2d84e1bfd9a239ef189d3a0bfa47d1edade1f5d9",
+      "forven/bot.py": "4561f337e0ebf7d07c1876398c9a22d20124c34f4cabba5ceff2b5f5e1c241f3",
+      "forven/brain.py": "e4fc5af36000c9155178a009be181467a49df7f4a71906346e003a194775499a",
+      "forven/control_plane/approvals.py": "efb08dacb5474655954960dc203b33f7c18ea4b524a5ac44a92e9f1874c5f490",
+      "forven/cost_pricing.py": "cbdb68849b03c6df33cb7624ab6c85bc947b4b2b59ccd814dd7837a7812d9ee1",
+      "forven/creation_experiment.py": "ec27b989d55052d4b0045ff6bc4261f5f55d5008ff08d526082261272dd116d5",
+      "forven/db.py": "6be3af1605bf075bb3855096e9493908583316b496cb6a3de570d940f0604766",
+      "forven/gauntlet/store.py": "7780c215a381b9635e4ff79142669b5071c965b417b73cf76dfd1a223dcb9eea",
+      "forven/gauntlet/tasks.py": "51d228768bde2062d97c632f466d02755c177f00532d6619b867774c205eebac",
+      "forven/migrations.py": "f3f325d63b0f17f0b60f668c6d26a0606d8e6bd19c74fcac58b1a19756868f12",
+      "forven/research_missions/__init__.py": "35b13488fd790a67ccb0edc1eaa35e3e54f28be89a626d4c80d0fb50c47a9e85",
+      "forven/research_missions/authority.py": "e915909a143e8629086a350be3933aec00c1b233e79da68c08ac32c6afd76005",
+      "forven/research_missions/budgets.py": "f04fab13f1a756b691e3ca86c1dd4473159337d858f6b16a0d7c48e076e606f9",
+      "forven/research_missions/candidate.py": "9345c162cb3646a8ea83d136965cd6e7f357821879bc25820eae03aeed686f79",
+      "forven/research_missions/commands.py": "f7bbf1a8e1673919da207d3f0af83ba3e7f97df6660faa7fdd61cb61f31dddff",
+      "forven/research_missions/dispatch.py": "8ea3a06c5b4962200aa0b13bbf62dceb3af6d3df7831c09ee4f28ffdc0b69bf3",
+      "forven/research_missions/execution.py": "73a3c39f1d3a8527f72b4e02da9e16cd524f2ac0cb0547317bec2cb59fe89054",
+      "forven/research_missions/experiment_inputs.py": "f7b99daddd84bc661b7fcda48afb3da946bc9c4c7dd522f66e1014babc3067be",
+      "forven/research_missions/experiments.py": "37a9687d0edf6ea3761b7ccda0f8624927a61a8d503b2e7f225a483b1e3d741c",
+      "forven/research_missions/handoff.py": "b9755e76d718415a868790eac6fc87173f2a35a15de2bd3f3fd876638168fcb2",
+      "forven/research_missions/ledger.py": "3d42844bc3f135180bf496538892fffd494a8d155c73591fbb9e67cc15399dbc",
+      "forven/research_missions/lifecycle.py": "81294ab08e9cee1b2e17ddbd61e60587bd7b1dfa64101bfcb4673854bd48a703",
+      "forven/research_missions/lineage.py": "d1ae179e185014c382bed5d361300e373e57cf929f647e15cc4261f93006389d",
+      "forven/research_missions/models.py": "ff0d4ee5d7f6f1d6df9744fed64e82c6640da2e7e0f6fbb2ae881283423a1da3",
+      "forven/research_missions/policy.py": "8cee9fe183c8e95df2d5b385550f5af72e796f2e8c2e7d77670cb11b9f8edab5",
+      "forven/research_missions/queries.py": "e63f020419578e7a34be170e118b09f091eeecd42337bb8d7bf759ea8287ec99",
+      "forven/research_missions/receipts.py": "0b58447b43d52d15ad511d6df97037072a6a0e4dd3a60a8f5e11c2efd1d4487f",
+      "forven/research_missions/repository.py": "d623c0a2e668ac94fa9c019c73010c87f7f52bc91a79869b1c80a3907f3fbd3b",
+      "forven/research_missions/schema.py": "5eb403d186f19e01b0e3d8c10578eaa5bfedbc7334e653a68b6070303b2b6385",
+      "forven/research_missions/worker.py": "e7d4163be3a39a3c2803f1c5e1d85ef7705284d292adb833fb79a151a90154f7",
+      "forven/routers/research_missions.py": "38f66dbc4709670eee70ca2e91b39e03c97994bc4b0da0abb9404e64bd2b8194",
+      "forven/runtime_stack.py": "26884be4c61eb3aec3d0aa688f8b4189e8a58388b5a00d181afc95527cb194b8",
+      "forven/runtime_worker.py": "cdf93812370847847848e15b395085f769d592e47dfbf73f96ad1bd0d2981760",
+      "forven/strategies/candidate_checks.py": "ba4b11a85a5de9b262ef23ed63a94f7059aebf2471bb20244f67269c4d8c0e30",
+      "forven/strategy_creation.py": "9f4d1d06c8a70fc8078e3d00866ca3a4aa11db085e0470933fed649972c81788",
+      "forven/task_progress.py": "19d1bd71fe833699b078f88af9ba36e2ada2471b628e323ffc00448e08907591",
+      "frontend/e2e/research-missions.spec.ts": "5470b97337f364d08104442f3958a1b3710d37c64e1dd02515bcb5a37fbeb5c8",
+      "frontend/playwright.config.ts": "8a61621af67df67df590515fc219fd8bdff67cab6d4106f228c08fafcda0c595",
+      "frontend/src/lib/api/agentsHub.ts": "086fed0165f204afe93bbd4d1dfa99b7db6f54fc7d6b62d719f97aaf4c922457",
+      "frontend/src/lib/api/researchMissions.ts": "826b5fb8a5d3bb0550e6dce744f29956173efd66ad71eb5d0d9d3bed25295017",
+      "frontend/src/lib/components/Sidebar.svelte": "7bf2cc3c3a10669f625d51c5ca83766f3205c62251953a2cc8fc082daa32cb0e",
+      "frontend/src/lib/components/agents/AgentRoster.svelte": "062d21eb6ffaafa0188c39f213ed663ee54901ac985bd85aca54032b62b3f64f",
+      "frontend/src/lib/components/agents/NeedsYouPanel.svelte": "db6872d8cc769fe99d463f1ffdac718930742dec3494e205a9645ba3d5e3e65b",
+      "frontend/src/lib/components/agents/RunsView.svelte": "316247b767282f9e7cbba8b288398a0fd8f7550a99438ed09cd43fe4040e0fe4",
+      "frontend/src/lib/components/agents/missions/FrozenPlan.svelte": "d0c099860cfe04f90fd412b785a7a63dfd0fd29457ba34a8a1f6ec905fa23fea",
+      "frontend/src/lib/components/agents/missions/MissionForm.svelte": "11377eefb448b7979483c8bb2218223e0b34f05dd7727c9cd7438af21a1a9ffe",
+      "frontend/src/lib/components/agents/missions/MissionRecord.svelte": "fd11347477d18c83e37e6d9261b1775d3414baa5e9d5f994ce1d72ebbed4cc52",
+      "frontend/src/lib/components/agents/missions/MissionWorkspace.svelte": "bb1af2e953e23719c6d5bf0cacfe1f7f363a453f98671516c39faeb406d5b26a",
+      "frontend/src/lib/components/agents/missions/MissionsView.svelte": "9383d6b792bbf1284c4c23dcc61ce1f301a2be853599228ace45896298199f9c",
+      "frontend/src/lib/components/agents/missions/display.ts": "e0855b19d14a50c625dd7a59d6fabb140de63d269754d61f9235707fc81b08e2",
+      "frontend/src/lib/components/agents/missions/review.ts": "a44742898c844c95212f2ae55b6b87fd600bbcdc79121d3cec218929edf02b42",
+      "frontend/src/lib/utils/agentsHub/headline.ts": "b83c1c3e7f136ece4d197e065c260256810eedbd057a8ef9cca03fd2d767b79b",
+      "frontend/src/routes/agents/+page.svelte": "73abc08dc52cdeaea6681eb7b4b90fadce13b023e9c7f7245d60e924d36db365",
+      "frontend/src/tests/agentsHubModel.test.ts": "96c0f642f2dd57ab6e545d251938a64afdd248a9fd125f4137a6ab1832e41a9a",
+      "frontend/src/tests/agentsRoute.test.ts": "fdf74a92bfedffe7a985e8dd07e030807c197de9b367e8630d931decb2d12be2",
+      "frontend/src/tests/researchMissions.test.ts": "8cdd75df1d409e7cfdbb6126d998b1c6248203f1381fe81a4e4a1db93380f883",
+      "frontend/src/tests/researchMissionsApi.test.ts": "02f7fc046b9f1c0a0ce0d64d47f7f2c4855dcec7e357f7c66b2b621e7cdfd76c",
+      "frontend/src/tests/sidebarNav.test.ts": "5d3767b6e43876ed6e541266b43248648d44490ac4d526e676faeac5820dec94",
+      "tests/mission_browser_worker.py": "03c03b5f1ac9aff35228a1789b088f290a80edea6414815d23b8a2f67d6956aa",
+      "tests/mission_experiment_candidate.py": "decb0c8463236400430dc7275e9b399f74ed826cd65e7f6f2058a1171173464e",
+      "tests/mission_helpers.py": "89448dc03882a3c137b3d190a08ee8affb37bb43cf689f75266f38de9ce50fd6",
+      "tests/test_api_domains_tasks.py": "1aac7d177458bfecf6a2ac4c097791245edfe6f8bc627bb23cedd96d9adaa390",
+      "tests/test_research_mission_api.py": "52dfc47fbdb7bf12279b93fda33f0b46636faf698f905c3fe4fbdfdf2d2f5817",
+      "tests/test_research_mission_budgets.py": "db3777fdce307c5f1bc55b6997fb40774661a66898de631b89ca85ba1c0d2f6b",
+      "tests/test_research_mission_candidates.py": "842fd379a75b0a8867f7ecf1bc40516720535ec0d512d2c995d65669f55d2dbb",
+      "tests/test_research_mission_commands.py": "4dd2e8c19cc93c52cc24de405d3ac1a0cd879883d3a4b0924277872fd6b37c8c",
+      "tests/test_research_mission_dispatch.py": "bd101b809f970dc1a45e9b9ef8d103b84b74ae5b52d60a6acf47e2066e0a575e",
+      "tests/test_research_mission_dispatch_runtime.py": "521bbfbf1e7cb98eb4c0be46d711c0e1e4fd18f0d4fb310ad43dab252c145618",
+      "tests/test_research_mission_experiments.py": "46084efeb99b7a3a8f7b36200e8824a0b7c958d06ef950d61448d14df37ae65a",
+      "tests/test_research_mission_handoff.py": "0870f53c8f9af782b6c3a699a8d7c9cda426b753101b540efcb9a4a017241f0d",
+      "tests/test_research_mission_recovery.py": "0a32f36cc0297d0f06555b94c9c349c38f2f6a5ed0c1c90a6dcaae5f3b08940c",
+      "tests/test_research_mission_registered.py": "903ab916cc04c217bcafca017e28852f2f9de3c81ac18654e6439fbfc758d394",
+      "tests/test_research_mission_worker.py": "020388c23bf9ae9f1faad0e7680e324a9a7b6a75ad2780a3a5bd04430c619268"
+    }
+  },
+  "environment": {
+    "platform": "Linux x86_64",
+    "python": "3.12.3",
+    "pytest": "9.2.0",
+    "pytest_xdist": "3.9.0",
+    "pytest_asyncio": "1.5.0",
+    "ruff": "0.17.2",
+    "fastapi": "0.162.0",
+    "pydantic": "2.14.1",
+    "httpx2": "2.18.4",
+    "numpy": "2.5.5",
+    "pandas": "3.1.0",
+    "node": "24.24.0",
+    "npm": "9.2.0",
+    "svelte": "5.61.0",
+    "sveltekit": "2.70.4",
+    "vite": "7.3.8",
+    "vitest": "4.1.12",
+    "playwright": "1.66.0",
+    "browser": "Google Chrome 159.0.8154.112",
+    "powershell": "7.7.1"
+  },
+  "evidence": {
+    "real_comparison": {
+      "source": "synthetic",
+      "restored_profile_plan_sha256": "4aad4dfebcf32c8a6556f2c028a06aeb953f0b841920c2884973f48a36ab06b4",
+      "selection_end_exclusive": "2021-05-15T00:00:00+00:00",
+      "state": "completed",
+      "conclusion": "contradicted",
+      "stop": "The declared comparison finished.",
+      "filtered": {
+        "net_pct": -14.224,
+        "trades": 33
+      },
+      "control": {
+        "net_pct": -6.437,
+        "trades": 81
+      },
+      "normal_later_difference_pp": -7.787,
+      "normal_early_difference_pp": -5.602,
+      "double_cost_differences_pp": {
+        "early": 6.036,
+        "later": -2.039
+      },
+      "attempts": 1,
+      "receipts": 1,
+      "distinct_preview_receipts": 4,
+      "trials": 2,
+      "usage": {
+        "cost_microusd": 0,
+        "experiments": 1,
+        "pending_microusd": 0,
+        "pending_tokens": 0,
+        "tokens": 16
+      }
+    },
+    "recorded_fixtures": [
+      {
+        "filtered_closes": 42,
+        "filtered_pct": 0.8,
+        "control_closes": 45,
+        "control_pct": 1.1,
+        "difference_pp": -0.3,
+        "conclusion": "contradicted"
+      },
+      {
+        "filtered_closes": 12,
+        "filtered_pct": 0.8,
+        "control_closes": 45,
+        "control_pct": 1.1,
+        "difference_pp": -0.3,
+        "conclusion": "inconclusive"
+      }
+    ],
+    "separate_runtime": {
+      "manual": true,
+      "outbound_connections": false,
+      "unrelated_loops": "inert fixtures",
+      "observed_seconds_to_completion": 19.23,
+      "isolated_backtests": 4,
+      "attempts": 1,
+      "duplicate_starts_created": 0,
+      "model_calls": 1,
+      "provider": "local_fixture",
+      "model": "directed-rule-v1",
+      "remote_calls": 0,
+      "strategies_registered": 0,
+      "workflows_created": 0
+    },
+    "synthetic_protected_accounting": [
+      {
+        "case": "negative, reopen, disabled history",
+        "before": 2,
+        "after": 2
+      },
+      {
+        "case": "registration, decision, reopen, pending handoff",
+        "before": 1,
+        "after": 1,
+        "validation_steps_started": 0
+      }
+    ],
+    "restore": {
+      "pre_migration_snapshots": 1,
+      "migration": "2026_12_directed_research_missions",
+      "tables": 8,
+      "integrity": "ok",
+      "foreign_key_errors": 0,
+      "earlier_backup_reopened": true,
+      "fresh_upgrade_from_backup": true
+    },
+    "package": {
+      "wheel": "forven-1.0.0-py3-none-any.whl",
+      "sha256": "76f0bcd90118845c4d8dd65a62208da54c0670e22f4e9b71165f2d1e1e69d885",
+      "source_date_epoch": 1797968141,
+      "packaged_assets_sha256": "de8306df1226d777fc9095cb24d9d3981ad72c04a87b51602a1ac90b28db6328",
+      "static_files": 242,
+      "parity": {
+        "closed_trades": 10926,
+        "engine": 15,
+        "gaps": 72,
+        "rows": 196253,
+        "version": "1.0.0",
+        "windows": 492
+      },
+      "json_dependency_check": "pass",
+      "isolated_install_and_restart": [
+        {
+          "phase": "first",
+          "version": "1.0.0",
+          "files": 242,
+          "pages": 35,
+          "dynamic": 5,
+          "rejected": 3,
+          "health": "degraded",
+          "issues": [
+            "scheduler heartbeat missing",
+            "api task-worker heartbeat stale"
+          ],
+          "portfolio_report": "96f09b4a5be4acbb287077338c4972f5726b6034c73482f648a57121af1dd00f"
+        },
+        {
+          "phase": "restart",
+          "version": "1.0.0",
+          "files": 242,
+          "pages": 35,
+          "dynamic": 5,
+          "rejected": 3,
+          "health": "degraded",
+          "issues": [
+            "scheduler heartbeat missing",
+            "api task-worker heartbeat stale"
+          ],
+          "portfolio_report": "96f09b4a5be4acbb287077338c4972f5726b6034c73482f648a57121af1dd00f"
+        }
+      ],
+      "control_plane_only": true,
+      "offline_mission": "pass"
+    },
+    "independent_processes": {
+      "workers": 2,
+      "claims": 1,
+      "same_creation_and_start": true,
+      "stale_commands_rejected": 2,
+      "distinct_previews": 4
+    },
+    "read_only_reconciliation": {
+      "upgraded profile": {
+        "evidence_previews": 4,
+        "simulation_attempts": 1,
+        "declared_experiments": 1,
+        "commands": 2,
+        "events": 14,
+        "charged_calls": 1,
+        "accounted_tokens": 16,
+        "charge_microusd": 0,
+        "protected_results": 0,
+        "foreign_key_errors": 0,
+        "integrity": "ok"
+      },
+      "concurrent processes": {
+        "evidence_previews": 4,
+        "simulation_attempts": 1,
+        "declared_experiments": 1,
+        "commands": 2,
+        "events": 14,
+        "charged_calls": 1,
+        "accounted_tokens": 16,
+        "charge_microusd": 0,
+        "protected_results": 0,
+        "foreign_key_errors": 0,
+        "integrity": "ok"
+      },
+      "supervised process": {
+        "evidence_previews": 4,
+        "simulation_attempts": 1,
+        "declared_experiments": 1,
+        "commands": 2,
+        "events": 14,
+        "charged_calls": 1,
+        "accounted_tokens": 16,
+        "charge_microusd": 0,
+        "protected_results": 0,
+        "foreign_key_errors": 0,
+        "integrity": "ok"
+      },
+      "installed wheel": {
+        "evidence_previews": 4,
+        "simulation_attempts": 1,
+        "declared_experiments": 1,
+        "commands": 2,
+        "events": 14,
+        "charged_calls": 1,
+        "accounted_tokens": 16,
+        "charge_microusd": 0,
+        "protected_results": 0,
+        "foreign_key_errors": 0,
+        "integrity": "ok"
+      }
+    }
+  },
+  "verification": {
+    "architecture": {
+      "parsed_modules": 741,
+      "largest_component": 180,
+      "limit": 180,
+      "mission_modules_in_largest_component": 0
+    },
+    "backend": {
+      "manifest_sha256": "f1c0e0ef767bf318b4eb46e706fe9c475ece4623d3b3281c5a9b76932b3dc6cb",
+      "preflight": "pass",
+      "cli": "pass",
+      "ruff": "pass",
+      "settings_manifest_unchanged": true,
+      "parallel_passed": 16436,
+      "serial_passed": 22,
+      "total_passed": 16458,
+      "directed_tests_in_parallel_total": 173,
+      "parallel_seconds": 791.11,
+      "serial_seconds": 20.43,
+      "skipped": 4,
+      "skip_reasons": [
+        "3 excluded private strategy modules",
+        "1 Windows directory junction"
+      ],
+      "warnings": 5,
+      "warning_origin": "Discord audioop deprecation",
+      "command_parallel": "python -m pytest tests -o tmp_path_retention_policy=failed -v -rfEs --tb=short -n 5 --dist loadfile --ignore tests/test_strategy_worker_parity.py --ignore tests/test_strategy_portability.py",
+      "command_serial": "python -m pytest -q -rfEs --tb=short tests/test_strategy_worker_parity.py tests/test_strategy_portability.py"
+    },
+    "frontend": {
+      "full_browser_suite_manifest_sha256": "ef35a03e4dffb6ac395eb48c3664f044c94f2876e02893f2b764c17554846524",
+      "frontend_tree_sha256": "2931bddbf7da589a3f2938d23ac11918f5d03fe703d2bb8b16cd7617d90f8978",
+      "unchanged_frontend_in_final_candidate": true,
+      "later_delta": [
+        "docs/agent-research/phase-1-directed-missions.md",
+        "forven/research_missions/budgets.py",
+        "forven/research_missions/ledger.py",
+        "tests/test_research_mission_budgets.py"
+      ],
+      "svelte_errors": 0,
+      "svelte_warnings": 0,
+      "vitest_passed": 1697,
+      "vitest_files": 154,
+      "development_passed": 91,
+      "packaged_passed": 92,
+      "directed_per_build": 3,
+      "playwright_workers": 2,
+      "retries": 0,
+      "focused_final_development": 3,
+      "focused_final_packaged": 3
+    }
+  },
+  "exclusions": [
+    "Private strategy modules, real profiles, provider requests, venue traffic and protected observations",
+    "Windows-specific verification, release qualification, sustained soak and human acceptance",
+    "No paid mission route, generic model loop or autonomous scheduling"
+  ]
+}

@@ -43,7 +43,12 @@
 			<tbody class="font-plex-mono tabular-nums">
 				{#each shown as row (row.key)}
 					<tr class={`hover:bg-sc-hover ${row.fill.strategy_id === selectedSid ? 'bg-[#0f1319]' : ''}`}>
-						<td class={`${td} text-left`}>{fmtDateTime(row.time)}</td>
+						<td class={`${td} text-left`}>
+							{fmtDateTime(row.time)}
+							{#if row.kind === 'close' && row.netPnl === null}
+								<span class="block font-sans text-[11px] text-amber-300 xl:hidden">Net unavailable</span>
+							{/if}
+						</td>
 						<td class={`${td} text-left font-sans`}>{nameOf(row.fill.strategy_id)}</td>
 						<td class={`${td} text-left font-sans`}>{row.fill.asset ?? '—'}</td>
 						{#if row.kind === 'failed'}
@@ -58,7 +63,13 @@
 							<td class={`${td} text-right`}>{fmtQty(row.fill.size)}</td>
 							<td class={`${td} text-right`}>{fmtUsd(row.value)}</td>
 							<td class={`${td} text-right ${row.slippageBps === null ? '' : row.slippageBps > 0 ? 'text-[#f2956f]' : row.slippageBps < 0 ? 'text-[#5ccac4]' : ''}`}>{fmtBps(row.slippageBps)}</td>
-							<td class={`${td} text-right ${row.kind === 'close' ? toneClass(row.netPnl) : ''}`}>{row.kind === 'close' ? fmtUsd(row.netPnl, { signed: true }) : ''}</td>
+							<td class={`${td} text-right ${row.kind === 'close' ? toneClass(row.netPnl) : ''}`}>
+								{#if row.kind === 'close' && row.netPnl === null}
+									<span class="font-sans text-amber-300">Net unavailable</span>
+								{:else if row.kind === 'close'}
+									{fmtUsd(row.netPnl, { signed: true })}
+								{/if}
+							</td>
 							<td class={`${td} text-right text-sc-ink3`}>{row.kind === 'close' && row.fill.costs_usd !== null ? fmtUsd(row.fill.costs_usd, { digits: 3 }) : ''}</td>
 							<td class={`${td} text-left font-sans ${row.why.tone === 'stop' ? 'text-[#f2956f]' : 'text-sc-ink2'}`} title={row.why.inferred ?? row.fill.close_reason ?? ''}>{row.why.text}{#if row.why.inferred}<sup class="text-sc-ink3"> *</sup>{/if}</td>
 						{/if}

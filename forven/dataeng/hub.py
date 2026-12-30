@@ -44,22 +44,23 @@ class DataHub:
         ``columns`` projection is applied after the reconstruction, and a
         reconstruction failure raises ``AsOfReconstructionError``."""
         ref = to_ref(symbol, source=source, market=market, timeframe=timeframe)
+        selected = _resolve_columns(columns)
+        if as_of is not None:
+            # Both readers use the same locked snapshot of cold, tail and
+            # revisions. Project only after first-seen and correction checks.
+            from forven.dataeng.revisions import read_pinned_candles
+
+            frame = read_pinned_candles(ref.to_fs(), timeframe, as_of, start=start, end=end)
+            if frame is None:
+                return None
+            return frame[[column for column in selected if column in frame.columns]].reset_index(drop=True)
+
         paths = self._series_paths(ref.to_fs(), timeframe)
         if not paths:
             return None
 
-        selected = _resolve_columns(columns)
-        read = selected if as_of is None else list(dict.fromkeys([*_OHLCV_COLUMNS, *selected]))
-        frame = _read_candles_path(paths, start=start, end=end, columns=read)
-        normalized = _normalize_projected_frame(frame, read)
-        if as_of is None:
-            return normalized
-        from forven.dataeng.revisions import reconstruct_as_of
-
-        normalized = reconstruct_as_of(normalized, symbol, timeframe, as_of)
-        if read != selected:
-            normalized = normalized[[column for column in selected if column in normalized.columns]].reset_index(drop=True)
-        return normalized
+        frame = _read_candles_path(paths, start=start, end=end, columns=selected)
+        return _normalize_projected_frame(frame, selected)
 
     def enrich(
         self,
@@ -240,10 +241,12 @@ def get_data_hub() -> DataHub:
 def _resolve_columns(columns: Iterable[str] | None) -> list[str]:
     if columns is None:
         return list(_OHLCV_COLUMNS)
+    from forven.dataeng.revisions import FIRST_SEEN
+
     resolved: list[str] = ["timestamp"]
     for column in columns:
         normalized = str(column or "").strip()
-        if normalized and normalized != "timestamp" and normalized not in resolved:
+        if normalized and normalized not in {"timestamp", FIRST_SEEN} and normalized not in resolved:
             resolved.append(normalized)
     return resolved
 
@@ -337,6 +340,7 @@ def _available_enrichment_specs(
     *,
     include_macro: bool = False,
     exclude_streams: set[str] | None = None,
+    paths_only: bool = False,
 ) -> list[_EnrichmentSpec]:
     from forven import data_manager
     from forven.data import symbol_to_fs
@@ -467,6 +471,10 @@ def _available_enrichment_specs(
             )
         )
         candidates.extend(_macro_specs(data_manager.MACRO_DIR))
+    if paths_only:
+        # Include missing files too. An arrival during a registration write
+        # wait can change the scored columns. Never open Parquet in that writer.
+        return candidates
     return [spec for spec in candidates if _parquet_has_columns(spec.path, ["timestamp", *spec.source_columns])]
 
 

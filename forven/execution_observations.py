@@ -7,7 +7,17 @@ import importlib
 # refusal: nothing was due, or the signal was only evaluated. This module has no
 # static first-party imports, so the fleet and paper views can share the set
 # without an import edge between them.
-NOT_BLOCKS = ("", "evaluation_only", "no_actionable_position_or_order", "no_signal")
+SAME_BAR_WAIT = "midbar_skipped_same_bar"
+NOT_BLOCKS = ("", "evaluation_only", "no_actionable_position_or_order", "no_signal", SAME_BAR_WAIT)
+
+
+def normalize_scan_diagnostic(diagnostic: dict) -> dict:
+    """Read older, persisted same-candle skips as timing information."""
+    if diagnostic.get("blocked_reason") != SAME_BAR_WAIT:
+        return diagnostic
+    if diagnostic.get("execution_decision") not in ("skipped", None):
+        return diagnostic
+    return {**diagnostic, "blocked_reason": None, "skip_reason": SAME_BAR_WAIT}
 
 
 def _blocks_only_opens(reason: str | None, strategy: dict) -> bool:

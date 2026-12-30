@@ -1072,10 +1072,11 @@ def test_old_activity_endpoint_keeps_its_shape(client, log_feed):
 # ---------------------------------------------------------------- startup
 
 
-def test_startup_maintenance_recovers_prunes_and_purges(env):
+def test_startup_maintenance_recovers_prunes_and_purges(env: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from forven.api_domains.data_ops import run_startup_maintenance
     from forven.db import get_db
 
+    monkeypatch.setattr(jobs, "_now_iso", lambda: "2027-01-01T12:00:00Z")
     with get_db() as conn:
         for job_id, status, created in (("dj-q", "queued", "2026-09-28T00:00:00Z"), ("dj-r", "running", "2026-09-28T00:00:00Z"),
                                          ("dj-ancient", "succeeded", "2020-01-01T00:00:00Z")):

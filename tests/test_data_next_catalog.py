@@ -897,7 +897,7 @@ def test_data_venue_backtest_load(lake, monkeypatch):
     assert windowed.index[0] == pd.Timestamp("2026-01-09", tz="UTC") and windowed.index[-1] == pd.Timestamp("2026-01-12", tz="UTC")
     pinned = bt.load_backtest_candles("BTC", bars=1000, timeframe="1h", enrich_market_data=False, data_venue="okx:spot",
                                       as_of="2026-01-05T00:00:00Z")
-    assert pinned.index[-1] == pd.Timestamp("2026-01-05", tz="UTC")  # venues keep no revision log: truncation only
+    assert pinned.index[-1] == pd.Timestamp("2026-01-04 23:00", tz="UTC")  # last completed hourly bar
     with pytest.raises(bt.DataVenueError):
         bt.load_backtest_candles("BTC", bars=100, timeframe="1h", enrich_market_data=False, data_venue="kraken:spot")
     with pytest.raises(bt.DataVenueError):

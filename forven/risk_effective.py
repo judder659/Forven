@@ -97,7 +97,7 @@ def effective_risk_settings(saved: Mapping[str, Any]) -> dict[str, Any]:
                 "reason": (
                     f"Limited to {enforced_pct:g}% by the mainnet risk profile"
                     if on_mainnet
-                    else f"Clamped to {enforced_pct:g}% (outside the enforced range)"
+                    else f"The testnet risk profile applies {enforced_pct:g}%"
                 ),
             }
     return result

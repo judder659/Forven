@@ -1,4 +1,4 @@
-"""Read-only venue evidence for the probation ladder.
+"""Read-only venue evidence for shared capital and the probation ladder.
 
 The order path only records provenance. A protected operator action can match
 already closed trades to the account's fills and funding. It never changes the
@@ -11,8 +11,10 @@ import json
 import logging
 import math
 import sqlite3
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
+from itertools import accumulate
 from typing import Any
 
 from forven.execution_results import UNRESOLVED_COST_FLAGS
@@ -24,6 +26,7 @@ log = logging.getLogger(__name__)
 _KEY = "forven:probation:netted_costs:"
 _CURSOR = "forven:probation:cost_sweep_cursor"
 _BUFFER = timedelta(seconds=120)
+_COST_EVENTS = ("probation_cost_held", "live_cost_held")
 
 
 def _number(value: object) -> float | None:
@@ -91,13 +94,60 @@ def _account() -> tuple[bool, str | None]:
         return True, None
 
 
+def _unsent_entry(conn: sqlite3.Connection, row: dict) -> bool:
+    """Exclude only documented local refusals before dispatch, never an uncertain fill."""
+    if row.get("status") != "FAILED" or row.get("execution_type") != "live":
+        return False
+    sd = _meta(row)
+    tid = row["id"]
+    reason = row.get("failure_reason")
+    if (not tid or not row.get("closed_at") or sd.get("open_execution_failed") is not True
+            or not reason or reason != sd.get("open_execution_failure_reason")):
+        return False
+    # Older scanner refusals retain the provisional order_pending state and
+    # requested units. Neither a FAILED label nor an absent order ID suffices.
+    state = sd.get("entry_finalization_state")
+    if state == "order_pending":
+        if reason not in (
+            f"refusing to open {tid}: protection_unknown. Reconcile live positions first.",
+            f"refusing to open {tid}: signal_outside_entry_window",
+        ):
+            return False
+    elif state == "refused":
+        from forven.portfolio.binding import REGISTRATION_FAILURE
+
+        if reason != REGISTRATION_FAILURE:
+            return False
+    else:
+        return False
+    if (row.get("pnl") not in (None, 0)  # Provisional entries default to zero.
+            or any(row.get(k) is not None for k in ("fill_entry_price", "fill_exit_price", "exit_price", "pnl_usd"))
+            or _shared(sd) or any(sd.get(k) for k in UNRESOLVED_COST_FLAGS)
+            or any(k in sd for k in (
+                "filled_size", "sizing_filled_units", "fill_price", "entry_exchange_order_id",
+                "entry_exchange_order_ids", "exit_exchange_order_id", "exit_exchange_order_ids",
+                "exchange_order_id", "order_id", "order_ids", "portfolio_execution", "portfolio_exit_execution",
+                "exchange_stop_order_id", "exchange_take_profit_order_id", "recovery_open_order_ids",
+                "pending_maker_close",
+            ))):
+        return False
+    return conn.execute(
+        """SELECT 1 FROM portfolio_strict_preflights WHERE trade_id=:id
+           UNION ALL SELECT 1 FROM portfolio_strict_intents WHERE trade_id=:id
+           UNION ALL SELECT 1 FROM portfolio_strict_submissions WHERE trade_id=:id
+           UNION ALL SELECT 1 FROM portfolio_strict_acknowledgements WHERE trade_id=:id
+           LIMIT 1""", {"id": tid},
+    ).fetchone() is None
+
+
 def _book(conn: sqlite3.Connection, coin: str) -> list[dict]:
     cursor = conn.execute(
         """SELECT * FROM trades WHERE UPPER(asset)=? AND LOWER(COALESCE(execution_type, 'live')) LIKE 'live%'
            ORDER BY id""", (coin.upper(),),
     )
     cursor.row_factory = sqlite3.Row
-    return [dict(r) for r in cursor]
+    # Receipt hashing, funding windows and reconciliation must see the same book.
+    return [row for row in map(dict, cursor) if not _unsent_entry(conn, row)]
 
 
 def _overlap(trade: dict, book: list[dict], account: str) -> list[dict]:
@@ -148,6 +198,52 @@ def _valid_receipt(receipt: object, snapshot: str) -> bool:
             and receipt.get("checksum") == _digest([snapshot, costs]))
 
 
+class _CostBook:
+    """Index closed intervals once per asset. Keep the receipt's original row order."""
+
+    def __init__(self, rows: list[dict]) -> None:
+        self.by_id = {row["id"]: row for row in rows}
+        self.open_or_unknown: list[int] = []
+        self.rows = rows
+        dated: list[tuple[datetime, int, datetime]] = []
+        for index, row in enumerate(rows):
+            start = evidence_timestamp(row["opened_at"])
+            end = evidence_timestamp(row["closed_at"])
+            if start and end:
+                dated.append((start, index, end))
+            else:
+                # Missing dates must never exclude a possibly overlapping peer.
+                self.open_or_unknown.append(index)
+        dated.sort()
+        self.starts = [start for start, _, _ in dated]
+        self.indices = [index for _, index, _ in dated]
+        self.latest_end = list(accumulate((end for _, _, end in dated), max))
+
+    def candidates(self, trade: dict) -> list[dict]:
+        """Discard only prefixes and suffixes that cannot overlap, even with the lag buffer."""
+        opened = evidence_timestamp(trade["opened_at"])
+        closed = evidence_timestamp(trade["closed_at"])
+        if not opened or not closed or opened >= closed:
+            return []
+        try:
+            first = bisect_left(self.latest_end, opened - _BUFFER)
+            stop = bisect_right(self.starts, closed + _BUFFER)
+        except OverflowError:
+            return self.rows
+        return [self.rows[i] for i in sorted(self.indices[first:stop] + self.open_or_unknown)]
+
+
+def _reviewable(sd: dict, account: str) -> bool:
+    retry_ids = sd.get("exit_exchange_order_ids")
+    has_retries = (sd.get("netting_close_mode") == "kill_switch_flatten"
+                   and isinstance(retry_ids, list) and len(retry_ids) >= 2)
+    return bool(
+        sd.get("netting") is True and sd.get("netting_account") == account
+        and sd.get("netting_close_account") == account and not any(sd.get(flag) for flag in UNRESOLVED_COST_FLAGS)
+        and sd.get("entry_exchange_order_id") and (sd.get("exit_exchange_order_id") or has_retries)
+    )
+
+
 def attach(conn: sqlite3.Connection, sid: str, trades: list[dict], *, receipts_only: bool = False) -> None:
     """Annotate the in-memory decision sample. Include dependencies in the writer's hash."""
     shared = [(t, sd) for t in trades if (sd := _meta(t)).get("netting_account")]
@@ -163,32 +259,76 @@ def attach(conn: sqlite3.Connection, sid: str, trades: list[dict], *, receipts_o
     _, account = _account()
     if not account:
         return
-    books: dict[str, list[dict]] = {}
+    books: dict[str, _CostBook] = {}
     for trade, sd in shared:
-        retry_ids = sd.get("exit_exchange_order_ids")
-        has_retries = (sd.get("netting_close_mode") == "kill_switch_flatten"
-                       and isinstance(retry_ids, list) and len(retry_ids) >= 2)
-        if (sd.get("netting") is not True or sd.get("netting_account") != account
-                or sd.get("netting_close_account") != account or any(sd.get(flag) for flag in UNRESOLVED_COST_FLAGS)
-                or not sd.get("entry_exchange_order_id") or not (sd.get("exit_exchange_order_id") or has_retries)):
+        if not _reviewable(sd, account):
             continue
         asset = trade["asset"]
         if not asset:
             continue
         if asset not in books:
-            books[asset] = _book(conn, asset)
-        rows = _overlap(trade, books[asset], account)
-        if not any(row["id"] == trade["id"] for row in rows):
+            books[asset] = _CostBook(_book(conn, asset))
+        source = _cost_source(trade, books[asset], account)
+        if not source:
             continue
-        # Retain the entire closed row being reviewed, including its original
-        # fees. A peer's contribution is its account and execution history.
-        source = _digest([account, [
-            row if row["id"] == trade["id"] else exposure_evidence(row) for row in rows
-        ]])
         trade["cost_source"] = source
         receipt = saved.get(str(trade["id"]))
         if _valid_receipt(receipt, source):
             trade["verified_costs"] = receipt["costs"]
+
+
+def _cost_source(trade: dict, book: _CostBook, account: str) -> str | None:
+    """Bind the full original trade and the exposure of every overlapping peer."""
+    rows = _overlap(trade, book.candidates(trade), account)
+    if not any(row["id"] == trade["id"] for row in rows):
+        return None
+    return _digest([account, [
+        row if row["id"] == trade["id"] else exposure_evidence(row) for row in rows
+    ]])
+
+
+def report_receipt_reader(conn: sqlite3.Connection) -> Callable[[str, str, str], str | None]:
+    """Check receipts lazily inside one report's read snapshot, without a venue request."""
+    from forven.receipt_archive import report_receipts
+
+    saved: dict[str, dict] = {}
+    archived: dict[str, dict] | None = None
+    books: dict[str, _CostBook] = {}
+    wallet: tuple[bool, str | None] | None = None
+
+    def read(trade_id: str, sid: str, asset: str) -> str | None:
+        nonlocal wallet, archived
+        if not sid or not trade_id or not asset:
+            return None
+        if sid not in saved:
+            saved[sid] = _stored(conn, sid)
+        receipt = saved[sid].get(str(trade_id))
+        if archived is None:
+            archived = report_receipts(conn)
+        if not isinstance(receipt, dict) and trade_id not in archived:
+            return None
+        if wallet is None:
+            wallet = _account()
+        _, account = wallet
+        if not account:
+            return None
+        if asset not in books:
+            books[asset] = _CostBook(_book(conn, asset))
+        trade = books[asset].by_id.get(trade_id)
+        if not trade or not _reviewable(_meta(trade), account):
+            return None
+        source = _cost_source(trade, books[asset], account)
+        if not source:
+            return None
+        # The archive supplements reports only. Never pass these receipts to
+        # attach(), the probation ladder or its approval writer.
+        if not _valid_receipt(receipt, source):
+            receipt = archived.get(trade_id)
+            if not _valid_receipt(receipt, source):
+                return None
+        return json.dumps({key: float(receipt["costs"][key]) for key in ("net_usd", "funding_usd", "fees_usd")})
+
+    return read
 
 
 def _history(fetch: Callable[[int, int], Any], start: int, end: int, limit: int) -> list[dict]:
@@ -211,7 +351,8 @@ def _history(fetch: Callable[[int, int], Any], start: int, end: int, limit: int)
     raise ValueError("Incomplete history.")
 
 
-def _read_account(network: bool, account: str, first: datetime, last: datetime) -> tuple[list[dict], list[dict]]:
+def account_reader(network: bool, account: str) -> tuple[Any, str]:
+    """Bind read-only history and position requests to the same configured master wallet."""
     from forven.exchange import hyperliquid as hl
 
     # Derive the network and master wallet locally. The request body cannot
@@ -221,6 +362,13 @@ def _read_account(network: bool, account: str, first: datetime, last: datetime) 
     if (str(info.base_url).rstrip("/") != url.rstrip("/")
             or hashlib.sha256(f"{network}:{wallet.strip().lower()}".encode()).hexdigest() != account):
         raise ValueError("Account changed.")
+    return info, wallet
+
+
+def _read_account(network: bool, account: str, first: datetime, last: datetime) -> tuple[list[dict], list[dict]]:
+    from forven.exchange import hyperliquid as hl
+
+    info, wallet = account_reader(network, account)
     start = int(first.timestamp() * 1000) - 120_000
     stop = int(last.timestamp() * 1000) + 120_000
 
@@ -255,13 +403,14 @@ def _market_funding(network: bool, trade: dict) -> list[dict]:
 
 def _review_inputs(conn: sqlite3.Connection, sid: str, version: str) -> tuple[list[dict], str]:
     from forven import probation
+    from forven.shared_pool import pool_active
 
     rec = conn.execute(
         """SELECT p.state, p.entered_at FROM strategy_probation p JOIN strategies s ON s.id=p.strategy_id
            WHERE p.strategy_id=? AND s.stage IN ('live_graduated','live','deployed')""", (sid,),
     ).fetchone()
-    if not rec or rec["state"] not in ("active", "paused"):
-        raise probation.ProbationError("Only an active or paused probation strategy can review costs.")
+    if not rec or not (rec["state"] in ("active", "paused") or (rec["state"] == "graduated" and pool_active())):
+        raise probation.ProbationError("Cost review requires a current live admission.")
     trades, _, contract, periods, current = probation._live_inputs(sid, rec["entered_at"], conn=conn)
     if not version or current != version or not contract.get("result_id") or periods is None:
         raise probation.ProbationError("The review changed or its approval is missing. Refresh the strategy.")
@@ -306,19 +455,26 @@ def _reconcile_trades(
     return verified, held
 
 
-def _notify_held(sid: str, held: list[tuple[str, str]], notify: Callable[..., Any] | None) -> None:
+def _notify_held(
+    sid: str, held: list[tuple[str, str]], notify: Callable[..., Any] | None, *, pool: bool,
+) -> bool:
     if notify is None:
-        return
+        return False
     reasons = sorted({reason for _, reason in held})
     trade_ids = [trade_id for trade_id, _ in held]
-    dedupe_key = f"probation_cost_held:{sid}:{_digest([sorted(trade_ids), reasons])[:16]}"
+    event = "live_cost_held" if pool else "probation_cost_held"
+    dedupe_key = f"{event}:{sid}:{_digest([sorted(trade_ids), reasons])[:16]}"
+    summary = f"{len(held)} trade(s) held ({', '.join(reasons)}); review in Probation."
+    if pool:
+        ids = ", ".join(trade_ids[:3]) + ("…" if len(trade_ids) > 3 else "")
+        summary = f"{ids} ({', '.join(reasons)}). Open {sid} and select Check netted costs."
     try:
-        notify(
-            "probation_cost_held",
+        result = notify(
+            event,
             severity="warn",
-            source="probation_costs",
-            title=f"Probation netted-cost verification held for {sid}",
-            summary=f"{len(held)} trade(s) held ({', '.join(reasons)}); review in Probation.",
+            source="live_costs" if pool else "probation_costs",
+            title=f"{sid} · Live costs need review" if pool else f"Probation netted-cost verification held for {sid}",
+            summary=summary,
             metadata={
                 "strategy_id": sid,
                 "held_count": len(held),
@@ -328,17 +484,42 @@ def _notify_held(sid: str, held: list[tuple[str, str]], notify: Callable[..., An
             },
             dedupe_key=dedupe_key,
         )
+        return isinstance(result, dict) and result.get("status") in {"new", "stored", "delivered"}
     except Exception as exc:  # noqa: BLE001 — best-effort alert never fails the sweep
-        log.warning("Probation cost-held notification failed for %s: %s", sid, exc)
+        log.warning("Cost-held notification failed for %s: %s", sid, exc)
+        return False
 
 
-def _clear_held_notifications(sid: str) -> None:
+def _clear_held_notifications(
+    resolved: dict[str, set[str]], replaced: dict[str, set[str]] | None = None,
+) -> None:
+    """Retire only alerts fully covered by verified trades or a delivered pool replacement."""
+    if not any(resolved.values()) and not replaced:
+        return
     try:
+        from forven import db
         from forven.notifications import acknowledge_open_by_dedupe_key
 
-        acknowledge_open_by_dedupe_key(like=f"probation_cost_held:{sid}:%", event_type="probation_cost_held")
+        keys: dict[str, list[str]] = {}
+        with db.kv_read_scope() as conn:
+            for event, key, metadata in conn.execute(
+                """SELECT event_type, dedupe_key, metadata FROM notifications
+                   WHERE event_type IN (?, ?) AND status NOT IN ('suppressed','acknowledged')""",
+                _COST_EVENTS,
+            ):
+                details = result_object(metadata) or {}
+                sid, ids = details.get("strategy_id"), details.get("trade_ids")
+                if not isinstance(sid, str) or not key or not key.startswith(f"{event}:{sid}:"):
+                    continue
+                covered = resolved.get(sid, set())
+                if event == "probation_cost_held" and replaced:
+                    covered = covered | replaced.get(sid, set())
+                if isinstance(ids, list) and ids and all(str(i) in covered for i in ids):
+                    keys.setdefault(event, []).append(key)
+        for event, matches in keys.items():
+            acknowledge_open_by_dedupe_key(keys=matches, event_type=event)
     except Exception as exc:  # noqa: BLE001 — best-effort cleanup never fails the sweep
-        log.warning("Probation cost-held notification cleanup failed for %s: %s", sid, exc)
+        log.warning("Cost-held notification cleanup failed: %s", exc)
 
 
 def review(sid: str, version: str) -> dict:
@@ -366,23 +547,23 @@ def review(sid: str, version: str) -> dict:
         with db.kv_write_scope() as conn:
             _, current_entry = _review_inputs(conn, sid, version)
             if current_entry != entry or _account() != (network, account):
-                raise probation.ProbationError("The probation period or netting account changed. Refresh the review.")
+                raise probation.ProbationError("The live admission or netting account changed. Refresh the review.")
             db.kv_set(_KEY + sid, {**_stored(conn, sid), **verified})
-        if not held_pairs:
-            _clear_held_notifications(sid)
+        _clear_held_notifications({sid: set(verified)})
     return {**probation.status(sid), "cost_review": {"verified": len(verified), "held": held}}
 
 
 def review_all_pending(
     *, max_strategies: int = 50, notify: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """Read-only sweep verifying pending netted live closes across probation strategies.
+    """Read-only sweep verifying pending netted live closes across current live admissions.
 
     Fetches venue fills and funding once across the combined pending window outside
     any database lock, rechecks each strategy's evidence version and netting account
     before writing verified receipts to KV, and never modifies the trades table.
     """
     from forven import db, probation
+    from forven.shared_pool import pool_active
 
     summary: dict[str, Any] = {
         "checked_strategies": 0,
@@ -398,7 +579,7 @@ def review_all_pending(
         return summary
 
     candidates: list[tuple[str, str, str, list[dict]]] = []
-    historical_keys: list[str] = []
+    resolved_ids: dict[str, set[str]] = {}
     books: dict[str, list[dict]] = {}
     first: datetime | None = None
     last: datetime | None = None
@@ -406,14 +587,15 @@ def review_all_pending(
 
     with db.kv_read_scope() as conn:
         conn.execute("BEGIN")
+        pool = pool_active()
         cursor = db.kv_get(_CURSOR, "")
         rows = conn.execute(
             """SELECT p.strategy_id, p.entered_at
                FROM strategy_probation p
                JOIN strategies s ON s.id = p.strategy_id
-               WHERE p.state IN ('active', 'paused')
+               WHERE (p.state IN ('active', 'paused') OR (? AND p.state='graduated'))
                  AND s.stage IN ('live_graduated', 'live', 'deployed')
-               ORDER BY p.strategy_id <= ?, p.strategy_id""", (str(cursor),),
+               ORDER BY p.strategy_id <= ?, p.strategy_id""", (pool, str(cursor)),
         ).fetchall()
         for rec in rows:
             if len(candidates) >= max_strategies:
@@ -423,7 +605,7 @@ def review_all_pending(
             try:
                 trades, _, contract, periods, version = probation._live_inputs(sid, entry, conn=conn)
             except Exception as exc:  # noqa: BLE001
-                log.warning("Probation cost verify could not load inputs for %s: %s", sid, type(exc).__name__)
+                log.warning("Live cost verification could not load inputs for %s: %s", sid, type(exc).__name__)
                 summary["errors"] += 1
                 continue
             if not version or not contract.get("result_id") or periods is None:
@@ -434,19 +616,12 @@ def review_all_pending(
                 and "verified_costs" not in t
                 and _meta(t).get("netting_account") == account
             ]
+            # One alert can cover multiple trades that settle on different sweeps.
+            if notify is not None:
+                resolved_ids[sid] = {
+                    str(t["id"]) for t in trades if t.get("historical_cost_only") or "verified_costs" in t
+                }
             if not pending:
-                historical = {str(t["id"]) for t in trades if t.get("historical_cost_only")}
-                if historical and notify is not None:
-                    for key, metadata in conn.execute(
-                        """SELECT dedupe_key, metadata FROM notifications WHERE event_type='probation_cost_held'
-                           AND status NOT IN ('suppressed','acknowledged') AND dedupe_key LIKE ?""",
-                        (f"probation_cost_held:{sid}:%",),
-                    ):
-                        details = result_object(metadata) or {}
-                        ids = details.get("trade_ids")
-                        if (details.get("strategy_id") == sid and isinstance(ids, list) and ids
-                                and all(str(i) in historical for i in ids)):
-                            historical_keys.append(key)
                 continue
             if any(
                 t.get("cost_source") and "verified_costs" not in t and _meta(t).get("netting_account") != account
@@ -464,7 +639,7 @@ def review_all_pending(
                     break
                 closed_times.append(closed)
             if not valid_times:
-                log.warning("Probation cost verify skipped %s due to invalid or future trade timestamps", sid)
+                log.warning("Live cost verification skipped %s due to invalid or future trade timestamps", sid)
                 summary["errors"] += 1
                 continue
             for trade in pending:
@@ -477,13 +652,8 @@ def review_all_pending(
             last = strat_last if last is None or strat_last > last else last
             candidates.append((sid, version, entry, pending))
 
-    if historical_keys:
-        try:
-            from forven.notifications import acknowledge_open_by_dedupe_key
-
-            acknowledge_open_by_dedupe_key(keys=historical_keys, event_type="probation_cost_held")
-        except Exception:
-            log.warning("Could not clear historical cost alerts", exc_info=True)
+    _clear_held_notifications(resolved_ids)
+    replacements: dict[str, set[str]] = {}
 
     if not candidates or first is None or last is None:
         return summary
@@ -495,7 +665,7 @@ def review_all_pending(
     try:
         fills, funding = _read_account(network, account, first, last)
     except Exception as exc:  # noqa: BLE001
-        log.warning("Probation cost verify could not read account history: %s", type(exc).__name__)
+        log.warning("Live cost verification could not read account history: %s", type(exc).__name__)
         summary["errors"] += 1
         return summary
 
@@ -504,31 +674,35 @@ def review_all_pending(
         try:
             verified, held = _reconcile_trades(pending, books, account, fills, funding, network)
         except Exception as exc:  # noqa: BLE001
-            log.warning("Probation cost verify failed reconciling %s: %s", sid, type(exc).__name__)
+            log.warning("Live cost verification failed reconciling %s: %s", sid, type(exc).__name__)
             summary["errors"] += 1
             continue
 
-        if verified:
+        if verified or held:
             try:
                 with db.kv_write_scope() as conn:
                     _, current_entry = _review_inputs(conn, sid, version)
-                    if current_entry != entry or _account() != (network, account):
+                    if current_entry != entry or _account() != (network, account) or pool_active() != pool:
                         summary["skipped_stale"] += 1
                         continue
-                    db.kv_set(_KEY + sid, {**_stored(conn, sid), **verified})
+                    if verified:
+                        db.kv_set(_KEY + sid, {**_stored(conn, sid), **verified})
             except probation.ProbationError:
                 summary["skipped_stale"] += 1
                 continue
             except Exception as exc:  # noqa: BLE001
-                log.warning("Probation cost verify could not persist %s: %s", sid, type(exc).__name__)
+                log.warning("Live cost verification could not persist %s: %s", sid, type(exc).__name__)
                 summary["errors"] += 1
                 continue
             summary["verified_trades"] += len(verified)
 
         if held:
             summary["held_trades"] += len(held)
-            _notify_held(sid, held, notify)
-        elif verified and notify is not None:
-            _clear_held_notifications(sid)
+            if _notify_held(sid, held, notify, pool=pool) and pool:
+                replacements[sid] = {tid for tid, _ in held}
+        if notify is not None:
+            resolved_ids[sid].update(verified)
 
+    if summary["verified_trades"] or replacements:
+        _clear_held_notifications(resolved_ids, replacements)
     return summary

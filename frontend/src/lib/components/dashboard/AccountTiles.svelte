@@ -1,17 +1,20 @@
 <script lang="ts">
+	import { liveBudget } from '$lib/utils/tradingDesk/portfolio';
 	/**
 	 * The live account at a glance: real equity, today's move against the daily
 	 * loss limit, drawdown against the max-drawdown limit, open risk to stops, and
 	 * realized P&L net of fees and funding.
 	 */
 	import type { ForvenDashboardResponse, ForvenRiskStatus } from '$lib/api';
-	import type { LiveFleet } from '$lib/api/dashboard';
+	import type { LiveFleet, WalletWindow } from '$lib/api/dashboard';
 	import { exchangeEquity, WALLET_MAX_AGE_MS } from '$lib/utils/tradingDesk/gates';
-	import { finite, formatAge, formatPct, formatUsd, meterTone, pnlTone } from '$lib/utils/liveDashboard';
+	import { finite, formatAge, formatPct, formatUsd, meterTone, pnlTone, realizedSummary, type PnlRange } from '$lib/utils/liveDashboard';
 
 	export let dashboard: ForvenDashboardResponse | null = null;
 	export let risk: ForvenRiskStatus | null = null;
 	export let fleet: LiveFleet | null = null;
+	export let pnlRange: PnlRange = '30d';
+	export let wallet: WalletWindow | null = null;
 
 	$: account = dashboard?.account ?? {};
 	export let now = Date.now();
@@ -24,9 +27,9 @@
 		.map(([label, book]) => ({ label, equity: finite(book.equity_usd) }))
 		.filter((book) => book.equity !== null);
 
-	$: dayStart = finite(dashboard?.daily_risk?.start_equity);
-	$: dayNow = finite(dashboard?.daily_risk?.current_equity);
-	$: dayPnl = realBalance && dayStart !== null && dayNow !== null ? dayNow - dayStart : null;
+	$: day = dashboard?.daily_risk;
+	$: dayStart = day?.date && day.date !== new Date(now).toISOString().slice(0, 10) ? null : finite(day?.start_equity);
+	$: dayPnl = equity !== null && dayStart !== null && dayStart > 0 ? equity - dayStart : null;
 	$: dayPct = dayPnl !== null && dayStart ? dayPnl / dayStart : null;
 	$: dailyLimit = finite(risk?.limits?.daily_loss_limit);
 	$: dayLossUsed = dayPct !== null && dailyLimit ? Math.max(0, -dayPct) / dailyLimit : null;
@@ -37,12 +40,13 @@
 	$: maxDrawdown = finite(risk?.limits?.max_drawdown);
 	$: drawdownUsed = drawdown !== null && maxDrawdown ? drawdown / maxDrawdown : null;
 
-	$: openRisk = finite(budget?.total_open_risk_usd);
-	$: openRiskLimit = finite(budget?.total_open_risk_limit_usd);
-	$: openRiskUsed = finite(budget?.total_open_risk_used_frac);
+	$: budgetView = liveBudget(risk);
+	$: riskUsed = budgetView.percent === null ? null : budgetView.percent / 100;
+	$: riskLabel = budgetView.shared ? 'Normal risk' : 'Entry risk to stops';
 
 	let expanded = false;
-	$: realized = fleet?.realized ?? null;
+	$: realized = fleet?.realized?.[pnlRange];
+	$: result = realizedSummary(realized);
 
 	function width(fraction: number | null): string {
 		if (fraction === null) return '0%';
@@ -72,7 +76,7 @@
 			</div>
 			<div class="mt-4 flex flex-wrap gap-x-4 gap-y-1 text-sm text-sc-ink2 lg:mt-6 lg:flex-col">
 				<span class:text-amber-300={(drawdownUsed ?? 0) >= 0.8}>Drawdown {formatPct(drawdown, 1)}</span>
-				<span class:text-amber-300={(openRiskUsed ?? 0) >= 0.8}>Open risk {formatUsd(openRisk)}</span>
+				<span class:text-amber-300={(riskUsed ?? 0) >= 0.8}>{riskLabel} {formatUsd(budgetView.used)}</span>
 				{#if (dayLossUsed ?? 0) >= 0.8}<span class="text-amber-300">Daily loss limit used {formatPct(dayLossUsed, 0)}</span>{/if}
 			</div>
 			<button type="button" class="mt-4 text-sm font-medium text-sc-accent hover:underline" aria-expanded={expanded}
@@ -124,29 +128,35 @@
 	</div>
 
 	<div class="min-w-0 p-2">
-		<div class="text-[13px] font-medium text-sc-ink2">Open risk to stops</div>
-		<div class="mt-1 font-mono break-words text-lg font-semibold text-sc-ink">{formatUsd(openRisk)}</div>
+		<div class="text-[13px] font-medium text-sc-ink2">{riskLabel}</div>
+		<div class="mt-1 font-mono break-words text-lg font-semibold text-sc-ink">{formatUsd(budgetView.used)}</div>
 		<div class="mt-1 h-1 bg-sc-raise" title="Share of the portfolio risk budget used">
-			<div class="h-1 {meterTone(openRiskUsed)}" style="width: {width(openRiskUsed)}"></div>
+			<div class="h-1 {meterTone(riskUsed)}" style="width: {width(riskUsed)}"></div>
 		</div>
-		<div class="mt-1 text-xs text-sc-ink3">budget {formatUsd(openRiskLimit)}</div>
+		<div class="mt-1 text-xs text-sc-ink3">{formatPct(riskUsed, 1)} of {formatUsd(budgetView.limit)} budget</div>
 	</div>
 
 	<div class="min-w-0 col-span-2 p-2 lg:col-span-1" data-testid="realized-tile">
-		<div class="text-[13px] font-medium text-sc-ink2" title="Closed live trades, net of recorded fees and funding">
-			Realized net · 30d
-		</div>
-		<div class="mt-1 font-mono break-words text-lg font-semibold {pnlTone(realized?.['30d'].net_pnl_usd)}">
-			{realized ? formatUsd(realized['30d'].net_pnl_usd, true) : '—'}
-		</div>
-		{#if realized}
-			<div class="mt-1 text-xs text-sc-ink3">
-				{realized['30d'].closed} trades · win {formatPct(realized['30d'].win_rate, 0)} · PF {realized['30d'].profit_factor?.toFixed(2) ?? '—'}
+		{#if wallet}
+			<div class="text-[13px] font-medium text-sc-ink2">Wallet net · {pnlRange} UTC</div>
+			<div class="mt-1 font-mono break-words text-lg font-semibold {pnlTone(wallet.net)}">{formatUsd(wallet.net, true)}</div>
+			<div class="mt-1 text-xs text-sc-ink3">{wallet.fills} fills · {formatUsd(wallet.gross, true)} gross</div>
+			<div class="text-xs text-sc-ink3">Fees {formatUsd(-wallet.fees, true)} · Funding {formatUsd(wallet.funding, true)}</div>
+		{:else}
+			<div class="text-[13px] font-medium text-sc-ink2" title="Closed live trades, net of recorded fees and funding">
+				{result.partial ? 'Measured net only' : 'Realized net'} · {pnlRange === 'all' ? 'All time' : pnlRange}
 			</div>
-			<div class="text-xs text-sc-ink3">
-				7d <span class={pnlTone(realized['7d'].net_pnl_usd)}>{formatUsd(realized['7d'].net_pnl_usd, true)}</span>
-				· all <span class={pnlTone(realized.all.net_pnl_usd)}>{formatUsd(realized.all.net_pnl_usd, true)}</span>
+			<div class="mt-1 font-mono break-words text-lg font-semibold {pnlTone(result.amount)}">
+				{formatUsd(result.amount, true)}
 			</div>
+			{#if realized}
+				<div class="mt-1 text-xs {result.partial ? 'text-amber-300' : 'text-sc-ink3'}">{result.coverage}</div>
+				{#if result.amount !== null}
+					<div class="text-xs text-sc-ink3">
+						{result.partial ? 'Measured only · ' : ''}win {formatPct(realized.win_rate, 0)} · PF {realized.profit_factor?.toFixed(2) ?? '—'}
+					</div>
+				{/if}
+			{/if}
 		{/if}
 	</div>
 </div>

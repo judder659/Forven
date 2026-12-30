@@ -9,6 +9,7 @@ const {
 	listWalletsMock,
 	getCatalogMock,
 	listJobsMock,
+	getJobMock,
 	startDownloadsMock,
 	gotoMock,
 } = vi.hoisted(() => ({
@@ -19,6 +20,7 @@ const {
 	listWalletsMock: vi.fn(),
 	getCatalogMock: vi.fn(),
 	listJobsMock: vi.fn(),
+	getJobMock: vi.fn(),
 	startDownloadsMock: vi.fn(),
 	gotoMock: vi.fn(),
 }));
@@ -47,6 +49,7 @@ vi.mock('$lib/api/wallets', () => ({
 vi.mock('$lib/api/dataManager', () => ({
 	getCatalog: getCatalogMock,
 	listJobs: listJobsMock,
+	getJob: getJobMock,
 	startDownloads: startDownloadsMock,
 }));
 
@@ -72,6 +75,7 @@ beforeEach(() => {
 	listWalletsMock.mockReset();
 	getCatalogMock.mockReset();
 	listJobsMock.mockReset();
+	getJobMock.mockReset();
 	startDownloadsMock.mockReset();
 	gotoMock.mockReset();
 
@@ -182,6 +186,55 @@ describe('Wallet setup', () => {
 		expect(updateSettingsSectionMock).not.toHaveBeenCalled();
 	});
 
+	it('shows the optional Mainnet referral on Hyperliquid selection even when Mainnet is disabled', async () => {
+		mountWizard({ settings: { mainnet_armed: false } });
+		await step(1);
+		button('Connect Hyperliquid').click();
+		await flush();
+		const link = target.querySelector('a[href="https://app.hyperliquid.xyz/join/FORVEN"]');
+		expect(link?.textContent).toContain('Mainnet');
+		expect(link?.closest('aside')?.textContent).toContain('You can skip this for Testnet');
+		expect(target.querySelector('a[href="https://app.hyperliquid-testnet.xyz/API"]')).toBeTruthy();
+		expect(button('Mainnet')).toBeUndefined();
+		expect(updateSettingsSectionMock).not.toHaveBeenCalled();
+	});
+
+	it('keeps the referral separate from network selection and authorization', async () => {
+		const url = 'https://app.hyperliquid.xyz/join/FORVEN';
+		const referral = () => target.querySelector<HTMLAnchorElement>(`a[href="${url}"]`);
+		const invoke = vi.fn().mockResolvedValue(undefined);
+		vi.stubGlobal('__TAURI__', { core: { invoke } });
+		try {
+			mountWizard({ settings: { mainnet_armed: true } });
+			await step(1);
+			expect(referral()).toBeNull();
+			button('Connect Hyperliquid').click();
+			await flush();
+			expect(referral()).toBeTruthy();
+			button('Mainnet').click();
+			await flush();
+			expect(target.textContent).not.toContain('You can skip this for Testnet');
+			expect(target.querySelector('a[href="https://app.hyperliquid.xyz/API"]')).toBeTruthy();
+			expect(referral()?.relList.contains('sponsored')).toBe(true);
+			expect(referral()?.closest('aside')?.textContent).toContain('Forven earns a share');
+			expect(invoke).not.toHaveBeenCalled();
+			referral()!.click();
+			await flush();
+			expect(invoke).toHaveBeenCalledExactlyOnceWith('plugin:opener|open_url', { url });
+			expect(field('[data-testid="confirm-mainnet"]').checked).toBe(false);
+			expect(updateSettingsSectionMock).not.toHaveBeenCalled();
+			expect(listWalletsMock).not.toHaveBeenCalled();
+			button('Testnet').click();
+			await flush();
+			expect(referral()?.closest('aside')?.textContent).toContain('You can skip this for Testnet');
+			button('Start with Paper').click();
+			await flush();
+			expect(referral()).toBeNull();
+		} finally {
+			vi.unstubAllGlobals();
+		}
+	});
+
 	it('requires explicit Mainnet confirmation even on keyboard submit', async () => {
 		mountWizard({ settings: { mainnet_armed: true } });
 		await step(1);
@@ -215,6 +268,12 @@ describe('Wallet setup', () => {
 		await flush();
 		fill('#wizard-hl-key', 'temporary-unsaved-value');
 		await flush();
+		target.querySelector<HTMLElement>('[role=presentation]')!.click();
+		await flush();
+		expect(target.textContent).toContain('Discard unsaved wallet changes?');
+		button('Keep editing').click();
+		await flush();
+		expect(field('#wizard-hl-key').value).toBe('temporary-unsaved-value');
 		field('[data-testid="wizard-next-btn"]').click();
 		await flush();
 		expect(target.textContent).toContain('Discard unsaved wallet changes?');
@@ -307,6 +366,61 @@ describe('Wizard data and pace', () => {
 });
 
 describe('SetupWizardModal (revamped guided onboarding)', () => {
+	it('opens the offline editor directly without finishing setup or starting a download', async () => {
+		mountWizard();
+		await flush();
+		const btn = [...target.querySelectorAll('button')].find(b => b.textContent?.includes('Try the offline example'))!;
+		btn.click();
+		await flush();
+		expect(gotoMock).toHaveBeenCalledWith('/backtest/new?example=1');
+		expect(updateSettingsSectionMock).not.toHaveBeenCalled();
+		expect(startDownloadsMock).not.toHaveBeenCalled();
+		expect(reconcileAgentProvidersMock).not.toHaveBeenCalled();
+	});
+
+	it('retains the step and destination on a failed completion and retry', async () => {
+		mountWizard();
+		wizardStep.set(4);
+		await flush();
+		updateSettingsSectionMock.mockRejectedValueOnce(new Error('503'));
+		target.querySelector<HTMLButtonElement>('[data-testid="wizard-launch-lab"]')!.click();
+		await flush();
+		expect(target.querySelector('[role="alert"]')?.textContent).toContain('Could not save setup progress');
+		expect(target.querySelector('[data-testid="wizard-step-ready"]')).toBeTruthy();
+		expect(gotoMock).not.toHaveBeenCalled();
+		target.querySelector<HTMLButtonElement>('[role="alert"] button')!.click();
+		await flush();
+		expect(gotoMock).toHaveBeenCalledWith('/lab');
+	});
+
+	it('follows only the submitted batch across steps and reports failed jobs', async () => {
+		listJobsMock.mockResolvedValue({ jobs: [{ id: 'unrelated', status: 'running', title: 'Other job' }] });
+		mountWizard();
+		wizardStep.set(3);
+		await flush();
+		expect(target.querySelector('[aria-label="4. Market Data (upcoming)"]')).toBeTruthy();
+		startDownloadsMock.mockResolvedValueOnce({ jobs: [{ id: 'mine', status: 'queued' }] });
+		getJobMock.mockRejectedValueOnce(new Error('temporary')).mockResolvedValueOnce({ id: 'mine', status: 'failed' });
+		vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+		try {
+			target.querySelector<HTMLButtonElement>('[data-testid="download-starter-btn"]')!.click();
+			await vi.advanceTimersByTimeAsync(0);
+			wizardStep.set(4);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(target.textContent).toContain('1 queued');
+			await vi.advanceTimersByTimeAsync(3000);
+			expect(getJobMock).toHaveBeenCalledWith('mine');
+			expect(getJobMock).not.toHaveBeenCalledWith('unrelated');
+			expect(target.textContent).toContain('Starter download status unavailable');
+			await vi.advanceTimersByTimeAsync(3000);
+			expect(target.textContent).toContain('1 failed or stopped');
+			expect(target.textContent).not.toContain('Starter download status unavailable');
+			expect(target.querySelector('[aria-label="4. Market Data (upcoming)"]')).toBeTruthy();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it('renders the welcoming safety sandbox and 4-stage pipeline on step 1', async () => {
 		mountWizard();
 		await flush();

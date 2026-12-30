@@ -42,6 +42,19 @@ def _task(agent_id: str, status: str, *, created: timedelta, started: timedelta 
     return int(task_id)
 
 
+def test_run_filters_count_agents_whose_names_look_like_private_fields(forven_db: object) -> None:
+    for slug in ("new-token", "analyst"):
+        _agent(slug)
+        for status in ("running", "blocked", "failed", "error"):
+            _task(slug, status, created=-timedelta(minutes=2), title="token=private-example")
+
+    fleet = agents_fleet.build_fleet(now=NOW)
+
+    for slug in ("new-token", "analyst"):
+        assert fleet["run_counts"][slug] == {"running": 1, "blocked": 1, "failed": 2}
+    assert "private-example" not in json.dumps(fleet)
+
+
 def test_window_counts_come_from_the_table_not_a_truncated_list(forven_db):
     _agent("simulation-agent")
     # 250 finished runs inside the window: more than any list the old page read.

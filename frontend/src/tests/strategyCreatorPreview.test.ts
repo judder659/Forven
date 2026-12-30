@@ -16,6 +16,7 @@ vi.mock('$lib/components/strategy/StrategyChart.svelte', async () => ({ default:
 const toast = vi.hoisted(() => vi.fn());
 vi.mock('$lib/stores/processTracker', () => ({ addToast: toast }));
 import Creator from '../routes/strategy-creator/+page.svelte';
+import { goto } from '$app/navigation';
 
 let target: HTMLDivElement;
 let app: ReturnType<typeof mount>;
@@ -294,4 +295,53 @@ it('compares markets with local data only, and a cell switches the preview there
 	await fireEvent.click(grid.querySelector('button[title^="ETH/USDT 4h"]')!); await settle();
 	expect((target.querySelector('input[aria-label="symbol"]') as HTMLInputElement).value).toBe('ETH/USDT');
 	expect((target.querySelector('select[aria-label="timeframe"]') as HTMLSelectElement).value).toBe('4h');
+});
+
+it('clears old figures at input time and ignores a late response before a failed refresh', async () => {
+	await vi.advanceTimersByTimeAsync(600); await settle();
+	expect(text()).toContain('Trades: 3');
+	let finish!: (result: unknown) => void;
+	api.previewStrategyChart.mockImplementationOnce(() => new Promise((resolve) => finish = resolve));
+	await fireEvent.click(button('Refresh')); await settle();
+	await fireEvent.input(target.querySelector('input[aria-label="symbol"]')!, { target: { value: 'ETH/USDT' } });
+	await settle();
+	expect(target.querySelector('[data-testid="preview-stats"]')).toBeNull();
+	finish(preview(9)); await settle();
+	expect(target.querySelector('[data-testid="preview-stats"]')).toBeNull();
+	api.previewStrategyChart.mockRejectedValueOnce(new Error('No ETH data'));
+	await vi.advanceTimersByTimeAsync(600); await settle();
+	expect(text()).toContain('No ETH data');
+	expect(target.querySelector('[data-testid="preview-stats"]')).toBeNull();
+	await fireEvent.click(button('Versions (1)')); await settle();
+	expect(text()).toContain('BTC/USDT 1h · ');
+	expect(button('Restore rules')).toBeTruthy();
+});
+
+it('keeps the opened revision when browsing a newer one and preserves local edits on conflict', async () => {
+	api.listStrategyLibrary.mockResolvedValue([savedEntry()]);
+	await fireEvent.click(button('Open…')); await settle();
+	await fireEvent.click(button('Open')); await settle();
+	const name = target.querySelector<HTMLInputElement>('input[aria-label="strategy name"]')!;
+	await fireEvent.input(name, { target: { value: 'Local name' } }); await settle();
+	api.listStrategyLibrary.mockResolvedValue([savedEntry({ version: 2, symbol: 'ETH/USDT' })]);
+	await fireEvent.click(button('Open…')); await settle();
+	await fireEvent.click(document.querySelector('[aria-label="Close"]')!); await settle();
+	api.updateLibraryStrategy.mockRejectedValueOnce(Object.assign(new Error('Changed'), { status: 409 }));
+	await fireEvent.click(button('Save')); await settle();
+	await fireEvent.click(button('Overwrite “Local name”')); await settle();
+	expect(api.updateLibraryStrategy).toHaveBeenCalledWith('lib_saved', expect.objectContaining({
+		name: 'Local name', symbol: 'BTC/USDT', expected_version: 1,
+	}));
+	expect(name.value).toBe('Local name');
+	expect(button('Reload latest revision…')).toBeTruthy();
+	expect(button('Save as new')).toBeTruthy();
+});
+
+it('opens the precise saved result from Creator', async () => {
+	api.submitBacktest.mockResolvedValueOnce({ status: 'succeeded', result_id: 'result 123' });
+	api.getResult.mockResolvedValueOnce({ id: 'result 123', metrics: {}, trades: [], equity_curve: [] });
+	await fireEvent.click(button('Run Backtest')); await settle();
+	await fireEvent.click(button('Full report →')); await settle();
+	const strategy = api.submitBacktest.mock.calls[0][0].strategy_id;
+	expect(goto).toHaveBeenCalledWith(`/lab/strategy/${encodeURIComponent(strategy)}?resultId=result%20123&returnTo=/strategy-creator`);
 });

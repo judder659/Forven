@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 import forven.selfheal as selfheal_mod
 
 
@@ -122,3 +124,22 @@ class VectorSignalStrategy(BaseStrategy):
 
     assert result["valid"] is False
     assert "must be a scalar value" in result["execution_result"]["stdout"]
+
+
+@pytest.mark.parametrize(("message", "label"), [
+    ("ERROR: Missing signal keys for private", "signal_keys"),
+    ("ERROR: generate_signals(df) raised for private", "vector_exception"),
+    ("ERROR: price must be a scalar value from generate_signal()", "signal_scalar"),
+    ("ERROR: arbitrary private text", "unclassified"),
+])
+def test_validation_log_is_actionable_without_echoing_untrusted_output(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, message: str, label: str,
+) -> None:
+    monkeypatch.setattr(selfheal_mod, "lint_code", lambda *_: {"passed": True, "issues": []})
+    monkeypatch.setattr(selfheal_mod, "run_code", lambda *_a, **_k: {
+        "returncode": 1, "stdout": message, "stderr": "private path", "timed_out": False,
+    })
+    failure = selfheal_mod.validate_strategy_code("x = 1")
+    assert failure["valid"] is False and failure["execution_result"]["stdout"] == message
+    assert f"harness={label}" in caplog.text
+    assert "private" not in caplog.text

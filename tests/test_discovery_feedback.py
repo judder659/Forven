@@ -244,7 +244,7 @@ def test_missing_empty_invalid_and_stale_summary_preserves_baseline() -> None:
 
 def test_exhausted_families_and_zero_holdout_leakage() -> None:
     conn = _make_minimal_db()
-    cfg = normalize_settings({"enabled": True, "roll": "quarterly", "lag_quarters": 1, "max_family_shots": 3})
+    cfg = normalize_settings({"enabled": True, "roll": "quarterly", "lag_quarters": 1, "max_family_shots": 5})
     cutoff = current_cutoff(cfg, now=NOW)
     assert cutoff is not None
     prev_cutoff = cutoff - pd.DateOffset(months=3)
@@ -258,10 +258,12 @@ def test_exhausted_families_and_zero_holdout_leakage() -> None:
     })
 
     rows = [
-        # 3 spent shots for rsi at current cutoff -> exhausted
+        # 5 spent shots for rsi at current cutoff -> exhausted (5/5 default)
         ("r1", "S1", "holdout", "2026-07-01", "2026-10-15", {"status": "succeeded", "request": {"family": "rsi", "cutoff": cutoff_iso}}),
         ("r2", "S2", "holdout", "2026-07-01", "2026-10-15", {"status": "running", "request": {"family": "rsi", "cutoff": cutoff_iso}}),
         ("r3", "S3", "holdout", "2026-07-01", "2026-10-15", {"status": "cancelled", "holdout_spent": True, "request": {"family": "rsi", "cutoff": cutoff_iso}}),
+        ("r4", "S9", "holdout", "2026-07-01", "2026-10-15", {"status": "succeeded", "request": {"family": "rsi", "cutoff": cutoff_iso}}),
+        ("r5", "S10", "holdout", "2026-07-01", "2026-10-15", {"status": "succeeded", "request": {"family": "rsi", "cutoff": cutoff_iso}}),
         # 2 spent + 1 failed unspent + 1 previous-quarter spent for ema -> NOT exhausted (2/3)
         ("e1", "S4", "holdout", "2026-07-01", "2026-10-15", {"status": "succeeded", "request": {"family": "ema", "cutoff": cutoff_iso}}),
         ("e2", "S5", "holdout", "2026-07-01", "2026-10-15", {"status": "succeeded", "request": {"family": "ema", "cutoff": cutoff_iso}}),
@@ -285,8 +287,8 @@ def test_exhausted_families_and_zero_holdout_leakage() -> None:
 
     assert fb["has_signal"] is True
     assert fb["exhausted_families"] == ["rsi"]
-    assert fb["family_budget_counts"] == {"ema": 2, "rsi": 3}
-    assert fb["max_family_shots"] == 3
+    assert fb["family_budget_counts"] == {"ema": 2, "rsi": 5}
+    assert fb["max_family_shots"] == 5
 
     # Verify SQL never references forbidden sealed holdout columns
     holdout_queries = [q.lower() for q in executed_sql if "backtest_results" in q.lower()]
@@ -299,7 +301,7 @@ def test_exhausted_families_and_zero_holdout_leakage() -> None:
 
     # Verify neither returned payload nor formatted prompt leaks sealed holdout values or dates
     prompt = creation.format_discovery_feedback(fb)
-    assert "rsi (3/3)" in prompt
+    assert "rsi (5/5)" in prompt
     assert "ema" not in prompt
     serialized = json.dumps(fb) + "\n" + prompt
     for forbidden in ("SECRET_VERDICT_FAIL", "9.87654", "0.43219", "87654", cutoff_date, "2026-10-15"):

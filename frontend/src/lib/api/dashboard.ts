@@ -1,3 +1,4 @@
+import { parseRealized, type NetMeasurement } from './netMeasurement';
 import {
 	asArray,
 	asRecord,
@@ -236,14 +237,14 @@ export interface LiveFleetStrategy {
 	live_since: string | null;
 	state: LiveStrategyState;
 	open_trade_ids: string[];
-	trades: {
+	trades: NetMeasurement & {
 		closed: number;
 		wins: number;
 		losses: number;
 		failed: number;
 		win_rate: number | null;
 		/** Realized, net of recorded fees and funding. */
-		net_pnl_usd: number;
+		net_pnl_usd: number | null;
 		last_trade_at: string | null;
 	};
 	last_scan: {
@@ -266,16 +267,16 @@ export interface LiveFleetStrategy {
 	backtest_oos?: FleetBacktestOos | null;
 }
 
-export interface LiveRealizedWindow {
+export interface LiveRealizedWindow extends NetMeasurement {
 	closed: number;
 	wins: number;
 	losses: number;
-	net_pnl_usd: number;
+	net_pnl_usd: number | null;
 	win_rate: number | null;
 	profit_factor: number | null;
 }
 
-export interface LiveFill {
+export interface LiveFill extends NetMeasurement {
 	id: string;
 	strategy_id: string;
 	strategy_name: string | null;
@@ -325,6 +326,25 @@ export interface LiveFleet {
 
 export async function getLiveFleet(): Promise<LiveFleet> {
 	return fetchApi('/dashboard/live-fleet');
+}
+
+export interface WalletWindow {
+	gross: number;
+	fees: number;
+	funding: number;
+	net: number;
+	fills: number;
+	curve: Array<{ time: number; value: number }>;
+}
+
+export interface WalletPnl {
+	account_scope?: string;
+	as_of?: number;
+	windows: Partial<Record<'7d' | '30d', WalletWindow>>;
+}
+
+export async function getWalletPnl(): Promise<WalletPnl> {
+	return fetchApi('/dashboard/wallet-pnl');
 }
 
 export async function getDashboardExceptions(limit = 30): Promise<DashboardExceptionItem[]> {
@@ -719,7 +739,7 @@ export async function getCriticalHealthAlerts(limit = 25): Promise<HealthAlertsR
 // Paper session PnL rollup (GET /api/paper/summary)
 // ============================================================================
 
-export interface PaperSessionSummaryRow {
+export interface PaperSessionSummaryRow extends NetMeasurement {
 	session_id: string;
 	strategy_id: string;
 	strategy_name: string;
@@ -728,7 +748,7 @@ export interface PaperSessionSummaryRow {
 	status: string;
 	closed_count: number;
 	open_count: number;
-	realized_pnl_usd: number;
+	realized_pnl_usd: number | null;
 	win_rate_pct: number | null;
 	close_reasons: Record<string, number>;
 	/** Multi-coin container: the frozen coin list, else null. */
@@ -737,11 +757,11 @@ export interface PaperSessionSummaryRow {
 	coin_breakdown: CoinForward[] | null;
 }
 
-export interface PaperSummaryTotals {
+export interface PaperSummaryTotals extends NetMeasurement {
 	session_count: number;
 	closed_count: number;
 	open_count: number;
-	realized_pnl_usd: number;
+	realized_pnl_usd: number | null;
 	win_rate_pct: number | null;
 	close_reasons: Record<string, number>;
 }
@@ -788,7 +808,7 @@ export async function getPaperSummary(includeDeployed = false): Promise<PaperSum
 				status: String(rec.status ?? '').trim(),
 				closed_count: toNumberOr(rec.closed_count, 0),
 				open_count: toNumberOr(rec.open_count, 0),
-				realized_pnl_usd: toNumberOr(rec.realized_pnl_usd, 0),
+				...parseRealized(rec),
 				win_rate_pct: normalizeWinRate(rec.win_rate_pct),
 				close_reasons: normalizeCloseReasons(rec.close_reasons),
 				multi_coin: parseMultiCoin(rec.multi_coin),
@@ -802,7 +822,7 @@ export async function getPaperSummary(includeDeployed = false): Promise<PaperSum
 			session_count: toNumberOr(totalsRec.session_count, sessions.length),
 			closed_count: toNumberOr(totalsRec.closed_count, 0),
 			open_count: toNumberOr(totalsRec.open_count, 0),
-			realized_pnl_usd: toNumberOr(totalsRec.realized_pnl_usd, 0),
+			...parseRealized(totalsRec),
 			win_rate_pct: normalizeWinRate(totalsRec.win_rate_pct),
 			close_reasons: normalizeCloseReasons(totalsRec.close_reasons),
 		},

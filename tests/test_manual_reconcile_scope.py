@@ -52,6 +52,9 @@ def test_operator_reconcile_verifies_the_selected_mainnet_and_only_then_resolves
     assert calls[0]["recovery_batch_id"].startswith("manual-")
     assert result["synced"] is True and result["recovery"]["active"] is False
     assert db.kv_get("daemon_state")["unrelated"] == "preserve"
+    from forven.daemon import account_scope
+    assert db.kv_get("daemon_state")["last_reconcile_scope"] == account_scope(False)
+    assert db.kv_get("daemon_state")["last_reconcile_scope"]
 
 
 @pytest.mark.parametrize("which", ["network", "boot", "wallet", "no-wallet", "state"])

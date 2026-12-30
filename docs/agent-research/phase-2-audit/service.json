@@ -1,0 +1,83 @@
+{
+  "transport": "local model",
+  "recipe": {
+    "scripts/skeptic_local.py": "979c4e5ff4290c2558baea9b08afd48a7b40f2738f9867aed761e9ba805035c6",
+    "scripts/skeptic_prompt.py": "84ec862252364053dd99b2d2ddacd468c8805a991e0b7547f2d5895f3cc40a96",
+    "forven/research_missions/skeptic_judgment.py": "577b293f7237ff5ba17d22665e84e64278e6be852f4565c588da62ea7010b165"
+  },
+  "send": {
+    "prompt_sha256": "39127b9fab96eb6cd92569de847462692b45758908a4e8433e7b12f96e04da28"
+  },
+  "usage": {
+    "elapsed_ms": 110736,
+    "input_tokens": 1995,
+    "output_tokens": 15
+  },
+  "stopped": {
+    "state": "blocked",
+    "actions": [
+      "reconcile"
+    ],
+    "usage": {
+      "tokens": 0,
+      "cost_microusd": 0,
+      "pending_tokens": 3264,
+      "pending_microusd": 0,
+      "experiments": 0
+    },
+    "model": "qwen3-8b-q4_k_m-b13810-v1",
+    "published": false
+  },
+  "result": {
+    "source": "synthetic",
+    "conclusion": "contradicted",
+    "minimum_closes": 30,
+    "sample": {
+      "proposed": {
+        "marked_open": 1,
+        "net_pct": -14.224,
+        "trades": 32
+      },
+      "control": {
+        "marked_open": 1,
+        "net_pct": -6.437,
+        "trades": 80
+      }
+    },
+    "difference_pp": -7.787,
+    "reservations": 1,
+    "recovery": "fresh process",
+    "state": "blocked",
+    "eligible": false,
+    "holds": [
+      "Observation only. Review quality has not been verified.",
+      "An independent review is pending."
+    ],
+    "hypothetical_independent_policy_holds": [
+      "An independent review is pending."
+    ],
+    "saved_reports": 0,
+    "settlement": "settled",
+    "receipt_digest": "ee60a65a61bed59b964f6944fe1501c5464f39f54b0180218f8e03e94da0d65e",
+    "accepted_response": null,
+    "events": [
+      "create",
+      "claimed",
+      "usage_reserved",
+      "usage_dispatched",
+      "usage_held",
+      "worker_error",
+      "usage_settled",
+      "reconcile"
+    ],
+    "report_digest": null,
+    "usage": {
+      "tokens": 2010,
+      "cost_microusd": 0,
+      "pending_tokens": 0,
+      "pending_microusd": 0,
+      "experiments": 0
+    },
+    "admitted_to_enforcement": false
+  }
+}

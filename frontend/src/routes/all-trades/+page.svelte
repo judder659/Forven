@@ -1,4 +1,6 @@
 <script lang="ts">
+	import HistoryStatus from '$lib/components/ui/HistoryStatus.svelte';
+	import { coverageNote, measuredNet } from '$lib/utils/netMeasurement';
 	import { onMount, onDestroy, tick } from 'svelte';
 	import { getForvenAllTrades, getForvenTradesStats, markForvenTradeFailed } from '$lib/api';
 	import type { ForvenTrade, ForvenTradesPage, ForvenTradesStats, ForvenTradesQuery } from '$lib/api';
@@ -18,7 +20,8 @@
 		asset: 'Asset',
 		status: 'Status',
 		size: 'Notional',
-		pnl_usd: '$ P&L',
+		pnl_usd: 'Recorded P&L',
+		net_pnl_usd: 'Net P&L',
 		duration: 'Held'
 	};
 
@@ -40,8 +43,8 @@
 		{ key: 'entry', label: 'Entry', align: 'right' },
 		{ key: 'exit', label: 'Exit', align: 'right' },
 		{ key: 'notional', label: 'Notional', sortKey: 'size', align: 'right' },
-		{ key: 'pnl_usd', label: '$ P&L', sortKey: 'pnl_usd', align: 'right' },
-		{ key: 'pnl_pct', label: 'P&L %', align: 'right' },
+		{ key: 'pnl_usd', label: '$ P&L', sortKey: 'net_pnl_usd', align: 'right' },
+		{ key: 'pnl_pct', label: 'P&L / notional', align: 'right' },
 		{ key: 'duration', label: 'Held', sortKey: 'duration', align: 'right' },
 		{ key: 'actions', label: '', align: 'right' }
 	];
@@ -97,7 +100,8 @@
 		} catch { /* Ignore unreadable view state. */ }
 	});
 	onDestroy(() => { clearTimeout(searchTimer); rememberList(); });
-	let error = '';
+	let error = data.initialPage ? '' : 'Trade history unavailable.';
+	let actionError = '';
 	let notice = '';
 	let busyTradeId = '';
 	let expandedId = '';
@@ -116,7 +120,7 @@
 		if (directionFilter) q.direction = directionFilter;
 		if (execTypeFilter) q.execution_type = execTypeFilter;
 		if (fromDate) q.opened_from = fromDate;
-		if (toDate) q.opened_to = `${toDate}T23:59:59.999`;
+		if (toDate) q.opened_to = toDate;
 		if (search.trim()) q.search = search.trim();
 		return q;
 	}
@@ -129,6 +133,10 @@
 		try {
 			const page = await getForvenAllTrades(buildQuery());
 			if (id !== sequence) return;
+			if (!page.trades.length && page.total > 0) {
+				if (offset > 0) return loadTrades(true);
+				throw new Error('Trade history is incomplete.');
+			}
 			trades = page.trades;
 			total = page.total;
 		} catch (e) {
@@ -139,6 +147,7 @@
 	}
 
 	async function loadStats(): Promise<void> {
+		stats = null;
 		try {
 			const { limit, offset: _o, sort: _s, sort_dir: _sd, ...filters } = buildQuery();
 			const id = ++statsSequence;
@@ -151,7 +160,10 @@
 
 	/** Filter change → reset to page 1 and refresh BOTH the table and the stat bar. */
 	async function applyFilters(): Promise<void> {
+		clearTimeout(searchTimer);
 		notice = '';
+		actionError = '';
+		trades = [];
 		await Promise.all([loadTrades(true), loadStats()]);
 	}
 
@@ -163,6 +175,11 @@
 
 	function onSearchInput(): void {
 		clearTimeout(searchTimer);
+		sequence++;
+		statsSequence++;
+		loading = true;
+		stats = null;
+		trades = [];
 		searchTimer = setTimeout(() => void applyFilters(), 300);
 	}
 
@@ -220,14 +237,14 @@
 		);
 		if (!confirmed) return;
 		busyTradeId = tradeId;
-		error = '';
+		actionError = '';
 		notice = '';
 		try {
 			await markForvenTradeFailed(tradeId);
 			notice = `Trade ${tradeId} marked FAILED and its position released.`;
 			await Promise.all([loadTrades(), loadStats()]);
 		} catch (e) {
-			error = e instanceof Error ? e.message : `Failed to mark ${tradeId} failed`;
+			actionError = e instanceof Error ? e.message : `Failed to mark ${tradeId} failed`;
 		} finally {
 			busyTradeId = '';
 		}
@@ -259,7 +276,7 @@
 	}
 
 	function realizedUsd(t: ForvenTrade): number | null {
-		return toNumber(t.pnl_usd) ?? toNumber(t.pnl);
+		return String(t.status).toUpperCase() === 'CLOSED' ? measuredNet(t) : null;
 	}
 
 	function isOpen(t: ForvenTrade): boolean {
@@ -430,7 +447,7 @@
 			<div class="stat">
 				<span class="stat-label">Win rate</span>
 				<span class="stat-value">{winRatePct === null ? '—' : `${winRatePct.toFixed(1)}%`}</span>
-				<span class="stat-sub">{stats.wins}W / {stats.losses}L</span>
+				<span class="stat-sub">{stats.wins}W / {stats.losses}L{#if stats.incomplete_count} · measured{/if}</span>
 			</div>
 			<div class="stat">
 				<span class="stat-label">Profit factor</span>
@@ -439,7 +456,7 @@
 			<div class="stat">
 				<span class="stat-label">Net P&L</span>
 				<span class="stat-value {pnlClass(stats.net_pnl)}">{fmtUsd(stats.net_pnl)}</span>
-				<span class="stat-sub">realized</span>
+				<span class="stat-sub">{coverageNote(stats) || 'realized'}</span>
 			</div>
 			<div class="stat">
 				<span class="stat-label">Avg win / loss</span>
@@ -481,7 +498,7 @@
 					{s}
 				</button>
 			{/each}
-			<span class="ml-auto text-sc-ink3">{showingFrom}–{showingTo} of {total}</span>
+			{#if !error && !loading}<span class="ml-auto text-sc-ink3">{showingFrom}–{showingTo} of {total}</span>{/if}
 		</div>
 		<div id="trade-filters" class="{showFilters ? 'flex' : 'hidden sm:flex'} flex-wrap items-center gap-2">
 			<input
@@ -526,16 +543,20 @@
 		</div>
 	</div>
 
-	{#if error}
-		<div class="px-4 py-2 text-xs text-red-400 border-b border-red-900 bg-red-500/5">{error}</div>
+	{#if actionError}
+		<div role="alert" class="px-4 py-2 text-xs text-red-400 border-b border-red-900 bg-red-500/5">{actionError}</div>
 	{/if}
 	{#if notice}
 		<div class="px-4 py-2 text-xs text-emerald-400 border-b border-emerald-900 bg-emerald-500/5">{notice}</div>
 	{/if}
 
+	{#if error || !trades.length}
+		<HistoryStatus kind="trades" {loading} {error} filtered={filtersActive} clear={clearFilters}
+			retry={() => { void loadTrades(); void loadStats(); }} />
+	{:else}
 	<!-- Blotter -->
 	<div bind:this={list} class="min-h-56 flex-1 overflow-auto">
-		<table class="w-full text-xs">
+		<table aria-busy={loading} class="w-full text-xs">
 			<thead class="text-sc-ink3 border-b border-sc-line bg-sc-panel sticky top-0 z-10">
 				<tr>
 					{#each COLUMNS as col}
@@ -551,7 +572,7 @@
 				</tr>
 			</thead>
 			<tbody>
-				{#if trades.length > 0}
+				{#if !loading}
 					{#each trades as trade (trade.id)}
 						{@const sd = signalData(trade)}
 						{@const usd = effectiveUsd(trade, $forvenLivePrices)}
@@ -605,7 +626,7 @@
 							<td class="px-2 py-1.5 text-right text-sc-ink2">{fmtPrice(toNumber(trade.fill_exit_price) ?? toNumber(trade.exit_price))}</td>
 							<td class="px-2 py-1.5 text-right text-sc-ink2">{fmtUsd(notional(trade), false)}</td>
 							<td class="px-2 py-1.5 text-right font-bold {pnlClass(usd)}">
-								{fmtUsd(usd)}{#if rowOpen && usd !== null}<span class="text-sc-ink3 text-[9px] ml-0.5">●</span>{/if}
+								{usd === null && String(trade.status).toUpperCase() === 'CLOSED' ? 'Unavailable' : fmtUsd(usd)}{#if rowOpen && usd !== null}<span class="text-sc-ink3 text-[9px] ml-0.5">●</span>{/if}
 							</td>
 							<td class="px-2 py-1.5 text-right font-bold {pnlClass(pct)}">{fmtPct(pct)}</td>
 							<td class="px-2 py-1.5 text-right text-sc-ink2 whitespace-nowrap">{fmtDuration(durationMs(trade))}</td>
@@ -645,25 +666,18 @@
 										<div class="detail"><span class="detail-k">Entry signal / fill</span><span class="detail-v">{fmtPrice(toNumber(trade.signal_entry_price))} / {fmtPrice(toNumber(trade.fill_entry_price))}</span></div>
 										<div class="detail"><span class="detail-k">Exit signal / fill</span><span class="detail-v">{fmtPrice(toNumber(trade.signal_exit_price))} / {fmtPrice(toNumber(trade.fill_exit_price))}</span></div>
 										<div class="detail"><span class="detail-k">Slippage in / out</span><span class="detail-v">{toNumber(trade.entry_slippage_bps) ?? '—'} / {toNumber(trade.exit_slippage_bps) ?? '—'} bps</span></div>
-										<div class="detail"><span class="detail-k">Fees</span><span class="detail-v">{toNumber(trade.fees_pct) === null ? '—' : `${(Number(trade.fees_pct) * 100).toFixed(3)}%`}</span></div>
+										<div class="detail"><span class="detail-k">Recorded fees · before verification</span><span class="detail-v">{toNumber(trade.fees_pct) === null ? '—' : `${(Number(trade.fees_pct) * 100).toFixed(3)}%`}</span></div>
 
 										<div class="detail"><span class="detail-k">Opened</span><span class="detail-v">{fmtTs(trade.opened_at)}</span></div>
 										<div class="detail"><span class="detail-k">Closed</span><span class="detail-v">{fmtTs(trade.closed_at)}</span></div>
 										<div class="detail"><span class="detail-k">Held</span><span class="detail-v">{fmtDuration(durationMs(trade))}</span></div>
-										<div class="detail"><span class="detail-k">Net P&L %</span><span class="detail-v {pnlClass(toNumber(trade.net_pnl_pct))}">{toNumber(trade.net_pnl_pct) === null ? '—' : `${(Number(trade.net_pnl_pct) * 100).toFixed(3)}%`}</span></div>
+										<div class="detail"><span class="detail-k">Recorded P&L · before verification</span><span class="detail-v">{fmtUsd(toNumber(trade.pnl_usd) ?? toNumber(trade.pnl))}</span></div>
+										<div class="detail"><span class="detail-k">Recorded net P&L % · before verification</span><span class="detail-v {pnlClass(toNumber(trade.net_pnl_pct))}">{toNumber(trade.net_pnl_pct) === null ? '—' : `${(Number(trade.net_pnl_pct) * 100).toFixed(3)}%`}</span></div>
 									</div>
 								</td>
 							</tr>
 						{/if}
 					{/each}
-				{:else}
-					<tr>
-						<td colspan={COLUMNS.length} class="py-8 text-center text-sc-ink3 text-xs">
-							{#if loading}Loading…{:else if error}Trade history unavailable
-							{:else if filtersActive}No trades match these filters. <button class="underline" on:click={clearFilters}>Clear filters</button>
-							{:else}No trades recorded yet. <a class="underline" href="/paper-trades">Open Paper Trades</a>{/if}
-						</td>
-					</tr>
 				{/if}
 			</tbody>
 		</table>
@@ -691,6 +705,7 @@
 			</select>
 		</label>
 	</div>
+	{/if}
 </div>
 
 <style>

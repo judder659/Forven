@@ -55,6 +55,8 @@ export interface RefusalText {
 export function describeRefusal(reason: string | null | undefined): RefusalText {
 	const raw = String(reason ?? '').trim();
 	const text = raw.replace(/^BLOCKED\s+\w+\s+(live|paper)\s*[—–-]\s*/i, '').trim();
+	if (text === 'below_minimum') return { short: 'The allowed size is below the exchange minimum', raw };
+	if (text === 'zero_after_rounding') return { short: 'The allowed size rounds down to zero', raw };
 	if (/could not resolve strategy instance/i.test(text)) {
 		return { short: 'The strategy failed to load for this check', raw };
 	}

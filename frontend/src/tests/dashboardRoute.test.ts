@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { get, writable } from 'svelte/store';
+import { get, writable, type Writable } from 'svelte/store';
 import { EXAMPLE_KEY, DRAFT_KEY, LAST_DRAFT_KEY } from '$lib/utils/manualSession';
 import { mount, tick, unmount } from 'svelte';
 
@@ -7,9 +7,14 @@ import DashboardPage from '../routes/+page.svelte';
 import { load } from '../routes/+page';
 import type { ForvenDashboardResponse, ForvenRiskStatus, ForvenTrade } from '$lib/api';
 import type { LiveFleet, LiveFleetStrategy } from '$lib/api/dashboard';
-import { forvenDashboard, forvenOpenTrades, forvenRisk } from '$lib/stores/forven';
+import { pilot, type PilotState } from '$lib/stores/pilot';
+import { snapshot } from './pilotFixture';
+import { resetFleet } from '$lib/stores/exposure';
+import { forvenDashboard, forvenOpenTrades, forvenRisk, shellHealth } from '$lib/stores/forven';
 
+const pilotFixture = pilot as unknown as Writable<PilotState>;
 const apiMocks = vi.hoisted(() => ({
+	getAgentProviderHealth: vi.fn(),
 	getForvenDashboard: vi.fn(),
 	getForvenRisk: vi.fn(),
 	getForvenOpenTrades: vi.fn(),
@@ -18,6 +23,7 @@ const apiMocks = vi.hoisted(() => ({
 
 const dashboardApiMocks = vi.hoisted(() => ({
 	getLiveFleet: vi.fn(),
+	getWalletPnl: vi.fn(),
 	getSchedulerJobs: vi.fn(),
 	getPaperSummary: vi.fn(),
 	getDashboardFunnel: vi.fn(),
@@ -26,6 +32,10 @@ const dashboardApiMocks = vi.hoisted(() => ({
 
 const realtimeController = vi.hoisted(() => ({ start: vi.fn(), stop: vi.fn(), trigger: vi.fn() }));
 
+vi.mock('$lib/stores/pilot', async () => ({
+	pilot: (await import('svelte/store')).writable<PilotState>({ mode: 'slots', view: null, reason: null }),
+}));
+vi.mock('$app/navigation', () => ({ goto: vi.fn() }));
 vi.mock('$lib/api', () => apiMocks);
 vi.mock('$lib/api/dashboard', () => dashboardApiMocks);
 vi.mock('$lib/stores/forvenWebSocket', () => ({
@@ -177,6 +187,9 @@ describe('live-first dashboard', () => {
 	beforeEach(() => {
 		target = document.createElement('div');
 		document.body.appendChild(target);
+		resetFleet();
+		shellHealth.set('ready');
+		pilotFixture.set({ mode: 'slots', view: null, reason: null });
 		forvenDashboard.set(null);
 		forvenRisk.set(null);
 		forvenOpenTrades.set([]);
@@ -233,6 +246,47 @@ describe('live-first dashboard', () => {
 		expect(target.querySelector('[data-testid="account-tiles"] a')?.getAttribute('href')).toBe('/live-trades');
 	});
 
+	it('uses the shared pool budget, current wallet balance and selected measured subtotal', async () => {
+		const fleet = buildFleet([]);
+		fleet.realized['30d'] = { closed: 146, measured_count: 33, incomplete_count: 113, measurement_status: 'partial',
+			measured_net_pnl_usd: -10.203945, net_pnl_usd: null, wins: 4, losses: 29, win_rate: 4/33, profit_factor: 0.153 };
+		mockBackend({ ...DASHBOARD, account: { ...DASHBOARD.account, accountValue: 1014.29, synced_at: new Date().toISOString() },
+			daily_risk: {start_equity: 1007.31, current_equity: 1000} }, fleet);
+		apiMocks.getForvenRisk.mockResolvedValueOnce({ ...RISK, portfolio_budget_live: {
+			allocator: 'pool', total_open_risk_usd: 10.86, total_open_risk_limit_usd: 75,
+			shared_pool: { active: true, normal_risk_used_usd: 22.48, total_risk_limit_usd: 50.73 },
+		} });
+		await render(fleet);
+		const account = text(target, 'account-tiles');
+		expect(account).toContain('+$6.98');
+		expect(account).toContain('Normal risk $22.48');
+		expect(account).toContain('44.3% of $50.73 budget');
+		expect(account).not.toContain('$10.86');
+		expect(text(target, 'realized-tile')).toContain('Measured net only · 30d');
+		expect(text(target, 'realized-tile')).toContain('−$10.20');
+		expect(text(target, 'realized-tile')).toContain('33 of 146 closes measured');
+	});
+
+	it.each(['current', 'other'])('shows only matching wallet totals for the %s wallet', async (scope) => {
+		const now = Date.now();
+		mockBackend({ ...DASHBOARD, account: { ...DASHBOARD.account, source: 'exchange', account_scope: 'current',
+			synced_at: new Date(now).toISOString() } }, LIVE_FLEET);
+		dashboardApiMocks.getWalletPnl.mockResolvedValueOnce({ account_scope: scope, as_of: now,
+			windows: { '30d': { gross: 11, fees: 1.5, funding: -0.1, net: 9.4, fills: 88,
+				curve: [{time: now - 86400000, value: 0}, {time: now, value: 9.4}] } } });
+		await render(LIVE_FLEET);
+		await flush();
+		const tile = text(target, 'realized-tile');
+		if (scope === 'current') {
+			expect(tile).toContain('Wallet net · 30d UTC');
+			expect(tile).toContain('+$9.40');
+			expect(tile).toContain('88 fills');
+		} else {
+			expect(tile).toContain('+$24.39');
+			expect(tile).not.toContain('Wallet net');
+		}
+	});
+
 	it('distinguishes wallet sync time from the last page refresh', async () => {
 		const account = { ...DASHBOARD.account, synced_at: new Date(Date.now() - 120_000).toISOString() };
 		mockBackend({ ...DASHBOARD, account }, LIVE_FLEET);
@@ -263,6 +317,27 @@ describe('live-first dashboard', () => {
 		expect(table.textContent).toContain('BTC/USDT');
 	});
 
+	it('keeps urgent notices visible without showing a false wallet failure during a slow paper startup', async () => {
+		const empty = buildFleet([]);
+		const dashboard = { ...DASHBOARD, live_strategy_count: 0 };
+		mockBackend(dashboard, empty, []);
+		let resolve!: (value: ForvenDashboardResponse) => void;
+		apiMocks.getForvenDashboard.mockReturnValueOnce(new Promise(r => { resolve = r; }));
+		apiMocks.getForvenRisk.mockResolvedValueOnce({ ...RISK, kill_switch_active: true, portfolio_budget_live: { positions: [] } });
+		apiMocks.getAgentProviderHealth.mockResolvedValueOnce({ warnings: [{ agent_id: 'sample', provider: 'sample' }] });
+		await render(empty);
+		expect(target.textContent).toContain('Checking account and open positions');
+		expect(text(target, 'attention-panel')).toContain('Kill switch tripped');
+		expect(target.textContent).not.toContain('Wallet balance could not be verified');
+		expect(target.textContent).not.toContain('Connect provider');
+		resolve(dashboard);
+		await flush();
+		expect(text(target, 'no-live')).toContain('Review your paper strategies');
+		expect(target.textContent).not.toContain('Wallet balance could not be verified');
+		expect(target.textContent).toContain('Connect provider');
+		expect(target.textContent!.indexOf('Connect provider')).toBeGreaterThan(target.textContent!.indexOf('Review your paper strategies'));
+	});
+
 	it('falls back to a paper-only state when nothing trades real money', async () => {
 		const paperOnly = buildFleet([]);
 		mockBackend({ ...DASHBOARD, live_strategy_count: 0 }, paperOnly, [OPEN_TRADES[1]]);
@@ -285,6 +360,26 @@ describe('live-first dashboard', () => {
 		const resume = target.querySelector('a[href^="/backtest/new"]');
 		expect(resume?.getAttribute('href')).toBe('/backtest/new?example=1&resume=1');
 		expect(resume?.textContent).toContain('Resume');
+	});
+
+	it('keeps the signed shared-account status distinct from an empty strategy fleet', async () => {
+		const fleet = buildFleet([]);
+		mockBackend({ ...DASHBOARD, account: { network: 'testnet' }, live_strategy_count: 0 }, fleet, []);
+		apiMocks.getForvenRisk.mockResolvedValueOnce({ ...RISK, portfolio_budget_live: { positions: [] } });
+		pilotFixture.set({ mode: 'pool', view: snapshot(Date.now()).current, reason: null });
+		await render(fleet);
+		expect(text(target, 'live-status-bar')).toContain('Testnet · Running · 2 open strategy positions');
+		expect(text(target, 'live-status-bar')).not.toContain('Paper only');
+	});
+
+	it('retains the reported bot and distinguishes activity from configured mode', async () => {
+		const fleet = { ...buildFleet([]), live_bots_armed: 1 };
+		mockBackend({ ...DASHBOARD, live_strategy_count: 0 }, fleet, []);
+		apiMocks.getForvenRisk.mockResolvedValueOnce({ ...RISK, portfolio_budget_live: { positions: [] } });
+		await render(fleet);
+		expect(text(target, 'live-mode')).toContain('mainnet · 1 bot · configured for paper');
+		expect(text(target, 'live-status-bar')).toContain('Counts disagree · Review exposure');
+		expect(target.querySelector('[data-testid="no-live"]')).toBeNull();
 	});
 
 	it('keeps live mode visible when the last position is closed', async () => {
@@ -311,7 +406,7 @@ describe('live-first dashboard', () => {
 		mockBackend({ ...DASHBOARD, live_strategy_count: 0 }, empty, []);
 		await render(empty);
 		expect(text(target, 'live-mode')).toContain('Live · mainnet');
-		expect(target.textContent).toContain('Check live trades');
+		expect(text(target, 'live-status-bar')).toContain('Counts disagree · Review exposure');
 		expect(target.textContent).not.toContain('Paper only');
 	});
 
@@ -320,7 +415,7 @@ describe('live-first dashboard', () => {
 		mockBackend(DASHBOARD, empty, []);
 		await render(empty);
 		expect(text(target, 'live-mode')).toContain('Live · mainnet · 2 strategies');
-		expect(target.textContent).toContain('Check live trades');
+		expect(text(target, 'live-status-bar')).toContain('Counts disagree · Review exposure');
 		expect(target.querySelector('[data-testid="no-live"]')).toBeNull();
 	});
 

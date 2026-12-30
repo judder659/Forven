@@ -39,7 +39,7 @@ def _insert_trade(conn, sid: str, i: int, asset: str, *, status: str, pnl_usd: f
         "pnl_usd, execution_type, opened_at, closed_at, signal_data) "
         "VALUES (?, ?, ?, ?, 'long', ?, ?, ?, ?, 1, ?, 'paper', ?, ?, ?)",
         (f"t-{sid}-{i}", sid, sid, asset, status, entry, entry if status == "CLOSED" else None, size, pnl_usd,
-         opened, closed, json.dumps({"container_weight": 0.5})),
+         opened, closed, json.dumps({"container_weight": 0.5, "pnl_is_equity_fraction": True})),
     )
 
 
@@ -243,3 +243,14 @@ def test_scanner_records_each_added_coin_from_when_it_was_added(forven_db):
     coins, since = scanner._paper_container("S-SC", {"asset": "BTC"})
     assert coins == ["BTC", "SOL", "ADA"]
     assert since == {"BTC": FROZEN_AT, "SOL": FROZEN_AT, "ADA": "2026-10-20T16:00:00+00:00"}
+
+
+def test_incomplete_coin_results_expose_only_the_measured_subtotal() -> None:
+    rows = multi_coin.coin_breakdown(
+        [{"coin": "BTC", "pnl": -.25}, {"coin": "BTC", "pnl": None}, {"coin": "ETH", "pnl": 0}],
+        [], ["BTC", "ETH"], "BTC",
+    )
+    btc, eth = rows
+    assert btc["closed_count"] == 2 and btc["measured_count"] == 1 and btc["incomplete_count"] == 1
+    assert btc["measured_net_pnl_usd"] == -.25 and btc["realized_pnl_usd"] is None
+    assert eth["measurement_status"] == "complete" and eth["realized_pnl_usd"] == 0

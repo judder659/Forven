@@ -101,59 +101,47 @@
 		role="alert"
 		data-testid="critical-alerts-banner"
 	>
-		<div class="flex items-center gap-2 px-4 py-1.5">
-			<span
-				class="border border-red-900 bg-red-500/10 px-1.5 py-px font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-red-400"
-			>
+		<div class="flex flex-wrap items-center gap-x-2 gap-y-1.5 px-3 py-2 sm:px-4">
+			<span class="border border-red-900 bg-red-500/10 px-1.5 py-px font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-red-300">
 				Critical
 			</span>
-			<span class="text-red-400 font-bold" data-testid="critical-alerts-count">
+			<span class="font-bold text-red-300" data-testid="critical-alerts-count">
 				{alerts.length} alert{alerts.length === 1 ? '' : 's'}
 			</span>
-			<span class="text-red-400/80 truncate min-w-0" title={latest.message}>
-				{#if latest.component}<span class="font-mono text-red-400">{latest.component}</span> —{/if}
+			{#if latest.timestamp}
+				<span class="whitespace-nowrap text-red-300">{formatRelative(latest.timestamp)}</span>
+			{/if}
+			<span class="min-w-0 basis-full text-red-200 [overflow-wrap:anywhere] md:basis-48 md:grow">
+				{#if latest.component}<span class="font-mono text-red-300">{latest.component}</span> —{/if}
 				{latest.message}
 			</span>
-			{#if latest.timestamp}
-				<span class="text-red-400/60 whitespace-nowrap">{formatRelative(latest.timestamp)}</span>
-			{/if}
-			{#if restCount > 0}
-				<button
-					type="button"
-					class="rounded-md ml-auto px-2 py-0.5 border border-red-900 text-red-400 hover:bg-red-500/10 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-red-500 whitespace-nowrap"
-					on:click={() => (expanded = !expanded)}
-					aria-expanded={expanded}
-					data-testid="critical-alerts-toggle"
-				>
-					{expanded ? 'Show less' : `+${restCount} more`}
-				</button>
-			{/if}
-			<button
-				type="button"
-				class="rounded-md {restCount > 0 ? '' : 'ml-auto'} px-2 py-0.5 border border-red-900 text-red-400 hover:bg-red-500/10 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-red-500 whitespace-nowrap"
+			<button type="button"
+				class="min-h-8 rounded-md border border-red-900 px-2 py-1 text-red-300 hover:bg-red-500/10"
+				on:click={() => (expanded = !expanded)}
+				aria-expanded={expanded}
+				data-testid="critical-alerts-toggle">
+				{expanded ? 'Show less' : restCount ? `+${restCount} more` : 'Details'}
+			</button>
+			<button type="button"
+				class="min-h-8 rounded-md border border-red-900 px-2 py-1 text-red-300 hover:bg-red-500/10"
 				on:click={dismiss}
 				title="Hide these alerts. A new alert shows the banner again."
-				data-testid="critical-alerts-dismiss"
-			>
+				data-testid="critical-alerts-dismiss">
 				Dismiss
 			</button>
 		</div>
-		{#if expanded && restCount > 0}
-			<ul
-				class="border-t border-red-900 max-h-[160px] overflow-y-auto divide-y divide-red-900/40"
-				data-testid="critical-alerts-list"
-			>
-				{#each alerts.slice(1) as alert (alert.component + alert.message + alert.timestamp)}
-					<li class="px-4 py-1 flex items-baseline gap-2 text-red-400/90">
-						{#if alert.component}
-							<span class="font-mono text-red-400 whitespace-nowrap">{alert.component}</span>
+		{#if expanded}
+			<ul class="max-h-52 divide-y divide-red-900/40 overflow-y-auto border-t border-red-900" data-testid="critical-alerts-list">
+				{#each alerts as alert, index (alertKey(alert))}
+					<li class="space-y-1 px-3 py-2 text-red-200 [overflow-wrap:anywhere] sm:px-4">
+						{#if index > 0}
+							<p>{#if alert.component}<span class="font-mono text-red-300">{alert.component}</span> —{/if} {alert.message}</p>
 						{/if}
-						<span class="truncate min-w-0" title={alert.message}>{alert.message}</span>
-						{#if alert.timestamp}
-							<span class="ml-auto text-red-400/60 whitespace-nowrap">
-								{formatRelative(alert.timestamp)}
-							</span>
+						{#if alert.timestamp && Number.isFinite(Date.parse(alert.timestamp))}
+							<time class="block text-red-300" datetime={alert.timestamp}>{new Date(alert.timestamp).toLocaleString()}</time>
 						{/if}
+						{#if alert.action_taken}<p>{alert.action_taken}</p>{/if}
+						{#if index === 0}<a href="/diagnostics" class="inline-block underline">Open diagnostics</a>{/if}
 					</li>
 				{/each}
 			</ul>

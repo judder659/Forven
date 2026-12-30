@@ -127,7 +127,7 @@
 				<p class="py-2" role="status">Updating rechecks…</p>
 			{:else}
 				{#if snapshot.items.some(item => item.status === 'held' && item.retry_token)}
-					<p class="mt-2">After fixing a data or runtime issue, recheck the saved settings. A pass can resume paper entries. Probation still requires a separate review.</p>
+					<p class="mt-2">Review the reason and the saved settings before rechecking. A pass can resume paper entries. Probation still requires a separate review.</p>
 				{/if}
 				<ul class="mt-1 divide-y divide-sc-line">
 					{#each snapshot.items as item (item.strategy_id)}

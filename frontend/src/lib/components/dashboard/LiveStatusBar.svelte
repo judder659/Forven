@@ -7,22 +7,16 @@
 	 */
 	import type { ForvenDashboardResponse, ForvenRiskStatus } from '$lib/api';
 	import type { LiveFleet } from '$lib/api/dashboard';
-	import { formatAge, killSwitchDisarmed, liveNetwork, parseTime, type liveActivity } from '$lib/utils/liveDashboard';
+	import SharedAccountBadge from '$lib/components/portfolio/SharedAccountBadge.svelte';
+	import { pilot } from '$lib/stores/pilot';
+	import { exposure } from '$lib/stores/exposure';
+	import { formatAge, killSwitchDisarmed, parseTime } from '$lib/utils/liveDashboard';
 
 	export let dashboard: ForvenDashboardResponse | null = null;
 	export let risk: ForvenRiskStatus | null = null;
 	export let fleet: LiveFleet | null = null;
 	export let now = Date.now();
-	export let activity: ReturnType<typeof liveActivity>;
-	export let loading: boolean;
-
-	$: ({ strategyCount, botCount, positionCount, live } = activity);
-	$: network = liveNetwork(dashboard);
-	$: armedLabel = [
-		strategyCount > 0 ? `${strategyCount} ${strategyCount === 1 ? 'strategy' : 'strategies'}` : '',
-		botCount > 0 ? `${botCount} ${botCount === 1 ? 'bot' : 'bots'}` : '',
-		positionCount > 0 ? `${positionCount} open ${positionCount === 1 ? 'position' : 'positions'}` : '',
-	].filter(Boolean).join(' + ');
+	$: ({ live, network, detail, mode } = $exposure);
 	$: tradingAllowed = accountPolicy(dashboard, risk);
 	$: killActive = Boolean(risk?.kill_switch_active);
 	$: killDisarmed = killSwitchDisarmed(risk);
@@ -46,27 +40,33 @@
 	class="flex flex-wrap items-center gap-x-2 gap-y-1.5 text-[13px] font-medium"
 	data-testid="live-status-bar"
 >
-	{#if live}
+	{#if $pilot.mode === 'pool' || $pilot.mode === 'unknown'}
+		<SharedAccountBadge />
+	{:else if $pilot.mode === 'checking'}
+		<span class="{chip} {calm}">Checking execution…</span>
+	{:else if live}
 		<span
 			class="{chip} flex items-center gap-2 {network === 'mainnet' ? bad : network === 'testnet' ? good : warn}"
 			title={network === 'mainnet' ? 'Mainnet orders use real funds' : network === 'testnet' ? 'Testnet orders are simulated' : 'Check the exchange network'}
 			data-testid="live-mode"
 		>
-			Live · {network === 'testnet' ? 'testnet (simulated)' : network ?? 'network unknown'} · {armedLabel}
+			Live · {network === 'testnet' ? 'testnet (simulated)' : network ?? 'network unknown'} · {detail}
+			{#if mode} · configured for {mode}{/if}
+			{#if !$exposure.current} · {$exposure.checking ? 'Checking exposure' : 'last known'}{/if}
 		</span>
-	{:else if loading}
-		<span class="{chip} {calm}">Loading live status…</span>
-	{:else if activity.liveIdle}
+	{:else if $exposure.checking}
+		<span class="{chip} {calm}">Checking exposure · {network ?? 'network unknown'}</span>
+	{:else if $exposure.liveIdle}
 		<span class="{chip} {network === 'testnet' ? good : bad}" data-testid="live-mode">
 			Live mode · {network ?? 'network unknown'} · no open positions
 		</span>
-	{:else if activity.paperOnly}
-		<span class="{chip} {calm} font-bold" data-testid="live-mode">Paper only · no live strategies</span>
+	{:else if $exposure.paperOnly}
+		<span class="{chip} {calm} font-bold" data-testid="live-mode">Paper only · {network ?? 'network unknown'} · no live strategies</span>
 	{:else}
-		<span class="{chip} {warn}" data-testid="live-mode">Live status unknown</span>
+		<span class="{chip} {warn}" data-testid="live-mode">Live status unknown · {network ?? 'network unknown'}</span>
 	{/if}
-	{#if activity.mismatch}
-		<a class="{chip} {warn} underline" href="/live-trades">Counts disagree. Check live trades →</a>
+	{#if ($pilot.mode === 'slots' || $pilot.mode === 'compare') && $exposure.mismatch && !$exposure.checking}
+		<a class="{chip} {warn} underline" href="/live-trades">Counts disagree · Review exposure →</a>
 	{/if}
 
 	{#if dashboard}

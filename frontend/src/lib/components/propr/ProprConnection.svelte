@@ -107,9 +107,9 @@
 			}
 			sent = true;
 			if (saving) {
-				const receipt = await setProprApiKey(draft.trim());
+				const receipt = await setProprApiKey(draft.trim(), before.credential_revision);
 				if (receipt?.ok !== true || receipt.status?.enabled !== true || receipt.status.api_key_configured !== true) throw new Error();
-			} else if ((await clearProprApiKey())?.ok !== true) throw new Error();
+			} else if ((await clearProprApiKey(before.credential_revision))?.ok !== true) throw new Error();
 			const after = await getProprStatus(false);
 			if (after.environment_key === true) {
 				message = 'The server environment controls the active key. Check it before relying on this change.';
@@ -118,8 +118,10 @@
 				warning = false;
 				message = saving ? 'Propr key saved. Test the connection to verify access.' : 'Saved Propr key removed.';
 			} else message = uncertain;
-		} catch {
-			message = sent ? uncertain : 'Could not verify the current settings. Refresh before changing the key.';
+		} catch (error) {
+			message = (error as { status?: number })?.status === 409
+				? 'The key changed or a mirror run is in progress. Refresh before editing the connection.'
+				: sent ? uncertain : 'Could not verify the current settings. Refresh before changing the key.';
 		} finally {
 			review = null;
 			if (sent) {
@@ -201,7 +203,7 @@
 				<button type="button" class="terminal-button" disabled={!!busy} on:click={() => edit('')}>Discard draft</button>
 			{/if}
 			{#if mirrorEnabled}
-				<p class="rounded-md border border-amber-500/40 bg-amber-500/5 px-3 py-2 text-xs">The strategy mirror is on. It may send new trades using the active key.</p>
+				<p class="rounded-md border border-amber-500/40 bg-amber-500/5 px-3 py-2 text-xs">The mirror is on. A key for a different challenge pauses it. Check any open orders on the original account before switching.</p>
 			{/if}
 			{#if configured}
 				<div class="flex flex-wrap items-center gap-2 border-t border-sc-line pt-3">
@@ -239,6 +241,9 @@
 							{!verified || typeof permission.value !== 'boolean' ? 'Unverified' : permission.value ? 'Allowed' : 'Blocked'}
 						</span>
 					</div>
+					{#if verified && !permission.value && (permission.label === 'New positions' ? status.entry_block : status.exit_block)}
+						<p class="text-xs text-amber-400">{permission.label === 'New positions' ? status.entry_block : status.exit_block}</p>
+					{/if}
 					<p class="text-xs leading-5 text-sc-ink2">{permission.detail}</p>
 				</div>
 			{/each}

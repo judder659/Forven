@@ -291,21 +291,28 @@ def test_kernel_open_live_reports_open_failure(monkeypatch, forven_db, liquid_ma
 
 # ─── run_scan single-flight (RACE-1) ─────────────────────────────────────────────
 
-def test_run_scan_single_flights_execution(monkeypatch):
+def test_run_scan_single_flights_execution(monkeypatch: pytest.MonkeyPatch) -> None:
     import forven.scanner as sc
 
     monkeypatch.setattr(sc, "_scanner_execution_enabled", lambda: True)
     calls = []
-    monkeypatch.setattr(sc, "_run_scan_impl", lambda *, execute_positions=True: calls.append(execute_positions) or {"ok": True})
+    def scan(*, execute_positions: bool = True, live_only: bool = False) -> dict[str, bool]:
+        calls.append((execute_positions, live_only))
+        return {"ok": True}
+
+    monkeypatch.setattr(sc, "_run_scan_impl", scan)
 
     # Simulate a concurrent execution scan already holding the lock.
     assert sc._RUN_SCAN_EXEC_LOCK.acquire(blocking=False)
     try:
         sc.run_scan(execute_positions=True)
+        assert sc.run_scan(execute_positions=True, live_only=True)["mode"] == "live_only_skipped"
     finally:
         sc._RUN_SCAN_EXEC_LOCK.release()
-    assert calls == [False]  # degraded to signal-only, never interleaved execution
+    assert calls == [(False, False)]  # degraded to signal-only, never interleaved execution
 
     # Lock free -> the next scan executes normally.
     sc.run_scan(execute_positions=True)
-    assert calls[-1] is True
+    assert calls[-1] == (True, False)
+    sc.run_scan(execute_positions=True, live_only=True)
+    assert calls[-1] == (True, True)

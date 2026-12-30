@@ -1,6 +1,7 @@
 /** Trade statistics and the forward-vs-backtest verdict for the trading desk. */
-import type { FleetBacktestOos } from '$lib/api/dashboard';
+import type { FleetBacktestOos, LiveFleetStrategy } from '$lib/api/dashboard';
 import type { DeskFill, DeskMode } from '$lib/api/desk';
+import { coverageNote, measuredNet } from '$lib/utils/netMeasurement';
 import { fmtPct, num, parseTs } from './format';
 
 export function mean(values: number[]): number | null {
@@ -39,17 +40,23 @@ export function poissonCdf(k: number, lambda: number): number {
 }
 
 export interface TradeStats {
-	/** Closed trades with a net P&L, oldest first. */
+	/** All loaded closed trades, including unmeasured ones, oldest first. */
 	closed: DeskFill[];
 	n: number;
 	wins: number;
 	losses: number;
-	net: number;
+	net: number | null;
+	/** A subtotal can only be displayed with its measurement coverage. */
+	measuredNet: number | null;
+	measuredCount: number;
+	coverage: string;
+	/** A capped, unavailable or inconsistent feed also invalidates per-day groupings. */
+	historyGap: boolean;
 	profitFactor: number | null;
 	/** Mean net P&L per trade as a percent of the capital it was sized from. */
 	avgPctOfCapital: number | null;
 	avgHoldHours: number | null;
-	costs: number;
+	costs: number | null;
 	best: number | null;
 	worst: number | null;
 	failed: number;
@@ -64,18 +71,57 @@ export interface TradeStats {
 	firstOpened: number | null;
 }
 
+export function closeCoverage(closed: number, measured: number): string {
+	return coverageNote({ measured_count: measured, incomplete_count: closed - measured });
+}
+
+/** A partial sample cannot support a lifetime result or a performance verdict. */
+function withholdResults(stats: TradeStats, coverage: string): TradeStats {
+	return {
+		...stats, coverage, net: null, costs: null, profitFactor: null, avgPctOfCapital: null,
+		best: null, worst: null, cumulative: [], timeline: [],
+	};
+}
+
+export type FillHistory = 'loading' | 'unavailable' | 'truncated' | 'complete';
+
+/** The fleet counts all closes. The fills feed may be capped or one refresh behind it. */
+export function checkHistory(
+	stats: TradeStats, trades?: LiveFleetStrategy['trades'], history: FillHistory = 'complete',
+): TradeStats {
+	const scoreCount = num(trades?.closed);
+	const scoreNote = coverageNote(trades);
+	const missingScore = scoreCount !== null && scoreCount > 0 && measuredNet(trades) === null;
+	const mismatch = (scoreCount !== null && scoreCount !== stats.n) ||
+		(trades?.measured_count != null && trades.measured_count !== stats.measuredCount);
+	const capped = history === 'truncated' && scoreCount === null;
+	const unavailable = history === 'loading' || history === 'unavailable';
+	if (!unavailable && !mismatch && !capped && (stats.net === null || (!scoreNote && !missingScore))) {
+		return stats;
+	}
+	const note = scoreNote || (missingScore ? 'Net unavailable' : history === 'loading' ? 'Loading fills'
+		: history === 'unavailable' ? 'Fill history unavailable' : 'Fill history incomplete');
+	return withholdResults({
+		...stats, n: Math.max(stats.n, scoreCount ?? 0), measuredNet: null, avgHoldHours: null, historyGap: true,
+	}, note);
+}
+
 export function statsFor(fills: DeskFill[]): TradeStats {
 	const closed = fills
-		.filter((fill) => String(fill.status).toUpperCase() === 'CLOSED' && num(fill.net_pnl_usd) !== null)
+		.filter((fill) => String(fill.status).toUpperCase() === 'CLOSED')
 		.sort((a, b) => (parseTs(a.closed_at) ?? 0) - (parseTs(b.closed_at) ?? 0));
-	const nets = closed.map((fill) => Number(fill.net_pnl_usd));
+	const values = closed.map(measuredNet);
+	const nets = values.filter((value): value is number => value !== null);
+	const coverage = closeCoverage(closed.length, nets.length);
 	const gains = nets.filter((v) => v > 0);
 	const losses = nets.filter((v) => v < 0);
 	const grossProfit = gains.reduce((a, b) => a + b, 0);
 	const grossLoss = losses.reduce((a, b) => a + b, 0);
-	const pctOfCapital = closed
-		.filter((fill) => (num(fill.slice_usd) ?? 0) > 0)
-		.map((fill) => (Number(fill.net_pnl_usd) / Number(fill.slice_usd)) * 100);
+	const pctOfCapital = closed.flatMap((fill, index) => {
+		const slice = num(fill.slice_usd);
+		const net = values[index];
+		return net !== null && slice !== null && slice > 0 ? [(net / slice) * 100] : [];
+	});
 	const holds = closed
 		.map((fill) => {
 			const opened = parseTs(fill.opened_at);
@@ -85,22 +131,27 @@ export function statsFor(fills: DeskFill[]): TradeStats {
 		.filter((value): value is number => value !== null);
 	const cumulative = [0];
 	for (const value of nets) cumulative.push(cumulative[cumulative.length - 1] + value);
-	const timeline = closed.map((fill, index) => ({ time: parseTs(fill.closed_at) ?? 0, cum: cumulative[index + 1] }));
+	const timeline = coverage ? [] : closed.map((fill, index) => ({ time: parseTs(fill.closed_at) ?? 0, cum: cumulative[index + 1] }));
+	const costs = closed.map((fill) => num(fill.costs_usd));
 	const slices = closed.map((fill) => num(fill.slice_usd) ?? 0).filter((slice) => slice > 0);
 	const opens = fills
 		.filter((fill) => String(fill.status).toUpperCase() !== 'FAILED')
 		.map((fill) => parseTs(fill.opened_at))
 		.filter((value): value is number => value !== null);
-	return {
+	const stats = {
 		closed,
 		n: closed.length,
 		wins: gains.length,
 		losses: losses.length,
 		net: grossProfit + grossLoss,
+		measuredNet: nets.length ? grossProfit + grossLoss : null,
+		measuredCount: nets.length,
+		coverage,
+		historyGap: false,
 		profitFactor: grossLoss < 0 ? grossProfit / Math.abs(grossLoss) : null,
 		avgPctOfCapital: mean(pctOfCapital),
 		avgHoldHours: mean(holds),
-		costs: closed.reduce((sum, fill) => sum + (num(fill.costs_usd) ?? 0), 0),
+		costs: costs.every((cost) => cost !== null) ? costs.reduce((sum, cost) => sum + cost, 0) : null,
 		best: nets.length ? Math.max(...nets) : null,
 		worst: nets.length ? Math.min(...nets) : null,
 		failed: fills.filter((fill) => String(fill.status).toUpperCase() === 'FAILED').length,
@@ -110,6 +161,7 @@ export function statsFor(fills: DeskFill[]): TradeStats {
 		sliceSum: slices.reduce((sum, slice) => sum + slice, 0),
 		firstOpened: opens.length ? Math.min(...opens) : null,
 	};
+	return coverage ? withholdResults(stats, coverage) : stats;
 }
 
 export type Severity = 'fail' | 'caution' | 'info';
@@ -155,7 +207,7 @@ export function expectation(input: {
 	const bt = input.backtest;
 	const btTrades = num(bt?.total_trades);
 	const btMonths = num(bt?.backtest_months);
-	if (!bt || !btTrades || !btMonths) return null;
+	if (!bt || !btTrades || !btMonths || input.stats.net === null) return null;
 	const noun = input.mode === 'live' ? 'live' : 'paper';
 	const months = input.since !== null ? Math.max(0, (input.now - input.since) / MONTH_MS) : null;
 	const rate = btTrades / btMonths;
@@ -192,7 +244,8 @@ export function expectation(input: {
 		};
 	}
 
-	const winRate = num(bt.win_rate) ?? 0;
+	const winRate = num(bt.win_rate);
+	if (winRate === null || winRate < 0 || winRate > 1) return null;
 	const expectedWins = n * winRate;
 	const pWins = binomCdf(wins, n, winRate);
 	const small = n < 10;

@@ -25,6 +25,15 @@ LIVE_AGENTS: dict[str, dict[str, str]] = {
     "full-stack-engineer": {"name": "Full-Stack Engineer", "channel": "development"},
 }
 
+# A packet reviewer has no ordinary worker account. Keeping this identity
+# separate also excludes it from seeding, tool roles, ownership and delegation.
+# '@' is outside the valid custom slug alphabet. Existing agents named
+# 'skeptic' retain their ID, settings, workspaces and permission assignments.
+SKEPTIC_ID = "@skeptic"
+SKEPTIC_IDENTITIES = frozenset({SKEPTIC_ID, "role:skeptic", f"role:{SKEPTIC_ID}"})
+REVIEW_TASK_TYPE = "review_experiment"
+SCOPED_AGENTS = {SKEPTIC_ID: {"name": "Skeptic", "role": "Review supplied experiment evidence only."}}
+
 # Agents the Brain may delegate tasks to (assign_agent_task roster).
 BRAIN_AGENT_IDS: list[str] = [
     "quant-researcher",
@@ -131,6 +140,7 @@ AGENT_CHANNEL_MAP: dict[str, str] = {
 
 AGENT_LABELS: dict[str, str] = {
     **{agent_id: info["name"] for agent_id, info in LIVE_AGENTS.items()},
+    **{agent_id: info["name"] for agent_id, info in SCOPED_AGENTS.items()},
     "backtest-engineer": "Simulation Agent",
     "execution-trader": "Execution Trader",
 }
@@ -151,6 +161,12 @@ def normalize_agent_id(agent_id: str | None) -> str:
     """Lowercase and map retired/legacy agent ids to their successors."""
     normalized = str(agent_id or "").strip().lower()
     return LEGACY_AGENT_ALIASES.get(normalized, normalized)
+
+
+def is_experiment_review(agent_id: str | None, task_type: str | None = None) -> bool:
+    """Either marker confines the call, even if its other marker is missing or wrong."""
+    identity = normalize_agent_id(agent_id)
+    return identity in SKEPTIC_IDENTITIES or str(task_type or "").strip().lower() == REVIEW_TASK_TYPE
 
 
 def normalize_strategy_owner(value: str | None) -> str | None:

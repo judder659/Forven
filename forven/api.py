@@ -73,6 +73,7 @@ from forven.routers.backtesting import router as backtesting_router
 from forven.routers.breadth import router as breadth_router
 from forven.routers.live_netting import router as live_netting_router
 from forven.routers.netting_shadow import router as netting_shadow_router
+from forven.routers.portfolio import router as portfolio_router
 from forven.routers.probation import router as probation_router
 from forven.routers.lifecycle import router as lifecycle_router
 from forven.routers.verdict import router as verdict_router
@@ -88,6 +89,7 @@ from forven.routers.strategy_guard import router as strategy_guard_router
 from forven.routers.skills import router as skills_router
 from forven.routers.health import router as health_router
 from forven.routers.ideas import router as ideas_router
+from forven.routers.research_missions import router as research_missions_router
 from forven.lab_dormancy import quiesce_regime_lab
 from forven.lab_features import regime_lab_enabled
 from forven.runtime_host import runtime_process_enabled, start_runtime_process_supervisor
@@ -552,12 +554,23 @@ async def lifespan(_app: FastAPI):
     _runtime_retry: threading.Thread | None = None
     _runtime_retry_task: asyncio.Task | None = None
 
+    # During a rolling reload a ready replacement usually overlaps its
+    # predecessor by a few seconds. Probe the unchanged singleton lock more
+    # often at startup. Retain the normal delay on actual errors or a stable
+    # standby, and never start loops without ownership.
+    fast_lock_checks = 20
+
+    def _handoff_delay() -> float:
+        return min(1.0, _RUNTIME_LOCK_RETRY_SECONDS) if fast_lock_checks else _RUNTIME_LOCK_RETRY_SECONDS
+
     def _try_runtime_handoff() -> bool:
-        nonlocal _api_runtime_lock_held
+        nonlocal _api_runtime_lock_held, fast_lock_checks
         try:
             if not acquire_runtime_worker_lock():
+                fast_lock_checks = max(0, fast_lock_checks - 1)
                 return False
         except (OSError, RuntimeError):
+            fast_lock_checks = 0
             log.exception("Could not check runtime ownership. Retrying in 30 seconds.")
             return False
         if _runtime_lock_retry_stop.is_set():
@@ -567,6 +580,7 @@ async def lifespan(_app: FastAPI):
         try:
             _start_runtime_workers()
         except Exception:
+            fast_lock_checks = 0
             log.exception("Deferred runtime worker start failed. Retrying in 30 seconds.")
             release_runtime_worker_lock()
             _api_runtime_lock_held = False
@@ -575,14 +589,14 @@ async def lifespan(_app: FastAPI):
         return True
 
     def _retry_on_thread() -> None:
-        while not _runtime_lock_retry_stop.wait(_RUNTIME_LOCK_RETRY_SECONDS):
+        while not _runtime_lock_retry_stop.wait(_handoff_delay()):
             if _try_runtime_handoff():
                 return
 
     async def _retry_on_event_loop() -> None:
         # Async workers must be created on the API event loop itself.
         while not _runtime_lock_retry_stop.is_set():
-            await asyncio.sleep(_RUNTIME_LOCK_RETRY_SECONDS)
+            await asyncio.sleep(_handoff_delay())
             if _runtime_lock_retry_stop.is_set() or _try_runtime_handoff():
                 return
 
@@ -603,8 +617,7 @@ async def lifespan(_app: FastAPI):
         else:
             log.info(
                 "API runtime worker lock not acquired; another process owns "
-                "background loops — retrying every 30s in case the owner is a "
-                "dying process."
+                "background loops. Checking for handoff every second for 20s, then every 30s."
             )
             if _runtime_thread_mode:
                 _runtime_retry = threading.Thread(target=_retry_on_thread, name="forven-runtime-lock-retry", daemon=True)
@@ -760,6 +773,7 @@ app.include_router(status_router)
 app.include_router(diagnostics_router)
 app.include_router(notifications_router)
 app.include_router(ideas_router)
+app.include_router(research_missions_router)
 app.include_router(approvals_router)
 app.include_router(ops_router)
 app.include_router(analytics_router)
@@ -794,6 +808,7 @@ if not _is_beta_build():
     app.include_router(webhooks_router)
 app.include_router(backtesting_router)
 app.include_router(lifecycle_router)
+app.include_router(portfolio_router)
 app.include_router(probation_router)
 app.include_router(netting_shadow_router)
 app.include_router(live_netting_router)

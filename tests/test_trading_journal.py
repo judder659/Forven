@@ -36,12 +36,12 @@ def _trade(tid: str, sid: str, *, status: str = "CLOSED", execution_type: str = 
             INSERT INTO trades
             (id, strategy, strategy_id, asset, direction, entry_price, exit_price, signal_entry_price,
              entry_slippage_bps, size, leverage, status, execution_type, pnl_usd, opened_at, closed_at,
-             failure_reason, signal_data, book)
-            VALUES (?, ?, ?, 'ETH', 'short', 2665.7, 2735.5, 2664.11, -5.97, 0.0241, 2, ?, ?, ?, ?, ?, ?, ?, 'short')
+             failure_reason, signal_data, book, fees_pct)
+            VALUES (?, ?, ?, 'ETH', 'short', 2665.7, 2735.5, 2664.11, -5.97, 0.0241, 2, ?, ?, ?, ?, ?, ?, ?, 'short', 0)
             """,
             (tid, sid, sid, status, execution_type, pnl_usd, opened.isoformat(),
              closed.isoformat() if closed else None, failure_reason,
-             json.dumps(signal_data) if signal_data else None),
+             json.dumps({"funding_usd": 0, **(signal_data or {})})),
         )
 
 

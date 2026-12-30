@@ -9,8 +9,8 @@
 	export let checked: number;
 	export let now: number;
 
-	$: halt = mirror?.halt;
-	$: slice = mirror?.capital_slice;
+	$: halt = overview?.limits ?? mirror?.halt;
+	$: slice = overview?.capital_slice ?? mirror?.capital_slice;
 	$: venueEquity = overview?.status?.account_value;
 	$: useVenue = measured(venueEquity) && !venueStale;
 	$: equity = useVenue ? venueEquity : halt?.equity;
@@ -18,7 +18,7 @@
 		? halt.equity - halt.day_start_equity : null;
 	// Use both operands from one mirror check. An earlier challenge can outlive a key change.
 	$: net = measured(halt?.equity) && measured(halt?.starting_balance) ? halt.equity - halt.starting_balance : null;
-	$: previous = mirrorStale || !Number.isFinite(timestamp(halt?.checked_at)) || now - timestamp(halt?.checked_at) > 180_000;
+	$: previous = (halt?.preview ? venueStale : mirrorStale) || !Number.isFinite(timestamp(halt?.checked_at)) || now - timestamp(halt?.checked_at) > 180_000;
 	$: limits = [
 		{ title: 'Daily loss', value: halt?.daily_loss, cap: halt?.daily_loss_limit_usd,
 			line: halt?.daily_halt_at_usd, note: 'Pause', goal: false },
@@ -46,27 +46,28 @@
 			</div>
 		</div>
 		<div class="bg-sc-panel p-3 sm:p-4">
-			<div class="label">Mirror change</div>
+			<div class="label">Challenge change</div>
 			<div class={'mt-1 text-xl font-semibold tabular-nums sm:text-2xl ' + toneOf(net)}>{signedUsd(net)}</div>
 			<div class="mt-1 text-xs text-sc-ink3">{measured(halt?.starting_balance) ? 'From ' + fmtUsd(halt?.starting_balance) : 'Start balance unavailable'}</div>
 		</div>
 		<div class="bg-sc-panel p-3 sm:p-4">
 			<div class="label">{halt?.daily_rule_fully_enforced === false ? 'Since first reading' : halt?.day === new Date(now).toISOString().slice(0, 10) ? 'Today · UTC' : 'Daily change · UTC'}</div>
 			<div class={'mt-1 text-xl font-semibold tabular-nums sm:text-2xl ' + toneOf(daily)}>{signedUsd(daily)}</div>
-			<div class="mt-1 text-xs text-sc-ink3">Mirror {halt?.day ? '· ' + halt.day : 'day change'}</div>
+			<div class="mt-1 text-xs text-sc-ink3">{halt?.preview && !measured(daily) ? 'No daily reading yet' : halt?.day ? 'Mirror · ' + halt.day : 'Mirror day change'}</div>
 		</div>
 		<div class="bg-sc-panel p-3 sm:p-4">
 			<div class="label">Base risk per trade</div>
 			<div class="mt-1 text-xl font-semibold tabular-nums text-sc-ink sm:text-2xl">{fmtUsd(slice?.risk_usd_per_trade)}</div>
 			<div class="mt-1 text-xs text-sc-ink3">{measured(slice?.risk_pct) && measured(slice?.slice_usd)
-				? slice.risk_pct + '% of ' + fmtUsd(slice.slice_usd) + ' per strategy' : 'Awaiting position size'}</div>
+				? slice.risk_pct + '% of ' + fmtUsd(slice.slice_usd) + ' per strategy'
+				: mirror?.risk_pct && !Object.keys(mirror.strategies).length ? mirror.risk_pct + '% · Select strategies to size trades' : 'Awaiting position size'}</div>
 		</div>
 	</div>
 	{#if halt?.checked_at}
 		<div class="border-t border-sc-line bg-sc-panel px-3 py-3 sm:px-4">
 			<div class="mb-3 flex flex-wrap items-center justify-between gap-1">
 				<h2 class="text-sm font-semibold text-sc-ink">Challenge limits</h2>
-				<span class="text-xs text-sc-ink3" class:text-amber-400={previous}>{previous ? 'Last known mirror limits' : 'Mirror check'} · {fmtWhen(halt.checked_at)}</span>
+				<span class="text-xs text-sc-ink3" class:text-amber-400={previous}>{halt.preview ? previous ? 'Last limit preview' : 'Venue preview' : previous ? 'Last known mirror limits' : 'Mirror check'} · {fmtWhen(halt.checked_at)}</span>
 			</div>
 			<div class="grid min-w-0 gap-4 md:grid-cols-3 md:gap-7">
 				{#each limits as item}
@@ -96,6 +97,9 @@
 					</div>
 				{/each}
 			</div>
+			{#if halt.preview && !measured(halt.daily_loss)}
+				<p class="mt-3 text-xs text-sc-ink3">The mirror has no opening balance for this day. Check daily loss at Propr before enabling new entries.</p>
+			{/if}
 			<details class="mt-3 text-xs text-sc-ink3">
 				<summary class="cursor-pointer hover:text-sc-ink">Challenge rules and safeguards</summary>
 				<div class="mt-2 grid gap-2 leading-relaxed">

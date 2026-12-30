@@ -368,7 +368,7 @@ def test_reconcile_exchange_positions_flags_duplicate_sqlite_trades(forven_db, m
     monkeypatch.setattr(
         risk_mod,
         "_repair_position_protection",
-        lambda position, matched_trade, open_orders, price_map, testnet: (
+        lambda position, matched_trade, open_orders, price_map, testnet, expected_wallet=None: (
             {
                 "fully_protected": True,
                 "partially_protected": False,

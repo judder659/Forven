@@ -16,9 +16,12 @@ def test_expire_old_pending_tasks_respects_fresh_brain_callbacks(monkeypatch, tm
     db_path = tmp_path / "scheduler-expiry.db"
 
     with _connect(str(db_path)) as conn:
+        conn.execute("CREATE TABLE agents (id TEXT PRIMARY KEY, enabled INTEGER)")
+        conn.execute("INSERT INTO agents VALUES ('brain', 1)")
         conn.execute(
             """
             CREATE TABLE agent_tasks (
+                agent_id TEXT,
                 id INTEGER PRIMARY KEY,
                 status TEXT,
                 created_at TEXT,

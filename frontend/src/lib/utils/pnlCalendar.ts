@@ -1,9 +1,51 @@
 /** Pure UTC calendar helpers, formatting and fill aggregation for the P&L calendar. */
 import type { ForvenDailyPnlDayRef, ForvenDailyPnlEntry, ForvenDailyPnlResponse } from '$lib/api';
+import { hasMissingNet, measuredNet } from '$lib/utils/netMeasurement';
 import type { DeskFill } from '$lib/api/desk';
 import { MINUS, num, parseTs } from '$lib/utils/tradingDesk/format';
 
 export type CalendarPalette = 'emerald' | 'desk';
+export type CalendarBasis = 'net' | 'gross';
+
+/** Use one basis throughout the month, including weeks and rankings. */
+export function defaultCalendarBasis(data: ForvenDailyPnlResponse | null): CalendarBasis {
+	if (data && data.summary.trades > 0 && (hasMissingNet(data.summary) || data.summary.net_pnl == null)
+		&& Number.isFinite(data.summary.gross_pnl) && data.days.every(day => Number.isFinite(day.gross_pnl))) {
+		return 'gross';
+	}
+	return 'net';
+}
+
+export function calendarAmount(row: ForvenDailyPnlEntry | ForvenDailyPnlResponse['summary'], basis: CalendarBasis): number | null {
+	const amount = basis === 'gross' ? row.gross_pnl : hasMissingNet(row) ? null : row.net_pnl;
+	return Number.isFinite(amount) ? amount : null;
+}
+
+export function calendarDayStats(data: ForvenDailyPnlResponse, basis: CalendarBasis) {
+	// Preserve the server's rankings from unrounded net amounts.
+	if (basis === 'net') {
+		const s = data.summary;
+		return {
+			green: s.green_days, red: s.red_days, flat: s.flat_days, maxAbs: s.max_abs_day_pnl,
+			best: s.best_day && { date: s.best_day.date, amount: s.best_day.net_pnl },
+			worst: s.worst_day && { date: s.worst_day.date, amount: s.worst_day.net_pnl },
+		};
+	}
+	let green = 0, red = 0, flat = 0, maxAbs = 0;
+	let best: { date: string; amount: number } | null = null;
+	let worst: { date: string; amount: number } | null = null;
+	for (const day of data.days) {
+		const amount = calendarAmount(day, basis);
+		if (amount === null) continue;
+		if (amount > 0) green++;
+		else if (amount < 0) red++;
+		else flat++;
+		maxAbs = Math.max(maxAbs, Math.abs(amount));
+		if (!best || amount > best.amount) best = { date: day.date, amount };
+		if (!worst || amount < worst.amount) worst = { date: day.date, amount };
+	}
+	return { green, red, flat, maxAbs, best, worst };
+}
 
 export interface CalendarCell {
 	/** YYYY-MM-DD in UTC. */
@@ -18,7 +60,8 @@ export interface CalendarWeek {
 	index: number;
 	cells: CalendarCell[];
 	/** Sum of net P&L across in-month days in this Mon–Sun row. */
-	netPnl: number;
+	netPnl: number | null;
+	grossPnl: number | null;
 	trades: number;
 	tradingDays: number;
 }
@@ -90,8 +133,8 @@ export function formatShortDate(dateKey: string): string {
 }
 
 /** Signed USD label tailored for calendar cells; switches to compact K/M when wide. */
-export function formatCalendarUsd(value: number, compact = false): string {
-	if (!Number.isFinite(value)) return '—';
+export function formatCalendarUsd(value: number | null, compact = false): string {
+	if (value === null || !Number.isFinite(value)) return '—';
 	const abs = Math.abs(value);
 	const sign = value < 0 ? MINUS : value > 0 ? '+' : '';
 	if (abs >= 1_000_000) return `${sign}$${nf1.format(abs / 1_000_000)}M`;
@@ -111,7 +154,8 @@ export function pnlTextClass(value: number | null | undefined, palette: Calendar
 }
 
 /** Heat-tinted background and border rgba scaled by sqrt(|pnl| / maxAbs). */
-export function heatStyle(netPnl: number, maxAbs: number, palette: CalendarPalette = 'emerald'): string {
+export function heatStyle(netPnl: number | null, maxAbs: number, palette: CalendarPalette = 'emerald'): string {
+	if (netPnl === null) return 'border-style: dashed;';
 	if (!Number.isFinite(netPnl) || netPnl === 0) {
 		return 'background-color: rgba(149, 166, 189, 0.08); border-color: rgba(149, 166, 189, 0.28);';
 	}
@@ -149,7 +193,8 @@ export function buildCalendarWeeks(
 	const weeks: CalendarWeek[] = [];
 	for (let offset = 0; offset < totalCells; offset += 7) {
 		const cells: CalendarCell[] = [];
-		let netPnl = 0;
+		let netPnl: number | null = 0;
+		let grossPnl: number | null = 0;
 		let trades = 0;
 		let tradingDays = 0;
 		for (let col = 0; col < 7; col += 1) {
@@ -159,7 +204,10 @@ export function buildCalendarWeeks(
 			const key = dateKeyUtc(cursor);
 			const entry = inMonth ? byDate.get(key) ?? null : null;
 			if (entry) {
-				netPnl += entry.net_pnl;
+				const net = calendarAmount(entry, 'net');
+				const gross = calendarAmount(entry, 'gross');
+				netPnl = netPnl === null || net === null ? null : netPnl + net;
+				grossPnl = grossPnl === null || gross === null ? null : grossPnl + gross;
 				trades += entry.trades;
 				tradingDays += 1;
 			}
@@ -174,7 +222,8 @@ export function buildCalendarWeeks(
 		weeks.push({
 			index: weeks.length,
 			cells,
-			netPnl: Math.round(netPnl * 10_000) / 10_000,
+			netPnl: roundUsd(netPnl),
+			grossPnl: roundUsd(grossPnl),
 			trades,
 			tradingDays,
 		});
@@ -182,53 +231,41 @@ export function buildCalendarWeeks(
 	return weeks;
 }
 
-/** Aggregate already-loaded trading desk fills into a DailyPnlResponse for one UTC month. */
+function roundUsd(amount: number | null): number | null {
+	return amount === null ? null : Math.round(amount * 10_000) / 10_000;
+}
+
+function totals(trades: number, measured: number, net: number) {
+	const incomplete = trades - measured;
+	const status = !trades ? 'no_closes' : !incomplete ? 'complete' : measured ? 'partial' : 'unavailable';
+	return {
+		net_pnl: incomplete ? null : roundUsd(net),
+		measured_net_pnl_usd: measured ? roundUsd(net) : null,
+		measured_count: measured,
+		incomplete_count: incomplete,
+		measurement_status: status,
+	} as const;
+}
+
+/** One day can contain both measured and unresolved closes. Only complete days
+ * participate in calendar rankings. Counts and month sums use unrounded fills. */
 export function aggregateFillsByMonth(fills: DeskFill[], month: string): ForvenDailyPnlResponse {
 	const prefix = `${month}-`;
-	const map = new Map<string, ForvenDailyPnlEntry>();
-
+	const map = new Map<string, DeskFill[]>();
 	for (const fill of fills) {
 		if (String(fill.status ?? '').toUpperCase() !== 'CLOSED') continue;
 		const closedMs = parseTs(fill.closed_at);
-		const net = num(fill.net_pnl_usd);
-		if (closedMs === null || net === null) continue;
+		if (closedMs === null) continue;
 		const key = dateKeyUtc(closedMs);
 		if (!key.startsWith(prefix)) continue;
-		const gross = num(fill.gross_pnl_usd) ?? net;
-		const existing = map.get(key) ?? {
-			date: key,
-			net_pnl: 0,
-			gross_pnl: 0,
-			trades: 0,
-			wins: 0,
-			losses: 0,
-			breakeven: 0,
-			best: null,
-			worst: null,
-		};
-		existing.net_pnl += net;
-		existing.gross_pnl += gross;
-		existing.trades += 1;
-		if (net > 0) existing.wins += 1;
-		else if (net < 0) existing.losses += 1;
-		else existing.breakeven += 1;
-		existing.best = existing.best === null ? net : Math.max(existing.best, net);
-		existing.worst = existing.worst === null ? net : Math.min(existing.worst, net);
-		map.set(key, existing);
+		const list = map.get(key) ?? [];
+		list.push(fill);
+		map.set(key, list);
 	}
 
-	const days = [...map.values()]
-		.sort((a, b) => a.date.localeCompare(b.date))
-		.map((d) => ({
-			...d,
-			net_pnl: Math.round(d.net_pnl * 10_000) / 10_000,
-			gross_pnl: Math.round(d.gross_pnl * 10_000) / 10_000,
-			best: d.best !== null ? Math.round(d.best * 10_000) / 10_000 : null,
-			worst: d.worst !== null ? Math.round(d.worst * 10_000) / 10_000 : null,
-		}));
-
+	const days: ForvenDailyPnlEntry[] = [];
 	let totalNet = 0;
-	let totalGross = 0;
+	let totalGross: number | null = 0;
 	let totalTrades = 0;
 	let totalWins = 0;
 	let totalLosses = 0;
@@ -240,43 +277,50 @@ export function aggregateFillsByMonth(fills: DeskFill[], month: string): ForvenD
 	let bestDay: ForvenDailyPnlDayRef | null = null;
 	let worstDay: ForvenDailyPnlDayRef | null = null;
 
-	for (const d of days) {
-		totalNet += d.net_pnl;
-		totalGross += d.gross_pnl;
-		totalTrades += d.trades;
-		totalWins += d.wins;
-		totalLosses += d.losses;
-		totalBreakeven += d.breakeven;
-		if (d.net_pnl > 0) greenDays += 1;
-		else if (d.net_pnl < 0) redDays += 1;
+	for (const [date, rows] of [...map].sort(([a], [b]) => a.localeCompare(b))) {
+		const trades = rows.length;
+		let gross: number | null = 0;
+		let net = 0, wins = 0, losses = 0, breakeven = 0;
+		let best: number | null = null, worst: number | null = null;
+		for (const row of rows) {
+			const amount = measuredNet(row);
+			const raw = num(row.gross_pnl_usd);
+			gross = gross === null || raw === null ? null : gross + raw;
+			if (amount === null) continue;
+			net += amount;
+			if (amount > 0) wins += 1;
+			else if (amount < 0) losses += 1;
+			else breakeven += 1;
+			best = best === null ? amount : Math.max(best, amount);
+			worst = worst === null ? amount : Math.min(worst, amount);
+		}
+		const day = totals(trades, wins + losses + breakeven, net);
+		days.push({
+			date, trades, wins, losses, breakeven, ...day, gross_pnl: roundUsd(gross),
+			best: roundUsd(best), worst: roundUsd(worst),
+		});
+		totalTrades += trades;
+		totalWins += wins;
+		totalLosses += losses;
+		totalBreakeven += breakeven;
+		totalNet += net;
+		totalGross = totalGross === null || gross === null ? null : totalGross + gross;
+		if (day.net_pnl === null) continue;
+		if (net > 0) greenDays += 1;
+		else if (net < 0) redDays += 1;
 		else flatDays += 1;
-		if (Math.abs(d.net_pnl) > maxAbs) maxAbs = Math.abs(d.net_pnl);
-		if (!bestDay || d.net_pnl > bestDay.net_pnl) {
-			bestDay = { date: d.date, net_pnl: d.net_pnl, trades: d.trades };
-		}
-		if (!worstDay || d.net_pnl < worstDay.net_pnl) {
-			worstDay = { date: d.date, net_pnl: d.net_pnl, trades: d.trades };
-		}
+		maxAbs = Math.max(maxAbs, Math.abs(net));
+		if (!bestDay || net > bestDay.net_pnl) bestDay = { date, net_pnl: net, trades };
+		if (!worstDay || net < worstDay.net_pnl) worstDay = { date, net_pnl: net, trades };
 	}
-
 	return {
-		month,
-		timezone: 'UTC',
-		days,
+		month, timezone: 'UTC', days,
 		summary: {
-			net_pnl: Math.round(totalNet * 10_000) / 10_000,
-			gross_pnl: Math.round(totalGross * 10_000) / 10_000,
-			trades: totalTrades,
-			wins: totalWins,
-			losses: totalLosses,
-			breakeven: totalBreakeven,
-			trading_days: days.length,
-			green_days: greenDays,
-			red_days: redDays,
-			flat_days: flatDays,
-			best_day: bestDay,
-			worst_day: worstDay,
-			max_abs_day_pnl: Math.round(maxAbs * 10_000) / 10_000,
+			...totals(totalTrades, totalWins + totalLosses + totalBreakeven, totalNet),
+			gross_pnl: roundUsd(totalGross),
+			trades: totalTrades, wins: totalWins, losses: totalLosses, breakeven: totalBreakeven,
+			trading_days: days.length, green_days: greenDays, red_days: redDays, flat_days: flatDays,
+			best_day: bestDay, worst_day: worstDay, max_abs_day_pnl: Math.round(maxAbs * 10_000) / 10_000,
 		},
 	};
 }

@@ -69,67 +69,50 @@ def test_each_demotion_trigger():
     assert keys(rules.demotion_reasons([0.01], BACKTEST, K, mismatched_trades=2)) == {"signal_mismatch"}
 
 
-def test_min_order_rule_raises_to_the_minimum_within_full_size_and_risk():
-    # $2.50 probation order on a $10 minimum: raised to $10.50 (rounding buffer).
-    units, why = rules.min_order_units(units=0.025, full_units=0.2, price=100.0, min_notional_usd=10.0)
-    assert why is None and units * 100.0 == pytest.approx(10.5)
-    # Already above the minimum: unchanged.
-    assert rules.min_order_units(units=0.2, full_units=0.8, price=100.0, min_notional_usd=10.0) == (0.2, None)
-    # Even full size is under the minimum: skipped.
-    units, why = rules.min_order_units(units=0.02, full_units=0.08, price=100.0, min_notional_usd=10.0)
-    assert units is None and "full-size order" in why
-    # The minimum would break the per-trade risk cap: skipped.
+@pytest.mark.parametrize(
+    "qty,full,price,step",
+    [
+        (0.025, 0.2, 100, None),
+        (0.02, 0.102, 100, None),
+        (0.006, 0.06, 693.89, 0.01),
+        (20, 300, 0.1426, 1),
+        # Historical $6.79 full-size ZEC request. Even a roomy account cap grants no increase.
+        (0.00245, 0.0098, 693, 0.01),
+        (4.999, 5, 2, 0.1),
+        (0.019, 0.2, 693, 0.01),
+    ],
+)
+def test_min_order_rule_never_spends_more_to_meet_a_minimum(qty, full, price, step):
     units, why = rules.min_order_units(
-        units=0.025, full_units=0.2, price=100.0, min_notional_usd=10.0, stop_price=50.0, risk_cap_usd=1.0
+        units=qty,
+        full_units=full,
+        price=price,
+        min_notional_usd=10,
+        stop_price=640,
+        risk_cap_usd=99999,
+        size_step=step,
+        buffer=100,
     )
-    assert units is None and "per-trade cap" in why
-    # Full size between the minimum and minimum+buffer: raised to full size, not past it.
-    units, why = rules.min_order_units(units=0.02, full_units=0.102, price=100.0, min_notional_usd=10.0)
-    assert why is None and units == pytest.approx(0.102)
+    assert units is None
+    assert why.split(":")[0] in {"zero_after_rounding", "below_minimum"}
 
 
-def test_min_order_rule_rounds_up_to_the_exchange_size_step():
-    # ZEC on Nov 25: 0.0151 ZEC ($10.50) became 0.01 ZEC ($6.94) at the
-    # exchange, which rounds sizes down to its 0.01 step, and was refused.
-    units, why = rules.min_order_units(
-        units=0.006, full_units=0.06, price=693.89, min_notional_usd=10.0,
-        stop_price=714.71, risk_cap_usd=9.98, size_step=0.01,
-    )
-    assert why is None and units == pytest.approx(0.02)
-    assert units * 693.89 >= 10.0
-    # A whole-unit coin rounds up to the next whole unit.
-    units, why = rules.min_order_units(units=20, full_units=300, price=0.1426, min_notional_usd=10.0, size_step=1.0)
-    assert why is None and units == 74
-    # The next step over the minimum is past full size, and full size rounded
-    # down to the step is under the minimum: skipped with the reason.
-    units, why = rules.min_order_units(units=0.005, full_units=0.019, price=693.89, min_notional_usd=10.0, size_step=0.01)
-    assert units is None and "steps of 0.01" in why
-    # Rounding up can still break the risk cap: skipped.
-    units, why = rules.min_order_units(
-        units=0.006, full_units=0.06, price=693.89, min_notional_usd=10.0,
-        stop_price=714.71, risk_cap_usd=0.35, size_step=0.01,
-    )
-    assert units is None and "per-trade cap" in why
+def test_min_order_rule_accepts_exact_boundary_and_only_rounds_down():
+    params = dict(price=2, min_notional_usd=10, size_step=0.1, full_units=6)
+    assert rules.min_order_units(units=5, **params) == (5, None)
+    assert rules.min_order_units(units=5.1999, **params) == (5.1, None)
+    assert rules.min_order_units(units=7, **params) == (6, None)
+    units, why = rules.min_order_units(units=5, **params, stop_price=1.5, risk_cap_usd=2.49)
+    assert units is None and "per_trade_cap" in why
 
 
-def test_min_order_rule_raises_past_full_size_within_the_risk_cap():
-    # S25299 on Nov 26: ATR sizing off a ~$66 slot gave a $6.79 full-size ZEC
-    # order, so every signal was skipped although $10 risks ~0.1% of a $997
-    # account. With a stop and a cap the risk cap is the bound, not full size.
-    units, why = rules.min_order_units(
-        units=0.00245, full_units=0.0098, price=693.0, min_notional_usd=10.0,
-        stop_price=640.0, risk_cap_usd=9.97, size_step=0.01,
-    )
-    assert why is None and units == pytest.approx(0.02)
-    # Same order without a stop: risk can't be measured, so still skipped.
-    units, why = rules.min_order_units(units=0.00245, full_units=0.0098, price=693.0, min_notional_usd=10.0)
-    assert units is None and "full-size order" in why
-    # A tight cap still refuses it.
-    units, why = rules.min_order_units(
-        units=0.00245, full_units=0.0098, price=693.0, min_notional_usd=10.0,
-        stop_price=640.0, risk_cap_usd=0.5, size_step=0.01,
-    )
-    assert units is None and "per-trade cap" in why
+@pytest.mark.parametrize("key", ["units", "price", "full_units", "size_step", "min_notional_usd"])
+@pytest.mark.parametrize("value", [0, -1, True, float("nan"), float("inf")])
+def test_min_order_rule_rejects_invalid_data(key, value):
+    params = dict(units=5, full_units=6, price=2, min_notional_usd=10, size_step=0.1)
+    params[key] = value
+    units, why = rules.min_order_units(**params)
+    assert units is None and "invalid_size" in why
 
 
 # --- the record and the actions -------------------------------------------------
@@ -311,10 +294,13 @@ def _automation(**flags):
 
 def test_turning_automation_on_needs_the_typed_confirmation(env):
     assert probation.get_automation()["auto_entry"] is False
+    assert probation.get_automation()["auto_demote"] is False
     with pytest.raises(probation.ProbationError):
         probation.set_automation({"auto_entry": True}, actor="api")
+    probation.set_automation({"auto_demote": True}, actor="api")  # turning safety net on needs nothing
     with pytest.raises(probation.ProbationError):
         probation.set_automation({"auto_demote": False}, actor="api")
+    probation.set_automation({"auto_demote": False}, actor="api", confirm="PROBATION")
     probation.set_automation({"auto_entry": True}, actor="api", confirm="PROBATION")
     assert probation.get_automation()["auto_entry"] is True
     probation.set_automation({"auto_entry": False}, actor="api")  # switching off needs nothing
@@ -362,6 +348,7 @@ def test_automatic_graduation_waits_for_its_switch(env, monkeypatch):
 
 
 def test_triggers_demote_and_an_open_position_runs_to_its_exit_first(env):
+    _automation(auto_demote=True)
     _in_probation(env, trades=6, pnl=-3.0)
     _trade("S1", execution_type="live", status="OPEN", opened_days_ago=0, tid="OPEN1")
     out = probation.tick()
@@ -607,6 +594,7 @@ def test_capacity_limits_probation(env, monkeypatch):
 
 
 def test_full_live_drops_back_to_probation_on_a_trigger(env, monkeypatch):
+    _automation(auto_demote=True)
     monkeypatch.setattr("forven.policy.strategy_breadth", lambda sid: {"status": "done", "summary": {"verdict": "general"}})
     _in_probation(env, trades=10)
     probation.graduate("S1", actor="api", confirm="GO LIVE")
@@ -1445,10 +1433,9 @@ def test_bad_live_evidence_holds_size(env, fault):
 
 def test_custom_confirmation_and_period_reset(env, monkeypatch):
     _strategy()
-    custom = {"probation": {"confirm_trades": 2}}
+    custom = {"probation": {"confirm_trades": 2}, "robustness_thresholds": {"deflated_sharpe_gate_enabled": True}}
     monkeypatch.setattr("forven.strategies.execution_contract.execution_binding",
                         lambda row, **kw: ({"result_id": "validated", "timeframe": "4h", "trade_mode": "long_only"}, None))
-    # With only probation overrides the production DSR default is enabled.
     # Use a measured, variable confirmation series and two distinct paper returns.
     with get_db() as conn:
         conn.execute(
@@ -1728,6 +1715,7 @@ def test_missing_live_timeframe_requires_reconciliation(ready_to_graduate):
 
 
 def test_unverified_timeframe_cannot_hide_measured_losses(env):
+    _automation(auto_demote=True)
     _in_probation(env, trades=6, pnl=-3.0)
     with get_db() as conn:
         conn.execute("UPDATE trades SET timeframe=NULL WHERE execution_type='live'")
@@ -1965,6 +1953,7 @@ def test_legacy_full_probation_size_never_authorizes_a_raise(env, monkeypatch, k
 def test_simulated_trades_cannot_supply_the_last_confirmation_or_cost_coverage(
     env, marker: str, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    policy.save_pipeline_config({"robustness_thresholds": {"deflated_sharpe_gate_enabled": True}})
     _strategy()
     with get_db() as conn:
         conn.execute(

@@ -1,3 +1,4 @@
+import type { NetMeasurement } from './netMeasurement';
 import {
 	ACTIVE_API_BASE,
 	API_BASE,
@@ -81,6 +82,7 @@ export interface ForvenDashboardResponse {
 		drawdown_pct?: number;
 	};
 	daily_risk?: {
+		date?: string;
 		start_equity?: number;
 		current_equity?: number;
 		pnl_pct?: number;
@@ -187,10 +189,59 @@ export interface ForvenRiskStatus {
 	/** PORT-1: the LIVE account-level budget (dollar risk-to-stop + net exposure vs equity). */
 	portfolio_budget_live?: {
 		enabled?: boolean;
+		allocator?: 'slots' | 'compare' | 'pool';
+		shared_pool?: {
+			allocator?: string;
+			active?: boolean;
+			sizing_basis_usd?: number | null;
+			sizing_share_pct?: number;
+			min_order_usd?: number;
+			max_trade_risk_pct?: number;
+			max_total_risk_pct?: number;
+			max_coin_risk_pct?: number;
+			max_outage_coin_risk_pct?: number;
+			max_emergency_risk_pct?: number;
+			total_risk_limit_usd?: number | null;
+			emergency_risk_limit_usd?: number | null;
+			coin_risk_limit_usd?: number | null;
+			outage_coin_risk_limit_usd?: number | null;
+			total_risk_used_usd?: number | null;
+			normal_risk_used_usd?: number | null;
+			normal_room_usd?: number | null;
+			emergency_risk_used_usd?: number | null;
+			emergency_room_usd?: number | null;
+			estimated_room_trades?: number | null;
+			outage_stress_usd?: number | null;
+			adverse_stop_stress_usd?: number | null;
+			adverse_stop_slip_pct?: number | null;
+			sender?: 'scanner' | 'dedicated';
+			gap_pct?: number;
+			stress_error?: string | null;
+			stress_room_usd?: number | null;
+			limiting_budget?: string | null;
+			remaining_cost_bps?: number;
+			decisions?: Array<{
+			    trade_id: string; strategy_id: string; asset: string; state: string; signal_expired: boolean;
+			    signal_to_ack_s: number | null; send_to_stop_s: number | null; reference_bps: number | null;
+			    signal_ms: number | null; submitted_ms: number | null; observed_ms: number | null;
+			    received_ms: number | null; closed_ms: number | null; refused_ms: number | null;
+			}> | null;
+			per_coin_stress?: Record<string, {
+				legs: number;
+				long_notional_usd: number;
+				short_notional_usd: number;
+				has_opposing_legs: boolean;
+				forward_risk_usd: number;
+				outage_stress_usd: number;
+				adverse_stop_stress_usd: number;
+			}>;
+		} | null;
 		equity_usd?: number | null;
 		equity_available?: boolean;
 		limits_pct?: Record<string, number>;
-		total_open_risk_usd?: number;
+		available?: boolean;
+		unavailable_reason?: string | null;
+		total_open_risk_usd?: number | null;
 		total_open_risk_limit_usd?: number | null;
 		total_open_risk_used_frac?: number | null;
 		stops_missing?: number;
@@ -331,7 +382,7 @@ export interface ForvenEquityPoint {
 	is_current?: boolean;
 }
 
-export interface ForvenEquityHistory {
+export interface ForvenEquityHistory extends NetMeasurement {
 	base: number;
 	curve: ForvenEquityPoint[];
 }
@@ -341,7 +392,8 @@ export interface ForvenSentimentSnapshot {
 	[key: string]: unknown;
 }
 
-export interface ForvenTrade {
+export interface ForvenTrade extends NetMeasurement {
+	net_pnl_usd?: number | null;
 	pending_close_reconcile?: boolean;
 	pending_open_reconcile?: boolean;
 	id?: string;
@@ -394,13 +446,13 @@ export interface ForvenTradesPage {
 /** Aggregate blotter stats over the full filtered ledger (see /api/trades/stats).
  * Realized metrics are dollar-based (pnl_usd over CLOSED trades). win_rate /
  * profit_factor / avg_win / avg_loss / expectancy are null when undefined. */
-export interface ForvenTradesStats {
+export interface ForvenTradesStats extends NetMeasurement {
 	total: number;
 	open_count: number;
 	closed_count: number;
 	failed_count: number;
 	open_exposure: number;
-	net_pnl: number;
+	net_pnl: number | null;
 	gross_profit: number;
 	gross_loss: number;
 	wins: number;
@@ -430,10 +482,10 @@ export interface ForvenTradesQuery {
 	sort_dir?: 'asc' | 'desc';
 }
 
-export interface ForvenDailyPnlEntry {
+export interface ForvenDailyPnlEntry extends NetMeasurement {
 	date: string;
-	net_pnl: number;
-	gross_pnl: number;
+	net_pnl: number | null;
+	gross_pnl: number | null;
 	trades: number;
 	wins: number;
 	losses: number;
@@ -448,9 +500,9 @@ export interface ForvenDailyPnlDayRef {
 	trades: number;
 }
 
-export interface ForvenDailyPnlSummary {
-	net_pnl: number;
-	gross_pnl: number;
+export interface ForvenDailyPnlSummary extends NetMeasurement {
+	net_pnl: number | null;
+	gross_pnl: number | null;
 	trades: number;
 	wins: number;
 	losses: number;
@@ -471,7 +523,7 @@ export interface ForvenDailyPnlResponse {
 	summary: ForvenDailyPnlSummary;
 }
 
-export interface ForvenDailyPnlTrade {
+export interface ForvenDailyPnlTrade extends NetMeasurement {
 	id: string;
 	display_id?: string | null;
 	strategy_id: string | null;
@@ -489,6 +541,9 @@ export interface ForvenDailyPnlTrade {
 	closed_at: string | null;
 	gross_pnl_usd: number | null;
 	net_pnl_usd: number | null;
+	/** Signed costs in USD. Negative amounts are rebates or funding credits. */
+	fees_usd?: number | null;
+	funding_usd?: number | null;
 	close_reason: string | null;
 }
 
@@ -507,8 +562,22 @@ export interface ForvenDailyPnlQuery {
 	execution_type?: string;
 }
 
-export interface ForvenStrategyPerformance {
+export interface ForvenStrategyPerformance extends NetMeasurement {
 	strategy?: string;
+	strategy_id?: string | null;
+	asset?: string;
+	execution_type?: string;
+	scope?: 'strategy';
+	entries?: number;
+	closed_count?: number;
+	breakeven?: number;
+	gross_pnl_usd?: number | null;
+	fees_usd?: number | null;
+	funding_usd?: number | null;
+	slippage_usd?: number | null;
+	net_pnl_usd?: number | null;
+	/** Basis of the average, best and worst net return fractions. Null when missing or mixed. */
+	return_basis?: 'margin' | 'equity' | null;
 	total_trades?: number;
 	wins?: number;
 	losses?: number;
@@ -1678,6 +1747,8 @@ export async function toggleForvenKillSwitch(enabled: boolean): Promise<{ ok: bo
 }
 
 export interface EmergencyHaltResponse {
+	execution_owner?: 'pool';
+	request_stored?: boolean;
 	ok: boolean;
 	error?: string;
 	system_paused?: boolean | null;

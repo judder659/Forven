@@ -174,6 +174,7 @@ describe('forge status', () => {
 		expect(paper('slot_contention', ['capacity']).label).toBe('No room live');
 		expect(paper('waiting_evidence', ['cooldown']).label).toBe('Cooling down');
 		expect(paper('ready', []).label).toBe('Ready for probation');
+		expect(paper('ready', [], { shared_pool_active: true }).label).toBe('Ready for first live check');
 		expect(paper('waiting_evidence', ['paper_confirmation'], { slow: true, need_days: 21, paper_days: 9.6 }).label).toBe('Confirming 1/3, 9/21d');
 		// Paper settles a thin edge on its own while the retire sweep is on.
 		const edgePaper = { trades: 4, need: 10, retire_at: 20 };
@@ -261,6 +262,14 @@ describe('forge status', () => {
 		);
 		expect(meta.label).toBe('Probation 25% · 2/10 live trades');
 		expect(meta.key).toBe('probation');
+	});
+
+	it('shows settled cycles for a shared pool trial', () => {
+		const entry = explainEntry({
+			stage: 'live_graduated', pipeline_stage: 'probation', status: 'probation',
+			evidence: { probation: { shared_pool_active: true, size_pct: 50, completed_cycles: 1, required_cycles: 3 } },
+		});
+		expect(entryStatusMeta(entry).label).toBe('First-live check 50% · 1/3 settled');
 	});
 
 	it('leads with the pending approval when one is waiting', () => {

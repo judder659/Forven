@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Mapping, Sequence
 
+from forven.agent_context import experiment_review_active
 from forven.research_contract import ResearchContract, build_research_contract, default_research_settings
 from forven.strategy_diversity import render_failure_taxonomy, render_strategy_diversity_guard
 from forven.workspace import read_workspace
@@ -178,6 +179,8 @@ def build_research_context(
     agents propose data-grounded hypotheses that respect the trading rules.
     The research contract controls access to historical inspiration.
     """
+    if experiment_review_active(agent_id):
+        raise ValueError("Experiment reviewers cannot load general research context.")
     sections = [f"# YOUR ROLE\n{_clean_text(role_md)}"]
 
     # Research still follows the agent's editable behavior and operating guide.

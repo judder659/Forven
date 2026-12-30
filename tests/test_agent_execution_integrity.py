@@ -383,3 +383,30 @@ def test_usage_prices_actual_models_and_keeps_free_distinct_from_unpriced(contex
         assert get_unpriced_spend_today()==0
     finally:
         current_execution.reset(token)
+
+
+def test_cost_stop_before_first_tool_retains_a_resumable_checkpoint(
+    context: tuple[dict, dict], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven.agents.execution_state import resume_checkpoint
+    from forven.db import kv_set
+
+    # The operator lowers the cap during a model response, before any tool runs.
+    agent, task = context
+    agent.update(model="openai", model_id="gpt-4o-mini")
+    kv_set("forven:settings", {"agent_daily_cost_cap_usd": 1})
+    monkeypatch.setattr(runner, "_resolve_tool_call_chain", lambda *args: [("openai", "gpt-4o-mini")])
+
+    class Fake:
+        async def call(self, *args: object) -> ProviderResponse:
+            kv_set("forven:settings", {"agent_daily_cost_cap_usd": 0.0021})
+            return ProviderResponse(text="partial", stop=True, usage={"prompt_tokens": 10_000, "completion_tokens": 1_000})
+
+        def append_assistant(self, messages: list, response: ProviderResponse) -> None:
+            messages.append({"role": "assistant", "content": response.text})
+
+    monkeypatch.setattr("forven.agents.providers.get_provider", lambda name: Fake())
+    result = asyncio.run(runner.run_agent_task(agent, task))
+    assert "cost cap" in result["reason"]
+    kv_set("forven:settings", {"agent_daily_cost_cap_usd": 1})
+    assert resume_checkpoint(task["id"])["status"] == "pending"

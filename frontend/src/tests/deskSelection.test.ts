@@ -2,10 +2,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import { get, type Writable } from 'svelte/store';
 import { page } from '$app/stores';
-import { closePaperPosition, getForvenDashboard, getForvenRisk, getPaperSessions, type PaperTradingSession, type ForvenDashboardResponse } from '$lib/api';
+import { getFleet, getJournal, type Journal } from '$lib/api/desk';
+import { adjustPaperStopLoss, closePaperPosition, getForvenDashboard, getForvenRisk, getPaperSessions, type PaperTradingSession, type ForvenDashboardResponse } from '$lib/api';
 import { load as legacyDesk } from '../routes/trading/+page';
 import TradingDesk from '$lib/components/trading/desk/TradingDesk.svelte';
 
+// Keep observation reads separate from the exact request count for reviewed actions.
+vi.mock('$lib/api/portfolio', async (original) => ({
+	...(await original<typeof import('$lib/api/portfolio')>()),
+	getPortfolio: async () => null,
+	getDecisions: async () => ({ items: [], total: 0, counts: {} })
+}));
 vi.mock('$app/stores', async () => {
 	const { writable } = await import('svelte/store');
 	return { page: writable() };
@@ -15,6 +22,7 @@ vi.mock('$app/navigation', () => ({
 }));
 vi.mock('$lib/api', () => ({
 	getPaperSessions: vi.fn(),
+	adjustPaperStopLoss: vi.fn(),
 	closePaperPosition: vi.fn(),
 	getForvenDashboard: vi.fn(async () => ({ account: { network: 'testnet', account_scope: 'a'.repeat(64) } })),
 	getForvenRisk: vi.fn(async () => ({})),
@@ -22,8 +30,11 @@ vi.mock('$lib/api', () => ({
 }));
 vi.mock('$lib/api/dashboard', () => ({ getSchedulerJobs: async () => [] }));
 vi.mock('$lib/api/desk', () => ({
-	getFleet: async () => null, getMarketContext: async () => null,
-	getJournal: async () => ({ events: [] }), getDeskFills: async () => ({ fills: [] })
+	getFleet: vi.fn(async () => null), getMarketContext: async () => null,
+	getJournal: vi.fn(async (mode: string, options: { strategyId?: string }) => ({
+		mode, strategy_id: options.strategyId ?? null, generated_at: new Date().toISOString(), window_days: 30,
+		events: [], truncated: false, episode_gap_hours: 6, counts: {},
+	})), getDeskFills: async () => ({ fills: [] })
 }));
 vi.mock('$lib/api/probation', () => ({ getProbationOverview: async () => null }));
 vi.mock('$lib/api/liveNetting', () => ({ getLiveNetting: async () => null }));
@@ -52,6 +63,23 @@ describe.each(['paper', 'live'] as const)('%s desk selection', mode => {
 		navigate('?select=S00001&keep=1#chart');
 	});
 	afterEach(cleanup);
+
+	it('keeps the chart in a loading state when sessions arrive before strategy scores', async () => {
+		navigate('');
+		let finish!: () => void;
+		const pending = new Promise<void>(resolve => { finish = resolve; });
+		vi.mocked(getFleet).mockImplementationOnce(async () => {
+			await pending;
+			throw new Error('Scores unavailable');
+		});
+		render(TradingDesk, { props: { mode } });
+		await screen.findByTestId('desk-rail-item');
+		expect(screen.getByText('Loading strategy scores…')).toBeVisible();
+		expect(screen.queryByText(/No deployed strategies|No paper strategies yet/)).toBeNull();
+		finish();
+		await screen.findByTestId('desk-chart');
+		expect(selected()[0]).toHaveTextContent(b.strategy_id!);
+	});
 
 	it('leaves a missing or archived link unselected until the user picks a row', async () => {
 		render(TradingDesk, { props: { mode } });
@@ -90,6 +118,151 @@ describe.each(['paper', 'live'] as const)('%s desk selection', mode => {
 		await screen.findByTestId('desk-target-unavailable');
 		expect(selected()).toHaveLength(0);
 		expect(screen.queryByTestId('desk-ticket-review')).toBeNull();
+	});
+
+	it('offers one next step on an empty desk without asking for a nonexistent selection', async () => {
+		navigate('');
+		sessions.mockResolvedValue([]);
+		render(TradingDesk, { props: { mode } });
+		const next = await screen.findByRole('link', { name: mode === 'paper' ? 'Review strategies in The Forge' : 'Review paper strategies' });
+		expect(next).toHaveAttribute('href', mode === 'paper' ? '/lab' : '/paper-trades');
+		expect(screen.queryByRole('complementary', { name: 'Strategy panel' })).toBeNull();
+		expect(screen.queryByText('Select a strategy.')).toBeNull();
+		expect(screen.queryByTestId('desk-chart')).toBeNull();
+		if (mode === 'paper') expect(screen.queryByTestId('desk-portfolio-risk')).toBeNull();
+	});
+
+	it('distinguishes a failed first load from an empty desk and allows a retry', async () => {
+		navigate('');
+		sessions.mockRejectedValueOnce(new Error('Sessions offline'));
+		render(TradingDesk, { props: { mode } });
+		await screen.findByText(/Sessions offline/);
+		expect(screen.queryByRole('link', { name: /Review paper strategies|Review strategies in The Forge/ })).toBeNull();
+		await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+		await screen.findByTestId('desk-chart');
+	});
+
+	it('separates additional views from strategy filters and keeps keyboard navigation local', async () => {
+		sessions.mockResolvedValue([a, b]);
+		render(TradingDesk, { props: { mode } });
+		const blotter = within(await screen.findByTestId('desk-blotter'));
+		await blotter.findByText(a.strategy_id!);
+		const filters = blotter.getByRole('button', { name: 'Filters' });
+		await fireEvent.click(filters);
+		await fireEvent.input(blotter.getByRole('searchbox'), { target: { value: 'no matching market' } });
+		expect(blotter.getByText('No strategy matches this filter.')).toBeVisible();
+		await fireEvent.click(blotter.getByText('Clear filters'));
+		expect(blotter.getAllByTestId('desk-rail-item')).toHaveLength(2);
+		await fireEvent.click(filters);
+		await fireEvent.click(blotter.getByText('More views'));
+		const fills = blotter.getByRole('tab', { name: /Fills/ });
+		expect(fills).toHaveFocus();
+		await fireEvent.click(fills);
+		await fireEvent.keyDown(fills, { key: 'ArrowRight' });
+		const performance = blotter.getByRole('tab', { name: 'Performance' });
+		expect(performance).toHaveFocus();
+		await fireEvent.keyDown(performance, { key: 'ArrowRight' });
+		expect(blotter.getByTestId('desk-risk')).toBeVisible();
+		expect(get(route).url.searchParams.get('select')).toBe(a.strategy_id);
+		await fireEvent.click(blotter.getByRole('tab', { name: /Strategies/ }));
+		expect(blotter.queryByRole('searchbox')).toBeNull();
+	});
+
+	it('only changes the keyboard selection from a focused strategy row', async () => {
+		sessions.mockResolvedValue([a, b]);
+		render(TradingDesk, { props: { mode } });
+		await waitFor(() => expect(selected()[0]).toHaveTextContent(a.strategy_id!));
+		const [first, second] = screen.getAllByTestId('desk-rail-item');
+		const elsewhere = within(first).getByRole('link');
+		elsewhere.focus();
+		for (const key of ['ArrowDown', 'j', 'k', '2']) await fireEvent.keyDown(elsewhere, { key });
+		expect(selected()).toEqual([first]);
+		expect(screen.queryByTestId('desk-why')).toBeNull();
+		first.focus();
+		first.addEventListener('keydown', event => event.preventDefault(), { once: true, capture: true });
+		await fireEvent.keyDown(first, { key: 'ArrowDown' });
+		expect(first).toHaveFocus();
+		await fireEvent.keyDown(first, { key: 'j' });
+		expect(second).toHaveFocus();
+		await waitFor(() => expect(selected()[0]).toBe(second));
+		expect(get(route).url.searchParams.get('select')).toBe(b.id);
+		await fireEvent.keyDown(second, { key: 'ArrowUp' });
+		expect(first).toHaveFocus();
+		await waitFor(() => expect(selected()[0]).toBe(first));
+	});
+
+	it.each(['long', 'short'] as const)('reviews the signed %s stop change and cancels without a write', async side => {
+		const position = { position_review: 'c'.repeat(64), id: 'one', symbol: a.symbol, side,
+			entry_time: '2026-01-01T00:00:00Z', size: 2, entry_price: side === 'long' ? 95 : 105, current_price: 100,
+			stop_loss_price: side === 'long' ? 97 : 103, unrealized_pnl: 10, unrealized_pnl_pct: 1 };
+		sessions.mockResolvedValue([{ ...a, current_price: 100, position }]);
+		render(TradingDesk, { props: { mode } });
+		const card = await screen.findByTestId('desk-position-card');
+		expect(card).toHaveTextContent('+$4.00');
+		await fireEvent.click(within(card).getByText('Edit exits'));
+		await fireEvent.input(within(card).getByLabelText('Stop'), { target: { value: side === 'long' ? '98' : '102' } });
+		await fireEvent.click(within(card).getByText('Move'));
+		const confirm = screen.getByTestId('desk-confirm');
+		expect(confirm).toHaveTextContent('Estimated P&L at stop');
+		expect(confirm).toHaveTextContent('+$4.00 → +$6.00');
+		expect(confirm).toHaveTextContent(a.strategy_id!);
+		expect(confirm).toHaveTextContent(/(Paper|Live) · (Long|Short) 2 BTC/);
+		await fireEvent.click(within(confirm).getByText('Cancel'));
+		await fireEvent.click(within(card).getByText('Stop to entry'));
+		expect(screen.getByTestId('desk-confirm')).toHaveTextContent('+$4.00 → $0.00');
+		await fireEvent.keyDown(window, { key: 'Escape' });
+		expect(screen.queryByTestId('desk-confirm')).toBeNull();
+		expect(adjustPaperStopLoss).not.toHaveBeenCalled();
+	});
+
+	it('only claims a clean window after a complete strategy journal and suspends it on failure', async () => {
+		const journal = vi.mocked(getJournal);
+		sessions.mockResolvedValue([a]);
+		const complete: Journal = { mode, strategy_id: a.strategy_id!, generated_at: new Date().toISOString(),
+			window_days: 30, episode_gap_hours: 6, counts: {}, truncated: false, events: [] };
+		render(TradingDesk, { props: { mode } });
+		await screen.findByTestId('desk-rail-item');
+		journal.mockRejectedValueOnce(new Error('Journal offline'));
+		const panel = within(screen.getByRole('tablist', { name: 'Strategy panel' }));
+		await fireEvent.click(panel.getByRole('tab', { name: 'Strategy' }));
+		const why = await screen.findByTestId('desk-why');
+		expect(journal).toHaveBeenLastCalledWith(mode, { strategyId: a.strategy_id, days: 30, limit: 600 });
+		expect(why).toHaveTextContent('Journal unavailable');
+		expect(why).not.toHaveTextContent('Evaluated on schedule');
+		expect(why).not.toHaveTextContent('No refusals');
+		journal.mockResolvedValueOnce({ ...complete, truncated: true });
+		await fireEvent.click(within(why).getByText('Retry journal'));
+		expect(why).toHaveTextContent('Partial journal');
+		expect(why).not.toHaveTextContent('No refusals');
+		journal.mockResolvedValueOnce(complete);
+		await fireEvent.click(within(why).getByText('Retry journal'));
+		expect(why).toHaveTextContent('No refusals in the last 30 days');
+		journal.mockResolvedValueOnce({ ...complete, strategy_id: null }).mockRejectedValueOnce(new Error('Journal offline'));
+		await fireEvent(window, new Event('forven:reconnected'));
+		expect(why).toHaveTextContent('Journal out of date. Last report');
+		expect(why).not.toHaveTextContent('No refusals');
+	});
+
+	it('never applies a delayed clean journal to another strategy', async () => {
+		sessions.mockResolvedValue([a, b]);
+		const journal = vi.mocked(getJournal);
+		render(TradingDesk, { props: { mode } });
+		await waitFor(() => expect(selected()[0]).toHaveTextContent(a.strategy_id!));
+		let resolve!: (result: Journal) => void;
+		const slow = new Promise<Journal>(done => { resolve = done; });
+		journal.mockReturnValueOnce(slow).mockRejectedValueOnce(new Error('Unavailable'));
+		const panel = within(screen.getByRole('tablist', { name: 'Strategy panel' }));
+		await fireEvent.click(panel.getByRole('tab', { name: 'Strategy' }));
+		const why = await screen.findByTestId('desk-why');
+		expect(why).toHaveTextContent('Checking journal');
+		navigate('?select=S00002');
+		await waitFor(() => expect(why).toHaveTextContent('Journal unavailable'));
+		resolve({ mode, strategy_id: a.strategy_id!, generated_at: new Date().toISOString(),
+			window_days: 30, episode_gap_hours: 6, counts: {}, truncated: false, events: [] });
+		await slow;
+		await Promise.resolve();
+		expect(why).toHaveTextContent('Journal unavailable');
+		expect(why).not.toHaveTextContent('No refusals');
 	});
 
 	it('discards an unsubmitted review when history changes the selected session', async () => {

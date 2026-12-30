@@ -18,6 +18,8 @@ instrument that replaces those audits:
 """
 from datetime import datetime, timezone
 
+import pytest
+
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -185,3 +187,35 @@ def test_watchdog_clears_per_strategy_paper_rows_from_older_code(forven_db, monk
                       title="Execution skew over cost budget: old (paper)", dedupe_key="exec_quality:old:paper")
     run_execution_quality_watchdog(lookback_days=30, min_trades=5)
     assert _open_exec_quality_rows() == []
+
+
+def test_missing_leg_is_not_zero_or_a_successful_recovery(forven_db: object, monkeypatch: pytest.MonkeyPatch) -> None:
+    from forven import probation
+    from forven.db import get_db
+    from forven.monitoring import run_execution_quality_watchdog
+
+    monkeypatch.setattr("forven.bot.send_sync", lambda *a, **k: True)
+    measured = _mk_closed_skewed_trade("s-incomplete", "BTC", 30, 0, "live")
+    unknown = _mk_closed_skewed_trade("s-incomplete", "BTC", 30, 0, "live")
+    with get_db() as conn:
+        conn.execute("UPDATE trades SET exit_lag_bps=NULL WHERE id=?", (measured,))
+    initial = run_execution_quality_watchdog(min_trades=2)
+    assert initial["flagged_count"] == 1
+    assert initial["groups"][0]["mean_lag_bps"] is None
+    assert initial["groups"][0]["mean_venue_slippage_bps"] is None
+    assert len(_open_exec_quality_rows()) == 1
+    with get_db() as conn:
+        conn.execute("UPDATE trades SET signal_data=? WHERE id=?", ('{"exit_reference_unavailable":true}',unknown))
+        trades = [dict(r) for r in conn.execute("SELECT * FROM trades")]
+    assert probation._cost_stats("s-incomplete", trades)["trades"] == 1
+    for _ in range(2):
+        changed = run_execution_quality_watchdog(min_trades=2)
+        assert changed["flagged_count"] == 0 and changed["unmeasured_round_trips"] == 1
+        assert changed["pending_review"] == [{"strategy_id":"s-incomplete","bucket":"live"}]
+        assert len(_open_exec_quality_rows()) == 1
+        with get_db() as conn:
+            conn.execute("UPDATE trades SET exit_slippage_bps=NULL, signal_data='{}' WHERE id=?", (unknown,))
+    with get_db() as conn:
+        conn.execute("UPDATE trades SET entry_slippage_bps=0, exit_slippage_bps=0")
+    assert run_execution_quality_watchdog(min_trades=2)["pending_review"] == []
+    assert not _open_exec_quality_rows()

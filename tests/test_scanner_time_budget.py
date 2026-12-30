@@ -101,15 +101,17 @@ def test_the_scan_arms_the_deadline_only_for_strategies_without_a_position(monke
     assert sc._SCAN_DEADLINE.get() is None
 
 
-def test_run_scan_hands_the_budget_to_the_scan(monkeypatch):
+@pytest.mark.parametrize("mode", [{}, {"live_only": False}, {"live_only": True}])
+def test_run_scan_hands_the_budget_to_the_scan(monkeypatch: pytest.MonkeyPatch, mode: dict[str, bool]) -> None:
     seen: dict = {}
     monkeypatch.setattr(sc, "_scanner_execution_enabled", lambda: True)
     monkeypatch.setattr(sc, "_run_scan_impl", lambda **kwargs: seen.update(kwargs) or {})
-    sc.run_scan(execute_positions=True, time_budget_seconds=216.0)
-    assert seen == {"execute_positions": True, "time_budget_seconds": 216.0}
+    live_only = mode.get("live_only", False)
+    sc.run_scan(execute_positions=True, time_budget_seconds=216.0, **mode)
+    assert seen == {"execute_positions": True, "time_budget_seconds": 216.0, "live_only": live_only}
     seen.clear()
-    sc.run_scan(execute_positions=True)
-    assert seen == {"execute_positions": True}
+    sc.run_scan(execute_positions=True, **mode)
+    assert seen == {"execute_positions": True, "live_only": live_only}
 
 
 def test_scheduler_budget_leaves_room_inside_the_limit():

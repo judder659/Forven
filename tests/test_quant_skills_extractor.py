@@ -6,6 +6,18 @@ import forven.quant_skills_extractor as qse
 import pytest
 
 
+def test_independent_backtest_leaves_skill_extraction_in_background(monkeypatch: pytest.MonkeyPatch) -> None:
+    from concurrent.futures import Future
+    from unittest.mock import Mock
+
+    pending = Mock(spec=Future)
+    submit = Mock(return_value=pending)
+    monkeypatch.setattr(qse._executor, "submit", submit)
+    qse.maybe_extract({"metrics": {"total_trades": 42}})
+    submit.assert_called_once()
+    pending.result.assert_not_called()
+
+
 def test_parse_clean_json():
     out = qse._parse_insight_json('{"action": "skip", "pattern": "x"}')
     assert out == {"action": "skip", "pattern": "x"}

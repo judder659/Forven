@@ -19,6 +19,9 @@ const backendOrigin = `http://127.0.0.1:${backendPort}`;
 // Exercise FastAPI's actual packaged mount, including direct deep links.
 const baseURL = packaged ? backendOrigin : 'http://127.0.0.1:4173';
 const e2eHome = mkdtempSync(join(tmpdir(), 'forven-e2e-home-'));
+// Workers reload this config. Share only the runner's disposable API profile
+// with the single-step comparison fixture, never a caller-supplied home.
+if (process.env.TEST_WORKER_INDEX === undefined) process.env.FORVEN_E2E_MISSION_HOME = e2eHome;
 const protectedHome = join(e2eHome, 'protected');
 const protectedOrigin = 'http://127.0.0.1:8018';
 // Independent disposable credentials per process tree. Never read real operator keys.
@@ -81,11 +84,16 @@ export default defineConfig({
 				FORVEN_EXECUTION_MODE: '',
 				FORVEN_ENV: '',
 				FORVEN_PROPR_ENABLED: '0',
+				// The directed paper comparison is opt-in only on this disposable profile.
+				FORVEN_RESEARCH_MISSIONS: '1',
+				FORVEN_RESEARCH_PHASE2: '1',
+				FORVEN_RESEARCH_PHASE3: '1',
 				GIT_ALLOW_PROTOCOL: 'file',
 				FORVEN_DATA_DIR: join(e2eHome, 'data', 'ohlcv'),
 				FORVEN_REPO_RESULTS_DIR: join(e2eHome, 'results'),
 				FORVEN_DEFAULT_SEED_DATA: '',
 				FORVEN_ALLOW_MAINNET: '0',
+				FORVEN_ALLOW_PROPR_LIVE: '0',
 				FORVEN_API_CONTROL_PLANE_ONLY: '1',
 			},
 		},

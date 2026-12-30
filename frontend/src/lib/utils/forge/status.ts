@@ -9,6 +9,7 @@ export type Tone = 'ok' | 'info' | 'wait' | 'caution' | 'fail' | 'idle';
 
 export type ForgeStatusKey =
 	| 'awaiting_operator'
+	| 'entries_held'
 	| 'blocked_merit'
 	| 'slot_contention'
 	| 'ready'
@@ -37,6 +38,14 @@ export const STATUS_META: Record<ForgeStatusKey, StatusMeta> = {
 		tone: 'caution',
 		rank: 0,
 		help: 'An approval is waiting on you before this strategy can move.',
+	},
+	entries_held: {
+		key: 'entries_held',
+		label: 'New entries held',
+		short: 'held',
+		tone: 'caution',
+		rank: 1,
+		help: 'New live entries are blocked. Existing positions can still be managed.',
 	},
 	blocked_merit: {
 		key: 'blocked_merit',
@@ -127,11 +136,23 @@ export function entryStatusMeta(
 		};
 	}
 	if (base.key === 'awaiting_operator') return base;
+	if (entry.stage === 'live_graduated' && entry.evidence?.live_entry_block) {
+		return STATUS_META.entries_held;
+	}
 	if (entry.pipeline_stage === 'probation' || base.key === 'probation') {
 		const size = probation?.size_pct;
+		const sizeText = typeof size === 'number' ? ` ${Math.round(size)}%` : '';
+		if (probation?.shared_pool_active) {
+			const { completed_cycles, required_cycles } = probation;
+			const progress = typeof completed_cycles === 'number' && typeof required_cycles === 'number'
+				? ` · ${completed_cycles}/${required_cycles} settled` : '';
+			return {
+				...STATUS_META.probation, label: `First-live check${sizeText}${progress}`,
+				help: 'The shared pool verifies completed trade cycles before allowing normal size.',
+			};
+		}
 		const trades = probation?.live_trades;
 		const need = probation?.graduate_trades;
-		const sizeText = typeof size === 'number' ? ` ${Math.round(size)}%` : '';
 		const tradesText = typeof trades === 'number' && typeof need === 'number' ? ` · ${trades}/${need} live trades` : '';
 		const paused = probation?.state === 'paused' ? ' · paused' : probation?.state === 'demoting' ? ' · demoting' : '';
 		return { ...STATUS_META.probation, label: `Probation${sizeText}${tradesText}${paused}` };
@@ -140,7 +161,10 @@ export function entryStatusMeta(
 	const failing = new Set(probation.failing ?? []);
 	if (base.key === 'ready') {
 		if (failing.size || probation.eligible === false) {
-			return { ...STATUS_META.waiting_evidence, label: 'Refresh probation checks', help: 'Open the strategy and refresh its eligibility checks.' };
+			return { ...STATUS_META.waiting_evidence, label: probation.shared_pool_active ? 'Refresh live checks' : 'Refresh probation checks', help: 'Open the strategy and refresh its eligibility checks.' };
+		}
+		if (probation.shared_pool_active) {
+			return { ...base, label: 'Ready for first live check', short: 'ready', help: 'Review the proposed live size and risks on the strategy page.' };
 		}
 		return { ...base, label: 'Ready for probation', short: 'ready', help: 'Every probation check passes. Review the live size on the strategy page before confirming.' };
 	}
@@ -375,6 +399,12 @@ export function statusLine(entry: PipelineExplainStrategy | null | undefined): S
 		return { text, full: approval.reason ? `${text} — ${approval.reason}` : text };
 	}
 	const reason = entry.gate_reason || entry.blockers?.[0]?.reason || '';
+	const hold = entry.evidence?.live_entry_block;
+	if (entry.stage === 'live_graduated' && hold) {
+		const text = hold === 'Shared capital approval held (account_unverified)'
+			? 'Shared capital account unverified' : cleanReason(hold);
+		return { text, full: reason || hold };
+	}
 	const replay = entry.evidence?.paper_revalidation;
 	if (entry.stage === 'paper' && replay?.strategy_id === entry.id && entry.status !== 'awaiting_operator') {
 		const text = {

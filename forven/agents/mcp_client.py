@@ -36,6 +36,7 @@ from typing import Any
 
 import httpx
 
+from forven.agent_context import experiment_review_active
 from forven.db import get_db, get_db_best_effort
 from forven.security.env_allowlist import build_subprocess_env
 
@@ -559,6 +560,8 @@ def _make_mcp_handler(server_name: str, tool_name: str):
     can add per-turn caching at the registry level later.
     """
     async def handler(params: dict) -> str:
+        if experiment_review_active():
+            return "Permission denied: the experiment reviewer cannot call MCP tools."
         config = load_server_config(server_name)
         if config is None:
             return f"[mcp error] server {server_name!r} not configured"

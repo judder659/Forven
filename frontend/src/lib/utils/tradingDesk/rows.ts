@@ -7,7 +7,7 @@ import { num } from './format';
 import { assetOf } from './market';
 import { strategyPerformance, type StrategyPerformance } from './performance';
 import { legMath, legsOf, type Leg, type LegMath } from './position';
-import { expectation, statsFor, type Expectation, type TradeStats } from './stats';
+import { checkHistory, expectation, statsFor, type Expectation, type FillHistory, type TradeStats } from './stats';
 
 export interface DeskRow {
 	session: PaperTradingSession;
@@ -82,6 +82,7 @@ export function buildRows(input: {
 	sessions: PaperTradingSession[];
 	fleet: LiveFleet | null;
 	stats: Map<string, TradeStats>;
+	fillHistory?: FillHistory;
 	prices: Record<string, number>;
 	/** Live: today's capital slice per strategy, the base for live returns. */
 	sliceUsd?: number | null;
@@ -104,9 +105,9 @@ export function buildRows(input: {
 		const maths = legs.map((leg, index) => {
 			const quote = legMarks[index];
 			return quote === null || quote <= 0 || leg.entryUnconfirmed ? null
-				: legMath(leg, quote, leverage, session.timeframe, input.now);
+				: legMath(leg, quote, leverage, session.timeframe, input.now, input.mode);
 		});
-		const stats = input.stats.get(sid) ?? empty;
+		const stats = checkHistory(input.stats.get(sid) ?? empty, fleet?.trades, input.fillHistory);
 		let state: LiveStrategyState = fleet?.state ?? (session.status === 'blocked' ? 'blocked' : 'watching');
 		// The session is fresher than the scorecard for positions.
 		if (legs.length && state !== 'exit_blocked' && state !== 'stale') state = 'in_position';

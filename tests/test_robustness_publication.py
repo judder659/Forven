@@ -194,7 +194,10 @@ def test_validation_reconciliation_respects_reviews_and_only_the_lifecycle_runs_
     if when.startswith("pending"):
         hold()
     monkeypatch.setattr(engine, "_has_paper_readiness_artifacts", ready)
-    monkeypatch.setattr(engine, "_collect_succeeded_validation_types", lambda _: set())
+    # The configured empty list requires all five grades before a review.
+    monkeypatch.setattr(engine, "_collect_succeeded_validation_types", lambda _: {
+        "walk_forward", "param_jitter", "monte_carlo", "cost_stress", "regime_split",
+    })
     monkeypatch.setattr(policy, "load_pipeline_config", lambda: {"gauntlet": {"required_tests": []}})
     monkeypatch.setattr(policy, "evaluate_promotion", gate)
     monkeypatch.setattr(brain, "evaluate_promotion", gate, raising=False)

@@ -55,7 +55,7 @@
 				New workspaces start in a safe sandbox by default.
 			</p>
 			<p class="text-xs text-sc-ink2 leading-relaxed">
-				Manual backtests use historical prices and cannot place orders. Reopening setup keeps your existing wallet and network settings.
+				Try the offline BTC example without a wallet or AI provider. You choose when to load prices and run the test. No orders are sent. Resume setup in Settings.
 			</p>
 		</div>
 	</div>

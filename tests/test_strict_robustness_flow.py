@@ -68,7 +68,12 @@ def _verdicts() -> dict:
 def test_paper_rechecks_deferred_floor_on_complete_current_required_battery_even_if_observed(
     forven_db: object, monkeypatch: pytest.MonkeyPatch, floor: float, passed: bool,
 ) -> None:
-    cfg = policy._normalize_pipeline_config({"pipeline_preset": "strict", "paper_door": {"mode": "research"}})
+    cfg = policy._normalize_pipeline_config({
+        "pipeline_preset": "strict",
+        "paper_door": {"mode": "research", "param_jitter": "observe", "cost_stress": "observe"},
+    })
+    # Keep an exact one-in-three score to test the unrounded threshold.
+    cfg["gauntlet"]["required_tests"] = ["walk_forward", "param_jitter", "cost_stress"]
     cfg["quick_screen"]["min_robustness_score"] = floor
     _stub_prereqs(monkeypatch, _verdicts(), fill_required=False)
     with get_db() as conn:
@@ -91,6 +96,7 @@ def test_incomplete_battery_is_never_scored_or_counted_as_merit(
     cfg = policy._normalize_pipeline_config({"pipeline_preset": "strict", "paper_door": {"mode": mode}})
     rows = _verdicts()
     rows["param_jitter"] = {"status": "pass", "passed": True, "pass_rate": 1.0}
+    rows["monte_carlo"] = {"status": "pass", "passed": True, "max_dd_p95": 0.2, "n_trades": 60}
     if invalid == "missing":
         del rows["cost_stress"]
     else:
@@ -158,7 +164,11 @@ def test_missing_required_jitter_never_disappears_from_the_live_denominator(
     monkeypatch: pytest.MonkeyPatch, broken: dict | None,
 ) -> None:
     cfg = policy._normalize_pipeline_config({})
-    current = {"walk_forward": {"status": "pass", "folds": 4, "pass_rate": 1.0}}
+    current = {
+        "walk_forward": {"status": "pass", "folds": 4, "pass_rate": 1.0},
+        "monte_carlo": {"status": "pass", "passed": True, "max_dd_p95": 0.2, "n_trades": 60},
+        "cost_stress": {"status": "pass", "passed": True, "stressed_sharpe": 0.5},
+    }
     if broken is not None:
         current["param_jitter"] = broken
     monkeypatch.setattr(policy, "_extract_gauntlet_verdict_payloads", lambda *_: (current, "pass"))

@@ -1,0 +1,164 @@
+{
+  "billing": {
+    "guard": [
+      false,
+      "Daily LLM cost cap reached: $0.07 spent (incl. $0.07 estimated for unpriced models) >= $0.05 cap. Agent tasks are paused until tomorrow or until the cap is raised (settings.agent_daily_cost_cap_usd)."
+    ],
+    "usage": {
+      "cost_status": "estimated",
+      "cost_usd": 0.07,
+      "day_only_usd": 0.0,
+      "estimated_cost_usd": 0.07,
+      "free_calls": 0,
+      "input_tokens": 10000,
+      "model_id": "unpriced-model",
+      "n": 1,
+      "output_tokens": 1000,
+      "pending_call_ids": [],
+      "pending_calls": 0,
+      "provider": "test-provider",
+      "recorded_cost_usd": 0.0,
+      "reserved_cost_usd": 0.0,
+      "total_tokens": 11000,
+      "unavailable_calls": 0
+    },
+    "yield_spend": {
+      "strategy-developer": 0.07
+    }
+  },
+  "cached_return_ids": [],
+  "fit_selected": null,
+  "guard_on_read_error": [
+    false,
+    "Daily LLM budget unavailable. Check settings and usage records before retrying."
+  ],
+  "leg_text": "Losing side leg in bidirectional strategy: long leg (21 trades, -5.00%, PF 0.70). Fix that direction or register a single-direction strategy.",
+  "net": -1.0,
+  "no_data": {
+    "direction_priority": null,
+    "effective_bets": null,
+    "long_trade_share": null,
+    "mean_pairwise_corr": null
+  },
+  "overnight": {
+    "by_scope": [
+      {
+        "avg_pnl": -0.001,
+        "best_trade": -0.001,
+        "breakeven": 0,
+        "closed_count": 1,
+        "entries": 1,
+        "execution_type": "live",
+        "fees_usd": 2.0,
+        "funding_usd": null,
+        "gross_pnl_usd": 1.0,
+        "incomplete_count": 0,
+        "losses": 1,
+        "measured_count": 1,
+        "measured_net_pnl_usd": -1.0,
+        "measurement_status": "complete",
+        "net_pnl_usd": -1.0,
+        "open_count": 0,
+        "return_basis": "margin",
+        "scope": "strategy",
+        "slippage_usd": null,
+        "total_pnl_usd": -1.0,
+        "total_trades": 1,
+        "wins": 0,
+        "worst_trade": -0.001
+      }
+    ],
+    "entries": 1,
+    "exits": 1,
+    "total_pnl_usd": -1.0
+  },
+  "performance": [
+    {
+      "asset": "BTC",
+      "avg_pnl": -0.001,
+      "best_trade": -0.001,
+      "breakeven": 0,
+      "closed_count": 1,
+      "entries": 1,
+      "execution_type": "live",
+      "fees_usd": 2.0,
+      "funding_usd": null,
+      "gross_pnl_usd": 1.0,
+      "incomplete_count": 0,
+      "losses": 1,
+      "measured_count": 1,
+      "measured_net_pnl_usd": -1.0,
+      "measurement_status": "complete",
+      "net_pnl_usd": -1.0,
+      "open_count": 0,
+      "return_basis": "margin",
+      "scope": "strategy",
+      "slippage_usd": null,
+      "strategy": "S01",
+      "strategy_id": "S01",
+      "total_pnl_usd": -1.0,
+      "total_trades": 1,
+      "wins": 0,
+      "worst_trade": -0.001
+    }
+  ],
+  "return_count_from_two_points": 0,
+  "sparse_pair": null,
+  "submissions": [
+    {
+      "disposition": "created",
+      "ok": true,
+      "submission_id": "synthetic-A",
+      "task_id": 1
+    },
+    {
+      "disposition": "created",
+      "ok": true,
+      "submission_id": "synthetic-B",
+      "task_id": 2
+    },
+    [
+      {
+        "id": 1,
+        "status": "pending",
+        "text": "First distinct idea"
+      },
+      {
+        "id": 2,
+        "status": "pending",
+        "text": "Second distinct idea"
+      }
+    ]
+  ],
+  "unmatched_peer": {
+    "base_basis_usd": 200.0,
+    "base_share_pct": 20.0,
+    "basis_usd": 200.0,
+    "candidate_binding": null,
+    "coverage": {
+      "S02": null
+    },
+    "effective_share_pct": 20.0,
+    "method": "utc_close_to_close_v1",
+    "multiplier": 1.0,
+    "open_corr_sum": 0.0,
+    "open_peer_ids": [
+      "S02"
+    ],
+    "open_peers_matched": 0,
+    "open_peers_total": 1,
+    "peer_bindings": {},
+    "reason": "no_return_history",
+    "result_ids": {},
+    "revisions": {}
+  },
+  "visible_results": [
+    "current1"
+  ],
+  "window": {
+    "audit_spend": 4.5,
+    "since": "2026-09-01T01:00:00+00:00",
+    "strategy_count": 1
+  },
+  "zero_sharpe": 0.0
+}

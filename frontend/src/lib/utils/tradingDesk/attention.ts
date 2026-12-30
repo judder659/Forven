@@ -31,6 +31,7 @@ const ORDER: Record<Severity, number> = { fail: 0, caution: 1, info: 2 };
 
 export function buildAttention(input: {
 	mode: DeskMode;
+	readOnly?: boolean;
 	dashboard: ForvenDashboardResponse | null;
 	risk: ForvenRiskStatus | null;
 	fleet: LiveFleet | null;
@@ -51,12 +52,12 @@ export function buildAttention(input: {
 			items.push({ id: 'trading', severity: 'fail', title: 'Trading is blocked', body: dashboard.trading_reason || 'A trading gate is closed.' });
 		}
 		for (const gate of blockingGates(dashboard)) {
-			if (gate.clear === null) continue;
+			if (gate.clear === null || (input.readOnly && gate.key === 'system' && dashboard?.paused && dashboard.trading_allowed === false)) continue;
 			items.push({ id: `gate-${gate.key}`, severity: 'fail', title: `${gate.name}: ${gate.value}`, body: 'New live entries are refused until this clears.' });
 		}
 		const stopsMissing = risk?.portfolio_budget_live?.stops_missing ?? 0;
 		if (stopsMissing > 0) {
-			items.push({ id: 'stops-missing', severity: 'fail', title: `${stopsMissing} live position${stopsMissing === 1 ? '' : 's'} without a stop`, body: 'Set a stop on each from its position card.' });
+			items.push({ id: 'stops-missing', severity: 'fail', title: `${stopsMissing} live position${stopsMissing === 1 ? '' : 's'} without a stop`, body: input.readOnly ? 'Verify open positions and protective orders in Exchange details.' : 'Set a stop on each from its position card.' });
 		}
 	}
 
@@ -135,8 +136,8 @@ export function buildAttention(input: {
 				severity: 'caution',
 				strategyId: sid,
 				tab: 'why',
-				title: `${sid}: ${blocked.count} entries refused in ${blocked.window_days} days`,
-				body: `Most often: ${describeRefusal(blocked.top_reason).short} (${blocked.top_count}×). Last refusal ${ago(blocked.last_at, now)}.`,
+				title: `${sid} · Entry refused ${ago(blocked.last_at, now)}`,
+				body: `${describeRefusal(blocked.last_reason || blocked.top_reason).short}. ${blocked.count} ${blocked.count === 1 ? 'refusal' : 'refusals'} in ${blocked.window_days} days.`,
 			});
 		}
 		const exp = input.expectations[sid];
@@ -157,11 +158,11 @@ export function buildAttention(input: {
 		});
 	}
 
-	if (mode === 'live') {
+	if (mode === 'live' && !input.readOnly) {
 		const budget = risk?.portfolio_budget_live;
 		const missing = budget?.ceilings_missing ?? [];
 		const total = fleet?.strategies.length ?? missing.length;
-		if (missing.length) {
+		if (missing.length && budget?.allocator !== 'pool' && !budget?.shared_pool?.active) {
 			const slice = budget?.capital_slice?.slice_usd;
 			items.push({
 				id: 'ceilings',

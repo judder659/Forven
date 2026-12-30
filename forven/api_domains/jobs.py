@@ -81,6 +81,10 @@ def _maybe_expire_stale_job(
 
 def _get_job_from_sqlite(job_id: str) -> dict | None:
     """Fast single-job lookup from SQLite only (no ChromaDB)."""
+    if job_id.startswith("dj-"):
+        from forven.portfolio.research import job_status
+
+        return job_status(job_id)
     # 1. Check tasks table
     try:
         with get_db() as conn:
@@ -248,6 +252,10 @@ def _collect_compat_jobs(limit: int = 200) -> list[dict]:
     except Exception:
         pass
 
+    from forven.portfolio.research import recent_jobs
+
+    for job in recent_jobs(limit):
+        jobs_by_id[job["id"]] = job
     jobs = list(jobs_by_id.values())
     jobs.sort(key=lambda row: core._to_datetime_sort_key(row.get("updated_at") or row.get("created_at")), reverse=True)
     return jobs[:limit]
@@ -282,6 +290,12 @@ def cancel_job_compat(job_id: str):
     requested = str(job_id or "").strip()
     if not requested:
         raise HTTPException(status_code=404, detail="job not found")
+    if requested.startswith("dj-"):
+        from forven.portfolio.research import cancel_job
+
+        result = cancel_job(requested)
+        if result is not None:
+            return result
     return {"status": "ok", "message": "Cancellation is not supported by this backend compatibility mode."}
 
 

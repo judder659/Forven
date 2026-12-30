@@ -80,6 +80,23 @@ def generate_state() -> str:
     return secrets.token_urlsafe(32)
 
 
+# The scheduled validation lookup and lifecycle parser must use the same
+# spelling set. Unknown stages are never a request for automated research.
+TESTING_STAGES = {
+    "quick_screen": "quick_screen",
+    "researching": "quick_screen",
+    "developing": "quick_screen",
+    "ideation": "quick_screen",
+    "candidate": "quick_screen",
+    "generated": "quick_screen",
+    "gauntlet": "gauntlet",
+    "backtesting": "gauntlet",
+    "testing": "gauntlet",
+    "validation": "gauntlet",
+    "ranked": "gauntlet",
+}
+
+
 def normalize_stage(value: str | None) -> str:
     """Consolidated logic to map lifecycle aliases to canonical stages.
 
@@ -103,24 +120,13 @@ def requested_stage(value: str | None) -> str | None:
         return None
 
     aliases = {
-        # quick_screen aliases
-        "researching": "quick_screen",
-        "developing": "quick_screen",
-        "ideation": "quick_screen",
-        "candidate": "quick_screen",
-        "generated": "quick_screen",
+        **TESTING_STAGES,
 
         # Retired research_only lane: legacy spellings read as the graveyard.
         "research_only": "archived",
         "research-only": "archived",
         "researchonly": "archived",
 
-        # gauntlet aliases
-        "backtesting": "gauntlet",
-        "testing": "gauntlet",
-        "validation": "gauntlet",
-        "ranked": "gauntlet",
-        
         # paper aliases
         "paper_trading": "paper",
         "papertrading": "paper",

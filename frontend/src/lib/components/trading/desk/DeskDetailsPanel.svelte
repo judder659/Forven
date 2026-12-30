@@ -8,6 +8,7 @@
 	import type { DeskRow } from '$lib/utils/tradingDesk/rows';
 
 	export let mode: DeskMode;
+	export let readOnly = false;
 	export let row: DeskRow;
 	export let sliceUsd: number | null = null;
 	export let busy = false;
@@ -49,10 +50,10 @@
 			<div><dt class="text-[11.5px] text-sc-ink3">Leverage</dt><dd class="font-plex-mono text-sc-ink">{row.session.leverage ?? 1}×</dd></div>
 			<div><dt class="text-[11.5px] text-sc-ink3">Position model</dt><dd class="text-sc-ink">{row.session.position_model ?? '—'}</dd></div>
 			<div><dt class="text-[11.5px] text-sc-ink3">{mode === 'live' ? 'Live since' : 'In paper since'}</dt><dd class="font-plex-mono text-sc-ink">{fmtDateTime(row.fleet?.live_since ?? row.session.started_at)}</dd></div>
-			<div><dt class="text-[11.5px] text-sc-ink3">{mode === 'live' ? 'Capital slice' : 'Book'}</dt><dd class="font-plex-mono text-sc-ink">{mode === 'live' ? fmtUsd(sliceUsd) : fmtUsd(row.session.capital)}</dd></div>
+			<div><dt class="text-[11.5px] text-sc-ink3">{readOnly ? 'Allocation model' : mode === 'live' ? 'Capital slice' : 'Book'}</dt><dd class="font-plex-mono text-sc-ink">{readOnly ? 'Shared capital' : mode === 'live' ? fmtUsd(sliceUsd) : fmtUsd(row.session.capital)}</dd></div>
 		</dl>
 	</div>
-	{#if mode === 'live'}
+	{#if mode === 'live' && !readOnly}
 		<div class="grid gap-1.5">
 			<h3 class="text-[13px] font-semibold text-sc-ink">Go-live ceiling</h3>
 			<div class="grid grid-cols-[minmax(0,1fr)_auto] gap-1.5">

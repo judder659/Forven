@@ -30,7 +30,7 @@
 			<span class="font-plex-cond text-[10px] uppercase tracking-[0.08em] text-sc-ink4">{record.book}</span>
 		</span>
 		<span class:hidden={compact} class="text-[10.5px] text-sc-ink3">
-			{record.closed} closed{#if record.winRate !== null} · {Math.round(record.winRate)}% win{/if}
+			{record.coverage || `${record.closed} closed`}{#if record.winRate !== null} · {Math.round(record.winRate)}% win{/if}
 		</span>
 		<span class="inline-flex items-center gap-1 text-[10.5px] text-sc-ink2">
 			<span class={`h-1.5 w-1.5 rounded-full ${TONE_DOT[record.tone]}`} aria-hidden="true"></span>{record.stateLabel}

@@ -1,4 +1,5 @@
 import { get } from 'svelte/store';
+import { refreshShellFleet, resetFleet } from './exposure';
 import { getForvenRisk, getShellHeartbeat } from '$lib/api';
 import type { SystemNavIndicator } from '$lib/api';
 import {
@@ -105,6 +106,7 @@ async function refreshHeartbeat(): Promise<void> {
 		sentiment: get(forvenSentiment), regime: get(forvenRegime), scanner: get(forvenScannerState),
 	};
 	const read = ++heartbeatRead;
+	void refreshShellFleet(() => active === controller && read === heartbeatRead);
 	void dataNavIndicator().then(indicator => {
 		if (indicator && active === controller && read === heartbeatRead) {
 			setNavIndicators({ ...get(navIndicators), '/data': indicator });
@@ -155,6 +157,7 @@ export function stopHeartbeat(): void {
 	recoveryDelay = RECOVERY_CHECK_MS;
 	controller?.stop();
 	controller = null;
+	resetFleet();
 	shellHealth.set('checking');
 }
 

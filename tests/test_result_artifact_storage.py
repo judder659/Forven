@@ -462,3 +462,26 @@ def test_profile_only_packaged_results_use_the_writer_directory(
     orphan = _aged(profile, "bt_package_chart.json")
     assert maintenance.prune_result_artifacts() == 1
     assert _recovered(profile) == {orphan.name: b"chart"}
+
+
+def test_unrelated_db_write_does_not_starve_quarantine(
+    results: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _record("r")
+    path = _aged(results, "r_chart.json")
+    choose = storage._plan
+
+    def log_activity_after_selection(*args: object, **kwargs: object) -> list:
+        plan = choose(*args, **kwargs)
+        assert plan
+        with get_db() as writer:
+            writer.execute(
+                "INSERT INTO activity_log(level, source, message, created_at) "
+                "VALUES ('info', 'test', 'heartbeat', datetime('now'))"
+            )
+        return plan
+
+    monkeypatch.setattr(storage, "_plan", log_activity_after_selection)
+    assert maintenance.prune_result_artifacts() == 1
+    assert not path.exists()
+    assert _recovered(results) == {"r_chart.json": b"chart"}

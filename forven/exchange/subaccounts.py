@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 
+from forven.exchange.entry_guard import require_incumbent_signer
 from forven.db import kv_get, kv_set, log_activity
 from forven.exchange import books
 
@@ -403,6 +404,7 @@ def create_subaccount(name: str) -> dict:
     the ~$100k mainnet volume gate, agent-wallet restrictions — surface
     verbatim with a hint.
     """
+    require_incumbent_signer()
     clean_label = books.validate_wallet_label(name)
     registry = books.named_wallets(_load_settings())
     if clean_label in registry:
@@ -410,6 +412,7 @@ def create_subaccount(name: str) -> dict:
 
     exchange, info, master, testnet = _trading_client()
     try:
+        require_incumbent_signer()
         response = exchange.create_sub_account(clean_label)
     except Exception as exc:
         raise ValueError(f"sub-account creation failed: {exc}")
@@ -463,6 +466,7 @@ def transfer(label: str, amount_usd: float, *, deposit: bool) -> dict:
     withdrawal-safe mainnet setup (API/agent wallet), Hyperliquid bars
     transfers by protocol — the refusal is surfaced with a UI hint.
     """
+    require_incumbent_signer()
     settings = _load_settings()
     if not can_transfer_funds(settings):
         raise ValueError(
@@ -483,6 +487,7 @@ def transfer(label: str, amount_usd: float, *, deposit: bool) -> dict:
 
     exchange, _info, _master, testnet = _trading_client()
     try:
+        require_incumbent_signer()
         response = exchange.sub_account_transfer(
             sub_account_user=address, is_deposit=bool(deposit), usd=micro_usd
         )
@@ -519,6 +524,7 @@ def class_transfer(wallet: str | None, amount_usd: float, *, to_perp: bool) -> d
     subAccountTransfer's micro-USD int). Fund movements are protocol-barred
     for withdrawal-safe API/agent wallets — refusals surface with a hint.
     """
+    require_incumbent_signer()
     settings = _load_settings()
     if not can_transfer_funds(settings):
         raise ValueError(
@@ -546,6 +552,7 @@ def class_transfer(wallet: str | None, amount_usd: float, *, to_perp: bool) -> d
     except Exception as exc:
         raise ValueError(f"Hyperliquid client unavailable: {exc}")
     try:
+        require_incumbent_signer()
         response = exchange.usd_class_transfer(amount=amount, to_perp=bool(to_perp))
     except Exception as exc:
         raise ValueError(f"class transfer failed: {exc}")

@@ -60,13 +60,15 @@ def test_testnet_reports_only_range_clamps(forven_db, on_testnet):
         "max_concurrent_positions": 0,
         "max_risk_per_trade_pct": 5,
         "max_drawdown_pct": 60,
+        "max_daily_loss_pct": 9,
     })
     report = effective_risk_settings(saved)
 
     assert report["on_mainnet"] is False
     assert report["leverage_cap"] is None
-    assert set(report["locked"]) == {"max_drawdown_pct"}
-    assert report["locked"]["max_drawdown_pct"]["effective"] == 30.0
+    assert set(report["locked"]) == {"max_drawdown_pct", "max_daily_loss_pct"}
+    assert report["locked"]["max_drawdown_pct"]["effective"] == 25.0
+    assert report["locked"]["max_daily_loss_pct"]["effective"] == 8.0
 
 
 def test_settings_payload_carries_the_report(forven_db, on_mainnet):

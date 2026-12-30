@@ -260,6 +260,25 @@ def test_kill_switch_pending_fallback_preserves_partial_order_id_and_fill(
     assert sd["kill_switch_partial_fill_price"] == pytest.approx(99.0)
 
 
+@pytest.fixture
+def _sweep_wallet(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(hl, "_configured_main_wallet", lambda: "sweep-wallet")
+
+
+def _sweep_responses(*responses: dict | None) -> Mock:
+    from forven.exchange.entry_guard import account_tag
+
+    replies = iter(responses)
+
+    def submit(asset: str, size: float, side: str, *, testnet: bool, **kwargs) -> dict | None:
+        assert kwargs["expected_wallet"] == (testnet, account_tag("sweep-wallet"))
+        kwargs["sweep_check"]("sweep-wallet", testnet, limit=95.0, units=size)
+        return next(replies)
+
+    return Mock(side_effect=submit)
+
+
+@pytest.mark.usefixtures("_sweep_wallet")
 @pytest.mark.parametrize("reason", ["kill_switch", "disaster_stop"])
 def test_sweep_recovers_fill_price_and_order_id_for_flat_emergency_close(
     forven_db: Path, monkeypatch: pytest.MonkeyPatch, reason: str,
@@ -310,6 +329,7 @@ def test_sweep_recovers_fill_price_and_order_id_for_flat_emergency_close(
     assert sd["reconciled_close_reason"] == reason
 
 
+@pytest.mark.usefixtures("_sweep_wallet")
 def test_sweep_marks_flat_emergency_close_incomplete_when_no_fill_found(
     forven_db: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -342,6 +362,7 @@ def test_sweep_marks_flat_emergency_close_incomplete_when_no_fill_found(
     assert sd["reconciled_close_reason"] == "kill_switch"
 
 
+@pytest.mark.usefixtures("_sweep_wallet")
 def test_sweep_retry_emergency_close_attaches_order_id_and_rejects_limit_only_price(
     forven_db: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -374,6 +395,7 @@ def test_sweep_retry_emergency_close_attaches_order_id_and_rejects_limit_only_pr
     )
 
     def _close(asset: str, size: float, side: str, **kwargs: object) -> dict:
+        kwargs["sweep_check"]("sweep-wallet", kwargs["testnet"], limit=95.0, units=size)
         if asset == "BTC":
             return {"status": "ok", "exit_price": 96.0, "order_id": "444", "filled_size": size}
         return {"status": "ok", "close_price": 1940.0}  # aggressive IOC limit only, no fill price
@@ -403,6 +425,7 @@ def _pending_kill_switch() -> dict:
     }
 
 
+@pytest.mark.usefixtures("_sweep_wallet")
 def test_retry_preserves_partial_then_settles_weighted_fills(
     forven_db: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -412,10 +435,10 @@ def test_retry_preserves_partial_then_settles_weighted_fills(
         _positions({"coin": "BTC", "szi": "1"}),
         _positions({"coin": "BTC", "szi": "0.75"}),
     ]))
-    close = Mock(side_effect=[
+    close = _sweep_responses(
         {"filled_size": 0.25, "requested_size": 1.0, "exit_price": 96.0, "order_id": 11},
         {"filled_size": 0.75, "requested_size": 0.75, "exit_price": 100.0, "order_id": 22},
-    ])
+    )
     monkeypatch.setattr(hl, "close_position", close)
 
     first = scanner.sweep_pending_close_reconcile()
@@ -445,6 +468,7 @@ def test_retry_preserves_partial_then_settles_weighted_fills(
     assert sd["reconciled_close_reason"] == "kill_switch"
 
 
+@pytest.mark.usefixtures("_sweep_wallet")
 def test_retry_includes_partial_fill_from_initial_kill_switch(
     forven_db: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -455,7 +479,7 @@ def test_retry_includes_partial_fill_from_initial_kill_switch(
         "exit_exchange_order_id": "11",
     })
     monkeypatch.setattr(hl, "get_positions", lambda **_: _positions({"coin": "BTC", "szi": "0.75"}))
-    close = Mock(return_value={"filled_size": 0.75, "exit_price": 100.0, "order_id": 22})
+    close = _sweep_responses({"filled_size": 0.75, "exit_price": 100.0, "order_id": 22})
     monkeypatch.setattr(hl, "close_position", close)
 
     scanner.sweep_pending_close_reconcile()
@@ -471,12 +495,13 @@ def test_retry_includes_partial_fill_from_initial_kill_switch(
     {"filled_size": 0, "exit_price": 96.0}, {"filled_size": "NaN", "exit_price": 96.0},
     {"filled_size": 2, "exit_price": 96.0}, {"filled_size": 1, "close_price": 96.0},
 ])
+@pytest.mark.usefixtures("_sweep_wallet")
 def test_retry_uncertain_receipt_keeps_trade_open(
     forven_db: Path, monkeypatch: pytest.MonkeyPatch, receipt: dict | None,
 ) -> None:
     _insert_live("SW-UNCERTAIN", signal_data=_pending_kill_switch(), signal_exit_price=97.0)
     monkeypatch.setattr(hl, "get_positions", lambda **_: _positions({"coin": "BTC", "szi": "1"}))
-    monkeypatch.setattr(hl, "close_position", Mock(return_value=receipt))
+    monkeypatch.setattr(hl, "close_position", _sweep_responses(receipt))
 
     summary = scanner.sweep_pending_close_reconcile()
     row, sd = _fetch("SW-UNCERTAIN")
@@ -486,6 +511,7 @@ def test_retry_uncertain_receipt_keeps_trade_open(
     assert sd["pending_close_reconcile"] is True
 
 
+@pytest.mark.usefixtures("_sweep_wallet")
 def test_retry_missing_prior_fill_waits_for_ledger_and_rejects_partial_history(
     forven_db: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -493,7 +519,7 @@ def test_retry_missing_prior_fill_waits_for_ledger_and_rejects_partial_history(
     monkeypatch.setattr(hl, "get_positions", Mock(side_effect=[
         _positions({"coin": "BTC", "szi": "0.75"}), _positions(),
     ]))
-    close = Mock(return_value={"filled_size": 0.75, "exit_price": 96.0, "order_id": 22})
+    close = _sweep_responses({"filled_size": 0.75, "exit_price": 96.0, "order_id": 22})
     monkeypatch.setattr(hl, "close_position", close)
     monkeypatch.setattr(hl, "get_user_fills", Mock(return_value=[
         {"coin": "BTC", "dir": "Close Long", "sz": "0.75", "px": "96", "oid": 22},
@@ -510,6 +536,7 @@ def test_retry_missing_prior_fill_waits_for_ledger_and_rejects_partial_history(
     assert row["exit_price"] is row["fill_exit_price"] is row["pnl_usd"] is None
 
 
+@pytest.mark.usefixtures("_sweep_wallet")
 def test_retry_never_resubmits_quantity_already_filled_on_larger_wallet(
     forven_db: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -520,7 +547,7 @@ def test_retry_never_resubmits_quantity_already_filled_on_larger_wallet(
         "exit_exchange_order_id": "11",
     })
     monkeypatch.setattr(hl, "get_positions", lambda **_: _positions({"coin": "BTC", "szi": "1"}))
-    close = Mock(return_value={"filled_size": 0.75, "exit_price": 100.0, "order_id": 22})
+    close = _sweep_responses({"filled_size": 0.75, "exit_price": 100.0, "order_id": 22})
     monkeypatch.setattr(hl, "close_position", close)
     scanner.sweep_pending_close_reconcile()
     scanner.sweep_pending_close_reconcile()
@@ -533,6 +560,7 @@ def test_retry_never_resubmits_quantity_already_filled_on_larger_wallet(
 
 
 @pytest.mark.parametrize("sizes", [("-1",), ("1", "1")])
+@pytest.mark.usefixtures("_sweep_wallet")
 def test_reconcile_does_not_retry_an_opposite_or_ambiguous_position(
     forven_db: Path, monkeypatch: pytest.MonkeyPatch, sizes: tuple[str, ...],
 ) -> None:

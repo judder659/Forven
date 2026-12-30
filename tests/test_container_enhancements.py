@@ -141,3 +141,36 @@ def test_paper_readiness_checks_return_numeric_extra(forven_db):
         extra = step.get("extra")
         assert isinstance(extra, dict), f"{name} should carry numeric extra, got {extra!r}"
         assert "current" in extra and "threshold" in extra and "direction" in extra
+
+
+def test_strategy_growth_and_container_use_the_same_measured_ledger(forven_db: object) -> None:
+    from forven.routers.strategies import get_strategy_execution_growth
+    from forven.strategy_lifecycle import get_strategy_container
+
+    sid = _create_strategy(stage="paper")
+    with get_db() as conn:
+        for i, (owner, net, signal) in enumerate([
+            (sid, -.01, '{}'), (sid, None, '{}'), (sid, 0, '{}'),
+            (sid, .25, '{"forced_test_signal":true}'), ("other", .80, '{}'),
+        ]):
+            conn.execute("""INSERT INTO trades(id,strategy_id,strategy,asset,direction,size,leverage,entry_price,
+                            status,execution_type,pnl_usd,net_pnl_pct,fees_pct,signal_data,opened_at,closed_at)
+                            VALUES (?,?,?,'BTC','long',1,1,100,'CLOSED','live',1,?,.02,?,
+                            '2026-03-01T00:00:00Z',?)""",
+                         (f"report-{i}", owner, sid, net, signal, f"2026-03-02T0{i}:00:00Z"))
+    growth = get_strategy_execution_growth(sid)["trades"]
+    assert [row["net_pnl_usd"] for row in growth] == [-1, None, 0]
+    assert [row["measurement_status"] for row in growth] == ["complete", "unavailable", "complete"]
+    assert [row["pnl"] for row in growth] == [1, 1, 1]  # original field retained for legacy readers
+    assert all(row["status"] == "CLOSED" for row in growth)
+    recent = get_strategy_container(sid, trade_limit=2)["execution"]
+    assert recent["trades_truncated"] is True and len(recent["trades"]) == 2
+    complete = get_strategy_container(sid, trade_limit=4)["execution"]
+    assert complete["trades_truncated"] is False
+    rows = complete["trades"]
+    by_id = {row["id"]: row for row in rows}
+    assert "report-4" not in by_id
+    assert by_id["report-3"]["report_included"] == 0
+    assert [by_id[f"report-{i}"]["net_pnl_usd"] for i in range(3)] == [-1, None, 0]
+    assert all(row["pnl_usd"] == 1 for row in rows)
+    assert "recorded" not in by_id["report-0"] and "info" not in by_id["report-0"]

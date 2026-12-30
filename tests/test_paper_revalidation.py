@@ -76,7 +76,7 @@ def _reply(inputs: dict) -> dict:
         "reason_code": "passed", "admitted": True, "result_id": "private-confirmation",
         "fingerprint": queue._fingerprint(inputs),
         "contract": {**inputs["contract"], "engine_version": BACKTEST_ENGINE_VERSION},
-        "required": ["walk_forward", "param_jitter"],
+        "required": ["walk_forward", "param_jitter", "monte_carlo", "cost_stress"],
         "tests": tests,
     }
 
@@ -336,9 +336,26 @@ def test_replay_preserves_recorded_failures_and_parameterless_strategies() -> No
             }
             proof = _reply(inputs)
             proof["tests"]["param_jitter"]["verdict"] = "NOT_APPLICABLE"
-            proof["required"].append("regime_split")
+            proof["required"] = ["walk_forward", "param_jitter", "regime_split"]
             proof["tests"]["regime_split"]["verdict"] = "FAIL"
             assert queue._verified(inputs, proof, valid_paper_replay_tests) is accepted
+
+
+@pytest.mark.parametrize("kind", ["monte_carlo", "cost_stress"])
+@pytest.mark.parametrize("change", ["old_list", "missing", "failed"])
+def test_default_replay_cannot_renew_with_an_incomplete_or_failed_grade(kind: str, change: str) -> None:
+    with get_db() as c:
+        claim, inputs = _claim(c)
+        proof = _reply(inputs)
+        if change == "old_list":
+            proof["required"] = ["walk_forward", "param_jitter"]
+        elif change == "missing":
+            del proof["tests"][kind]
+        else:
+            proof["tests"][kind]["verdict"] = "FAIL"
+        assert queue.finish(c, claim, inputs, proof, divergence_key, valid_paper_replay_tests) == "unverified_test"
+        assert queue.state_by_strategy(c)["S01"]["status"] == "held"
+        assert c.execute("SELECT count(*) FROM strategy_events").fetchone()[0] == 1
 
 
 @pytest.mark.parametrize("change,expected", [
@@ -356,7 +373,7 @@ def test_paper_replay_verifies_walk_forward_against_frozen_thresholds(change: di
     with get_db() as c:
         _, inputs = _claim(c)
         inputs["policy"]["forven:pipeline_thresholds"] = {
-            "paper_door": {"mode": "research"},
+            "paper_door": {"mode": "research", "walk_forward": "observe"},
             "robustness_thresholds": {"wfa_fold_pass_rate_min": .4},
             "safety_floors": {"wfa_fold_pass_rate_min": .6},
         }

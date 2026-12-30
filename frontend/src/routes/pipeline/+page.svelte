@@ -12,6 +12,7 @@
 	import { page } from '$app/stores';
 	import { goto } from '$app/navigation';
 	import { getCodeReviewLog, type CodeReviewLogEntry } from '$lib/api/lifecycle';
+	import LiveEngineReview from '$lib/components/lifecycle/LiveEngineReview.svelte';
 	import PaperRevalidationQueue from '$lib/components/lifecycle/PaperRevalidationQueue.svelte';
 	import PipelineQueue from '$lib/components/lifecycle/PipelineQueue.svelte';
 	import PipelineExplainBoard from '$lib/components/lifecycle/PipelineExplainBoard.svelte';
@@ -256,6 +257,7 @@
 	{:else if activeTab === 'strategies'}
 		<!-- Strategy funnel: why each strategy is where it is, what unblocks it -->
 		<PipelineQueue />
+		<LiveEngineReview />
 		<PaperRevalidationQueue />
 		<PipelineExplainBoard />
 	{:else}

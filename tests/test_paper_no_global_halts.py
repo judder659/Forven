@@ -49,9 +49,10 @@ def test_source_classification():
 def test_paper_basis_drawdown_never_arms_kill_switch(forven_db):
     update_equity(10_000.0, source="paper")
     # 50% drawdown — far past any max_drawdown limit.
-    result = update_equity(5_000.0, source="paper")
-    assert result["kill_switch"] is False
-    assert result["action"] is None
+    for _ in range(3):
+        result = update_equity(5_000.0, source="paper")
+        assert result["kill_switch"] is False
+        assert result["action"] is None
     state = _risk_state()
     assert not state.get("kill_switch_active")
     # Metrics still tracked for display.
@@ -60,16 +61,19 @@ def test_paper_basis_drawdown_never_arms_kill_switch(forven_db):
 
 def test_paper_basis_daily_loss_never_arms_halt(forven_db):
     update_equity(10_000.0, source="paper")
-    result = update_equity(9_000.0, source="paper")  # -10% day
-    assert result["daily_halt"] is False
-    assert result["action"] is None
+    for _ in range(3):
+        result = update_equity(9_000.0, source="paper")  # -10% day
+        assert result["daily_halt"] is False
+        assert result["action"] is None
     assert not _risk_state().get("daily_loss_halt")
 
 
 def test_sim_basis_never_arms_kill_switch(forven_db):
     update_equity(10_000.0, source="sim")
-    result = update_equity(4_000.0, source="sim")
-    assert result["kill_switch"] is False
+    for _ in range(3):
+        result = update_equity(4_000.0, source="sim")
+        assert result["kill_switch"] is False
+        assert result["daily_halt"] is False
     assert not _risk_state().get("kill_switch_active")
 
 
@@ -85,10 +89,13 @@ def test_real_capital_basis_still_arms_kill_switch(forven_db):
 
 def test_real_capital_basis_still_arms_daily_halt(forven_db):
     update_equity(10_000.0, source="exchange")
-    update_equity(9_400.0, source="exchange")  # -6% <= -5% limit — breach 1/3
-    update_equity(9_400.0, source="exchange")  # breach 2/3
-    result = update_equity(9_400.0, source="exchange")  # breach 3/3 — latches
+    # Use the same -10% day as the paper case with a real-capital basis.
+    for _ in range(2):
+        assert update_equity(9_000.0, source="exchange")["daily_halt"] is False
+    result = update_equity(9_000.0, source="exchange")
     assert result["daily_halt"] is True
+    assert result["action"] == "daily_halt"
+    assert result["kill_switch"] is False
     assert _risk_state().get("daily_loss_halt")
 
 

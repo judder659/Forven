@@ -1,4 +1,5 @@
 import type { OHLCVBar } from './data';
+import type { NetMeasurement } from './netMeasurement';
 import {
 	ApiOutcomeUnknownError,
 	deskReviewHeaders,
@@ -92,6 +93,11 @@ export interface PaperNetPosition {
 }
 
 export interface PaperTrade {
+	return_basis?: 'margin' | 'equity' | null;
+	measurement_status?: NetMeasurement['measurement_status'];
+	net_pnl_usd?: number | null;
+	execution_type?: string | null;
+	partial_of?: number | string | null;
 	id: string;
 	symbol: string;
 	side: string;
@@ -104,12 +110,12 @@ export interface PaperTrade {
 	pnl_pct: number | null;
 	strategy_name: string;
 	gross_pnl: number | null;
-	fees_paid: number;
-	funding_pnl: number;
+	fees_paid: number | null;
+	funding_pnl: number | null;
 	net_pnl: number | null;
 	net_pnl_pct: number | null;
-	entry_fee_bps: number;
-	exit_fee_bps: number;
+	entry_fee_bps: number | null;
+	exit_fee_bps: number | null;
 	entry_fee_usd?: number | null;
 	exit_fee_usd?: number | null;
 	slippage_usd?: number | null;
@@ -141,7 +147,7 @@ export interface ReplayState {
 	progress_pct: number;
 }
 
-export interface PaperTradingSession extends PositionReconciliation {
+export interface PaperTradingSession extends PositionReconciliation, NetMeasurement {
 	closed_size?: number;
 	requested_close_size?: number;
 	ceiling_error?: string | null;
@@ -209,6 +215,8 @@ export interface PaperTradingSession extends PositionReconciliation {
 	live_notional_ceiling_usd?: number | null;
 	total_pnl: number;
 	total_pnl_pct: number | null;
+	total_pnl_basis?: 'legacy_estimate' | 'net_plus_open_mark';
+	net_pnl_usd?: number | null;
 	total_trades: number;
 	winning_trades: number;
 	performance?: PaperSessionPerformance;
@@ -225,18 +233,20 @@ export interface PaperTradingSession extends PositionReconciliation {
 	paper_revalidation?: PaperRevalidation | null;
 }
 
-export interface PaperSessionPerformance {
+export interface PaperSessionPerformance extends NetMeasurement {
+	return_basis?: 'margin' | 'equity' | null;
 	closed_trades: number;
 	winning_trades: number;
 	losing_trades: number;
-	win_rate_pct: number;
+	win_rate_pct: number | null;
 	gross_profit: number;
 	gross_loss: number;
-	net_pnl: number;
-	avg_pnl: number;
-	avg_pnl_pct: number;
+	net_pnl: number | null;
+	net_pnl_usd?: number | null;
+	avg_pnl: number | null;
+	avg_pnl_pct: number | null;
 	profit_factor: number | null;
-	expectancy: number;
+	expectancy: number | null;
 	best_trade: number | null;
 	worst_trade: number | null;
 	last_trade_at: string | null;

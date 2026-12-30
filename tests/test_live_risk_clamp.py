@@ -15,6 +15,11 @@ def _call_open(monkeypatch, *, size, price=100.0, stop=98.0, cap=0.02,
                equity=1000.0, testnet=False):
     import forven.scanner as scanner
 
+    # This isolated clamp fixture has no trade. Registration is exercised by
+    # the real SQLite order-bound and bot-open integrity suites.
+    monkeypatch.setattr("forven.exchange.risk.recheck_entry", lambda bound, key: None)
+    monkeypatch.setattr("forven.exchange.hyperliquid._configured_main_wallet", lambda: "fake-wallet")
+    monkeypatch.setattr("forven.exchange.hyperliquid._get_sz_decimals", lambda url: {"BTC": 5, "ETH": 4})
     monkeypatch.setattr("forven.sim.clock.is_sim_active", lambda: False)
     monkeypatch.setattr(scanner, "_resolve_hyperliquid_testnet", lambda: testnet)
     monkeypatch.setattr(scanner, "_resolve_trade_vault_address", lambda tid, strict=True: None)

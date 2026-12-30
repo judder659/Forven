@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { coverageNote } from '$lib/utils/netMeasurement';
 	/** Paper trading, the research pipeline and system health — one line each, with links. */
 	import type { DashboardFunnelStage, PaperSummary, TaskHealth } from '$lib/api/dashboard';
 	import { formatUsd, pnlTone } from '$lib/utils/liveDashboard';
@@ -32,7 +33,7 @@
 			<div class="mt-0.5 text-sc-ink2">
 				{paper.totals.session_count} strategies · {paper.totals.open_count} open ·
 				<span title="Realized across current paper sessions" class="font-mono {pnlTone(paper.totals.realized_pnl_usd)}">
-					{formatUsd(paper.totals.realized_pnl_usd, true)}
+					{coverageNote(paper.totals) || formatUsd(paper.totals.realized_pnl_usd, true)}
 				</span>
 			</div>
 		{:else}

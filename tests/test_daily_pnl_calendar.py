@@ -27,6 +27,9 @@ def _insert_trade(
     fees_pct: float | None = None,
     signal_data: dict | None = None,
 ) -> None:
+    # The grouping fixtures use measured, zero-cost paper fills.
+    if execution_type.startswith("paper") and fees_pct is None and signal_data is None:
+        fees_pct, signal_data = 0, {"funding_usd": 0}
     with get_db() as conn:
         conn.execute(
             """

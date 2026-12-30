@@ -1,0 +1,39 @@
+finding_or_control,source,line,test_id,engine_3d588cbb,recheck_fc5a0bed,data_db524f5d
+E01,engine/enginedelta_regression.py,43,tests/test_independent_enginedelta.py::test_conflicting_evidence_cannot_renew[fingerprint-baseline],failed,failed,failed
+E01,engine/enginedelta_regression.py,43,tests/test_independent_enginedelta.py::test_conflicting_evidence_cannot_renew[fingerprint-fresh],passed,passed,passed
+E01,engine/enginedelta_regression.py,43,tests/test_independent_enginedelta.py::test_conflicting_evidence_cannot_renew[leverage-baseline],failed,failed,failed
+E01,engine/enginedelta_regression.py,43,tests/test_independent_enginedelta.py::test_conflicting_evidence_cannot_renew[leverage-fresh],passed,passed,passed
+E01,engine/enginedelta_regression.py,43,tests/test_independent_enginedelta.py::test_conflicting_evidence_cannot_renew[market-baseline],failed,failed,failed
+E01,engine/enginedelta_regression.py,43,tests/test_independent_enginedelta.py::test_conflicting_evidence_cannot_renew[market-fresh],passed,passed,passed
+E01,engine/enginedelta_regression.py,43,tests/test_independent_enginedelta.py::test_conflicting_evidence_cannot_renew[pin-baseline],failed,failed,failed
+E01,engine/enginedelta_regression.py,43,tests/test_independent_enginedelta.py::test_conflicting_evidence_cannot_renew[pin-fresh],failed,failed,failed
+E01,engine/enginedelta_regression.py,69,tests/test_independent_enginedelta.py::test_newly_overlapping_cutoff_invalidates_approval,failed,failed,failed
+E01,engine/enginewriter_regression.py,51,tests/test_independent_enginewriter.py::test_real_writer_cannot_renew_conflicting_baseline,failed,failed,failed
+E02,engine/writerdelta_regression.py,44,tests/test_independent_writerdelta.py::test_operator_hold_and_stale_approval[armed],failed,failed,failed
+E02,engine/writerdelta_regression.py,44,tests/test_independent_writerdelta.py::test_operator_hold_and_stale_approval[inventory],failed,failed,failed
+E02,engine/writerdelta_regression.py,44,tests/test_independent_writerdelta.py::test_operator_hold_and_stale_approval[paused],failed,failed,failed
+E02,engine/writerdelta_regression.py,44,tests/test_independent_writerdelta.py::test_operator_hold_and_stale_approval[risk],failed,failed,failed
+E02,engine/writerdelta_regression.py,44,tests/test_independent_writerdelta.py::test_operator_hold_and_stale_approval[routing],failed,failed,failed
+E02,engine/writerdelta_regression.py,44,tests/test_independent_writerdelta.py::test_operator_hold_and_stale_approval[tripped],passed,passed,passed
+E02,engine/writerdelta_regression.py,44,tests/test_independent_writerdelta.py::test_operator_hold_and_stale_approval[unchanged],passed,passed,passed
+E02,engine/writerroute_regression.py,18,tests/test_independent_writerroute.py::test_local_operator_controls[arm],failed,failed,failed
+E02,engine/writerroute_regression.py,18,tests/test_independent_writerroute.py::test_local_operator_controls[stop],failed,failed,failed
+E03,engine/writerroute_regression.py,37,tests/test_independent_writerroute.py::test_individual_review_must_not_orphan_a_retained_grant,failed,failed,failed
+E03,engine/writerroute_regression.py,58,tests/test_independent_writerroute.py::test_one_malformed_original_isolated_to_its_member,failed,failed,failed
+E03,engine/writerroute_regression.py,68,tests/test_independent_writerroute.py::test_ready_alert_recovers_without_recomputing,failed,failed,failed
+E04,engine/surfacedelta.test.ts,36,src/tests/surfacedelta.test.ts > a delayed read has an initial fragment target or restores the jump after the section loads,failed,failed,not run
+E04,engine/surfacedelta.test.ts,52,src/tests/surfacedelta.test.ts > a linked review that has already cleared explains the empty group in Operations,failed,failed,not run
+E04,engine/surfacedelta.test.ts,62,"src/tests/surfacedelta.test.ts > open, unfinished review stays current or clearly marks its paused status",failed,failed,not run
+E04,engine/surfacedelta.test.ts,79,"src/tests/surfacedelta.test.ts > sends one authenticated POST on 401, then reads the new group and requires fresh consent",passed,passed,not run
+E04,engine/surfacedelta.test.ts,79,"src/tests/surfacedelta.test.ts > sends one authenticated POST on 409, then reads the new group and requires fresh consent",passed,passed,not run
+E04,engine/surfacedelta.test.ts,79,"src/tests/surfacedelta.test.ts > sends one authenticated POST on lost, then reads the new group and requires fresh consent",passed,passed,not run
+E04,engine/surfacedelta.test.ts,107,src/tests/surfacedelta.test.ts > shows a link in desk for pooled engine holds without a write,passed,passed,not run
+E04,engine/surfacedelta.test.ts,107,src/tests/surfacedelta.test.ts > shows a link in risk for pooled engine holds without a write,passed,passed,not run
+E04,engine/surfacedelta.test.ts,116,src/tests/surfacedelta.test.ts > a 401 during a refresh removes stale actions and distinguishes lost access from connectivity,failed,failed,not run
+E04,engine/surfacedelta.test.ts,128,src/tests/surfacedelta.test.ts > the operator can identify both reports referenced by the group comparison,failed,failed,not run
+E04,engine/surfacedelta.test.ts,138,src/tests/surfacedelta.test.ts > a retry conflict cannot reuse a replacement attempt or trigger the previously typed renewal,passed,passed,not run
+E04,engine/surfacedelta.test.ts,153,src/tests/surfacedelta.test.ts > an account hold on a matched replay withholds confirmation even if the network is available,passed,passed,not run
+E04,engine/surfacedelta_routes.test.ts,33,src/tests/surfacedelta_routes.test.ts > can reach the replay review via the live-trades pool page using the local view,failed,failed,not run
+E04,engine/surfacedelta_routes.test.ts,33,src/tests/surfacedelta_routes.test.ts > can reach the replay review via the live-trades pool page using the signed view,failed,failed,not run
+E04,engine/surfacedelta_routes.test.ts,33,src/tests/surfacedelta_routes.test.ts > can reach the replay review via the risk?scope=live#netting pool page using the local view,failed,failed,not run
+E04,engine/surfacedelta_routes.test.ts,33,src/tests/surfacedelta_routes.test.ts > can reach the replay review via the risk?scope=live#netting pool page using the signed view,failed,failed,not run

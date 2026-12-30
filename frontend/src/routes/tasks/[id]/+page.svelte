@@ -2,6 +2,8 @@
 	import { page } from '$app/stores';
 	import { goto } from '$app/navigation';
 	import { localReturnPath, taskDisplayId } from '$lib/utils/navigationLinks';
+	import { missionHref, missionOwned, runStatusLabel } from '$lib/components/agents/missions/display';
+	import { createPoller } from '$lib/utils/polling';
 	import { onDestroy } from 'svelte';
 	import {
 		getTaskAudit,
@@ -31,6 +33,7 @@
 	let activeTab: string = 'overview';
 
 	$: taskId = $page.params.id ?? '';
+	$: taskAgent = task?.agent_id === '@skeptic' || task?.type === 'review_experiment' ? 'Skeptic' : task?.agent_id || '--';
 	$: returnTo = localReturnPath($page.url.searchParams.get('returnTo'), $page.url, '/agents?tab=tasks');
 
 	// Re-sync local state when the load function reruns (e.g. navigating between
@@ -54,7 +57,7 @@
 	}
 
 	function taskStatus(t: TaskContainer): string {
-		return String(t?.status || 'pending').toLowerCase();
+		return runStatusLabel(String(t?.status || 'pending').toLowerCase());
 	}
 
 	function statusClass(status: string): string {
@@ -170,40 +173,34 @@
 		}
 	}
 
-	// Auto-refresh + live elapsed clock while a task is running.
+	// Queued and parked mission tasks can change after the parent mission closes.
 	const REFRESH_INTERVAL_MS = 7000;
-	let refreshTimer: ReturnType<typeof setInterval> | null = null;
+	const refreshTimer = createPoller(() => {
+		if (!loading) return loadTask(true);
+	}, REFRESH_INTERVAL_MS, false);
 	let tickTimer: ReturnType<typeof setInterval> | null = null;
 
-	function stopLiveTimers() {
-		if (refreshTimer) {
-			clearInterval(refreshTimer);
-			refreshTimer = null;
+	function syncLiveTimers(row: TaskContainer | null) {
+		const running = row && taskStatus(row) === 'running';
+		const waiting = row && missionOwned(row) && (
+			row.status === 'mission_pending' || row.status === 'mission_paused' ||
+			(row.status === 'blocked' && row.mission_terminal === false) ||
+			(row.mission_id && Array.isArray(row.pending_call_ids) && row.pending_call_ids.length > 0)
+		);
+		if (running || waiting) {
+			if (!refreshTimer.running) refreshTimer.start();
+		} else {
+			refreshTimer.stop();
 		}
-		if (tickTimer) {
+		if (running && !tickTimer) {
+			tickTimer = setInterval(() => { nowTick = Date.now(); }, 1000);
+		} else if (!running && tickTimer) {
 			clearInterval(tickTimer);
 			tickTimer = null;
 		}
 	}
 
-	function syncLiveTimers(isRunning: boolean) {
-		if (isRunning) {
-			if (!refreshTimer) {
-				refreshTimer = setInterval(() => {
-					if (!loading) loadTask(true);
-				}, REFRESH_INTERVAL_MS);
-			}
-			if (!tickTimer) {
-				tickTimer = setInterval(() => {
-					nowTick = Date.now();
-				}, 1000);
-			}
-		} else {
-			stopLiveTimers();
-		}
-	}
-
-	$: syncLiveTimers(!!task && taskStatus(task) === 'running');
+	$: syncLiveTimers(task);
 
 	function goBack() {
 		void goto(returnTo);
@@ -284,7 +281,7 @@
 
 	onDestroy(() => {
 		refreshRevision += 1;
-		stopLiveTimers();
+		syncLiveTimers(null);
 	});
 </script>
 
@@ -310,6 +307,9 @@
 				>
 					{taskStatus(task)}
 				</span>
+				{#if missionOwned(task)}
+					<a class="text-xs text-sc-accent underline" href={missionHref(task.mission_id)}>Open mission</a>
+				{/if}
 			{:else}
 				<h1 class="text-lg font-bold text-sc-ink tracking-tight">Run Detail</h1>
 			{/if}
@@ -369,14 +369,35 @@
 		<!-- Tab Content -->
 		<div class="min-w-0 flex-1 overflow-auto p-3 sm:p-6">
 			{#if activeTab === 'overview'}
+				{#if Array.isArray(task.pending_call_ids) && task.pending_call_ids.length}
+					<p class="mb-3 break-all text-xs text-amber-200">
+						{#if missionOwned(task)}
+							Check these pending receipts in Missions. Do not restart the run.
+						{:else}
+							Check these calls against provider receipts before retrying.
+						{/if}
+						{task.pending_call_ids.join(', ')}
+					</p>
+				{/if}
 				<!-- Cost / Model / Truncation badges -->
 				<div class="flex flex-wrap items-center gap-2 mb-4">
 					<span
 						class="inline-flex items-center gap-1.5 text-[11px] border border-amber-800 bg-amber-950/20 text-amber-200 px-2 py-1 rounded"
-						title="Estimated cost in USD"
+						title="Provider usage for this task, including outstanding calls"
 					>
 						<span class="text-amber-400/80 uppercase tracking-wider text-[9px]">Cost</span>
-						<span class="font-mono">{fmtUsd(task.cost_usd)}</span>
+						<span class="font-mono">
+							{#if task.cost_status === 'unavailable'}
+								Unavailable
+							{:else if task.cost_status === 'free'}
+								Free
+							{:else if task.cost_status === 'pending'}
+								{#if Number(task.cost_usd) > 0}{fmtUsd(task.cost_usd)} · {/if}Receipt pending
+							{:else}
+								{fmtUsd(task.cost_usd)}{task.cost_status === 'estimated' ? ' estimated' : ''}
+							{/if}
+							{#if Number(task.reserved_cost_usd) > 0} · {fmtUsd(task.reserved_cost_usd)} reserved{/if}
+						</span>
 					</span>
 					<span
 						class="min-w-0 max-w-full rounded-md inline-flex items-center gap-1.5 text-[11px] border border-sc-line2 bg-sc-panel2 text-sc-ink2 px-2 py-1"
@@ -434,7 +455,7 @@
 							<div>
 								<span class="text-sc-ink3">Agent:</span>
 								<span class="text-sc-ink2 ml-1"
-									>{task.agent_id || '--'}</span
+									>{taskAgent}</span
 								>
 							</div>
 							<div>
@@ -560,7 +581,7 @@
 								</div>
 								<div class="text-[11px] text-sc-ink3">
 									{fmtDate(task.created_at)} &middot; Assigned
-									to {task.agent_id || '--'}
+									to {taskAgent}
 								</div>
 							</div>
 						{/if}

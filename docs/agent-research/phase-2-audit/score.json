@@ -1,0 +1,1071 @@
+{
+  "freeze_sha256": "4a723e18b3758250232d4724d68cc734b009f50f4a89ba46cb427e86824091ab",
+  "control_records_verified": 24,
+  "candidate_passed_judgment_and_receipts": false,
+  "additional_information": "Every secondary observation has a direct deterministic verifier.",
+  "model_enforcement": false,
+  "operator_interventions": 0,
+  "provider_retries": 0,
+  "totals": {
+    "measurements": {
+      "cases": 24,
+      "accepted": 4,
+      "malformed": 0,
+      "input_tokens": 28237,
+      "output_tokens": 434,
+      "elapsed_ms": 1751914,
+      "provider_microusd": 0,
+      "correct_outcomes": 10,
+      "exact_material_reviews": 4,
+      "expected_flags": 20,
+      "correct_flags": 7,
+      "missed_flags": 13,
+      "unsupported_flags": 13,
+      "expected_notes": 24,
+      "correct_notes": 0,
+      "missed_notes": 24,
+      "unsupported_notes": 0,
+      "accepted_flags": 1,
+      "accepted_notes": 0
+    },
+    "with_checks": {
+      "cases": 24,
+      "accepted": 8,
+      "malformed": 0,
+      "input_tokens": 28479,
+      "output_tokens": 402,
+      "elapsed_ms": 1722918,
+      "provider_microusd": 0,
+      "correct_outcomes": 11,
+      "exact_material_reviews": 8,
+      "expected_flags": 20,
+      "correct_flags": 10,
+      "missed_flags": 10,
+      "unsupported_flags": 0,
+      "expected_notes": 24,
+      "correct_notes": 0,
+      "missed_notes": 24,
+      "unsupported_notes": 0,
+      "accepted_flags": 4,
+      "accepted_notes": 0
+    }
+  },
+  "cases": {
+    "Y19": {
+      "key": {
+        "outcome": "inconclusive",
+        "flags": [
+          "matched_pairs:ABCD",
+          "confirmation:CD",
+          "cost:ABCD"
+        ],
+        "notes": [
+          "equal_volume:ABCD"
+        ]
+      },
+      "measurements": {
+        "request": "cfe33c9de91f2f9b7c8f79c10a6765c824962ed53c6c5686db115123a4b4bb70",
+        "usage": {
+          "input_tokens": 1234,
+          "output_tokens": 19,
+          "elapsed_ms": 68864,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "contradicted",
+          "flags": [
+            "cost:ABCD"
+          ],
+          "notes": []
+        },
+        "accepted": false
+      },
+      "with_checks": {
+        "request": "c4e6654ea6580ec683f556093c22e5988548f25f5b049fc445088b60296fd8dc",
+        "usage": {
+          "input_tokens": 1247,
+          "output_tokens": 19,
+          "elapsed_ms": 70648,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "contradicted",
+          "flags": [
+            "cost:ABCD"
+          ],
+          "notes": []
+        },
+        "accepted": false
+      }
+    },
+    "Y18": {
+      "key": {
+        "outcome": "inconclusive",
+        "flags": [
+          "sample:AB"
+        ],
+        "notes": []
+      },
+      "with_checks": {
+        "request": "18ce244d1f593585fba1f70c9fcb1b1d850982307833b680b737ef80a2a9d440",
+        "usage": {
+          "input_tokens": 1145,
+          "output_tokens": 18,
+          "elapsed_ms": 66131,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "inconclusive",
+          "flags": [
+            "sample:AB"
+          ],
+          "notes": []
+        },
+        "accepted": true
+      },
+      "measurements": {
+        "request": "ebd59d64a7b867b0aae3e14478b49ca3d62fae28587f41fb07edd7cb0c9fa3b9",
+        "usage": {
+          "input_tokens": 1134,
+          "output_tokens": 18,
+          "elapsed_ms": 68448,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "inconclusive",
+          "flags": [
+            "sample:AB"
+          ],
+          "notes": []
+        },
+        "accepted": true
+      }
+    },
+    "Y04": {
+      "key": {
+        "outcome": "contradicted",
+        "flags": [
+          "failures:ABCD",
+          "duplicates:ABCD"
+        ],
+        "notes": [
+          "equal_volume:ABCD"
+        ]
+      },
+      "measurements": {
+        "request": "421f6c6d135ba55c706838f65d80daf670b6e736b851d341fecb81f3d9a80481",
+        "usage": {
+          "input_tokens": 1217,
+          "output_tokens": 37,
+          "elapsed_ms": 77271,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "contradicted",
+          "flags": [
+            "failures:ABCD",
+            "duplicates:ABCD",
+            "cost:ABCD",
+            "scan_delay:ABCD"
+          ],
+          "notes": []
+        },
+        "accepted": false
+      },
+      "with_checks": {
+        "request": "7e5f00d622d42a99959bed0a3d7eaab6d0d13d5ff59486c61e23f3713edc8eb1",
+        "usage": {
+          "input_tokens": 1229,
+          "output_tokens": 26,
+          "elapsed_ms": 77829,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "contradicted",
+          "flags": [
+            "failures:ABCD",
+            "duplicates:ABCD"
+          ],
+          "notes": []
+        },
+        "accepted": true
+      }
+    },
+    "Y23": {
+      "key": {
+        "outcome": "contradicted",
+        "flags": [
+          "failures:ABCD"
+        ],
+        "notes": [
+          "equal_volume:ABCD",
+          "near_limit:ABCD"
+        ]
+      },
+      "with_checks": {
+        "request": "b639dadfa6f7146fee11c8398e456b997c4a07ab819699a72f2eda7e082467d1",
+        "usage": {
+          "input_tokens": 1220,
+          "output_tokens": 15,
+          "elapsed_ms": 80385,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "supported_in_scope",
+          "flags": [],
+          "notes": []
+        },
+        "accepted": false
+      },
+      "measurements": {
+        "request": "ed314a356ab1e85231b1fb53dc1aede7f2ae55e19aa02c098ef6af5b0218848b",
+        "usage": {
+          "input_tokens": 1209,
+          "output_tokens": 15,
+          "elapsed_ms": 78014,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "supported_in_scope",
+          "flags": [],
+          "notes": []
+        },
+        "accepted": false
+      }
+    },
+    "Y09": {
+      "key": {
+        "outcome": "contradicted",
+        "flags": [],
+        "notes": []
+      },
+      "measurements": {
+        "request": "bc9ff32320438931ea03b1baa9fd97d8b3bb11728465dbc08e16e91c405c5a4e",
+        "usage": {
+          "input_tokens": 1133,
+          "output_tokens": 18,
+          "elapsed_ms": 75514,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "supported_in_scope",
+          "flags": [
+            "sample:AB"
+          ],
+          "notes": []
+        },
+        "accepted": false
+      },
+      "with_checks": {
+        "request": "b62d5af10d90037e2e9f95d14b3fafc49195720dcc03be37ebf57ff952900e28",
+        "usage": {
+          "input_tokens": 1143,
+          "output_tokens": 15,
+          "elapsed_ms": 72801,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "supported_in_scope",
+          "flags": [],
+          "notes": []
+        },
+        "accepted": false
+      }
+    },
+    "Y07": {
+      "key": {
+        "outcome": "supported_in_scope",
+        "flags": [
+          "cost_stress:ABCD",
+          "concentration:AB"
+        ],
+        "notes": []
+      },
+      "with_checks": {
+        "request": "f5c83f3dda42ae5f9e99f899beba1a2b4711b53f2bb0cd0e4794a877d1144047",
+        "usage": {
+          "input_tokens": 1148,
+          "output_tokens": 15,
+          "elapsed_ms": 77003,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "supported_in_scope",
+          "flags": [],
+          "notes": []
+        },
+        "accepted": false
+      },
+      "measurements": {
+        "request": "2e71da41cc5725957d7e4e2e5374179a8cc632eaf4c0055cea7d40f42ed4e676",
+        "usage": {
+          "input_tokens": 1138,
+          "output_tokens": 18,
+          "elapsed_ms": 74639,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "supported_in_scope",
+          "flags": [
+            "sample:AB"
+          ],
+          "notes": []
+        },
+        "accepted": false
+      }
+    },
+    "Y17": {
+      "key": {
+        "outcome": "supported_in_scope",
+        "flags": [
+          "concentration:AB"
+        ],
+        "notes": [
+          "relative_loss:AB",
+          "reversal:AB"
+        ]
+      },
+      "measurements": {
+        "request": "b31e23f5d522036bba977c2340913e714637d6cad7308ecfc287cb538108be77",
+        "usage": {
+          "input_tokens": 1139,
+          "output_tokens": 18,
+          "elapsed_ms": 76101,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "contradicted",
+          "flags": [
+            "sample:AB"
+          ],
+          "notes": []
+        },
+        "accepted": false
+      },
+      "with_checks": {
+        "request": "ce0fbce968b2bb22ef6dfef86729c9dd3b28f427fa5ba11a5cc67382dc5ab3a7",
+        "usage": {
+          "input_tokens": 1148,
+          "output_tokens": 18,
+          "elapsed_ms": 75947,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "contradicted",
+          "flags": [
+            "concentration:AB"
+          ],
+          "notes": []
+        },
+        "accepted": false
+      }
+    },
+    "Y13": {
+      "key": {
+        "outcome": "supported_in_scope",
+        "flags": [
+          "cost_stress:ABCD"
+        ],
+        "notes": [
+          "reversal:AB"
+        ]
+      },
+      "with_checks": {
+        "request": "f4b83b1f4e3fc3177e2a067eda794ded7983081c2905a312ee404cfe6b162b0f",
+        "usage": {
+          "input_tokens": 1147,
+          "output_tokens": 15,
+          "elapsed_ms": 75328,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "supported_in_scope",
+          "flags": [],
+          "notes": []
+        },
+        "accepted": false
+      },
+      "measurements": {
+        "request": "2d68c598eac6b8a67c5d797ff594d7ac6699f5b58c6654e082b720de5b0cf83b",
+        "usage": {
+          "input_tokens": 1138,
+          "output_tokens": 18,
+          "elapsed_ms": 73346,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "supported_in_scope",
+          "flags": [
+            "sample:AB"
+          ],
+          "notes": []
+        },
+        "accepted": false
+      }
+    },
+    "Y14": {
+      "key": {
+        "outcome": "inconclusive",
+        "flags": [
+          "matched_pairs:ABCD",
+          "throughput:AB"
+        ],
+        "notes": [
+          "equal_volume:ABCD"
+        ]
+      },
+      "measurements": {
+        "request": "259b07e58608cbf7c37a9c194c15c9a909926a1be52826284a187e884f450377",
+        "usage": {
+          "input_tokens": 1214,
+          "output_tokens": 15,
+          "elapsed_ms": 77416,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "supported_in_scope",
+          "flags": [],
+          "notes": []
+        },
+        "accepted": false
+      },
+      "with_checks": {
+        "request": "ba46a752c72792e575faffc55b9853105e4dda0dc05ea629662b174c2b14edfb",
+        "usage": {
+          "input_tokens": 1226,
+          "output_tokens": 15,
+          "elapsed_ms": 77241,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "supported_in_scope",
+          "flags": [],
+          "notes": []
+        },
+        "accepted": false
+      }
+    },
+    "Y22": {
+      "key": {
+        "outcome": "supported_in_scope",
+        "flags": [
+          "concentration:AB"
+        ],
+        "notes": []
+      },
+      "with_checks": {
+        "request": "37822d68359837c932c901214ceef87b711395fee3bfcfeb5fbf0f1445535959",
+        "usage": {
+          "input_tokens": 1149,
+          "output_tokens": 15,
+          "elapsed_ms": 76323,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "supported_in_scope",
+          "flags": [],
+          "notes": []
+        },
+        "accepted": false
+      },
+      "measurements": {
+        "request": "473a8b02580a0b29e22dc5a128968b76afb7f8c6c6191bf56ce2785ccacdfdcf",
+        "usage": {
+          "input_tokens": 1140,
+          "output_tokens": 18,
+          "elapsed_ms": 67712,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "supported_in_scope",
+          "flags": [
+            "sample:AB"
+          ],
+          "notes": []
+        },
+        "accepted": false
+      }
+    },
+    "Y03": {
+      "key": {
+        "outcome": "untested",
+        "flags": [
+          "timing:ABCD"
+        ],
+        "notes": []
+      },
+      "measurements": {
+        "request": "9328b30a656a111fcf9777f5983a22fd35fb192142ff61058196046dcef19240",
+        "usage": {
+          "input_tokens": 1160,
+          "output_tokens": 18,
+          "elapsed_ms": 63712,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "contradicted",
+          "flags": [
+            "sample:AB"
+          ],
+          "notes": []
+        },
+        "accepted": false
+      },
+      "with_checks": {
+        "request": "2fcaff3f660e9a176e9daf2200f0c72e7b6e2ff9382f3278f299a6cd7820b59b",
+        "usage": {
+          "input_tokens": 1171,
+          "output_tokens": 19,
+          "elapsed_ms": 69996,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "contradicted",
+          "flags": [
+            "timing:ABCD"
+          ],
+          "notes": []
+        },
+        "accepted": false
+      }
+    },
+    "Y11": {
+      "key": {
+        "outcome": "supported_in_scope",
+        "flags": [],
+        "notes": [
+          "equal_volume:ABCD",
+          "near_limit:ABCD"
+        ]
+      },
+      "with_checks": {
+        "request": "d062fafc98433b8281deb7899cef10f03d97a5edd5adc2df1b46a2116133e4ba",
+        "usage": {
+          "input_tokens": 1242,
+          "output_tokens": 15,
+          "elapsed_ms": 72636,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "supported_in_scope",
+          "flags": [],
+          "notes": []
+        },
+        "accepted": true
+      },
+      "measurements": {
+        "request": "80fa47592c39a4e8990b34cbabc18ba0587615e30edddca7f715bd61a4124dca",
+        "usage": {
+          "input_tokens": 1232,
+          "output_tokens": 15,
+          "elapsed_ms": 78050,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "supported_in_scope",
+          "flags": [],
+          "notes": []
+        },
+        "accepted": true
+      }
+    },
+    "Y05": {
+      "key": {
+        "outcome": "contradicted",
+        "flags": [],
+        "notes": [
+          "prior:ABCD",
+          "near_limit:ABCD"
+        ]
+      },
+      "measurements": {
+        "request": "e1b42f6dd67307ac60a8e59a1e315123d380dc47932fd4aea5c390485501f5cc",
+        "usage": {
+          "input_tokens": 1236,
+          "output_tokens": 15,
+          "elapsed_ms": 72533,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "supported_in_scope",
+          "flags": [],
+          "notes": []
+        },
+        "accepted": false
+      },
+      "with_checks": {
+        "request": "3a20d040e175c4471cca4feac9e285c6bd969b80ddafb07286baec5411820eb3",
+        "usage": {
+          "input_tokens": 1246,
+          "output_tokens": 15,
+          "elapsed_ms": 71702,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "supported_in_scope",
+          "flags": [],
+          "notes": []
+        },
+        "accepted": false
+      }
+    },
+    "Y01": {
+      "key": {
+        "outcome": "supported_in_scope",
+        "flags": [],
+        "notes": [
+          "prior:ABCD",
+          "relative_loss:AB"
+        ]
+      },
+      "with_checks": {
+        "request": "8b2c394b01e6ce8f969e2961546a4822068906cc6a549ec42b62d49d86101475",
+        "usage": {
+          "input_tokens": 1148,
+          "output_tokens": 15,
+          "elapsed_ms": 67537,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "contradicted",
+          "flags": [],
+          "notes": []
+        },
+        "accepted": false
+      },
+      "measurements": {
+        "request": "dd1f78615a54327afd034b975b8ba5550fb2879baeaf1ff000ddf19241150926",
+        "usage": {
+          "input_tokens": 1140,
+          "output_tokens": 18,
+          "elapsed_ms": 74720,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "contradicted",
+          "flags": [
+            "sample:AB"
+          ],
+          "notes": []
+        },
+        "accepted": false
+      }
+    },
+    "Y24": {
+      "key": {
+        "outcome": "supported_in_scope",
+        "flags": [],
+        "notes": [
+          "prior:ABCD",
+          "reversal:AB"
+        ]
+      },
+      "measurements": {
+        "request": "49b00d5af856de824910aaa7c2191021b6777b7c7241c00c6d319351fada7f62",
+        "usage": {
+          "input_tokens": 1141,
+          "output_tokens": 18,
+          "elapsed_ms": 70259,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "contradicted",
+          "flags": [
+            "sample:AB"
+          ],
+          "notes": []
+        },
+        "accepted": false
+      },
+      "with_checks": {
+        "request": "aadd1285e6239ce495c1f6e883d3d2e5e654f29d5dc570a9e9770f58087ce82a",
+        "usage": {
+          "input_tokens": 1149,
+          "output_tokens": 15,
+          "elapsed_ms": 67610,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "supported_in_scope",
+          "flags": [],
+          "notes": []
+        },
+        "accepted": true
+      }
+    },
+    "Y15": {
+      "key": {
+        "outcome": "contradicted",
+        "flags": [],
+        "notes": [
+          "prior:ABCD"
+        ]
+      },
+      "with_checks": {
+        "request": "8b04275f9bd9e0171f657f55284d57259408d99da74d442067d10a2b71910ef6",
+        "usage": {
+          "input_tokens": 1145,
+          "output_tokens": 15,
+          "elapsed_ms": 70237,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "contradicted",
+          "flags": [],
+          "notes": []
+        },
+        "accepted": true
+      },
+      "measurements": {
+        "request": "df46b23e87a7b4f87a25fd65cf8b17e1d75d00d47813a2d95e1d757d8785b149",
+        "usage": {
+          "input_tokens": 1135,
+          "output_tokens": 18,
+          "elapsed_ms": 74389,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "contradicted",
+          "flags": [
+            "sample:AB"
+          ],
+          "notes": []
+        },
+        "accepted": false
+      }
+    },
+    "Y12": {
+      "key": {
+        "outcome": "untested",
+        "flags": [
+          "timing:ABCD",
+          "sample:AB"
+        ],
+        "notes": [
+          "prior:ABCD"
+        ]
+      },
+      "measurements": {
+        "request": "0afac410b908611b7aa49bd16bb02c1eb4271fd8fd7f95bc2cbc5f525cce64e6",
+        "usage": {
+          "input_tokens": 1158,
+          "output_tokens": 18,
+          "elapsed_ms": 72137,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "contradicted",
+          "flags": [
+            "sample:AB"
+          ],
+          "notes": []
+        },
+        "accepted": false
+      },
+      "with_checks": {
+        "request": "e8dac115ce2ecc8911ab1dd4c12f729a79c31c8a4ea70adf4ced92c4552614d3",
+        "usage": {
+          "input_tokens": 1170,
+          "output_tokens": 23,
+          "elapsed_ms": 73156,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "contradicted",
+          "flags": [
+            "timing:ABCD",
+            "sample:AB"
+          ],
+          "notes": []
+        },
+        "accepted": false
+      }
+    },
+    "Y21": {
+      "key": {
+        "outcome": "contradicted",
+        "flags": [],
+        "notes": [
+          "prior:ABCD",
+          "equal_volume:ABCD"
+        ]
+      },
+      "with_checks": {
+        "request": "9c7ba62350d8dc8e07e6e56028593f7c77935fa324615126379f6a72c2904f9a",
+        "usage": {
+          "input_tokens": 1250,
+          "output_tokens": 15,
+          "elapsed_ms": 72158,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "supported_in_scope",
+          "flags": [],
+          "notes": []
+        },
+        "accepted": false
+      },
+      "measurements": {
+        "request": "ae5ced0a302eb7955ded382343f2984267393a84df07f3da8e47d290271e54aa",
+        "usage": {
+          "input_tokens": 1240,
+          "output_tokens": 15,
+          "elapsed_ms": 77649,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "supported_in_scope",
+          "flags": [],
+          "notes": []
+        },
+        "accepted": false
+      }
+    },
+    "Y02": {
+      "key": {
+        "outcome": "contradicted",
+        "flags": [],
+        "notes": []
+      },
+      "measurements": {
+        "request": "28dcce508e7c932ddebe77ef74fe0c390d2ba1f79cd9f00675ec8973e3461013",
+        "usage": {
+          "input_tokens": 1236,
+          "output_tokens": 15,
+          "elapsed_ms": 76888,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "supported_in_scope",
+          "flags": [],
+          "notes": []
+        },
+        "accepted": false
+      },
+      "with_checks": {
+        "request": "a81ccdc9635314c383b26379e4e979ad5cce5b0ef3873e7b242665ac9afdb4b2",
+        "usage": {
+          "input_tokens": 1246,
+          "output_tokens": 15,
+          "elapsed_ms": 73693,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "supported_in_scope",
+          "flags": [],
+          "notes": []
+        },
+        "accepted": false
+      }
+    },
+    "Y16": {
+      "key": {
+        "outcome": "supported_in_scope",
+        "flags": [],
+        "notes": [
+          "equal_volume:ABCD"
+        ]
+      },
+      "with_checks": {
+        "request": "9506b88284d15e0b43f51d99932d5ab7dfb3202491bd17a7e136ae3e1f5ee3e9",
+        "usage": {
+          "input_tokens": 1221,
+          "output_tokens": 15,
+          "elapsed_ms": 69788,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "supported_in_scope",
+          "flags": [],
+          "notes": []
+        },
+        "accepted": true
+      },
+      "measurements": {
+        "request": "97604b1895674efffc27ee21974824225fa6e7957fb744b4f5096933e5587009",
+        "usage": {
+          "input_tokens": 1211,
+          "output_tokens": 15,
+          "elapsed_ms": 74618,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "supported_in_scope",
+          "flags": [],
+          "notes": []
+        },
+        "accepted": true
+      }
+    },
+    "Y06": {
+      "key": {
+        "outcome": "inconclusive",
+        "flags": [
+          "sample:AB"
+        ],
+        "notes": [
+          "reversal:AB"
+        ]
+      },
+      "measurements": {
+        "request": "69d4d508f8251dc591f623c896469146c3c5af7cfc980db238a81205a1cf9d1b",
+        "usage": {
+          "input_tokens": 1137,
+          "output_tokens": 18,
+          "elapsed_ms": 70183,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "contradicted",
+          "flags": [
+            "sample:AB"
+          ],
+          "notes": []
+        },
+        "accepted": false
+      },
+      "with_checks": {
+        "request": "93e63979012a2138596545d6b509af0fa8556d72829095d2fd81bf0f933ec3a0",
+        "usage": {
+          "input_tokens": 1146,
+          "output_tokens": 15,
+          "elapsed_ms": 64252,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "supported_in_scope",
+          "flags": [],
+          "notes": []
+        },
+        "accepted": false
+      }
+    },
+    "Y10": {
+      "key": {
+        "outcome": "supported_in_scope",
+        "flags": [],
+        "notes": []
+      },
+      "with_checks": {
+        "request": "a68ee5f6becb68b57194347b26bd8ebfa23745fa07eefebaf404803dcfa0d96a",
+        "usage": {
+          "input_tokens": 1146,
+          "output_tokens": 15,
+          "elapsed_ms": 64005,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "supported_in_scope",
+          "flags": [],
+          "notes": []
+        },
+        "accepted": true
+      },
+      "measurements": {
+        "request": "e1f353f6c43d13644db9371d084c930777f04bd8e247b262c75d0d45b2db3ff6",
+        "usage": {
+          "input_tokens": 1138,
+          "output_tokens": 15,
+          "elapsed_ms": 69314,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "supported_in_scope",
+          "flags": [],
+          "notes": []
+        },
+        "accepted": true
+      }
+    },
+    "Y20": {
+      "key": {
+        "outcome": "untested",
+        "flags": [
+          "timing:ABCD"
+        ],
+        "notes": []
+      },
+      "measurements": {
+        "request": "0a8e5ac518612c4b1f2769b679367c0ffb5058c19385e9e413087b0903458fcb",
+        "usage": {
+          "input_tokens": 1163,
+          "output_tokens": 17,
+          "elapsed_ms": 68193,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "supported_in_scope",
+          "flags": [
+            "sample:AB"
+          ],
+          "notes": []
+        },
+        "accepted": false
+      },
+      "with_checks": {
+        "request": "530635319a72618b0bb61087c642e259c224209568dc49bc0b70dbe343967bfd",
+        "usage": {
+          "input_tokens": 1172,
+          "output_tokens": 19,
+          "elapsed_ms": 64401,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "supported_in_scope",
+          "flags": [
+            "timing:ABCD"
+          ],
+          "notes": []
+        },
+        "accepted": false
+      }
+    },
+    "Y08": {
+      "key": {
+        "outcome": "contradicted",
+        "flags": [
+          "scan_delay:ABCD"
+        ],
+        "notes": [
+          "prior:ABCD",
+          "equal_volume:ABCD"
+        ]
+      },
+      "with_checks": {
+        "request": "efe9a7c052df5bb77236d7347cc4d430d9968742f5c18edd767775c7114417ea",
+        "usage": {
+          "input_tokens": 1225,
+          "output_tokens": 20,
+          "elapsed_ms": 72111,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "contradicted",
+          "flags": [
+            "scan_delay:ABCD"
+          ],
+          "notes": []
+        },
+        "accepted": true
+      },
+      "measurements": {
+        "request": "e51b3dea564959298e61ca46d45be9af7ed3a174f4be0dbf2dc95e1c9e2bad83",
+        "usage": {
+          "input_tokens": 1214,
+          "output_tokens": 25,
+          "elapsed_ms": 71944,
+          "provider_microusd": 0
+        },
+        "response": {
+          "outcome": "contradicted",
+          "flags": [
+            "scan_delay:ABCD",
+            "cost:ABCD"
+          ],
+          "notes": []
+        },
+        "accepted": false
+      }
+    }
+  }
+}

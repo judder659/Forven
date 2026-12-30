@@ -98,7 +98,7 @@ def test_gauntlet_capture_uses_resolved_safety_floors_without_changing_the_outco
     from tests.test_gauntlet_paper_bypass_fix import _PASS_METRICS, _cfg, _insert_gauntlet, _stub_prereqs
 
     cfg = _cfg(safety_floors={"min_trades": 45, "wfa_fold_pass_rate_min": 0.65})
-    cfg["paper_door"]["mode"] = mode
+    cfg["paper_door"].update(mode=mode, walk_forward="observe")
     _stub_prereqs(monkeypatch, {"walk_forward": {"status": "pass", "passed": True, "folds": 5, "pass_rate": 0.5}})
     with get_db() as conn:
         _insert_gauntlet(conn, "S-G", _PASS_METRICS)

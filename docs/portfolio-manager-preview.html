@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Forven • Portfolio review prototype</title>
+<style>
+:root{color-scheme:light dark;--ink:var(--foreground,#e4eaf3);--dim:color-mix(in srgb,var(--ink) 40%,var(--muted-foreground,#a2b1c6));--line:var(--border,#324156);--surface:var(--card,#121b28);--track:var(--secondary,#253246);--blue:var(--chart-1,#8cb9ff);--green:var(--chart-2,#59d8bf);--amber:var(--chart-3,#f4c568);--red:var(--destructive,#ff827d);--curve:var(--radius,9px)}
+
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);font:14px/1.45 var(--font-sans,system-ui,sans-serif);font-variant-numeric:tabular-nums}
+main{max-width:1080px;margin:auto}
+button,select{font:inherit;color:inherit;background:transparent;cursor:pointer;border:1px solid var(--line);padding:8px 11px;border-radius:6px;min-height:40px}
+button:hover,select:hover{background:var(--track)}
+button:focus-visible,select:focus-visible{outline:3px solid var(--blue);outline-offset:2px}
+button[aria-pressed=true]{color:var(--ink);background:var(--track);font-weight:650;border-color:var(--blue)}
+select,option{background:var(--surface)}
+.row,header,nav,.pair,.legend{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.pair,header{justify-content:space-between}
+h1,h2,h3,p{margin:0}
+h1{font-size:22px;letter-spacing:-.6px;font-weight:660}
+h2{font-size:16px;letter-spacing:-.22px}
+h3{font-size:14px}
+small,.muted,footer,.legend{font-size:12px;color:var(--dim)}
+.kicker{font-size:11px;text-transform:uppercase;letter-spacing:1.35px;font-weight:700;color:var(--dim)}
+.tag{display:inline-flex;gap:6px;align-items:center;border:1px solid var(--line);border-radius:5px;font-size:12px;font-weight:650;padding:3px 7px}
+.blue{color:var(--blue)}
+.amber{color:var(--amber)}
+.green{color:var(--green)}
+.red{color:var(--red)}
+.notice{margin:12px 0;padding:10px 12px;border-left:3px solid var(--blue);background:color-mix(in srgb,var(--blue) 8%,transparent);font-size:13px}
+.notice.warn{border-color:var(--amber);background:color-mix(in srgb,var(--amber) 8%,transparent)}
+.metrics{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:12px 0}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:var(--curve);padding:16px;min-width:0}
+.metric strong{font-size:22px;display:block;letter-spacing:-.5px}
+.metric strong span{font-weight:400;font-size:13px;color:var(--dim)}
+.track{width:100%;border-radius:3px;overflow:hidden;background:var(--track);display:flex;gap:0;height:7px;margin:8px 0}
+.track i,.key{display:block;background:var(--blue)}
+.key{width:9px;height:9px;border-radius:2px;display:inline-block}
+.track .reserved,.reserved{background:repeating-linear-gradient(115deg,var(--amber),var(--amber) 3px,var(--surface) 3px,var(--surface) 5px)}
+.track .long,.long{background:var(--green)}
+.track .short,.short{background:var(--blue)}
+.legend{gap:5px 14px}
+.legend span{display:flex;gap:6px;align-items:center}
+nav{margin:15px 0 12px;border-bottom:1px solid var(--line);gap:0}
+nav button{border-color:transparent;border-radius:5px 5px 0 0;font-size:13px;padding:9px 13px}
+nav button[aria-pressed=true]{border-color:transparent;border-bottom:2px solid var(--blue);background:transparent}
+#view{display:grid;gap:12px}
+.split{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.08fr);gap:12px}
+.choice{width:100%;display:grid;grid-template-columns:1fr auto;text-align:left;align-items:center;margin-top:8px;padding:10px;gap:3px 6px;font-size:13px}
+.choice small{display:block;font-weight:400;grid-column:1/-1}
+.choice .track{grid-column:1/-1;margin:4px 0}
+.choice b{font-weight:650}
+.choice em{font-style:normal;font-size:12px}
+.single{display:block;margin-top:10px}
+.explain{font-size:13px;line-height:1.55;margin:8px 0 12px}
+.facts{margin:8px 0 0}
+.facts div{display:flex;justify-content:space-between;gap:12px;align-items:baseline;border-bottom:1px solid var(--line);padding:6px 0;font-size:13px}
+.facts div:last-child{border:0}
+.facts dt{color:var(--dim)}
+.facts dd{margin:0;font-weight:600;text-align:right}
+.sub{margin-top:10px}
+.detail{font-size:12px;color:var(--dim);margin-top:10px}
+.barrow{display:grid;grid-template-columns:100px 1fr 54px;gap:8px;align-items:center;margin-top:7px;font-size:12px}
+.barrow b{text-align:right}
+.barrow .track{height:10px}
+footer{margin-top:12px;padding:10px 0;border-top:1px solid var(--line);display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.scroll{overflow:auto}
+table{border-collapse:collapse;width:100%;font-size:13px;white-space:nowrap;margin:8px 0}
+th,td{text-align:right;padding:8px 5px;border-bottom:1px solid var(--line)}
+th{font-weight:600;color:var(--dim)}
+th:first-child,td:first-child{text-align:left}
+.space{margin-top:12px}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+@media(min-width:920px){.metrics{gap:16px}
+.card{padding:18px}
+.choice{padding:14px}
+.split{gap:16px}
+}
+
+@media(max-width:630px){.split,.metrics{grid-template-columns:1fr}
+.metrics{gap:7px}
+.metric{display:grid;grid-template-columns:1fr auto;align-items:center;gap:2px 7px;padding:10px 12px}
+.metric strong{font-size:17px}
+.metric .track,.metric small{grid-column:1/-1;margin:2px 0}
+.kicker{font-size:10px}
+.choice{margin-top:6px}
+.card:not(.metric){padding:13px}
+nav button{padding:8px 9px}
+h1{font-size:20px}
+.barrow{grid-template-columns:86px 1fr 47px}
+.choice em{white-space:normal}
+.detail{line-height:1.55}
+}
+
+.blue{color:color-mix(in srgb,var(--blue) 52%,var(--ink))}
+
+.green{color:color-mix(in srgb,var(--green) 58%,var(--ink))}
+
+.amber{color:color-mix(in srgb,var(--amber) 58%,var(--ink))}
+
+@media(prefers-color-scheme:light){
+ :root{--ink:var(--foreground,#15223a);--surface:var(--card,#f6f8fc);--track:var(--secondary,#dfe7f1);--line:var(--border,#ccd6e3);--blue:var(--chart-1,#2b62c4);--green:var(--chart-2,#007563);--amber:var(--chart-3,#a56000)}
+
+}
+
+
+.notice {border-radius:0 var(--curve) var(--curve) 0}
+#scope {font-size:12px;font-weight:600;letter-spacing:.2px;color:var(--dim)}
+.projection {display:flex;align-items:center;justify-content:space-between;gap:6px 16px;flex-wrap:wrap;margin:0 0 14px}
+.projection span {font-size:13px}
+.projection strong {font-size:15px}
+.pending {border-left:3px solid var(--amber)}
+.inspect {padding:0 10px;margin-top:8px}
+.card, .choice, select, .facts dd{overflow-wrap:anywhere}
+button:focus-visible,select:focus-visible,article:focus-visible{outline-offset:2px;outline:2px solid var(--blue)}
+.facts div{align-items:flex-start}
+.facts dd{max-width:58%}
+[hidden]{display:none !important}
+summary{cursor:pointer;font-weight:600;font-size:13px;margin:8px 0}
+details {border-top:1px solid var(--line);margin-top:10px}
+#view .replaygrid {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(255px,100%),1fr));gap:16px;margin-top:18px}
+@media(max-width:630px){.projection{gap:4px}.choice,.inspect,nav button,select{min-height:44px}.choice em{font-size:12px}h2{font-size:15px}.pair{align-items:flex-start}}
+@media(min-width:631px){.return{display:none}}
+</style>
+</head>
+<body>
+<main>
+<header>
+  <div><div class="kicker">Forven &nbsp; / &nbsp; Risk &nbsp; / &nbsp; Offline prototype</div><h1>Portfolio review</h1></div>
+  <div class="row">
+    <label for="scenario" class="muted">Example</label>
+    <select id="scenario">
+      <option value="fresh">Reconciled</option>
+      <option value="pending">Unconfirmed fill</option>
+      <option value="stale">Stale book</option>
+    </select>
+  </div>
+</header>
+<div id="notice" role="status"></div>
+<section id="summary" aria-label="Illustrative capacity"></section>
+<nav aria-label="Portfolio views">
+  <button data-page="decisions" aria-pressed="true">Decisions</button>
+  <button data-page="exposure" aria-pressed="false">Exposure</button>
+  <button data-page="performance" aria-pressed="false">Performance</button>
+  <button data-page="replay" aria-pressed="false">Replay</button>
+</nav>
+<div id="view"></div>
+<div class="sr" id="announcement" aria-live="polite"></div>
+<footer><span>Synthetic fixtures · USD · No account connection</span><span>Policy v3 · Shadow review</span></footer>
+</main>
+<script>
+const $ = s => document.querySelector(s)
+const usd = v => '$'+v.toFixed(2)
+const facts = rows => '<dl class="facts">'+rows.map(([k,v])=>'<div><dt>'+k+'</dt><dd>'+v+'</dd></div>').join('')+'</dl>'
+const meter = (values, max) => '<div class="track" aria-hidden="true">'+values.map(([n,c])=>'<i class="'+c+'" style="width:'+100*n/max+'%"></i>').join('')+'</div>'
+const legend = pairs => '<div class="legend">'+pairs.map(([label,c])=>'<span><i class="key '+c+'"></i>'+label+'</span>').join('')+'</div>'
+
+// Synthetic response fixtures. The real desk would render a backend decision.
+const samples = [
+ {asset:'NEAR',id:'A17',side:'Short',status:'Skipped',tone:'amber',why:'Below minimum',
+  summary:'The smallest order would risk $1.1648. This signal is allowed $0.80, so no order qualifies.',
+  rows:[['Full risk × stage','$3.20 × 25%'],['Mid → sell limit','$2.00 → $1.96'],['Stop / other cost per unit','$2.18 + $0.004'],['Risk per unit','$0.224'],['Permitted at limit','3.5 NEAR · $6.86'],['Smallest valid size','5.2 NEAR · $10.192']],
+  note:'Sizing at the $2 mid suggests 4.3 units. At the adverse sell limit those units could lose $0.9632. The size check uses the limit and rounds down to 3.5.'},
+ {asset:'DOGE',id:'A23',side:'Short',status:'Reduced',tone:'blue',why:'Cluster limit',
+  summary:'The cluster has $0.90 left. Only one of two signals fits. A23 had the earlier signal time.',
+  rows:[['Full risk × stage','$4.00 × 25%'],['Mid → sell limit','$0.100 → $0.098'],['Stop / other cost per unit','$0.105 + $0.0002'],['Risk per unit','$0.0072'],['Proposed at limit','125 DOGE · $12.25'],['Proposed risk','$0.90']],
+  note:'The $1.00 entitlement is capped by the $0.90 cluster allowance. Dividing by $0.0072 per unit permits 125 units.',peer:3},
+ {asset:'ETH',id:'B04',side:'Long',status:'Proposed',tone:'green',why:'Within limits',
+  summary:'The graduated allocation can cover 0.020 ETH at the adverse buy limit. The shadow proposal has no order authority.',
+  rows:[['Full risk × stage','$1.88 × 100%'],['Mid → buy limit','$2,000 → $2,040'],['Stop / other cost per unit','$1,950 + $4'],['Risk per unit','$94.00'],['Proposed at limit','0.020 ETH · $40.80'],['Proposed risk','$1.88']],
+  note:'The modeled adverse move is $90 per ETH. Adding $4 of other costs, then multiplying by 0.020 ETH, gives $1.88.'},
+ {asset:'DOGE',id:'A31',side:'Short',status:'Skipped',tone:'amber',why:'Competing signal',
+  summary:'Splitting $0.90 leaves $0.45 each. Neither order would reach the minimum. A23 wins the tie by earlier signal time.',
+  rows:[['Full risk × stage','$4.00 × 25%'],['Available before selection','$0.90'],['Minimum at $0.098','103 DOGE'],['Minimum risk','$0.7416'],['Competing signal','A23 · 15:59:56'],['This signal','A31 · 15:59:58']],
+  note:'103 units × $0.0072 = $0.7416. Two minimum orders need $1.4832. This capacity skip does not count as failed evidence.',peer:1}
+]
+const assets = [
+ ['DOGE',.8,1.6,'+420','−635','−215 DOGE','3 short · 2 long'],
+ ['ADA',.4,1.4,'+80','−240','−160 ADA','3 short · 1 long'],
+ ['ETH',1.2,0,'+0.02','0','+0.02 ETH','1 long'],
+ ['XRP',0,1,'0','−42','−42 XRP','2 short']
+]
+let page='decisions',sel=0,coin=0,scenario='fresh',comparison=0
+const historical = ()=>scenario!=='fresh'
+const returnButton = '<button class="inspect return" data-back>Return to list</button>'
+function renderSummary(){
+ const notices={
+  fresh:'<b>Shadow review · No orders sent.</b> Existing engine retains control. Sample wallet · $1,000 equity · 16:00 UTC.',
+  pending:'<b>New entries held · Partial fill under review.</b> Check the remaining quantity before releasing any risk.',
+  stale:'<b>Book is 8 minutes old.</b> Entry permission and exit health are unknown. Waiting for a fresh position and protection check.'
+ }
+ $('#notice').innerHTML='<div class="notice '+(historical()?'warn':'')+'">'+notices[scenario]+'</div>'
+ if(scenario==='stale'){
+  $('#summary').innerHTML='<section class="card"><h2>Available risk · Unknown</h2><p class="muted sub">Last verified at 16:00 UTC. Historical decisions and replay remain available. No current headroom is displayed.</p></section>'
+  return
+ }
+ if(scenario==='pending'){
+  $('#summary').innerHTML='<section class="card pending"><div class="pair"><h2>Order C09 · 100 units</h2><span class="tag amber">Awaiting evidence</span></div>'+
+   '<p class="explain">40 units filled at $0.008 modeled risk each. The remaining 60 have no confirmed outcome.</p>'+
+   meter([[.32,''],[.48,'reserved']],.80)+legend([['$0.32 open · 40 units',''],['$0.48 reserved · 60 units','reserved']])+
+   '<p class="sub"><b>$0.80 committed</b> · No automatic retry</p><small>Release $0.48 only after the unfilled remainder is confirmed cancelled. A late fill moves its risk into open exposure.</small></section>'
+  return
+ }
+ const metric=(label,used,pending,limit,share)=>'<section class="card metric"><span class="kicker">'+label+'</span><strong>'+usd(used+pending)+' <span>/ '+usd(limit)+'</span></strong>'+
+  meter([[used,''],[pending,'reserved']],limit)+'<small>'+usd(used)+' open + '+usd(pending)+' reserved<br>'+share+' of equity committed</small></section>'
+ $('#summary').innerHTML='<div class="metrics">'+metric('Portfolio risk',6.4,1.6,20,'0.80%')+metric('Probation subset',4.8,1.2,7.5,'0.60%')+
+  '<section class="card metric"><span class="kicker">Probation room</span><strong>$1.50 <span>remaining</span></strong><small class="single">Part of $12.00 portfolio room. The DOGE cluster has $0.90 left.</small></section></div>'
+}
+function decisions(){
+ const d=samples[sel]
+ const title=historical()?'Historical · 16:00 UTC':'Shadow · 16:00 UTC'
+ const buttons=samples.map((x,i)=>'<button class="choice" data-decision="'+i+'" aria-pressed="'+(i===sel)+'"><b>'+x.asset+' · '+x.side+'</b><em class="'+x.tone+'">'+x.status+'</em><small>'+x.id+' &nbsp; / &nbsp; '+x.why+'</small></button>').join('')
+ const link=d.peer===undefined?'':'<button class="inspect" data-peer="'+d.peer+'">Compare '+samples[d.peer].id+'</button>'
+ return '<section class="split"><div class="card"><div class="pair"><h2>Signal decisions</h2><span class="tag">'+title+'</span></div>'+
+  '<p class="muted sub">4 signals · 2 proposed, including 1 reduced · 2 skipped</p>'+buttons+
+  '<p class="detail">These proposals create no live reservations.</p></div>'+
+  '<article class="card" id="receipt"><div class="pair"><h2>'+d.asset+' · '+d.id+'</h2><span class="tag '+d.tone+'">'+d.why+'</span></div>'+
+  '<p class="explain">'+d.summary+'</p>'+facts(d.rows)+'<details><summary>Check the calculation</summary><p class="detail">'+d.note+'</p></details>'+link+returnButton+'</article></section>'+
+  '<div class="projection"><span>'+(historical()?'16:00 UTC projection':'If both proposals filled')+' · $0.90 DOGE + $1.88 ETH</span><strong>$8.00 → $10.78 risk</strong></div>'
+}
+function exposure(){
+ const [symbol,l,s,buy,sell,net,count]=assets[coin]
+ const title=historical()?'16:00 UTC · Historical':'16:00 UTC · Reconciled'
+ const buttons=assets.map(([sym,a,b],i)=>'<button class="choice" data-coin="'+i+'" aria-pressed="'+(coin===i)+'"><b>'+sym+'</b><b>'+usd(a+b)+'</b>'+meter([[a,'long'],[b,'short']],2.4)+'<small>Long '+usd(a)+' · Short '+usd(b)+'</small></button>').join('')
+ return '<section class="split"><div class="card"><h2>Open risk by asset</h2><p class="muted sub">'+title+' · $6.40 total · Excludes reservations</p><div class="sub">'+legend([['Long · $2.40','long'],['Short · $4.00','short']])+'</div>'+buttons+
+  '</div><article class="card"><h2>'+symbol+' · Position check</h2><p class="explain">'+count+'. Gross risk includes all strategy stops, even when long and short quantities offset.</p>'+
+  facts([['Long units',buy],['Short units',sell],['Net at 16:00 UTC',net],['Unsettled carry','0 units'],['Stop risk',usd(l+s)],['Current venue stop',historical()?'Unknown':'Verified'],['Local watcher',historical()?'Unknown':'Connected']])+
+  '<p class="detail">A verified venue stop protects the net position. Each strategy relies on the local watcher for its own exit. Gaps can exceed the modeled loss.</p>'+returnButton+'</article></section>'
+}
+const arms=[['Incumbent',20,12.20,16],['Strict sizing',4,1.60,0],['Risk allocation',12,6.90,0]]
+function replay(){
+ const ix=comparison+1
+ const a=arms[ix]
+ const controls=[1,2].map(i=>'<button data-arm="'+(i-1)+'" aria-pressed="'+(ix===i)+'">'+arms[i][0]+'</button>').join('')
+ const charts=[['Signals filled',1,20],['Peak stop risk',2,15]].map(([label,j,m])=>'<div><h3>'+label+'</h3>'+[0,ix].map(i=>'<div class="barrow"><span>'+arms[i][0]+'</span>'+meter([[arms[i][j],i===0?'short':'long']],m)+'<b>'+(j===1?arms[i][j]+'/20':usd(arms[i][j]))+'</b></div>').join('')+'</div>').join('')
+ const rows=[arms[0],a].map(r=>'<tr><th scope="row">'+r[0]+'</th><td>'+(20-r[1])+'</td><td>'+r[3]+'</td></tr>').join('')
+ return '<section class="card"><div class="pair"><h2>Same 20 signals · Simulation</h2><span class="tag">Synthetic data</span></div>'+
+  '<p class="muted sub">Separate example · Fixed signals · No live results</p><div class="row space">'+controls+'</div><div class="replaygrid">'+charts+'</div>'+
+  '<div class="scroll"><table><thead><tr><th>Simulation</th><th>Skipped</th><th>Above target</th></tr></thead><tbody>'+rows+'</tbody></table></div>'+
+  '<p class="explain">'+(ix===1?'Strict sizing skips 16 of 20 entries. Lower peak risk here reflects low participation.':'The challenger changes the capital basis and shares the risk budget. Eight signals are skipped. All filled orders respect their stage allowance.')+'</p>'+
+  '<div class="notice warn"><b>Insufficient evidence for rollout.</b> Costs, drawdown and position-dependent exits are missing from this illustration.</div></section>'
+}
+function performanceView(){
+ const parts=[['Delay',0.60],['Fill price',0.60],['Missed quantity',2],['Fees',0.30]]
+ const bars=parts.map(([label,value])=>'<div class="barrow"><span>'+label+'</span>'+meter([[value,'short']],2)+'<b>'+usd(value)+'</b></div>').join('')
+ return '<section class="split"><div class="card"><div class="pair"><h2>Can we rank strategies?</h2><span class="tag amber">On hold</span></div>'+
+  '<p class="explain">Illustrative audit · 18 of 24 closes have verified costs. Six gaps could change the result.</p>'+
+  meter([[18,'long'],[6,'reserved']],24)+legend([['18 verified','long'],['6 unresolved','reserved']])+
+  facts([['Wallet P&L after flows','Unknown'],['Desk estimate · 24 closes','+$4.60'],['Verified subset · 18 closes','+$0.80'],['Unexplained difference','Unknown']])+
+  '<details><summary>Review the six gaps</summary><p class="detail">Four fee receipts are missing and two settlements are pending. The wallet snapshot also lacks a transfer record. Reconcile these before ranking.</p></details>'+
+  '<p class="detail">The two totals cover different trades. Their difference cannot be assigned to execution costs.</p></div>'+
+  '<article class="card"><div class="pair"><h2>Execution cost</h2><span class="tag">Separate example</span></div>'+
+  '<p class="explain">Buy 10 units at a decision price of $100. Only six fill. How much did the delay and missed trade cost?</p>'+bars+
+  facts([['Total shortfall','$3.50 · 35 bps']])+
+  '<details><summary>Check the calculation</summary><p class="detail">The quote moved to $100.10 before the order arrived. Six units filled at $100.20. Four remained unfilled at a $100.50 benchmark. Fees were $0.30. Prices include slippage, so avoid deducting it twice.</p></details>'+
+  '<p class="detail">Compare policies on the same approved orders, including zero fills. This example measures execution only.</p></article></section>'+
+  '<section class="card"><h2>What would justify a change?</h2>'+facts([['Signals','Positive value after costs'],['Allocation','Better net results at matched risk'],['Execution','Lower shortfall on identical decisions'],['Rollout','Reconciled evidence and safe exits']])+'</section>'
+}
+function render(){
+ renderSummary()
+ document.querySelectorAll('[data-page]').forEach(el=>el.setAttribute('aria-pressed',String(el.dataset.page===page)))
+ $('#view').innerHTML=({decisions,exposure,performance:performanceView,replay})[page]()
+}
+$('nav').addEventListener('click',e=>{
+ const el=e.target.closest('[data-page]');if(!el)return
+ page=el.dataset.page;render();$('#announcement').textContent=el.textContent+' selected.'
+})
+$('#view').addEventListener('click',e=>{
+ const el=e.target.closest('button');if(!el)return
+ if(el.hasAttribute('data-back')){
+  $('#view .choice[aria-pressed="true"]').focus()
+  return
+ }
+ const [name,value]=Object.entries(el.dataset)[0]
+ if(name==='decision'||name==='peer')sel=Number(value)
+ if(name==='coin')coin=Number(value)
+ if(name==='arm')comparison=Number(value)
+ render()
+ const inspector=$('#view article')
+ if(inspector && (name==='peer'||window.matchMedia('(max-width:630px)').matches)){
+  inspector.setAttribute('tabindex','-1')
+  inspector.focus({preventScroll:true})
+  inspector.scrollIntoView({block:'nearest'})
+ } else {
+  const replacement=$('[data-'+name+'="'+value+'"]')
+  if(replacement)replacement.focus({preventScroll:true})
+  $('#announcement').textContent=inspector?.innerText||$('#view').innerText
+ }
+})
+$('#scenario').addEventListener('change',e=>{scenario=e.target.value;render()})
+render()
+</script>
+</body>
+</html>

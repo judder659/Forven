@@ -10,7 +10,7 @@ from fastapi import HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from forven.api_security import is_loopback_host
-from forven.storage_archive import jobs, state, usage
+from forven.storage_archive import direct, jobs, state, store, usage
 from forven.storage_archive.codec import ArchiveError
 
 _DRIVE = threading.Lock()
@@ -100,9 +100,12 @@ def handle(
         elif action not in {"status", "refresh"}:
             raise HTTPException(400, "Check the requested storage action.")
         current = state.current()
+        stream = store.direct_backups(current)
         return {
             "revision": current["revision"], "archive": state.public(current),
-            "usage": usage.status(refresh=action == "refresh"),
+            "backup_route": "direct" if stream else "local",
+            "database_backup": direct.status(state.profile(), current),
+            "usage": usage.status(refresh=action == "refresh", direct=stream),
             "job": job or jobs.status(current["revision"]),
         }
     except ArchiveError as exc:

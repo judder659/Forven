@@ -10,6 +10,9 @@ import inspect
 import asyncio
 import threading
 import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from functools import partial
 from typing import Any, Protocol
 import urllib.error
 import urllib.request
@@ -24,7 +27,9 @@ from hyperliquid.utils.types import Cloid
 
 from forven.config import get_execution_mode, load_config
 from forven.circuit_breaker import hl_price_breaker, hl_trade_breaker, hl_account_breaker
-from forven.db import kv_get
+from forven.db import get_db_best_effort, kv_get
+from forven.exchange.entry_guard import EntryBound, NettingAdjustment, require_incumbent_signer
+from forven.portfolio import maker_close
 
 log = logging.getLogger("forven.exchange.hl")
 
@@ -100,11 +105,11 @@ def _install_monotonic_nonce() -> None:
 
 
 def _is_rate_limited(exc: Exception) -> bool:
-    """True when an exception is a Hyperliquid 429 / rate-limit (not an outage)."""
-    if getattr(exc, "status_code", None) == 429:
-        return True
-    text = str(exc).lower()
-    return "429" in text or "too many requests" in text or "rate limit" in text
+    """Only a confirmed HTTP rejection permits retrying a signed POST."""
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+    return type(status) is int and status == 429 and not isinstance(exc, TimeoutError)
 
 
 def _is_transient_upstream(exc: Exception) -> bool:
@@ -138,7 +143,54 @@ def _is_transient_upstream(exc: Exception) -> bool:
     return any(marker in text for marker in markers)
 
 
-def _submit(name: str, breaker, fn, *args, **kwargs):
+class _PayloadVeto(ValueError):
+    """Raised only by local validation before an SDK attempt."""
+
+
+@contextmanager
+def _submission_turn(
+    expires_at: float | None,
+    refresh: Callable[[], None] | None,
+) -> Iterator[None]:
+    """Do not spend queued entry authority after a halt or account change.
+
+    Wait at most until expiry for a busy signer. Recheck *outside* the
+    signing lock so an exit never queues behind entry database or network
+    checks. If another writer takes the next turn, decline this entry.
+    """
+    if expires_at is None and refresh is None:
+        with _HL_SUBMIT_LOCK:
+            yield
+        return
+    if not _HL_SUBMIT_LOCK.acquire(blocking=False):
+        if refresh is None:
+            raise _PayloadVeto("signer_wait_expired")
+        if expires_at is None:
+            # A maker close has no entry deadline. After waiting, revalidate
+            # its account and durable order claim outside the signer lock.
+            _HL_SUBMIT_LOCK.acquire()
+        else:
+            remaining = expires_at - time.monotonic()
+            if not math.isfinite(remaining) or remaining <= 0 or not _HL_SUBMIT_LOCK.acquire(timeout=remaining):
+                raise _PayloadVeto("signer_wait_expired")
+        _HL_SUBMIT_LOCK.release()
+        try:
+            refresh()
+        except Exception as exc:
+            raise _PayloadVeto("queued_authorization_changed") from exc
+        if not _HL_SUBMIT_LOCK.acquire(blocking=False):
+            raise _PayloadVeto("signer_busy")
+    try:
+        yield
+    finally:
+        _HL_SUBMIT_LOCK.release()
+
+
+def _submit(
+    name: str, breaker: Any, fn: Callable[..., Any], *args: Any,
+    _entry_check: Callable[[], None] | None = None, _retry_check: Callable[[], None] | None = None,
+    _entry_expiry: float | None = None, **kwargs: Any,
+) -> Any:
     """Serialize a SIGNED submission + bounded 429 backoff that doesn't trip the breaker.
 
     Holds the process-wide submit lock ONLY across each signed POST (not across
@@ -151,12 +203,36 @@ def _submit(name: str, breaker, fn, *args, **kwargs):
     still open the breaker). Nonce monotonicity is preserved by _next_nonce even
     while the lock is released during backoff.
     """
+    require_incumbent_signer()
     _install_monotonic_nonce()
+    # Direct reduce-only orders use a mutable SDK order-type dictionary.
+    # Preserve the signed time-in-force and client ID across 429 retries.
+    close_leg = name in ("close_position", "close_position_maker") and len(args) == 5
+    if close_leg:
+        from copy import deepcopy
+
+        sealed_close = (deepcopy(args[4]), str(kwargs.get("cloid")))
     last_exc: Exception | None = None
     for attempt in range(1, _HL_RATELIMIT_MAX_ATTEMPTS + 1):
-        with _HL_SUBMIT_LOCK:
+        if _retry_check is not None:
+            try:
+                _retry_check()
+            except Exception as exc:
+                raise _PayloadVeto("retry_authorization_changed") from exc
+        with _submission_turn(_entry_expiry, _retry_check):
+            if close_leg and (args[4], str(kwargs.get("cloid"))) != sealed_close:
+                raise _PayloadVeto("close_payload_changed")
+            if _entry_check is not None:
+                try:
+                    _entry_check()  # No network, DB or waiting under the signing lock.
+                except ValueError as exc:
+                    raise _PayloadVeto(str(exc)) from exc
             if not breaker.can_execute():
+                if _entry_check is not None or _retry_check is not None:
+                    raise _PayloadVeto("signer_circuit_open")
                 raise RuntimeError(f"circuit breaker '{name}' is open")
+            # Recheck after waiting, payload construction and each retry.
+            require_incumbent_signer()
             try:
                 result = fn(*args, **kwargs)
                 breaker.record_success()
@@ -175,8 +251,10 @@ def _submit(name: str, breaker, fn, *args, **kwargs):
         )
         log.warning("HyperLiquid rate-limited (429) on %s; backoff %.2fs (attempt %d)", name, backoff, attempt)
         time.sleep(backoff)
-    # Persistent rate-limit: re-raise so the caller treats it as a failed submit
-    # (NOT a fill). Not counted as a breaker outage.
+    # Every attempt received an explicit refusal. An owner holding a durable
+    # claim can release its own request without waiting for a nonexistent fill.
+    if last_exc is not None and _retry_check is not None:
+        raise _PayloadVeto("HTTP 429 on all attempts") from last_exc
     raise last_exc if last_exc is not None else RuntimeError(f"{name}: rate-limited")
 
 
@@ -192,6 +270,9 @@ class HyperliquidInfoClient(Protocol):
     def open_orders(self, address: str, dex: str = "") -> Any:
         ...
 
+    def frontend_open_orders(self, address: str, dex: str = "") -> Any:
+        ...
+
     def spot_meta(self) -> Any:
         ...
 
@@ -199,6 +280,12 @@ class HyperliquidInfoClient(Protocol):
         ...
 
     def user_state(self, address: str, dex: str = "") -> Any:
+        ...
+
+    def query_order_by_oid(self, address: str, oid: int) -> Any:
+        ...
+
+    def query_order_by_cloid(self, address: str, cloid: Cloid) -> Any:
         ...
 
     def user_fills(self, address: str) -> Any:
@@ -244,6 +331,12 @@ class _HyperliquidDirectInfoClient:
 
     def user_state(self, address: str, dex: str = "") -> Any:
         return self._post({"type": "clearinghouseState", "user": address, "dex": dex})
+
+    def query_order_by_oid(self, address: str, oid: int) -> Any:
+        return self._post({"type": "orderStatus", "user": address, "oid": oid})
+
+    def query_order_by_cloid(self, address: str, cloid: Cloid) -> Any:
+        return self._post({"type": "orderStatus", "user": address, "oid": cloid.to_raw()})
 
     # HL-FILLS-1: the fill ledger was MISSING from this client, so every
     # get_user_fills() call on the direct-/info fallback path (the DOCUMENTED
@@ -331,18 +424,68 @@ def _sanitize_spot_meta(spot_meta: Any) -> Any:
     return sanitized
 
 
-def _build_exchange_sdk_bootstrap(url: str) -> dict[str, Any]:
-    """Fetch sanitized metadata for SDK Exchange bootstrap when Info init is broken."""
+_EXCHANGE_BOOTSTRAP_TTL_SECONDS = 300.0
+_EXCHANGE_BOOTSTRAP_LOCK = threading.Lock()
+_EXCHANGE_BOOTSTRAP_WARMING: set[str] = set()
+
+
+def _get_cached_exchange_bootstrap(url: str) -> dict[str, Any] | None:
+    """Return cached (meta, spot_meta) for url if fresh within TTL, else None."""
     normalized_url = str(url).rstrip("/")
-    cached = _EXCHANGE_BOOTSTRAP_CACHE.get(normalized_url)
-    if isinstance(cached, dict):
-        return dict(cached)
+    with _EXCHANGE_BOOTSTRAP_LOCK:
+        entry = _EXCHANGE_BOOTSTRAP_CACHE.get(normalized_url)
+        if not isinstance(entry, dict):
+            return None
+        cached_at = entry.get("_cached_at")
+        if cached_at is not None and (time.monotonic() - float(cached_at)) > _EXCHANGE_BOOTSTRAP_TTL_SECONDS:
+            _EXCHANGE_BOOTSTRAP_CACHE.pop(normalized_url, None)
+            return None
+        meta = entry.get("meta")
+        spot_meta = entry.get("spot_meta")
+        if meta is None or spot_meta is None:
+            return None
+        return {"meta": meta, "spot_meta": spot_meta}
+
+
+def _build_exchange_sdk_bootstrap(url: str, *, force_refresh: bool = False) -> dict[str, Any]:
+    """Fetch and cache sanitized metadata for SDK Exchange bootstrap (5-minute TTL)."""
+    normalized_url = str(url).rstrip("/")
+    if not force_refresh:
+        cached = _get_cached_exchange_bootstrap(normalized_url)
+        if cached is not None:
+            return cached
     client = _get_direct_info_client(normalized_url)
     meta = client._post({"type": "meta"})
     spot_meta = _sanitize_spot_meta(client.spot_meta())
     bootstrap = {"meta": meta, "spot_meta": spot_meta}
-    _EXCHANGE_BOOTSTRAP_CACHE[normalized_url] = bootstrap
+    with _EXCHANGE_BOOTSTRAP_LOCK:
+        _EXCHANGE_BOOTSTRAP_CACHE[normalized_url] = {
+            **bootstrap,
+            "_cached_at": time.monotonic(),
+        }
     return dict(bootstrap)
+
+
+def _warm_exchange_bootstrap_async(url: str) -> None:
+    """Populate the 5-minute meta/spot_meta cache in the background after cold SDK init."""
+    normalized_url = str(url).rstrip("/")
+    if _get_cached_exchange_bootstrap(normalized_url) is not None:
+        return
+    with _EXCHANGE_BOOTSTRAP_LOCK:
+        if normalized_url in _EXCHANGE_BOOTSTRAP_WARMING:
+            return
+        _EXCHANGE_BOOTSTRAP_WARMING.add(normalized_url)
+
+    def _worker() -> None:
+        try:
+            _build_exchange_sdk_bootstrap(normalized_url)
+        except Exception as exc:
+            log.debug("Background HyperLiquid SDK bootstrap warm skipped for %s: %s", normalized_url, exc)
+        finally:
+            with _EXCHANGE_BOOTSTRAP_LOCK:
+                _EXCHANGE_BOOTSTRAP_WARMING.discard(normalized_url)
+
+    threading.Thread(target=_worker, name="hl-bootstrap-warm", daemon=True).start()
 
 
 def _normalize_address(value) -> str:
@@ -563,6 +706,7 @@ def _assert_execution_allowed(testnet: bool, *, exit_only: bool = False) -> None
     arming left stop repairs, trailing ratchets and orphan emergency stops failing
     while the position stayed open, which is the same "cannot get out" hazard.
     """
+    require_incumbent_signer()
     if testnet:
         return
     # Opt-in arming expiry (default OFF — see _mainnet_arming_age for why an
@@ -959,6 +1103,7 @@ def _effective_testnet(requested_testnet: bool) -> bool:
     A credential-load failure resolves to the requested flag, which is safe:
     ``get_exchange`` raises on the same failure, so no order is placed.
     """
+    require_incumbent_signer()
     return resolve_configured_testnet(bool(requested_testnet))
 
 
@@ -1136,6 +1281,9 @@ def get_exchange(
     reads (positions, balance, open orders) target it too. None preserves the
     legacy single-wallet behavior exactly.
     """
+    # This factory returns a signing SDK object even to callers doing reads.
+    # The pool must use its own independent, non-signing inventory feed.
+    require_incumbent_signer()
     creds = _get_creds()
     pk = str(creds.get("HL_API_SECRET", "") or "").strip()
     if not pk:
@@ -1181,8 +1329,9 @@ def get_exchange(
     exchange_kwargs["timeout"] = _HL_HTTP_TIMEOUT_SECONDS
     info_client = _build_info_client(url)
 
-    if url in _SANITIZED_EXCHANGE_FALLBACK_URLS:
-        bootstrap = _build_exchange_sdk_bootstrap(url)
+    cached_bootstrap = _get_cached_exchange_bootstrap(url)
+    if cached_bootstrap is not None or url in _SANITIZED_EXCHANGE_FALLBACK_URLS:
+        bootstrap = cached_bootstrap if cached_bootstrap is not None else _build_exchange_sdk_bootstrap(url)
         exchange = Exchange(
             account,
             url,
@@ -1194,6 +1343,10 @@ def get_exchange(
 
     try:
         exchange = Exchange(account, url, **exchange_kwargs)
+        # Warm the 5-minute (meta, spot_meta) cache in the background for the real SDK
+        # so subsequent set_leverage / market_order / stop calls skip redundant /info fetches.
+        if str(getattr(Exchange, "__module__", "")).startswith("hyperliquid."):
+            _warm_exchange_bootstrap_async(url)
     except IndexError as exc:
         _SANITIZED_EXCHANGE_FALLBACK_URLS.add(url)
         _warn_once(
@@ -1202,7 +1355,7 @@ def get_exchange(
             url,
             exc,
         )
-        bootstrap = _build_exchange_sdk_bootstrap(url)
+        bootstrap = _build_exchange_sdk_bootstrap(url, force_refresh=True)
         exchange = Exchange(
             account,
             url,
@@ -1262,9 +1415,6 @@ def _get_public_info_client(testnet: bool = True) -> HyperliquidInfoClient:
     return _build_info_client(url)
 
 
-_PERP_MAX_DECIMALS = 6  # HL perp price: max decimal places = 6 - szDecimals
-
-
 def quantize_price(price: float, asset: str, url: str) -> float:
     """Round a price to a HyperLiquid-valid perp tick (M6).
 
@@ -1276,8 +1426,7 @@ def quantize_price(price: float, asset: str, url: str) -> float:
     so only the 5-sig-fig rule governs) — an over-precise price is rejected
     cleanly by the exchange; under-precision is impossible with this rule.
     """
-    from decimal import Decimal, ROUND_HALF_EVEN
-    import math
+    from forven.portfolio.sizing import perp_price_tick
 
     try:
         p = float(price)
@@ -1294,14 +1443,7 @@ def quantize_price(price: float, asset: str, url: str) -> float:
     if szd is None:
         szd = 0  # most permissive perp precision; 5-sig-fig rule still applies
 
-    max_decimals = max(0, _PERP_MAX_DECIMALS - int(szd))
-    exponent = math.floor(math.log10(abs(p)))
-    sigfig_decimals = max(0, 5 - 1 - exponent)  # 5 significant figures
-    allowed = min(max_decimals, sigfig_decimals)
-    try:
-        q = float(Decimal(str(p)).quantize(Decimal(1).scaleb(-int(allowed)), rounding=ROUND_HALF_EVEN))
-    except Exception:
-        q = round(p, int(allowed))
+    q = float(perp_price_tick(p, int(szd)))
     # Never emit a 0/negative price for a positive input (a sub-tick price would
     # otherwise round to 0.0, which the exchange rejects). Fall back to the raw
     # positive price rather than an invalid 0.
@@ -1333,6 +1475,8 @@ def round_to_tick(price: float, asset: str, url: str | None = None) -> float:
 # rejects an order whose size doesn't match the asset's szDecimals ("Order has
 # invalid size"), so every order size MUST be quantized to this before submit.
 _SZ_DECIMALS_CACHE: dict[str, dict[str, int]] = {}
+_SZ_DECIMALS_AT: dict[str, float] = {}
+_SZ_DECIMALS_MAX_AGE_SECONDS = 300
 # Conservative static fallback, used only if meta() is unreachable.
 _SZ_DECIMALS_FALLBACK = {"BTC": 5, "ETH": 4, "SOL": 2}
 
@@ -1340,7 +1484,7 @@ _SZ_DECIMALS_FALLBACK = {"BTC": 5, "ETH": 4, "SOL": 2}
 def _get_sz_decimals(url: str) -> dict[str, int]:
     key = str(url or "").rstrip("/")
     cached = _SZ_DECIMALS_CACHE.get(key)
-    if cached is not None:
+    if cached is not None and 0 <= time.monotonic() - _SZ_DECIMALS_AT.get(key, float("-inf")) < _SZ_DECIMALS_MAX_AGE_SECONDS:
         return cached
     table: dict[str, int] = {}
     try:
@@ -1351,7 +1495,7 @@ def _get_sz_decimals(url: str) -> dict[str, int]:
                 continue
             name = str(a.get("name") or "").strip().upper()
             szd = a.get("szDecimals")
-            if name and isinstance(szd, int) and szd >= 0:
+            if name and type(szd) is int and 0 <= szd <= 8:
                 table[name] = szd
     except Exception as exc:
         log.warning("Could not fetch szDecimals from exchange meta (%s): %s", key, exc)
@@ -1361,6 +1505,7 @@ def _get_sz_decimals(url: str) -> dict[str, int]:
     # single transient blip. Leave it uncached so the next order retries.
     if table:
         _SZ_DECIMALS_CACHE[key] = table
+        _SZ_DECIMALS_AT[key] = time.monotonic()
     return table
 
 
@@ -1399,9 +1544,10 @@ def _extract_fill_price(result: dict, status_index: int = 0) -> float | None:
         statuses = data.get("statuses", []) if isinstance(data, dict) else []
         if statuses and len(statuses) > status_index and isinstance(statuses[status_index], dict):
             filled = statuses[status_index].get("filled", {})
-            if isinstance(filled, dict) and filled.get("avgPx"):
-                return float(filled["avgPx"])
-    except (ValueError, TypeError, IndexError):
+            if isinstance(filled, dict) and not isinstance(filled.get("avgPx"), bool):
+                price = float(filled["avgPx"])
+                return price if math.isfinite(price) and price > 0 else None
+    except (ValueError, TypeError, KeyError, IndexError, OverflowError):
         pass
     return None
 
@@ -1419,9 +1565,10 @@ def _extract_fill_size(result: dict, status_index: int = 0) -> float | None:
         statuses = data.get("statuses", []) if isinstance(data, dict) else []
         if statuses and len(statuses) > status_index and isinstance(statuses[status_index], dict):
             filled = statuses[status_index].get("filled", {})
-            if isinstance(filled, dict) and filled.get("totalSz") is not None:
-                return float(filled["totalSz"])
-    except (ValueError, TypeError, IndexError):
+            if isinstance(filled, dict) and not isinstance(filled.get("totalSz"), bool):
+                size = float(filled["totalSz"])
+                return size if math.isfinite(size) and size > 0 else None
+    except (ValueError, TypeError, KeyError, IndexError, OverflowError):
         pass
     return None
 
@@ -1483,6 +1630,55 @@ def _first_status_error(result: dict) -> str | None:
     except Exception:
         pass
     return None
+
+
+def _confirmed_entry_rejection(result: object) -> str | None:
+    """Only the entry leg or an unambiguous batch rejection can release risk."""
+    if not isinstance(result, dict):
+        return None
+    response = result.get("response")
+    data = response.get("data") if isinstance(response, dict) else None
+    statuses = data.get("statuses") if isinstance(data, dict) else None
+    if any(key in result for key in ("filled", "entry_price", "filled_size", "order_id", "entry_order_id")):
+        return None
+    if statuses is not None:
+        first = statuses[0] if isinstance(statuses, list) and statuses else None
+        if isinstance(first, dict) and set(first) == {"error"} and isinstance(first["error"], str):
+            return first["error"].strip() or None
+        return None
+    if result.get("status") in ("err", "error") and (response is None or isinstance(response, str)):
+        reason = result.get("error") or response
+        if isinstance(reason, str):
+            return reason.strip() or None
+    return None
+
+
+def _entry_acknowledged(result: object, client_id: str | None) -> bool:
+    if not isinstance(result, dict) or result.get("status") != "ok" or result.get("error"):
+        return False
+    response = result.get("response")
+    data = response.get("data") if isinstance(response, dict) else None
+    statuses = data.get("statuses") if isinstance(data, dict) else None
+    first = statuses[0] if isinstance(statuses, list) and statuses else None
+    if not isinstance(first, dict) or "error" in first or ("filled" in first and "resting" in first):
+        return False
+    if any(
+        isinstance(v, dict) and "cloid" in v and v["cloid"] != client_id
+        for v in (first, first.get("filled"), first.get("resting"))
+    ):
+        return False
+    identities = [
+        value[k]
+        for value in (first, first.get("filled"), first.get("resting"))
+        if isinstance(value, dict)
+        for k in ("oid", "orderId", "order_id")
+        if k in value
+    ]
+    return bool(
+        identities
+        and all(type(v) in (int, str) and str(v).strip() not in ("", "0") for v in identities)
+        and len({str(v) for v in identities}) == 1
+    )
 
 
 def _build_order_cloids(idempotency_key: str | None, order_labels: list[str]) -> dict[str, Cloid]:
@@ -1549,6 +1745,119 @@ def _require_bulk_order_ids(
     )
 
 
+def entry_prices(
+    asset: str,
+    reference: float,
+    *,
+    buy: bool,
+    url: str,
+    stop: float | None = None,
+) -> tuple[float, float]:
+    """Use identical tick rounding for sizing, the final IOC and its valuation ceiling.
+
+    In shared-capital pool mode with a stop price, uses the unified slippage collar
+    ``min(2.0%, max(0.10%, 0.10 * stop_dist))``; otherwise preserves the 2% IOC collar.
+    """
+    if not math.isfinite(reference) or reference <= 0:
+        raise ValueError("invalid_reference")
+    collar = 0.02
+    if stop is not None and math.isfinite(stop) and stop > 0:
+        from forven import shared_pool
+        from forven.portfolio.pool_risk import price_grid
+        from forven.portfolio.sizing import ONE, positive
+
+        if shared_pool.pool_active():
+            ref = positive(reference)
+            delta = shared_pool.slippage_collar(abs(ref - positive(stop)) / ref)
+            places = _get_sz_decimals(url).get(asset.upper())
+            if places is None:
+                raise ValueError("precision_unknown")
+            # Inward rounding for the executable bound. Keep a conservative
+            # upward valuation for both margin and the notional ceiling.
+            limit = price_grid(ref * (ONE + delta if buy else ONE - delta), places, up=not buy)
+            upper_value = price_grid(ref * (ONE + delta), places, up=True)
+            if (buy and limit < ref) or (not buy and limit > ref):
+                raise ValueError("nonmarketable_limit")
+            return float(limit), float(upper_value)
+    upper = round_to_tick(reference * (1.0 + collar), asset, url)
+    worst = upper if buy else round_to_tick(reference * (1.0 - collar), asset, url)
+    return worst, max(upper, reference)
+
+
+def strict_bound(
+    *,
+    trade_id: str,
+    strategy_id: str,
+    asset: str,
+    direction: str,
+    units: float,
+    reference: float,
+    stop: float,
+    testnet: bool,
+    vault: str | None,
+    netted: bool,
+    manual: bool = False,
+    take_profit: float | None = None,
+    manual_request: str | None = None,
+    pool_revision: str | None = None,
+) -> EntryBound:
+    """Freeze the adapter's price collar using the decision reference, never the next quote."""
+    from decimal import Decimal
+    from uuid import uuid4
+
+    from forven.exchange.entry_guard import account_tag
+    from forven.portfolio.sizing import positive
+
+    if direction not in ("long", "short"):
+        raise ValueError("invalid_direction")
+    url = constants.TESTNET_API_URL if testnet else constants.MAINNET_API_URL
+    coin = asset.upper()
+    decimals = _get_sz_decimals(url).get(coin)
+    if type(decimals) is not int or not 0 <= decimals <= 8:
+        raise ValueError("precision_unknown")
+    wallet = account_tag(vault or _configured_main_wallet())
+    if not wallet:
+        raise ValueError("account_unknown")
+    buy = direction == "long"
+    ref = positive(reference)
+    rounded_stop = positive(round_to_tick(float(positive(stop)), coin, url))
+    if (buy and rounded_stop >= ref) or (not buy and rounded_stop <= ref):
+        raise ValueError("invalid_stop")
+    worst_px, upper_px = entry_prices(coin, float(ref), buy=buy, url=url, stop=float(rounded_stop))
+    worst, upper = positive(worst_px), positive(upper_px)
+    target = (
+        positive(round_to_tick(float(positive(take_profit)), coin, url)) if take_profit is not None else None
+    )
+    if target is not None and (target <= ref if buy else target >= ref):
+        raise ValueError("invalid_target")
+    quantity = positive(units)
+    if quantity % Decimal(1).scaleb(-decimals):
+        raise ValueError("invalid_lot")
+    if quantity * min(worst, ref) < 10:
+        raise ValueError("below_minimum")
+    return EntryBound(
+        trade_id=trade_id,
+        strategy_id=strategy_id,
+        asset=coin,
+        buy=buy,
+        units=quantity,
+        reference=ref,
+        worst_price=worst,
+        upper_price=max(upper, ref),
+        stop=rounded_stop,
+        decimals=decimals,
+        testnet=testnet,
+        expires_at=time.monotonic() + _HL_HTTP_TIMEOUT_SECONDS,
+        netted=netted,
+        account_tag=wallet,
+        exact_size=manual,
+        pool_revision=pool_revision,
+        take_profit=target,
+        attempt=uuid4().hex,
+        request_key=f"manual-open:{manual_request}" if manual_request else f"{trade_id}:open",
+    )
+
+
 def market_order(
     asset: str, side: str, size: float,
     stop_loss_price: float | None = None,
@@ -1556,6 +1865,13 @@ def market_order(
     idempotency_key: str | None = None,
     testnet: bool = True,
     vault_address: str | None = None,
+    *,
+    entry_bound: EntryBound | None = None,
+    maintenance: NettingAdjustment | None = None,
+    testnet_sizing_check: Callable[[], None] | None = None,
+    close_lot: tuple[str, float] | None = None,
+    crossing_book: str | None = None,
+    repair_check: Callable[[str, bool], None] | None = None,
 ) -> dict:
     """Place a market order (aggressive limit with 2% slippage).
 
@@ -1573,6 +1889,30 @@ def market_order(
     is_buy = side.upper() in ("B", "BUY", "LONG")
     asset = asset.upper()
 
+    # Market orders include verified netting closes through zero and carry.
+    # Never infer this exception from a client-supplied idempotency key.
+    def refused(reason: str) -> dict:
+        return {"status": "err", "error": f"Entry refused before submission: {reason}"}
+
+    if maintenance is not None:
+        if (entry_bound is not None or vault_address or stop_loss_price is not None or take_profit_price is not None
+                or not isinstance(maintenance, NettingAdjustment)
+                or not maintenance.matches(asset, side, size, testnet, idempotency_key, address)):
+            return refused("invalid_netting_adjustment")
+    elif not testnet and not isinstance(entry_bound, EntryBound):
+        return refused("entry_bound_missing")
+    elif entry_bound is not None and side.upper() not in {"B", "BUY", "LONG", "S", "SELL", "SHORT"}:
+        return refused("invalid_direction")
+    crossing_close = maintenance is not None and maintenance.purpose == "close"
+    if crossing_close != (close_lot is not None) or crossing_close != bool(crossing_book):
+        return refused("invalid_netting_close_lot")
+    if repair_check is not None and (maintenance is None or maintenance.purpose not in {"operator_repair", "carry"}):
+        return refused("invalid_netting_repair")
+    if maintenance is not None and maintenance.purpose != "close" and repair_check is None:
+        return refused("netting_claim_missing")
+    if testnet_sizing_check is not None and (not testnet or maintenance is not None or entry_bound is not None):
+        return refused("invalid_sizing_scope")
+
     # Quantize to the asset's lot size BEFORE building the order (entry + stop +
     # TP all use this size). Fail closed if it rounds to nothing.
     size = quantize_size(asset, size, _resolve_exchange_url(exchange))
@@ -1583,22 +1923,33 @@ def market_order(
     # so a degraded price API can't hang the order path and an emergency close
     # can still price off the last cached mid.
     mid = float(get_all_mids(testnet).get(asset, 0) or 0)
-    if mid == 0:
-        return {"error": f"Could not get mid price for {asset}"}
+    if not math.isfinite(mid) or mid <= 0:
+        return refused("market_price_unknown")
 
-    # LIQ-1: pre-trade liquidity guard at the one chokepoint every live OPEN
-    # passes through (market_order has no close callers — closes ride
-    # close_position's reduce-only path and are never blocked here). Volume
-    # floor + spread + depth-participation + walk-the-book impact against the
-    # MAINNET book; fails closed when market data is unavailable.
+    # LIQ-1 applies to non-reduce-only orders. This includes a netting
+    # adjustment that can cross zero and increase the venue's opposite leg.
+    # A conventional reduce-only exit uses close_position independently.
     from forven.exchange.liquidity import check_order_liquidity
-    liq_ok, liq_reason = check_order_liquidity(asset, is_buy, size, mid)
+    from forven.portfolio.execution import arrival, price_hold, receipt, require_arrival
+
+    with arrival() as observed_book:
+        liq_ok, liq_reason = check_order_liquidity(asset, is_buy, size, mid)
     if not liq_ok:
         log.warning("%s %s open blocked by liquidity guard: %s", asset, side, liq_reason)
         return {"error": liq_reason, "liquidity_blocked": True}
 
-    slippage = 1.02 if is_buy else 0.98
-    price = round_to_tick(mid * slippage, asset, _resolve_exchange_url(exchange))
+    _bound_stop = float(entry_bound.stop) if entry_bound is not None else stop_loss_price
+    price, _ = entry_prices(asset, mid, buy=is_buy, url=_resolve_exchange_url(exchange), stop=_bound_stop)
+    if entry_bound is not None:
+        from forven import shared_pool
+
+        if shared_pool.pool_active():
+            _worst_limit = float(entry_bound.worst_price)
+            if is_buy and mid > _worst_limit:
+                return refused("slippage_collar_exceeded")
+            if (not is_buy) and mid < _worst_limit:
+                return refused("slippage_collar_exceeded")
+            price = min(price, _worst_limit) if is_buy else max(price, _worst_limit)
 
     orders = [{
         "coin": asset,
@@ -1649,13 +2000,194 @@ def market_order(
             "is_buy": not is_buy,
             "sz": size,
             "limit_px": tp_px,
-            "order_type": {"trigger": {"triggerPx": tp_px, "isMarket": True, "tpsl": "tp"}},
+            "order_type": {"trigger": {"triggerPx": tp_px, "isMarket": False, "tpsl": "tp"}},
             "reduce_only": True,
         })
         order_labels.append("take_profit")
 
     client_order_ids = _attach_order_cloids(orders, order_labels, idempotency_key)
-    result = _submit("place_order", hl_trade_breaker, exchange.bulk_orders, orders)
+    submitted_ms, started_ns = time.time_ns() // 1_000_000, time.monotonic_ns()
+    attempts = 0
+    # The SDK receives mutable dictionaries. A confirmed 429 can only
+    # authorize another attempt with exactly the original wire terms.
+    from copy import deepcopy
+
+    def wire_terms() -> list[tuple[dict, str]]:
+        return [({k: v for k, v in item.items() if k != "cloid"}, str(item.get("cloid"))) for item in orders]
+
+    sealed = deepcopy(wire_terms())
+
+    def check_wire_terms() -> None:
+        if sealed != wire_terms():
+            raise ValueError("payload_changed")
+
+    def recheck_maintenance() -> None:
+        from forven.exchange.risk import is_trading_allowed
+
+        if (not maintenance.matches(asset, side, size, testnet, idempotency_key, _configured_main_wallet())
+                or resolve_configured_testnet(testnet) is not testnet):
+            raise ValueError("maintenance_route_changed")
+        _assert_execution_allowed(testnet)
+        if repair_check is not None:
+            repair_check(address, testnet)
+        if not is_trading_allowed()[0]:
+            raise ValueError("exposure_increase_halted")
+
+    if entry_bound is not None:
+        from forven.exchange.entry_guard import account_tag
+        from forven.exchange.risk import SubmissionPending, confirm_entry_refusal, recheck_entry as recheck
+
+        # Revalidate the exact serialized order, including its protective trigger.
+        # A local veto is definitive only while no SDK call has been attempted.
+        try:
+            precision = _get_sz_decimals(_resolve_exchange_url(exchange)).get(asset)
+            resolved_tag = account_tag(address)
+            from forven.portfolio.sizing import positive
+
+            submission = (client_order_ids.get("entry"), size, price)
+
+            def validate_payload(*, refresh: bool = False) -> None:
+                nonlocal attempts, submitted_ms, started_ns
+                if not refresh:
+                    attempts += 1
+                    if attempts == 1:
+                        submitted_ms, started_ns = time.time_ns() // 1_000_000, time.monotonic_ns()
+                check_wire_terms()
+                trigger = orders[1]["order_type"]["trigger"]["triggerPx"] if stop_loss_price else None
+                target = orders[-1]["order_type"]["trigger"]["triggerPx"] if take_profit_price else None
+                entry_bound.validate(
+                    order=orders[0], mid=mid, stop=trigger, testnet=testnet, decimals=precision,
+                    now=time.monotonic(), account_tag=resolved_tag, take_profit=target,
+                )
+                if testnet:
+                    return  # the public mainnet benchmark cannot validate a testnet price
+                try:
+                    book = require_arrival(observed_book, asset, time.time_ns() // 1_000_000)
+                except ValueError as exc:
+                    if not refresh or str(exc) != "arrival_quote_unavailable":
+                        raise
+                    # Fetch before the authorization check, never while holding
+                    # the signer lock or after the last sizing decision.
+                    with arrival() as refreshed_book:
+                        liq_ok_retry, _ = check_order_liquidity(asset, is_buy, size, mid)
+                    if not liq_ok_retry:
+                        raise
+                    observed_book.clear()
+                    observed_book.update(refreshed_book)
+                    book = require_arrival(observed_book, asset, time.time_ns() // 1_000_000)
+                ioc = positive(orders[0]["limit_px"])
+                if reason := price_hold(
+                    book, buy=is_buy, limit=ioc, stop=entry_bound.stop,
+                    upper=entry_bound.upper_price, target=entry_bound.take_profit,
+                ):
+                    raise ValueError(reason)
+
+            validate_payload(refresh=True)
+            recheck(entry_bound, idempotency_key, submission=submission)
+        except SubmissionPending:
+            return {"error": "Submission already claimed. Reconcile this order before another attempt."}
+        except ValueError as exc:
+            return refused(str(exc))
+        except Exception:
+            return refused("entry_evidence_unavailable")
+
+        def refresh_authorization() -> None:
+            validate_payload(refresh=True)
+            recheck(entry_bound, idempotency_key, submission=submission, retry=True)
+
+        try:
+            result = _submit("place_order", hl_trade_breaker, exchange.bulk_orders, orders,
+                             _entry_check=validate_payload, _entry_expiry=entry_bound.expires_at,
+                             _retry_check=refresh_authorization)
+        except _PayloadVeto as exc:
+            # This invocation owns the submission. No SDK call succeeded and
+            # any prior attempt was an explicit HTTP 429.
+            confirm_entry_refusal(entry_bound, venue_rejected=True)
+            return refused(str(exc))
+        if rejection := _confirmed_entry_rejection(result):
+            confirm_entry_refusal(entry_bound, venue_rejected=True)
+            raise RuntimeError(f"HyperLiquid refused the order: {rejection}")
+        if not _entry_acknowledged(result, client_order_ids.get("entry")):
+            raise RuntimeError("Entry acknowledgement missing or contradictory. Reconcile before retrying.")
+    elif crossing_close:
+        # This netting IOC is a close of a verified local leg, even though
+        # the wallet order is not reduce-only. A second submission could
+        # increase exposure on the other side of zero.
+        from forven.daemon import account_scope
+        from forven.db import get_db_immediate
+
+        trade_id, lot = close_lot
+        pending = _unconfirmed_close(asset)
+        try:
+            with get_db_immediate() as conn:
+                claim = maker_close.reserve(
+                    conn, trade_id, account=maintenance.wallet_tag, asset=asset, buy=is_buy,
+                    units=size, requested=lot, client_id=client_order_ids["entry"], phase="ioc", reduce_only=False,
+                    netting_account=maker_close.netting_account_tag(address, testnet),
+                    limit_price=price, testnet=testnet, scope_lookup=account_scope,
+                )
+                claim = maker_close.update(conn, trade_id, claim, crossing_book=crossing_book)
+        except Exception:
+            return pending
+        try:
+            result = _submit(
+                "close_position", hl_trade_breaker, exchange.bulk_orders, orders,
+                _entry_check=check_wire_terms,
+                _retry_check=lambda: _check_close_claim(trade_id, claim),
+            )
+        except _PayloadVeto:
+            if _release_unfilled_close(trade_id, claim):
+                return refused("netting_close_withheld")
+            return pending
+        except Exception:
+            return pending
+        status = maker_close.single_status(result, claim)
+        if maker_close.rejected(status):
+            if _release_unfilled_close(trade_id, claim):
+                return {"status": "err", "error": status["error"]}
+            return pending
+        fill = maker_close.acknowledged_fill(status, claim)
+        if fill is None or not maker_close.verified_ioc(
+            result, asset=asset, buy=is_buy, units=size, reduce_only=False,
+            client_id=claim["client_id"], limit=price, address=address,
+        ):
+            return pending
+        return {
+            "status": "ok", "mid": mid, "entry_price": fill.price, "filled_size": fill.amount,
+            "requested_size": size, "entry_order_id": fill.legs[0]["oid"], "client_order_ids": client_order_ids,
+            "maker_close_client_id": claim["client_id"], "close_account": claim["account"],
+            "close_testnet": testnet, **fill.metadata(),
+            "portfolio_execution": receipt(
+                observed_book, submitted_ms, started_ns, price, size, mid, fill.price, fill.amount,
+            ),
+        }
+    elif testnet_sizing_check is not None:
+        try:
+            result = _submit(
+                "place_order", hl_trade_breaker, exchange.bulk_orders, orders,
+                _entry_check=check_wire_terms, _retry_check=testnet_sizing_check,
+            )
+        except _PayloadVeto:
+            return refused("pool_sizing_changed")
+    elif maintenance is not None:
+        try:
+            result = _submit(
+                "place_order", hl_trade_breaker, exchange.bulk_orders, orders,
+                _entry_check=check_wire_terms, _retry_check=recheck_maintenance,
+            )
+        except _PayloadVeto:
+            return refused("netting_authorization_changed")
+    else:
+        result = _submit("place_order", hl_trade_breaker, exchange.bulk_orders, orders)
+    if maintenance is not None:
+        status = maker_close.single_status(result)
+        if maker_close.rejected(status):
+            return {"status": "err", "error": status["error"]}
+        if not maker_close.verified_ioc(
+            result, asset=asset, buy=is_buy, units=size, reduce_only=False,
+            client_id=client_order_ids["entry"], limit=price, address=address,
+        ):
+            return _unconfirmed_close(asset)
     order_ids = _extract_bulk_order_ids(result, order_labels)
     # HL-1: the ENTRY leg is the only HARD requirement. If the entry filled but a
     # protective leg (stop/tp) was rejected per-status (e.g. "would immediately
@@ -1682,12 +2214,17 @@ def market_order(
         "mid": mid,
         "entry_price": actual_fill if actual_fill is not None else price,
         "requested_size": size,
-        "filled_size": actual_size if actual_size is not None else size,
+        "filled_size": actual_size,
         "stop_loss": stop_loss_price,
         "take_profit": take_profit_price,
         "order_ids": order_ids,
         "client_order_ids": client_order_ids,
     }
+    if entry_bound is not None or maintenance is not None:
+        payload["portfolio_execution"] = receipt(
+            observed_book if not testnet else {}, submitted_ms, started_ns, price, size, mid,
+            actual_fill, actual_size, attempts=max(1, attempts),
+        )
     if "entry" in order_ids:
         payload["entry_order_id"] = order_ids["entry"]
         payload.setdefault("order_id", order_ids["entry"])
@@ -1708,6 +2245,24 @@ def market_order(
     # the limit for display, but flagged unconfirmed.
     if actual_fill is None:
         payload["fill_price_unknown"] = True
+    if entry_bound is not None and not testnet:
+        # Keep the exact IOC report independently of the later scanner/manual
+        # write. Failure here must never discard a real fill or send a retry.
+        try:
+            from forven.db import get_db_immediate
+            from forven.portfolio.confirmation import acknowledge
+
+            evidence = payload.get("portfolio_execution") or {}
+            with get_db_immediate(timeout_seconds=0.25) as conn:
+                acknowledge(
+                    conn, trade_id=entry_bound.trade_id, attempt=entry_bound.attempt,
+                    client_id=client_order_ids["entry"], venue_id=order_ids["entry"],
+                    stop_id=order_ids.get("stop"), target_id=order_ids.get("take_profit"),
+                    evidence=evidence, received_ms=time.time_ns()//1_000_000,
+                )
+        except Exception:
+            log.error("Could not record the IOC acknowledgement for %s. Verify the order.", entry_bound.trade_id,
+                      exc_info=True)
     return payload
 
 
@@ -1732,6 +2287,9 @@ def limit_order(
     # MAINNET-GUARD-1: resolve the network ONCE, then guard/route/price off it.
     testnet = _effective_testnet(testnet)
     _assert_execution_allowed(testnet)
+    if not testnet:
+        # No reviewed owner exists for a resting, exposure-increasing limit order.
+        return {"status": "err", "error": "Unreserved mainnet limit entries are unsupported"}
     exchange, info, address = _exchange_for_trading(testnet, vault_address=vault_address)
     is_buy = side.upper() in ("B", "BUY", "LONG")
     asset = asset.upper()
@@ -1813,7 +2371,7 @@ def limit_order(
             "is_buy": not is_buy,
             "sz": size,
             "limit_px": tp_px,
-            "order_type": {"trigger": {"triggerPx": tp_px, "isMarket": True, "tpsl": "tp"}},
+            "order_type": {"trigger": {"triggerPx": tp_px, "isMarket": False, "tpsl": "tp"}},
             "reduce_only": True,
         })
         order_labels.append("take_profit")
@@ -1846,6 +2404,18 @@ def limit_order(
     return payload
 
 
+def _require_exit_wallet(
+    expected: tuple[bool, str], testnet: bool, address: str, vault_address: str | None,
+) -> None:
+    """Bind an exit to both the acquired client and the currently selected route."""
+    from forven.exchange.entry_guard import account_tag
+
+    if (not expected[1] or expected[0] is not testnet or resolve_configured_testnet(testnet) is not testnet
+            or account_tag(address) != expected[1]
+            or account_tag(vault_address or _configured_main_wallet()) != expected[1]):
+        raise ValueError("exit_wallet_changed")
+
+
 def cancel_order(
     asset: str,
     oid: int,
@@ -1853,6 +2423,7 @@ def cancel_order(
     vault_address: str | None = None,
     *,
     protective_cleanup: bool = False,
+    expected_wallet: tuple[bool, str] | None = None,
 ) -> dict:
     """Cancel an order (optionally on a routed sub-account).
 
@@ -1869,7 +2440,11 @@ def cancel_order(
     testnet = _effective_testnet(testnet)
     _assert_execution_allowed(testnet, exit_only=protective_cleanup)
     exchange, info, address = _exchange_for_trading(testnet, vault_address=vault_address)
-    result = _submit("order_cancel", hl_trade_breaker, exchange.cancel, asset.upper(), oid)
+    check = partial(_require_exit_wallet, expected_wallet, testnet, address, vault_address) if expected_wallet else None
+    result = _submit(
+        "order_cancel", hl_trade_breaker, exchange.cancel, asset.upper(), oid,
+        **({"_retry_check": check} if check else {}),
+    )
     nested_error = _first_status_error(result) if isinstance(result, dict) else None
     if nested_error and not result.get("error"):
         return {**result, "error": nested_error}
@@ -1884,6 +2459,7 @@ def place_protective_stop(
     *,
     testnet: bool = True,
     vault_address: str | None = None,
+    expected_wallet: tuple[bool, str] | None = None,
 ) -> dict:
     """Place a reduce-only stop-loss order for an existing position.
 
@@ -1907,9 +2483,9 @@ def place_protective_stop(
         normalized_stop = float(stop_loss_price or 0)
     except (TypeError, ValueError):
         normalized_stop = 0.0
-    if normalized_size <= 0:
+    if not math.isfinite(normalized_size) or normalized_size <= 0:
         return {"error": "Protective stop requires a positive size"}
-    if normalized_stop <= 0:
+    if not math.isfinite(normalized_stop) or normalized_stop <= 0:
         return {"error": "Protective stop requires a positive stop price"}
 
     # MAINNET-GUARD-1: resolve the network ONCE, then guard/route off it.
@@ -1949,6 +2525,8 @@ def place_protective_stop(
         cap_px,
         {"trigger": {"triggerPx": stop_px, "isMarket": True, "tpsl": "sl"}},
         reduce_only=True,
+        **({"_retry_check": partial(_require_exit_wallet, expected_wallet, testnet, address, vault_address)}
+           if expected_wallet else {}),
     )
     order_ids = _extract_bulk_order_ids(result, ["stop"])
     payload = {
@@ -2026,10 +2604,6 @@ def place_take_profit(
     direction = str(position_direction or "").strip().lower()
     is_buy = direction == "short"
     tp_px = round_to_tick(normalized_tp, asset, _resolve_exchange_url(exchange))
-    cap_px = round_to_tick(
-        tp_px * (1 + _PROTECTIVE_STOP_SLIP_FRAC) if is_buy else tp_px * (1 - _PROTECTIVE_STOP_SLIP_FRAC),
-        asset, _resolve_exchange_url(exchange),
-    )
 
     result = _submit(
         "place_order",
@@ -2038,8 +2612,8 @@ def place_take_profit(
         asset,
         is_buy,
         normalized_size,
-        cap_px,
-        {"trigger": {"triggerPx": tp_px, "isMarket": True, "tpsl": "tp"}},
+        tp_px,
+        {"trigger": {"triggerPx": tp_px, "isMarket": False, "tpsl": "tp"}},
         reduce_only=True,
     )
     order_ids = _extract_bulk_order_ids(result, ["take_profit"])
@@ -2100,6 +2674,7 @@ def set_leverage(
     testnet: bool = True,
     vault_address: str | None = None,
     is_cross: bool | None = None,
+    entry_bound: EntryBound | None = None,
 ) -> dict:
     """Set per-asset leverage + margin mode on the (routed) account.
 
@@ -2113,9 +2688,16 @@ def set_leverage(
         return {"status": "ok", "sim": True}
 
     # MAINNET-GUARD-1: resolve the network ONCE, then guard/route off it.
+    requested = testnet
     testnet = _effective_testnet(testnet)
     _assert_execution_allowed(testnet)
-    exchange, info, address = _exchange_for_trading(testnet, vault_address=vault_address)
+    if requested is not testnet:
+        return {"error": "network changed before leverage"}
+    if not testnet:
+        if (type(leverage) not in (float, int) or leverage < 1 or
+                (isinstance(leverage, float) and not leverage.is_integer()) or
+                (is_cross is not None and type(is_cross) is not bool)):
+            return {"error": "invalid leverage or margin mode"}
     cross = configured_margin_is_cross() if is_cross is None else bool(is_cross)
     try:
         lev = max(1, int(round(float(leverage or 1))))
@@ -2128,14 +2710,50 @@ def set_leverage(
             # asked for, so silently setting a lower one would break that math.
             log.warning("set_leverage %s: %dx refused, mainnet cap is %dx", asset, lev, cap)
             return {"error": f"leverage {lev}x exceeds the mainnet cap of {cap}x"}
+        if entry_bound is None:
+            return {"error": "mainnet leverage requires a registered entry"}
+    exchange, _, address = _exchange_for_trading(testnet, vault_address=vault_address)
+    if entry_bound is not None:
+        from forven.exchange.entry_guard import account_tag
+
+        if (entry_bound.asset != asset.upper() or entry_bound.testnet is not testnet
+                or entry_bound.account_tag != account_tag(address) or time.monotonic() >= entry_bound.expires_at):
+            return {"error": "entry authorization changed before leverage"}
+    guarded = {}
+    if entry_bound is not None:
+        from forven.exchange.risk import SubmissionPending, confirm_entry_leverage, recheck_entry as recheck
+
+        def check_time() -> None:
+            if time.monotonic() >= entry_bound.expires_at:
+                raise ValueError("decision_expired")
+
+        def check_leverage(retry: bool = False) -> None:
+            recheck(entry_bound, entry_bound.request_key, leverage_change=(lev, cross), retry=retry)
+
+        try:
+            check_leverage()
+        except SubmissionPending:
+            raise
+        except ValueError as exc:
+            return {"error": str(exc)}
+        except Exception:
+            return {"error": "leverage authorization unavailable"}
+        guarded = {
+            "_entry_check": check_time, "_retry_check": lambda: check_leverage(retry=True),
+            "_entry_expiry": entry_bound.expires_at,
+        }
     try:
         result = _submit(
-            "update_leverage", hl_trade_breaker, exchange.update_leverage, lev, asset.upper(), cross
+            "update_leverage", hl_trade_breaker, exchange.update_leverage, lev, asset.upper(), cross, **guarded
         )
     except Exception as exc:
         return {"error": str(exc)}
     if isinstance(result, dict) and (result.get("error") or str(result.get("status", "ok")).lower() in ("err", "error")):
         return {"error": str(result.get("error") or result)}
+    if entry_bound is not None:
+        if not isinstance(result, dict) or result.get("status") != "ok":
+            return {"error": "venue did not confirm leverage"}
+        confirm_entry_leverage(entry_bound)
     return result if isinstance(result, dict) else {"status": "ok", "result": result}
 
 
@@ -2192,9 +2810,184 @@ def cancel_all_orders(asset: str | None = None, testnet: bool = True, vault_addr
     return results
 
 
+def _unconfirmed_close(asset: str) -> dict:
+    return {"execution_mode": "maker_unconfirmed",
+            "error": f"Unconfirmed close for {asset}. Reconcile the original order before retrying."}
+
+
+def _release_unfilled_close(trade_id: str, claim: dict) -> bool:
+    """Release a definite no-fill only while this request still owns the trade."""
+    from forven.db import get_db_immediate
+
+    try:
+        with get_db_immediate() as conn:
+            maker_close.release(conn, trade_id, claim, fill=maker_close.Confirmation())
+    except Exception:
+        log.warning("Could not release the original close for %s. Reconciliation required.", trade_id)
+        return False
+    return True
+
+
+def _check_close_claim(trade_id: str, claim: dict) -> None:
+    """Recheck an existing close before an additional effect, outside the signing lock."""
+    from forven.daemon import account_scope
+    from forven.exchange.entry_guard import account_tag
+    from forven.exchange.risk import _trade_routed_address, _UNRESOLVABLE_ROUTE
+
+    require_incumbent_signer()
+    testnet = claim["network"] == "testnet"
+    crossing = claim.get("reduce_only") is False
+    if crossing:
+        from forven import live_netting
+
+        _assert_execution_allowed(testnet)
+        held = live_netting.exchange_positions(
+            testnet, expected_wallet=(testnet, claim["account"]),
+        ).get(claim["asset"], 0.0)
+    with get_db_best_effort() as conn:
+        conn.execute("BEGIN")
+        maker_close.update(conn, trade_id, claim, scope_lookup=account_scope)
+        if crossing and live_netting.shared_close_inventory(
+            conn, claim["asset"], trade_id, claim["units"], held, testnet, side=-1 if claim["buy"] else 1, claim=claim,
+        ) != claim.get("crossing_book"):
+            raise ValueError("shared_inventory_changed")
+        row = conn.execute("SELECT book FROM trades WHERE id=?", (trade_id,)).fetchone()
+    vault = _trade_routed_address(dict(row))
+    if (resolve_configured_testnet(testnet) is not testnet or vault == _UNRESOLVABLE_ROUTE
+            or account_tag(vault or _configured_main_wallet()) != claim["account"]):
+        raise ValueError("close_route_changed")
+    if crossing:
+        from forven.exchange.risk import is_trading_allowed
+
+        if not is_trading_allowed()[0]:
+            raise ValueError("exposure_increase_halted")
+
+
+def _order_status_fill(
+    info: Any, address: str, claim: dict,
+) -> maker_close.Confirmation | None:
+    """Read only the originally submitted order from its routed account."""
+    from forven.exchange.entry_guard import account_tag
+
+    if not address or account_tag(address) != claim["account"]:
+        return None
+    try:
+        if claim.get("oid") is not None:
+            response = info.query_order_by_oid(address, claim["oid"])
+        else:
+            response = info.query_order_by_cloid(address, Cloid.from_str(claim["client_id"]))
+        return maker_close.terminal_fill(response, claim, fills=lambda: info.user_fills(address))
+    except Exception:
+        return None
+
+
+def pending_close_fill(
+    claim: dict, *, testnet: bool, vault_address: str | None,
+) -> maker_close.Confirmation | None:
+    """Read a durable claim after an interrupted close. No cancellation or order I/O."""
+    if (claim.get("network") != ("testnet" if testnet else "mainnet")
+            or (testnet and not (claim.get("sweep_binding") or claim.get("lot_identity")))
+            or resolve_configured_testnet(testnet) is not testnet):
+        return None
+    address = vault_address or _configured_main_wallet()
+    current = _order_status_fill(_get_public_info_client(testnet), address, claim)
+    if current is None:
+        return None
+    return maker_close.combine(claim, current)
+
+
+def _try_maker_close(
+    exchange: Any,
+    info: Any,
+    asset: str,
+    is_buy: bool,
+    size: float,
+    testnet: bool,
+    address: str,
+    *,
+    trade_id: str,
+    claim: dict,
+    timeout_seconds: float = 2.0,
+    poll_interval: float = 0.25,
+) -> tuple[maker_close.Confirmation | None, dict | None]:
+    """Attempt a reduce-only ALO. Only a proven terminal result permits an IOC."""
+    from forven.db import get_db_immediate
+
+    try:
+        from forven.exchange.liquidity import fetch_l2_book
+
+        bids, asks = fetch_l2_book(asset) or ([], [])
+        bbo_raw = float((bids if is_buy else asks)[0]["px"])
+        if not math.isfinite(bbo_raw) or bbo_raw <= 0:
+            return maker_close.Confirmation(), None
+        bbo_px = round_to_tick(bbo_raw, asset, _resolve_exchange_url(exchange))
+    except Exception:
+        # No signed attempt yet. Preserve the ordinary immediate exit.
+        return maker_close.Confirmation(), None
+
+    try:
+        with get_db_immediate() as conn:
+            priced = maker_close.update(conn, trade_id, claim, limit_price=bbo_px)
+        claim.update(priced)
+        res = _submit(
+            "close_position_maker", hl_trade_breaker, exchange.order, asset, is_buy,
+            size, bbo_px, {"limit": {"tif": "Alo"}}, reduce_only=True,
+            cloid=Cloid.from_str(claim["client_id"]),
+            _retry_check=lambda: _check_close_claim(trade_id, claim),
+        )
+        status = maker_close.single_status(res, claim)
+        if maker_close.rejected(status):
+            return maker_close.Confirmation(), None
+        if status and "filled" in status:
+            immediate = maker_close.acknowledged_fill(status, claim)
+            if immediate and immediate.amount == size:
+                return immediate, res
+            return None, None
+        resting = (status or {}).get("resting")
+        oid = resting.get("oid") if isinstance(resting, dict) else None
+        if type(oid) is not int or oid <= 0 or not maker_close.matches_request(resting, claim):
+            return None, None
+        with get_db_immediate() as conn:
+            updated = maker_close.update(conn, trade_id, claim, oid=oid)
+        claim.update(updated)
+        deadline = time.monotonic() + max(0.25, float(timeout_seconds))
+        while time.monotonic() < deadline:
+            time.sleep(min(poll_interval, max(0.05, deadline - time.monotonic())))
+            outcome = _order_status_fill(info, address, claim)
+            if outcome is not None:
+                return outcome, res
+        try:
+            _submit(
+                "cancel_maker_close", hl_trade_breaker, exchange.cancel, asset, oid,
+                _retry_check=lambda: _check_close_claim(trade_id, claim),
+            )
+        except Exception:
+            # A cancellation reply never proves the final filled quantity.
+            pass
+        for _ in range(3):
+            outcome = _order_status_fill(info, address, claim)
+            if outcome is not None:
+                return outcome, res
+            time.sleep(0.15)
+    except _PayloadVeto:
+        # Local refusal before the first SDK post, or after explicit HTTP
+        # rate-limit rejections only. There is no live order to look up.
+        if not _release_unfilled_close(trade_id, claim):
+            return None, None
+        raise
+    except Exception:
+        log.warning("Maker close for %s could not be confirmed. Reconciliation required.", asset)
+    return None, None
+
+
 def close_position(
     asset: str, size: float, side: str = "sell", testnet: bool = True,
     vault_address: str | None = None, *, slippage_bps: float | None = None,
+    idempotency_key: str | None = None, maker_first: bool = False, maker_trade_id: str | None = None,
+    close_lot: tuple[str, float] | None = None,
+    repair_check: Callable[[str, bool], None] | None = None,
+    expected_wallet: tuple[bool, str] | None = None,
+    sweep_check: Callable[..., None] | None = None,
 ) -> dict:
     """Close a position with a reduce-only IOC market order (optionally routed).
 
@@ -2202,6 +2995,9 @@ def close_position(
     so the kill-switch flatten can escalate across retries in a fast market.
     None preserves the historical 3% offset; values are clamped to
     ``_MAX_EMERGENCY_SLIPPAGE_FRAC`` to stay inside the exchange price band.
+
+    ``close_lot`` identifies a direct IOC's local trade and its full size
+    before reduction. The account-level emergency flatten has no such lot.
     """
     from forven.sim.clock import is_sim_active
     if is_sim_active():
@@ -2212,9 +3008,20 @@ def close_position(
     # MAINNET-GUARD-2: exit_only — a reduce-only flatten is NEVER refused for want
     # of the arming flag (see _assert_execution_allowed). The resolved flag is still
     # what routes and prices the order, so the guard and the endpoint stay in sync.
+    requested_testnet = testnet
     testnet = _effective_testnet(testnet)
+    if sweep_check is not None and (not expected_wallet or not idempotency_key
+                                    or maker_first or close_lot or maker_trade_id or repair_check):
+        return {"status": "err", "error": "Pending close retry has no unique wallet and order binding."}
+    if (close_lot or maker_trade_id or repair_check or sweep_check) and testnet is not requested_testnet:
+        return {"status": "err", "error": "Close route changed. Verify the original network."}
     _assert_execution_allowed(testnet, exit_only=True)
     exchange, info, address = _exchange_for_trading(testnet, vault_address=vault_address)
+    if expected_wallet is not None:
+        try:
+            _require_exit_wallet(expected_wallet, testnet, address, vault_address)
+        except ValueError:
+            return {**_unconfirmed_close(asset), "close_pending": True}
     asset = asset.upper()
     is_buy = side.lower() in ("b", "buy")
     _raw_size = size
@@ -2253,25 +3060,212 @@ def close_position(
     slippage = 1.0 + frac if is_buy else 1.0 - frac
     price = round_to_tick(mid * slippage, asset, _resolve_exchange_url(exchange))
 
-    result = _submit(
-        "close_position", hl_trade_breaker, exchange.order,
-        asset, is_buy, size, price,
-        {"limit": {"tif": "Ioc"}},
-        reduce_only=True,
-    )
+    from forven.portfolio.execution import latest_quote, receipt
+
+    client = _build_order_cloids(idempotency_key, ["exit"]).get("exit")
+    # Use only an already observed book. Quote collection cannot delay an exit.
+    book = {}
+    if not testnet:
+        try:
+            book["arrival_quote"] = latest_quote("mainnet", asset, time.time_ns() // 1_000_000)
+        except Exception:
+            log.debug("Exit quote unavailable", exc_info=True)
+    submitted_ms, started_ns = time.time_ns() // 1_000_000, time.monotonic_ns()
+    maker_filled = 0.0
+    maker_px: float | None = None
+    maker_raw: dict | None = None
+    execution_mode = "ioc"
+    claim = None
+    if testnet and maker_first:
+        # Testnet uses a direct IOC. Its lost response needs the very same
+        # durable ownership and no-retry rule as any other signed reduction.
+        maker_first = False
+        if maker_trade_id and not close_lot:
+            close_lot = (maker_trade_id, _raw_size)
+    if maker_first or close_lot is not None:
+        from uuid import uuid4
+
+        from forven.daemon import account_scope
+        from forven.db import get_db_immediate
+        from forven.exchange.entry_guard import account_tag
+
+        pending = _unconfirmed_close(asset)
+        expected_lot = _raw_size
+        if not maker_first:
+            maker_trade_id, expected_lot = close_lot
+        if not maker_trade_id or not address or (vault_address and account_tag(address) != account_tag(vault_address)):
+            return {"error": f"Cannot bind close for {asset} to a live trade and account"}
+        ids = _build_order_cloids(uuid4().hex, ["maker", "exit"])
+        client = ids["maker" if maker_first else "exit"]
+        try:
+            with get_db_immediate() as conn:
+                claim = maker_close.reserve(
+                    conn, maker_trade_id, account=account_tag(address), asset=asset, buy=is_buy,
+                    units=size, requested=expected_lot, client_id=str(client), phase="maker" if maker_first else "ioc",
+                    netting_account=maker_close.netting_account_tag(address, testnet),
+                    limit_price=None if maker_first else price, testnet=testnet, scope_lookup=account_scope,
+                )
+        except Exception:
+            return pending
+    if claim is not None and maker_first:
+        try:
+            maker_receipt, maker_raw = _try_maker_close(
+                exchange, info, asset, is_buy, size, testnet, address, trade_id=maker_trade_id, claim=claim,
+            )
+        except _PayloadVeto:
+            return {"error": "Close withheld before submission. Verify the original wallet and trade."}
+        if maker_receipt is None:
+            return pending
+        maker_filled, maker_px = maker_receipt.amount, maker_receipt.price
+        if maker_filled == size:
+            execution_mode = "maker"
+            log.info("close_position %s %s size=%s filled via ALO maker @ %s", asset, side, maker_filled, maker_px)
+            return {
+                **(maker_raw if isinstance(maker_raw, dict) else {"status": "ok"}),
+                **({"client_order_ids": {"exit": str(client)}} if client is not None else {}),
+                "mid": mid,
+                "portfolio_execution": receipt(book, submitted_ms, started_ns, maker_px or price, size, mid, maker_px, maker_filled),
+                "close_price": maker_px or price,
+                "exit_price": maker_px,
+                "requested_size": float(_raw_size),
+                "filled_size": float(maker_filled),
+                "slippage_bps": 0.0,
+                "execution_mode": execution_mode,
+                "maker_close_client_id": claim["client_id"],
+                "close_account": claim["account"],
+                **maker_receipt.metadata(),
+            }
+
+    ioc_size = size
+    if maker_filled > 0:
+        from forven.portfolio.sizing import decimal
+
+        remaining = float(decimal(size) - decimal(maker_filled))
+        ioc_size = quantize_size(asset, remaining, _resolve_exchange_url(exchange))
+        if not 0 <= ioc_size <= remaining:
+            return pending
+    if maker_filled > 0 and ioc_size <= 0:
+        return {
+            **(maker_raw if isinstance(maker_raw, dict) else {"status": "ok"}),
+            **({"client_order_ids": {"exit": str(client)}} if client is not None else {}),
+            "mid": mid,
+            "portfolio_execution": receipt(book, submitted_ms, started_ns, maker_px or price, size, mid, maker_px, maker_filled),
+            "close_price": maker_px or price,
+            "exit_price": maker_px,
+            "requested_size": float(_raw_size),
+            "filled_size": float(maker_filled),
+            "slippage_bps": 0.0,
+            "execution_mode": "maker",
+            "maker_close_client_id": claim["client_id"],
+            "close_account": claim["account"],
+            **maker_receipt.metadata(),
+        }
+    if maker_filled > 0:
+        execution_mode = "maker_then_ioc"
+
+    if claim is not None and maker_first:
+        # Commit the exact residual order identity BEFORE its first signed POST.
+        # A restarted process must query that IOC, never retry the maker leg.
+        client = ids["exit"]
+        try:
+            _check_close_claim(maker_trade_id, claim)
+            with get_db_immediate() as conn:
+                claim = maker_close.update(
+                    conn, maker_trade_id, claim, phase="ioc", oid=None, client_id=str(client),
+                    units=ioc_size, prior_filled=maker_filled, prior_price=maker_px, limit_price=price,
+                    prior_legs=list(maker_receipt.legs),
+                )
+        except Exception:
+            return pending
+    ioc_withheld = False
+    before_submit = None
+    if claim is not None:
+        before_submit = partial(_check_close_claim, maker_trade_id, claim)
+    elif sweep_check is not None:
+        before_submit = partial(sweep_check, address, testnet, limit=price, units=ioc_size)
+    elif repair_check is not None:
+        before_submit = partial(repair_check, address, testnet)
+    if expected_wallet is not None:
+        check_order = before_submit
+
+        def check_bound_exit() -> None:
+            _require_exit_wallet(expected_wallet, testnet, address, vault_address)
+            if check_order is not None:
+                check_order()
+                _require_exit_wallet(expected_wallet, testnet, address, vault_address)
+
+        before_submit = check_bound_exit
+    try:
+        result = _submit(
+            "close_position", hl_trade_breaker, exchange.order,
+            asset, is_buy, ioc_size, price,
+            {"limit": {"tif": "Ioc"}},
+            reduce_only=True, **({"cloid": client} if client is not None else {}),
+            **({"_retry_check": before_submit} if before_submit is not None else {}),
+        )
+    except _PayloadVeto:
+        if claim is None:
+            if expected_wallet is not None:
+                return {"status": "err", "error": "Exit withheld before submission.", "withheld": True}
+            if repair_check is not None:
+                return {"status": "err", "error": "Netting reduction withheld before submission."}
+            raise
+        if not maker_filled:
+            if not _release_unfilled_close(maker_trade_id, claim):
+                return pending
+            return {"error": "Close withheld before submission. Verify the original wallet and trade."}
+        # Only the maker traded. There is no IOC to poll, so settle the
+        # known slice and leave the rest protected.
+        ioc_withheld = True
+        result = {"ioc_withheld": True}
+    except Exception:
+        if claim is not None:
+            return pending
+        raise
+    if claim is not None:
+        status = maker_close.single_status(result, claim)
+        if ioc_withheld or maker_close.rejected(status):
+            current = maker_close.Confirmation()
+            if not maker_filled and not _release_unfilled_close(maker_trade_id, claim):
+                return pending
+        else:
+            current = maker_close.acknowledged_fill(status, claim)
+            if current is None:
+                return pending
+        try:
+            confirmed = maker_close.combine(claim, current)
+        except ValueError:
+            return pending
 
     # Extract actual fill price AND filled size — an IOC close can partial-fill,
     # leaving a residual position that must stay protected (H3).
-    fill_price = _extract_fill_price(result)
-    filled_size = _extract_fill_size(result)
+    if claim is not None:
+        fill_price = confirmed.price
+        filled_size = confirmed.amount
+    else:
+        fill_price = _extract_fill_price(result)
+        filled_size = _extract_fill_size(result)
+        bound_reduction = bool(repair_check or sweep_check or close_lot or maker_trade_id or slippage_bps is not None)
+        if (repair_check or sweep_check) and maker_close.rejected(status := maker_close.single_status(result)):
+            return {"status": "err", "error": status["error"]}
+        if bound_reduction and not maker_close.rejected(
+            maker_close.single_status(result)
+        ) and not maker_close.verified_ioc(
+            result, asset=asset, buy=is_buy, units=ioc_size, reduce_only=True,
+            client_id=str(client) if client is not None else None, limit=price, address=address,
+        ):
+            return {**_unconfirmed_close(asset), "close_pending": True}
     payload = {
         **result,
+        **({"client_order_ids": {"exit": str(client)}} if client is not None else {}),
         "mid": mid,
+        "portfolio_execution": receipt(book, submitted_ms, started_ns, price, size, mid, fill_price, filled_size),
         "close_price": price,
         "exit_price": fill_price,
-        "requested_size": float(size),
+        "requested_size": float(_raw_size if claim is not None else size),
         "filled_size": filled_size,
         "slippage_bps": round(frac * 10000.0, 2),
+        "execution_mode": execution_mode,
     }
     # HL-CLOSE-1: NOTHING filled. HyperLiquid reports a rejected reduce-only IOC as
     # a per-status {"error": ...} under a top-level status:"ok", which this returned
@@ -2282,6 +3276,8 @@ def close_position(
     # rejection. Any evidence of a fill (avgPx or a positive totalSz) keeps the
     # success shape untouched — a real partial fill must never read as an error.
     if fill_price is None and not (filled_size and filled_size > 0) and not payload.get("error"):
+        if slippage_bps is not None and maker_close.rejected(maker_close.single_status(result)):
+            payload["ioc_rejected"] = True
         payload["error"] = (
             _first_status_error(result)
             or "close order returned no fill (rejected by exchange)"
@@ -2290,21 +3286,42 @@ def close_position(
             "close_position %s %s size=%s: no fill returned — %s",
             asset, side, size, payload["error"],
         )
+    if claim is not None and filled_size:
+        payload["maker_close_client_id"] = claim["client_id"]
+        payload["close_account"] = claim["account"]
+        payload["close_testnet"] = testnet
+        payload.update(confirmed.metadata())
+    elif claim is None and bound_reduction:
+        from forven.exchange.entry_guard import account_tag
+
+        payload.update(close_account=account_tag(address), close_testnet=testnet)
     return payload
 
 
-def get_positions(testnet: bool = True, *, account_address: str | None = None) -> dict:
+def get_positions(
+    testnet: bool = True, *, account_address: str | None = None,
+    expected_wallet: tuple[bool, str] | None = None,
+) -> dict:
     """Get all open positions and margin summary (optionally for a sub-account)."""
     from forven.sim.clock import is_sim_active
     if is_sim_active():
         from forven.sim.mock_exchange import sim_get_positions
         return sim_get_positions()
 
-    if account_address:
-        _, info, address = get_exchange(testnet, vault_address=account_address)
+    from forven.exchange.pool_live import account_info
+
+    if account_info.local_network():
+        state = account_info.idle_inventory(
+            testnet, account_address, orders=False, connect=get_db_best_effort,
+        )
     else:
-        _, info, address = get_exchange(testnet)
-    state = _with_breaker("account", hl_account_breaker, info.user_state, address)
+        if account_address:
+            _, info, address = get_exchange(testnet, vault_address=account_address)
+        else:
+            _, info, address = get_exchange(testnet)
+        if expected_wallet is not None:
+            _require_exit_wallet(expected_wallet, _effective_testnet(testnet), address, account_address)
+        state = _with_breaker("account", hl_account_breaker, info.user_state, address)
     # Only an explicit list can establish an empty account. Treating a
     # missing response as [] can close real positions and strip their stops.
     if (
@@ -2450,6 +3467,11 @@ def get_account_value(
             or state.get("available")
         )
 
+    # Keep the original evidence bit. The compatibility numbers below are
+    # useful to the dashboard, but their zero defaults cannot authorize risk.
+    from forven.portfolio.limits import wallet_evidence
+
+    verified = wallet_evidence(margin) is not None
     perp_value = 0.0 if perp_value is None else float(perp_value)
     perp_raw_usd = 0.0 if perp_raw_usd is None else float(perp_raw_usd)
     total_margin_used = 0.0 if total_margin_used is None else float(total_margin_used)
@@ -2459,6 +3481,7 @@ def get_account_value(
     spot_free = max(0.0, float(spot_free or 0.0))
     return {
         "accountValue": float(perp_value + spot_free),
+        **({"exposure_verified": verified} if not testnet else {}),
         "totalMarginUsed": float(total_margin_used),
         "totalNtlPos": float(total_ntl_pos),
         "totalRawUsd": float(perp_raw_usd + spot_free),
@@ -2467,17 +3490,30 @@ def get_account_value(
     }
 
 
-def get_open_orders(testnet: bool = True, *, account_address: str | None = None) -> list:
+def get_open_orders(
+    testnet: bool = True, *, account_address: str | None = None, expected_wallet: tuple[bool, str] | None = None,
+) -> list:
     """Get all open orders (optionally for a sub-account)."""
     from forven.sim.clock import is_sim_active
     if is_sim_active():
         return []
 
+    from forven.exchange.pool_live import account_info
+
+    if account_info.local_network():
+        return account_info.idle_inventory(
+            testnet, account_address, orders=True, connect=get_db_best_effort,
+        )
     if account_address:
         _, info, address = get_exchange(testnet, vault_address=account_address)
     else:
         _, info, address = get_exchange(testnet)
-    return _with_breaker("account", hl_account_breaker, info.open_orders, address)
+    if expected_wallet is not None:
+        _require_exit_wallet(expected_wallet, _effective_testnet(testnet), address, account_address)
+    # The compact endpoint omits reduceOnly, trigger geometry and children.
+    # An unidentified working order may still increase the wallet's exposure.
+    fetch = info.open_orders if testnet else info.frontend_open_orders
+    return _with_breaker("account", hl_account_breaker, fetch, address)
 
 
 def get_user_fills(
@@ -2485,6 +3521,7 @@ def get_user_fills(
     *,
     account_address: str | None = None,
     start_time_ms: int | None = None,
+    expected_wallet: tuple[bool, str] | None = None,
 ) -> list[dict]:
     """Return the account's recent fills (optionally for a sub-account).
 
@@ -2508,6 +3545,8 @@ def get_user_fills(
         return []
 
     try:
+        if expected_wallet is not None:
+            _require_exit_wallet(expected_wallet, _effective_testnet(testnet), address, account_address)
         if start_time_ms is not None:
             fills = _with_breaker(
                 "account",
@@ -2684,8 +3723,8 @@ def get_all_mids(testnet: bool = True) -> dict[str, float]:
 
 def _is_valid_price(value) -> bool:
     try:
-        return float(value) > 0
-    except (TypeError, ValueError):
+        return math.isfinite(float(value)) and float(value) > 0
+    except (TypeError, ValueError, OverflowError):
         return False
 
 

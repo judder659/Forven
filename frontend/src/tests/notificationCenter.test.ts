@@ -124,6 +124,24 @@ describe('NotificationCenter component', () => {
 		expect(target.querySelector('[data-testid="notification-center-panel"]')).toBeNull();
 	});
 
+	it('reviews a named mute before writing, and supports undo', async () => {
+		notify({ category: 'approval_required', message: 'Approval needed', type: 'warning' });
+		render();
+		target.querySelector<HTMLButtonElement>('[data-testid="notification-center-trigger"]')!.click();
+		await flush();
+		const click = async (name: string) => {
+			Array.from(target.querySelectorAll('button')).find(b => b.textContent?.trim() === name)!.click();
+			await flush();
+		};
+		await click('Mute');
+		expect(target.textContent).toContain('Mute “Approval needed”');
+		expect(apiMocks.updateNotificationPreferences).not.toHaveBeenCalled();
+		await click('Mute category');
+		expect(apiMocks.updateNotificationPreferences).toHaveBeenCalledWith({ popup_approval_required: false });
+		await click('Undo');
+		expect(apiMocks.updateNotificationPreferences).toHaveBeenLastCalledWith({ popup_approval_required: true });
+	});
+
 	it('closes on Escape key and supports pausing/resuming notifications', async () => {
 		render();
 		await flush();

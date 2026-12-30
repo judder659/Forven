@@ -1,0 +1,655 @@
+{
+  "date_utc": "2026-12-29",
+  "development_gate": "hold",
+  "release_gate": "not assessed",
+  "operator_approval": false,
+  "scope": "Local Linux review on disposable profiles. No release or activation.",
+  "revisions": {
+    "748264ef": {
+      "sha256": "748264ef0f9b825a7d08d7239081b4f49323d6d57b40ba342e84f3978b8530dd",
+      "head": "4781bd38efd6aae1c4716dd9e59b76e7a804bbbc",
+      "utc": "2026-12-29T17:38:59.498113+00:00",
+      "file_count": 2730,
+      "untracked_count": 324,
+      "source_bytes": 97856379,
+      "archive": ".tmp/phase-0-review-748264ef0f9b825a/forven-phase-0-review-748264ef0f9b825a.tar.gz",
+      "archive_bytes": 70910476,
+      "archive_sha256": "4e860cde38b40595ef7c5089d692fd2853a0157da8cdcb60ec3b433c4de44ec7",
+      "patch": ".tmp/phase-0-review-748264ef0f9b825a/forven-phase-0-review-748264ef0f9b825a-since-implementation.patch",
+      "patch_bytes": 82726,
+      "patch_sha256": "f7b514b3a51ed28e22f87bcc09dbbfb6e55fb5c4f8d76f057f345e2dc9459842",
+      "patch_base": "21eb7311"
+    },
+    "3d588cbb": {
+      "sha256": "3d588cbbb10c7ddeea1ff5997a862239779be87d74fcaab2f5f12cc4c4e6fc43",
+      "head": "4781bd38efd6aae1c4716dd9e59b76e7a804bbbc",
+      "utc": "2026-12-29T18:12:41.647904+00:00",
+      "file_count": 2736,
+      "untracked_count": 330,
+      "source_bytes": 97904039,
+      "patch": ".tmp/phase-0-review-748264ef0f9b825a/forven-review-748264ef0f9b825a-to-3d588cbbb10c7dde.patch",
+      "patch_bytes": 72540,
+      "patch_sha256": "ff02b602d8a5b77d018e5295138c71f5f3bae349cb2e70e67b9ad2087592ced8",
+      "changed": 20,
+      "delta_csv_sha256": "d967c16ae209e5fc087b0254b0bd9b15d682a89d15eb481e6b0b1899b651032a",
+      "patch_base": "748264ef"
+    },
+    "fc5a0bed": {
+      "sha256": "fc5a0bed8247e55ab596917236428e51dc3623c89a5448430c49e34e8b7201bf",
+      "head": "4781bd38efd6aae1c4716dd9e59b76e7a804bbbc",
+      "utc": "2026-12-29T18:19:37.933281+00:00",
+      "file_count": 2736,
+      "untracked_count": 330,
+      "source_bytes": 97910067,
+      "patch": ".tmp/phase-0-review-748264ef0f9b825a/forven-review-748264ef0f9b825a-to-fc5a0bed8247e55a.patch",
+      "patch_bytes": 78868,
+      "patch_sha256": "187ce618cc5d2e2c6de2be45a313a8f445e678ddcabc001aa1d4d5d3334126c3",
+      "changed": 20,
+      "delta_csv_sha256": "988fa68cd6aa55f0816ee274673ca7cd2bd2c8333f30fe0ff892423f94b4b93e",
+      "patch_base": "748264ef"
+    },
+    "db524f5d": {
+      "sha256": "db524f5d77736de5b6b816de982a89a80adb12fc30244109866660b00f547731",
+      "head": "4781bd38efd6aae1c4716dd9e59b76e7a804bbbc",
+      "utc": "2026-12-29T18:28:08.142927+00:00",
+      "file_count": 2736,
+      "untracked_count": 330,
+      "source_bytes": 97911521,
+      "patch": ".tmp/phase-0-review-748264ef0f9b825a/forven-review-748264ef0f9b825a-to-db524f5d77736de5.patch",
+      "patch_bytes": 96890,
+      "patch_sha256": "1fda4c92964786de7b9e51129928340591ba5a2e9632705e940f1ba6c2e649eb",
+      "changed": 25,
+      "delta_csv_sha256": "d80ab81890ca92bc65c115db7a15026f499bbf4bba6d8b3df09358fffabf3c11",
+      "patch_base": "748264ef"
+    }
+  },
+  "frontend": {
+    "748264ef": {
+      "svelte_errors": 0,
+      "svelte_warnings": 0,
+      "vitest_passed": 1613,
+      "test_files": 150,
+      "pages": 35,
+      "scripts": 35,
+      "assets": 173,
+      "packaged_passed": 87,
+      "development_passed": 86,
+      "retries": 0
+    },
+    "3d588cbb": {
+      "svelte_errors": 0,
+      "svelte_warnings": 0,
+      "vitest_passed": 1617,
+      "test_files": 151,
+      "pages": 35,
+      "scripts": 35,
+      "assets": 173,
+      "packaged_passed": 87,
+      "development_passed": 86,
+      "retries": 0
+    }
+  },
+  "installation": {
+    "748264ef": {
+      "wheel": "forven-1.0.0-py3-none-any.whl",
+      "sha256": "1e7d74ab380bc3e2d099087e8009d04f4a97e47172d18822e31501c510348238",
+      "bytes": 7345814,
+      "installed_dependencies_checked": 119,
+      "orjson": false,
+      "phases": [
+        "first",
+        "restart"
+      ],
+      "restart": {
+        "phase": "restart",
+        "version": "1.0.0",
+        "files": 240,
+        "pages": 35,
+        "dynamic": 5,
+        "rejected": 3,
+        "health": "degraded",
+        "issues": [
+          "scheduler heartbeat missing",
+          "api task-worker heartbeat stale"
+        ],
+        "portfolio_report": "96f09b4a5be4acbb287077338c4972f5726b6034c73482f648a57121af1dd00f"
+      },
+      "access": {
+        "checkpoint_redacted": true,
+        "denied_http_actions": 6,
+        "network_connections": 0,
+        "protected_read": true,
+        "task_unchanged": true,
+        "version": "1.0.0",
+        "websocket_paths_checked": 2
+      },
+      "parity": {
+        "closed_trades": 10926,
+        "engine": 15,
+        "gaps": 72,
+        "rows": 196253,
+        "version": "1.0.0",
+        "windows": 492
+      }
+    },
+    "fc5a0bed": {
+      "wheel": "forven-1.0.0-py3-none-any.whl",
+      "sha256": "b93de876f04a6fb7a7722fc1f682b220159117ec739c4c0fee3084230c8af58d",
+      "bytes": 7353245,
+      "installed_dependencies_checked": 119,
+      "orjson": false,
+      "phases": [
+        "first",
+        "restart"
+      ],
+      "restart": {
+        "phase": "restart",
+        "version": "1.0.0",
+        "files": 240,
+        "pages": 35,
+        "dynamic": 5,
+        "rejected": 3,
+        "health": "degraded",
+        "issues": [
+          "scheduler heartbeat missing",
+          "api task-worker heartbeat stale"
+        ],
+        "portfolio_report": "96f09b4a5be4acbb287077338c4972f5726b6034c73482f648a57121af1dd00f"
+      },
+      "access": {
+        "checkpoint_redacted": true,
+        "denied_http_actions": 6,
+        "network_connections": 0,
+        "protected_read": true,
+        "task_unchanged": true,
+        "version": "1.0.0",
+        "websocket_paths_checked": 2
+      },
+      "parity": {
+        "closed_trades": 10926,
+        "engine": 15,
+        "gaps": 72,
+        "rows": 196253,
+        "version": "1.0.0",
+        "windows": 492
+      }
+    }
+  },
+  "recovery": {
+    "748264ef": {
+      "v0.6.0": {
+        "original": 5001,
+        "upgrade": 5002,
+        "restore": 5002,
+        "rollback": 5001,
+        "forward": 5002
+      },
+      "v0.7.0": {
+        "original": 5001,
+        "upgrade": 5002,
+        "restore": 5002,
+        "rollback": 5001,
+        "forward": 5002
+      },
+      "simulation": {
+        "seconds": 300.08,
+        "cycles": 31,
+        "digest": "8c5cb9e89893d3e5256e20bcb69f16429e309819f171eae65fa03a1914833c93",
+        "restores": 2,
+        "trades": 23
+      }
+    },
+    "fc5a0bed": {
+      "v0.6.0": {
+        "original": 5001,
+        "upgrade": 5002,
+        "restore": 5002,
+        "rollback": 5001,
+        "forward": 5002
+      },
+      "v0.7.0": {
+        "original": 5001,
+        "upgrade": 5002,
+        "restore": 5002,
+        "rollback": 5001,
+        "forward": 5002
+      },
+      "simulation": {
+        "seconds": 300.13,
+        "cycles": 31,
+        "digest": "8c5cb9e89893d3e5256e20bcb69f16429e309819f171eae65fa03a1914833c93",
+        "restores": 2,
+        "trades": 23
+      }
+    }
+  },
+  "environment": {
+    "python": "3.12.3",
+    "pytest": "9.2.0",
+    "pytest-xdist": "3.9.0",
+    "ruff": "0.17.2",
+    "node": "24.24.0",
+    "npm": "9.2.0",
+    "playwright": "1.66.0",
+    "vitest": "4.1.12",
+    "chrome": "159.0.8154.112",
+    "powershell": "7.7.1",
+    "uv": "0.13.5"
+  },
+  "dependency_inputs": {
+    "pyproject.toml": "e8c0fe18ba8b9f116cf323e2e9228b6a692c286ac5b12f527a6bd2aa1375dab3",
+    "frontend/package.json": "162865b0ce5031704d8c9c86f6aa9332cd1a67eaa7d74fbed7fcef44cb28219b",
+    "frontend/package-lock.json": "16be5a49bc7c2fbdab094850b4d2fea55b70362fe1876c3e97c715015185a1ee",
+    "packaging/requirements-frozen.txt": "997a41e378860981351c4c1b4f0d1df54eb273b44edd1a44b849e568c9bc8353"
+  },
+  "historical": {
+    "implementation_sha256": "21eb7311bf0177fa119ce0e0be7f06f9dfbbe8fa673455b33a7a753f12752a73",
+    "before_sha256": "7d2b5e0f1528f1c2f5e985947e55f189e2d260e9a97a30893a72c523145e73aa"
+  },
+  "independent_cases": {
+    "core": {
+      "before_7d2b5e0f": {
+        "not run": 125,
+        "passed": 24,
+        "failed": 25
+      },
+      "archive_21eb7311": {
+        "failed": 84,
+        "passed": 79,
+        "not run": 11
+      },
+      "review_748264ef": {
+        "failed": 92,
+        "passed": 82
+      },
+      "engine_3d588cbb": {
+        "failed": 92,
+        "passed": 82
+      },
+      "recheck_fc5a0bed": {
+        "failed": 92,
+        "passed": 82
+      },
+      "data_db524f5d": {
+        "failed": 91,
+        "passed": 81,
+        "not run": 2
+      }
+    },
+    "engine": {
+      "engine_3d588cbb": {
+        "failed": 26,
+        "passed": 12
+      },
+      "recheck_fc5a0bed": {
+        "failed": 26,
+        "passed": 12
+      },
+      "data_db524f5d": {
+        "failed": 17,
+        "passed": 5,
+        "not run": 16
+      }
+    }
+  },
+  "import_cycle": {
+    "748264ef": {
+      "size": 179,
+      "added": [],
+      "removed": [],
+      "limit": 180,
+      "cycles": {}
+    },
+    "3d588cbb": {
+      "size": 182,
+      "added": [
+        "forven.portfolio.engine_replay",
+        "forven.portfolio.engine_review",
+        "forven.strategies.execution_check"
+      ],
+      "removed": [],
+      "limit": 180,
+      "cycles": {
+        "forven.portfolio.engine_replay": [
+          "forven.portfolio.engine_replay",
+          "forven.api_core",
+          "forven.scheduler",
+          "forven.portfolio.engine_replay"
+        ],
+        "forven.portfolio.engine_review": [
+          "forven.portfolio.engine_review",
+          "forven.db",
+          "forven.scheduler",
+          "forven.portfolio.engine_replay",
+          "forven.portfolio.engine_review"
+        ],
+        "forven.strategies.execution_check": [
+          "forven.strategies.execution_check",
+          "forven.db",
+          "forven.scheduler",
+          "forven.portfolio.engine_replay",
+          "forven.portfolio.engine_review",
+          "forven.strategies.execution_check"
+        ]
+      }
+    },
+    "fc5a0bed": {
+      "size": 182,
+      "added": [
+        "forven.portfolio.engine_replay",
+        "forven.portfolio.engine_review",
+        "forven.strategies.execution_check"
+      ],
+      "removed": [],
+      "limit": 180,
+      "cycles": {
+        "forven.portfolio.engine_replay": [
+          "forven.portfolio.engine_replay",
+          "forven.api_core",
+          "forven.scheduler",
+          "forven.portfolio.engine_replay"
+        ],
+        "forven.portfolio.engine_review": [
+          "forven.portfolio.engine_review",
+          "forven.db",
+          "forven.scheduler",
+          "forven.portfolio.engine_replay",
+          "forven.portfolio.engine_review"
+        ],
+        "forven.strategies.execution_check": [
+          "forven.strategies.execution_check",
+          "forven.db",
+          "forven.scheduler",
+          "forven.portfolio.engine_replay",
+          "forven.portfolio.engine_review",
+          "forven.strategies.execution_check"
+        ]
+      }
+    }
+  },
+  "archive": {
+    "invalid_snapshot": {
+      "unmodified_bytes": 16,
+      "verified_bytes": 0,
+      "freed_bytes": 0,
+      "archives": 0
+    },
+    "manual_backup": {
+      "restored": 3,
+      "catalog_matches": 3,
+      "verified_bytes": 1699840,
+      "freed_bytes": 1699840
+    },
+    "later_rerun": {
+      "additional_restores": 3,
+      "cache_checked": true,
+      "replaced_files_retained": true
+    }
+  },
+  "supplemental_checks": {
+    "observations_match_after_key_normalization": true,
+    "portfolio_bounds_match": true,
+    "settings_manifest_unchanged": true,
+    "original_node_ids": 64
+  },
+  "existing_suite": {
+    "748264ef": [
+      {
+        "ruff": "passed",
+        "preflight": "passed",
+        "main": {
+          "passed": 15510,
+          "failed": 1,
+          "skipped": 4,
+          "warnings": 5,
+          "errors": 0,
+          "seconds": 819.86,
+          "failing_ids": [
+            "tests/test_archive_transfer.py::test_damaged_snapshot_stays_local"
+          ],
+          "skip_files": [
+            "tests/test_bollinger_rsi_mean_reversion.py",
+            "tests/test_custom_strategy_vectorization.py",
+            "tests/test_obv_divergence_mr.py",
+            "tests/test_data_next_ops.py"
+          ]
+        },
+        "serial": {
+          "passed": 22,
+          "failed": 0,
+          "skipped": 0,
+          "warnings": 0,
+          "errors": 0,
+          "seconds": 15.02,
+          "failing_ids": []
+        },
+        "total_passed": 15532
+      },
+      {
+        "ruff": "passed",
+        "preflight": "passed",
+        "main": {
+          "passed": 15510,
+          "failed": 1,
+          "skipped": 4,
+          "warnings": 5,
+          "errors": 0,
+          "seconds": 1089.68,
+          "failing_ids": [
+            "tests/test_archive_transfer.py::test_direct_schedule_moves_only_results_and_manual_review_can_move_old_backups"
+          ],
+          "skip_files": [
+            "tests/test_bollinger_rsi_mean_reversion.py",
+            "tests/test_custom_strategy_vectorization.py",
+            "tests/test_obv_divergence_mr.py",
+            "tests/test_data_next_ops.py"
+          ]
+        },
+        "serial": {
+          "passed": 22,
+          "failed": 0,
+          "skipped": 0,
+          "warnings": 0,
+          "errors": 0,
+          "seconds": 21.24,
+          "failing_ids": []
+        },
+        "total_passed": 15532
+      }
+    ],
+    "3d588cbb": [
+      {
+        "ruff": "passed",
+        "preflight": "passed",
+        "main": {
+          "passed": 15524,
+          "failed": 1,
+          "skipped": 4,
+          "warnings": 5,
+          "errors": 0,
+          "seconds": 990.23,
+          "failing_ids": [
+            "tests/test_finish_db_layering.py::test_largest_import_cycle_does_not_grow"
+          ],
+          "skip_files": [
+            "tests/test_bollinger_rsi_mean_reversion.py",
+            "tests/test_custom_strategy_vectorization.py",
+            "tests/test_obv_divergence_mr.py",
+            "tests/test_data_next_ops.py"
+          ]
+        },
+        "serial": {
+          "passed": 22,
+          "failed": 0,
+          "skipped": 0,
+          "warnings": 0,
+          "errors": 0,
+          "seconds": 13.41,
+          "failing_ids": []
+        },
+        "total_passed": 15546
+      }
+    ]
+  },
+  "intermediate_sample": {
+    "sha256": "c93ddf81391aa3887a60af52d8402788c70b6f47480d44788d2838097289dd29",
+    "scope": "Two files during the history query changes. Replaced by the broader data sample."
+  },
+  "additional_existing_checks": {
+    "748264ef": {
+      "baseline-nodes": {
+        "passed": 66,
+        "failed": 0,
+        "skipped": 0,
+        "warnings": 0,
+        "errors": 0,
+        "seconds": 43.65,
+        "failing_ids": []
+      },
+      "group": {
+        "passed": 972,
+        "failed": 0,
+        "skipped": 1,
+        "warnings": 0,
+        "errors": 0,
+        "seconds": 237.17,
+        "failing_ids": [],
+        "skip_files": [
+          "tests/test_data_next_ops.py"
+        ]
+      },
+      "short": {
+        "passed": 157,
+        "failed": 0,
+        "skipped": 0,
+        "warnings": 0,
+        "errors": 0,
+        "seconds": 95.75,
+        "failing_ids": []
+      },
+      "changed": {
+        "passed": 95,
+        "failed": 0,
+        "skipped": 0,
+        "warnings": 0,
+        "errors": 0,
+        "seconds": 45.84,
+        "failing_ids": []
+      },
+      "archive-single": {
+        "passed": 1,
+        "failed": 0,
+        "skipped": 0,
+        "warnings": 0,
+        "errors": 0,
+        "seconds": 2.87,
+        "failing_ids": []
+      },
+      "archive-whole": {
+        "passed": 29,
+        "failed": 0,
+        "skipped": 0,
+        "warnings": 0,
+        "errors": 0,
+        "seconds": 16.37,
+        "failing_ids": []
+      },
+      "repeat-single": {
+        "passed": 1,
+        "failed": 0,
+        "skipped": 0,
+        "warnings": 0,
+        "errors": 0,
+        "seconds": 8.6,
+        "failing_ids": []
+      },
+      "repeat-file": {
+        "passed": 27,
+        "failed": 2,
+        "skipped": 0,
+        "warnings": 0,
+        "errors": 0,
+        "seconds": 27.77,
+        "failing_ids": [
+          "tests/test_archive_transfer.py::test_removal_requires_full_verification_and_retains_newest_offline_snapshot",
+          "tests/test_archive_transfer.py::test_preview_never_includes_new_or_replaced_files_and_cannot_be_replayed"
+        ]
+      },
+      "orders-risk": {
+        "passed": 25,
+        "failed": 0,
+        "skipped": 0,
+        "warnings": 0,
+        "errors": 0,
+        "seconds": 15.45,
+        "failing_ids": []
+      }
+    },
+    "3d588cbb": {
+      "tip-tests": {
+        "passed": 461,
+        "failed": 1,
+        "skipped": 0,
+        "warnings": 0,
+        "errors": 0,
+        "seconds": 473.24,
+        "failing_ids": [
+          "tests/test_finish_db_layering.py::test_largest_import_cycle_does_not_grow"
+        ]
+      }
+    },
+    "fc5a0bed": {
+      "updated-tests": {
+        "passed": 52,
+        "failed": 1,
+        "skipped": 0,
+        "warnings": 0,
+        "errors": 0,
+        "seconds": 100.26,
+        "failing_ids": [
+          "tests/test_finish_db_layering.py::test_largest_import_cycle_does_not_grow"
+        ]
+      }
+    },
+    "db524f5d": {
+      "latest-queries": {
+        "passed": 3,
+        "failed": 0,
+        "skipped": 0,
+        "warnings": 0,
+        "errors": 0,
+        "seconds": 9.74,
+        "failing_ids": []
+      },
+      "late-tests": {
+        "passed": 267,
+        "failed": 1,
+        "skipped": 0,
+        "warnings": 0,
+        "errors": 0,
+        "seconds": 163.74,
+        "failing_ids": [
+          "tests/test_finish_db_layering.py::test_largest_import_cycle_does_not_grow"
+        ]
+      }
+    },
+    "c93ddf81": {
+      "sweep-tests": {
+        "passed": 139,
+        "failed": 1,
+        "skipped": 0,
+        "warnings": 0,
+        "errors": 0,
+        "seconds": 155.71,
+        "failing_ids": [
+          "tests/test_finish_db_layering.py::test_largest_import_cycle_does_not_grow"
+        ]
+      }
+    }
+  },
+  "extra_fixture": {
+    "path": "tests/test_scheduler_history_queries.py",
+    "sha256": "3f795632e04188e292e2da599a706b2a82189f14cd4d30b76ef6e1195df06419",
+    "revision": "db524f5d"
+  }
+}

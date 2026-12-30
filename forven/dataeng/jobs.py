@@ -54,6 +54,7 @@ JOB_KINDS = (
     "sla_collect",  # one automatic collection tick (routine, rolled up)
     "reclaim",  # storage reclaim (backups, legacy files, trash purge)
     "compaction",  # fold tail sidecars into cold files
+    "portfolio_replay",  # credential-free local research
 )
 
 # Concurrency per lane. A lane is the venue a job talks to (so venue rate
@@ -69,6 +70,7 @@ LANE_WORKERS: dict[str, int] = {
     "polygon": 1,
     "deribit": 1,
     "local": 2,
+    "portfolio": 1,
 }
 
 _PROGRESS_WRITE_INTERVAL_SECONDS = 0.5
@@ -714,19 +716,24 @@ def recover_interrupted() -> int:
 
 
 def prune_jobs(*, keep_days: int = 90, keep_routine: int = 2000) -> int:
-    """Delete terminal jobs older than ``keep_days`` and routine rows beyond the
-    newest ``keep_routine``. Returns rows deleted."""
+    """Retain terminal receipts from completion, including recovery on restart.
+
+    Legacy rows may only have an update or creation time. Active work never
+    counts against the separate cap on completed routine jobs.
+    """
     from forven.db import get_db
 
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=max(1, int(keep_days)))).isoformat().replace("+00:00", "Z")
+    terminal_time = "COALESCE(julianday(finished_at), julianday(updated_at), julianday(created_at))"
+    terminal = "status IN ('succeeded', 'failed', 'cancelled', 'interrupted')"
     with get_db() as conn:
         deleted = conn.execute(
-            "DELETE FROM data_jobs WHERE status IN ('succeeded', 'failed', 'cancelled', 'interrupted') AND created_at < ?",
-            (cutoff,),
+            f"DELETE FROM data_jobs WHERE {terminal} AND {terminal_time} < julianday(?) - ?",
+            (_now_iso(), max(1, int(keep_days))),
         ).rowcount or 0
         deleted += conn.execute(
-            "DELETE FROM data_jobs WHERE routine = 1 AND status NOT IN ('queued', 'running') AND id NOT IN "
-            "(SELECT id FROM data_jobs WHERE routine = 1 ORDER BY created_at DESC LIMIT ?)",
+            "DELETE FROM data_jobs WHERE id IN ("
+            f"SELECT id FROM data_jobs WHERE routine = 1 AND {terminal} "
+            f"ORDER BY {terminal_time} DESC, id DESC LIMIT -1 OFFSET ?)",
             (max(0, int(keep_routine)),),
         ).rowcount or 0
     return int(deleted)

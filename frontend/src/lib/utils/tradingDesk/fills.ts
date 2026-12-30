@@ -1,5 +1,6 @@
 /** Exchange-style fill rows (an open fill, then a close fill) and execution quality. */
 import type { DeskFill } from '$lib/api/desk';
+import { measuredNet } from '$lib/utils/netMeasurement';
 import { describeClose, type CloseText } from './describe';
 import { num, parseTs } from './format';
 import { median } from './stats';
@@ -69,7 +70,7 @@ export function fillRows(fills: DeskFill[]): FillRow[] {
 				price,
 				value: price !== null ? price * size : null,
 				slippageBps: num(fill.exit_slippage_bps),
-				netPnl: num(fill.net_pnl_usd),
+				netPnl: measuredNet(fill),
 				why: describeClose({ status, close_reason: fill.close_reason, exit_price: price, stop_price: fill.stop_price }),
 				isBuy: short,
 			});

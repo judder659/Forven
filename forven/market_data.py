@@ -258,24 +258,52 @@ def fetch_hyperliquid_candles(
     return normalized
 
 
-def fetch_hyperliquid_funding_rate(coin: str) -> float | None:
-    """Fetch current funding rate for one coin from HyperLiquid context payload."""
-    normalized_coin = str(coin or "").strip().upper()
-    if not normalized_coin:
-        return None
+_FUNDING_CACHE_TTL_SECONDS = 60.0
+_FUNDING_CACHE_LOCK = threading.Lock()
+_FUNDING_CACHE: tuple[float, dict[str, float]] = (0.0, {})
+
+
+def fetch_all_hyperliquid_funding_rates(*, force_refresh: bool = False) -> dict[str, float]:
+    """Fetch current hourly funding rates for all HyperLiquid assets (60s TTL cache)."""
+    global _FUNDING_CACHE
+    now = time.monotonic()
+    if not force_refresh:
+        with _FUNDING_CACHE_LOCK:
+            cached_at, rates = _FUNDING_CACHE
+            if rates and (now - cached_at) <= _FUNDING_CACHE_TTL_SECONDS:
+                return dict(rates)
     try:
         resp = post_hyperliquid_info({"type": "metaAndAssetCtxs"})
         if not isinstance(resp, list) or len(resp) < 2:
-            return None
+            return {}
         meta, ctxs = resp[0], resp[1]
         universe = list((meta or {}).get("universe") or [])
+        parsed: dict[str, float] = {}
         for idx, asset in enumerate(universe):
-            if str((asset or {}).get("name") or "").upper() != normalized_coin:
+            name = str((asset or {}).get("name") or "").strip().upper()
+            if not name or idx >= len(ctxs):
                 continue
-            ctx = ctxs[idx] if idx < len(ctxs) else {}
-            return float((ctx or {}).get("funding", 0.0))
+            try:
+                parsed[name] = float((ctxs[idx] or {}).get("funding", 0.0))
+            except (TypeError, ValueError):
+                continue
+        if parsed:
+            with _FUNDING_CACHE_LOCK:
+                _FUNDING_CACHE = (time.monotonic(), parsed)
+        return dict(parsed)
     except Exception as exc:
-        log.debug("Funding rate fetch failed for %s: %s", normalized_coin, exc)
+        log.debug("Funding rates fetch failed: %s", exc)
+    return {}
+
+
+def fetch_hyperliquid_funding_rate(coin: str) -> float | None:
+    """Fetch current hourly funding rate for one coin from HyperLiquid context payload (60s cached)."""
+    normalized_coin = str(coin or "").strip().upper().split("/", 1)[0]
+    if not normalized_coin:
+        return None
+    rates = fetch_all_hyperliquid_funding_rates()
+    if normalized_coin in rates:
+        return rates[normalized_coin]
     return None
 
 

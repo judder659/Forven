@@ -30,6 +30,7 @@ from __future__ import annotations
 import logging
 import math
 import sqlite3
+import time
 
 from forven.bot_factory.performance import finite_metric
 from forven.position_caps import PositionCapsUnavailable
@@ -79,6 +80,8 @@ def open_live(
     ref_price: float,
     reasoning: str | None = None,
     size_pct: float = 100.0,
+    request_id: str | None = None,
+    requested_ms: int | None = None,
 ) -> tuple[dict | None, str]:
     """Open a REAL position for a bot through the full live gate stack.
 
@@ -104,6 +107,8 @@ def open_live(
         _execute_direct,
         _get_real_account_equity,
         _opposite_book_would_cross,
+        _resolve_hyperliquid_testnet,
+        _live_size_step,
         _report_execution_failure,
     )
 
@@ -253,10 +258,35 @@ def open_live(
     qty = math.floor(units) / 1e6
     if qty > min(requested_qty, max_qty):
         qty = (math.floor(units) - 1) / 1e6
+    # The stored quantity must already be a venue lot. Otherwise the adapter
+    # would have to change a registered position after authorizing its risk.
+    floor_price = ref_price
+    if not _resolve_hyperliquid_testnet():
+        from forven.exchange import hyperliquid as hl
+        from forven.portfolio.guards import BOT_TTL_MS
+        from forven.portfolio.sizing import floor_lots, positive
+
+        if (not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 160
+                or type(requested_ms) is not int
+                or not requested_ms <= time.time_ns() // 1_000_000 < requested_ms + BOT_TTL_MS):
+            return None, "blocked: missing or stale bot request. Wait for a fresh decision."
+        try:
+            url = hl.constants.MAINNET_API_URL
+            step = positive(_live_size_step(coin, url))
+            worst, upper = hl.entry_prices(coin, ref_price, buy=direction == "long", url=url)
+            valuation_cap = positive(sizing_equity) * positive(percent) * positive(requested_pct) / 10000
+            allowed_qty = min(positive(requested_qty), valuation_cap / positive(upper))
+            exact = floor_lots(allowed_qty, step)
+            qty = float(exact)
+            if qty and positive(qty) != exact:
+                raise ValueError("inexact_lot")
+            floor_price = min(worst, ref_price)
+        except Exception:
+            return None, "blocked: cannot verify exchange size step and order limits"
     add_notional = qty * ref_price
     # Hyperliquid rejects sub-minimum orders; block early with a fundable reason
     # rather than sending a doomed order that just marks a FAILED trade row.
-    if qty <= 0 or add_notional < _MIN_LIVE_ORDER_NOTIONAL_USD:
+    if qty <= 0 or qty * floor_price < _MIN_LIVE_ORDER_NOTIONAL_USD:
         if requested_qty < max_qty:
             return None, (
                 f"blocked: requested size is below the ${_MIN_LIVE_ORDER_NOTIONAL_USD:.0f} "
@@ -301,37 +331,31 @@ def open_live(
         return None, "blocked: the bot's live ceiling is missing or exceeded. Review GO LIVE settings."
 
     risk_pct = min(add_risk / equity, 1.0)
+    from forven.exchange.risk import bind_position
+    from forven.portfolio import binding
+
     try:
-        trade_id = execute_bot_trade(
-            bot_id=bot_id,
-            ticker=ticker,
-            direction=direction,
-            qty=qty,
-            price=ref_price,
-            signal_price=ref_price,
-            stop_loss_price=stop,
-            take_profit_price=target,
-            reasoning=reasoning,
-            execution_type="live",
-            pending_live_entry=True,
-            book=open_book,
-            risk_pct=risk_pct,
-            leverage=1.0,
-            asset=coin,
+        trade_id = bind_position(
+            lambda conn: execute_bot_trade(
+                bot_id=bot_id, ticker=ticker, direction=direction, qty=qty,
+                price=ref_price, signal_price=ref_price, stop_loss_price=stop,
+                take_profit_price=target, reasoning=reasoning, execution_type="live",
+                pending_live_entry=True, book=open_book, risk_pct=risk_pct,
+                leverage=1.0, asset=coin, _conn=conn,
+                bot_request_id=request_id, bot_requested_ms=requested_ms, requested_pct=requested_pct,
+            ),
+            lambda tid, conn: register(
+                tid, coin, direction, sid, risk_pct, ref_price,
+                execution_type="live", book=open_book, _conn=conn,
+            ),
         )
     except sqlite3.IntegrityError:
         return None, f"blocked: an OPEN {coin} {direction} already exists for this bot"
     except ValueError as exc:
         return None, f"blocked: {exc}"
-    try:
-        register(
-            trade_id, coin, direction, sid, risk_pct, ref_price,
-            execution_type="live", book=open_book,
-        )
-    except Exception:
-        # No submission has happened. It is safe to retire this empty intent.
-        reason = "risk registration failed. Check Diagnostics before retrying."
-        _report_execution_failure(sid, "open", trade_id, reason)
+    except binding.RegistrationFailure as exc:
+        reason = str(exc).lower()
+        _report_execution_failure(sid, "open", exc.trade_id, reason)
         return None, f"blocked: {reason}"
 
     try:
@@ -379,10 +403,8 @@ def close_live(bot_config: dict, *, position: dict, reason: str) -> dict:
         _close_trade_db,
         _execute_direct,
         _report_execution_failure,
-        _resolve_trade_vault_address,
-        _retire_trade_protection_orders,
+        _retire_confirmed_protection,
         _trade_pending_close_reconcile,
-        _trade_stop_oids,
     )
     from forven.trade_state import parse_trade_signal_data
 
@@ -460,16 +482,12 @@ def close_live(bot_config: dict, *, position: dict, reason: str) -> dict:
     signed = 1.0 if direction != "short" else -1.0
     pnl_pct = ((ref_price - entry_price) / entry_price) * signed if entry_price else 0.0
     pnl_usd = (ref_price - entry_price) * size * signed
-    _close_trade_db(trade_id, ref_price, pnl_pct, pnl_usd, close_reason=reason)
-    try:
-        vault = _resolve_trade_vault_address(trade_id)
-        stop_oids = _trade_stop_oids(trade)
-        if vault:
-            _retire_trade_protection_orders(coin, vault, stop_oids=stop_oids)
-        else:
-            _retire_trade_protection_orders(coin, stop_oids=stop_oids)
-    except Exception as exc:
-        logger.warning("Bot %s live close: protection-order retire failed: %s", bot_id, exc)
+    if not _close_trade_db(
+        trade_id, ref_price, pnl_pct, pnl_usd, close_reason=reason,
+        expected_close_client_id=result.get("maker_close_client_id"),
+    ):
+        return {"state": "pending", "message": "close ownership changed — reconcile before cleanup"}
+    _retire_confirmed_protection(trade, result)
     try:
         release(trade_id)
     except Exception:

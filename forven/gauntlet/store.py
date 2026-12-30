@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
@@ -166,6 +167,7 @@ def create_or_get_workflow(
     settings_snapshot: dict[str, Any] | None = None,
     expected_candidate: dict[str, Any] | None = None,
     session_id: str | None = None,
+    on_accept: Callable[[sqlite3.Connection, dict], None] | None = None,
 ) -> dict[str, Any]:
     from forven.db import get_db
     from forven.engine_provenance import stamp_engine_version
@@ -179,6 +181,14 @@ def create_or_get_workflow(
         init_gauntlet_schema(conn)
         # Serialize competing auto-backfill, tick and manual creation requests.
         conn.execute("BEGIN IMMEDIATE")
+
+        def accepted(workflow: dict[str, Any]) -> dict[str, Any]:
+            # Never let the scheduler see a workflow without its caller's
+            # durable receipt. A failed fence must roll back both writes.
+            if on_accept is not None:
+                on_accept(conn, dict(workflow))
+            return workflow
+
         if expected_candidate is not None:
             # The agent verified the requested market and parameters outside
             # the writer lock. Do not race a stage, approval or parameter edit.
@@ -201,7 +211,7 @@ def create_or_get_workflow(
                 (clean_strategy_id,),
             ).fetchone()
             if latest:
-                return dict(latest)
+                return accepted(dict(latest))
         existing = conn.execute(
             """
             SELECT *
@@ -213,15 +223,15 @@ def create_or_get_workflow(
             (clean_strategy_id, WORKFLOW_DEFINITION_VERSION),
         ).fetchone()
         if existing:
-            return dict(existing)
+            return accepted(dict(existing))
 
         strategy = conn.execute("SELECT id FROM strategies WHERE id = ?", (clean_strategy_id,)).fetchone()
         if not strategy:
             raise ValueError(f"strategy {clean_strategy_id!r} not found")
 
-        return _insert_workflow(
+        return accepted(_insert_workflow(
             conn, strategy_id=clean_strategy_id, created_by=created_by, settings_snapshot=settings_snapshot,
-        )
+        ))
 
 
 def _insert_workflow(

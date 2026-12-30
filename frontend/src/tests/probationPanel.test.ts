@@ -5,6 +5,12 @@ import { graduateProbation, startProbation } from '$lib/api/probation';
 import ProbationPanel from '$lib/components/probation/ProbationPanel.svelte';
 
 const request = vi.hoisted(() => vi.fn());
+// Keep observation reads separate from the exact request count for reviewed actions.
+vi.mock('$lib/api/portfolio', async (original) => ({
+	...(await original<typeof import('$lib/api/portfolio')>()),
+	getPortfolio: async () => null,
+	getDecisions: async () => ({ items: [], total: 0, counts: {} })
+}));
 vi.mock('$lib/api/core', async (original) => ({ ...(await original<typeof import('$lib/api/core')>()), fetchApi: request }));
 
 const clear = { key: 'live_result', label: 'Live result', ok: true, detail: 'Measured' };
@@ -22,6 +28,15 @@ const paper = {
 	...base, stage: 'paper', in_probation: false,
 	entry: { ...report, strategy_id: 'S1', checks: [clear, robust], need_trades: 4, confirmation: { matched: 4 }, notes: [] },
 };
+const offer = {
+	strategy_id: 'S1', asset: 'BTC', side: 'long', fit: 'trial_fits', recommended_tier_pct: 75,
+	account_scope: 'wallet-A', strategy_version: 'strategy-A', policy_version: 'policy-A', terms: 'offer-A',
+	normal_notional_usd: 20, sizing_basis_usd: 200, equity_usd: 1000, normal_stress_risk_usd: 3,
+};
+const poolPaper = {
+	...paper, shared_pool_active: true,
+	entry: { ...paper.entry, version: 'paper-A', trial_offer: offer },
+};
 const active = {
 	...base, stage: 'live_graduated', in_probation: true, max_size_pct: 45, ladder_size_pct: 45,
 	record: { strategy_id: 'S1', state: 'active', size_pct: 20, size_locked: true, history: [], bypassed: [] },
@@ -36,6 +51,97 @@ const renderPanel = (response: unknown) => {
 describe('Probation safety and status', () => {
 	beforeEach(() => request.mockReset());
 	afterEach(() => cleanup());
+
+	it('sends both displayed revisions for a pool start and drops the phrase on a refusal', async () => {
+		const screen = renderPanel(poolPaper);
+		request.mockResolvedValueOnce(offer);
+		const button = await screen.findByTestId('probation-start') as HTMLButtonElement;
+		await waitFor(() => expect(button.disabled).toBe(false));
+		await fireEvent.click(button);
+		expect(screen.getByRole('dialog').textContent).toContain('75% of normal size');
+		expect(screen.getByRole('dialog').textContent).toContain('wallet-A');
+		await fireEvent.input(screen.getByTestId('typed-confirm-phrase'), { target: { value: 'PROBATION' } });
+		const revised = { ...offer, terms: 'offer-B', recommended_tier_pct: 25 };
+		request.mockRejectedValueOnce(new ApiError(409, 'Refresh the offer'))
+			.mockResolvedValueOnce({ ...poolPaper, entry: { ...poolPaper.entry, version: 'paper-B', trial_offer: revised } })
+			.mockResolvedValueOnce(revised);
+		await fireEvent.click(screen.getByTestId('typed-confirm-submit'));
+		await screen.findByText(/25% of normal size/);
+		expect(screen.queryByRole('dialog')).toBeNull();
+		expect(request).toHaveBeenCalledTimes(5);
+		expect(request.mock.calls[2][0]).toBe('/probation/strategies/S1/start');
+		expect(JSON.parse(request.mock.calls[2][1].body)).toEqual({
+			confirm: 'PROBATION', terms: 'offer-A', evidence_version: 'paper-A',
+		});
+		await fireEvent.click(screen.getByTestId('probation-start'));
+		expect((screen.getByTestId('typed-confirm-phrase') as HTMLInputElement).value).toBe('');
+	});
+
+	it.each([
+		{ ...offer, strategy_id: 'S2' }, { ...offer, terms: '' }, { ...offer, terms: 'changed' },
+		{ ...offer, recommended_tier_pct: null }, { ...offer, recommended_tier_pct: 100 },
+		{ ...offer, fit: 'normal_only', recommended_tier_pct: 100 },
+	])('holds a different, incomplete or unauthorized offer %#', async fit => {
+		const screen = renderPanel(poolPaper);
+		request.mockResolvedValueOnce(fit);
+		await waitFor(() => expect(request).toHaveBeenCalledTimes(2));
+		expect((await screen.findByTestId('probation-start') as HTMLButtonElement).disabled).toBe(true);
+		expect(screen.queryByRole('dialog')).toBeNull();
+	});
+
+	it('requires a fresh full check after the explicit lot lookup clears a cold cache', async () => {
+		const cold = { key: 'pool_fit', ok: null, code: 'market_lot_unavailable' };
+		const screen = renderPanel({ ...poolPaper,
+			entry: { ...poolPaper.entry, eligible: false, version: null, trial_offer: null, failing: [cold] } });
+		request.mockResolvedValueOnce(offer).mockResolvedValueOnce(poolPaper);
+		await waitFor(() => expect((screen.getByTestId('probation-start') as HTMLButtonElement).disabled).toBe(false));
+		expect(request.mock.calls.map(([path]) => path)).toEqual([
+			'/probation/strategies/S1', '/probation/strategies/S1/trial-fit', '/probation/strategies/S1',
+		]);
+	});
+
+	it('binds a normal-size exception separately and clears the phrase after a changed offer', async () => {
+		const normal = { ...offer, fit: 'normal_only', recommended_tier_pct: 100 };
+		const review = (fit: typeof normal) => ({
+			...poolPaper, entry: { ...poolPaper.entry, eligible: false, version: null, trial_offer: fit },
+		});
+		const screen = renderPanel(review(normal));
+		request.mockResolvedValueOnce(normal);
+		const phrase = await screen.findByLabelText(/Type NORMAL SIZE/);
+		await fireEvent.input(phrase, { target: { value: 'NORMAL SIZE' } });
+		const changed = { ...normal, terms: 'offer-B', account_scope: 'wallet-B' };
+		request.mockRejectedValueOnce(new ApiError(409, 'Refresh the offer'))
+			.mockResolvedValueOnce(review(changed)).mockResolvedValueOnce(changed);
+		await fireEvent.click(screen.getByRole('button', { name: /Authorize one normal-size cycle/ }));
+		await screen.findByText(/Account wallet-B/);
+		expect(request.mock.calls[2][0]).toBe('/probation/strategies/S1/normal-size-exception');
+		expect(JSON.parse(request.mock.calls[2][1].body)).toEqual({
+			confirm: 'NORMAL SIZE', terms: 'offer-A', account_scope: 'wallet-A', strategy_version: 'strategy-A',
+			max_loss_usd: 3, ttl_hours: 72,
+		});
+		expect((screen.getByLabelText(/Type NORMAL SIZE/) as HTMLInputElement).value).toBe('');
+		expect((screen.getByTestId('probation-start') as HTMLButtonElement).disabled).toBe(true);
+	});
+
+	it('never silently fetches and accepts a new offer after a batch confirmation', async () => {
+		request.mockResolvedValueOnce(poolPaper);
+		await expect(startProbation('S1', { confirm: 'PROBATION' })).rejects.toThrow('trial offer');
+		expect(request).toHaveBeenCalledExactlyOnceWith('/probation/strategies/S1');
+	});
+
+	it('reviews pool costs without showing the retired size ladder', async () => {
+		const pool = { ...active, shared_pool_active: true, in_probation: false,
+			live: { ...active.live, cost_reviews_pending: 1, evidence_version: 'pool-review' } };
+		const screen = renderPanel(pool);
+		const panel = await screen.findByTestId('shared-pool-live-panel');
+		expect(panel.textContent).not.toMatch(/probation|automatic size increases|20%|graduation/i);
+		expect(screen.queryByRole('button', { name: 'Change size' })).toBeNull();
+		request.mockResolvedValueOnce({ ...pool, cost_review: { verified: 0, held: ['missing_fills'] } });
+		await fireEvent.click(screen.getByRole('button', { name: 'Check netted costs (1)' }));
+		await screen.findByText(/missing_fills/);
+		expect(request.mock.calls[1][0]).toBe('/probation/strategies/S1/reconcile-costs');
+		expect(JSON.parse(request.mock.calls[1][1].body)).toEqual({ evidence_version: 'pool-review' });
+	});
 
 	it('requests only an explicit history check for the displayed evidence', async () => {
 		const live = { ...active.live, cost_reviews_pending: 2, unresolved_trades: 2, closed_trades: 17,

@@ -2,6 +2,7 @@
 
 Run from a checkout with full history and test dependencies. The script uses
 separate processes for each version and never starts an application service.
+Use --working-tree to test trusted local source without making a commit.
 """
 from __future__ import annotations
 
@@ -127,6 +128,45 @@ def original_digest(path: Path) -> bytes:
     return digest.digest()
 
 
+def verify_portfolio(stage: str) -> None:
+    """A restored candidate retains receipts and holds. The old snapshot has neither."""
+    from forven import db
+
+    if stage in {"original", "rollback"}:
+        with db.get_db() as conn:
+            require(not conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE name IN ('portfolio_strict_intents','portfolio_inputs')"
+            ).fetchone(), "candidate exposure or receipt leaked into the old snapshot")
+        return
+    from forven.portfolio import confirmation, examples, ledger
+    from forven.portfolio.models import encode
+
+    batch = examples.batch()
+    if stage == "upgrade":
+        ledger.persist(batch, db.get_db_immediate)
+        # Deliberately orphaned, synthetic preflight. A missing trade must
+        # never allow a restoration to silently free an unresolved claim.
+        with db.get_db_immediate() as conn:
+            conn.execute("""INSERT INTO portfolio_strict_preflights
+                (trade_id,attempt,terms,leverage,is_cross,claimed_ms,units,worst_price,upper_price,stop,reserved_usd)
+                VALUES('unresolved','fake','terms',1,1,1000,'100','10','11','9','100')""")
+            conn.execute("""INSERT INTO portfolio_strict_intents(event_key,trade_id)
+                            VALUES('recovery-event','unresolved')""")
+    with db.get_db() as conn:
+        require(ledger.load(conn, batch.batch_id) == batch, "portfolio input changed")
+        expected = sorted(encode(d) for d in ledger.evaluations(batch)["decisions"])
+        received = sorted(r[0] for r in conn.execute(
+            "SELECT payload FROM portfolio_decisions WHERE batch_id=?", (batch.batch_id,)
+        ))
+        require(received == expected, "portfolio receipt changed")
+        require(confirmation.detached(conn), "unresolved claim lost on restore")
+        require(conn.execute(
+            "SELECT reserved_usd FROM portfolio_strict_preflights WHERE trade_id='unresolved'"
+        ).fetchone()[0] == "100", "reserved loss changed")
+        require(not conn.execute("SELECT 1 FROM portfolio_owners").fetchone(), "unexpected execution owner")
+    print(f"{stage} verified {len(expected)} portfolio receipts and the unresolved hold", flush=True)
+
+
 def verify_phase(stage: str, source: Path, home: Path, base: str) -> None:
     from release_soak import seed
 
@@ -180,6 +220,8 @@ def verify_phase(stage: str, source: Path, home: Path, base: str) -> None:
                 (home / name).write_text(value, encoding="utf-8")
         check_sidecars(home, UPDATED_SETTINGS, write=True)
     upgraded = stage in {"upgrade", "restore", "forward"}
+    if not upgraded or (source / "forven/portfolio/schema.py").is_file():
+        verify_portfolio(stage)
     count = 5002 if upgraded else 5001
     check_sidecars(home, UPDATED_SETTINGS if upgraded else SETTINGS)
     require(db.kv_get("drill_settings") == (UPDATED_SETTINGS if upgraded else SETTINGS), "settings changed")
@@ -243,16 +285,48 @@ def verify_phase(stage: str, source: Path, home: Path, base: str) -> None:
           flush=True)
 
 
+def copy_working_source(destination: Path) -> None:
+    """Copy package sources and templates only, excluding private strategy files."""
+    listed = subprocess.check_output(
+        ["git", "--no-optional-locks", "ls-files", "-z", "--cached", "--others",
+         "--exclude-standard", "--", "forven", "templates"], cwd=ROOT,
+    )
+    for entry in listed.split(b"\0"):
+        if not entry:
+            continue
+        relative = Path(os.fsdecode(entry))
+        if relative.is_relative_to(CUSTOM.parent) and relative != CUSTOM.parent / "__init__.py":
+            continue
+        if relative.suffix not in {".py", ".md", ".pine"} and relative.as_posix() not in {
+            "forven/_release_version.txt", "forven/param_allow_list.json"
+        }:
+            continue
+        source = ROOT / relative
+        if not source.exists():
+            continue  # A tracked file may have been removed locally.
+        require(source.resolve() == source and source.is_file(), "invalid working source path")
+        target = destination / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+    require((destination / "forven/portfolio/schema.py").is_file(), "missing portfolio schema")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", choices=BASES, default="v0.6.0")
-    base = parser.parse_args().base
+    parser.add_argument("--working-tree", action="store_true", help="Use local source instead of the HEAD archive")
+    args = parser.parse_args()
+    base = args.base
     with tempfile.TemporaryDirectory(prefix="forven-recovery-") as folder:
         temp = Path(folder).resolve()
         previous, candidate = temp / "base", temp / "candidate"
         current = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-        print(f"Testing {base} ({BASES[base]}) -> {current}", flush=True)
+        label = f"local files based on {current}" if args.working_tree else current
+        print(f"Testing {base} ({BASES[base]}) -> {label}", flush=True)
         for revision, path in ((BASES[base], previous), (current, candidate)):
+            if args.working_tree and path == candidate:
+                copy_working_source(path)
+                continue
             archive = temp / "source.zip"
             subprocess.run(["git", "archive", "--format=zip", "-o", str(archive), revision,
                             "forven", "templates"], check=True, cwd=ROOT)

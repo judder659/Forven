@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import secrets
 from typing import Any
 
@@ -111,9 +112,214 @@ def test_nonrepairable_and_unknown_holds_never_offer_a_retry(held: str) -> None:
     assert refused.value.status_code == 409
 
 
+def test_cutoff_hold_needs_a_saved_repair_and_a_fresh_paper_only_retry(
+    forven_db: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven import research_holdout
+    from forven.robustness import engine
+    from tests.test_paper_revalidation import _reply
+
+    def forbidden(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("Repairing a cutoff cannot spend a protected test or run a replay inline")
+
+    monkeypatch.setattr(engine, "run_holdout_submit", forbidden)
+    monkeypatch.setattr(research_holdout, "unsealed", forbidden)
+    monkeypatch.setattr(queue, "_run_isolated", forbidden)
+    registry.discover(include_custom=False)
+    with db.get_db() as conn:
+        claim, inputs = _claim(conn)
+
+    def save(block: dict | None) -> None:
+        db.kv_set("forven:settings", {"research_settings": {"research_holdout": block}} if block is not None else {})
+
+    def current(expected_cutoff: str | None = None) -> str | None:
+        with db.get_db() as conn:
+            [item] = queue.overview(conn)["items"]
+            assert item == queue.state_by_strategy(conn, "S01")["S01"]
+            assert (item["status"], item["reason_code"]) == ("held", "holdout_configuration")
+            if expected_cutoff:
+                assert f"{expected_cutoff} UTC" in item["action"]
+            return item["retry_token"]
+
+    manual = {"enabled": True, "roll": "manual", "cutoff": "2026-01-01"}
+    broken = {**manual, "cutoff": "invalid"}
+    save(broken)
+    with db.get_db() as conn:
+        assert queue.finish(
+            conn, claim, inputs, _reply(inputs), divergence_key, policy.valid_paper_replay_tests,
+        ) == "holdout_configuration"
+    assert current() is None
+    save(manual)
+    reviewed = current("2026-01-01")
+    assert reviewed
+    for unavailable in (None, {}, {**manual, "enabled": False}, broken):
+        save(unavailable)
+        assert current() is None
+        with pytest.raises(HTTPException) as refused:
+            retry_paper_revalidation("S01", reviewed)
+        assert refused.value.status_code == 409
+
+    save({**manual, "cutoff": "2026-02-01"})
+    fresh = current("2026-02-01")
+    assert fresh and fresh != reviewed
+    with pytest.raises(HTTPException) as stale:
+        retry_paper_revalidation("S01", reviewed)
+    assert stale.value.status_code == 409
+    assert retry_paper_revalidation("S01", fresh)["status"] == "queued"
+    with pytest.raises(HTTPException) as duplicate:
+        retry_paper_revalidation("S01", fresh)
+    assert duplicate.value.status_code == 409
+    with db.get_db() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM strategy_events").fetchone()[0] == 1
+        assert not conn.execute("SELECT 1 FROM backtest_results WHERE result_type='holdout'").fetchone()
+        assert queue.state_by_strategy(conn)["S01"]["attempts"] == claim["attempts"]
+
+
+def test_quarterly_roll_requires_new_confirmation_of_a_repaired_cutoff(
+    held: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven import research_holdout
+    from tests.test_paper_revalidation import _reply
+
+    with db.get_db() as conn:
+        conn.execute("UPDATE paper_engine_revalidation SET reason_code='holdout_configuration'")
+    db.kv_set("forven:settings", {"research_settings": {"research_holdout": {
+        "enabled": True, "roll": "quarterly", "lag_quarters": 1,
+    }}})
+    cutoff = research_holdout.current_cutoff
+    today = "2026-06-30"
+    monkeypatch.setattr(research_holdout, "current_cutoff", lambda block, now: cutoff(block, today))
+    with db.get_db() as conn:
+        previous = queue.state_by_strategy(conn)["S01"]
+    assert previous["retry_token"] and "2026-01-01 UTC" in previous["action"]
+    today = "2026-07-01"
+    with pytest.raises(HTTPException) as stale:
+        retry_paper_revalidation("S01", previous["retry_token"])
+    assert stale.value.status_code == 409
+    with db.get_db() as conn:
+        current = queue.state_by_strategy(conn)["S01"]
+    assert current["status"] == "held" and "2026-04-01 UTC" in current["action"]
+    assert current["retry_token"] and current["retry_token"] != previous["retry_token"]
+    assert retry_paper_revalidation("S01", current["retry_token"])["status"] == "queued"
+    with db.get_db() as conn:
+        claim = queue.claim_next(conn)
+        assert claim
+        inputs, blocked = queue._inputs(conn, claim, divergence_key)
+        assert not blocked
+        projected = inputs["policy"]["forven:settings"]["research_settings"]["research_holdout"]
+        assert (projected["roll"], projected["cutoff"]) == ("manual", "2026-04-01")
+        today = "2026-10-01"
+        assert queue.finish(
+            conn, claim, inputs, _reply(inputs), divergence_key, policy.valid_paper_replay_tests,
+        ) == "holdout_configuration"
+        assert conn.execute("SELECT COUNT(*) FROM strategy_events").fetchone()[0] == 1
+    assert db.kv_get("forven:settings")["research_settings"]["research_holdout"]["roll"] == "quarterly"
+
+
+@pytest.mark.parametrize("discover_first", [True, False])
+def test_legacy_queue_keeps_other_holds_and_attempts_through_review_upgrade(
+    held: str, discover_first: bool,
+) -> None:
+    with db.get_db() as conn:
+        _seed(conn, "S02")
+        conn.commit()
+        assert queue.discover(conn) == 1
+        conn.execute("ALTER TABLE paper_engine_revalidation DROP COLUMN reviewed_holdout")
+        conn.execute("""UPDATE paper_engine_revalidation SET status='held', reason_code='holdout_review',
+                        attempts=4 WHERE strategy_id='S02'""")
+        conn.commit()
+        if discover_first:
+            assert queue.discover(conn) == 0
+        states = queue.state_by_strategy(conn)
+        assert states["S01"]["retry_token"] and not states["S02"]["retry_token"]
+        columns = {r[1] for r in conn.execute("PRAGMA table_info(paper_engine_revalidation)")}
+        assert ("reviewed_holdout" in columns) is discover_first
+    assert retry_paper_revalidation("S01", states["S01"]["retry_token"])["status"] == "queued"
+    with db.get_db() as conn:
+        assert queue.discover(conn) == 0
+        assert queue.state_by_strategy(conn)["S02"] == states["S02"]
+        claim = queue.claim_next(conn)
+        assert claim and claim["attempts"] == 2 and claim["reviewed_holdout"] is None
+
+
+@pytest.mark.parametrize("moment", ["queued", "preparing", "publishing", "retry"])
+@pytest.mark.parametrize("change", ["disabled", "absent", "cutoff", "budget"])
+def test_paper_worker_preserves_cutoff_consent_until_publication(
+    held: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, moment: str, change: str,
+) -> None:
+    from tests.test_paper_revalidation import _reply
+
+    policy_key = "forven:settings"
+    original = {"enabled": True, "roll": "manual", "cutoff": "2026-01-01", "max_family_shots": 5}
+    changed = {
+        "disabled": {**original, "enabled": False},
+        "absent": {},
+        "cutoff": {**original, "cutoff": "2026-02-01"},
+        "budget": {**original, "max_family_shots": 6},
+    }[change]
+
+    def save(block: dict) -> None:
+        db.kv_set(policy_key, {"research_settings": {"research_holdout": block}} if block else {})
+
+    save(original)
+    with db.get_db() as conn:
+        conn.execute("UPDATE paper_engine_revalidation SET reason_code='holdout_configuration'")
+        token = queue.state_by_strategy(conn)["S01"]["retry_token"]
+    assert retry_paper_revalidation("S01", token)["status"] == "queued"
+    # A new process can rediscover the queue and recover an interrupted claim.
+    with db.get_db() as conn:
+        assert queue.discover(conn) == 0
+        if moment == "retry":
+            claim = queue.claim_next(conn)
+            assert claim
+            queue.finish(conn, claim, {}, {"reason_code": "runtime"}, divergence_key, policy.valid_paper_replay_tests)
+            conn.execute("UPDATE paper_engine_revalidation SET next_attempt_at='2000-01-01'")
+    if moment in {"queued", "retry"}:
+        save(changed)
+
+    def prepare() -> None:
+        if moment == "preparing":
+            save(changed)
+
+    attempts = []
+
+    def reply(inputs: dict, source: str, data_dir: Path) -> dict:
+        attempts.append(inputs["strategy_id"])
+        if moment == "publishing":
+            save(changed)
+        return _reply(inputs)
+
+    monkeypatch.setattr(queue, "_run_isolated", reply)
+    assert queue._process_one(db.get_db, tmp_path, divergence_key, policy.valid_paper_replay_tests, prepare, "next")
+    assert attempts == (["S01"] if moment == "publishing" else [])
+    with db.get_db() as conn:
+        item = queue.state_by_strategy(conn)["S01"]
+        assert (item["status"], item["reason_code"]) == ("held", "holdout_configuration")
+        assert (item["retry_token"] is not None) == (change in {"cutoff", "budget"})
+        assert conn.execute("SELECT COUNT(*) FROM strategy_events").fetchone()[0] == 1
+        assert not conn.execute("SELECT 1 FROM backtest_results WHERE result_type='holdout'").fetchone()
+    if item["retry_token"]:
+        assert item["retry_token"] != token
+        assert retry_paper_revalidation("S01", item["retry_token"])["status"] == "queued"
+        with db.get_db() as conn:
+            next_claim = queue.claim_next(conn)
+            assert next_claim
+            inputs, code = queue._inputs(conn, next_claim, divergence_key)
+            assert not code
+            assert queue.finish(
+                conn, next_claim, inputs, _reply(inputs), divergence_key, policy.valid_paper_replay_tests,
+            ) == "passed"
+            assert conn.execute("SELECT COUNT(*) FROM strategy_events").fetchone()[0] == 2
+            event = conn.execute("SELECT details_json FROM strategy_events ORDER BY id DESC LIMIT 1").fetchone()
+            receipt = json.loads(event[0])
+            assert receipt["reviewed_holdout"] == next_claim["reviewed_holdout"]
+            assert receipt["reviewed_cutoff"] == changed["cutoff"]
+            assert receipt["execution_validation"]["scope"] == "paper_only"
+
+
 @pytest.mark.parametrize("change", [
     "approved", "approval", "probation", "reservation", "position", "workflow", "stay", "admission",
-    "settings", "params", "owner", "live", "attempt", "cleared",
+    "settings", "cutoff", "params", "owner", "live", "attempt", "cleared",
 ])
 def test_retry_rechecks_ownership_under_the_writer(
     held: str, monkeypatch: pytest.MonkeyPatch, change: str,
@@ -142,6 +348,8 @@ def test_retry_rechecks_ownership_under_the_writer(
                     "admission": "INSERT INTO strategy_events(strategy_id,from_state,to_state) VALUES ('S01','gauntlet','paper')",
                     "settings": """INSERT OR REPLACE INTO kv(key,value)
                                    VALUES ('forven:pipeline_thresholds','{"gauntlet":{"min_trades":88}}')""",
+                    "cutoff": """INSERT OR REPLACE INTO kv(key,value) VALUES ('forven:settings',
+                                 '{"research_settings":{"research_holdout":{"roll":"manual","cutoff":""}}}')""",
                     "params": """UPDATE strategies SET params='{"length":88}'""",
                     "owner": "UPDATE strategies SET owner='system'",
                     "live": "UPDATE strategies SET stage='live_graduated',status='live_graduated'",
@@ -236,3 +444,70 @@ def test_rejected_source_needs_review_while_a_crashed_worker_can_retry() -> None
     assert "implementation" not in queue._REPAIRABLE
     retryable = _classify_exception(RuntimeError(issue + " during interpreter shutdown"))
     assert paper_replay._test_hold("confirmation", retryable) == "runtime"
+
+
+def test_demotion_needs_matching_pre_live_gauntlet_before_paper_recheck(held: str) -> None:
+    with db.get_db() as conn:
+        old = conn.execute("SELECT id,details_json FROM strategy_events WHERE strategy_id='S01'").fetchone()
+        conn.execute("INSERT INTO strategy_events(strategy_id,from_state,to_state,actor) VALUES ('S01','paper','live_graduated','api')")
+        returned = conn.execute(
+            """INSERT INTO strategy_events(strategy_id,from_state,to_state,actor,details_json)
+               VALUES ('S01','live_graduated','paper','probation',?)""", (old["details_json"],)
+        ).lastrowid
+        conn.commit()
+        assert queue.discover(conn) == 1
+        assert queue.state_by_strategy(conn)["S01"]["retry_token"] is None
+        conn.execute("INSERT INTO strategy_probation(strategy_id,state,size_pct) VALUES ('S01','demoted',25)")
+        token = queue.state_by_strategy(conn)["S01"]["retry_token"]
+        assert token and token != held
+        conn.execute("UPDATE strategy_events SET details_json='{}' WHERE id=?", (old["id"],))
+        assert not queue.state_by_strategy(conn)["S01"]["retry_token"]
+        conn.execute("UPDATE strategy_events SET details_json=? WHERE id=?", (old["details_json"], old["id"]))
+    assert retry_paper_revalidation("S01", token)["status"] == "queued"
+    with db.get_db() as conn:
+        claim = queue.claim_next(conn)
+        assert claim and claim["admission_id"] == returned
+        assert queue._inputs(conn, claim, divergence_key)[1] is None
+        conn.execute("UPDATE strategy_events SET details_json='{}' WHERE id=?", (old["id"],))
+        assert queue._inputs(conn, claim, divergence_key)[1] == "prior_live"
+        assert conn.execute("SELECT stage FROM strategies WHERE id='S01'").fetchone()[0] == "paper"
+        assert conn.execute("SELECT state FROM strategy_probation WHERE strategy_id='S01'").fetchone()[0] == "demoted"
+
+
+@pytest.mark.parametrize("change", [
+    None, "base_schema", "status='running'", "status='paused_manual'", "dismissed_at=NULL", "completed_at=NULL",
+    "claim_token='active'", "retry_at='future'", "claim_expires_at='unknown'", "type='research'",
+    "dismissed_by='agent'", "dismissed_at='2100-01-01'", "completed_at='bad'",
+])
+def test_dismissed_backtests_from_before_admission_do_not_own_a_recheck(held: str, change: str | None) -> None:
+    with db.get_db() as conn:
+        fields = {entry[1] for entry in conn.execute("PRAGMA table_info(agent_tasks)")}
+        if change != "base_schema":
+            for field in ("claim_token", "claim_expires_at"):
+                if field not in fields:
+                    conn.execute(f"ALTER TABLE agent_tasks ADD COLUMN {field} TEXT")
+        conn.execute("""INSERT INTO agent_tasks(strategy_id,type,status,created_at,completed_at,dismissed_at,dismissed_by)
+                     VALUES ('S01','backtest','blocked','2000-01-01','2000-01-02','2000-01-03','operator')""")
+        if change and change != "base_schema":
+            conn.execute(f"UPDATE agent_tasks SET {change} WHERE strategy_id='S01'")
+    if change:
+        with pytest.raises(HTTPException) as error:
+            retry_paper_revalidation("S01", held)
+        assert error.value.status_code == 409
+    else:
+        assert retry_paper_revalidation("S01", held)["status"] == "queued"
+
+
+def test_dismissed_work_uses_the_latest_verified_paper_event_on_restore(held: str) -> None:
+    with db.get_db() as conn:
+        for field in ("claim_token", "claim_expires_at"):
+            if field not in {x[1] for x in conn.execute("PRAGMA table_info(agent_tasks)")}:
+                conn.execute(f"ALTER TABLE agent_tasks ADD COLUMN {field} TEXT")
+        conn.execute("UPDATE strategies SET stage_changed_at='2020-01-01T00:00:00Z' WHERE id='S01'")
+        conn.execute("UPDATE paper_engine_revalidation SET stage_changed_at='2020-01-01T00:00:00Z' WHERE strategy_id='S01'")
+        conn.execute("UPDATE strategy_events SET created_at='2020-01-04T00:00:00Z' WHERE strategy_id='S01'")
+        conn.execute("""INSERT INTO agent_tasks(strategy_id,type,status,created_at,completed_at,dismissed_at,dismissed_by)
+                     VALUES ('S01','backtest','blocked','2020-01-01','2020-01-02','2020-01-03','operator')""")
+        token = queue.state_by_strategy(conn)["S01"]["retry_token"]
+        assert token and token != held
+    assert retry_paper_revalidation("S01", token)["status"] == "queued"

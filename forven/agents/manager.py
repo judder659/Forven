@@ -11,7 +11,8 @@ from forven.config import LEGACY_WORKSPACE_DIR, WORKSPACE_DIR
 from forven.ai import normalize_provider_and_model
 from forven.db import agent_is_retired, ensure_db_initialized, get_agents, get_db, get_db_immediate, normalize_agent_visibility
 from forven.roster import (
-    DEPRECATED_AGENT_IDS, LEGACY_AGENT_ALIASES, LIVE_AGENTS, RETIRED_OWNER_SUCCESSORS, retired_builtin_identity,
+    DEPRECATED_AGENT_IDS, LEGACY_AGENT_ALIASES, LIVE_AGENTS, RETIRED_OWNER_SUCCESSORS, SCOPED_AGENTS,
+    is_experiment_review, retired_builtin_identity,
 )
 from forven.workspace import read_workspace, write_workspace
 
@@ -96,7 +97,7 @@ def ensure_agent_identity_files(
     that were written. Safe to call on every startup and from create_agent.
     """
     agent_id = str(agent_id or "").strip()
-    if not agent_id:
+    if not agent_id or is_experiment_review(agent_id):
         return []
 
     agent_dir = WORKSPACE_DIR / "agents" / agent_id
@@ -126,6 +127,26 @@ class RetiredAgent(ValueError):
     """An old agent identity cannot be made active by changing its metadata."""
 
 
+def _expire_task_approvals(
+    conn: sqlite3.Connection, agent_id: str, now: str, *, execution_only: bool = False,
+) -> int:
+    """Close only undecided task requests while their original rows are still available."""
+    return conn.execute(
+        """UPDATE approvals SET status='expired', error=?, decided_at=?, updated_at=?
+           WHERE status IN ('pending','pending_approval','in_progress')
+             AND (target_type='task' OR approval_type='task_approval')
+             AND EXISTS (
+               SELECT 1 FROM agent_tasks t WHERE t.agent_id=?
+                 AND (?=0 OR LOWER(TRIM(t.type))='execution')
+                 AND (approvals.target_id=t.id OR approvals.target_id=t.display_id
+                   OR CASE WHEN json_valid(approvals.payload) THEN
+                     json_extract(approvals.payload,'$.task_id')=t.id
+                     OR json_extract(approvals.payload,'$.task_display_id')=t.display_id END)
+             )""",
+        ("The original task or owner was retired.", now, now, agent_id, int(execution_only)),
+    ).rowcount
+
+
 def _retire_builtin_agents(conn: sqlite3.Connection, now: str) -> list[str]:
     """Keep old tasks, credentials and documents. Cancel only unfinished work."""
     retired: list[str] = []
@@ -149,7 +170,8 @@ def _retire_builtin_agents(conn: sqlite3.Connection, now: str) -> list[str]:
                  AND (? OR LOWER(TRIM(type))='execution')""",
             (agent_id, int(builtin)),
         ).fetchall()
-        if not (disabled or moved or tasks):
+        expired = _expire_task_approvals(conn, agent_id, now, execution_only=not builtin)
+        if not (disabled or moved or tasks or expired):
             continue
         reason = (
             "Agent retired. Reconcile any pending orders in Live Trades before reassigning research."
@@ -157,7 +179,7 @@ def _retire_builtin_agents(conn: sqlite3.Connection, now: str) -> list[str]:
         )
         for task in tasks:
             # Store only transition metadata in the audit. Original task
-            # content, errors, checkpoints, retry dates and approvals stay put.
+            # content, errors, checkpoints and retry dates stay put.
             conn.execute(
                 """INSERT INTO task_audit_log (task_id, agent_id, tool_name, input_json, output_summary, created_at)
                    VALUES (?, ?, 'retire_agent_task', ?, ?, ?)""",
@@ -174,7 +196,8 @@ def _retire_builtin_agents(conn: sqlite3.Connection, now: str) -> list[str]:
         conn.execute(
             "INSERT INTO activity_log (level,source,message,data) VALUES ('info','agents',?,?)",
             (reason, json.dumps({"agent_id": agent_id, "disabled": disabled,
-                                 "tasks_cancelled": len(tasks), "owners_moved": moved})),
+                                 "tasks_cancelled": len(tasks), "owners_moved": moved,
+                                 "approvals_expired": expired})),
         )
         retired.append(agent_id)
     return retired
@@ -194,7 +217,7 @@ def seed_builtin_agent_rows(defaults: list[dict]) -> tuple[set[str], list[str]]:
             *normalize_provider_and_model(item["model"], item.get("model_id")),
             normalize_agent_visibility(item.get("visibility")), item["instructions"], now, now,
         )
-        for item in defaults
+        for item in defaults if not is_experiment_review(item["agent_id"])
     ]
     with get_db_immediate() as conn:
         existing = {row["id"] for row in conn.execute("SELECT id FROM agents")}
@@ -211,7 +234,9 @@ def seed_builtin_agent_rows(defaults: list[dict]) -> tuple[set[str], list[str]]:
     return existing, retired
 
 
-RESERVED_AGENT_IDS = frozenset(LIVE_AGENTS) | DEPRECATED_AGENT_IDS | frozenset(LEGACY_AGENT_ALIASES)
+RESERVED_AGENT_IDS = (
+    frozenset(LIVE_AGENTS) | DEPRECATED_AGENT_IDS | frozenset(LEGACY_AGENT_ALIASES) | frozenset(SCOPED_AGENTS)
+)
 
 
 class AgentIdentityError(ValueError):
@@ -256,6 +281,8 @@ def create_agent(
     instructions: str | None = None,
 ) -> dict:
     """Create a new agent."""
+    if is_experiment_review(agent_id):
+        raise AgentIdentityError("The Skeptic identity is reserved for experiment reviews in Missions.")
     _validate_new_workspace(agent_id)
     ensure_db_initialized()
     now = datetime.now(timezone.utc).isoformat()
@@ -335,6 +362,8 @@ def update_agent(agent_id: str, **kwargs: object) -> bool:
         "visibility",
         "instructions",
     }
+    if is_experiment_review(agent_id):
+        raise RetiredAgent("The Skeptic is managed through Missions and cannot be configured as a worker.")
     if kwargs.get("discord_token") not in (None, ""):
         raise RetiredAgentToken("Agents use the shared Discord bot. Configure it in Settings → Notifications.")
     updates = {k: v for k, v in kwargs.items() if k in allowed and v is not None}
@@ -384,6 +413,8 @@ def delete_agent(agent_id: str) -> None:
     """
     normalized = str(agent_id or "").strip()
     with get_db_immediate() as conn:
+        if is_experiment_review(normalized):
+            raise RetiredAgent("Keep the Skeptic's review history in Missions.")
         if agent_is_retired(conn, normalized) or (
             normalized.lower() == "execution-trader" and conn.execute(
                 "SELECT 1 FROM agent_tasks WHERE agent_id=? AND LOWER(TRIM(type))='execution' LIMIT 1",
@@ -396,8 +427,9 @@ def delete_agent(agent_id: str) -> None:
                 "UPDATE strategies SET owner = 'brain' WHERE owner = ?",
                 (normalized,),
             )
-        conn.execute("DELETE FROM agent_tasks WHERE agent_id = ?", (agent_id,))
-        conn.execute("DELETE FROM agents WHERE id = ?", (agent_id,))
+        _expire_task_approvals(conn, normalized, datetime.now(timezone.utc).isoformat())
+        conn.execute("DELETE FROM agent_tasks WHERE agent_id = ?", (normalized,))
+        conn.execute("DELETE FROM agents WHERE id = ?", (normalized,))
     log.info("Deleted agent: %s", agent_id)
 
 

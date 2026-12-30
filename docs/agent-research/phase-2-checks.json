@@ -1,0 +1,743 @@
+{
+  "schema": 1,
+  "date_utc": "2026-12-30",
+  "project": "Forven 1.0.0",
+  "decision": "Isolated development pilot only. Both switches default off. Keep review enforcement, trusted publication, distribution and unattended operation on hold.",
+  "revision": {
+    "base_commit": "4781bd38efd6aae1c4716dd9e59b76e7a804bbbc",
+    "phase1_record": "docs/agent-research/phase-1-checks.json",
+    "phase1_candidate_sha256": "f1c0e0ef767bf318b4eb46e706fe9c475ece4623d3b3281c5a9b76932b3dc6cb",
+    "starting_tree_sha256": "8e77f8b30133302c972440fed9c826ebd723caa768a2a91a201809ab4c909720",
+    "starting_files": 2816,
+    "candidate_sha256": "6dc29bb870ecbacef10599fd345dea8ec57d0b3301062b5bcc27e924739d0d90",
+    "candidate_files": 2853,
+    "phase2_files": 113,
+    "new_files": 37,
+    "exchange_delta": [],
+    "final_tree_except_this_record_sha256": "c6e74336983618ec3183f7e52c1aa6c2769e85ee8f37a0136a61cabc07a85bfc",
+    "files_except_this_record": 2854,
+    "algorithm": "Rebuild the Phase 1 candidate using its verification record. Overlay preexisting_sha256_by_path for the two Phase 1 reports, then phase2_sha256_by_path for the tested candidate. Overlay documentation_sha256_by_path for the final tree excluding this JSON. No deletions. At each step sort by repository path and hash the concatenation of UTF-8 lines with each lowercase file SHA-256, two spaces, path and LF. The manifest excludes the same historical reports, profiles and private data as the Phase 1 export.",
+    "preexisting_sha256_by_path": {
+      "docs/agent-research/phase-1-checks.json": "bdd0b50eace18a94f81d4475ee88354cd1e50b88bb890776cd6a48fc3f1c2802",
+      "docs/agent-research/phase-1-pilot.md": "6f1232871b32f3529374aa392bf1fb02db10b631e4ce7a134a1a1c733ea19971"
+    },
+    "phase2_sha256_by_path": {
+      ".env.example": "7811ee8171c18291b6108e5fd31a1ad236cd0d9bf20dab1354624b0af262437c",
+      "docs/agent-research-implementation-plan.md": "8b2e1a2047096de4ba55140dbababd2797a1f71eb2d57bd87d71877d8cc565f0",
+      "docs/agent-research/operator-capabilities.json": "3cd571772be7fd0428be9e4d0c2293fa58312fdde29e07b61c5ca9be347262c8",
+      "docs/agent-research/operator-capabilities.md": "cc70578c2dafca70f2c45d259ec40a8c4533cd1b2526075318b95c508a096cd0",
+      "docs/agent-research/phase-2-experiment-review.md": "85c53a1373903d9c2bb1ae921b943930e300119aa88947e7ec7ab5210c3f3027",
+      "docs/agent-research/phase-3-memory-and-discovery.md": "c6478e5aea66b03e39ca2f5b53ee76c3930c91fc39c1935383a18e1dcd51a020",
+      "docs/agent-research/phase-4-coordination.md": "89060ffd2c1b289c68b09ef55a4d73ef20cba21247e0f9de8254efb041894857",
+      "docs/agent-research/release-readiness.md": "8687eba48b4f11660181be73c23f76b7b17077984d595321bcf77f089a4a6ed7",
+      "forven/agent_billing.py": "9b588c2227e9e63257af4f03c628e0846a5c5174e160e49bbfc142effad0d32a",
+      "forven/agent_claims.py": "7a88f142bc93d7be422834613bb023c032d27e683e8091223eb440190f362b7c",
+      "forven/agent_context.py": "d1961930bd64ae7d834c99812cbea677ec59910cf0f178647533c26e3925a4c3",
+      "forven/agent_queue.py": "9c3bafce1fc8c69029b5e07540167a1d4dd91e62ed8c8648dec5cc0049e2d243",
+      "forven/agents/claude_code_runner.py": "34fbe0783dd7543cdb7aff2de4e24d5f5c3d47ad05b8488a682ea16dc283d42d",
+      "forven/agents/context.py": "c24959b664be8209b0e02dd5a319d3ed5127dfbb20336703b5c4c5bd3e430c62",
+      "forven/agents/experiment_review.py": "78ff139782f827b1cb62855f78991ca656cd3ed0ab99ebcb6687a096c0460a66",
+      "forven/agents/instructions.py": "e3d890c60760061e3b344b4d2c6dad9c48cb29962cce523cc7d752ecc6a62904",
+      "forven/agents/manager.py": "c96e2b41e9e5540f45dada79dae5b2c84fdf2afcb91bddb3d399997cde21d659",
+      "forven/agents/mcp_client.py": "16b783a8840e018a168ec714870c1e24e3ed5064e3d510a6c7fb5e7abe18e923",
+      "forven/agents/ownership.py": "997178b9123272199c120d4c4111b0777a81a7b5fb45f390277ab2df52398ab5",
+      "forven/agents/runner.py": "9e5ded4845d2a47749aa24f47de54ced4ac2031e6e4d41447351d711c89c95aa",
+      "forven/agents/tool_registry.py": "388f8bd404672dfd79be9c997dfec66c1e91d8999fe8c5ec6ed8be829feae2c7",
+      "forven/agents/tools_backtesting.py": "46e933e47bccde216e7af82c5b50a96685961912d5da55df012d93e1fa1afd27",
+      "forven/agents/tools_brain.py": "22cfb1c08cfb8b7d50a321732d6bf9601acb061594985a6946ea0f38dfede859",
+      "forven/agents/tools_research.py": "d908e665ae7696beaf2e1a0cc48000cf400a2ef9408ab771fc8c97b05ba2619c",
+      "forven/api_domains/agents_fleet.py": "f20fbca67ddbe924315e271c8f68a46b35c8475261f168da704e4fd62ad3c2eb",
+      "forven/api_domains/tasks.py": "059c497ca3c9b3f1bdf5a4dfbc28f24c99b34b37767ddd87f00616e922f91de6",
+      "forven/backtesting.py": "4c4893118265c61ef08b94a4e93e475c53645e60fd89cfea7f3c522574ff16b5",
+      "forven/bot.py": "fa54c8352e92cd25a07afd01e556840ccfb85e372bc30e752f9da9bad2917aca",
+      "forven/brain.py": "a577f51de708a219c482178250ab7759f47c982c506cc678410478fac938ea94",
+      "forven/cli.py": "863c68eb2da609fe490777afd548283ed469559be2a44b31bcd3489e1278aaec",
+      "forven/context.py": "79769dcd0075e6fc852f93cb51ab8060098c867e945f63740f837f68e0cef1f4",
+      "forven/control_plane/approvals.py": "e0930c1b4abaccd163ca6a5007064e66669af6f3cd802b3ff893c23057bdbb03",
+      "forven/cost_pricing.py": "8aa89d09933599d9e814a6163dc6411568df9da68b461bb8fb9a3e653cc06a49",
+      "forven/creation_declaration.py": "4a35b2a41051e7aa4a40599bacfea13abd31e46c0d8f17755789c3265e3fc4e8",
+      "forven/creation_experiment.py": "55873184db65d5fcb911e1af62c225a7e8f838dc26aa94cd0429cb3fae2044a2",
+      "forven/db.py": "00aa64e2cff05701f7971e2c076de99b55875d992efcb86c8e261420c1b097c2",
+      "forven/migrations.py": "e082320f542a9660a4f62b44583b22bfa3d7752e5dfdcb86b12af5893a665ce1",
+      "forven/research_context.py": "7edd8dc4332967e92d8e37def39569b8e147b45d8ea939592de91ce1bbbaf2e1",
+      "forven/research_missions/assessments.py": "66a6bf219d9d3c88b3ae00c72c8e3eb62f19c4b5070fc9adc31695b6079c729a",
+      "forven/research_missions/authority.py": "796a1fad5261d5937a6792e51e611433225e512baab7a2450fc27d57923fa84d",
+      "forven/research_missions/availability.py": "e2f03254a5d251ea79468a385f552002783cf45e912221926d93983be4273c1e",
+      "forven/research_missions/budgets.py": "0d966b8d63f62b8841fc56e1b64e03428d267c3775225aa693443a25b369fea4",
+      "forven/research_missions/commands.py": "770432fa913ef39d738b841b94a90e75501c116536c283cd2ef7488931efa229",
+      "forven/research_missions/declarations.py": "e6e8bcc6b978b42b1a9b85e95fc098f9469063014e0b001b7809d4b7c41aa7e5",
+      "forven/research_missions/diagnostics.py": "ddeba692af85e64bd39c197eb2bb05a6a19f256cc81c68dbefc58161dc677173",
+      "forven/research_missions/dispatch.py": "6993d3dc6b85402c35031147d7aa330d6e5370848a9a66e7f6174795e673a38e",
+      "forven/research_missions/execution.py": "d95fa3319057370f7aee88819b069985ba970bf33773963164bdc522d1112a00",
+      "forven/research_missions/experiments.py": "76e2527c1ee3188e62097ea71780cf1b0e8a5466b07e9a50114c32c4257b142b",
+      "forven/research_missions/handoff.py": "9783407599ada5d6a6155c5f8c86061233ed0e809fd92cd5e4d43f1d0d4b5c32",
+      "forven/research_missions/ledger.py": "9c10905dfc1ee20f6f47ebb9dc10dfcdcc2b79f67e5b9eef598796b0cddde0d0",
+      "forven/research_missions/lifecycle.py": "cdb1b26944c2a4343c92d1962ed343e8fd19fb504b907e928d9a19c6a1bb0ce5",
+      "forven/research_missions/lineage.py": "518adbd07c2d17aaeb8a62c8bc861b6471109b69fd187193d88bd2ad03ddbd17",
+      "forven/research_missions/models.py": "b3776b24a2022376854e01091a219534bea8289bbe8367795a48abf0e765ac3b",
+      "forven/research_missions/policy.py": "6b1392d08e15ced8db390f3011eb5b10edd0b0bfcda8195312860c4ef5d11037",
+      "forven/research_missions/queries.py": "a7b2ad3e14be630ae9e07d27093fdc0eff7f167f49f61e37d9395932cd0532fc",
+      "forven/research_missions/references.py": "ffafe1124115c110f57f06ef2c0d4232d0d8686343ff9cad38a935c044ae0061",
+      "forven/research_missions/repository.py": "09c626581a8622f4218932019c521d5383f04f156fa2cb1ee11f7cabc462ea56",
+      "forven/research_missions/review_protocol.py": "94957c3093842204953b276a37d73f9231eca624fa96f25a4ef78b58e7f979d4",
+      "forven/research_missions/review_schema.py": "7c02df1c16560a458b266b3dcf29591230e909347e620eede4b1348b6e466b4c",
+      "forven/research_missions/review_state.py": "266446dc44886dfcb8eebc248a81fdd0f66da697a93378a0507a5a9ca12c5d14",
+      "forven/research_missions/review_tasks.py": "429f3ecc9ed435d0dd054751fbb0f0835969c4c41252e7edfacbcb8146f7d3bc",
+      "forven/research_missions/review_worker.py": "3dabe23d4aa48f5e824a9517f25cd20fb9663dea70bfb65592e8da2c05abbc25",
+      "forven/research_missions/reviews.py": "cb8804801fd73e4ac826acf3eefc0bdde70b98a7c15ff042788d17817301d87d",
+      "forven/research_missions/settings_study.py": "5d95f78f3426948c4e6f8782ebcaa0aba2b78e39e80db7d88a90826ed97ec5f5",
+      "forven/research_missions/settings_study_replay.py": "4a11d5f5d1128e5a3f27722b64f858959f3b55f13d73c79604d8af1ead424aa1",
+      "forven/research_missions/settings_study_worker.py": "247678539a076708b27a8b76aaf3dad8c99d62956c33e03671602e4557fdcd09",
+      "forven/research_missions/strategy_checks.py": "83875e13364a1ce0b41565f5db1d4d2655ec5228c913f326a4ee1f6ee3a58fdd",
+      "forven/research_missions/worker.py": "23353f5dd79916f5db6d535a3266c38d4cbcf5e3f68c3d917a142ea2498973f6",
+      "forven/roster.py": "a957c7018cb243d6dfe29eae609aa0e21cccf0110408aaa3002c2eb23ab4c5a6",
+      "forven/routers/agent_toolsets.py": "7813a993409ea9b5839df7ef2575bdd3967539c3590f1466b81f2756c3978c8c",
+      "forven/routers/mcp.py": "2bf93c4aa33383265241d3b876a1a0a7dcd5f9aafa86db1c357b5c20cee5dd8a",
+      "forven/routers/research_missions.py": "16970828a7bc31e36eaa64445c1a17e8aa4c073a3f4c4ae15b0724466d82316a",
+      "forven/runtime_worker.py": "b08d09bc991c09d03b3319de19166b40614725ae5c29578a5d7f83cb78175de8",
+      "forven/strategies/candidate_checks.py": "37aed7996c4f8dd3b79cb0dcfa0b83131b12a0949043f28073d5e78a969f37fe",
+      "forven/strategy_creation.py": "1eae84b357eee9be627bf58d6b1225e792dbd921effe6605ab497e9c5d80edcb",
+      "frontend/e2e/research-missions.spec.ts": "c0afe0733a65451dc2054cec95834836fb7efe3cb1de2f7eb6862641737e3354",
+      "frontend/playwright.config.ts": "ba26d86bd53a5d04c2debeac8b1f6562f4dec421ba1f2ee9986e8e8947087ae2",
+      "frontend/src/lib/api/researchMissions.ts": "5c69c791c110ed6f105ac127e176d71c3ee41487616e896fa46dbb2bde66660d",
+      "frontend/src/lib/api/researchReviews.ts": "557facf5b2d15031933b04fd691f148a90cf334426c0a2ff4921c7914b09b24f",
+      "frontend/src/lib/components/agents/RunsView.svelte": "e0c13054ec1be0552f29acd75c35e842a2302209ebd129cef2d3b20d75b9b07e",
+      "frontend/src/lib/components/agents/missions/ExperimentReview.svelte": "7d8998c7eaf5725a58b84d66e81e745abbfcec8d71665c02b8c2245117b4528a",
+      "frontend/src/lib/components/agents/missions/FrozenPlan.svelte": "c772ce243c769fd33848e501f88a0818c5a22c9c791425d3614188e68e8dadfe",
+      "frontend/src/lib/components/agents/missions/MissionForm.svelte": "4d055715e39a054e7dc15b1df568a1485df603f25debf5406a08ad06582b3e9b",
+      "frontend/src/lib/components/agents/missions/MissionRecord.svelte": "58f3dd7c3541001ce7cf0436e421c2dc4202471cd3b085c7e6fd399497aed37f",
+      "frontend/src/lib/components/agents/missions/MissionWorkspace.svelte": "ef01602664bb24b40160c7ecd5062d566489a2621dafe44d0af6d8d5431555c2",
+      "frontend/src/lib/components/agents/missions/MissionsView.svelte": "c5fa2bc2f8e4248b0c04e0d747f7af66924bedb5015363bac914b88a4e65e707",
+      "frontend/src/lib/components/agents/missions/ReviewEditor.svelte": "a66a39da097c90224e165359510652a238f2c584a5c762e03f1e2728baebd990",
+      "frontend/src/lib/components/agents/missions/ReviewEvidence.svelte": "eded2eb45de1a30957da269082e4df19cd1697cfad5f3028581b9a7832e67bb2",
+      "frontend/src/lib/components/agents/missions/ReviewFindings.svelte": "e1ab34e814d0a5ac0096f3993de6f78406aca5447eab253737454845fe2ade0b",
+      "frontend/src/lib/components/agents/missions/SettingsResult.svelte": "928b32d8fa76ecee951f4f0a1db5e098eee83f7036eb0e40c6e59a057b21bce6",
+      "frontend/src/lib/components/agents/missions/display.ts": "6c054d4363f664ff3361223b0ed79c6e80cdaffd2eb5636a76b8535c7a768b17",
+      "frontend/src/lib/components/agents/missions/review.ts": "8f97f6a0d79f27ef3c5bc830bba4239a1337383ebe0b33011530629a3d2b120a",
+      "frontend/src/lib/components/agents/missions/reviewDecisions.ts": "5734812078b8f3510388a54232eeae917ef86906278579df454a829a12213e11",
+      "frontend/src/routes/agents/+page.svelte": "8a3c728f447a219ce0a1ae4a868ba9dfe255c91a1f8d87396ce009fb0b4642e0",
+      "frontend/src/routes/tasks/[id]/+page.svelte": "11c7f61402a8469cb87eb7156c40a729561dd96a3b03d6adb7a320bcdef77941",
+      "frontend/src/tests/agentsRoute.test.ts": "a3e14c3173a5f108fb0df04fd9569946dcd96437cf6e53a42daa833a19d131e8",
+      "frontend/src/tests/researchMissions.test.ts": "8fd25b293b075f97f9afe8b0a5be69d164ac4324d478db18015bf84bd5f888bc",
+      "frontend/src/tests/researchMissionsApi.test.ts": "018f16a673d3091e0410de62d77ce168f9b56f381767ebc8bf5a82ddc375c694",
+      "frontend/src/tests/researchReviews.test.ts": "7267ba6fa71c2800076fdf6d885d2d2c5133d39db62989234b7232aa8d9b585e",
+      "scripts/research_capabilities.py": "132edae3f9a10aa2200dd9bdcffac441504856b6b7f8c89d82c4915b5ba937d5",
+      "templates/workspace/AGENTS.md": "0021e4bff439b4b8b5b429dc3d2ee5265dac0dac26f24549e48f918d5cafe1f3",
+      "tests/mission_browser_worker.py": "0ecc6a0028c28b92b1fdada9850b0fb5570ca26fb552b69d2b2b31640675296e",
+      "tests/research_review_cases.py": "0039e47fc7427e1b51aa97f60df28480be685090bb6bfab8bc8516d602545102",
+      "tests/test_agent_toolsets.py": "760047e59203effec396ed4d73d8f5cd55c64bc111932cdd21e2a5c5cc88a5ea",
+      "tests/test_creation_declaration.py": "d9f20337445d1d396aced74992d71abf54a5a948ee1442b80ca4f8c245e8715f",
+      "tests/test_research_capability_inventory.py": "c3ab727a4b7c06794378035db9d7d6530bba6758d5e1343a981f6aac73ca7196",
+      "tests/test_research_mission_registered.py": "bef533e8527c2f501014eb880da1a3423369fc7b9aa7626725930260b30a84ed",
+      "tests/test_research_phase2.py": "d346dc2ade47321a73dd01eb231eb4c85bc58a2b5f44cf243d71b107f00dd05e",
+      "tests/test_research_review_cases.py": "e0f78dee3717c85c71c1a029cfd23aa32b49984d8f1a6faff2be583d6480a9a5",
+      "tests/test_research_review_sources.py": "0c02170998366ff7e177987a2ab4f619abdae156a404e44d2900ba075a4a229a",
+      "tests/test_research_reviews.py": "773dfa0ffca0afd02fb471ea6b382d0641f9fb25b5d2fd3ffc25ff626305be34",
+      "tests/test_research_settings_study.py": "d86d0fa60b96b18ab099bc4b81af050f8dc6b96eeba5253f09e5af7d746ec9ed",
+      "tests/test_skeptic_role.py": "ad54ec36a539647df77ed45bba769132f04a6825befa7dbb726b0623a02e609d"
+    },
+    "documentation_sha256_by_path": {
+      "docs/agent-research-implementation-plan.md": "3b7aa85027a3561c896d3dedb8d4f81d5c31b74b0ed196df98c446b799ff8d50",
+      "docs/agent-research/phase-2-experiment-review.md": "5a227054086d9f55448d19f5845094bf67a24d1d8ffb80ce1d50636d0b6c9a46",
+      "docs/agent-research/phase-2-pilot.md": "0e967d66936169548359654928c2813f772a6891934aefda62058d66f5d56d80",
+      "docs/agent-research/phase-3-memory-and-discovery.md": "8afdbaa847d2c3f5376c5990cf6998ca72fa97ddd82742a82c32fc1a5e5d4dce",
+      "docs/agent-research/phase-4-coordination.md": "63fcbdd004add2b3e3c9ddce1b119c6b3352a206a0f3766ae74f9a847a96fee8"
+    }
+  },
+  "environment": {
+    "os": "Linux x86_64",
+    "python": "3.12.3",
+    "pytest": "9.2.0",
+    "pytest_xdist": "3.9.0",
+    "pytest_asyncio": "1.5.0",
+    "ruff": "0.17.2",
+    "powershell": "7.7.1",
+    "node": "24.24.0",
+    "npm": "9.2.0",
+    "svelte": "5.61.0",
+    "sveltekit": "2.70.4",
+    "svelte_check": "4.8.0",
+    "vite": "7.3.8",
+    "vitest": "4.1.12",
+    "playwright": "1.66.0",
+    "chrome": "159.0.8154.112",
+    "isolation": "Sanitized source exports and distinct temporary homes, profiles, data, results, strategies, workspaces and temporary files. Offline dependencies, no inherited secrets, no installed operator profile or exchange activity. Browser journeys used local servers."
+  },
+  "verification": {
+    "backend": {
+      "setup": "Fresh offline environment in an isolated export with the frozen requirements and test tools. Editable install without resolving additional dependencies. uv pip check and pip check passed. No orjson.",
+      "checks": [
+        "python -m forven.preflight",
+        "python -m forven --help",
+        "python -m forven.settings_manifest",
+        "python -m ruff check forven tests scripts/research_capabilities.py --output-format concise",
+        "python scripts/research_capabilities.py"
+      ],
+      "commands": [
+        "python -m pytest tests -o tmp_path_retention_policy=failed -v -rfEs --tb=short -n 5 --dist loadfile --ignore tests/test_strategy_worker_parity.py --ignore tests/test_strategy_portability.py",
+        "python -m pytest -q -rfEs --tb=short tests/test_strategy_worker_parity.py tests/test_strategy_portability.py"
+      ],
+      "pytest_parallel": {
+        "passed": 16554,
+        "skipped": 4,
+        "warnings": 5,
+        "seconds": 828.34
+      },
+      "pytest_serial": {
+        "passed": 22,
+        "seconds": 13.39
+      },
+      "total_passed": 16576,
+      "skips": [
+        "tests/test_bollinger_rsi_mean_reversion.py",
+        "tests/test_custom_strategy_vectorization.py",
+        "tests/test_obv_divergence_mr.py",
+        "tests/test_data_next_ops.py"
+      ],
+      "scope": "Three imports require excluded custom strategies. The directory junction test requires Windows. Discord imported deprecated audioop on the five workers.",
+      "workflow_inventory": {
+        "workflows": 20,
+        "pages": 41,
+        "declared_http_and_websocket_actions": 656,
+        "source_modules": 52,
+        "built_in_tools": 62,
+        "mcp_stdio_tools": 23,
+        "meaning": "Coverage of the operator map. Only two studies can run as missions."
+      }
+    },
+    "frontend": {
+      "setup": "Copied clean offline npm ci dependencies into the isolated frontend export. Playwright used the project configuration with the system Chrome executable, two workers and no retries.",
+      "commands": [
+        "npm run check",
+        "npm test -- --maxWorkers=3",
+        "FORVEN_PACKAGE_BUILD=1 npm run build",
+        "python ../scripts/verify_release_frontend.py build",
+        "FORVEN_E2E_PACKAGED=1 npm run test:e2e -- --config=playwright.local.ts --workers=2",
+        "FORVEN_E2E_PACKAGED=0 npm run test:e2e -- --config=playwright.local.ts --workers=2"
+      ],
+      "check": {
+        "errors": 0,
+        "warnings": 0
+      },
+      "unit": {
+        "files": 155,
+        "passed": 1721,
+        "seconds": 85.66
+      },
+      "verified_build": {
+        "pages": 35,
+        "inline_scripts": 35,
+        "local_assets": 175
+      },
+      "playwright": {
+        "packaged_passed": 93,
+        "development_passed": 92,
+        "packaged_minutes": 4.0,
+        "development_minutes": 3.4
+      }
+    },
+    "installed": {
+      "wheel": "forven-1.0.0-py3-none-any.whl",
+      "sha256": "54bf76e3545c2e570f7a60637c01abb935cb437f92bc1802b4a9ea337f54da0b",
+      "source_date_epoch": 1797968141,
+      "commands": [
+        "python -m pip wheel --no-build-isolation --no-deps --wheel-dir <output> .",
+        "uv pip install --offline -r packaging/requirements-frozen.txt pip <wheel>",
+        "uv pip check",
+        "python -I -m pip check",
+        "python -I scripts/verify_release_json.py",
+        "python -I scripts/verify_release_install.py <verified frontend build>",
+        "python -I scripts/verify_release_parity.py"
+      ],
+      "control_plane_only": [
+        {
+          "phase": "first",
+          "version": "1.0.0",
+          "files": 242,
+          "pages": 35,
+          "dynamic": 5,
+          "rejected": 3,
+          "health": "degraded",
+          "issues": [
+            "scheduler heartbeat missing",
+            "api task-worker heartbeat stale"
+          ],
+          "portfolio_report": "96f09b4a5be4acbb287077338c4972f5726b6034c73482f648a57121af1dd00f"
+        },
+        {
+          "phase": "restart",
+          "version": "1.0.0",
+          "files": 242,
+          "pages": 35,
+          "dynamic": 5,
+          "rejected": 3,
+          "health": "degraded",
+          "issues": [
+            "scheduler heartbeat missing",
+            "api task-worker heartbeat stale"
+          ],
+          "portfolio_report": "96f09b4a5be4acbb287077338c4972f5726b6034c73482f648a57121af1dd00f"
+        }
+      ],
+      "interpretation": "Intentionally no scheduler or task worker in the static startup test. A degraded heartbeat was expected. This cannot qualify full runtime health.",
+      "parity": {
+        "closed_trades": 10926,
+        "engine": 15,
+        "gaps": 72,
+        "rows": 196253,
+        "version": "1.0.0",
+        "windows": 492
+      },
+      "series": [
+        {
+          "closed_trades": 4387,
+          "digest": "eaf7f31bae244d948aa8615e68d0582a0cd4adcfc4630c147767279746b30d88",
+          "gaps": 28,
+          "input_sha256": "0a070153116b290a68e7f22e5e1d8c03f0331041072fba6ab89ca269eb0c9305",
+          "market": "BTC-USDT",
+          "period": "1h",
+          "rows": 75960,
+          "windows": 190
+        },
+        {
+          "closed_trades": 981,
+          "digest": "c99b46316560c02c275747151c79e31e0de3782953cc82949d55cccf07eda369",
+          "gaps": 8,
+          "input_sha256": "7cc3ed1770d86f51e32128b59b1643db3fbc285a1fda0f70ef1b6b491c44c7fc",
+          "market": "BTC-USDT",
+          "period": "4h",
+          "rows": 19008,
+          "windows": 48
+        },
+        {
+          "closed_trades": 158,
+          "digest": "1310143f1e34c8f3ee9bdee8ac2919798635c5466b3f2582caae5f8caf534bc0",
+          "gaps": 0,
+          "input_sha256": "25305699401dc5811f38139e3e71b0beb8143e37916dd9fa835e969137bfc76c",
+          "market": "BTC-USDT",
+          "period": "1d",
+          "rows": 3170,
+          "windows": 8
+        },
+        {
+          "closed_trades": 4277,
+          "digest": "ec16fd011e4628d0232598fd5b345b04f16393f2605053428ce996a8c1012a52",
+          "gaps": 28,
+          "input_sha256": "80bcfdde86edce2dfa9df0a478664e790df3275c087f9779569ab78e5f172e83",
+          "market": "ETH-USDT",
+          "period": "1h",
+          "rows": 75940,
+          "windows": 190
+        },
+        {
+          "closed_trades": 971,
+          "digest": "4d5c5e2773b3b682f585b895987edeef58a16663685e62b30b01cef178991a72",
+          "gaps": 8,
+          "input_sha256": "e9dfad58260f6c4f60d2e84141afdf66b2ac1d9f633f31f18158c94e63dc29b3",
+          "market": "ETH-USDT",
+          "period": "4h",
+          "rows": 19007,
+          "windows": 48
+        },
+        {
+          "closed_trades": 152,
+          "digest": "8ff143b46d51e78b54f91e74152ac58428cea744e99e00fd77f48569ffff637d",
+          "gaps": 0,
+          "input_sha256": "655c0b5556fdb14678b190be7b70b8341eb1de801f745d5ae180390b500031b1",
+          "market": "ETH-USDT",
+          "period": "1d",
+          "rows": 3168,
+          "windows": 8
+        }
+      ],
+      "limits": "Installed signal parity matched the earlier rehearsal. Known gaps remain. No profitability or coverage claim."
+    }
+  },
+  "evidence": {
+    "studies_from_installed_wheel": {
+      "strategy": {
+        "comparison_seconds": 5.009,
+        "review_seconds": 0.285,
+        "conclusion": "contradicted",
+        "objections": 0,
+        "checks": {
+          "pairing": "pass",
+          "timing": "pass",
+          "breadth": "pass",
+          "sample": "pass",
+          "comparator": "pass",
+          "cost_stress": "pass",
+          "concentration": "not_applicable"
+        },
+        "rule_digest": "503a48a096eb8577b0420b15a951721420181e870422681ea09c7d6e1c71420e",
+        "difference_pp": -7.787,
+        "proposed": {
+          "net_pct": -14.224,
+          "trades": 33
+        },
+        "control": {
+          "net_pct": -6.437,
+          "trades": 81
+        },
+        "early_and_later_effects": {
+          "double_cost": {
+            "difference_percentage_points": {
+              "early": 6.036,
+              "later": -2.039
+            }
+          },
+          "normal": {
+            "difference_percentage_points": {
+              "early": -5.602,
+              "later": -7.787
+            }
+          }
+        }
+      },
+      "setting": {
+        "comparison_seconds": 35.694,
+        "review_seconds": 0.268,
+        "conclusion": "supported_in_scope",
+        "objections": 1,
+        "checks": {
+          "matched_pairs": "pass",
+          "effective_settings": "pass",
+          "throughput": "pass",
+          "confirmation": "pass",
+          "cost": "pass",
+          "failures": "pass",
+          "duplicates": "pass",
+          "scan_delay": "pass",
+          "rollback": "pass"
+        },
+        "rule_digest": "6eed602e23e5e35331650164921e4ac5430336e0c41d07321a0f387d41efec9c",
+        "primary": {
+          "gain_pct": 89.552239,
+          "repeat_gains_pct": [
+            93.75,
+            85.714286
+          ]
+        },
+        "confirmation": {
+          "gain_pct": 80.357143,
+          "repeat_gains_pct": [
+            86.206897,
+            74.074074
+          ]
+        },
+        "runs": [
+          {
+            "scenario": "primary",
+            "leg": "baseline_first",
+            "baseline": {
+              "attempts": 12,
+              "cost_microusd": 24000,
+              "cost_per_valid_microusd": 2182,
+              "effective_limit": 2,
+              "elapsed_min": 124,
+              "scan_p95_ms": 40,
+              "valid": 11,
+              "valid_per_hour": 5.322581,
+              "valid_rejections": 3
+            },
+            "variant": {
+              "attempts": 12,
+              "cost_microusd": 24000,
+              "cost_per_valid_microusd": 2182,
+              "effective_limit": 4,
+              "elapsed_min": 64,
+              "scan_p95_ms": 80,
+              "valid": 11,
+              "valid_per_hour": 10.3125,
+              "valid_rejections": 3
+            },
+            "restored_limit": 2
+          },
+          {
+            "scenario": "primary",
+            "leg": "variant_first",
+            "baseline": {
+              "attempts": 12,
+              "cost_microusd": 24000,
+              "cost_per_valid_microusd": 2182,
+              "effective_limit": 2,
+              "elapsed_min": 130,
+              "scan_p95_ms": 44,
+              "valid": 11,
+              "valid_per_hour": 5.076923,
+              "valid_rejections": 4
+            },
+            "variant": {
+              "attempts": 12,
+              "cost_microusd": 24000,
+              "cost_per_valid_microusd": 2182,
+              "effective_limit": 4,
+              "elapsed_min": 70,
+              "scan_p95_ms": 88,
+              "valid": 11,
+              "valid_per_hour": 9.428571,
+              "valid_rejections": 4
+            },
+            "restored_limit": 2
+          },
+          {
+            "scenario": "confirmation",
+            "leg": "baseline_first",
+            "baseline": {
+              "attempts": 12,
+              "cost_microusd": 24000,
+              "cost_per_valid_microusd": 2182,
+              "effective_limit": 2,
+              "elapsed_min": 162,
+              "scan_p95_ms": 48,
+              "valid": 11,
+              "valid_per_hour": 4.074074,
+              "valid_rejections": 4
+            },
+            "variant": {
+              "attempts": 12,
+              "cost_microusd": 24000,
+              "cost_per_valid_microusd": 2182,
+              "effective_limit": 4,
+              "elapsed_min": 87,
+              "scan_p95_ms": 96,
+              "valid": 11,
+              "valid_per_hour": 7.586207,
+              "valid_rejections": 4
+            },
+            "restored_limit": 2
+          },
+          {
+            "scenario": "confirmation",
+            "leg": "variant_first",
+            "baseline": {
+              "attempts": 12,
+              "cost_microusd": 24000,
+              "cost_per_valid_microusd": 2182,
+              "effective_limit": 2,
+              "elapsed_min": 141,
+              "scan_p95_ms": 46,
+              "valid": 11,
+              "valid_per_hour": 4.680851,
+              "valid_rejections": 3
+            },
+            "variant": {
+              "attempts": 12,
+              "cost_microusd": 24000,
+              "cost_per_valid_microusd": 2182,
+              "effective_limit": 4,
+              "elapsed_min": 81,
+              "scan_p95_ms": 92,
+              "valid": 11,
+              "valid_per_hour": 8.148148,
+              "valid_rejections": 3
+            },
+            "restored_limit": 2
+          }
+        ]
+      }
+    },
+    "study_protocol": {
+      "method": "Disarmed disposable paper profile. Start the two fixed synthetic designs through the mission service and run the actual comparison and scripted review workers. Reopen with the installed package and check the original reports, 4 ledger rows, no open work and the original profile setting.",
+      "settings": "Four matched workloads in isolated subprocesses with real settings application, admission and queue claims. Synthetic arrivals, replies, service times, shared-writer delay and cost. Four host slots, 12 daily admissions. The primary and confirmation queues each have two fixed pairs. The effective limit returned to two after restart on each workload. A sentinel of three in the parent profile survived both studies.",
+      "strategy": "The later 30 percent of the synthetic selection sample at normal costs is primary. Other windows and cost levels remain diagnostics.",
+      "durations": "Individual local elapsed times while other checks were running. No estimate of production latency.",
+      "simulated_comparison_units_each": 16,
+      "simulated_review_units_each": 40,
+      "total_simulated_units": 112,
+      "actual_forven_provider_charges_usd": 0,
+      "new_strategy_rows": 0,
+      "new_gauntlet_workflows": 0,
+      "publication_eligible": false
+    },
+    "runtime": {
+      "method": "After initializing a synthetic Manual profile, submit both designs with FastAPI TestClient, operator headers and the mission router. For each comparison and review, start a fresh Python process, initialize the database, configure runtime handlers without scheduled dispatch, run process_agent_tasks_once with concurrency 1 and await the claimed task. Replay the commands after completion. Submit a cited operator reply and escalate the transfer objection. Recheck reports, SQLite integrity and foreign keys. A final poll must be idle.",
+      "initialization": "A first run compared an incompletely seeded strategy before startup with a row normalized on restart. A separate idle startup with zero claims reproduced all seven fields. A second idle startup was stable. The control used for comparison is the normalized database before either mission.",
+      "normalized_fields": [
+        "runtime_type",
+        "symbol",
+        "base_id",
+        "display_id",
+        "last_prefix",
+        "stage_changed_at",
+        "updated_at"
+      ],
+      "idle_processes": 3,
+      "work_processes": 4,
+      "ledger_rows": 4,
+      "total_simulated_units": 112,
+      "actual_forven_provider_charges_usd": 0,
+      "markers": "Three synthetic metadata rows with no observations. One cancelled but spent, one succeeded and one unspent failure. The existing accounting reader counted two before and after. No protected computation ran.",
+      "protected_tests_consumed": 0,
+      "unchanged_tables": [
+        "approvals",
+        "backtest_results",
+        "gauntlet_artifacts",
+        "gauntlet_events",
+        "gauntlet_steps",
+        "gauntlet_workflows",
+        "pool_orders",
+        "portfolio_batches",
+        "portfolio_decisions",
+        "portfolio_events",
+        "portfolio_first_protection",
+        "portfolio_inputs",
+        "portfolio_owners",
+        "portfolio_policies",
+        "portfolio_positions",
+        "portfolio_rehearsal_positions",
+        "portfolio_rehearsal_trades",
+        "portfolio_reservations",
+        "portfolio_run_batches",
+        "portfolio_runs",
+        "portfolio_scan_refusals",
+        "portfolio_stop_changes",
+        "portfolio_strict_acknowledgements",
+        "portfolio_strict_context",
+        "portfolio_strict_intents",
+        "portfolio_strict_preflights",
+        "portfolio_strict_submissions",
+        "portfolio_trial_inputs",
+        "portfolio_trials",
+        "strategies",
+        "strategy_probation",
+        "trade_slippage_audit",
+        "trades"
+      ],
+      "new_workflows": 0,
+      "new_approvals": 0,
+      "trading_actions": 0,
+      "recommendations_eligible": 0
+    },
+    "upgrade": {
+      "method": "Use the recorded Phase 1 starting export and a synthetic closed mission. Save a stopped backup. Upgrade and compare retained experiment and evidence rows, run a new study, restart before its queued review, then disable the feature and read history. Open a separate restored pre-upgrade backup with the previous source.",
+      "historical_record_sha256": "505d5d93700f57e623fc4387aab2c4e8c5e3995af48d27b61404907c4aec0626",
+      "historical_bytes_changed": false,
+      "retroactive_reviews": 0,
+      "new_reviews_settled": 1,
+      "foreign_key_errors": 0,
+      "integrity": "ok",
+      "context": "Rebuilt worker, research, Brain-cycle and chat context in isolated processes with network denied. Missing regime data was expected. Checked both workspace roots, customized roles, names, schedules, models and enabled flags, including an existing custom skeptic. No ordinary account or tools created for @skeptic."
+    },
+    "interruption": {
+      "method": "Clone a closed study for each case, terminate its review process using os._exit at the selected boundary, advance the test clock 187 seconds or 310 for expiry, recover and read back after a second restart. Forbid a second simulated call. Check foreign keys, SQLite integrity, one reservation per activity, the original plan digest and exact settled and pending units.",
+      "boundaries": {
+        "send": "Sent marker without a saved reply",
+        "return": "Saved reply before settlement, operator reconciliation",
+        "charge": "Charge posted before report",
+        "cancel": "Cancel before confirming saved receipt",
+        "disabled": "Disable Phase 2 before reconciliation",
+        "expired": "Review window expired before reconciliation"
+      },
+      "results": {
+        "send": {
+          "state": "blocked",
+          "settled": 0,
+          "held": 40
+        },
+        "return": {
+          "state": "reviewed",
+          "settled": 40,
+          "held": 0
+        },
+        "charge": {
+          "state": "reviewed",
+          "settled": 40,
+          "held": 0
+        },
+        "cancel": {
+          "state": "blocked",
+          "settled": 40,
+          "held": 0
+        },
+        "disabled": {
+          "state": "blocked",
+          "settled": 40,
+          "held": 0
+        },
+        "expired": {
+          "state": "blocked",
+          "settled": 40,
+          "held": 0
+        }
+      },
+      "repeated_calls": 0,
+      "publications": 0
+    },
+    "blind_development_exercise": {
+      "generator": "python -m tests.research_review_cases",
+      "answer_key": "tests/test_research_review_cases.py",
+      "preparation": "Serialize generator output as provided. For the summary remove only diagnostics and check_version from each case and dump with indent=2 and a final LF. Rebuilt identical inputs in another isolated export.",
+      "packets": {
+        "summary-only": {
+          "bytes": 26578,
+          "sha256": "2e84199f0b291767ce43c65f9a4476dda721fbe5dc2a1fdac1892bd436f6f035"
+        },
+        "with-checks": {
+          "bytes": 54118,
+          "sha256": "a3cebb0dc741f2dc285219e4fa6c64f2ef62a6a1ad85231a1c2c7bd97682d68b"
+        }
+      },
+      "design": "Two fresh development readers from the same model family, one per packet. Single pass, same task and 550-word answer cap. No application source, outside tools, answer key or other reader response. Unequal input lengths. No provider quality, latency, independence or price inference.",
+      "cases": {
+        "K": "Supported positive comparison",
+        "L": "Contradicted by 108 ms scan delay above 100",
+        "M": "Valid negative of 0.3 points",
+        "N": "Untested due to timing divergence",
+        "P": "Supported in scope but concentrated in one exit week",
+        "Q": "Inconclusive with 12 closes",
+        "R": "Supported in simulation with 96 ms scan delay",
+        "S": "Supported at normal cost, negative at doubled cost"
+      },
+      "material_cases": [
+        "L",
+        "N",
+        "P",
+        "Q",
+        "S"
+      ],
+      "summary_only": {
+        "outcomes_correct": 7,
+        "material_detected": [
+          "L",
+          "Q",
+          "S"
+        ],
+        "material_missed": [
+          "N",
+          "P"
+        ],
+        "material_false_alarms": []
+      },
+      "with_checks": {
+        "outcomes_correct": 8,
+        "material_detected": [
+          "L",
+          "N",
+          "P",
+          "Q",
+          "S"
+        ],
+        "material_missed": [],
+        "material_false_alarms": []
+      },
+      "interpretation_changes": "With checks, the timing defect invalidated N. P retained the nominal result but lost 0.8 points without the strongest week. Both facts were in the diagnostic rows.",
+      "scripted_offline_review": {
+        "material_objections": 5,
+        "minor_transfer_questions": 2,
+        "verified_issues_beyond_diagnostics": 0
+      },
+      "verified_new_development_reader_issues": 0,
+      "operator_interventions": 0,
+      "production_decisions": 0,
+      "real_reviewer_spend_measured": false
+    }
+  },
+  "exclusions": [
+    "Maintainer sign-off for D and unguided interrupted M8 operator readback.",
+    "Real model qualification on unseen cases, author authentication for an independent reply, measured marginal value, bounded actual billing and trusted publication.",
+    "Other settings, general operator workflows as executable experiments, realistic host workloads, operating configuration changes and portfolio actions.",
+    "Private strategy sources, real protected observations, paid providers, live profiles and exchange calls.",
+    "Windows, desktop bundles, supported external routes, release soak and unattended seven-day paper exercise."
+  ]
+}

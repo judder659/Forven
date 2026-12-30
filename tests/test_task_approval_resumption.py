@@ -1,13 +1,15 @@
 """Approval and checkpoint controls do not restore historical execution."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import json
 from pathlib import Path
 
 from fastapi import HTTPException
 import pytest
 
-from forven import db
-from forven.agents import execution_state
+from forven import brain, db
+from forven.agents import execution_state, manager
 from forven.control_plane import approvals
 from forven.control_plane.models import ApprovalDecisionBody
 from tests.test_retired_agent_history import _insert_agent, _records
@@ -150,3 +152,98 @@ def test_approval_resolution_survives_numeric_aliases_and_retries(forven_db: Pat
         execution_state.resume_checkpoint(task)
     assert caught.value.status_code == 409
     assert _records(agent)[1][task]["status"] == "blocked"
+
+
+@pytest.fixture
+def review(forven_db: Path) -> tuple[int, int]:
+    _insert_agent("developer", role="strategy-developer")
+    task = brain.assign_task_direct("developer", "config_change", "Inspect config", "Inspect only", source="user")
+    approval, = db.list_approvals(approval_type="task_approval")
+    assert approval["payload"]["task_id"] == task
+    return task, approval["id"]
+
+
+def _callbacks() -> list[dict]:
+    with db.get_db() as conn:
+        return [dict(row) for row in conn.execute("SELECT * FROM tasks WHERE type='brain_invoke'")]
+
+
+def test_retiring_owner_expires_only_the_unresolved_task_requests(review: tuple[int, int]) -> None:
+    task, request = review
+    display = _records("developer")[1][task]["display_id"]
+    old = db.insert_approval("task_approval", target_type="task", target_id=display, status="denied")
+    pending = db.insert_approval("task_approval", payload={"task_id": f"{task}.0"})
+    other = db.insert_approval("stage", target_type="strategy", target_id=str(task))
+    manager.delete_agent("developer")
+    assert db.get_approval(request)["status"] == db.get_approval(pending)["status"] == "expired"
+    assert db.get_approval(old)["status"] == "denied"
+    assert db.get_approval(other)["status"] == "pending_approval"
+    with pytest.raises(HTTPException) as caught:
+        approvals.post_user_complete_approval(request, ApprovalDecisionBody())
+    assert caught.value.status_code == 409 and not _callbacks()
+
+
+@pytest.mark.parametrize("action", ["approve", "user_complete"])
+@pytest.mark.parametrize("change", ["cancel", "dismiss", "remove", "disabled", "reassign", "display", "interrupted"])
+def test_task_decisions_require_the_original_work_and_owner(
+    review: tuple[int, int], change: str, action: str,
+) -> None:
+    task, request = review
+    original = db.get_approval(request)
+    _insert_agent("replacement", role="strategy-developer")
+    if change == "interrupted":
+        execution_state.load_execution(task, "developer").save(inflight={"tool": "write_file"})
+    else:
+        with db.get_db() as conn:
+            sql = {
+                "cancel": "UPDATE agent_tasks SET status='cancelled' WHERE id=?",
+                "dismiss": "UPDATE agent_tasks SET dismissed_at=datetime('now') WHERE id=?",
+                "remove": "DELETE FROM agent_tasks WHERE id=?",
+                "disabled": "UPDATE agents SET enabled=0 WHERE id=(SELECT agent_id FROM agent_tasks WHERE id=?)",
+                "reassign": "UPDATE agent_tasks SET agent_id='replacement' WHERE id=?",
+                "display": "UPDATE agent_tasks SET display_id='T11111' WHERE id=?",
+            }[change]
+            conn.execute(sql, (task,))
+    before = [_records(name) for name in ("developer", "replacement")]
+    with pytest.raises(HTTPException) as caught:
+        getattr(approvals, f"post_{action}_approval")(request, ApprovalDecisionBody())
+    assert caught.value.status_code == 409 and db.get_approval(request) == original
+    assert before == [_records(name) for name in ("developer", "replacement")]
+    assert not _callbacks()
+
+
+def test_callback_failure_rolls_back_both_transitions_and_retries_once(
+    review: tuple[int, int], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    task, request = review
+    original = db.get_approval(request)
+    before = _records("developer")
+    enqueue = approvals.create_pending_task
+
+    def fail(*args: object, **kwargs: object) -> None:
+        enqueue(*args, **kwargs)
+        raise RuntimeError("interrupted after callback")
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(approvals, "create_pending_task", fail)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            approvals.post_user_complete_approval(request, ApprovalDecisionBody())
+    assert not _callbacks() and db.get_approval(request) == original and _records("developer") == before
+
+    def decide() -> int:
+        try:
+            result = approvals.post_user_complete_approval(request, ApprovalDecisionBody(feedback="Verified"))
+        except HTTPException as exc:
+            return exc.status_code
+        assert result["task_id"] == task
+        return 200
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        attempts = [pool.submit(decide) for _ in range(2)]
+    assert sorted(f.result() for f in attempts) == [200, 409]
+    assert _records("developer")[1][task]["status"] == "done"
+    assert db.get_approval(request)["decision"] == "completed_by_user"
+    callback, = _callbacks()
+    payload = json.loads(callback["payload"])
+    assert payload["approval_id"] == request and payload["agent_task_id"] == task
+    assert callback["source"] == "user" and payload["channel"] == "general"

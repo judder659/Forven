@@ -19,7 +19,10 @@ from tests.test_gauntlet_queue_integrity import _strategy
 
 def _simulate(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
     extracted: list[dict] = []
-    monkeypatch.setattr(quant_skills_extractor._executor, "submit", lambda _, run: extracted.append(run))
+    # Exercise the context-propagating handoff without starting a worker or
+    # calling the provider. Count the payloads that actually reach extraction.
+    monkeypatch.setattr(quant_skills_extractor, "_extract_and_store", extracted.append)
+    monkeypatch.setattr(quant_skills_extractor._executor, "submit", lambda fn, *args: fn(*args))
 
     def run(**options: object) -> dict:
         return {

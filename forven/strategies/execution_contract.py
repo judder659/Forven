@@ -68,7 +68,9 @@ def contract_error(row: dict[str, Any], contract: dict[str, Any]) -> str | None:
     if contract.get("version") != CONTRACT_VERSION:
         return prefix + "missing resolved execution settings; revalidation required"
     if contract.get("engine_version") != BACKTEST_ENGINE_VERSION:
-        return prefix + "engine changed; revalidation required"
+        from forven.portfolio.evidence import EngineMismatch
+
+        return EngineMismatch(prefix + "engine changed; revalidation required")
     return _settings_error(row, contract)
 
 
@@ -190,15 +192,28 @@ def paper_initial_capital(conn: sqlite3.Connection, strategy_id: str) -> float:
 
 def capture_confirmation(conn: sqlite3.Connection, row: dict[str, Any]) -> dict[str, Any]:
     """Snapshot the current workflow's confirmation inside the promotion commit."""
+    from forven.scored_artifacts import acceptance
     from forven.transition_evidence import confirmation_metrics, workflow_confirmation
 
     result = workflow_confirmation(conn, row["id"])
     if result is None or confirmation_metrics(result) is None:
         return {"verified": False, "reason": "No workflow confirmation is bound to this promotion"}
-    contract = _object(_object(result["config_json"]).get("execution_contract"))
+    config = _object(result["config_json"])
+    contract = _object(config.get("execution_contract"))
     error = contract_error(row, contract)
     return {"result_id": result["result_id"], "contract": contract,
-            "verified": error is None, "reason": error}
+            "verified": error is None, "reason": error, **acceptance(config)}
+
+
+def accepted_for_stage(conn: sqlite3.Connection, row: dict[str, Any]) -> dict[str, Any]:
+    """Use the same admission and any operator-reviewed replacement for every reader."""
+    accepted = accepted_execution(
+        conn, str(row["id"]), include_paper_recheck=row.get("stage") in {"paper", "paper_trading"},
+    )
+    if row.get("stage") in _LIVE_STAGES:
+        accepted_live_baseline = importlib.import_module("forven.strategies.live_revalidation").accepted_live_baseline
+        accepted = accepted_live_baseline(conn, row) or accepted
+    return accepted
 
 
 def execution_binding(
@@ -256,12 +271,7 @@ def scanner_execution_bindings(
         # The scanner can reuse its reader without caching evidence. Dispatch
         # still opens a fresh connection to check for intervening changes.
         with (nullcontext(read_conn) if read_conn is not None else get_db()) as conn:
-            accepted = accepted_execution(
-                conn, str(row["id"]), include_paper_recheck=row.get("stage") in {"paper", "paper_trading"},
-            )
-            if row.get("stage") in {"live_graduated", "deployed", "live"}:
-                accepted_live_baseline = importlib.import_module("forven.strategies.live_revalidation").accepted_live_baseline
-                accepted = accepted_live_baseline(conn, row) or accepted
+            accepted = accepted_for_stage(conn, row)
     except sqlite3.Error:
         return {}, "Promotion execution evidence is temporarily unavailable; new entries are blocked", {}
     contract = _object(accepted.get("contract"))

@@ -1430,6 +1430,51 @@ def read_lifecycle_strategy(strategy_id: str):
     }
 
 
+# A historical name is an identifier only for rows that have no strategy ID.
+_TRADE_OWNER = "(strategy_id = ? OR (NULLIF(TRIM(strategy_id), '') IS NULL AND strategy = ?))"
+
+
+def strategy_execution_growth(strategy_id: str) -> dict:
+    """Uncapped history. Keep the recorded amount separate from verified net dollars."""
+    from forven.trade_accounting import install_report_clock, strategy_returns_sql
+
+    sid = str(strategy_id or "").strip()
+    if not sid:
+        raise HTTPException(status_code=400, detail="strategy_id is required")
+    measured = strategy_returns_sql(
+        "id, closed_at, opened_at, COALESCE(pnl_usd, pnl) AS raw_pnl, execution_type",
+        f"WHERE {_TRADE_OWNER} AND UPPER(status) = 'CLOSED'",
+    )
+    with get_db() as conn:
+        install_report_clock(conn)
+        rows = conn.execute(
+            f"""SELECT state AS status, closed_at, opened_at, raw_pnl AS pnl, execution_type, net AS net_pnl_usd,
+                       fraction AS net_pnl_pct, fraction AS measured_return, return_basis, measurement_status
+                FROM ({measured}) ORDER BY report_utc(closed_at), id""", (sid, sid),
+        )
+        trades = [{**dict(row), "pnl": _coerce_optional_float(row["pnl"])} for row in rows]
+    return {"ok": True, "strategy_id": sid, "trades": trades}
+
+
+def _strategy_trade_page(conn: sqlite3.Connection, sid: str, limit: int) -> list[sqlite3.Row]:
+    """Retain raw rows for inspection, including tests excluded from measured performance."""
+    from forven.trade_accounting import install_report_clock, strategy_returns_sql
+
+    install_report_clock(conn)
+    measured = strategy_returns_sql("id", "", source="page")
+    return conn.execute(
+        f"""WITH page AS (
+                SELECT * FROM trades WHERE {_TRADE_OWNER}
+                ORDER BY julianday(opened_at) DESC, id DESC LIMIT ?
+            )
+            SELECT page.*, m.net AS net_pnl_usd, m.measurement_status, m.id IS NOT NULL AS report_included,
+                   m.fraction AS measured_return, m.return_basis, m.measured_fee_fraction, m.measured_funding_fraction
+            FROM page LEFT JOIN ({measured}) m ON m.id = page.id
+            ORDER BY julianday(page.opened_at) DESC, page.id DESC""",
+        (sid, sid, max(int(limit), 1)),
+    ).fetchall()
+
+
 def get_strategy_container(
     strategy_id: str,
     result_limit: int = 200,
@@ -1479,16 +1524,8 @@ def get_strategy_container(
             ).fetchone()
             if pinned_row is not None:
                 results_rows = [*results_rows, pinned_row]
-        trades_rows = conn.execute(
-            """
-            SELECT *
-            FROM trades
-            WHERE strategy_id = ? OR strategy = ?
-            ORDER BY datetime(opened_at) DESC, id DESC
-            LIMIT ?
-            """,
-            (resolved_strategy_id, resolved_strategy_id, max(int(trade_limit), 1)),
-        ).fetchall()
+        page_size = max(int(trade_limit), 1)
+        trades_rows = _strategy_trade_page(conn, resolved_strategy_id, page_size + 1)
         positions_rows = conn.execute(
             """
             SELECT *
@@ -1506,13 +1543,13 @@ def get_strategy_container(
         )
         if multi_coin:
             # Every paper trade, not the capped slice above: each coin's record is a total.
+            from forven.trade_accounting import reported_trades_sql
+
             paper_rows = conn.execute(
-                """
-                SELECT asset, symbol, status, direction, pnl_usd, closed_at
-                FROM trades
-                WHERE (strategy_id = ? OR strategy = ?)
-                  AND LOWER(COALESCE(execution_type, 'paper')) = 'paper'
-                """,
+                reported_trades_sql(
+                    "asset, symbol, status, direction, closed_at",
+                    f"WHERE {_TRADE_OWNER} AND LOWER(COALESCE(execution_type, 'paper')) IN ('paper','paper_challenger')",
+                ),
                 (resolved_strategy_id, resolved_strategy_id),
             ).fetchall()
             home_symbol = str(strategy_row["symbol"] or "")
@@ -1522,7 +1559,7 @@ def get_strategy_container(
                 status = str(trade["status"] or "").strip().upper()
                 coin = multi_coin_mod.trade_coin(dict(trade), home_symbol)
                 if status == "CLOSED":
-                    closed_legs.append({"coin": coin, "pnl": trade["pnl_usd"], "closed_at": trade["closed_at"]})
+                    closed_legs.append({"coin": coin, "pnl": trade["net"], "closed_at": trade["closed_at"]})
                 elif status == "OPEN":
                     open_legs.append({"coin": coin, "side": trade["direction"]})
             multi_coin["by_coin"] = multi_coin_mod.coin_breakdown(
@@ -1639,7 +1676,8 @@ def get_strategy_container(
             "validation": typed_history["validation"],
         },
         "execution": {
-            "trades": [dict(row) for row in trades_rows],
+            "trades": [dict(row) for row in trades_rows[:page_size]],
+            "trades_truncated": len(trades_rows) > page_size,
             "positions": [dict(row) for row in positions_rows],
         },
         "events": events,

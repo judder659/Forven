@@ -51,23 +51,29 @@
 
 	async function read() {
 		if (!file) return;
-		checkedKey = readKey(draft, mapping, timezone, dateFormat);
+		clearTimeout(timer);
+		const requestKey = readKey(draft, mapping, timezone, dateFormat);
+		attemptedKey = requestKey;
+		checkedKey = '';
 		const { current } = guard.next();
-		preview = preview?.data ? { ...preview, status: 'ready' } : loading();
+		preview = preview?.data ? { ...preview, error: '' } : loading();
 		checking = true;
 		const next = await settle(previewImport(file, parsing()), preview);
 		if (!current()) return;
 		checking = false;
+		if (requestKey !== readKey(draft, mapping, timezone, dateFormat)) return;
 		preview = next;
 		const p = next.data;
-		if (!p) return;
+		if (!p || next.status !== 'ready' || next.error) return;
 		if (!Object.keys(mapping).length) mapping = { ...p.mapping };
 		if (!draft.timeframe && p.inferred_timeframe) draft = { ...draft, timeframe: p.inferred_timeframe };
 		if (!modeTouched) draft = { ...draft, mode: defaultImportMode(p) };
+		// The response also verifies the mapping and interval it inferred.
+		checkedKey = attemptedKey = readKey(draft, mapping, timezone, dateFormat);
 	}
 
 	function choose(next: File | null | undefined) {
-		if (!next) return;
+		if (!next || importing) return;
 		file = next;
 		result = null;
 		mapping = {};
@@ -83,11 +89,12 @@
 	}
 
 	// Re-check (debounced) when the reading options or the target change.
+	let attemptedKey = '';
 	let checkedKey = '';
 	$: checkKey = readKey(draft, mapping, timezone, dateFormat);
-	$: if (file && preview?.data && checkKey !== checkedKey && !checking) {
+	$: if (file && preview?.data && !checking) {
 		clearTimeout(timer);
-		timer = setTimeout(read, 450);
+		if (checkKey !== attemptedKey) timer = setTimeout(read, 450);
 	}
 
 	$: p = preview?.data ?? null;
@@ -97,7 +104,7 @@
 	$: sampleColumns = p?.columns ?? [];
 
 	async function doImport() {
-		if (!file || !p) return;
+		if (!file || !p || !fresh || importing || verdict.errors.length) return;
 		importing = true;
 		const { symbol: _s, timeframe: _t, ...options } = parsing();
 		const done = await runAction(
@@ -110,6 +117,8 @@
 	}
 
 	function reset() {
+		clearTimeout(timer);
+		guard.cancel();
 		file = null;
 		preview = null;
 		result = null;
@@ -144,7 +153,7 @@
 		<section aria-label="File">
 			<label on:dragover|preventDefault={() => (dragging = true)} on:dragleave={() => (dragging = false)} on:drop={onDrop}
 				class="rounded-md flex cursor-pointer flex-col items-center justify-center gap-1 border border-dashed px-6 py-8 text-center transition-colors {dragging ? 'border-sc-ink bg-sc-ink/[0.04]' : 'border-sc-line2 bg-sc-panel hover:border-sc-line2'}">
-				<input bind:this={fileInput} type="file" accept=".csv,.txt,text/csv" class="sr-only" on:change={(e) => choose(e.currentTarget.files?.[0])} />
+				<input bind:this={fileInput} disabled={importing} type="file" accept=".csv,.txt,text/csv" class="sr-only" on:change={(e) => choose(e.currentTarget.files?.[0])} />
 				{#if file}
 					<span class="text-[13px] text-sc-ink">{file.name}</span>
 					<span class="text-[11px] text-sc-ink3">{formatBytes(file.size)} · drop another file or click to replace it</span>
@@ -158,6 +167,7 @@
 		{#if preview}
 			<SectionState state={preview} what="The file check" endpoint="POST /api/data/acquire/import/preview" rows={5} on:retry={read}>
 				{#if p}
+					{#if !fresh}<p role="status" class="mb-2 text-[12px] text-amber-400">Previous preview only. Import requires a successful check of these settings.</p>{/if}
 					<div class="grid gap-3 lg:grid-cols-[minmax(0,1fr)_320px]">
 						<div class="min-w-0 space-y-3">
 							<!-- 2 Columns and time -->
@@ -280,6 +290,9 @@
 												<label class="flex items-center gap-1.5 text-sc-ink"><input type="radio" name="dm-imp-policy" checked={draft.conflict_policy === 'overwrite'} on:change={() => (draft = { ...draft, conflict_policy: 'overwrite' })} class="accent-white" /> Use the file’s values</label>
 											</fieldset>
 										{/if}
+									{:else if preview.error && checkKey === attemptedKey}
+										<p class="text-amber-400">This file check failed. Verify these settings before importing.</p>
+										<button class="terminal-button" type="button" on:click={read}>Retry file check</button>
 									{:else if draft.symbol.trim() && draft.timeframe}
 										<p class="text-sc-ink3">Checking {normalizeSymbol(draft.symbol)} {draft.timeframe}…</p>
 									{/if}

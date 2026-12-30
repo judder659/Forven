@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 from forven import config
-from forven.backups import required_snapshot_bytes
+from forven.backups import required_snapshot_bytes, required_stream_bytes
 from forven.maintenance import _resolve_results_dir
 from forven.result_artifacts import _is_link, entry_metadata, safe_directory
 
@@ -70,11 +70,13 @@ def _database_size(path: Path) -> int:
 def _measure(home: Path) -> dict:
     result = _EMPTY.copy()
     try:
+        main = _database_size(home / "forven.db")
+        result["_stream_free"] = shutil.disk_usage(home).free
+        result["_stream_reserve"] = required_stream_bytes(main)
         destination = home / "backups/database"
         while destination != home and not destination.exists():
             destination = destination.parent
         result["free_bytes"] = shutil.disk_usage(destination).free
-        main = _database_size(home / "forven.db")
         result["required_bytes"] = max(main, required_snapshot_bytes(main))
         result["database_bytes"] = main + _database_size(home / "forven_lab.db") + _database_size(
             home / "bot-memory.sqlite3"
@@ -97,7 +99,7 @@ def _worker(home: Path) -> None:
             _scan = None
 
 
-def status(*, refresh: bool = False) -> dict:
+def status(*, refresh: bool = False, direct: bool = False) -> dict:
     global _scan
     home = config.FORVEN_HOME
     with _LOCK:
@@ -110,4 +112,9 @@ def status(*, refresh: bool = False) -> dict:
             except RuntimeError:
                 _scan = None
                 return dict(_EMPTY, error="Unable to start storage measurement. Retry shortly.")
-        return dict(_cache["result"] if same else _EMPTY, scanning=_scan is not None)
+        result = dict(_cache["result"] if same else _EMPTY, scanning=_scan is not None)
+        free = result.pop("_stream_free", None)
+        reserve = result.pop("_stream_reserve", None)
+        if direct:
+            result.update(free_bytes=free, required_bytes=reserve)
+        return result

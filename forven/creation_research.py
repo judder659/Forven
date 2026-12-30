@@ -18,7 +18,7 @@ from typing import Any, Mapping, Sequence
 from forven.discovery import (
     ALL_CONDITIONS, ALL_EVENTS, HORIZON, INTERVAL, PANEL_TRIALS, PANEL_VERSION, VERSION, Evidence, Probe,
 )
-from forven.research_holdout import HOLDOUT_RESULT_TYPE, current_cutoff, normalize_settings, utc
+from forven.research_holdout import HOLDOUT_RESULT_TYPE, normalize_settings, protected_cutoff, utc
 
 # Prompts ask for a causal distinction and a negative control. These are not
 # rules to implement verbatim. Keep unscreened slots for genuinely new ideas.
@@ -340,7 +340,7 @@ def _load_holdout_budget_status(
         raw_holdout = research_block.get("research_holdout") if isinstance(research_block, Mapping) else None
         cfg = normalize_settings(raw_holdout)
 
-    cutoff = current_cutoff(cfg, now=now_dt)
+    cutoff = protected_cutoff(cfg, now=now_dt)
     limit = int(cfg.get("max_family_shots") or 0)
     if cutoff is None or str(cfg.get("paper_mode") or "").lower() == "off" or limit <= 0:
         return [], {}, 0

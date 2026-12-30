@@ -26,7 +26,10 @@ import logging
 from datetime import datetime, timezone
 from typing import Any
 
-from forven.db import agent_task_is_retired, get_db, get_db_immediate, task_approval_blocks_resume
+from forven.db import (
+    agent_task_is_mission, agent_task_is_retired, get_db, get_db_immediate, preserve_legacy_charge,
+    task_approval_blocks_resume,
+)
 
 log = logging.getLogger("forven.task_progress")
 
@@ -207,8 +210,9 @@ def resume_task(task_id: int) -> bool:
         ).fetchone()
         if not task or agent_task_is_retired(conn, task["agent_id"], task["type"]):
             return False
-        if task_approval_blocks_resume(conn, task_id, task["display_id"]):
+        if agent_task_is_mission(conn, task_id) or task_approval_blocks_resume(conn, task_id, task["display_id"]):
             return False
+        preserve_legacy_charge(conn, task_id)
         cursor = conn.execute(
             "UPDATE agent_tasks SET status = 'pending', started_at = NULL, completed_at = NULL, error = NULL "
             "WHERE id = ? AND status = ?",

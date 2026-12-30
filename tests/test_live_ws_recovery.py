@@ -276,3 +276,27 @@ async def test_busy_subscriber_cannot_delay_a_healthy_broadcast(
     manager.disconnect(healthy)
     manager.disconnect(stream)
     assert not manager.active and not manager._writers
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("result", ["FAILED", "filled", "CLOSED", "unavailable", "adjusted"])
+async def test_live_reservations_never_imitate_venue_fills(
+    stream: Stream, monkeypatch: pytest.MonkeyPatch, result: str,
+) -> None:
+    pending = dict(TRADE, execution_type="live", signal_data='{"entry_finalization_state":"order_pending"}')
+    fill = dict(pending, signal_data='{"entry_finalization_state":"finalized_direct","pending_entry":true}',
+                fill_entry_price=100.0)
+    snapshots = iter([[], [pending], [] if result == "FAILED" else [fill], []])
+    monkeypatch.setattr(live_ws, "get_open_trades", lambda: next(snapshots, []))
+
+    def resolve(ids: list[str]) -> list[dict]:
+        if result == "unavailable":
+            raise sqlite3.OperationalError("busy")
+        return [dict(fill, status="CLOSED" if result in {"adjusted","CLOSED"} else "FAILED",
+                     fill_exit_price=103, signal_data=json.dumps({"emergency_ledger_adjustment": result=="adjusted"}))]
+
+    monkeypatch.setattr(live_ws, "_read_closed_trades", resolve)
+    await asyncio.wait_for(live_ws.websocket_endpoint(stream), 5)
+    events = [event["data"] for event in stream.messages("trade")]
+    assert sum(len(event["opened"]) for event in events) == int(result != "FAILED")
+    assert sum(len(event["closed"]) for event in events) == int(result == "CLOSED")

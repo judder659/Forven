@@ -8,8 +8,14 @@ append of a brand-new bar captures nothing.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier, Event, get_ident
+from typing import Any
+
 import pandas as pd
 import pytest
+from filelock import FileLock
 
 import forven.data as d
 from forven.dataeng.hub import DataHub
@@ -72,7 +78,266 @@ def test_restatement_captures_prior_value(lake):
     assert float(revs.iloc[0]["high"]) == 51000.0
 
 
+def test_missing_volume_cannot_be_saved_or_appended_as_a_measured_zero(lake: Path) -> None:
+    original = _frame([_bar(TS, 1., 9., .5, 1., 0.)])
+    missing = original.drop(columns="volume")
+    with pytest.raises(ValueError, match="volume"):
+        d.save_parquet(missing, SYMBOL, TF)
+    assert not d.parquet_path(SYMBOL, TF).exists()
+    d.save_parquet(original, SYMBOL, TF)
+    with pytest.raises(ValueError, match="volume"):
+        d.save_parquet(missing.assign(close=4.), SYMBOL, TF)
+    later = original.assign(timestamp=TS + pd.Timedelta(hours=1))
+    with pytest.raises(ValueError, match="volume"):
+        d.append_bars(SYMBOL, TF, later.drop(columns="volume"))
+    assert d.append_bars(SYMBOL, TF, later) == 1
+    saved = d.load_parquet(SYMBOL, TF)
+    assert saved.close.tolist() == [1., 1.] and saved.volume.tolist() == [0., 0.]
+    assert read_revisions(SYMBOL, TF) is None
+
+
+@pytest.mark.parametrize("existing_log", [False, True])
+@pytest.mark.parametrize("fault", ["revision_replace", "primary_replace", "primary_flush", "revision_flush"])
+def test_publication_failure_keeps_cold_tail_and_pinned_history_retryable(
+    lake: Path, monkeypatch: pytest.MonkeyPatch, existing_log: bool, fault: str,
+) -> None:
+    from forven.dataeng import revisions
+
+    original = _frame([_bar(TS, 1., 9., .5, 1., 10.)])
+    d.save_parquet(original, SYMBOL, TF)
+    if existing_log:
+        d.save_parquet(original.assign(close=1.5), SYMBOL, TF)
+    assert d.append_bars(SYMBOL, TF, _frame([_bar(TS + pd.Timedelta(hours=1), 2., 9., .5, 2., 10.)])) == 1
+    current = d.load_parquet(SYMBOL, TF)
+    replacement = current.assign(close=[3., 4.])
+    pin = TS + pd.Timedelta(hours=2)
+    historical = d.load_parquet(SYMBOL, TF, as_of=pin)
+    revisions_before = read_revisions(SYMBOL, TF)
+    stored = {path: path.read_bytes() for path in (d.parquet_path(SYMBOL, TF), d.tail_path(SYMBOL, TF))}
+    unrelated = Path(str(d.parquet_path(SYMBOL, TF)) + ".tmp")
+    unrelated.write_bytes(b"another writer")
+
+    def fail_replace(staged: Path, destination: Path) -> None:
+        assert staged.is_file()
+        if fault == "primary_replace":
+            # A reader between the two publications must see the old values.
+            assert read_revisions(SYMBOL, TF)["close"].tolist()[-2:] == current.close.tolist()
+            pd.testing.assert_frame_equal(d.load_parquet(SYMBOL, TF, as_of=pin), historical)
+        raise OSError("injected replacement failure")
+
+    flushes = 0
+    fsync = d.os.fsync
+
+    def fail_flush(fd: int) -> None:
+        nonlocal flushes
+        flushes += 1
+        if flushes == (1 if fault == "primary_flush" else 2):
+            raise OSError("injected flush failure")
+        fsync(fd)
+
+    with monkeypatch.context() as patch:
+        if fault.endswith("_flush"):
+            patch.setattr(d.os, "fsync", fail_flush)
+        else:
+            patch.setattr(revisions if fault == "revision_replace" else d, "_replace_with_retry", fail_replace)
+        with pytest.raises(OSError, match="injected"):
+            d.save_parquet(replacement, SYMBOL, TF)
+
+    assert {path: path.read_bytes() for path in stored} == stored
+    assert list(lake.rglob("*.tmp")) == [unrelated] and unrelated.read_bytes() == b"another writer"
+    if existing_log:
+        pd.testing.assert_frame_equal(read_revisions(SYMBOL, TF), revisions_before)
+    else:
+        assert not revisions.revision_path(SYMBOL, TF).exists()
+    pd.testing.assert_frame_equal(d.load_parquet(SYMBOL, TF), current)
+    pd.testing.assert_frame_equal(d.load_parquet(SYMBOL, TF, as_of=pin), historical)
+    d.save_parquet(replacement, SYMBOL, TF)
+    assert d.load_parquet(SYMBOL, TF).close.tolist() == [3., 4.]
+    assert len(read_revisions(SYMBOL, TF)) == 2 + int(existing_log)
+    pd.testing.assert_frame_equal(d.load_parquet(SYMBOL, TF, as_of=pin), historical)
+
+
+def test_post_rename_error_never_discards_the_original_revision(
+    lake: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = _frame([_bar(TS, 1., 9., .5, 1., 10.)])
+    d.save_parquet(original, SYMBOL, TF)
+    publish = d._replace_with_retry
+
+    def lost_response(staged: Path, destination: Path) -> None:
+        publish(staged, destination)
+        raise OSError("lost acknowledgement")
+
+    monkeypatch.setattr(d, "_replace_with_retry", lost_response)
+    with pytest.raises(OSError, match="lost acknowledgement"):
+        d.save_parquet(original.assign(close=2.), SYMBOL, TF)
+    assert _close_at(d.load_parquet(SYMBOL, TF)) == 2.
+    assert _close_at(d.load_parquet(SYMBOL, TF, as_of=TS)) == 1.
+    assert not list(lake.rglob("*.tmp"))
+
+
+def test_direct_replacements_capture_the_latest_committed_value_under_contention(lake: Path) -> None:
+    original = _frame([_bar(TS, 1., 9., .5, 1., 10.)])
+    d.save_parquet(original, SYMBOL, TF)
+    ready = Barrier(2)
+
+    def publish(close: float) -> None:
+        ready.wait(timeout=10)
+        d.save_parquet(original.assign(close=close), SYMBOL, TF)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(publish, (2., 3.)))
+    history = read_revisions(SYMBOL, TF)
+    assert history.seq.tolist() == [1, 2]
+    assert sorted([*history.close.tolist(), _close_at(d.load_parquet(SYMBOL, TF))]) == [1., 2., 3.]
+    assert _close_at(d.load_parquet(SYMBOL, TF, as_of=TS)) == 1.
+
+
+def test_tail_append_cannot_land_between_full_publication_and_tail_cleanup(
+    lake: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from forven.dataeng import revisions
+
+    original = _frame([_bar(TS, 1., 9., .5, 1., 10.)])
+    d.save_parquet(original, SYMBOL, TF)
+    later = original.assign(timestamp=TS + pd.Timedelta(hours=1))
+    publish, lock = d._replace_with_retry, revisions.revision_write_lock
+    owner = get_ident()
+    attempting = Event()
+    append = None
+
+    def observe_lock(symbol: str, timeframe: str) -> FileLock:
+        if get_ident() != owner:
+            attempting.set()
+        return lock(symbol, timeframe)
+
+    def overlap(staged: Path, destination: Path) -> None:
+        nonlocal append
+        if destination == d.parquet_path(SYMBOL, TF):
+            append = pool.submit(d.append_bars, SYMBOL, TF, later)
+            assert attempting.wait(timeout=10)
+            assert not append.done()
+        publish(staged, destination)
+
+    monkeypatch.setattr(revisions, "revision_write_lock", observe_lock)
+    monkeypatch.setattr(d, "_replace_with_retry", overlap)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        d.save_parquet(original.assign(close=3.), SYMBOL, TF)
+        assert append is not None and append.result(timeout=10) == 1
+    assert d.load_parquet(SYMBOL, TF).close.tolist() == [3., 1.]
+    assert _close_at(d.load_parquet(SYMBOL, TF, as_of=TS)) == 1.
+
+
+def test_transient_log_access_failure_does_not_lose_the_next_restatement(
+    lake: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import pyarrow.parquet as pq
+
+    from forven.dataeng.revisions import revision_path
+
+    original = _frame([_bar(TS, 1., 9., .5, 1., 10.)])
+    d.save_parquet(original, SYMBOL, TF)
+    d.save_parquet(original.assign(close=2.), SYMBOL, TF)
+    path = revision_path(SYMBOL, TF)
+    reader = pq.read_table
+
+    def busy(source: Any, *args: Any, **kwargs: Any) -> Any:
+        if source == path:
+            raise PermissionError("log temporarily unavailable")
+        return reader(source, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pq, "read_table", busy)
+        with pytest.raises(d.AsOfReconstructionError, match="revision log"):
+            d.save_parquet(original.assign(close=3.), SYMBOL, TF)
+    assert _close_at(d.load_parquet(SYMBOL, TF)) == 2.
+    assert _close_at(d.load_parquet(SYMBOL, TF, as_of=TS)) == 1.
+    assert read_revisions(SYMBOL, TF).close.tolist() == [1.]
+
+
 # --------------------------- end-to-end as_of read ---------------------------
+
+@pytest.mark.parametrize("hub", [False, True])
+def test_insertion_time_survives_tail_compaction_backfill_and_later_corrections(
+    lake: Path, monkeypatch: pytest.MonkeyPatch, hub: bool,
+) -> None:
+    monkeypatch.setattr(d, "_data_engine_read_enabled", lambda: hub)
+    hours = pd.date_range("2024-01-01", periods=7, freq="h", tz="UTC").as_unit("ns")
+    history = _frame([_bar(t, 2., 8., .5, 2., 10.) for t in hours])
+    # Start from a legacy file with no observation column.
+    path = d.parquet_path(SYMBOL, TF)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    history.iloc[[1, 3]].to_parquet(path, index=False)
+
+    def read(hour: int) -> pd.DataFrame:
+        return d.load_parquet(SYMBOL, TF, as_of=TS + pd.Timedelta(hours=hour), columns=["close"])
+
+    def clock(hour: int) -> None:
+        monkeypatch.setattr(d, "_now_iso", lambda: (TS + pd.Timedelta(hours=hour)).isoformat())
+
+    initial = read(0)
+    assert initial.timestamp.tolist() == [hours[1], hours[3]]
+    clock(1)
+    assert d.append_bars(SYMBOL, TF, history.iloc[4:5]) == 1
+    clock(2)
+    assert d.append_bars(SYMBOL, TF, history.iloc[5:6]) == 1
+    first_tail = read(1)
+    assert first_tail.timestamp.tolist() == [hours[1], hours[3], hours[4]]
+    assert read(2).timestamp.tolist() == [hours[1], hours[3], hours[4], hours[5]]
+    clock(3)
+    assert d.compact_series(SYMBOL, TF)
+    clock(4)
+    d.save_parquet(history, SYMBOL, TF)
+    assert read_revisions(SYMBOL, TF) is None
+    clock(5)
+    d.save_parquet(history.assign(close=3.), SYMBOL, TF)
+
+    pd.testing.assert_frame_equal(read(0), initial)
+    pd.testing.assert_frame_equal(read(1), first_tail)
+    assert read(3).timestamp.tolist() == [hours[1], hours[3], hours[4], hours[5]]
+    pd.testing.assert_frame_equal(read(4), history[["timestamp", "close"]])
+    assert read(5).close.tolist() == [3.] * 7
+    assert list(d.load_parquet(SYMBOL, TF)) == list(history)
+    projected = d.load_parquet(SYMBOL, TF, start=hours[2], end=hours[4], columns=["close"], as_of=TS)
+    pd.testing.assert_frame_equal(projected, initial.tail(1).reset_index(drop=True))
+
+
+def test_replacement_and_venue_change_refuse_unrecoverable_pins(
+    lake: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    history = _frame([_bar(TS - pd.Timedelta(hours=i), 2., 8., .5, 2., 10.) for i in (3, 2, 1)])
+    venue = ("okx", "spot", SYMBOL, TF)
+    d.save_venue_frame(history.drop(index=1), *venue)
+    d.save_parquet(history, SYMBOL, TF)
+    monkeypatch.setattr(d, "_now_iso", lambda: (TS + pd.Timedelta(hours=1)).isoformat())
+    d.save_venue_frame(history, *venue)
+    assert d.load_venue_frame(*venue, as_of=TS).timestamp.tolist() == history.drop(index=1).timestamp.tolist()
+    d.save_venue_frame(history.assign(close=3.), *venue)
+    d.save_parquet(history.drop(index=1), SYMBOL, TF, allow_shrink=True)
+    d.save_parquet(history, SYMBOL, TF)
+    for reader, args in [(d.load_parquet, (SYMBOL, TF)), (d.load_venue_frame, venue)]:
+        with pytest.raises(d.AsOfReconstructionError, match="start a new run"):
+            reader(*args, as_of=TS)
+        pd.testing.assert_frame_equal(reader(*args, as_of=TS + pd.Timedelta(hours=1)), reader(*args))
+
+
+def test_missing_observation_column_stops_pinned_reads_and_replacement(lake: Path) -> None:
+    import pyarrow.parquet as pq
+
+    from forven.dataeng.revisions import FIRST_SEEN
+
+    bars = _frame([_bar(TS, 2., 8., .5, 2., 10.)])
+    d.save_parquet(bars, SYMBOL, TF)
+    path = d.parquet_path(SYMBOL, TF)
+    pq.write_table(pq.read_table(path).drop_columns([FIRST_SEEN]), path)
+    damaged = path.read_bytes()
+    with pytest.raises(d.AsOfReconstructionError, match="history is damaged"):
+        d.load_parquet(SYMBOL, TF, as_of=TS)
+    with pytest.raises(d.AsOfReconstructionError, match="history is damaged"):
+        d.save_parquet(bars, SYMBOL, TF)
+    assert path.read_bytes() == damaged
+    assert d.load_parquet(SYMBOL, TF).close.tolist() == [2.]
+
 
 def test_as_of_reproduces_original_after_restatement(lake):
     d.save_parquet(_frame([_bar(TS, 50000, 51000, 49000, 50500, 10)]), SYMBOL, TF)

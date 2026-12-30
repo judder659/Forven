@@ -148,7 +148,14 @@ def extract_insight(
             return None
         provider, model = route[0]
 
-        response = call_ai_sync(
+        call = call_ai_sync
+        if backtest_result.get("agent_id"):
+            from functools import partial
+            from forven.agent_billing import agent_text_sync
+
+            call = partial(agent_text_sync, agent_id=backtest_result["agent_id"])
+
+        response = call(
             provider=provider,
             model=model,
             prompt=prompt,
@@ -176,11 +183,10 @@ def extract_insight(
 
 
 def maybe_extract(backtest_result: dict) -> None:
-    """Lightweight entry point called after backtest completion.
+    """Queue an optional insight, finishing it within a claimed tool's lifetime."""
+    from contextvars import copy_context
 
-    Checks if the result is worth analyzing, then runs extraction
-    in a background thread to avoid blocking.
-    """
+    from forven.agent_context import current_claim
     from forven.strategies.execution_costs import selection_funding_incomplete
 
     metrics = backtest_result.get("metrics", backtest_result)
@@ -191,8 +197,12 @@ def maybe_extract(backtest_result: dict) -> None:
     if total_trades < MIN_TRADES:
         return
 
-    # Submit to background thread
-    _executor.submit(_extract_and_store, backtest_result)
+    # Keep skill writes serialized and carry the worker's grant into the pool.
+    # A claimed tool already runs off the event loop. Its next model turn must
+    # not mistake this live reservation for one left by an interrupted worker.
+    extraction = _executor.submit(copy_context().run, _extract_and_store, backtest_result)
+    if current_claim.get() is not None:
+        extraction.result()
 
 
 def record_backtest_for_learning(
@@ -215,7 +225,14 @@ def record_backtest_for_learning(
         regime = ""
         if isinstance(config, dict):
             regime = str(config.get("regime", ""))
+        usage = {}
+        if isinstance(config, dict) and config.get("source") == "agent_tool":
+            # Capture attribution before handing work to the extraction thread.
+            from forven.agents.context import _current_agent_id_var
+
+            usage["agent_id"] = _current_agent_id_var.get() or "agent_tool"
         maybe_extract({
+            **usage,
             "strategy_id": strategy_id,
             "strategy_name": str(strategy_name or strategy_id or ""),
             "strategy_type": strategy_type,

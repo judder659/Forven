@@ -1446,11 +1446,9 @@ class DataManager:
         self._fear_greed = FearGreedCollector()
         self._macro = MacroCollector()
         self._btc_dom = BtcDominanceCollector()
-        # Per-cycle cache for active symbol/timeframe discovery. Disabled by
-        # default; each collect_* wraps its body in `self._cycle_cache()` so
-        # repeat look-ups within one cycle hit the DB at most once.
-        self._cycle_cache_active: bool = False
-        self._cycle_cache_store: dict[Any, Any] = {}
+        # Background collectors can overlap on this singleton. A cycle's
+        # memoized lookups must end with the worker that opened it.
+        self._cycle_local = threading.local()
         # Delisted-symbol skip set from the symbol registry (survivorship
         # work): a delisted perp has no new bars, so sweeping it every cycle
         # is pure wasted API budget. TTL-cached; empty when no registry.
@@ -1488,15 +1486,12 @@ class DataManager:
         Nested cycles are handled by save/restore: entering a nested cycle
         starts a fresh cache, exiting restores the previous cache/state.
         """
-        prev_active = self._cycle_cache_active
-        prev_store = self._cycle_cache_store
-        self._cycle_cache_active = True
-        self._cycle_cache_store = {}
+        previous = getattr(self._cycle_local, "store", None)
+        self._cycle_local.store = {}
         try:
             yield
         finally:
-            self._cycle_cache_active = prev_active
-            self._cycle_cache_store = prev_store
+            self._cycle_local.store = previous
 
     # ------------------------------------------------------------------
     # Active symbol/timeframe discovery
@@ -1546,7 +1541,8 @@ class DataManager:
                 rows = conn.execute(
                     """
                     SELECT DISTINCT symbol FROM strategies
-                    WHERE stage IN ('paper', 'paper_trading', 'live_graduated', 'deployed', 'gauntlet', 'active')
+                    WHERE LOWER(TRIM(COALESCE(stage, ''))) IN
+                          ('paper', 'paper_trading', 'live_graduated', 'deployed', 'gauntlet', 'active')
                       AND TRIM(COALESCE(symbol, '')) != ''
                     """
                 ).fetchall()
@@ -1560,12 +1556,15 @@ class DataManager:
                     # maintenance, but the OHLCV keep-alive should prioritize the
                     # currently active trading universe instead of sweeping every
                     # research artifact every 15 minutes.
+                    # SQLite otherwise prefers deleted_at IS NULL and reads nearly
+                    # every report. Unary + excludes that index from planning
+                    # without changing the NULL test, even on legacy profiles.
                     rows = conn.execute(
                         """
                         SELECT DISTINCT symbol FROM backtest_results
                         WHERE created_at >= ?
                           AND TRIM(COALESCE(symbol, '')) != ''
-                          AND deleted_at IS NULL
+                          AND +deleted_at IS NULL
                         """,
                         (cutoff,),
                     ).fetchall()
@@ -1578,10 +1577,8 @@ class DataManager:
 
         return symbols
 
-    # The active-set discovery costs ~1s (DISTINCT over backtest_results with
-    # no created_at index) and is hit by UI endpoints and every collector
-    # cycle. The set changes on strategy/promotion cadence, not per-second —
-    # a short TTL cache removes the repeated scan without staleness risk.
+    # Collectors and UI endpoints share this recent-history lookup. Cache
+    # briefly because promotions and new reports can change the active set.
     _ACTIVE_SYMBOLS_TTL_SECONDS = 60.0
 
     def get_active_symbols(self, *, include_recent_backtests: bool = True) -> set[str]:
@@ -1592,12 +1589,13 @@ class DataManager:
         collection cycle hit the DB at most once; across cycles a 60s TTL
         cache bounds the discovery cost for UI callers.
         """
-        if self._cycle_cache_active:
+        store = getattr(self._cycle_local, "store", None)
+        if store is not None:
             key = ("active_symbols", include_recent_backtests)
-            if key in self._cycle_cache_store:
-                return self._cycle_cache_store[key]
+            if key in store:
+                return store[key]
             val = self._active_symbols_cached(include_recent_backtests)
-            self._cycle_cache_store[key] = val
+            store[key] = val
             return val
         return self._active_symbols_cached(include_recent_backtests)
 
@@ -1610,57 +1608,56 @@ class DataManager:
         self._active_symbols_cache[include_recent_backtests] = (now, val)
         return val
 
-    def _fetch_active_timeframes(self, symbol: str) -> set[str]:
-        """Underlying DB fetch for ``get_active_timeframes``. Bypasses the cycle cache.
+    def _timeframes_for_symbols(self, symbols: set[str]) -> dict[str, set[str]]:
+        """Resolve a discovery batch once, preserving slash, dash and bare market aliases."""
+        import json
 
-        ``strategies.symbol`` is stored in slash form (``BTC/USDT``) but
-        ``DataManager`` keeps its keepalive symbols in filesystem-canonical
-        dash form (``BTC-USDT``). Match both, plus the bare base asset
-        (``BTC``) — earlier corruption bypassed the normalizer and left
-        live rows like ``S01734.symbol = 'BTC'``.
-        """
-        timeframes: set[str] = set()
+        from forven.data import symbol_to_fs
+        from forven.db import get_db
+
+        if not symbols:
+            return {}
+        # A bare asset may match more than one quote pair. A paired row
+        # belongs only to that market, even if both pairs are in this batch.
+        aliases: dict[str, set[str]] = {}
+        result: dict[str, set[str]] = {symbol: set() for symbol in symbols}
+        for symbol in symbols:
+            fs = symbol_to_fs(symbol)
+            pair = fs.replace("-", "/", 1)
+            for alias in (fs, pair, pair.split("/", 1)[0]):
+                aliases.setdefault(alias, set()).add(symbol)
         try:
-            from forven.db import get_db
-            from forven.data import symbol_to_fs
-            fs_symbol = symbol_to_fs(symbol)
-            slash_symbol = fs_symbol.replace("-", "/", 1) if "-" in fs_symbol else fs_symbol
-            base_asset = slash_symbol.split("/", 1)[0] if "/" in slash_symbol else slash_symbol
-            candidates = {fs_symbol, slash_symbol, base_asset}
-            placeholders = ",".join("?" for _ in candidates)
             with get_db() as conn:
                 rows = conn.execute(
-                    f"""
-                    SELECT DISTINCT timeframe FROM strategies
-                    WHERE symbol IN ({placeholders})
-                      AND TRIM(COALESCE(timeframe, '')) != ''
-                      AND LOWER(TRIM(COALESCE(stage, ''))) IN
-                          ('quick_screen','gauntlet','paper','paper_trading','deployed',
-                           'live_graduated','active')
-                    """,
-                    tuple(candidates),
-                ).fetchall()
-                for row in rows:
-                    if row[0]:
-                        timeframes.add(row[0])
+                    """SELECT DISTINCT symbol, timeframe FROM strategies
+                       WHERE LOWER(TRIM(COALESCE(stage, ''))) IN
+                           ('quick_screen','gauntlet','paper','paper_trading','deployed','live_graduated','active')
+                         AND symbol IN (SELECT value FROM json_each(?))
+                         AND TRIM(COALESCE(timeframe, '')) != ''""",
+                    (json.dumps(list(aliases)),),
+                )
+                for alias, timeframe in rows:
+                    for symbol in aliases[alias]:
+                        result[symbol].add(timeframe)
         except Exception as exc:
-            log.warning("get_active_timeframes failed for %s: %s", symbol, exc)
-        # Default fallback timeframes if none found
-        if not timeframes:
-            timeframes = {"1h", "4h"}
-        return timeframes
+            log.warning("get_active_timeframes failed: %s", exc)
+        return {symbol: frames or {"1h", "4h"} for symbol, frames in result.items()}
+
+    def _fetch_active_timeframes(self, symbol: str) -> set[str]:
+        return self._timeframes_for_symbols({symbol})[symbol]
 
     def get_active_timeframes(self, symbol: str) -> set[str]:
         """Return timeframes actively used by strategies for this symbol.
 
         Within a ``_cycle_cache()`` context, results are memoized per symbol.
         """
-        if self._cycle_cache_active:
+        store = getattr(self._cycle_local, "store", None)
+        if store is not None:
             key = ("active_timeframes", symbol)
-            if key in self._cycle_cache_store:
-                return self._cycle_cache_store[key]
+            if key in store:
+                return store[key]
             val = self._fetch_active_timeframes(symbol)
-            self._cycle_cache_store[key] = val
+            store[key] = val
             return val
         return self._fetch_active_timeframes(symbol)
 
@@ -1725,8 +1722,9 @@ class DataManager:
                     log.info("collect_oi: no active strategies, falling back to %d perpetuals", len(symbols))
                 summary: dict[str, Any] = {}
                 tally = _PerSymbolTally()
+                active_frames = self._timeframes_for_symbols(symbols)
                 for symbol in symbols:
-                    timeframes = set(self.get_active_timeframes(symbol)) | research_targets.get(symbol, set())
+                    timeframes = active_frames[symbol] | research_targets.get(symbol, set())
                     for tf in timeframes:
                         if _stream_file_collected(OI_DIR, symbol, f"{tf}.parquet"):
                             continue

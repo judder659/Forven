@@ -16,8 +16,11 @@ Strategy operations (create, backtest, optimize, verdict) go through
 the /backtesting/run endpoint with tool_name and arguments.
 """
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 import logging
 import os
+import sqlite3
 import time
 from urllib.parse import quote
 
@@ -490,6 +493,32 @@ class BacktestingClient:
         return resp.json()
 
 
+@contextmanager
+def _registration_writer(ref: str, receipt: dict) -> Iterator[sqlite3.Connection]:
+    """Keep the verified registration inputs current through the container commit."""
+    from fastapi import HTTPException
+
+    from forven.db import kv_write_scope
+    from forven.strategies.candidate_checks import verify_registration_sources
+    from forven.strategy_creation import current_challenge, interrupt_registration
+
+    try:
+        with kv_write_scope() as conn:
+            yield conn
+            try:
+                verify_registration_sources(conn, current_challenge(ref), receipt)
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Exception as exc:
+        reason = str(exc.detail) if isinstance(exc, HTTPException) else "The strategy registration could not commit."
+        try:
+            interrupt_registration(ref, receipt, reason)
+        except sqlite3.Error:
+            # The completed, unlinked receipt already prevents a retry.
+            log.exception("Could not record the registration rollback for %s", ref)
+        raise
+
+
 def register_backtesting_strategy(
     data: dict, *, name: str | None = None, symbol: str = "", timeframe: str = "1h",
     hypothesis_id: str | None = None, worker_task: tuple[str, str] | None = None,
@@ -663,7 +692,20 @@ def register_backtesting_strategy(
     if status_reason:
         note_lines.append(f"Untestable — created in the graveyard: {status_reason}")
 
-    with get_db() as conn:
+    receipt = None
+    if worker_task:
+        from forven.strategy_creation import verify_challenge_registration
+
+        try:
+            receipt = verify_challenge_registration(
+                worker_task[1], hypothesis_id=linked_hypothesis_id, kind=strategy_type,
+                params=certification.canonical_params, market=strategy_symbol, timeframe=strategy_timeframe,
+                parent_strategy_id=parent_strategy_id, stage=target_stage,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    with _registration_writer(worker_task[1], receipt) if receipt and worker_task else get_db() as conn:
         lineage_error = parent_strategy_lineage_error(conn, parent_strategy_id)
         if lineage_error:
             raise HTTPException(status_code=422, detail=f"{lineage_error}. The strategy was NOT created.")
@@ -688,7 +730,7 @@ def register_backtesting_strategy(
         if worker_task:
             from forven.db import kv_read_scope
             from forven.strategies.candidate_checks import CREATION_TASK_TYPES, validate_agent_registration
-            from forven.strategy_creation import _creation_task, declared_registration_error
+            from forven.strategy_creation import _creation_task, declared_registration_error, link_challenge_registration
 
             # The INSERT holds the writer lock. Recheck ownership and the
             # actual stored market before committing either side of the link.
@@ -700,13 +742,24 @@ def register_backtesting_strategy(
             with kv_read_scope(connection=conn):
                 if error := validate_agent_registration(agent, ref, symbol=row["symbol"]):
                     raise HTTPException(status_code=409, detail=error)
-                if error := declared_registration_error(ref, linked_hypothesis_id, candidate=row):
+                if error := declared_registration_error(ref, linked_hypothesis_id, candidate=row, receipt=receipt):
                     raise HTTPException(status_code=409, detail=error)
-            conn.execute(
-                """UPDATE strategies SET origin_agent_id=?, origin_model=(
-                       SELECT COALESCE(NULLIF(model_id, ''), model) FROM agents WHERE id=?
-                   ) WHERE id=?""", (agent, agent, strategy_id),
-            )
+                if receipt:
+                    link_challenge_registration(task["id"], strategy_id, receipt)
+            if receipt:
+                # The scheduled hypothesis records the authoring call. The
+                # configured model may have changed or never handled this task.
+                conn.execute(
+                    """UPDATE strategies SET origin_agent_id=?, origin_model=(
+                           SELECT origin_model_id FROM hypotheses WHERE id=?
+                       ) WHERE id=?""", (agent, linked_hypothesis_id, strategy_id),
+                )
+            else:
+                conn.execute(
+                    """UPDATE strategies SET origin_agent_id=?, origin_model=(
+                           SELECT COALESCE(NULLIF(model_id, ''), model) FROM agents WHERE id=?
+                       ) WHERE id=?""", (agent, agent, strategy_id),
+                )
             conn.execute(
                 "UPDATE agent_tasks SET strategy_id=COALESCE(strategy_id, ?) WHERE id=?",
                 (strategy_id, task["id"]),
@@ -776,6 +829,10 @@ def register_backtesting_strategy(
         "untestable_reason": status_reason,
         "risk_warning": risk_warning,
         "gauntlet_workflow_id": gauntlet_workflow_id,
+        **({"trade_check": (
+            f"{receipt['trades']} trades on {row['symbol']} {strategy_timeframe} (minimum {receipt['minimum']}). "
+            f"{receipt['screen']}. " + " ".join(receipt["screen_failures"])
+        ).strip()} if receipt else {}),
     }
 
 

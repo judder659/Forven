@@ -1,5 +1,10 @@
 """Read-only workflow predicates shared by scheduler and inventory."""
 
+# Broad recovery sweeps need only a handful of statuses. Filter on the
+# existing narrow index before reading step bodies (including large JSON).
+# init_gauntlet_schema installs it on new and upgraded profiles.
+STEP_STATUS_SCAN_SQL = "gauntlet_steps st INDEXED BY idx_gauntlet_steps_workflow_status"
+
 OPERATOR_STAGES = (
     "paper", "paper_trading", "papertrading", "paper-trading", "paper_queued", "paper_running",
     "paper_evaluated", "paper_staging", "probation", "live_graduated", "deployed", "live", "execution", "promoted",

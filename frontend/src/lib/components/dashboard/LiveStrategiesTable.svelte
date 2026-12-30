@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { coverageNote, measuredNet } from '$lib/utils/netMeasurement';
 	/**
 	 * One row per live strategy: is it holding, watching, blocked or not being
 	 * scanned, what it has made net of costs, and why its entries were refused.
@@ -146,8 +147,11 @@
 									<span class="text-red-400" title="Orders that failed at the exchange">· {trades.failed} failed</span>
 								{/if}
 							</td>
-							<td class="px-3 py-1.5 text-right font-mono font-bold {pnlTone(trades.closed ? trades.net_pnl_usd : null)}">
-								{trades.closed ? formatUsd(trades.net_pnl_usd, true) : '—'}
+							<td class="px-3 py-1.5 text-right font-mono font-bold {pnlTone(trades.closed ? measuredNet(trades) : null)}">
+								{trades.closed ? formatUsd(measuredNet(trades), true) : '—'}
+								{#if coverageNote(trades)}
+									<div class="text-[10px] font-normal text-amber-300">{coverageNote(trades)}</div>
+								{/if}
 								{#if trades.win_rate !== null}
 									<div class="text-[10px] font-normal text-sc-ink3">win {formatPct(trades.win_rate, 0)}</div>
 								{/if}

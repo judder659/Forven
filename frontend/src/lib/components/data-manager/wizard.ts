@@ -3,7 +3,7 @@
  * choices into request items and checking them before anything is sent. The
  * server stays the authority (estimates, refusals, timeframe inference).
  */
-import type { DataStream, DownloadRequestItem, HistoryRequest, ImportPreview, VenueTarget } from '$lib/api/dataManagerTypes';
+import type { DataStream, DownloadEstimateResponse, DownloadRequestItem, HistoryRequest, ImportPreview, VenueTarget } from '$lib/api/dataManagerTypes';
 
 export type HistoryChoice =
 	| { mode: 'all' }
@@ -116,6 +116,18 @@ export function buildDownloadItems(draft: MarketDraft, now: number = Date.now())
 		history,
 		...(draft.streams.length && timeframe === carrier ? { streams: [...draft.streams] } : {}),
 	}));
+}
+
+/** Match the server's normalized echo, including the exact UTC window and stream carrier. */
+export function matchesEstimate(items: DownloadRequestItem[], response: DownloadEstimateResponse): boolean {
+	const key = ({ symbol, timeframe, venue, history, streams }: DownloadRequestItem) => JSON.stringify([
+		normalizeSymbol(symbol), timeframe, venue, history.mode,
+		history.mode === 'days' ? history.days : null,
+		history.mode === 'range' ? [history.start, history.end] : null,
+		streams ?? [],
+	]);
+	return items.length > 0 && items.length === response.estimates.length &&
+		response.estimates.every(({ item }, index) => key(item) === key(items[index]));
 }
 
 export function validateMarketDraft(draft: MarketDraft, target: VenueTarget | null, now: number = Date.now()): string[] {

@@ -217,7 +217,10 @@ def test_patching_ensure_result_data_dir_on_api_core_redirects_artifact_writes(t
 
     written = json.loads((tmp_path / "seam-rid_chart.json").read_text(encoding="utf-8"))
     assert written["result_id"] == "seam-rid"
-    assert (tmp_path / "seam-job_chart.json").exists()
+    assert not (tmp_path / "seam-job_chart.json").exists()
+
+    bt._write_backtest_chart_artifacts("", "seam-job-only", {"bars": [], "strategy_name": "S"})
+    assert (tmp_path / "seam-job-only_chart.json").exists()
 
 
 def test_patching_get_db_on_api_core_redirects_the_row_writers(monkeypatch):

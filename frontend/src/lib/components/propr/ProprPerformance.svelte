@@ -25,10 +25,11 @@
 	});
 	$: scoreTrades = [...scorecard.trades].reverse();
 	$: visibleTrades = scoreTrades.slice(0, trades);
-	$: closed = scoreTrades.filter(t => !t.venue_open);
+	$: closed = scoreTrades.filter(t => !t.venue_open && !t.result_pending && measured(t.pnl_usd));
+	$: pendingResults = scoreTrades.filter(t => t.result_pending).length;
 	$: measuredR = closed.map(t => t.r).filter(measured);
 	$: totalR = measuredR.length ? measuredR.reduce((sum, value) => sum + value, 0) : null;
-	$: winRate = closed.length ? (closed.filter(t => t.pnl_usd > 0).length / closed.length * 100).toFixed(1) + '%' : '—';
+	$: winRate = closed.length ? (closed.filter(t => measured(t.pnl_usd) && t.pnl_usd > 0).length / closed.length * 100).toFixed(1) + '%' : '—';
 	$: account = scorecard.account;
 </script>
 
@@ -46,12 +47,19 @@
 			<span class="text-[11px] text-sc-ink3">Venue fills · {fmtWhen(scorecard.ledger_refreshed_at)}</span>
 		{/if}
 	</div>
-	{#if measured(account?.change_usd)}
+	{#if measured(account?.trading_net_usd) || scorecard.fidelity?.trades}
 		<div class="flex flex-wrap gap-x-5 gap-y-2 rounded-md bg-sc-panel2 px-3 py-2 text-xs text-sc-ink2">
-			<span>Trading after fees <strong class={toneOf(account.trading_net_usd)}>{signedUsd(account.trading_net_usd)}</strong></span>
-			<span title="Account change less trading results">Other changes <strong class={toneOf(account.other_usd)}>{signedUsd(account.other_usd)}</strong></span>
+			{#if measured(account?.trading_net_usd)}
+				<span>Trading after fees <strong class={toneOf(account.trading_net_usd)}>{signedUsd(account.trading_net_usd)}</strong></span>
+			{/if}
+			{#if measured(account?.other_usd)}
+				<span title="Account change less trading results">Other changes <strong class={toneOf(account.other_usd)}>{signedUsd(account.other_usd)}</strong></span>
+			{/if}
+			{#if account?.unattributed?.positions || account?.unattributed?.realized_usd || account?.unattributed?.fees_usd}
+				<span>Unmatched venue fills · {signedUsd(account.unattributed.realized_usd - account.unattributed.fees_usd)} after fees</span>
+			{/if}
 			{#if scorecard.fidelity?.trades}
-				<span>Matched fills · Propr {fmtR(scorecard.fidelity.mirror_sum_r)} / source {fmtR(scorecard.fidelity.source_sum_r)} over {scorecard.fidelity.trades} {scorecard.fidelity.trades === 1 ? 'trade' : 'trades'}</span>
+				<span>Matched fills · Propr {fmtR(scorecard.fidelity.mirror_sum_r, 3)} / source {fmtR(scorecard.fidelity.source_sum_r, 3)} over {scorecard.fidelity.trades} {scorecard.fidelity.trades === 1 ? 'trade' : 'trades'}</span>
 			{/if}
 		</div>
 	{/if}
@@ -119,6 +127,7 @@
 							<td data-label="Propr closes" class="py-1.5 pr-3 text-right text-sc-ink2">
 								{row.mirror.closed}
 								{#if row.mirror.closed}<span class="text-sc-ink3">· {row.mirror.wins} won</span>{/if}
+								{#if row.mirror.pending}<div class="text-amber-400">{row.mirror.pending} awaiting fills</div>{/if}
 							</td>
 							<td data-label="Propr P&L" class={`py-1.5 pr-3 text-right ${toneOf(row.mirror.pnl_usd)}`}>
 								{row.mirror.closed ? signedUsd(row.mirror.pnl_usd) : '—'}
@@ -161,7 +170,8 @@
 			<span class="text-[11px] text-sc-ink3">{fmtWhen(scoreTrades[scoreTrades.length - 1].opened_at)} – {fmtWhen(scoreTrades[0].opened_at)}</span>
 		</div>
 		<div class="flex flex-wrap gap-3 text-xs text-sc-ink2">
-			<span>{closed.length} closed · {winRate} won</span>
+			<span>{closed.length} verified {closed.length === 1 ? 'close' : 'closes'}{closed.length ? ' · ' + winRate + ' won' : ''}</span>
+			{#if pendingResults}<span class="text-amber-400">{pendingResults} awaiting closing fills or fees</span>{/if}
 			<span class={toneOf(totalR)}>{fmtR(totalR)} across {measuredR.length} measured {measuredR.length === 1 ? 'close' : 'closes'}</span>
 			<span class="text-sc-ink3">Latest {scoreTrades.length} mirrored {scoreTrades.length === 1 ? 'trade' : 'trades'}, up to 200</span>
 		</div>
@@ -179,7 +189,7 @@
 					</tr>
 				</thead>
 				<tbody>
-					{#each visibleTrades as t (t.trade_id)}
+					{#each visibleTrades as t (t.order_id ?? t.trade_id)}
 						<tr class="border-b border-sc-line text-sc-ink2">
 							<td data-label="Opened" class="py-1 pr-2 text-sc-ink3">{fmtWhen(t.opened_at)}</td>
 							<td data-label="Strategy" class="py-1 pr-2">{t.strategy_id} <span class="text-sc-ink3">({t.execution_type})</span></td>
@@ -191,7 +201,7 @@
 								{/if}
 							</td>
 							<td data-label="Entry → exit" class="py-1 pr-2 text-right">
-								{fmtPrice(t.entry_fill)} → {t.venue_open ? 'open' : fmtPrice(t.exit_fill)}
+								{fmtPrice(t.entry_fill)} → {t.venue_open ? 'open' : t.result_pending ? 'unverified' : fmtPrice(t.exit_fill)}
 							</td>
 							<td data-label="P&L" class={`py-1 pr-2 text-right ${t.venue_open ? 'text-sc-ink3' : toneOf(t.pnl_usd)}`}>
 								{t.venue_open ? '—' : signedUsd(t.pnl_usd)}

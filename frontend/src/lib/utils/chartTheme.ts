@@ -3,6 +3,7 @@
 export const CHART_THEME = {
 	background: 'transparent',
 	text: '#95a6bd',
+	accent: '#85b6ff',
 	grid: '#253246',
 	border: '#384960',
 	fontFamily: "'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",

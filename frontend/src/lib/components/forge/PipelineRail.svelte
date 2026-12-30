@@ -12,6 +12,7 @@
 	export let statusByStage: Record<RailStage, Partial<Record<ForgeStatusKey, number>>>;
 	export let flow: FlowSummary | null = null;
 	export let detailed = false;
+	export let sharedPool = false;
 	export let windowLabel = '24h';
 	export let paper: BookTotals | null = null;
 	export let live: LiveTotals | null = null;
@@ -26,24 +27,25 @@
 
 	const dispatch = createEventDispatcher<{ stage: string }>();
 
-	const LABELS: Record<RailStage, string> = {
+	let LABELS: Record<RailStage, string>;
+	$: LABELS = {
 		quick_screen: 'Quick screen',
 		gauntlet: 'Gauntlet',
 		paper: 'Paper',
-		probation: 'Live · probation',
-		live_graduated: 'Live · full size',
+		probation: sharedPool ? 'Live checks & pauses' : 'Live · probation',
+		live_graduated: 'Live',
 	};
-	const ORDER: ForgeStatusKey[] = ['awaiting_operator', 'blocked_merit', 'slot_contention', 'ready', 'in_flight', 'waiting_evidence', 'probation', 'live', 'unknown'];
+	const ORDER: ForgeStatusKey[] = ['awaiting_operator', 'entries_held', 'blocked_merit', 'slot_contention', 'ready', 'in_flight', 'waiting_evidence', 'probation', 'live', 'unknown'];
 
 	// Takes the tallies as an argument so the template re-runs it when they change.
-	function segments(byStage: typeof statusByStage, stage: RailStage) {
+	function segments(byStage: typeof statusByStage, stage: RailStage, sharedPool: boolean) {
 		const tally = byStage?.[stage] ?? {};
 		const total = ORDER.reduce((sum, key) => sum + (tally[key] ?? 0), 0);
 		return ORDER.filter((key) => (tally[key] ?? 0) > 0).map((key) => ({
 			key,
 			count: tally[key] ?? 0,
 			share: total > 0 ? (tally[key] ?? 0) / total : 0,
-			meta: STATUS_META[key],
+			meta: sharedPool && key === 'probation' ? { ...STATUS_META[key], label: 'Live checks', short: 'checks' } : STATUS_META[key],
 		}));
 	}
 
@@ -66,7 +68,7 @@
 	<div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-[repeat(5,minmax(0,1fr))_minmax(0,1.05fr)]">
 		{#each RAIL_STAGES as stage, index (stage)}
 			{@const f = stage === 'probation' ? null : (flow?.byStage[stage] ?? null)}
-			{@const segs = segments(statusByStage, stage)}
+			{@const segs = segments(statusByStage, stage, sharedPool)}
 			<button
 				type="button"
 				class="group relative grid min-w-0 content-start gap-1.5 border-b border-r border-sc-line px-4 pb-3 pt-3 text-left transition-colors hover:bg-sc-hover lg:border-b-0 {selected === stage ? 'bg-sc-panel2 shadow-[inset_0_-3px_0_0_#85b6ff]' : ''}"
@@ -101,7 +103,7 @@
 				{/if}
 				<div class="extra mt-0.5 grid gap-0.5 border-t border-sc-line pt-1.5 text-[11px] leading-snug">
 					{#if stage === 'probation'}
-						<span class="text-sc-ink2">Live at reduced size</span>
+						<span class="text-sc-ink2">Live checks and pauses</span>
 						{#if flow}<span class="text-sc-ink3"><b class="font-plex-mono font-medium text-sc-ink">{n(flow.byStage.live_graduated.entered)}</b> started in the last {windowLabel}</span>{/if}
 					{:else if !f}
 						<span class="text-sc-ink4">Loading flow…</span>
@@ -109,7 +111,7 @@
 						<span class="text-sc-ink2"><b class="font-plex-mono font-medium text-sc-ink">{n(flow?.screened)}</b> screened{#if f.passRate !== null}<span class="text-sc-ink3"> · {pct(f.passRate)} pass</span>{/if}</span>
 						<span class="text-sc-ink3"><b class="font-plex-mono font-medium text-[#f2956f]">{n(f.archived)}</b> to graveyard</span>
 					{:else if stage === 'live_graduated'}
-						<span class="text-sc-ink2">After probation</span>
+						<span class="text-sc-ink2">{sharedPool ? 'Shared capital' : 'Outside probation'}</span>
 						<span class="text-sc-ink3"><b class="font-plex-mono font-medium {f.archived > 0 ? 'text-[#f2956f]' : 'text-sc-ink2'}">{n(f.archived)}</b> to graveyard</span>
 					{:else}
 						<span class="text-sc-ink2"><b class="font-plex-mono font-medium text-sc-ink">{n(f.entered)}</b> entered{#if f.passRate !== null}<span class="text-sc-ink3"> · {pct(f.passRate)} pass</span>{/if}</span>
@@ -117,11 +119,11 @@
 					{/if}
 					{#if stage === 'paper' && paper}
 						<span class="text-sc-ink3" title="Realized P&L across every paper session, booked net on each strategy's simulated paper book. Not wallet money.">
-							Paper book <b class={`font-plex-mono font-medium ${signClass(paper.pnlUsd)}`}>{fmtUsd(paper.pnlUsd, 0)}</b>{#if paper.open > 0} · {paper.open} open{/if}
+							Paper book <b class={`font-plex-mono font-medium ${signClass(paper.pnlUsd)}`}>{paper.coverage || fmtUsd(paper.pnlUsd, 0)}</b>{#if paper.open > 0} · {paper.open} open{/if}
 						</span>
 					{:else if stage === 'live_graduated' && live}
 						<span class="text-sc-ink3" title="Realized live P&L in wallet dollars, net of recorded fees and funding. Not the wallet balance.">
-							All live P&amp;L <b class={`font-plex-mono font-medium ${signClass(live.pnlUsd)}`}>{fmtUsd(live.pnlUsd, 2)}</b>{#if live.open > 0} · {live.open} in position{/if}
+							All live P&amp;L <b class={`font-plex-mono font-medium ${signClass(live.pnlUsd)}`}>{live.coverage || fmtUsd(live.pnlUsd, 2)}</b>{#if live.open > 0} · {live.open} in position{/if}
 						</span>
 					{/if}
 				</div>

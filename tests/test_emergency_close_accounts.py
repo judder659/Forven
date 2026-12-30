@@ -13,9 +13,17 @@ import pytest
 
 from forven import db
 from forven.exchange import books, hyperliquid as hl, risk
+from forven.exchange.entry_guard import account_tag
 from tests.test_engine_audit_phase1 import _patch_hl
 
 VAULT = "0x" + "b2" * 20
+MASTER_WALLET = (True, account_tag("master"))
+BOOK_WALLET = (True, account_tag(VAULT))
+
+
+@pytest.fixture(autouse=True)
+def _recording_wallet(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(hl, "_configured_main_wallet", lambda: "master")
 
 
 def _insert(key: str, book: str | None, *, direction: str = "long", kind: str = "live") -> None:
@@ -63,12 +71,12 @@ def two_wallets(forven_db: Path, monkeypatch: pytest.MonkeyPatch) -> Mock:
 def test_failure_in_one_wallet_cannot_be_settled_by_another(
     two_wallets: Mock, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    submit = Mock(side_effect=[_receipt(101), *[{"error": "rejected"}] * 3])
+    submit = Mock(side_effect=[_receipt(101), *[{"error": "rejected", "ioc_rejected": True}] * 3])
     monkeypatch.setattr(hl, "close_position", submit)
     results = risk.close_all_positions()
     assert submit.call_args_list == [
-        call("BTC", 1.0, "sell", slippage_bps=300.0),
-        *[call("BTC", 1.0, "sell", slippage_bps=tier, vault_address=VAULT) for tier in (300, 600, 1000)],
+        call("BTC", 1.0, "sell", expected_wallet=MASTER_WALLET, slippage_bps=300.0),
+        *[call("BTC", 1.0, "sell", expected_wallet=BOOK_WALLET, slippage_bps=tier, vault_address=VAULT) for tier in (300, 600, 1000)],
     ]
     assert _state() == {
         "master": ("CLOSED", 101.0, False), "bot": ("OPEN", None, True), "paper": ("OPEN", None, False),
@@ -90,7 +98,7 @@ def test_unreadable_account_is_reported_and_keeps_its_exposure(
     assert _state()["bot"] == ("OPEN", None, False)
     assert _state()["master"] == ("CLOSED", 103, False)
     two_wallets.assert_called_once_with("master")
-    submit.assert_called_once_with("BTC", 1.0, "sell", slippage_bps=300.0)
+    submit.assert_called_once_with("BTC", 1.0, "sell", expected_wallet=MASTER_WALLET, slippage_bps=300.0)
     assert len([row for row in results if row.get("error") and row.get("close_pending")]) == 1
     assert "secret" not in str(results)
 
@@ -102,7 +110,7 @@ def test_failed_position_read_must_not_interrupt_remaining_wallets(
     submit = Mock(return_value=_receipt(110))
     monkeypatch.setattr(hl, "close_position", submit)
     results = risk.close_all_positions()
-    submit.assert_called_once_with("BTC", 1.0, "sell", slippage_bps=300.0, vault_address=VAULT)
+    submit.assert_called_once_with("BTC", 1.0, "sell", expected_wallet=BOOK_WALLET, slippage_bps=300.0, vault_address=VAULT)
     assert any(row.get("close_pending") for row in results)
     assert _state()["master"] == ("OPEN", None, False)
     assert _state()["bot"] == ("CLOSED", 110, False)
@@ -113,7 +121,7 @@ def test_close_cannot_capture_a_newer_trade_or_an_unmapped_book(
 ) -> None:
     _insert("original", "main")
     _insert("unknown", "oldwallet")
-    monkeypatch.setattr(hl, "get_positions", lambda: _positions())
+    monkeypatch.setattr(hl, "get_positions", lambda **_: _positions())
     monkeypatch.setattr(risk, "_live_netting_on", lambda: False)
 
     def settle(*args: Any, **kwargs: Any) -> dict:
@@ -135,8 +143,8 @@ def test_partial_fill_prices_are_weighted_for_the_correct_book(
     monkeypatch.setattr(hl, "close_position", submit)
     risk.close_all_positions()
     assert submit.call_args_list == [
-        call("BTC", 1.0, "sell", slippage_bps=300.0),
-        call("BTC", 0.75, "sell", slippage_bps=600.0),
+        call("BTC", 1.0, "sell", expected_wallet=MASTER_WALLET, slippage_bps=300.0),
+        call("BTC", 0.75, "sell", expected_wallet=MASTER_WALLET, slippage_bps=600.0),
     ]
     assert _state()["master"] == ("CLOSED", 102.5, False)
     assert _state()["bot"] == ("OPEN", None, False)
@@ -147,13 +155,13 @@ def test_unmatched_exposure_stays_for_reconciliation(
     forven_db: Path, monkeypatch: pytest.MonkeyPatch, snapshot_size: float,
 ) -> None:
     _insert("different", "main")
-    monkeypatch.setattr(hl, "get_positions", lambda: _positions(snapshot_size))
+    monkeypatch.setattr(hl, "get_positions", lambda **_: _positions(snapshot_size))
     submit = Mock(return_value=_receipt(104, abs(snapshot_size)))
     monkeypatch.setattr(hl, "close_position", submit)
     monkeypatch.setattr(risk, "_live_netting_on", lambda: False)
     results = risk.close_all_positions()
     submit.assert_called_once_with(
-        "BTC", abs(snapshot_size), "buy" if snapshot_size < 0 else "sell", slippage_bps=300.0,
+        "BTC", abs(snapshot_size), "buy" if snapshot_size < 0 else "sell", expected_wallet=MASTER_WALLET, slippage_bps=300.0,
     )
     assert _state()["different"] == ("OPEN", None, True)
     assert results[0]["close_pending"] and results[0]["error"]
@@ -176,7 +184,7 @@ def test_malformed_price_is_not_booked_even_when_the_quantity_filled(
     forven_db: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _insert("bad", "main")
-    monkeypatch.setattr(hl, "get_positions", lambda: _positions())
+    monkeypatch.setattr(hl, "get_positions", lambda **_: _positions())
     submit = Mock(return_value={"filled_size": 1, "exit_price": True, "mid": 100})
     monkeypatch.setattr(hl, "close_position", submit)
     monkeypatch.setattr(risk, "_live_netting_on", lambda: False)
@@ -191,11 +199,11 @@ def test_ledger_failure_does_not_disarm_the_emergency_exit(
 ) -> None:
     monkeypatch.setattr(risk, "get_db", Mock(side_effect=sqlite3.OperationalError("unreadable")))
     monkeypatch.setattr(risk, "_live_netting_on", lambda: False)
-    monkeypatch.setattr(hl, "get_positions", lambda: _positions())
+    monkeypatch.setattr(hl, "get_positions", lambda **_: _positions())
     submit = Mock(return_value=_receipt(100))
     monkeypatch.setattr(hl, "close_position", submit)
     results = risk.close_all_positions()
-    submit.assert_called_once_with("BTC", 1.0, "sell", slippage_bps=300.0)
+    submit.assert_called_once_with("BTC", 1.0, "sell", expected_wallet=MASTER_WALLET, slippage_bps=300.0)
     assert any(row.get("error") and row.get("close_pending") for row in results)
 
 
@@ -208,11 +216,11 @@ def test_failed_pending_marker_cannot_interrupt_remaining_exits(
         return {"updated": True}
 
     monkeypatch.setattr(risk, "mark_trade_pending_close_reconcile", marker)
-    submit = Mock(side_effect=[*[{"error": "rejected"}] * 3, _receipt(100)])
+    submit = Mock(side_effect=[*[{"error": "rejected", "ioc_rejected": True}] * 3, _receipt(100)])
     monkeypatch.setattr(hl, "close_position", submit)
     results = risk.close_all_positions()
     assert submit.call_count == 4
-    assert submit.call_args == call("BTC", 1.0, "sell", slippage_bps=300.0, vault_address=VAULT)
+    assert submit.call_args == call("BTC", 1.0, "sell", expected_wallet=BOOK_WALLET, slippage_bps=300.0, vault_address=VAULT)
     assert _state()["bot"] == ("CLOSED", 100.0, False)
     assert _state()["master"][0] == "OPEN"
     assert any(row.get("error") and row.get("close_pending") for row in results)
@@ -231,7 +239,10 @@ def test_direction_books_preserve_exact_venue_orders_and_sdk_signatures(
     _patch_hl(monkeypatch, hl, exchange)
     monkeypatch.setattr(risk, "_live_netting_on", lambda: False)
     monkeypatch.setattr(hl, "get_positions", lambda **kwargs: _positions(-1 if kwargs.get("account_address") else 1))
-    route = Mock(return_value=(exchange, object(), wallet.address))
+    # The SDK resolves each signed sub-account order to its vault, not the
+    # master wallet. Return that same identity to the receipt verifier.
+    monkeypatch.setattr(hl, "_configured_main_wallet", lambda: wallet.address)
+    route = Mock(side_effect=lambda testnet, vault_address=None: (exchange, object(), vault_address or wallet.address))
     monkeypatch.setattr(hl, "_exchange_for_trading", route)
 
     def filled(coin: str, buy: bool, size: float, *args: Any, **kwargs: Any) -> dict:

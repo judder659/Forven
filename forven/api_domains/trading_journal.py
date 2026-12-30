@@ -15,6 +15,7 @@ One timeline per mode, built from the local database only:
 from __future__ import annotations
 
 import json
+import math
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -23,6 +24,7 @@ from forven.api_domains.live_fleet import (
     _check_mode,
     _parse_ts,
     _reason_key,
+    _trade_mode_sql,
     fleet_strategy_rows,
     held_at,
     is_transient_refusal,
@@ -31,7 +33,8 @@ from forven.api_domains.live_fleet import (
     trade_intervals,
 )
 from forven.db import get_db
-from forven.trade_accounting import net_pnl_sql
+from forven.portfolio.scanner_reporting import results_table
+from forven.trade_accounting import install_report_clock, reported_trades_sql
 
 EPISODE_GAP = timedelta(hours=6)
 MAX_DAYS = 90
@@ -52,29 +55,24 @@ def _num(value: object) -> float | None:
         number = float(value)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return None
-    return number if number == number else None
+    return number if math.isfinite(number) else None
 
 
 def _trade_events(conn: Any, mode: str, since: datetime, strategy_id: str | None) -> list[dict[str, Any]]:
-    pnl = net_pnl_sql()
     params: list[Any] = [mode, since.isoformat(), since.isoformat()]
     scope = ""
     if strategy_id:
         scope = " AND COALESCE(strategy_id, strategy) = ?"
         params.append(strategy_id)
-    rows = conn.execute(
-        f"""
-        SELECT id, COALESCE(strategy_id, strategy) AS sid, asset, direction, status, size, leverage,
-          entry_price, exit_price, signal_entry_price, signal_exit_price,
-          entry_slippage_bps, exit_slippage_bps, opened_at, closed_at, failure_reason, book,
-          signal_data,
-          CASE WHEN UPPER(COALESCE(status, '')) = 'CLOSED' THEN ({pnl}) END AS net_pnl_usd
-        FROM trades
-        WHERE LOWER(COALESCE(execution_type, '')) = ?
-          AND (datetime(opened_at) >= datetime(?) OR datetime(closed_at) >= datetime(?)){scope}
-        """,
-        params,
-    ).fetchall()
+    install_report_clock(conn)
+    reports = reported_trades_sql(
+        "id, COALESCE(strategy_id, strategy) AS sid, asset, direction, status, "
+        "entry_price, exit_price, signal_entry_price, signal_exit_price, "
+        "entry_slippage_bps, exit_slippage_bps, opened_at, closed_at, failure_reason, book, signal_data",
+        f"WHERE {_trade_mode_sql(mode)} AND "
+        f"(report_utc(opened_at)>=report_utc(?) OR report_utc(closed_at)>=report_utc(?)){scope}",
+    )
+    rows = conn.execute(f"SELECT *, net AS net_pnl_usd FROM ({reports})", params).fetchall()
     events: list[dict[str, Any]] = []
     for row in rows:
         data = _signal_data(row["signal_data"])
@@ -99,18 +97,20 @@ def _trade_events(conn: Any, mode: str, since: datetime, strategy_id: str | None
                 "failure_reason": row["failure_reason"],
             })
             continue
-        events.append({
-            **base,
-            "kind": "opened",
-            "at": row["opened_at"],
-            "price": _num(row["entry_price"]),
-            "signal_price": _num(row["signal_entry_price"]),
-            "slippage_bps": _num(row["entry_slippage_bps"]),
-            "stop_price": exchange_stop if exchange_stop is not None else stop,
-            "take_profit_price": _num(data.get("take_profit_price") or data.get("take_profit")),
-            "risk_usd": _num(data.get("sizing_loss_at_stop_usd")),
-            "source": data.get("source"),
-        })
+        # A partial child closes part of its parent's single entry.
+        if data.get("partial_of") is None:
+            events.append({
+                **base,
+                "kind": "opened",
+                "at": row["opened_at"],
+                "price": _num(row["entry_price"]),
+                "signal_price": None if data.get("entry_reference_unavailable") else _num(row["signal_entry_price"]),
+                "slippage_bps": None if data.get("entry_reference_unavailable") else _num(row["entry_slippage_bps"]),
+                "stop_price": exchange_stop if exchange_stop is not None else stop,
+                "take_profit_price": _num(data.get("take_profit_price") or data.get("take_profit")),
+                "risk_usd": _num(data.get("sizing_loss_at_stop_usd")),
+                "source": data.get("source"),
+            })
         if status == "CLOSED" and row["closed_at"]:
             net = _num(row["net_pnl_usd"])
             events.append({
@@ -118,10 +118,11 @@ def _trade_events(conn: Any, mode: str, since: datetime, strategy_id: str | None
                 "kind": "closed",
                 "at": row["closed_at"],
                 "price": _num(row["exit_price"]),
-                "signal_price": _num(row["signal_exit_price"]),
-                "slippage_bps": _num(row["exit_slippage_bps"]),
+                "signal_price": None if data.get("exit_reference_unavailable") else _num(row["signal_exit_price"]),
+                "slippage_bps": None if data.get("exit_reference_unavailable") else _num(row["exit_slippage_bps"]),
                 "stop_price": exchange_stop if exchange_stop is not None else stop,
-                "net_pnl_usd": round(net, 4) if net is not None else None,
+                "net_pnl_usd": net,
+                "measurement_status": row["measurement_status"],
                 "close_reason": data.get("close_reason"),
                 "exit_recovered_from": data.get("exit_recovered_from"),
             })
@@ -138,10 +139,12 @@ def _refusal_episodes(
         return []
     ids = ",".join("?" for _ in strategy_ids)
     nb = ",".join("?" for _ in NOT_BLOCKS)
+    results = results_table(conn, live=mode == "live")
+    sizing = "CASE WHEN id < 0 THEN metrics_json END" if results == "scanner_execution_results" else "NULL"
     rows = conn.execute(
         f"""
-        SELECT ts, strategy_id, signal_type, price, block_reason
-        FROM scanner_signal_results
+        SELECT ts, strategy_id, signal_type, price, block_reason, {sizing} AS sizing
+        FROM {results}
         WHERE strategy_id IN ({ids}) AND ts >= ?
           AND matched = 1 AND executed = 0 AND signal_type IN ('entry', 'exit')
           AND COALESCE(block_reason, '') NOT IN ({nb})
@@ -150,16 +153,19 @@ def _refusal_episodes(
         (*strategy_ids, since.strftime(_SCANNER_TS_FORMAT), *NOT_BLOCKS),
     ).fetchall()
     episodes: list[dict[str, Any]] = []
-    # One open episode per (strategy, signal, reason): a stray different refusal
-    # in between does not split a run of the same one.
-    open_by_key: dict[tuple[str, str, str], dict[str, Any]] = {}
+    # A new candle or direction is a distinct intent, even if both entries
+    # were too small. Older unstructured refusals keep the time-gap rule.
+    open_by_key: dict[tuple[str, str, str, str], dict[str, Any]] = {}
     intervals_by_sid: dict[str, list[tuple[datetime, datetime | None]]] = {}
     for row in rows:
         ts = _parse_ts(row["ts"])
         if ts is None:
             continue
         reason = str(row["block_reason"])
-        key = (str(row["strategy_id"]), str(row["signal_type"]), _reason_key(reason))
+        metadata = _signal_data(row["sizing"])
+        receipt = metadata.get("portfolio_decision_id")
+        key = (str(row["strategy_id"]), str(row["signal_type"]), _reason_key(reason),
+               str(metadata.get("intent_id") or ""))
         current = open_by_key.get(key)
         if current is not None and ts - current["_last"] <= EPISODE_GAP:
             current["count"] += 1
@@ -167,6 +173,8 @@ def _refusal_episodes(
             current["_last"] = ts
             current["last_price"] = _num(row["price"])
             current["reason"] = reason
+            if receipt:
+                current["portfolio_decision_id"] = receipt
             if current["_positioned_known"] and not current["positioned"]:
                 current["positioned"] = held_at(current["_intervals"], ts)
             continue
@@ -191,6 +199,8 @@ def _refusal_episodes(
             "last_price": _num(row["price"]),
             "positioned": held_at(intervals, ts) if is_exit else None,
         }
+        if receipt:
+            current["portfolio_decision_id"] = receipt
         open_by_key[key] = current
         episodes.append(current)
     healthy_by_sid: dict[str, datetime | None] = {}
@@ -219,7 +229,7 @@ def _regime_events(conn: Any, mode: str, since: datetime, strategy_id: str | Non
             f"""
             SELECT ts, strategy_id, asset, direction, regime, confidence, mode, decision, ref_price, mtm_pct
             FROM regime_gate_events
-            WHERE LOWER(COALESCE(execution_type, '')) = ? AND datetime(ts) >= datetime(?){scope}
+            WHERE {_trade_mode_sql(mode)} AND datetime(ts) >= datetime(?){scope}
             """,
             params,
         ).fetchall()
@@ -252,7 +262,6 @@ def build_fills(mode: str = "live", *, limit: int = 1000) -> dict[str, Any]:
     """
     mode = _check_mode(mode)
     limit = max(1, min(int(limit or 1000), 5000))
-    pnl = net_pnl_sql()
     with get_db() as conn:
         params: list[Any] = [mode]
         scope = ""
@@ -263,18 +272,18 @@ def build_fills(mode: str = "live", *, limit: int = 1000) -> dict[str, Any]:
             scope = f" AND COALESCE(strategy_id, strategy) IN ({','.join('?' for _ in ids)})"
             params.extend(ids)
         params.append(limit + 1)
+        install_report_clock(conn)
+        reports = reported_trades_sql(
+            "id, COALESCE(strategy_id, strategy) AS sid, asset, direction, status, "
+            "entry_price, exit_price, signal_entry_price, signal_exit_price, "
+            "entry_slippage_bps, exit_slippage_bps, opened_at, closed_at, created_at, "
+            "failure_reason, book, regime, signal_data",
+            f"WHERE {_trade_mode_sql(mode)}{scope}",
+            latest="report_utc(COALESCE(opened_at, created_at)) DESC, id DESC",
+        )
         rows = conn.execute(
-            f"""
-            SELECT id, COALESCE(strategy_id, strategy) AS sid, asset, direction, status, size, leverage,
-              entry_price, exit_price, signal_entry_price, signal_exit_price,
-              entry_slippage_bps, exit_slippage_bps, opened_at, closed_at, failure_reason, book,
-              regime, pnl_usd, signal_data,
-              CASE WHEN UPPER(COALESCE(status, '')) = 'CLOSED' THEN ({pnl}) END AS net_pnl_usd
-            FROM trades
-            WHERE LOWER(COALESCE(execution_type, '')) = ?{scope}
-            ORDER BY datetime(COALESCE(opened_at, created_at)) DESC
-            LIMIT ?
-            """,
+            f"SELECT *, gross AS gross_pnl_usd, net AS net_pnl_usd FROM ({reports}) "
+            "ORDER BY report_utc(COALESCE(opened_at, created_at)) DESC, id DESC",
             params,
         ).fetchall()
     fills: list[dict[str, Any]] = []
@@ -287,7 +296,7 @@ def build_fills(mode: str = "live", *, limit: int = 1000) -> dict[str, Any]:
         slice_usd = _num(slice_blob.get("slice_usd")) if isinstance(slice_blob, dict) else None
         if slice_usd is None:
             slice_usd = _num(data.get("kernel_equity_at_entry"))
-        gross = _num(row["pnl_usd"])
+        gross = _num(row["gross_pnl_usd"])
         net = _num(row["net_pnl_usd"])
         fills.append({
             "id": row["id"],
@@ -299,15 +308,16 @@ def build_fills(mode: str = "live", *, limit: int = 1000) -> dict[str, Any]:
             "leverage": _num(row["leverage"]),
             "entry_price": _num(row["entry_price"]),
             "exit_price": _num(row["exit_price"]),
-            "signal_entry_price": _num(row["signal_entry_price"]),
-            "signal_exit_price": _num(row["signal_exit_price"]),
-            "entry_slippage_bps": _num(row["entry_slippage_bps"]),
-            "exit_slippage_bps": _num(row["exit_slippage_bps"]),
+            "signal_entry_price": None if data.get("entry_reference_unavailable") else _num(row["signal_entry_price"]),
+            "signal_exit_price": None if data.get("exit_reference_unavailable") else _num(row["signal_exit_price"]),
+            "entry_slippage_bps": None if data.get("entry_reference_unavailable") else _num(row["entry_slippage_bps"]),
+            "exit_slippage_bps": None if data.get("exit_reference_unavailable") else _num(row["exit_slippage_bps"]),
             "opened_at": row["opened_at"],
             "closed_at": row["closed_at"],
             "gross_pnl_usd": gross,
-            "net_pnl_usd": round(net, 4) if net is not None else None,
-            "costs_usd": round(gross - net, 4) if gross is not None and net is not None else None,
+            "net_pnl_usd": net,
+            "measurement_status": row["measurement_status"],
+            "costs_usd": gross - net if gross is not None and net is not None else None,
             "close_reason": data.get("close_reason"),
             "exit_recovered_from": data.get("exit_recovered_from"),
             "stop_price": stop,
@@ -347,6 +357,8 @@ def build_journal(
             *_refusal_episodes(conn, mode, since, scope_ids),
             *_regime_events(conn, mode, since, sid),
         ]
+    # A close can be in the window even when its entry is not, and vice versa.
+    events = [event for event in events if (stamp := _parse_ts(event.get("at"))) and since <= stamp < now]
     events.sort(key=lambda event: _parse_ts(event.get("at")) or since, reverse=True)
     counts: dict[str, int] = {}
     for event in events:

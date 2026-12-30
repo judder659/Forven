@@ -184,7 +184,11 @@ def _validation_metrics(result_type: str, *, passing: bool = True) -> dict:
         measurement = {"pass_rate": 0.82} if passing else {"pct_positive_sharpe": 30.0}
         return {"verdict": verdict, "n_iterations": 50, **measurement}
     if result_type == "cost_stress":
-        return {"verdict": verdict, "degradation_pct": 18.0 if passing else 70.0}
+        return {
+            "verdict": verdict, "degradation_pct": 18.0 if passing else 70.0,
+            "original": {"sharpe_ratio": 1.0, "total_trades": 42},
+            "stressed": {"sharpe_ratio": 0.82 if passing else 0.30, "total_trades": 42},
+        }
     if result_type == "regime_split":
         return {"verdict": verdict, "n_regimes": 3 if passing else 1}
     return {"verdict": verdict}
@@ -244,7 +248,8 @@ def _insert_required_validation_results(strategy_id: str, *, failing: str | None
 
 def _bind_confirmation_backtest(strategy_id: str) -> None:
     """Attach the exact execution evidence required by a paper promotion."""
-    from tests.gauntlet_artifact_fixtures import bind_validation_steps, bound_walk_forward, passing_payloads
+    from forven.data_provenance import stamp_data_fingerprint
+    from tests.gauntlet_artifact_fixtures import bind_validation_steps, bound_walk_forward, confirmation_config, passing_payloads
 
     contract = make_contract(
         runtime_type="rsi_momentum", asset="ETH", timeframe="1m", params={},
@@ -258,14 +263,16 @@ def _bind_confirmation_backtest(strategy_id: str) -> None:
     _insert_backtest_result(
         strategy_id, result_type="backtest", result_id=result_id,
         metrics={"total_trades": 42, "sharpe": 1.2, "profit_factor": 1.5, "max_drawdown_pct": 0.10,
-                 "total_return_pct": 0.08, "win_rate": 0.52},
-        config={"status": "succeeded", "execution_contract": contract, "whole_window": True},
+                 "total_return_pct": 0.08, "win_rate": 0.52, "avg_trade_pct": .002,
+                 "start_date": start, "end_date": end, "scored_window": "whole"},
+        config=confirmation_config(contract, "ETH", whole_window=True),
     )
     workflow = create_or_get_workflow(strategy_id=strategy_id, settings_snapshot={})
     _insert_required_validation_results(strategy_id)
     scores, job = bound_walk_forward(
         passing_payloads()["walk_forward"], contract=contract, baseline_result_id=result_id, start=start, end=end,
     )
+    job = stamp_data_fingerprint(job, "ETH", "1m")
     with get_db() as conn:
         conn.execute(
             "UPDATE backtest_results SET symbol='ETH', timeframe='1m', start_date=?, end_date=? WHERE strategy_id=?",
@@ -1467,7 +1474,10 @@ def test_pipeline_plan_parses_string_booleans_from_settings(forven_db):
     assert int(plan["max_assignments"]) == 2
 
 
-def test_evaluate_promotion_requires_verdict_evidence_for_paper(forven_db):
+def test_evaluate_promotion_requires_verdict_evidence_for_paper(forven_db, monkeypatch):
+    from tests.gauntlet_artifact_fixtures import stub_paper_observations
+
+    stub_paper_observations(monkeypatch)
     _insert_strategy(
         "s-gauntlet-evidence",
         stage="gauntlet",
@@ -1490,7 +1500,10 @@ def test_evaluate_promotion_requires_verdict_evidence_for_paper(forven_db):
     assert "walk-forward" in reason.lower() or ("missing" in reason.lower() and ("verdict" in reason.lower() or "required" in reason.lower()))
 
 
-def test_evaluate_promotion_accepts_persisted_validation_artifacts_for_paper(forven_db):
+def test_evaluate_promotion_accepts_persisted_validation_artifacts_for_paper(forven_db, monkeypatch):
+    from tests.gauntlet_artifact_fixtures import stub_paper_observations
+
+    stub_paper_observations(monkeypatch)
     _insert_strategy(
         "s-gauntlet-persisted-evidence",
         stage="gauntlet",
@@ -1512,10 +1525,11 @@ def test_evaluate_promotion_accepts_persisted_validation_artifacts_for_paper(for
     assert passed is True, reason
 
 
-def test_evaluate_promotion_blocks_failed_required_verdict_tests_for_paper(forven_db):
-    # cost_stress is advisory at the gauntlet->paper gate in the Default preset
-    # (deferred to paper->live); explicitly require it here to exercise the
-    # failed-REQUIRED-verdict hard block.
+def test_evaluate_promotion_blocks_failed_required_verdict_tests_for_paper(forven_db, monkeypatch):
+    from tests.gauntlet_artifact_fixtures import stub_paper_observations
+
+    stub_paper_observations(monkeypatch)
+    # The operator's explicit subset still blocks a measured cost-stress failure.
     kv_set(
         "forven:pipeline_thresholds",
         {"gauntlet": {"required_tests": ["walk_forward", "param_jitter", "cost_stress"]}},
@@ -1539,10 +1553,14 @@ def test_evaluate_promotion_blocks_failed_required_verdict_tests_for_paper(forve
     passed, reason = evaluate_promotion("s-gauntlet-failed-verdict", "gauntlet", "paper")
 
     assert passed is False
+    assert reason.reason_code == "robustness_reject"
     assert "failed" in reason.lower() and ("verdict" in reason.lower() or "required" in reason.lower() or "gauntlet" in reason.lower())
 
 
-def test_evaluate_promotion_does_not_hard_block_failed_optional_verdict_tests(forven_db):
+def test_evaluate_promotion_does_not_hard_block_failed_optional_verdict_tests(forven_db, monkeypatch):
+    from tests.gauntlet_artifact_fixtures import stub_paper_observations
+
+    stub_paper_observations(monkeypatch)
     kv_set(
         "forven:pipeline_thresholds",
         {
@@ -1579,7 +1597,10 @@ def test_evaluate_promotion_does_not_hard_block_failed_optional_verdict_tests(fo
     assert passed is True, reason
 
 
-def test_evaluate_promotion_uses_required_tests_for_derived_robustness(forven_db):
+def test_evaluate_promotion_uses_required_tests_for_derived_robustness(forven_db, monkeypatch):
+    from tests.gauntlet_artifact_fixtures import stub_paper_observations
+
+    stub_paper_observations(monkeypatch)
     # required_tests must include walk_forward (the OOS gate) or the normalizer
     # restores the launch default — so this exercises "derived robustness uses
     # ONLY the required tests" with a valid walk_forward-inclusive set: the
@@ -1618,7 +1639,10 @@ def test_evaluate_promotion_uses_required_tests_for_derived_robustness(forven_db
     assert passed is True, reason
 
 
-def test_evaluate_promotion_still_blocks_failed_required_walk_forward(forven_db):
+def test_evaluate_promotion_still_blocks_failed_required_walk_forward(forven_db, monkeypatch):
+    from tests.gauntlet_artifact_fixtures import stub_paper_observations
+
+    stub_paper_observations(monkeypatch)
     kv_set(
         "forven:pipeline_thresholds",
         {
@@ -1652,7 +1676,10 @@ def test_evaluate_promotion_still_blocks_failed_required_walk_forward(forven_db)
     assert "walk-forward" in reason.lower() or "walk_forward" in reason.lower()
 
 
-def test_evaluate_promotion_ignores_failed_legacy_verdict_when_artifacts_pass(forven_db):
+def test_evaluate_promotion_ignores_failed_legacy_verdict_when_artifacts_pass(forven_db, monkeypatch):
+    from tests.gauntlet_artifact_fixtures import stub_paper_observations
+
+    stub_paper_observations(monkeypatch)
     _insert_strategy(
         "s-gauntlet-legacy-fail",
         stage="gauntlet",
@@ -1678,7 +1705,10 @@ def test_evaluate_promotion_ignores_failed_legacy_verdict_when_artifacts_pass(fo
     assert passed is True, reason
 
 
-def test_evaluate_promotion_blocks_unprofitable_robust_gauntlet_candidate(forven_db):
+def test_evaluate_promotion_blocks_unprofitable_robust_gauntlet_candidate(forven_db, monkeypatch):
+    from tests.gauntlet_artifact_fixtures import stub_paper_observations
+
+    stub_paper_observations(monkeypatch)
     _insert_strategy(
         "s-gauntlet-unprofitable",
         stage="gauntlet",

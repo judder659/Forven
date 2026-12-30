@@ -14,7 +14,7 @@ import {
 	tradeStats,
 	underwater,
 } from '../lib/utils/strategyContainer/metrics';
-import { buildStressRows, monteCarloFan, readHeldBack, readWalkForward, type ContainerEvidence } from '../lib/utils/strategyContainer/evidence';
+import { EMPTY_EVIDENCE, stressVerdictText, buildStressRows, monteCarloFan, readHeldBack, readWalkForward, type ContainerEvidence } from '../lib/utils/strategyContainer/evidence';
 import { bookStats, paperEquityPath } from '../lib/utils/strategyContainer/ladder';
 import { buildRail, paperGateEta } from '../lib/utils/strategyContainer/lifecycle';
 import { buildFindings, summarizeVerdict } from '../lib/utils/strategyContainer/verdict';
@@ -139,6 +139,32 @@ describe('strategy container metrics', () => {
 });
 
 describe('strategy container evidence', () => {
+	it('preserves an unavailable peer check and reports signed fractions from the confirmation', () => {
+		const evidence = evidenceFixture();
+		evidence.gauntlet!.cost_coverage = { status: 'measured', verdict: 'FAIL', coverage: 0, avg_trade_pct: -0.0013, result_id: 'C1' };
+		evidence.gauntlet!.portfolio_fit = {
+			status: 'unavailable', max_peer_corr: 0, matched_peer_count: 1, peer_count: 2,
+			side_expectancy: { status: 'measured', bidirectional: true, verdict: 'FAIL', short: { trades: 28, return_pct: -0.05 } },
+		};
+		const rows = Object.fromEntries(buildStressRows(evidence).map(row => [row.key, row]));
+		expect(rows.cost_coverage).toMatchObject({ verdict: 'FAIL', resultId: 'C1', label: 'Gross cost coverage' });
+		expect(rows.cost_coverage.value).toContain('0.00× costs (−0.13% net/trade)');
+		expect(rows.portfolio_fit).toMatchObject({ verdict: 'UNAVAILABLE', tone: 'idle' });
+		expect(rows.portfolio_fit.evidence).toContain('1 of 2 peers matched');
+		expect(rows.side_expectancy.value).toContain('28t −5.0%');
+	});
+
+	it('never labels missing sides as a pass or an empty peer set as measured zero', () => {
+		const evidence = evidenceFixture();
+		evidence.gauntlet!.portfolio_fit = {
+			status: 'not_applicable', reason: 'empty_peer_set',
+			side_expectancy: { status: 'unavailable', bidirectional: true, verdict: null },
+		};
+		const rows = Object.fromEntries(buildStressRows(evidence).map(row => [row.key, row]));
+		expect(rows.portfolio_fit).toMatchObject({ verdict: 'NOT APPLICABLE', value: '—' });
+		expect(rows.side_expectancy).toMatchObject({ verdict: 'UNAVAILABLE', tone: 'idle' });
+	});
+
 	it('grades each test and flags thin or stale evidence', () => {
 		const rows = buildStressRows(evidenceFixture());
 		const byKey = Object.fromEntries(rows.map((row) => [row.key, row]));
@@ -198,6 +224,21 @@ describe('strategy container evidence', () => {
 		evidence.gauntlet!.deflated_sharpe_policy = null;
 		const row = buildStressRows(evidence).find(row => row.key === 'deflated_sharpe');
 		expect(row).toMatchObject({ verdict: 'RECORDED', thresholdText: 'Threshold unavailable', weak: false, bullet: null });
+	});
+
+	it('explains a blocked cutoff without displaying old held-back measurements', () => {
+		const evidence = evidenceFixture();
+		evidence.holdout!.state = 'configuration_hold';
+		evidence.holdout!.reason = 'Verify the protected cutoff in Research settings.';
+		const held = readHeldBack(evidence.holdout);
+		expect(held).toMatchObject({ verdict: null, label: 'Check settings', metrics: {}, start: null });
+		const rows = buildStressRows(evidence);
+		expect(rows.find(row => row.key === 'held_back')).toMatchObject({ verdict: 'CHECK SETTINGS', tone: 'caution' });
+		const findings = buildFindings({
+			inSample: null, outOfSample: null, heldBack: held, walkForward: null, stressRows: rows,
+			dsr: null, concentration: null, exits: [], tradeCount: 0, stage: 'paper', gate: null, paperNeed: { days: null, trades: null },
+		});
+		expect(findings.find(f => f.key === 'held-configuration')?.body).toContain('protected cutoff');
 	});
 
 	it('keeps unverified held-back results sealed and out of the verdict', () => {
@@ -280,6 +321,21 @@ describe('strategy container lifecycle and verdict', () => {
 		expect(eta?.remainingTrades).toBe(50);
 		expect(fmtDateUtc(eta?.earliest)).toBe('Apr 30, 2027');
 		expect(fmtDateUtc(eta?.latest)).toBe('Jun 18, 2027');
+	});
+
+	it('keeps holds distinct from passes and reports missing tests on a profitable run', () => {
+		for (const state of ['review', 'configuration_hold', 'missing', 'errored'] as const) {
+			const holdout = { ...evidenceFixture().holdout!, state };
+			const stressRows = buildStressRows({ ...EMPTY_EVIDENCE, holdout });
+			expect(stressVerdictText(stressRows.find(row => row.key === 'held_back')!)).toBe(readHeldBack(holdout)?.label);
+			const summary = summarizeVerdict(buildFindings({
+				inSample: null, outOfSample: readSlice(OOS_BLOCK), heldBack: readHeldBack(holdout), walkForward: null,
+				stressRows, dsr: null, concentration: null, exits: [], tradeCount: 105, stage: 'quick_screen', gate: null,
+				paperNeed: { days: null, trades: null },
+			}));
+			expect(summary.tone).toBe('caution');
+			expect(summary.headline).toContain('0 of 5');
+		}
 	});
 
 	it('writes the verdict from the rules', () => {

@@ -276,3 +276,23 @@ def test_an_uncapped_rerun_keeps_its_window_and_never_swaps_in_another(monkeypat
     assert len(whole) == 20_000
     # An empty window stays empty: no fallback to a recent slice the baseline never saw.
     assert empty.empty and len(calls) == 2
+
+
+def test_search_dimensions_bound_to_baseline_and_fixed_windows() -> None:
+    from forven.robustness.engine import _jitter_keys, replay_search_dimensions
+
+    params = {"atr_window": 14, "trend": 20, "bias": False, "period": 5,
+              "_parameter_space": {"trend": {"values": [10, 20, 30]}, "period": {"values": [4, 5]}}}
+    contract = {"params": params}
+    assert _jitter_keys(params, contract) == ["atr_window", "trend", "period"]
+    with replay_search_dimensions():
+        assert _jitter_keys(params, contract) == ["period", "trend"]
+        all_keys = ["atr_window", "trend", "period"]
+        assert _jitter_keys(params, {}) == all_keys
+        for invalid in ({}, {"trend": {"values": [20]}}, {"trend": {"values": [3, 4]}},
+                        {"trend": {"values": ["20", 20]}}, {"missing": {"values": [1, 2]}}):
+            edited = {**params, "_parameter_space": invalid}
+            assert _jitter_keys(edited, contract) == all_keys
+            assert _jitter_keys(edited, {"params": edited}) == all_keys
+
+    assert _jitter_keys(params, contract) == all_keys

@@ -7,7 +7,11 @@ import { forvenDashboard, forvenOpenTrades, forvenRisk, shellHealth } from '$lib
 import { navIndicators } from '$lib/stores/navMetrics';
 import { createRealtimeRefresh } from '$lib/utils/realtime';
 
-const api = vi.hoisted(() => ({ heartbeat: vi.fn(), census: vi.fn(), risk: vi.fn() }));
+const api = vi.hoisted(() => ({ fleet: vi.fn(), heartbeat: vi.fn(), census: vi.fn(), risk: vi.fn() }));
+vi.mock('$lib/api/dashboard', () => ({ getLiveFleet: api.fleet }));
+vi.mock('$lib/stores/pilot', async () => ({
+	pilot: (await import('svelte/store')).readable({ mode: 'slots', view: null }),
+}));
 vi.mock('$lib/api', () => ({
 	getSystemHeartbeat: api.heartbeat, getShellHeartbeat: api.heartbeat, getForvenRisk: api.risk,
 }));
@@ -34,6 +38,7 @@ beforeEach(() => {
 	hidden = false;
 	vi.spyOn(document, 'hidden', 'get').mockImplementation(() => hidden);
 	api.heartbeat.mockReset().mockResolvedValue(snapshot);
+	api.fleet.mockReset().mockResolvedValue({ strategies: [], live_bots_armed: 0, generated_at: new Date().toISOString() });
 	api.census.mockReset().mockResolvedValue(null);
 	api.risk.mockReset();
 	forvenDashboard.set(null);
@@ -50,6 +55,36 @@ afterEach(() => {
 });
 
 describe('shell refresh', () => {
+	it('never treats stale or conflicting fleet counts as proof of a paper-only account', async () => {
+		const dashboard = { execution_mode: 'paper', account: { network: 'testnet' }, live_strategy_count: 0, live_bot_count: 0 };
+		api.heartbeat.mockResolvedValue({ ...snapshot, dashboard, open_trades: [], risk: { open_positions: 0 } });
+		const initial = pending<unknown>();
+		api.fleet.mockReturnValueOnce(initial.promise);
+		render(GlobalControlStrip);
+		startHeartbeat();
+		await vi.advanceTimersByTimeAsync(1);
+		const strip = screen.getByTestId('global-control-strip');
+		expect(strip.textContent).toContain('Checking exposure');
+		initial.resolve({ strategies: [], live_bots_armed: 1, generated_at: new Date().toISOString() });
+		await vi.advanceTimersByTimeAsync(1);
+		expect(strip.textContent).toContain('testnet · 1 bot');
+		expect(strip.textContent).toContain('Counts disagree · Review exposure');
+		expect(strip.textContent).not.toContain('Paper ·');
+		api.fleet.mockRejectedValueOnce(new Error('offline'));
+		triggerHeartbeat();
+		await vi.advanceTimersByTimeAsync(1500);
+		expect(strip.textContent).toContain('last known');
+		expect(strip.textContent).toContain('1 bot');
+		triggerHeartbeat();
+		await vi.advanceTimersByTimeAsync(1500);
+		expect(strip.textContent).toContain('Paper · testnet configured');
+		expect(strip.textContent).not.toContain('Counts disagree');
+		api.fleet.mockResolvedValueOnce({ strategies: [], live_bots_armed: 0, generated_at: new Date(Date.now() - 180_000).toISOString() });
+		triggerHeartbeat();
+		await vi.advanceTimersByTimeAsync(1500);
+		expect(strip.textContent).toContain('Exposure unknown');
+	});
+
 	it('renders the risk halt and exposures before a slow census and merges the badge later', async () => {
 		const census = pending<unknown>();
 		api.census.mockReturnValueOnce(census.promise);

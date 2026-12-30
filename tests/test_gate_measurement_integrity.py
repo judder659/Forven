@@ -8,6 +8,7 @@ from forven import policy
 from forven.db import get_db
 from forven.gauntlet import deflated_sharpe
 from forven.gauntlet.legitimacy import validate_robustness_payload
+from tests.gauntlet_artifact_fixtures import passing_payloads
 from tests.test_harden_gates import (
     _dsr_gate_cfg,
     _insert_gauntlet,
@@ -152,6 +153,7 @@ def test_missing_cost_measurement_is_not_a_zero_or_a_cached_pass(forven_db: obje
     sid = "partial-cost"
     row = _paper_strategy(sid)
     _insert_validation_row(sid, "walk_forward", _wf())
+    _insert_validation_row(sid, "monte_carlo", passing_payloads()["monte_carlo"])
     cost = _cost()
     del cost[field]
     _insert_validation_row(sid, "cost_stress", cost)
@@ -207,6 +209,7 @@ def test_current_walk_forward_baseline_reaches_live_gate_and_rechecks_current_th
     measured = {"n_days": 365, "alpha_pct": 1.5, "alpha_t": 0.8, "status": "pass"}
     _insert_validation_row(sid, "walk_forward", {**_wf(), "baseline_hurdle": measured})
     _insert_validation_row(sid, "cost_stress", _cost())
+    _insert_validation_row(sid, "monte_carlo", passing_payloads()["monte_carlo"])
     cfg = policy.load_pipeline_config()
     assert policy._strict_robustness_reject(sid, row, stale, cfg) is None
     cfg["gauntlet"]["wfa_baseline_min_alpha_pct"] = 2.0

@@ -47,7 +47,7 @@ import json
 # data-substrate rebuild that invalidates comparisons against prior verdicts
 # (verdicts are only evidence relative to the data they were scored on) — and
 # add a matching ENGINE_VERSION_LOG entry (test-enforced).
-BACKTEST_ENGINE_VERSION = 14
+BACKTEST_ENGINE_VERSION = 15
 
 # Append-only changelog: one entry per version, newest last. The unit test
 # asserts the newest entry matches BACKTEST_ENGINE_VERSION so a bump can never
@@ -209,6 +209,17 @@ ENGINE_VERSION_LOG += ({
         "measure full-window Sharpe and drawdown on the complete ledger and annualize supported intervals correctly. "
         "Mark hedges at a shared price and include final-bar exposure, entry costs and accrued funding. "
         "Integrate observed funding over held intervals using previous cadence without carrying rates across gaps."
+    ),
+},)
+
+
+ENGINE_VERSION_LOG += ({
+    "version": 15,
+    "date": "2026-12-29",
+    "summary": (
+        "Limit direct open-interest observations to the preceding hour, inclusive, "
+        "including the observation before a sub-hour window starts. "
+        "Gaps stay unavailable instead of carrying stale values into later signals."
     ),
 },)
 

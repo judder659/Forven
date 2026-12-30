@@ -6,6 +6,7 @@
 	import { onDestroy } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/stores';
+	import { downloadHref } from '$lib/api/dataReadiness';
 	import { ApiError, isRouteMissingError } from '$lib/api/core';
 	import {
 		extendHistory,
@@ -281,8 +282,8 @@
 		<section class="rounded-md border border-sc-line2 bg-sc-panel px-5 py-6" role="status">
 			<h1 class="text-[15px] font-bold text-sc-ink">Nothing is stored for {symbol} {timeframe}{stream === 'ohlcv' ? '' : ` ${streamLabel(stream).toLowerCase()}`}{venue === 'canonical' ? '' : ` on ${venue}`}</h1>
 			<p class="mt-1 text-[12px] text-sc-ink2">{notFound}</p>
-			<div class="mt-3 flex gap-2">
-				<a href="{DM}/get?symbol={encodeURIComponent(symbol)}" class="terminal-button-primary text-[10px]">Get this data</a>
+			<div class="mt-3 flex flex-wrap gap-2">
+				<a href={downloadHref({ symbol, timeframe, venue, streams: stream === 'ohlcv' ? [] : [stream], history: { mode: 'all' } })} class="terminal-button-primary text-[10px]">Get this data</a>
 				<a href={catalogHref({ q: symbol })} class="terminal-button text-[10px]">What is stored for {symbol}</a>
 			</div>
 		</section>

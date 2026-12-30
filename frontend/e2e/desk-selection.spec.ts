@@ -1,8 +1,8 @@
 import { expect, test } from 'playwright/test';
 
-// Exercise the real backend access handshake before simulating offline Desk data.
+// Exercise the real access and allocator handshake before simulating offline Desk data.
 // Vite also serves /src/lib/api/*.ts, which must never be intercepted here.
-const isApiRequest = (url: URL) => url.pathname.startsWith('/api/') && url.pathname !== '/api/health/access';
+const isApiRequest = (url: URL) => url.pathname.startsWith('/api/') && !['/api/health/access', '/api/portfolio/pool/status'].includes(url.pathname);
 test.beforeEach(async ({ page }) => {
 	await page.addInitScript(() => localStorage.setItem('forven.risk_disclaimer.ack', '1'));
 });
@@ -36,6 +36,19 @@ for (const mode of ['paper', 'live']) {
 		const notice = page.getByTestId('desk-target-unavailable');
 		const row = page.getByTestId('desk-rail-item');
 		await expect(notice).toContainText('S00001');
+		// A failed account or scorecard request must never append the controls after the footer.
+		const desk = page.getByTestId(`trading-desk-${mode}`);
+		const controls = desk.getByRole('button', { name: 'Desk controls' });
+		const footer = desk.locator('footer').last();
+		const footerIsLast = () => footer.evaluate(el =>
+			Math.abs(el.parentElement!.getBoundingClientRect().bottom - el.getBoundingClientRect().bottom) < 1);
+		await expect.poll(footerIsLast).toBe(true);
+		for (const expanded of [true, false]) {
+			await controls.click();
+			await expect(controls).toHaveAttribute('aria-expanded', String(expanded));
+			await expect(desk.getByText('Risk settings →')).toBeVisible({ visible: expanded });
+			await expect.poll(footerIsLast).toBe(true);
+		}
 		await expect(notice.getByRole('link')).toHaveAttribute('href', '/all-trades');
 		await expect(row).toHaveAttribute('aria-pressed', 'false');
 		await expect(page.getByTestId('desk-ticket-review')).toHaveCount(0);
@@ -100,7 +113,10 @@ for (const mode of ['paper', 'live']) {
 		await page.goto(`/${mode}-trades?select=S00001`);
 		const close = page.getByTestId('desk-position-card').getByRole('button', { name: 'Close', exact: true });
 		const dialog = page.getByTestId('desk-confirm');
-		if (mode === 'live') await expect(page.getByTestId('desk-status')).toContainText(/testnet/i);
+		if (mode === 'live') {
+			await expect(page.getByTestId('desk-status')).toContainText(/testnet/i);
+			await page.getByTestId('desk-blotter').getByRole('tab', { name: /^Positions/ }).click();
+		}
 		await close.click();
 		await expect(dialog).toBeVisible();
 		const cancel = dialog.getByRole('button', { name: 'Cancel' });

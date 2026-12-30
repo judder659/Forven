@@ -57,6 +57,22 @@ const blocked = {
 	summary: 'Three failed opens', body: 'Three failed opens', metadata: { strategy_id: 'S1' },
 };
 
+it.each(['live_cost_held', 'probation_cost_held'])('links %s to the strategy without running a review', async event_type => {
+	const target = document.createElement('div');
+	api.getNotificationFeed.mockResolvedValueOnce({ items: [{ ...blocked, event_type }] });
+	const component = mount(NotificationsInbox, { target });
+	try {
+		await vi.waitFor(() => expect(target.textContent).toContain(blocked.title));
+		target.querySelector<HTMLButtonElement>('button[aria-expanded]')!.click();
+		await vi.waitFor(() => expect(target.textContent).toContain('Review netted costs for S1'));
+		expect(target.querySelector('a')?.getAttribute('href')).toBe('/lab/strategy/S1#probation');
+		expect(api.getExecutionCheck).not.toHaveBeenCalled();
+		expect(api.acknowledgeNotification).not.toHaveBeenCalled();
+	} finally {
+		await unmount(component);
+	}
+});
+
 it('scopes the green status to runtime checks and shows the entry hold on expansion', async () => {
 	const target = document.createElement('div');
 	api.getNotificationFeed.mockResolvedValueOnce({ items: [blocked] });
@@ -146,6 +162,21 @@ it.each(['open', 'close'])('limits the settings check to failed entries for a fa
 			expect(api.getExecutionCheck).not.toHaveBeenCalled();
 		}
 		expect(target.textContent).not.toContain('Settings match');
+	} finally {
+		await unmount(component);
+	}
+});
+
+it('opens the group review from a replay notice without running a check', async () => {
+	const target = document.createElement('div');
+	api.getNotificationFeed.mockResolvedValueOnce({ items: [{ ...blocked, event_type: 'live_engine_review' }] });
+	const component = mount(NotificationsInbox, { target });
+	try {
+		await vi.waitFor(() => expect(target.textContent).toContain(blocked.title));
+		target.querySelector<HTMLButtonElement>('button[aria-expanded]')!.click();
+		await vi.waitFor(() => expect(target.querySelector('a')?.getAttribute('href')).toBe('/pipeline#live-engine-review'));
+		expect(api.getExecutionCheck).not.toHaveBeenCalled();
+		expect(api.acknowledgeNotification).not.toHaveBeenCalled();
 	} finally {
 		await unmount(component);
 	}

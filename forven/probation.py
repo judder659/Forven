@@ -49,7 +49,7 @@ READY_KV_KEY = "forven:probation:ready"
 # Bump when entry_check's checks or their sizing change, so a ready list written
 # by older code is recomputed instead of shown (after #246 a pre-restart list
 # still sized every strategy at full size and read "no room live").
-READY_FORMAT = 15
+READY_FORMAT = 16
 # A list older than this is recomputed on read (the watchdog writes it hourly).
 READY_MAX_AGE_SECONDS = 2 * 3600
 # Held-back tests the hourly watchdog may start per run for strategies that pass
@@ -320,36 +320,64 @@ def record_admission(conn: Any, strategy_id: str, *, actor: str, entered_at: str
     )
 
 
-def entry_permission(strategy_id: str, *, conn=None) -> tuple[str | None, float, dict[str, Any] | None]:
+def entry_permission(
+    strategy_id: str, *, conn: sqlite3.Connection | None = None,
+) -> tuple[str | None, float, dict[str, Any] | None]:
     """One snapshot for new orders only. Never infer authorization from an absent row."""
     try:
-        with (nullcontext(conn) if conn is not None else _db().get_db()) as conn:
-            row = conn.execute(
-                "SELECT s.stage, s.stage_changed_at, p.* FROM strategies s "
-                "LEFT JOIN strategy_probation p ON p.strategy_id=s.id WHERE s.id=?", (strategy_id,),
-            ).fetchone()
-        if not row or row["stage"] not in {"live_graduated", "deployed", "live"}:
-            return "Strategy is no longer live", 0.0, None
-        rec = _row_to_record(row)
-        if rec and rec["state"] in rules.NO_NEW_ENTRIES:
-            why = "probation entries paused" if rec["state"] == rules.STATE_PAUSED else "probation demotion pending (no new entries)"
-            return why, 0.0, None
-        started = _parse_ts(row["entered_at"])
-        changed = _parse_ts(row["stage_changed_at"])
-        if not started or not changed or started < changed or started > _now():
-            return "Missing or stale live authorization. Review the lifecycle history.", 0.0, None
-        size = float(row["size_pct"])
-        if rec and rec["state"] == rules.STATE_ACTIVE and 0 < size < 100:
-            return None, size / 100.0, {"size_pct": size, "state": rec["state"]}
-        if rec and rec["state"] == rules.STATE_GRADUATED and size == 100:
-            for event in reversed(rec["history"]):
-                at = _parse_ts(event.get("at"))
-                if at and at >= started and event.get("event") in {"graduated", "full_size_authorized"}:
-                    return None, 1.0, None
-        return "Unverified live authorization. Review the lifecycle history.", 0.0, None
+        with (nullcontext(conn) if conn is not None else _db().get_db()) as db_conn:
+            if conn is None:
+                db_conn.execute("BEGIN")
+            with _db().kv_read_scope(connection=db_conn):
+                return _entry_permission(strategy_id, db_conn)
     except Exception as exc:  # noqa: BLE001
         log.warning("Cannot verify entry permission for %s: %s", strategy_id, exc)
         return "Cannot verify live authorization", 0.0, None
+
+
+def _entry_permission(strategy_id: str, conn: sqlite3.Connection) -> tuple[str | None, float, dict | None]:
+    if hold := _mod("forven.portfolio.ownership").incumbent_hold():
+        return hold, 0.0, None
+    row = conn.execute(
+        "SELECT s.stage, s.stage_changed_at, p.* FROM strategies s "
+        "LEFT JOIN strategy_probation p ON p.strategy_id=s.id WHERE s.id=?", (strategy_id,),
+    ).fetchone()
+    if not row or row["stage"] not in {"live_graduated", "deployed", "live"}:
+        return "Strategy is no longer live", 0.0, None
+    rec = _row_to_record(row)
+    if rec and rec["state"] in rules.NO_NEW_ENTRIES:
+        why = "probation entries paused" if rec["state"] == rules.STATE_PAUSED else "probation demotion pending (no new entries)"
+        return why, 0.0, None
+    from forven import paper_policy, shared_pool
+
+    if shared_pool.pool_active():
+        # Shared-capital pool retires the old 10-trade 25/50/100 ladder:
+        # existing grandfathered live strategies trade at 100% normal size;
+        # newly promoted strategies run a single-trade (configurable 1-5)
+        # first-live execution check, plus optional R-multiple loss holds.
+        t_block, t_scale, t_meta = paper_policy.trial_entry_permission(strategy_id, conn=conn)
+        if t_block:
+            return t_block, 0.0, t_meta
+        pol = paper_policy.get_paper_policy()
+        if pol.get("r_loss_holds_enabled"):
+            live_closed = _mod("forven.portfolio.pool_access").cycles(conn, strategy_id)
+            r_eval = paper_policy.evaluate_r_cycle_metrics(live_closed, policy=pol)
+            if r_eval["holds"]:
+                return "R-multiple loss hold: " + "; ".join(r_eval["holds"]), 0.0, None
+        return None, t_scale, t_meta
+    started = _parse_ts(row["entered_at"])
+    changed = _parse_ts(row["stage_changed_at"])
+    if not started or not changed or started < changed or started > _now():
+        return "Missing or stale live authorization. Review the lifecycle history.", 0.0, None
+    size = float(row["size_pct"])
+    if rec and rec["state"] == rules.STATE_ACTIVE and 0 < size < 100:
+        return None, size / 100.0, {"size_pct": size, "state": rec["state"]}
+    if rec and rec["state"] == rules.STATE_GRADUATED and size == 100:
+        for event in reversed(rec["history"]):
+            at = _parse_ts(event.get("at"))
+            if at and at >= started and event.get("event") in {"graduated", "full_size_authorized"}:
+                return None, 1.0, None
+    return "Unverified live authorization. Review the lifecycle history.", 0.0, None
 
 
 def order_scale(strategy_id: str) -> tuple[float, dict[str, Any] | None]:
@@ -418,7 +446,7 @@ def _binding(row: Any) -> tuple[dict, str | None]:
         with _db().kv_read_scope() as conn:
             contract, error = _mod("forven.strategies.execution_contract").execution_binding(dict(row), read_conn=conn)
         if contract.get("paper_only"):
-            return {}, "The engine recheck applies to paper only. Revalidate through Gauntlet before probation."
+            return {}, _mod("forven.portfolio.evidence").PaperOnly("The engine recheck applies to paper only. Revalidate through Gauntlet before probation.")
         return contract, error
     except Exception as exc:  # noqa: BLE001 — unreadable evidence cannot authorize a promotion
         return {}, str(exc)
@@ -430,7 +458,7 @@ def _paper_rows(conn: Any, strategy_id: str, coin: str | None) -> list[Any]:
     return conn.execute(
         "SELECT * FROM trades WHERE (strategy_id = :sid OR strategy = :sid) "
         "AND COALESCE(NULLIF(strategy_id, ''), strategy) = :sid "
-        "AND +status = 'CLOSED' AND LOWER(execution_type) LIKE 'paper%' "
+        "AND +status = 'CLOSED' AND LOWER(execution_type) IN ('paper', 'paper_challenger') "
         "AND (:coin IS NULL OR UPPER(asset) = :coin) "
         "ORDER BY closed_at, id", {"sid": strategy_id, "coin": coin},
     ).fetchall()
@@ -442,8 +470,14 @@ def _allowed_sides(contract):
     )
 
 
-def _paper_sample(rows: list[Any], since: str | None, contract: dict) -> dict:
+def _paper_candidate(row: dict, sd: dict) -> bool:
+    return not (sd.get("paper_test_simulation") or sd.get("forced_test_signal")
+                or str(row.get("source") or "").strip().lower().startswith("bot:"))
+
+
+def _paper_sample(rows: list[Any], since: str | None, contract: dict, *, admission: bool = False) -> dict:
     """One matched replay sample for confirmation, cost coverage and net return."""
+    execution = _mod("forven.execution_results")
     recorded_weight = _mod("forven.multi_coin").recorded_weight
     sides = _allowed_sides(contract)
     result_id = contract.get("result_id")
@@ -458,7 +492,7 @@ def _paper_sample(rows: list[Any], since: str | None, contract: dict) -> dict:
     for raw in rows:
         row = dict(raw)
         sd = _json(row["signal_data"], {})
-        if sd.get("paper_test_simulation") or sd.get("forced_test_signal"):
+        if not _paper_candidate(row, sd):
             continue
         opened = _parse_ts(row["opened_at"])
         closed = _parse_ts(row["closed_at"])
@@ -475,7 +509,8 @@ def _paper_sample(rows: list[Any], since: str | None, contract: dict) -> dict:
                 or (sd.get("validation_timeframe") and sd["validation_timeframe"] != row["timeframe"])
                 or (require_net and (row["net_pnl_pct"] is None or sd.get("funding_complete") is not True))
                 or recorded_weight(sd, row.get("asset")) is None
-                or sd.get("close_incomplete") or sd.get("funding_complete", True) is not True or value is None
+                or (admission and not execution.kernel_terms_match(row, sd, contract))
+                or not execution.paper_costs_complete(sd, trade=row if admission else None) or value is None
                 or not _unique_trade(row, sd, seen)):
             unresolved += 1
             continue
@@ -876,11 +911,8 @@ def _cost_stats(strategy_id: str, trades: list[dict]) -> dict[str, Any]:
         _, fee_bps, slip_bps = _mod("forven.scanner")._resolve_trade_assumptions(params)
     except Exception:  # noqa: BLE001 — the engine defaults
         fee_bps, slip_bps = 4.5, 2.0
-    skews = [
-        float(t.get("entry_slippage_bps") or 0.0) + float(t.get("exit_slippage_bps") or 0.0)
-        for t in trades
-        if t.get("entry_slippage_bps") is not None or t.get("exit_slippage_bps") is not None
-    ]
+    measured_skew = _mod("forven.trade_accounting").round_trip_bps
+    skews = [value for t in trades if (value := measured_skew(t)) is not None]
     modeled = 2.0 * (float(fee_bps) + float(slip_bps))
     measured = (sum(skews) / len(skews) + 2.0 * float(fee_bps)) if skews else None
     return {"trades": len(skews), "measured_bps": measured, "modeled_bps": modeled}
@@ -930,7 +962,7 @@ def live_record(strategy_id: str, rec: dict | None, cfg: dict | None = None) -> 
         opened, closed = _parse_ts(trade["opened_at"]), _parse_ts(trade["closed_at"])
         if (not opened or not closed or not opened <= closed <= now
                 or str(trade["execution_type"]).lower() != "live"
-                or sd.get("paper_test_simulation") or sd.get("forced_test_signal")):
+                or sd.get("emergency_ledger_adjustment") or sd.get("paper_test_simulation") or sd.get("forced_test_signal")):
             continue
         # Price-only estimates cannot prove a reconciled return.
         cash = trade.get("pnl_usd") if trade.get("pnl_usd") is not None else trade.get("pnl")
@@ -1120,18 +1152,20 @@ def rebuild_missing_backtests(
     return started
 
 
-def _admission_sources(conn: Any, strategy_id: str, contract: dict) -> str:
+def _admission_sources(conn: Any, strategy_id: str, contract: dict, *, pending_trial: bool = False) -> str:
     """Bind the reviewed confirmation, search count and one-shot decision to their ledger.
 
     Read only persisted inputs in the commit transaction. In particular, do
     not recompute a DSR, read trade files or submit a held-back test there.
     """
     digest = hashlib.sha256()
-    demotion = conn.execute(
-        "SELECT state, demotion_count, last_demoted_at, updated_at FROM strategy_probation WHERE strategy_id=?",
-        (strategy_id,),
-    ).fetchone()
-    digest.update(repr(tuple(demotion) if demotion else None).encode())
+    if not pending_trial:
+        # After admission the trial updates its own status and timestamps.
+        demotion = conn.execute(
+            "SELECT state, demotion_count, last_demoted_at, updated_at FROM strategy_probation WHERE strategy_id=?",
+            (strategy_id,),
+        ).fetchone()
+        digest.update(repr(tuple(demotion) if demotion else None).encode())
     setting = conn.execute(
         "SELECT CASE WHEN json_valid(value) THEN json_extract(value, '$.research_settings.research_holdout', "
         "'$.live_min_daily_volume_usd', '$.live_liquidity_guard_enabled', '$.hyperliquid_testnet', "
@@ -1213,17 +1247,73 @@ def _admission_inputs(cfg: dict, k: dict, verdicts: dict) -> dict:
     }
 
 
+def _shared_window(
+    conn: sqlite3.Connection, row: Any, contract: dict, sample: dict, pace: float | None, end: datetime,
+) -> dict:
+    """Use the same effective policy, locked minimum and monitored time at review and commit."""
+    from forven import paper_policy
+    paper_windows = _mod("forven.portfolio.paper_windows")
+    pool_access = _mod("forven.portfolio.pool_access")
+
+    sid = row["id"]
+    pol = pool_access.policy(conn)
+    req = paper_policy.pace_requirement(pol, pace)
+    started = _parse_ts(row["stage_changed_at"])
+    bound = conn.execute("SELECT created_at FROM backtest_results WHERE result_id=? AND strategy_id=?",
+                         (contract.get("result_id"), sid)).fetchone()
+    bound_at = _parse_ts(bound[0]) if bound else None
+    days = paper_windows.monitored_days(conn, sid, max(started, bound_at), end) if started and bound_at else 0
+    review = paper_windows.window(conn, sid, contract, req, sample, days, pace, pol["version_id"])
+    return {**review, "tier": req["tier"], "preset": pol["preset"]}
+
+
+def _entry_version(
+    row: Any, contract: dict, coin: str, rows: list[Any], cfg: dict, k: dict, verdicts: dict,
+    sources: str, review: dict | None,
+) -> str:
+    inputs = _admission_inputs(cfg, k, verdicts)
+    if review:
+        # Recording a ready checkpoint changes history. Hash the decision
+        # inputs, which must survive that write unchanged.
+        inputs["window"] = {
+            key: review[key] for key in ("pace", "tier", "need_trades", "need_days")
+        } | {key: review["event"][key] for key in ("policy", "window", "monitored_days", "count", "digest")}
+    return _evidence_version(row, contract, coin, rows, (inputs, sources))
+
+
 def admission_version(row: Any, *, conn: Any = None) -> str | None:
     """Recompute the preflight fingerprint without running jobs or writing normalized config."""
+    return _current_review_version(row, conn=conn)
+
+
+def _current_review_version(row: Any, *, conn: Any, preview_pace: float | None = None) -> str | None:
+    """Only read-only previews may check a ready window before the passing checkpoint is recorded."""
     policy = _mod("forven.policy")
     with _db().kv_read_scope(connection=conn) as conn:
         coin = _home_coin(policy, row["id"], row["symbol"])
-        contract, _ = _binding(row)
+        contract, error = _binding(row)
         rows = _paper_rows(conn, row["id"], coin)
         sources = _admission_sources(conn, row["id"], contract)
         stored = conn.execute("SELECT value FROM kv WHERE key='forven:pipeline_thresholds'").fetchone()
         cfg = policy._normalize_pipeline_config(json.loads(stored[0]) if stored else None)
         k = rules.settings(cfg)
+        review = None
+        if _mod("forven.shared_pool").pool_active():
+            access = _mod("forven.portfolio.pool_access")
+            key = "forven:pool:reviews:" + access.identity(row["id"], contract)
+            saved = access.kv(conn, key)
+            history = saved.get("history")
+            preview = preview_pace is not None
+            if error or (not preview and (not history or history[-1].get("pass") is not True)):
+                return None
+            if _stage(row) in {"paper", "paper_trading"}:
+                sample = _paper_sample(rows, row["stage_changed_at"], contract, admission=True)
+                pace = preview_pace if preview else saved.get("pace")
+                review = _shared_window(conn, row, contract, sample, pace, _now())
+                if (review["state"] != "passed" and not (preview and review["state"] == "ready")):
+                    return None
+                if sample["unresolved"] or (sample["return_pct"] or 0) <= 0:
+                    return None
         if k["max_strategies"] and _probation_count(conn) >= k["max_strategies"]:
             raise ProbationError("All probation slots are occupied. Keep collecting paper evidence.")
         if any(check["ok"] is not True for check in _capital_data_checks(row["id"], contract)):
@@ -1233,7 +1323,27 @@ def admission_version(row: Any, *, conn: Any = None) -> str | None:
         # Matching a fingerprint of a failed review cannot authorize entry.
         if any(verdicts.get(test, {}).get("status") != "pass" for test in required):
             return None
-    return _evidence_version(row, contract, coin, rows, (_admission_inputs(cfg, k, verdicts), sources))
+    return _entry_version(row, contract, coin, rows, cfg, k, verdicts, sources, review)
+
+
+def _record_pool_review(
+    sid: str, review: dict, quote: dict, version: str, *, passed: bool, automatic: bool,
+) -> None:
+    """A stale read may neither record a passing window nor request protected work."""
+    paper_windows = _mod("forven.portfolio.paper_windows")
+    pool_access = _mod("forven.portfolio.pool_access")
+
+    with _db().get_db_immediate(timeout_seconds=2) as conn, _db().kv_read_scope(connection=conn):
+        if automatic and not automation_enabled("auto_entry", conn=conn):
+            raise ValueError("Automatic trial entry is disabled.")
+        fresh = pool_access.offer(conn, sid)
+        size, _ = pool_access.authorize(conn, sid, fresh)
+        if fresh["terms"] != quote["terms"] or _allocation_block(sid, size, conn=conn):
+            raise ValueError("Live allocation changed. Refresh the trial offer.")
+        if review["state"] == "ready":
+            paper_windows.record(review, passed, conn=conn)
+        if passed and admission_version(_strategy_row(sid), conn=conn) != version:
+            raise ValueError("Paper evidence or policy changed. Refresh the trial offer.")
 
 
 def entry_check(
@@ -1242,12 +1352,38 @@ def entry_check(
     *,
     submit_holdout: bool = False,
     submit_holdout_when_clear: bool = False,
+    reviewed_offer: tuple[str | None, str | None] | None = None,
 ) -> dict[str, Any]:
     """Can this paper strategy start probation? Every check, passing or not.
 
     ``ok`` is True (met), False (not met) or None (pending, e.g. a held-back
     test still running). ``eligible`` needs every check met.
     """
+    return _entry_report(
+        strategy_id, cfg, submit_holdout=submit_holdout, submit_holdout_when_clear=submit_holdout_when_clear,
+        reviewed_offer=reviewed_offer,
+    )
+
+
+def _entry_report(
+    strategy_id: str,
+    cfg: dict | None = None,
+    *,
+    submit_holdout: bool = False,
+    submit_holdout_when_clear: bool = False,
+    reviewed_offer: tuple[str | None, str | None] | None = None,
+    prior: Any = None,
+) -> dict[str, Any]:
+    """An existing trial can be reviewed by the independent scanner only.
+
+    Keep the old research window and sealed result separate from current
+    execution evidence. This internal path cannot submit, promote or authorize.
+    """
+    if prior is not None:
+        if (submit_holdout or submit_holdout_when_clear or strategy_id != prior.strategy
+                or _mod("forven.portfolio.ownership").incumbent_hold() != "pool_owner_required"):
+            raise ProbationError("A continuation requires a fenced scanner and the exact admission.")
+        prior.require_clean()
     cfg = cfg if cfg is not None else config()
     k = rules.settings(cfg)
     policy = _mod("forven.policy")
@@ -1256,40 +1392,77 @@ def entry_check(
         raise ProbationError(f"Strategy {strategy_id} not found")
     stage = _stage(row)
     checks: list[dict[str, Any]] = []
-    checks.append(_check(
-        "stage", "In paper", stage in {"paper", "paper_trading"},
-        "in paper" if stage in {"paper", "paper_trading"} else f"in {stage or 'unknown'}; probation starts from paper",
-    ))
+    if prior is None:
+        checks.append(_check(
+            "stage", "In paper", stage in {"paper", "paper_trading"},
+            "in paper" if stage in {"paper", "paper_trading"} else f"in {stage or 'unknown'}; probation starts from paper",
+        ))
+    else:
+        if stage != "live_graduated" or row["stage_changed_at"] != prior.end:
+            raise ProbationError("Previous operator admission changed.")
+        checks.append(_check("stage", "Existing trial", True, "Verified original live admission"))
+        checks.append(_check("prior_research", "Original research", True, "Reviewed at the original engine version"))
 
-    since = str(row["stage_changed_at"] or "").strip() or None
+    since = prior.start if prior is not None else str(row["stage_changed_at"] or "").strip() or None
     started = _parse_ts(since)
     if not started or started > _now():
         checks.append(_check("paper_window", "Paper period", False, "Verify the paper start time"))
     if k["start_size_pct"] >= 100 or k["step_size_pct"] >= 100:
         checks.append(_check("probation_size", "Reduced size required", False,
                              "Both probation sizes must be below 100%."))
-    paper_days = (_now() - started).days if started else 0
+    paper_end = _parse_ts(prior.end) if prior is not None else _now()
+    paper_days = (paper_end - started).days if started and paper_end else 0
     coin = _home_coin(policy, strategy_id, row["symbol"])
     contract, execution_error = _binding(row)
+    if prior is not None and (coin != prior.asset or execution_error or not paper_end
+            or _mod("forven.portfolio.models").identity("accepted-execution-v1", contract) != prior.current):
+        raise ProbationError("The earlier admission does not match this execution contract.")
     with _db().kv_read_scope() as conn:
         rows = _paper_rows(conn, strategy_id, coin)
         sources = _admission_sources(conn, strategy_id, contract)
         checks.extend(_capital_data_checks(strategy_id, contract))
-    sample = _paper_sample(rows, since, contract)
+    sample_rows = rows if prior is None else [
+        r for r in rows if str(r["execution_type"]).lower() == "paper"
+        and (closed := _parse_ts(r["closed_at"])) is not None and closed <= paper_end
+    ]
+    sample = _paper_sample(sample_rows, since, contract if prior is None else prior.contract, admission=prior is None)
     confirmation = sample["confirmation"]
-    pace, coverage, paper_edge = _edge_measurements(strategy_id, contract, coin, sample["rows"])
-    slow = pace is not None and pace < float(k["slow_pace_per_month"])
-    if slow:
-        need, need_days = int(k["slow_confirm_trades"]), int(k["slow_confirm_days"])
-        ok = confirmation["matched"] >= need and paper_days >= need_days
+    if prior is not None and (confirmation["matched"] != prior.matched or sample["unresolved"]
+                              or (sample["return_pct"] or 0) <= 0):
+        raise ProbationError("The original paper evidence changed.")
+    # Use current costs and replay history. Old fills do not supply a current
+    # cost-coverage alternative or technical execution credits.
+    pace, coverage, paper_edge = _edge_measurements(
+        strategy_id, contract, coin, sample["rows"] if prior is None else [],
+    )
+    from forven import shared_pool
+
+    review = None
+    if prior is None and shared_pool.pool_active():
+        with _db().kv_read_scope() as conn:
+            review = _shared_window(conn, row, contract, sample, pace, paper_end)
+        paper_days = review["event"]["monitored_days"]
+        need = review["need_trades"]
+        need_days = review["need_days"]
+        tier = review["tier"]
+        slow = tier=="slow"
+        ok = review["state"] in {"ready","passed"}
+        pace_txt = f"{pace:.1f}/mo" if pace is not None else "pace unmeasured"
         detail = (
             f"{confirmation['matched']} of {need} matching paper trade(s) and {paper_days} of {need_days} days "
-            f"(slow strategy: backtest trades {pace:.1f} times a month)"
+            f"monitored ({tier} pace: {pace_txt}, preset: {review['preset']}, review {review['state']})"
         )
     else:
-        need, need_days = int(k["confirm_trades"]), 0
-        ok = confirmation["matched"] >= need
-        detail = f"{confirmation['matched']} of {need} paper trades match the backtest replay"
+        slow, need, need_days = rules.confirmation_minimum(k, pace)
+        if slow:
+            ok = confirmation["matched"] >= need and paper_days >= need_days
+            detail = (
+                f"{confirmation['matched']} of {need} matching paper trade(s) and {paper_days} of {need_days} days "
+                f"(slow strategy: backtest trades {pace:.1f} times a month)"
+            )
+        else:
+            ok = confirmation["matched"] >= need
+            detail = f"{confirmation['matched']} of {need} paper trades match the backtest replay"
     if confirmation["mismatched"]:
         detail += f"; {confirmation['mismatched']} paper trade(s) were not the replay's own"
     checks.append(_check("paper_confirmation", f"{coin} paper trades match the backtest", ok, detail))
@@ -1350,11 +1523,13 @@ def entry_check(
     checks.append(_check(
         "execution_verified", "Execution settings verified", bool(contract.get("result_id")) and not execution_error,
         str(execution_error or ("Verified promotion backtest" if contract.get("result_id") else "Missing backtest ID")),
+        code=getattr(execution_error, "reason_code", None),
     ))
 
     try:
         fresh, fresh_detail = policy._check_engine_artifact_freshness(strategy_id)
-        checks.append(_check("engine_fresh", "Results from the current engine", bool(fresh), str(fresh_detail)))
+        checks.append(_check("engine_fresh", "Results from the current engine", bool(fresh), str(fresh_detail),
+                             code=getattr(fresh_detail, "reason_code", None)))
     except Exception as exc:  # noqa: BLE001
         checks.append(_check("engine_fresh", "Results from the current engine", False, f"unverifiable: {exc}"))
 
@@ -1407,7 +1582,25 @@ def entry_check(
             f"backtest trades unavailable: {exc}",
         ))
 
-    refusal = _allocation_block(strategy_id, float(k["start_size_pct"]))
+    size = float(prior.tier_pct if prior is not None else k["start_size_pct"])
+    quote = None
+    requesting = submit_holdout or submit_holdout_when_clear
+    hold = _mod("forven.portfolio.ownership").incumbent_hold()
+    if (review and review["state"] in {"ready", "passed"} and not hold
+            and all(c["ok"] is True for c in checks if c["key"] != "paper_breakeven")
+            and not sample["unresolved"] and sample["return_pct"] is not None):
+        access = _mod("forven.portfolio.pool_access")
+        try:
+            with _db().kv_read_scope() as conn:
+                quote = access.offer(conn, strategy_id, refresh=bool(requesting and reviewed_offer and all(reviewed_offer)))
+                if quote["policy_version"] != review["event"]["policy"]:
+                    raise ValueError("Paper policy changed. Refresh the trial offer.")
+                size, _ = access.authorize(conn, strategy_id, quote)
+            checks.append(_check("pool_fit", "Execution size", True, f"First live check at {size:g}% of normal size"))
+        except (TypeError, ValueError, KeyError, ArithmeticError) as exc:
+            code = "market_lot_unavailable" if isinstance(exc, access.LotUnavailable) else "trial_size_unavailable"
+            checks.append(_check("pool_fit", "Execution size", None, str(exc), code=code))
+    refusal = _allocation_block(strategy_id, size)
     try:
         netting_on = bool(_mod("forven.live_netting").enabled())
     except Exception:  # noqa: BLE001
@@ -1514,12 +1707,14 @@ def entry_check(
     # An unconfirmed paper sample is already a hard stop, not a failed DSR.
     rob = cfg.get("robustness_thresholds") or {}
     comparison: dict[str, Any] = {}
-    if (rob.get("deflated_sharpe_gate_enabled", True) and stage in {"paper", "paper_trading"}
+    if (rob.get("deflated_sharpe_gate_enabled", False)
+            and (stage in {"paper", "paper_trading"} or prior is not None)
             and all(c["ok"] is True for c in checks)):
         try:
             reason = policy._live_dsr_reason(
                 strategy_id, [r["net"] for r in sample["rows"]], cfg,
-                confirmation_result_id=str(contract["result_id"]), comparison=comparison,
+                confirmation_result_id=str((contract if prior is None else prior.contract)["result_id"]),
+                comparison=comparison,
             )
             code = getattr(reason, "reason_code", None)
             if reason is None and (comparison.get("current") is None or comparison.get("required") is None):
@@ -1536,6 +1731,26 @@ def entry_check(
 
     # Recheck an earlier held-back verdict too, without requesting another
     # draw when the strict paper door was responsible for it.
+    if hold:
+        checks.append(_check("execution_owner", "Execution authority", None,
+                             "A current pool decision is required before live entry.", code=hold))
+    version = None
+    if (requesting and review and quote) or all(c["ok"] is True or c["key"] == "execution_owner" for c in checks):
+        version = _entry_version(row, contract, coin, rows, cfg, k, verdicts, sources, review)
+    if requesting and reviewed_offer is not None and (
+        (review and (not quote or reviewed_offer != (quote["terms"], version)))
+        or (not review and any(value is not None for value in reviewed_offer))
+    ):
+        checks.append(_check("trial_review", "Trial confirmation", None,
+                             "Review the current account, paper evidence and trial terms before confirming.",
+                             code="stale_validation"))
+    if (review and requesting and quote and version
+            and all(c["ok"] is True for c in checks if c["key"] != "paper_breakeven")):
+        try:
+            _record_pool_review(strategy_id, review, quote, version, passed=paper_return > 0,
+                                automatic=reviewed_offer is None)
+        except (TypeError, ValueError, KeyError, ArithmeticError, sqlite3.Error) as exc:
+            checks.append(_check("trial_review", "Trial confirmation", None, str(exc), code="stale_validation"))
     held_at_paper = _mod("forven.paper_door").holdout_at_paper(cfg)
     others_clear = all(c["ok"] is True for c in checks)
     submit = bool(submit_holdout and others_clear and not held_at_paper)
@@ -1543,11 +1758,16 @@ def entry_check(
         submit = _holdout_missing(strategy_id)
     holdout_submitted = submit
     try:
-        holdout = policy.holdout_gate_reason(strategy_id, submit=submit, stage="live")
+        if prior is not None:
+            prior.verify_holdout(dict(row))
+            holdout = None
+        else:
+            holdout = policy.holdout_gate_reason(strategy_id, submit=submit, stage="live")
     except Exception as exc:  # noqa: BLE001
         holdout = (f"held-back test unavailable: {exc}", "error")
     if holdout is None:
-        checks.append(_check("held_back", "Held-back test", True, "passed or not required"))
+        detail = "Verified original held result" if prior is not None else "passed or not required"
+        checks.append(_check("held_back", "Held-back test", True, detail))
     else:
         pending = "pending" in str(holdout[1] or "")
         checks.append(_check(
@@ -1558,27 +1778,41 @@ def entry_check(
     notes = []
     if coins and len(coins) > 1:
         notes.append(
-            f"Paper trades {len(coins)} coins; probation trades the home coin {coins[0]} only, "
+            f"Paper trades {len(coins)} coins. Live execution uses the home coin {coins[0]} only, "
             "and the other coins resume in paper if it is demoted"
         )
-    eligible = all(c["ok"] is True for c in checks)
+    eligible = prior is None and all(c["ok"] is True for c in checks)
+    # A fenced-off incumbent must remain ineligible, even when its research
+    # is current. Export its fingerprint only for an independent pool review.
+    pool_review = (
+        hold == "pool_owner_required"
+        and all(c["ok"] is True or c["key"] == "execution_owner" for c in checks)
+        and not holdout_submitted
+    )
     return {
+        **({"pool_evidence_version": version} if pool_review else {}),
+        "evidence": _mod("forven.portfolio.evidence").classify(checks),
+        "pool_basis": _mod("forven.portfolio.pool_eligibility").capture(
+            strategy_id, contract, coin, checks, pace, coverage, paper_edge, want, min_paper, bool(required_tests),
+        ),
+        "accepted_pace": None if pace is None else str(pace),
         "strategy_id": strategy_id,
         "eligible": eligible,
         "deflated_sharpe": comparison or None,
         "coin_volume": coin_volume,
         "checks": checks,
         "failing": [c for c in checks if c["ok"] is not True],
-        "version": _evidence_version(
-            row, contract, coin, rows, (_admission_inputs(cfg, k, verdicts), sources),
-        ) if eligible else None,
+        "version": version if eligible else None,
+        "trial_offer": quote,
         "slow": slow,
         "trades_per_month": None if pace is None else round(pace, 2),
         "paper_days": paper_days,
+        "shared_pool_active": review is not None,
+        "review_window": review["state"] if review else None,
         "confirmation": confirmation,
         "last_matched_at": sample["last_matched_at"],
-        "need_trades": int(k["slow_confirm_trades"] if slow else k["confirm_trades"]),
-        "need_days": int(k["slow_confirm_days"]) if slow else 0,
+        "need_trades": need,
+        "need_days": need_days,
         "notes": notes,
         "holdout_submitted": holdout_submitted,
         "paper_return_pct": paper_return,
@@ -1768,7 +2002,7 @@ def _notify(strategy_id: str, title: str, summary: str, *, severity: str = "info
         _mod("forven.notifications").emit_notification(
             "pipeline_transition",
             severity=severity,
-            source="probation",
+            source="live_admission" if _mod("forven.shared_pool").pool_active() else "probation",
             title=title,
             summary=summary,
             metadata={"strategy_id": strategy_id, "probation": kind, "execution_type": "live"},
@@ -1794,14 +2028,16 @@ def start(
     *,
     actor: str,
     confirm: str | None = None,
+    terms: str | None = None,
+    evidence_version: str | None = None,
     bypass: bool = False,
     reason: str = "",
     cfg: dict | None = None,
 ) -> dict[str, Any]:
     """Move a paper strategy into probation (live at the start size).
 
-    The operator types ``PROBATION``. All configured checks apply to both the
-    operator and watchdog. Older clients may send ``bypass``, which is inert.
+    Manual shared-pool entries require both the displayed offer and paper
+    review alongside ``PROBATION``. Older clients may send ``bypass``, which is inert.
     """
     cfg = cfg if cfg is not None else config()
     k = rules.settings(cfg)
@@ -1818,7 +2054,8 @@ def start(
     brain = _mod("forven.brain")
     if _stage(row) not in {"paper", "paper_trading"}:
         raise ProbationError("Probation requires verified home-market evidence from paper")
-    report = entry_check(strategy_id, cfg, submit_holdout=True)
+    reviewed = (terms, evidence_version) if operator else None
+    report = entry_check(strategy_id, cfg, submit_holdout=True, reviewed_offer=reviewed)
     failing = report["failing"]
     if failing:
         raise ProbationError(
@@ -1826,13 +2063,20 @@ def start(
             checks=report["checks"],
         )
     size = float(k["start_size_pct"])
+    trial_plan = report.get("trial_offer")
+    context = {"bypassed": [], "version": report["version"]}
+    if report.get("shared_pool_active"):
+        if not trial_plan or (operator and reviewed != (trial_plan["terms"], report["version"])):
+            raise ProbationError("Refresh the trial offer before confirming.", checks=report["checks"])
+        size = float(trial_plan["recommended_tier_pct"])
+        context.update(pool_quote=trial_plan, reviewed_offer=reviewed)
     transition = brain.transition_stage(
         strategy_id,
         "live_graduated",
-        reason=reason or ("Operator started probation" if operator else "Paper confirmation passed: probation"),
+        reason=reason or ("Operator started live trial" if operator else "Paper confirmation passed: live trial"),
         actor=actor,
         probation_entry=True,
-        probation_context={"size": size, "bypassed": [], "version": report["version"]},
+        probation_context={**context, "size": size},
     )
     if str(transition.get("to") or "") != "live_graduated":
         raise ProbationError(
@@ -1841,6 +2085,11 @@ def start(
         )
     if transition.get("reason_code") == "concurrent_idempotent":
         return status(strategy_id, cfg)
+    if trial_plan:
+        _notify(strategy_id, f"First live execution check for {_label(strategy_id)}",
+                f"Entered at {size:g}% of normal allocation. Full size requires verified settlement.",
+                severity="warn",kind="started")
+        return status(strategy_id,cfg)
     _db().log_activity(
         "warning", "probation",
         f"{strategy_id} started probation at {size:g}% size ({actor})",
@@ -1899,6 +2148,8 @@ def set_size(strategy_id: str, size_pct: float | None, *, actor: str, confirm: s
 
     100% is graduation: use ``graduate``.
     """
+    if _mod("forven.shared_pool").pool_active():
+        raise ProbationError("Legacy size steps are unavailable under shared capital")
     rec = get_record(strategy_id)
     if not rec or not rec["in_probation"]:
         raise ProbationError(f"{strategy_id} is not in probation")
@@ -1979,6 +2230,13 @@ def graduate(
     An operator types ``GO LIVE``. The legacy bypass flag cannot waive any check.
     """
     cfg = cfg if cfg is not None else config()
+    if _mod("forven.shared_pool").pool_active():
+        phrase = _mod("forven.exchange.risk").GO_LIVE_CONFIRM_PHRASE
+        if not _is_operator(actor) or str(confirm or "").strip().upper()!=phrase:
+            raise ProbationError(f"Type {phrase} to confirm full size",needs_confirm=phrase)
+        if not _mod("forven.portfolio.pool_access").settle(strategy_id,operator=actor):
+            raise ProbationError("Complete and reconcile the first-live execution check before graduation.")
+        return status(strategy_id,cfg)
     rec = get_record(strategy_id)
     if not rec or not rec["in_probation"]:
         raise ProbationError(f"{strategy_id} is not in probation")
@@ -2009,9 +2267,15 @@ def graduate(
 
 def pause(strategy_id: str, paused: bool, *, actor: str) -> dict[str, Any]:
     rec = get_record(strategy_id)
-    if not rec or rec["state"] not in {rules.STATE_ACTIVE, rules.STATE_PAUSED}:
-        raise ProbationError(f"{strategy_id} is not in probation")
+    pool = _mod("forven.shared_pool").pool_active()
+    allowed={rules.STATE_ACTIVE,rules.STATE_PAUSED}
+    if pool:
+        allowed.add(rules.STATE_GRADUATED)
+    if not rec or rec["state"] not in allowed:
+        raise ProbationError(f"{strategy_id} has no active admission")
     state = rules.STATE_PAUSED if paused else rules.STATE_ACTIVE
+    if pool and not paused and (_mod("forven.paper_policy").get_first_live_trial(strategy_id) or {}).get("state")=="verified":
+        state=rules.STATE_GRADUATED
     _save(strategy_id, expected=rec, state=state, history_event={"event": "paused" if paused else "resumed", "actor": actor})
     _db().log_activity("info", "probation", f"{strategy_id} probation entries {'paused' if paused else 'resumed'} by {actor}",
                        {"strategy_id": strategy_id})
@@ -2091,7 +2355,7 @@ def _archive_demotion(strategy_id: str, rec: dict, since: str) -> bool:
         return False
     _save(strategy_id, expected=rec, history_event={"event": "archived", "demotion_count": count})
     _notify(strategy_id, f"Archived: {_label(strategy_id)}",
-            f"Archived after {count} probation demotions.", severity="warn", kind="archived")
+            f"Archived after {count} returns to paper.", severity="warn", kind="archived")
     return True
 
 
@@ -2132,7 +2396,7 @@ def _finish_demotion(strategy_id: str, cfg: dict | None = None) -> bool:
         if _archive_demotion(strategy_id, demoted, pending):
             return True
     _notify(strategy_id, f"Back in paper: {_label(strategy_id)}",
-            f"Demoted from probation: {rec.get('status_reason') or 'demoted'}."
+            f"Returned from live trading: {rec.get('status_reason') or 'demoted'}."
             + (" Archive pending. Check positions and approvals." if pending else ""),
             severity="warn", kind="demoted")
     return True
@@ -2149,11 +2413,15 @@ def status(strategy_id: str, cfg: dict | None = None) -> dict[str, Any]:
         raise ProbationError(f"Strategy {strategy_id} not found")
     stage = _stage(row)
     rec = get_record(strategy_id)
+    from forven import shared_pool
+
+    shared_pool_on = shared_pool.pool_active()
     out: dict[str, Any] = {
         "strategy_id": strategy_id,
         "stage": stage,
         "record": rec,
-        "in_probation": bool(rec and rec["in_probation"] and stage == "live_graduated"),
+        "shared_pool_active": shared_pool_on,
+        "in_probation": bool(not shared_pool_on and rec and rec["in_probation"] and stage == "live_graduated"),
         "automation": get_automation(),
         "ladder": {
             "start_size_pct": k["start_size_pct"], "step_trades": k["step_trades"],
@@ -2161,12 +2429,29 @@ def status(strategy_id: str, cfg: dict | None = None) -> dict[str, Any]:
         },
         "skips": _db().kv_get(f"{SKIPS_KV_PREFIX}{strategy_id}", []) or [],
     }
+    if shared_pool_on:
+        from forven import paper_policy
+
+        # Keep the durable admission and pause state. The historic ladder
+        # percentage is not a current allocation under the shared pool.
+        if rec:
+            out["record"] = {**rec, "in_probation": False, "size_pct": None, "size_locked": False}
+        out["first_live_trial"] = paper_policy.get_first_live_trial(strategy_id)
+        out["normal_size_exception"] = paper_policy.active_normal_size_exception(strategy_id)
+        out["paper_policy"] = paper_policy.get_paper_policy()
+        if stage == "live_graduated":
+            with _db().get_db() as rconn:
+                closed_live = _mod("forven.portfolio.pool_access").cycles(rconn,strategy_id)
+            out["r_metrics"] = paper_policy.evaluate_r_cycle_metrics(closed_live, policy=out["paper_policy"])
     if stage == "live_graduated":
         out["entry_block"] = blocks_new_entries(strategy_id)
     if rec and stage == "live_graduated" and rec["state"] in rules.IN_PROBATION | {rules.STATE_GRADUATED}:
         record = live_record(strategy_id, rec, cfg)
         out["live"] = record
         out["open_positions"] = open_live_positions(strategy_id)
+        if shared_pool_on:
+            out["next_step"]=None
+            return out
         out["next_step"] = rules.next_step(record["live_trades"], k) if rec["in_probation"] else None
         out["ladder_size_pct"] = rules.ladder_size_pct(record["live_trades"], k)
         if rec["in_probation"]:
@@ -2231,8 +2516,11 @@ def overview(cfg: dict | None = None) -> dict[str, Any]:
     """Every strategy in probation (with its live record) and the ready list."""
     cfg = cfg if cfg is not None else config()
     k = rules.settings(cfg)
+    from forven import paper_policy, shared_pool
+
+    pool_on = shared_pool.pool_active()
     rows = []
-    for rec in list_records(rules.IN_PROBATION):
+    for rec in ([] if pool_on else list_records(rules.IN_PROBATION)):
         row = _strategy_row(rec["strategy_id"])
         if row is None or _stage(row) != "live_graduated":
             continue
@@ -2259,6 +2547,9 @@ def overview(cfg: dict | None = None) -> dict[str, Any]:
             **_verdict(rec, record, cfg, k),
         })
     return {
+        "shared_pool_active": pool_on,
+        "paper_policy": paper_policy.get_paper_policy() if pool_on else None,
+        "first_live_trials": paper_policy.list_first_live_trials() if pool_on else {},
         "strategies": rows,
         "ladder": {"start_size_pct": k["start_size_pct"], "step_trades": k["step_trades"],
                    "step_size_pct": k["step_size_pct"], "graduate_trades": k["graduate_trades"]},
@@ -2275,6 +2566,8 @@ def _ready_rules(k: dict, cfg: dict | None = None) -> str:
         cfg = _mod("forven.policy")._normalize_pipeline_config(stored)
     inputs = _admission_inputs(cfg, k, {})
     settings = _db().kv_get("forven:settings", {})
+    if _mod("forven.shared_pool").pool_active(settings):
+        inputs["shared_policy"]=_mod("forven.paper_policy").get_paper_policy()["version_id"]
     if isinstance(settings, dict):
         inputs["liquidity"] = {key: settings.get(key) for key in (
             "live_min_daily_volume_usd", "live_liquidity_guard_enabled", "hyperliquid_testnet",
@@ -2299,13 +2592,39 @@ def _ready_current(cached: dict | None, k: dict, cfg: dict | None = None) -> boo
     return 0 <= age <= READY_MAX_AGE_SECONDS
 
 
+def _recheck_ready(entry: dict) -> dict:
+    """Recheck only positive shared-pool results before display or notification.
+
+    A cached verdict may outlive its balance, market precision, exception,
+    or paper evidence. Local checks here never refresh metadata or submit work.
+    """
+    if not (entry.get("eligible") and entry.get("shared_pool_active")):
+        return entry
+    access = _mod("forven.portfolio.pool_access")
+    sid = entry["strategy_id"]
+    try:
+        with _db().kv_read_scope() as conn:
+            quote = access.offer(conn, sid)
+            size, _ = access.authorize(conn, sid, quote)
+            if quote["terms"] != entry.get("terms") or _allocation_block(sid, size, conn=conn):
+                raise ValueError("Account or trial size changed. Review the current offer.")
+            version = _current_review_version(_strategy_row(sid), conn=conn, preview_pace=float(entry["accepted_pace"]))
+            if not version or version != entry.get("version") or _mod("forven.portfolio.ownership").incumbent_hold():
+                raise ValueError("Paper evidence or execution approval changed. Review eligibility.")
+    except Exception as exc:  # noqa: BLE001 — a stale positive cannot be advertised as ready
+        code = "market_lot_unavailable" if isinstance(exc, access.LotUnavailable) else "stale_validation"
+        failure = _check("pool_fit", "First live check", None, str(exc), code=code)
+        return {**entry, "eligible": False, "failing": [failure], "pool_basis": None}
+    return entry
+
+
 def current_ready_entries() -> list[dict[str, Any]]:
     """Watchdog evidence for read-only reports. A miss does not rebuild the whole fleet."""
     cached = _db().kv_get(READY_KV_KEY, None)
     cfg = config()
     if not _ready_current(cached, knobs(cfg), cfg):
         return []
-    return cached.get("strategies") or []
+    return [_recheck_ready(entry) for entry in cached.get("strategies") or []]
 
 
 def ready_cache() -> dict[str, Any]:
@@ -2320,7 +2639,9 @@ def ready_cache() -> dict[str, Any]:
         cfg = config()
         k = rules.settings(cfg)
         if _ready_current(cached, k, cfg):
-            return cached
+            return {**cached, "strategies": [_recheck_ready(entry) for entry in cached.get("strategies") or []]}
+        if _mod("forven.shared_pool").pool_active():
+            return {"checked_at":None,"strategies":[],"error":"Waiting for current paper checks"}
         fresh = _ready_payload(_ready_entries(cfg), k, cfg=cfg, notified=(cached or {}).get("notified"))
         _db().kv_set(READY_KV_KEY, fresh)
         return fresh
@@ -2330,12 +2651,32 @@ def ready_cache() -> dict[str, Any]:
 
 
 def stage_badges(strategy_ids: list[str] | None = None) -> dict[str, dict[str, Any]]:
-    """{strategy_id: {state, size_pct}} for strategies in probation: the lists' badge."""
+    """{strategy_id: {state, size_pct}} for strategies in probation: the lists' badge.
+
+    In shared-capital pool mode, adopted/graduated strategies already trade at 100%
+    pool size (no 25% probation ladder), so only paused/demoting strategies or
+    current first-live confirmation trials carry a badge.
+    """
     out = {}
     try:
-        for rec in list_records(rules.IN_PROBATION):
-            if strategy_ids is None or rec["strategy_id"] in strategy_ids:
-                out[rec["strategy_id"]] = {"state": rec["state"], "size_pct": rec["size_pct"]}
+        pool_on = _mod("forven.shared_pool").pool_active()
+        recs = [
+            rec for rec in list_records(rules.IN_PROBATION)
+            if strategy_ids is None or rec["strategy_id"] in strategy_ids
+        ]
+        labels: dict[str, tuple[str, str | None]] = {}
+        if pool_on and recs:
+            pool_access = _mod("forven.portfolio.pool_access")
+            pool_probation_badge = _mod("forven.pipeline_activity").pool_probation_badge
+            with _db().get_db() as conn:
+                labels = pool_access.reporting_stages(conn, {r["strategy_id"] for r in recs}) or {}
+        for rec in recs:
+            sid = rec["strategy_id"]
+            if pool_on:
+                if badge := pool_probation_badge(rec["state"], labels.get(sid)):
+                    out[sid] = badge
+                continue
+            out[sid] = {"state": rec["state"], "size_pct": rec["size_pct"]}
     except Exception as exc:  # noqa: BLE001 — a list without badges still renders
         log.debug("Probation badges unavailable: %s", exc)
     return out
@@ -2419,7 +2760,8 @@ def _tick_one(sid: str, rec: dict, cfg: dict, k: dict, auto: dict, out: dict) ->
         _save(sid, state=rules.STATE_DEMOTED, status_reason=f"left live ({_stage(row) if row else 'deleted'})",
               history_event={"event": "ended_outside_probation", "stage": _stage(row) if row else None})
         return
-    if state in {rules.STATE_ACTIVE, rules.STATE_GRADUATED} and blocks_new_entries(sid):
+    pool = _mod("forven.shared_pool").pool_active()
+    if not pool and state in {rules.STATE_ACTIVE, rules.STATE_GRADUATED} and blocks_new_entries(sid):
         return
     record = live_record(sid, rec, cfg)
     rec["updated_at"] = _save(sid, expected=rec, last_check={
@@ -2431,7 +2773,7 @@ def _tick_one(sid: str, rec: dict, cfg: dict, k: dict, auto: dict, out: dict) ->
     })
     if record["triggers"]:
         reason = "; ".join(t["label"] for t in record["triggers"])
-        if state == rules.STATE_GRADUATED:
+        if state == rules.STATE_GRADUATED and not pool:
             if auto["auto_demote"]:
                 # Full live drops to probation first, not straight to paper.
                 size = float(k["start_size_pct"])
@@ -2445,6 +2787,10 @@ def _tick_one(sid: str, rec: dict, cfg: dict, k: dict, auto: dict, out: dict) ->
         if auto["auto_demote"]:
             demote(sid, actor=ACTOR, reason=reason, triggers=record["triggers"])
             out["demoting"].append(sid)
+        return
+    if pool:
+        if state==rules.STATE_ACTIVE and _mod("forven.portfolio.pool_access").settle(sid):
+            out["graduated"].append(sid)
         return
     if (state != rules.STATE_ACTIVE or rec["size_locked"]
             or _size_increase_block(record, None, k)):
@@ -2497,6 +2843,8 @@ def _ready_entries(cfg: dict, *, holdout_submits: int = 0) -> list[dict[str, Any
             log.debug("Probation entry check failed for %s: %s", sid, exc)
 
     cap = rules.settings(cfg)["max_strategies"]
+    if _mod("forven.shared_pool").pool_active() and not automation_enabled("auto_entry"):
+        holdout_submits = 0
     if holdout_submits and cap:
         with _db().kv_read_scope() as conn:
             remaining = max(0, cap - _probation_count(conn))
@@ -2508,7 +2856,8 @@ def _ready_entries(cfg: dict, *, holdout_submits: int = 0) -> list[dict[str, Any
     if holdout_submits > 0:
         waiting = [
             sid for sid, report in reports.items()
-            if [c["key"] for c in report["failing"]] == ["held_back"] and _holdout_missing(sid)
+            if ([c["key"] for c in report["failing"]] == ["held_back"] and _holdout_missing(sid))
+            or (report.get("review_window")=="ready" and all(c["key"] in {"paper_breakeven","held_back"} for c in report["failing"]))
         ]
         waiting.sort(key=lambda sid: -(reports[sid].get("paper_return_pct") or 0.0))
         for sid in waiting:
@@ -2551,6 +2900,12 @@ def _ready_entries(cfg: dict, *, holdout_submits: int = 0) -> list[dict[str, Any
             "symbol": row["symbol"],
             "timeframe": row["timeframe"],
             "eligible": report["eligible"],
+            "shared_pool_active": report.get("shared_pool_active", False),
+            "version": report.get("version"),
+            "terms": (report.get("trial_offer") or {}).get("terms"),
+            "evidence": report.get("evidence"),
+            "accepted_pace": report.get("accepted_pace"),
+            "pool_basis": report.get("pool_basis"),
             "deflated_sharpe": report.get("deflated_sharpe"),
             "coin_volume": report.get("coin_volume"),
             "failing": report["failing"],
@@ -2593,6 +2948,7 @@ def _refresh_ready(cfg: dict, k: dict, auto: dict, out: dict) -> None:
         notified = {str(s["strategy_id"]) for s in previous.get("strategies") or [] if s.get("eligible")}
     ready: list[dict[str, Any]] = []
     for entry in _ready_entries(cfg, holdout_submits=HOLDOUT_SUBMITS_PER_TICK):
+        entry = _recheck_ready(entry)
         sid = entry["strategy_id"]
         if entry["eligible"] and auto["auto_entry"] and automation_enabled("auto_entry"):
             try:
@@ -2605,9 +2961,13 @@ def _refresh_ready(cfg: dict, k: dict, auto: dict, out: dict) -> None:
         if entry["eligible"]:
             out["ready"].append(sid)
             if sid not in notified:
-                _notify(sid, f"Ready for probation: {_label(sid)}",
-                        "Its paper trades match its backtest. Start probation on its page or on the Live trades page.",
-                        kind="ready")
+                if _mod("forven.shared_pool").pool_active():
+                    _notify(sid, f"Ready for first live check: {_label(sid)}",
+                            "Review the paper evidence and starting size on the strategy page.", kind="ready")
+                else:
+                    _notify(sid, f"Ready for probation: {_label(sid)}",
+                            "Its paper trades match its backtest. Start probation on its page or on the Live trades page.",
+                            kind="ready")
         ready.append(entry)
     # Remember who was told while still ready; one that drops out is told again
     # when it becomes ready again.

@@ -189,7 +189,7 @@ describe('Propr loading and safety', () => {
 		await advance();
 		const signal = api.getProprOverview.mock.calls[0][0];
 		api.getProprStatus.mockResolvedValue({ ...local, credential_revision: 'two' });
-		api.getProprOverview.mockResolvedValue({ ...overview, status: { ...overview.status, account_id: 'new' } });
+		api.getProprOverview.mockResolvedValue({ ...overview, status: { ...overview.status, account_id: 'new', credential_revision: 'two' } });
 		await advance(30_000);
 		expect(signal.aborted).toBe(true);
 		old.resolve(overview);
@@ -233,5 +233,196 @@ describe('Propr loading and safety', () => {
 		await fireEvent.click(button(/Review positions/));
 		expect(screen.getByText(/ADA · t3 · Protection needs review/)).toBeTruthy();
 		expect(api.tickProprMirror).not.toHaveBeenCalled();
+	});
+
+	it('asks the backend to rebuild an incomplete scorecard when explicitly retried', async () => {
+		api.getProprPerformance.mockResolvedValueOnce({ ...card, ledger_errors: { trades: 'private' } });
+		render(ProprPage);
+		await advance();
+		await fireEvent.click(button(/Retry performance/));
+		await advance();
+		expect(api.getProprPerformance).toHaveBeenLastCalledWith(false, expect.any(AbortSignal), true);
+		expect(screen.queryByText(/Incomplete performance/)).toBeNull();
+	});
+
+	it('separates missing closing fills from measured wins and losses', async () => {
+		api.getProprPerformance.mockResolvedValue({ ...card, ledger_errors: { fills: 'private' },
+			trades: [{ trade_id: 'T1', asset: 'ETH', strategy_id: 'S1', entry_fill: 100, pnl_usd: null,
+				venue_open: false, result_pending: true, r: null, source_r: 2 }] });
+		render(ProprPage);
+		await advance();
+		expect(screen.getByText(/awaiting closing fills or fees/)).toBeTruthy();
+		expect(screen.getByText('0 verified closes')).toBeTruthy();
+		expect(screen.queryByText(/0.0% won/)).toBeNull();
+		expect(button(/Retry performance/).disabled).toBe(false);
+	});
+
+	it('does not attach an earlier attempt’s results or exposure to a new challenge', async () => {
+		const previous = { account_id: 'sample', attempt_id: 'first' };
+		api.getProprMirror.mockResolvedValue({
+			...mirror, ...previous, enabled: true, halt: { ...mirror.halt, ...previous },
+			unmanaged: { 'LTC:long': { account_id: 'sample' } },
+			state: { old: { ...previous, asset: 'OLD', status: 'open', close_pending: {} } }
+		});
+		api.getProprOverview.mockResolvedValue({ ...overview, status: { ...overview.status, attempt_id: 'second' } });
+		api.getProprPerformance.mockResolvedValue({ ...card, ...previous });
+		render(ProprPage);
+		await advance();
+		expect(screen.getByText(/Mirror paused on a different challenge/)).toBeTruthy();
+		expect(screen.getByText(/results belong to a different challenge/)).toBeTruthy();
+		expect(screen.queryByText(/OLD|LTC:long|\+\$120.00/)).toBeNull();
+		await fireEvent.click(button(/^Strategy mirror/));
+		expect(button(/^Run now/).disabled).toBe(true);
+		expect(button(/^Disable mirror/).disabled).toBe(false);
+	});
+
+	it('keeps legacy account-only legs visible only on the bound challenge', async () => {
+		const scope = { account_id: 'sample', attempt_id: 'original' };
+		api.getProprOverview.mockResolvedValue({ ...overview, status: { ...overview.status, ...scope } });
+		api.getProprMirror.mockResolvedValue({
+			...mirror, ...scope, enabled: true, has_outstanding: true, state: {
+				ours: { status: 'close_failed', asset: 'BTC', account_id: 'sample' },
+				other: { status: 'close_failed', asset: 'ETH', account_id: 'other' }
+			}
+		});
+		render(ProprPage);
+		await advance();
+		expect(screen.getByText(/BTC · ours · Exit unconfirmed/)).toBeTruthy();
+		expect(screen.queryByText(/ETH · other/)).toBeNull();
+		api.getProprStatus.mockResolvedValue({ ...local, api_key_configured: false });
+		await advance(30_000);
+		expect(screen.getByText(/Outstanding mirror orders need verification/)).toBeTruthy();
+		expect(screen.queryByText(/BTC · ours/)).toBeNull();
+	});
+
+	it('locks new runs until the operator reviews a legacy account after key replacement', async () => {
+		api.getProprMirror.mockResolvedValue({ ...mirror, enabled: true, revision: 'new', account_review_required: true });
+		api.updateProprMirror.mockResolvedValue({ ok: true });
+		render(ProprPage);
+		await advance();
+		await fireEvent.click(button(/^Review mirror/));
+		expect(button(/^Run now/).disabled).toBe(true);
+		await fireEvent.click(button(/^Review account/));
+		expect(api.updateProprMirror).not.toHaveBeenCalled();
+		await fireEvent.click(screen.getByTestId('confirm-dialog-go'));
+		await advance();
+		expect(api.updateProprMirror).toHaveBeenCalledExactlyOnceWith({ enabled: true, revision: 'new',
+			review: { account_id: 'sample', credential_revision: 'one', attempt_id: null } });
+	});
+
+	it('rechecks an overdue mirror without opening new positions on a restricted account', async () => {
+		api.getProprOverview.mockResolvedValue({ ...overview, status: { ...overview.status, orders_allowed: false } });
+		api.getProprMirror.mockResolvedValue({
+			...mirror, enabled: true, revision: 'config-1',
+			schedule: { enabled: true, next_run_at: '2026-01-01T23:57:00Z' }
+		});
+		api.tickProprMirror.mockResolvedValue({ ok: false, result: { errors: 1 }, report: {
+			outcome: 'error', message: 'Review pending orders.', reasons: ['Unknown fill.'], counts: { skipped: 2, errors: 1 }
+		} });
+		render(ProprPage);
+		await advance();
+		expect(screen.getAllByText(/scheduled check is overdue/).length).toBeGreaterThan(0);
+		await fireEvent.click(button(/^Strategy mirror/));
+		expect(button(/^Run now/).disabled).toBe(true);
+		await fireEvent.click(button(/^Check exits only/));
+		expect(api.tickProprMirror).not.toHaveBeenCalled();
+		await fireEvent.click(screen.getByTestId('confirm-dialog-go'));
+		await advance();
+		expect(api.tickProprMirror).toHaveBeenCalledExactlyOnceWith({
+			revision: 'config-1', review: { account_id: 'sample', credential_revision: 'one', attempt_id: null },
+			exits_only: true
+		});
+		expect(screen.getByText(/Review pending orders.*Unknown fill.*2 skipped/)).toBeTruthy();
+		expect(screen.queryByText(/Mirror check finished/)).toBeNull();
+	});
+
+	it.each([null, '2026-01-01T23:55:00Z', '2026-01-02T00:03:00Z'])(
+		'does not promise automatic runs when the worker heartbeat is %s', async last_progress_at => {
+			api.getProprMirror.mockResolvedValue({ ...mirror, enabled: true,
+				schedule: { enabled: true, next_run_at: '2026-01-02T00:01:00Z', last_progress_at } });
+			render(ProprPage);
+			await advance();
+			expect(screen.getByText(/Mirror needs attention/)).toBeTruthy();
+			expect(screen.getByRole('link', { name: 'Open Operations' }).getAttribute('href')).toBe('/pipeline');
+			expect(screen.queryByText(/Next scheduled check/)).toBeNull();
+		}
+	);
+
+	it('shows the saved failure on other tabs and opens the run details', async () => {
+		api.getProprMirror.mockResolvedValue({ ...mirror, enabled: true,
+			last_run: { outcome: 'error', message: 'Check exposure.', reasons: [], counts: { errors: 2 } } });
+		render(ProprPage);
+		await advance();
+		await fireEvent.click(button(/^Review mirror/));
+		expect(button(/^Strategy mirror/).getAttribute('aria-pressed')).toBe('true');
+		expect(screen.getByText(/2 errors/)).toBeTruthy();
+	});
+
+	it('warns about manual mode before enabling even with a healthy scheduler', async () => {
+		const schedule = { enabled: true, autonomy_paused: true, last_status: 'paused',
+			last_run_at: '2026-01-01T23:59:00Z', next_run_at: '2026-01-02T00:01:00Z', last_progress_at: '2026-01-02T00:00:00Z' };
+		api.getProprMirror.mockResolvedValueOnce({ ...mirror, schedule }).mockResolvedValue({ ...mirror, schedule, enabled: true });
+		api.updateProprMirror.mockResolvedValue({ ok: true });
+		render(ProprPage);
+		await advance();
+		await fireEvent.click(button(/^Strategy mirror/));
+		await fireEvent.click(button(/^Enable mirror/));
+		expect(screen.getByRole('dialog').textContent).toContain('Manual mode pauses automatic entries');
+		await fireEvent.click(screen.getByTestId('confirm-dialog-go'));
+		await advance();
+		expect(screen.getByRole('link', { name: 'Review system mode' }).getAttribute('href')).toBe('/settings#automation/automation-mode');
+		expect(screen.getByText(/Last scheduled check skipped/)).toBeTruthy();
+		expect(screen.queryByText(/Next scheduled check/)).toBeNull();
+		expect(button(/^Run now/).disabled).toBe(false);
+		expect(api.tickProprMirror).not.toHaveBeenCalled();
+	});
+
+	it('keeps the stop switch usable when the ledger is damaged', async () => {
+		api.getProprMirror.mockResolvedValue({ ...mirror, enabled: true, ledger_error: 'Invalid ledger.' });
+		render(ProprPage);
+		await advance();
+		expect(screen.getByText(/Mirror activity unavailable/)).toBeTruthy();
+		await fireEvent.click(button(/^Strategy mirror/));
+		expect(button(/^Disable mirror/).disabled).toBe(false);
+		expect(button(/^Run now/).disabled).toBe(true);
+		expect(screen.queryByRole('button', { name: /Check exits only/ })).toBeNull();
+		expect(screen.queryByText(/No mirror activity yet/)).toBeNull();
+	});
+
+	it('offers a reviewed exit check on a disabled mirror with an unprotected position', async () => {
+		api.getProprMirror.mockResolvedValue({ ...mirror, revision: 'r2', has_outstanding: true,
+			state: { T1: { asset: 'BTC', status: 'open', protection_warning: 'The venue stop is no longer active.' } } });
+		api.tickProprMirror.mockResolvedValue({ ok: true, result: { closed: 1 }, report: {
+			outcome: 'ok', message: 'Exit checks completed.', reasons: [], counts: { closed: 1 }
+		} });
+		render(ProprPage);
+		await advance();
+		expect(screen.getByText(/BTC · T1 · The venue stop/)).toBeTruthy();
+		await fireEvent.click(button(/^Review exits/));
+		expect(button(/^Enable mirror/).disabled).toBe(true);
+		await fireEvent.click(button(/^Check exits only/));
+		expect(screen.getByRole('dialog').textContent).toContain('mirror stays off');
+		await fireEvent.click(screen.getByTestId('confirm-dialog-go'));
+		await advance();
+		expect(api.tickProprMirror).toHaveBeenCalledWith(expect.objectContaining({ revision: 'r2', exits_only: true }));
+		expect(api.updateProprMirror).not.toHaveBeenCalled();
+		expect(screen.getByText(/Exit checks completed.*1 closed/).classList.contains('success')).toBe(true);
+	});
+
+	it('lets the operator remove an unavailable strategy and review the new base risk', async () => {
+		api.getProprMirror.mockResolvedValue({ ...mirror, revision: 'config-2', risk_pct: 2, strategies: { A: 't', missing: 't' } });
+		api.updateProprMirror.mockResolvedValue({ ok: true });
+		render(ProprPage);
+		await advance();
+		await fireEvent.click(button(/^Strategy mirror/));
+		await fireEvent.click(button(/^Remove missing/));
+		await fireEvent.click(button(/^Review roster/));
+		expect(screen.getByRole('dialog').textContent).toContain('$40.00');
+		await fireEvent.click(screen.getByTestId('confirm-dialog-go'));
+		await advance();
+		expect(api.updateProprMirror).toHaveBeenCalledExactlyOnceWith({
+			revision: 'config-2', strategies: ['A'],
+			review: { account_id: 'sample', credential_revision: 'one', attempt_id: null }
+		});
 	});
 });

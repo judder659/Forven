@@ -2,12 +2,14 @@ import json
 import logging
 import math
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 
 from forven.db import get_db_immediate, kv_write_scope
+from forven.portfolio import maker_close
 from forven.sim.clock import get_now
+from forven.trade_payload import parse_trade_signal_data as parse_trade_signal_data
 
 log = logging.getLogger(__name__)
 
@@ -36,18 +38,6 @@ def _normalize_trade_direction(value: object) -> str:
     if normalized in {"short", "sell", "s"}:
         return "short"
     return "long"
-
-
-def parse_trade_signal_data(value: object) -> dict:
-    if isinstance(value, dict):
-        return dict(value)
-    if isinstance(value, str):
-        try:
-            parsed = json.loads(value) if value else {}
-        except Exception:
-            return {}
-        return parsed if isinstance(parsed, dict) else {}
-    return {}
 
 
 def claim_live_entry(trade: dict) -> None:
@@ -158,8 +148,13 @@ def mark_trade_pending_close_reconcile(
 
         trade = dict(row)
         status = str(trade.get("status") or "").strip().upper()
-        if only_if_open and status != "OPEN":
-            signal_data = parse_trade_signal_data(trade.get("signal_data"))
+        signal_data = parse_trade_signal_data(trade.get("signal_data"))
+        # A late timeout on the original order cannot take back the account
+        # flatten's pending marker. Its own follow-up may still record details.
+        if (only_if_open and status != "OPEN") or (
+            maker_close.KEY in signal_data and maker_close.emergency_pending(signal_data)
+            and close_reason != "kill_switch"
+        ):
             return {
                 "updated": False,
                 "trade": trade,
@@ -168,7 +163,6 @@ def mark_trade_pending_close_reconcile(
                 "signal_data": signal_data,
             }
 
-        signal_data = parse_trade_signal_data(trade.get("signal_data"))
         if isinstance(extra_signal_data, dict) and extra_signal_data:
             signal_data.update(extra_signal_data)
 
@@ -205,6 +199,10 @@ def mark_trade_pending_close_reconcile(
             if normalized_signal_exit is not None
             else trade.get("signal_exit_price")
         )
+        if signal_data.get("exit_reference_unavailable"):
+            # The requested price remains available for reconciliation. It
+            # cannot supply a missing decision benchmark.
+            persisted_signal_exit = None
         conn.execute(
             """
             UPDATE trades
@@ -261,6 +259,9 @@ def close_trade_record(
     only_if_open: bool = True,
     pnl_override: dict | None = None,
     expected_open_fields: dict[str, object] | None = None,
+    reconcile_guard: Callable[[sqlite3.Connection, dict], bool] | None = None,
+    expected_close_client_id: str | None = None,
+    close_receipt: maker_close.Confirmation | None = None,
     batch: TradeCloseBatch | None = None,
 ) -> dict | None:
     normalized_trade_id = str(trade_id or "").strip()
@@ -310,9 +311,65 @@ def close_trade_record(
                 "signal_data": parse_trade_signal_data(trade.get("signal_data")),
             }
 
+        if reconcile_guard is not None and not reconcile_guard(conn, trade):
+            return None
         signal_data = parse_trade_signal_data(trade.get("signal_data"))
+        claim = signal_data.get(maker_close.KEY)
+        if expected_close_client_id is not None and (
+            not isinstance(claim, dict) or claim.get("client_id") != expected_close_client_id
+        ):
+            return None
+        # A price, a flat wallet or a reconciliation label cannot identify
+        # the order that filled. Only its own receipt or an independently
+        # confirmed emergency exit can consume a durable close claim.
+        has_claim = maker_close.KEY in signal_data
+        emergency_owner = has_claim and (close_reason, close_price_source) in {
+            ("kill_switch", "kill_switch_close"), ("disaster_stop", "netting_disaster_stop"),
+        }
+        if emergency_owner:
+            confirmed_price = _coerce_optional_float(fill_exit_price)
+            if (close_incomplete or isinstance(fill_exit_price, bool) or close_receipt is not None
+                    or confirmed_price is None or not math.isfinite(confirmed_price) or confirmed_price <= 0):
+                return None
+        elif has_claim or close_receipt is not None:
+            if (not isinstance(claim, dict) or close_incomplete or maker_close.emergency_pending(signal_data)):
+                return None
+            try:
+                if close_receipt is None:
+                    # The scanner stages the matched legs and execution price
+                    # before its final accounting write. Verify both again.
+                    if not expected_close_client_id or close_price_source != "scanner_signal":
+                        return None
+                    close_receipt = maker_close.Confirmation(tuple(signal_data["maker_close_legs"]))
+                    expected_price = trade.get("fill_exit_price")
+                else:
+                    expected_price = exit_price
+                if (close_receipt.amount != trade["size"] or close_receipt.price != expected_price
+                        or not close_receipt.price or fill_exit_price not in (None, close_receipt.price)):
+                    return None
+                maker_close.validate_fill(conn, normalized_trade_id, claim, close_receipt)
+                signal_data.update(close_receipt.metadata())
+                fill_exit_price = close_receipt.price
+            except (KeyError, TypeError, ValueError, ArithmeticError):
+                return None
+        staged_exit = emergency_owner and isinstance(claim, dict) and bool(signal_data.get("maker_close_legs"))
+        if staged_exit:
+            # Preserve the earlier worker's evidence under its own order. The
+            # emergency fill must not inherit its fees, benchmark or venue IDs.
+            for key in (
+                "maker_close_legs", "exit_fee_usd", "exit_exchange_client_order_id", "exit_exchange_order_id",
+                "portfolio_exit_execution", "netting_close_mode", "netting_close_account",
+            ):
+                if key in signal_data:
+                    claim[key] = signal_data.pop(key)
+            for key in ("signal_exit_price", "exit_slippage_bps", "exit_lag_bps"):
+                if trade.get(key) is not None:
+                    claim[key] = trade[key]
+            conn.execute("UPDATE trades SET exit_slippage_bps=NULL, exit_lag_bps=NULL WHERE id=?", (normalized_trade_id,))
         if isinstance(extra_signal_data, dict) and extra_signal_data:
             signal_data.update(extra_signal_data)
+        if "pending_maker_close" in signal_data:
+            signal_data["last_maker_close"] = signal_data.pop("pending_maker_close")
         for stale_key in (
             "pending_close_reconcile",
             "pending_close_reconcile_at",
@@ -325,7 +382,11 @@ def close_trade_record(
         provided_signal_exit = _coerce_optional_float(signal_exit_price)
         provided_exit = _coerce_optional_float(exit_price)
         provided_fill_exit = _coerce_optional_float(fill_exit_price)
+        # An ordinary worker may have staged its price before the emergency
+        # pre-mark. Settle the confirmed emergency at its own execution price.
         existing_fill_exit = _coerce_optional_float(trade.get("fill_exit_price"))
+        if has_claim and close_price_source != "scanner_signal":
+            existing_fill_exit = None
         # The first recorded price may describe just the original partial.
         # Only a full-lot sweep receipt bound to the unchanged OPEN snapshot
         # can replace it with the aggregate execution price.
@@ -338,7 +399,7 @@ def close_trade_record(
                 and lot and lot > 0 and reconciled and math.isclose(reconciled, lot, rel_tol=1e-12)):
             existing_fill_exit = None
         existing_exit = _coerce_optional_float(trade.get("exit_price"))
-        existing_signal_exit = _coerce_optional_float(trade.get("signal_exit_price"))
+        existing_signal_exit = None if staged_exit else _coerce_optional_float(trade.get("signal_exit_price"))
 
         resolved_exit_price = None
         resolved_price_source = None
@@ -383,6 +444,8 @@ def close_trade_record(
                 persisted_signal_exit_price = provided_exit
             if persisted_signal_exit_price is None:
                 persisted_signal_exit_price = resolved_exit_price
+            if signal_data.get("exit_reference_unavailable"):
+                persisted_signal_exit_price = None
 
             entry_price = (
                 _coerce_optional_float(trade.get("fill_entry_price"))
@@ -548,9 +611,8 @@ def _after_trade_close(result: dict) -> None:
     _notify_live_trade_closed(
         result["trade"],
         close_reason=result["close_reason"],
+        closed_at=result["closed_at"],
         exit_price=result["exit_price"],
-        pnl_pct=result["pnl_pct"],
-        pnl_usd=result["pnl_usd"],
         incomplete=result["close_incomplete"],
     )
 
@@ -571,13 +633,37 @@ def _describe_close_reason(reason: str) -> str:
     return reason.replace("_", " ") if reason else "closed"
 
 
+def _closed_trade_net(trade: dict, closed_at: str) -> float | None:
+    """Use the committed journal measurement. A missing receipt must not delay an exit."""
+    from forven.db import get_db_best_effort
+    from forven.trade_accounting import install_report_clock, reported_trades_sql
+
+    rows = reported_trades_sql(
+        "id",
+        """WHERE id=? AND closed_at=? AND opened_at IS ? AND asset IS ?
+             AND strategy_id IS ? AND execution_type IS ? AND status='CLOSED'""",
+    )
+    try:
+        with get_db_best_effort() as conn:
+            install_report_clock(conn)
+            row = conn.execute(
+                f"SELECT net FROM ({rows})",
+                (trade["id"], closed_at, trade.get("opened_at"), trade.get("asset"),
+                 trade.get("strategy_id"), trade.get("execution_type")),
+            ).fetchone()
+            if row and row[0] is not None and math.isfinite(row[0]):
+                return float(row[0])
+    except Exception:
+        log.warning("Could not measure close for %s. Sending the fill notice only.", trade.get("id"))
+    return None
+
+
 def _notify_live_trade_closed(
     trade: dict,
     *,
     close_reason: str | None,
+    closed_at: str,
     exit_price: float | None,
-    pnl_pct: float | None,
-    pnl_usd: float | None,
     incomplete: bool,
 ) -> None:
     """One notification for every live close, whichever path closed it.
@@ -604,13 +690,20 @@ def _notify_live_trade_closed(
             or _coerce_optional_float(trade.get("entry_price"))
             or _coerce_optional_float(trade.get("signal_entry_price"))
         )
-        if incomplete or pnl_pct is None:
+        net = None if incomplete else _closed_trade_net(trade, closed_at)
+        if incomplete or exit_price is None:
             pnl_line = "PnL: unknown (exit price missing)"
             result = "UNKNOWN"
+        elif net is None:
+            # The price movement is observable even when funding or a fee is
+            # still missing. Avoid turning the scanner's model into a winner.
+            adverse = entry is not None and (exit_price < entry if side == "LONG" else exit_price > entry)
+            result = "PRICE LOSS" if adverse else "UNKNOWN"
+            pnl_line = "PnL: gross LOSS on price move, net unavailable" if adverse else "PnL: net unavailable"
         else:
-            result = "WIN" if pnl_pct > 0 else "LOSS"
-            usd = f", ${pnl_usd:+,.2f}" if pnl_usd is not None else ""
-            pnl_line = f"PnL: {pnl_pct:+.2%}{usd} ({result})"
+            result = "WIN" if net > 0 else "LOSS" if net < 0 else "FLAT"
+            sign = "+" if net > 0 else "-" if net < 0 else ""
+            pnl_line = f"PnL: {sign}${abs(net):,.2f} net ({result})"
         sim_tag = "[SIMULATION] " if is_sim_active() else ""
         prices = (
             f"Entry: ${entry:,.4g} -> Exit: ${exit_price:,.4g}"
@@ -619,7 +712,7 @@ def _notify_live_trade_closed(
         )
         emit_notification(
             "trade_closed",
-            severity="warning" if result == "LOSS" else "info",
+            severity="warning" if result in {"LOSS", "PRICE LOSS"} else "info",
             source="trade_state",
             title=f"{sim_tag}LIVE trade closed — {strategy_id}",
             summary=f"{side} {asset} | {reason} | {pnl_line.removeprefix('PnL: ')}",

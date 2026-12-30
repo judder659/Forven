@@ -257,12 +257,10 @@ def propr_enabled() -> bool:
     Deliberately NOT in the settings manifest or the Settings UI — like the
     FORVEN_ALLOW_MAINNET guard, an operator must already know this exists to
     turn it on: set FORVEN_PROPR_ENABLED=1 in the environment, or hand-write
-    "propr_enabled": true into config.json. The flag controls VISIBILITY only
-    (the Propr nav page + /api/propr routes); OPENING a Propr position
-    additionally requires FORVEN_ALLOW_PROPR_LIVE=1 (see forven.exchange.propr —
-    Propr has no testnet, every entry is real challenge-account money). Closes,
-    protective legs and cancels need only this flag: refusing an exit strands a
-    live position rather than protecting it (PROPR-PERM-2).
+    "propr_enabled": true into config.json. This enables the Propr page,
+    operator routes and mirror job. For each new entry the exchange adapter
+    requires a freshly verified paper account or explicit live permission.
+    Exits, protective orders and cancellations use a separate reduce-only lane.
 
     Beta builds are unconditionally OFF, same reasoning as the paper lock in
     get_execution_mode: a packaged-build tester must not be able to reach a
@@ -401,7 +399,7 @@ def get_regime_gate_mode() -> str:
 
 
 def _parse_regime_csv(raw: object) -> set[str] | None:
-    from forven.regime import normalize_regime_label
+    from forven.regime_labels import normalize_regime_label
 
     if raw is None:
         return None

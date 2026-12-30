@@ -295,3 +295,42 @@ async def test_outgoing_daemon_skips_scheduled_reconciliation_after_handoff(
     await daemon._run_tick(owner, {"BTC": 223.0}, "ws", last_attempt)
     assert db.kv_get("daemon_state") == successor
     assert last_attempt == [0.0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["partial", "changed", "network", "error"])
+async def test_periodic_alignment_cannot_be_renewed_by_an_incomplete_read(
+    owner: dict,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str,
+) -> None:
+    identity = ["first"]
+    monkeypatch.setattr(daemon, "_get_testnet", lambda: False)
+    monkeypatch.setattr(daemon, "account_scope", lambda testnet: identity[0])
+    clean = {"synced": True, "discrepancies": [], "exchange_open": 0, "testnet": False}
+    response = clean.copy()
+
+    async def read(name: str, *_args: object, **_kwargs: object) -> dict:
+        if name != "daemon.reconcile_all_books":
+            return {}
+        if fault == "changed" and response.get("second"):
+            identity[0] = "switched"
+        return response
+
+    monkeypatch.setattr(daemon, "_to_thread_with_timeout", read)
+    await daemon._run_tick(owner, {"BTC": 100.0}, "ws", [0.0])
+    assert db.kv_get("daemon_state")["last_reconcile_scope"] == "first"
+
+    response["second"] = True
+    response.update(
+        {
+            "partial": {"unreachable_books": ["short"]},
+            "changed": {},
+            "network": {"testnet": True},
+            "error": {"error": "read failed"},
+        }[fault]
+    )
+    await daemon._run_tick(owner, {"BTC": 101.0}, "ws", [0.0])
+    saved = db.kv_get("daemon_state")
+    assert not saved.get("last_reconcile_scope")
+    assert saved["last_reconcile_status"] == "error"

@@ -13,7 +13,7 @@ Read-only: nothing here places, cancels or sizes an order.
 
 Venue history: the venue's list endpoints return at most the newest 100 rows
 and the adapter exposes no offset, so every refresh merges the newest window
-into a local ledger (kv ``forven:propr-mirror:venue-ledger``). History therefore
+into a local ledger per venue, account and attempt. History therefore
 accumulates from the first refresh on; fills older than the venue's newest-100
 window at that point are not recoverable through this path.
 
@@ -39,12 +39,14 @@ from datetime import datetime, timedelta, timezone
 
 from forven.control_plane import propr_overview
 from forven.db import get_db_best_effort, kv_get, kv_read_scope, kv_set, kv_write_scope
+from forven.propr_accounts import matches_account
 from forven.propr_mirror import (
     MIN_VERDICT_TRADES,
     _r_multiple,
     _settled_signal,
     _signal_data,
     _signal_stop,
+    challenge_key,
     forward_records,
     track_record_verdicts,
 )
@@ -194,9 +196,31 @@ def _check_page_owner(rows: list[dict]) -> None:
     identity = job.scope[0]
     account = identity[1] if identity else None
     for row in rows:
-        owner = row.get("accountId") or row.get("account_id")
-        if owner and str(owner) != account:
+        if not account or not matches_account(row, account):
             raise ProprScorecardUnavailable("The venue returned another account. Verify the Propr connection.")
+
+
+def _read_ledger(key: str, account: str | None) -> dict:
+    """Import a legacy window once, without assigning unknown or foreign fills to this account."""
+    from forven.exchange.propr import DEFAULT_API_BASE, get_base_url
+
+    missing = object()
+    stored = kv_get(key, missing)
+    legacy = stored is missing and account is not None
+    if stored is missing:
+        stored = kv_get(LEDGER_KEY, {}) if legacy and get_base_url() == DEFAULT_API_BASE else {}
+    if not isinstance(stored, dict):
+        raise ProprScorecardUnavailable("The stored Propr ledger is unreadable. Check the local backup.")
+    ledger = {} if legacy else dict(stored)
+    for name in ("trades", "orders"):
+        rows = stored.get(name, {})
+        if not isinstance(rows, dict) or any(not isinstance(row, dict) for row in rows.values()):
+            raise ProprScorecardUnavailable("The stored Propr ledger is unreadable. Check the local backup.")
+        if legacy:
+            ledger[name] = {k: row for k, row in rows.items() if matches_account(row, account, require_owner=True)}
+        elif account and any(not matches_account(row, account) for row in rows.values()):
+            raise ProprScorecardUnavailable("Stored Propr history belongs to another account.")
+    return ledger
 
 
 def refresh_venue_ledger(propr: object) -> dict:
@@ -211,8 +235,8 @@ def refresh_venue_ledger(propr: object) -> dict:
                 raise ValueError("Venue history unavailable. Check the Propr connection and retry.")
             items = {}
             for row in page:
-                key = _row_id(row, field_id, "id") if isinstance(row, dict) else None
-                if not key:
+                key = _row_id(row, field_id, "trade_id" if name == "trades" else "order_id", "id") if isinstance(row, dict) else None
+                if not key or (key in items and items[key] != row):
                     raise ValueError("Incomplete venue history. Retry the scorecard refresh.")
                 items[key] = row
             _check_page_owner(page)
@@ -225,18 +249,20 @@ def refresh_venue_ledger(propr: object) -> dict:
     # slow. Merge against the current ledger under one short writer lock.
     with (kv_write_scope(timeout_seconds=_DB_TIMEOUT_S) if pages else _local_reads()):
         _check_current(check_scope=True, in_transaction=True)
-        stored = kv_get(LEDGER_KEY, {})
-        if not isinstance(stored, dict) or any(
-            not isinstance(stored.get(name, {}), dict) for name in ("trades", "orders")
-        ):
-            raise ProprScorecardUnavailable("The stored Propr ledger is unreadable. Check the local backup.")
-        ledger = dict(stored)
+        job = getattr(_worker, "job", None)
+        identity = job.scope[0] if job else None
+        if job and (not identity or not identity[1]):
+            raise ProprScorecardUnavailable(_CHANGED)
+        # Production builds always have a verified worker scope. Keep standalone
+        # offline analysis compatible with pre-existing unscoped fixtures.
+        ledger_key = challenge_key(LEDGER_KEY, *identity[1:]) if identity else LEDGER_KEY
+        ledger = _read_ledger(ledger_key, identity[1] if identity else None)
         for name in ("trades", "orders"):
-            ledger[name] = {**(stored.get(name) or {}), **pages.get(name, {})}
+            ledger[name] = {**(ledger.get(name) or {}), **pages.get(name, {})}
         if not errors:
             ledger["refreshed_at"] = datetime.now(timezone.utc).isoformat()
         if pages:
-            kv_set(LEDGER_KEY, ledger)
+            kv_set(ledger_key, ledger)
             _check_current()  # Expiry while encoding the write must roll back.
     return {**ledger, "errors": errors}
 
@@ -277,6 +303,19 @@ def _strategy_rows(ids: set[str]) -> dict[str, dict]:
     return {str(dict(r)["id"]): dict(r) for r in rows}
 
 
+def _closing_fill(fill: dict) -> bool:
+    return str(fill.get("type") or "").strip().lower() in {"close", "reduce", "flip"}
+
+
+def _fill_net(fill: dict) -> float | None:
+    """A missing close result or fee is not a measured zero."""
+    fee = _num(fill.get("fee"))
+    realized = _num(fill.get("realizedPnl", fill.get("realized_pnl")))
+    if fee is None or (realized is None and _closing_fill(fill)):
+        return None
+    return (realized or 0.0) - fee
+
+
 def _attribute(ledger: dict, sources: list[dict],
                open_position_ids: set[str] | None = None) -> tuple[list[dict], dict]:
     """Per mirrored source trade: venue fills, realized PnL, fees, R.
@@ -291,7 +330,12 @@ def _attribute(ledger: dict, sources: list[dict],
     from forven.exchange.propr import deterministic_ulid
 
     orders = ledger.get("orders") or {}
-    wanted = {str(o["intentId"]) for o in orders.values() if o.get("intentId") and not o.get("reduceOnly")}
+    def entry_intent(order: dict) -> str | None:
+        if order.get("reduceOnly", order.get("reduce_only", False)) is not False:
+            return None
+        return _row_id(order, "intentId", "intent_id")
+
+    wanted = {intent for o in orders.values() if (intent := entry_intent(o))}
     by_intent: dict[str, dict] = {}
     for index, source in enumerate(sources):
         if index % 512 == 0:
@@ -306,18 +350,18 @@ def _attribute(ledger: dict, sources: list[dict],
 
     fills_by_position: dict[str, list[dict]] = defaultdict(list)
     for fill in fills:
-        fills_by_position[str(fill.get("positionId") or "")].append(fill)
+        fills_by_position[_row_id(fill, "positionId", "position_id") or ""].append(fill)
 
     # Entry orders per position (non-reduce-only, with fills).
     entries_by_position: dict[str, list[tuple[dict, float, dict | None]]] = defaultdict(list)
     for order in orders.values():
-        if order.get("reduceOnly"):
+        if order.get("reduceOnly", order.get("reduce_only", False)) is not False:
             continue
-        qty = _num(order.get("cumulativeQuantity")) or 0.0
-        if qty <= 0:
+        qty = _num(order.get("cumulativeQuantity", order.get("cumulative_quantity"))) or 0.0
+        pid = _row_id(order, "positionId", "position_id")
+        if qty <= 0 or not pid:
             continue
-        pid = str(order.get("positionId") or "")
-        entries_by_position[pid].append((order, qty, by_intent.get(str(order.get("intentId") or ""))))
+        entries_by_position[pid].append((order, qty, by_intent.get(entry_intent(order) or "")))
 
     mirrored: list[dict] = []
     unattributed = {"realized_usd": 0.0, "fees_usd": 0.0, "positions": 0}
@@ -325,28 +369,35 @@ def _attribute(ledger: dict, sources: list[dict],
     for pid in positions:
         _check_current()
         pfills = fills_by_position.get(pid, [])
-        realized = sum(_num(f.get("realizedPnl")) or 0.0 for f in pfills)
+        realized = sum(_num(f.get("realizedPnl", f.get("realized_pnl"))) or 0.0 for f in pfills)
         fees = sum(_num(f.get("fee")) or 0.0 for f in pfills)
-        closes = [f for f in pfills if str(f.get("type") or "") in ("close", "reduce", "flip")]
+        closes = [f for f in pfills if _closing_fill(f)]
         close_qty = sum(_num(f.get("quantity")) or 0.0 for f in closes)
         exit_avg = (
-            sum((_num(f.get("price")) or 0.0) * (_num(f.get("quantity")) or 0.0) for f in closes)
-            / close_qty if close_qty > 0 else None
+            sum(float(f["price"]) * float(f["quantity"]) for f in closes) / close_qty
+            if close_qty > 0 and all((_num(f.get("price")) or 0) > 0 and (_num(f.get("quantity")) or 0) > 0
+                                     for f in closes) else None
         )
-        closed_at = max((str(f.get("executedAt") or "") for f in closes), default="") or None
+        closed_at = max((_row_id(f, "executedAt", "executed_at", "createdAt", "created_at") or ""
+                         for f in closes), default="") or None
         entries = entries_by_position.get(pid, [])
         total_qty = sum(q for _o, q, _s in entries)
         if open_position_ids is not None:
             still_open = pid in open_position_ids
         else:
             still_open = close_qty + 1e-12 < total_qty
+        # A successful positions read can be newer than the fills window.
+        # Being flat proves exposure ended, not what the closing order earned.
+        result_pending = not still_open and (
+            close_qty <= 0 or any(_fill_net(fill) is None for fill in pfills)
+        )
         attributed_qty = 0.0
         for order, qty, source in entries:
             if source is None:
                 continue
             attributed_qty += qty
             share = qty / total_qty if total_qty > 0 else 1.0
-            fill_entry = _num(order.get("averageFillPrice"))
+            fill_entry = _num(order.get("averageFillPrice", order.get("average_fill_price")))
             stop = _signal_stop(source.get("signal_data"))
             src_entry = _num(source.get("entry_price"))
             direction = str(source.get("direction") or "")
@@ -356,13 +407,15 @@ def _attribute(ledger: dict, sources: list[dict],
             source_closed = source.get("forward_eligible") and str(source.get("status") or "").upper() == "CLOSED"
             mirrored.append({
                 "trade_id": str(source["id"]),
+                "order_id": _row_id(order, "orderId", "order_id", "id"),
                 "strategy_id": str(source.get("strategy_id") or source.get("strategy") or ""),
                 "asset": source.get("asset"),
                 "direction": direction.lower(),
                 "execution_type": source.get("execution_type"),
-                "opened_at": order.get("filledAt") or order.get("createdAt"),
+                "opened_at": _row_id(order, "filledAt", "filled_at", "createdAt", "created_at"),
                 "closed_at": None if still_open else closed_at,
                 "venue_open": still_open,
+                "result_pending": result_pending,
                 "quantity": qty,
                 "entry_fill": fill_entry,
                 "exit_fill": exit_avg,
@@ -372,10 +425,10 @@ def _attribute(ledger: dict, sources: list[dict],
                     round(-sign * (src_entry - fill_entry) / src_entry * 1e4, 2)
                     if (src_entry and fill_entry) else None
                 ),
-                "pnl_usd": round(pnl, 4),
+                "pnl_usd": None if result_pending else round(pnl, 4),
                 "fees_usd": round(fees * share, 4),
                 "risk_usd": round(risk_usd, 4) if risk_usd else None,
-                "r": round(pnl / risk_usd, 3) if (risk_usd and not still_open) else None,
+                "r": round(pnl / risk_usd, 3) if risk_usd and not still_open and not result_pending else None,
                 "source_r": (
                     round(_r_multiple(direction, src_entry, _num(source.get("exit_price")), stop), 3)
                     if source_closed and _r_multiple(direction, src_entry, _num(source.get("exit_price")), stop) is not None
@@ -392,7 +445,7 @@ def _attribute(ledger: dict, sources: list[dict],
             unattributed["realized_usd"] += realized
             unattributed["fees_usd"] += fees
             unattributed["positions"] += 1
-    mirrored.sort(key=lambda r: str(r.get("opened_at") or ""))
+    mirrored.sort(key=lambda r: (str(r.get("opened_at") or ""), str(r.get("order_id") or "")))
     unattributed = {k: round(v, 4) if isinstance(v, float) else v for k, v in unattributed.items()}
     return mirrored, unattributed
 
@@ -430,11 +483,11 @@ def build_scorecard(propr, *, roster: dict[str, str], state: dict,
     try:
         positions = propr.raw_positions()
         if not isinstance(positions, list) or any(
-            not isinstance(row, dict) or not _row_id(row, "positionId", "id") for row in positions
+            not isinstance(row, dict) or not _row_id(row, "positionId", "position_id", "id") for row in positions
         ):
             raise ValueError("Open positions unavailable. Check the account before relying on estimated status.")
         _check_page_owner(positions)
-        open_position_ids = {str(p.get("positionId") or p.get("id")) for p in positions}
+        open_position_ids = {_row_id(p, "positionId", "position_id", "id") for p in positions}
     except ProprScorecardUnavailable:
         raise
     except Exception as exc:
@@ -442,7 +495,7 @@ def build_scorecard(propr, *, roster: dict[str, str], state: dict,
         open_position_ids = None
     _check_current(check_scope=True)
     order_times = [
-        _parse_when(o.get("createdAt")) for o in (ledger.get("orders") or {}).values()
+        _parse_when(o.get("createdAt") or o.get("created_at")) for o in (ledger.get("orders") or {}).values()
     ]
     order_times = [t for t in order_times if t]
     join_times = [t for t in (_parse_when(v) for v in roster.values()) if t]
@@ -469,7 +522,7 @@ def build_scorecard(propr, *, roster: dict[str, str], state: dict,
         _check_current()
         joined = _parse_when(roster.get(sid))
         mine = by_strategy.get(sid, [])
-        closed = [m for m in mine if not m.get("venue_open")]
+        closed = [m for m in mine if not m["venue_open"] and not m["result_pending"]]
         rs = [m["r"] for m in closed if m.get("r") is not None]
         slips = [m["entry_slippage_bps"] for m in mine if m.get("entry_slippage_bps") is not None]
 
@@ -507,10 +560,11 @@ def build_scorecard(propr, *, roster: dict[str, str], state: dict,
             "mirror": {
                 "trades": len(mine),
                 "closed": len(closed),
+                "pending": sum(m["result_pending"] for m in mine),
                 "wins": sum(1 for m in closed if (m.get("pnl_usd") or 0) > 0),
                 "pnl_usd": round(sum(m.get("pnl_usd") or 0.0 for m in closed), 2),
                 "fees_usd": round(sum(m.get("fees_usd") or 0.0 for m in mine), 2),
-                "sum_r": round(sum(rs), 2) if rs else None,
+                "sum_r": round(sum(rs), 3) if rs else None,
                 "mean_r": round(sum(rs) / len(rs), 3) if rs else None,
                 "avg_entry_slippage_bps": round(sum(slips) / len(slips), 1) if slips else None,
             },
@@ -518,21 +572,25 @@ def build_scorecard(propr, *, roster: dict[str, str], state: dict,
                 "trades": len(fwd),
                 "with_r": len(fwd_r),
                 "wins": sum(1 for r in fwd_r if r > 0),
-                "sum_r": round(sum(fwd_r), 2) if fwd_r else None,
+                "sum_r": round(sum(fwd_r), 3) if fwd_r else None,
                 "mean_r": round(fwd_mean, 3) if fwd_mean is not None else None,
                 "missed": len(missed),
                 "missed_reasons": dict(skip_reasons),
             },
         })
 
-    realized_total = sum(m.get("pnl_usd") or 0.0 for m in mirrored if not m.get("venue_open"))
-    trading_net = realized_total + unattributed["realized_usd"] - unattributed["fees_usd"]
+    # A still-open position can already have paid fees or realized a partial
+    # exit. Sum actual fills once, before any per-strategy allocation/rounding.
+    net_fills = [_fill_net(fill) for fill in ledger["trades"].values()]
+    incomplete = None in net_fills or any(m["result_pending"] for m in mirrored)
+    trading_net = None if incomplete else sum(net_fills)
+    if incomplete:
+        ledger["errors"]["fills"] = "Missing closing fills, amounts or fees. Check the venue and retry."
     account_change = (
         round(float(equity) - float(starting_balance), 2)
         if equity is not None and starting_balance else None
     )
-    all_r = [m["r"] for m in mirrored if m.get("r") is not None]
-    all_src_r = [m["source_r"] for m in mirrored if m.get("r") is not None and m.get("source_r") is not None]
+    matched = [m for m in mirrored if m["r"] is not None and m["source_r"] is not None]
     inactive = [r["strategy_id"] for r in rows if r["on_roster"] and r["health"]["level"] == "bad"]
     _check_current()
     records = forward_records() if include_track_record else {}
@@ -558,18 +616,19 @@ def build_scorecard(propr, *, roster: dict[str, str], state: dict,
             "starting_balance": starting_balance,
             "equity": equity,
             "change_usd": account_change,
-            "trading_net_usd": round(trading_net, 2),
+            "trading_net_usd": round(trading_net, 2) if trading_net is not None else None,
             # Funding, venue adjustments and anything else that moved the balance
             # without being a fill — derived, so labelled as such on the page.
             "other_usd": (
-                round(account_change - trading_net, 2) if account_change is not None else None
+                round(account_change - trading_net, 2)
+                if account_change is not None and trading_net is not None else None
             ),
             "unattributed": unattributed,
         },
         "fidelity": {
-            "trades": len(all_r),
-            "mirror_sum_r": round(sum(all_r), 2) if all_r else None,
-            "source_sum_r": round(sum(all_src_r), 2) if all_src_r else None,
+            "trades": len(matched),
+            "mirror_sum_r": round(sum(m["r"] for m in matched), 3) if matched else None,
+            "source_sum_r": round(sum(m["source_r"] for m in matched), 3) if matched else None,
         },
         "inactive_roster": inactive,
         "track_record": {
@@ -606,11 +665,19 @@ def _build_now(*, include_track_record: bool = True) -> dict:
     if job is not None and job.scope[0] != identity:
         raise ProprScorecardUnavailable(_CHANGED)
     with _local_reads():
-        halt = propr_mirror.get_halt_state() or {}
-        state = propr_mirror.get_state()
+        halt = propr_mirror.challenge_halt(*identity[1:])
+        binding = propr_mirror.mirror_binding()
+        scope = challenge_key("mirror", *identity[1:])
+        ledger = (propr_mirror.get_state(scope=scope) if binding and binding["scope"] != scope
+                  else propr_mirror.get_state())
+        state = {
+            tid: value for tid, value in ledger.items()
+            if (isinstance(value, dict) and matches_account(value, identity[1])
+                and (not value.get("attempt_id") or value["attempt_id"] == identity[2]))
+        }
         roster = propr_mirror.mirror_roster()
         mode = propr_mirror.roster_mode()
-    return build_scorecard(
+    card = build_scorecard(
         propr,
         roster=roster,
         state=state,
@@ -619,6 +686,7 @@ def _build_now(*, include_track_record: bool = True) -> dict:
         mode=mode,
         include_track_record=include_track_record,
     )
+    return {**card, "account_id": identity[1], "attempt_id": identity[2] or None}
 
 
 def _retire(job: _Build, detail: str, entry: dict | None = None) -> None:

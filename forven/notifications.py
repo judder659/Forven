@@ -6,7 +6,9 @@ import base64
 import binascii
 import json
 import logging
+import sqlite3
 import sys
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping
 
@@ -126,6 +128,27 @@ def get_notification_preferences() -> dict[str, Any]:
     return merge_notification_preferences(payload)
 
 
+def discord_delivery_allowed(event_type: str | None = None, channel_name: str = "") -> bool:
+    """Check current worker preferences and the transport master switch before sending."""
+    from forven.db import agent_enabled
+
+    try:
+        preferences = get_notification_preferences()
+        if event_type is None:
+            return preferences["discord_mode"] != "shadow"
+        if event_type == "brain_response":
+            with get_db() as conn:
+                if not agent_enabled(conn, "brain"):
+                    return False
+        policy = resolve_notification_policy(
+            {"event_type": event_type, "channel_name": channel_name}, preferences,
+        )
+        return bool(policy["send_to_discord"])
+    except Exception:
+        log.warning("Discord worker reply held because delivery settings are unavailable", exc_info=True)
+        return False
+
+
 def update_notification_preferences(payload: Mapping[str, Any]) -> dict[str, Any]:
     """Persist notification preferences."""
     merged = merge_notification_preferences(payload)
@@ -197,8 +220,13 @@ def emit_notification(
     dedupe_key: str | None = None,
     channel_name: str | None = None,
     channel_id: str | None = None,
+    local_transaction: sqlite3.Connection | None = None,
 ) -> dict[str, Any]:
-    """Store and optionally deliver a notification."""
+    """Store and optionally deliver a notification.
+
+    A caller with a durable per-event receipt may record an app-only notice
+    in its own transaction. It owns deduplication and rollback in that case.
+    """
     event = {
         "event_type": str(event_type or "info").strip().lower(),
         "severity": normalize_severity(severity),
@@ -217,6 +245,12 @@ def emit_notification(
     event["resolved_channel_name"] = str(policy.get("channel_name") or "").strip() or None
     event["resolved_channel_id"] = str(policy.get("channel_id") or "").strip() or None
     event["send_to_discord"] = bool(policy.get("send_to_discord"))
+    event["dedupe_key"] = str(dedupe_key or _default_dedupe_key(event)).strip() or None
+    if local_transaction is not None:
+        if (not local_transaction.in_transaction or event["delivery_mode"] != "app_only"
+                or event["send_to_discord"] or not event["dedupe_key"]):
+            raise ValueError("A local notification needs an active transaction, app-only policy and receipt key.")
+        return _store_notification(event, status="stored", local_transaction=local_transaction)
 
     # DELIVERY-SOFT-1: most event types default to Discord delivery, but a
     # fresh install has no bot token — every notification then failed delivery
@@ -229,8 +263,6 @@ def emit_notification(
         event["send_to_discord"] = False
         event["delivery_mode"] = "app_only"
         event["metadata"] = {**event["metadata"], "discord_skipped": "not_configured"}
-    event["dedupe_key"] = str(dedupe_key or _default_dedupe_key(event)).strip() or None
-
     dedupe_hit = _find_recent_duplicate(
         event["dedupe_key"],
         int(policy.get("cooldown_seconds", 0) or 0),
@@ -633,9 +665,17 @@ def acknowledge_open_by_dedupe_key(
     if event_type:
         conditions.append("event_type = ?")
         params.append(str(event_type).strip().lower())
+    # Only operator acknowledgement should mute retries. A healed cost hold
+    # can recur with the same trade IDs and reason before cooldown expires.
+    resolution = ""
+    if event_type in {"probation_cost_held", "live_cost_held"}:
+        resolution = """, metadata = json_set(
+            CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, '$.auto_resolved', 1
+        )"""
     with get_db() as conn:
         cursor = conn.execute(
-            f"UPDATE notifications SET status = 'acknowledged', acknowledged_at = ? WHERE {' AND '.join(conditions)}",
+            f"UPDATE notifications SET status = 'acknowledged', acknowledged_at = ?{resolution} "
+            f"WHERE {' AND '.join(conditions)}",
             (_now(), *params),
         )
         return int(cursor.rowcount or 0)
@@ -1035,12 +1075,15 @@ def get_notification(notification_id: int) -> dict[str, Any]:
     return _attach_repair_tasks([payload])[0]
 
 
-def _store_notification(event: Mapping[str, Any], *, status: str, delivery_error: str | None = None) -> dict[str, Any]:
+def _store_notification(
+    event: Mapping[str, Any], *, status: str, delivery_error: str | None = None,
+    local_transaction: sqlite3.Connection | None = None,
+) -> dict[str, Any]:
     normalized_status = str(status or "new").strip().lower()
     if normalized_status not in _VALID_NOTIFICATION_STATUSES:
         normalized_status = "new"
     now_iso = _now()
-    with get_db() as conn:
+    with (nullcontext(local_transaction) if local_transaction is not None else get_db()) as conn:
         cursor = conn.execute(
             """
             INSERT INTO notifications (
@@ -1079,6 +1122,11 @@ def _store_notification(event: Mapping[str, Any], *, status: str, delivery_error
             ),
         )
         notification_id = int(cursor.lastrowid)
+        if local_transaction is not None:
+            row = conn.execute(
+                f"SELECT {_NOTIFICATION_SELECT_COLUMNS} FROM notifications WHERE id=?", (notification_id,),
+            ).fetchone()
+            return _row_to_notification(dict(row))
     log_activity(
         "info",
         "notifications",
@@ -1165,13 +1213,20 @@ def _find_recent_duplicate(
     if not dedupe_key or cooldown_seconds <= 0:
         return None
     since = (_utc_now() - timedelta(seconds=int(cooldown_seconds))).isoformat()
+    normalized_event_type = str(event_type or "").strip().lower()
+    # Acknowledging an hourly cost reminder should silence that exact trade
+    # set and reason for the rest of its cooldown. Other incidents can recur.
+    statuses = "status IN ('new', 'stored', 'delivered')"
+    if normalized_event_type in {"probation_cost_held", "live_cost_held"}:
+        statuses = """(status IN ('new', 'stored', 'delivered') OR
+            (status='acknowledged' AND CASE WHEN json_valid(metadata)
+                THEN json_extract(metadata, '$.auto_resolved') IS NOT 1 ELSE 1 END))"""
     conditions = [
         "dedupe_key = ?",
         "created_at >= ?",
-        "status IN ('new', 'stored', 'delivered')",
+        statuses,
     ]
     params: list[Any] = [dedupe_key, since]
-    normalized_event_type = str(event_type or "").strip().lower()
     if normalized_event_type:
         conditions.append("event_type = ?")
         params.append(normalized_event_type)

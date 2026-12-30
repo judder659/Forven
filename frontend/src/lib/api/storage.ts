@@ -30,9 +30,23 @@ export interface ArchiveJob {
 	finished_at: string | null;
 }
 
+export interface DatabaseBackup {
+	state: 'running' | 'error' | 'verified';
+	reason: 'scheduled' | 'pre-migration';
+	started_at: string;
+	finished_at: string | null;
+	message: string;
+	verified_at: string | null;
+	file: string | null;
+	bytes: number | null;
+	stored_bytes: number | null;
+}
+
 export interface StorageStatus {
 	revision: string;
 	archive: ArchiveConfig | null;
+	backup_route?: 'local' | 'direct';
+	database_backup?: DatabaseBackup | null;
 	usage: {
 		database_bytes: number | null;
 		backup_bytes: number | null;

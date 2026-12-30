@@ -5,6 +5,9 @@
 	/** One distinct version of the rules the preview has run this session. */
 	export interface Variant {
 		key: string;
+		previewKey: string;
+		window: string;
+		settings: string;
 		n: number;
 		spec: RuleSpec;
 		at: number;
@@ -40,11 +43,12 @@
 	</p>
 	<div class="max-h-[320px] divide-y divide-sc-line overflow-y-auto border border-sc-line">
 		{#each newestFirst as variant (variant.key)}
-			{@const isCurrent = variant.key === currentKey}
+			{@const isCurrent = variant.previewKey === currentKey}
 			<div class="px-2 py-1.5 {isCurrent ? 'bg-sc-ink/[0.03]' : ''}">
 				<div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
 					<span class="font-mono text-sc-ink3">v{variant.n}</span>
 					<span class="font-mono text-[10px] text-sc-ink3">{clock(variant.at)}</span>
+					<span class="text-sc-ink2">{variant.window}</span>
 					<span class="text-sc-ink2">OOS <span class="font-mono {(variant.oos?.net_return ?? 0) > 0 ? 'text-emerald-400' : (variant.oos?.net_return ?? 0) < 0 ? 'text-red-400' : 'text-sc-ink2'}">{pct(variant.oos?.net_return)}</span>
 						<span class="text-sc-ink3">({variant.oos?.trades ?? 0} trades)</span></span>
 					<span class="text-sc-ink3">IS <span class="font-mono text-sc-ink2">{pct(variant.ins?.net_return)}</span></span>
@@ -56,10 +60,17 @@
 							<button type="button" on:click={() => (open = open === variant.key ? '' : variant.key)}
 								class="text-[12px] text-sc-ink3 hover:text-sc-ink">{open === variant.key ? 'Hide' : 'Diff'}</button>
 							<button type="button" on:click={() => dispatch('restore', variant.key)}
-								class="text-[12px] text-sc-ink2 hover:text-sc-ink">Restore</button>
+								class="text-[12px] text-sc-ink2 hover:text-sc-ink">Restore rules</button>
 						{/if}
 					</span>
 				</div>
+				<details class="mt-1 text-[11px] text-sc-ink3">
+					<summary class="cursor-pointer">Preview settings</summary>
+					<p class="text-sc-ink2">{variant.settings}</p>
+					{#each Object.entries(variant.spec.params ?? {}) as [name, value]}
+						<span class="mr-3 inline-block font-mono">{name} {value}</span>
+					{/each}
+				</details>
 				{#if open === variant.key && !isCurrent}
 					{@const changes = diffSpecs(variant.spec, current)}
 					<div class="mt-1.5 space-y-0.5 border-l border-sc-line2 pl-2 text-[11px]">

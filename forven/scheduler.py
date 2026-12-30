@@ -34,6 +34,7 @@ log = logging.getLogger("forven.scheduler")
 
 _after_backup: Callable[[], None] | None = None
 _refresh_live_attribution: Callable[[], dict] | None = None
+_replay_live_engine: Callable[[], int] | None = None
 
 
 def on_scheduled_backup(callback: Callable[[], None] | None) -> None:
@@ -48,10 +49,17 @@ def on_live_attribution(callback: Callable[[], dict] | None) -> None:
     _refresh_live_attribution = callback
 
 
+def on_live_engine_replay(callback: Callable[[], int] | None) -> None:
+    """The runtime supplies the replay worker. The scheduler never owns approvals."""
+    global _replay_live_engine
+    _replay_live_engine = callback
+
+
 _PROBATION_WATCHDOG_JOB_ID = "forven-probation-watchdog"
 _PROBATION_COST_VERIFY_JOB_ID = "forven-probation-cost-verify"
 _PROBATION_COST_VERIFY_TIMEOUT = 180
 _LIVE_ATTRIBUTION_JOB_ID = "forven-live-attribution"
+_LIVE_REPLAY_JOB_ID = "forven-live-engine-replay"
 _PROBATION_LIVE_TIMEOUT = 300
 _PROBATION_PAPER_TIMEOUT = 1200
 
@@ -77,6 +85,7 @@ _DEFAULT_JOB_IDS = {
     "forven-probation-watchdog",
     "forven-probation-cost-verify",
     _LIVE_ATTRIBUTION_JOB_ID,
+    _LIVE_REPLAY_JOB_ID,
     "forven-scanner-signal",
     "forven-scanner-hourly",
     "forven-recalibration",
@@ -247,9 +256,11 @@ _BACKGROUND_SCHEDULER_JOB_KINDS = {
     # single-flight guard. Slow scans must not delay every other due job.
     "scanner_run",
     "scanner_signal_run",
+    "propr_mirror_tick",
     "probation_tick",
     "probation_cost_verify",
     "live_attribution",
+    "live_engine_replay",
     "strategy_creation",
     "evolution_testing",
     # Graduation ends with a research-recovery sweep that may re-certify every
@@ -259,6 +270,12 @@ _BACKGROUND_SCHEDULER_JOB_KINDS = {
     "evolution_graduation",
     "param_optimization",
     "data_manager_backfill",
+    # The claim below serializes the two disk-heavy tasks without holding
+    # other due jobs behind a backup or retention sweep.
+    "db_backup",
+    "db_maintenance",
+    "data_manager_collect_basis",  # discovery and venue requests can outlast a scheduler tick
+    "data_manager_collect_oi",
     "data_sla_collect",  # network-heavy collection tick: must run concurrently, not
     # inline — inline a slow/hung run blocks the due-job loop and holds up every
     # other inline job behind it (scanner, phantom recovery, validation cycle).
@@ -293,7 +310,7 @@ _CURRENT_SCHEDULER_JOB_ID: contextvars.ContextVar[str | None] = contextvars.Cont
     "forven_current_scheduler_job_id", default=None
 )
 _ZOMBIE_JOB_THREADS: dict[str, list[concurrent.futures.Future]] = {}
-_ZOMBIE_LOCKED_JOB_IDS: set[str] = set()
+_ZOMBIE_LOCKED_JOB_IDS: dict[str, str | None] = {}  # job id -> original running_since claim
 _ZOMBIE_JOB_THREADS_LOCK = threading.Lock()
 
 
@@ -308,7 +325,7 @@ def _job_has_live_zombie_threads(job_id: str) -> bool:
         return False
 
 
-def _try_hold_zombie_job_lock(job_id: str) -> bool:
+def _try_hold_zombie_job_lock(job_id: str, claimed_at: str | None = None) -> bool:
     """Atomically check for live zombie threads and, if any, flag the job's DB
     lock as zombie-held (released later by ``_reap_zombie_job_threads``).
 
@@ -318,34 +335,34 @@ def _try_hold_zombie_job_lock(job_id: str) -> bool:
         futures = [f for f in _ZOMBIE_JOB_THREADS.get(job_id, []) if not f.done()]
         if not futures:
             _ZOMBIE_JOB_THREADS.pop(job_id, None)
-            _ZOMBIE_LOCKED_JOB_IDS.discard(job_id)
+            _ZOMBIE_LOCKED_JOB_IDS.pop(job_id, None)
             return False
         _ZOMBIE_JOB_THREADS[job_id] = futures
-        _ZOMBIE_LOCKED_JOB_IDS.add(job_id)
+        _ZOMBIE_LOCKED_JOB_IDS[job_id] = claimed_at
         return True
 
 
 def _reap_zombie_job_threads(job_id: str) -> None:
     """done_callback target: drop finished zombie futures and, once the last
     one for a zombie-locked job has exited, release the scheduler DB lock."""
-    release = False
     with _ZOMBIE_JOB_THREADS_LOCK:
         futures = [f for f in _ZOMBIE_JOB_THREADS.get(job_id, []) if not f.done()]
         if futures:
             _ZOMBIE_JOB_THREADS[job_id] = futures
             return
         _ZOMBIE_JOB_THREADS.pop(job_id, None)
-        if job_id in _ZOMBIE_LOCKED_JOB_IDS:
-            _ZOMBIE_LOCKED_JOB_IDS.discard(job_id)
-            release = True
-    if not release:
-        return
+        if job_id not in _ZOMBIE_LOCKED_JOB_IDS:
+            return
+        claimed_at = _ZOMBIE_LOCKED_JOB_IDS.pop(job_id)
     try:
         with get_db() as conn:
-            conn.execute(
-                "UPDATE scheduler_jobs SET running_since = NULL WHERE id = ?",
-                (job_id,),
+            released = conn.execute(
+                "UPDATE scheduler_jobs SET running_since = NULL "
+                "WHERE id = ? AND (? IS NULL OR running_since = ?)",
+                (job_id, claimed_at, claimed_at),
             )
+            if not released.rowcount:
+                return
         log.warning(
             "Released scheduler lock for %s — zombie worker thread finally exited",
             job_id,
@@ -766,7 +783,7 @@ def _add_probation_watchdog_job() -> None:
     as the probation automation switches allow."""
     add_job(
         job_id=_PROBATION_WATCHDOG_JOB_ID,
-        name="Live Probation Watchdog",
+        name="Live Strategy Monitoring",
         schedule_type="interval",
         schedule_expr="3600000",
         command="probation-watchdog",
@@ -784,10 +801,15 @@ def migrate_probation_watchdog() -> bool:
     """
     with get_db() as conn:
         present = conn.execute(
-            "SELECT 1 FROM scheduler_jobs WHERE id = ?", (_PROBATION_WATCHDOG_JOB_ID,)
+            "SELECT name FROM scheduler_jobs WHERE id = ?", (_PROBATION_WATCHDOG_JOB_ID,)
         ).fetchone()
-    if present is not None:
-        return False
+        if present is not None:
+            if present[0] == "Live Probation Watchdog":
+                conn.execute(
+                    "UPDATE scheduler_jobs SET name=? WHERE id=? AND name=?",
+                    ("Live Strategy Monitoring", _PROBATION_WATCHDOG_JOB_ID, present[0]),
+                )
+            return False
     _add_probation_watchdog_job()
     log.info("Added the %s scheduler job", _PROBATION_WATCHDOG_JOB_ID)
     return True
@@ -797,7 +819,7 @@ def _add_probation_cost_verify_job() -> None:
     """Read-only netted-cost verification for live probation trades, hourly."""
     add_job(
         job_id=_PROBATION_COST_VERIFY_JOB_ID,
-        name="Probation Netted-Cost Verification",
+        name="Live Netted-Cost Verification",
         schedule_type="interval",
         schedule_expr="3600000",
         command="probation-cost-verify",
@@ -810,13 +832,33 @@ def migrate_probation_cost_verify() -> bool:
     """Add the probation cost-verify job on installs seeded before it existed."""
     with get_db() as conn:
         present = conn.execute(
-            "SELECT 1 FROM scheduler_jobs WHERE id = ?", (_PROBATION_COST_VERIFY_JOB_ID,)
+            "SELECT name FROM scheduler_jobs WHERE id = ?", (_PROBATION_COST_VERIFY_JOB_ID,)
         ).fetchone()
-    if present is not None:
-        return False
+        if present is not None:
+            if present[0] == "Probation Netted-Cost Verification":
+                conn.execute(
+                    "UPDATE scheduler_jobs SET name=? WHERE id=? AND name=?",
+                    ("Live Netted-Cost Verification", _PROBATION_COST_VERIFY_JOB_ID, present[0]),
+                )
+            return False
     _add_probation_cost_verify_job()
     log.info("Added the %s scheduler job", _PROBATION_COST_VERIFY_JOB_ID)
     return True
+
+
+def _ensure_live_replay_job() -> None:
+    """Install independently so an upgrade preserves existing schedules and opt-outs."""
+    with get_db() as conn:
+        if conn.execute("SELECT 1 FROM scheduler_jobs WHERE id=?", (_LIVE_REPLAY_JOB_ID,)).fetchone():
+            return
+    add_job(
+        job_id=_LIVE_REPLAY_JOB_ID,
+        name="Live Engine Replays",
+        schedule_type="interval",
+        schedule_expr="120000",
+        command="live-engine-replay",
+        payload={"kind": "live_engine_replay"},
+    )
 
 
 def _ensure_live_attribution_job() -> None:
@@ -1009,15 +1051,24 @@ def apply_startup_catchup(*, now: datetime | None = None) -> dict[str, int]:
         if lateness <= one_minute:
             continue
         summary["stale_jobs"] += 1
+        if _scheduler_job_kind(job) == "brain_invoke":
+            # The due instant is the idempotency key for a committed Brain
+            # task. A restart can happen between enqueue and job completion.
+            # This job is already due and schedules its next run from now.
+            continue
         # Fast-forward to "now minus 1s" so the very next tick treats it
         # as freshly due. Original next_run_at gets discarded — we're
         # explicitly compressing the missed window.
         new_next_run = (now - timedelta(seconds=1)).isoformat()
         with get_db() as conn:
-            conn.execute(
-                "UPDATE scheduler_jobs SET next_run_at = ? WHERE id = ?",
-                (new_next_run, job["id"]),
-            )
+            changed = conn.execute(
+                """UPDATE scheduler_jobs SET next_run_at=?
+                   WHERE id=? AND enabled=1 AND next_run_at=? AND payload IS ?
+                   AND COALESCE(TRIM(running_since),'')=''""",
+                (new_next_run, job["id"], job["next_run_at"], job.get("payload")),
+            ).rowcount
+            if not changed:
+                continue
         summary["fast_forwarded"] += 1
         log.info(
             "scheduler catch-up: collapsed %s missed cycles for %s (was %s late)",
@@ -1127,7 +1178,10 @@ def _compute_next_run(schedule_type: str, schedule_expr: str, tz: str = "UTC", *
 _JOB_ERROR_BACKOFF_SECONDS = 300.0
 
 
-def _job_error_state(job_id: str, error: str, *, backoff_seconds: float = _JOB_ERROR_BACKOFF_SECONDS):
+def _job_error_state(
+    job_id: str, error: str, *, backoff_seconds: float = _JOB_ERROR_BACKOFF_SECONDS,
+    unclaimed_due: str | None = None,
+) -> None:
     """Mark a scheduler job as failed and back its next run off into the future
     (SCHED-1) so a persistently-failing job retries on a sane cadence instead of
     re-firing every scheduler tick."""
@@ -1135,6 +1189,7 @@ def _job_error_state(job_id: str, error: str, *, backoff_seconds: float = _JOB_E
     _update_job_state(
         job_id, "error", error, next_run,
         keep_lock=_job_has_live_zombie_threads(str(job_id)),
+        unclaimed_due=unclaimed_due,
     )
 
 
@@ -1166,26 +1221,38 @@ def _scheduler_job_kind(job: dict) -> str | None:
     return str(kind) if kind else None
 
 
-def _try_mark_job_running(job_id: str, now: datetime, stale_seconds: int = _JOB_RUNNING_STALE_SECONDS) -> bool:
+def _try_mark_job_running(
+    job_id: str, now: datetime, stale_seconds: int = _JOB_RUNNING_STALE_SECONDS, *,
+    expected_due: str | None = None,
+) -> bool:
     """Atomic compare-and-set lock for scheduler jobs.
 
-    Uses a single UPDATE with a WHERE clause that checks both the job ID and the
-    current running_since value. Only one concurrent caller can win the update.
+    A second scheduler can still have the old snapshot after a quick job
+    finishes and releases its lock. Claim only the selected scheduled slot.
     """
     now_iso = now.isoformat()
     stale_cutoff_iso = (now - timedelta(seconds=stale_seconds)).isoformat()
     with get_db() as conn:
-        # Single atomic UPDATE: acquire the lock if it's either free or stale.
-        # The WHERE clause acts as the compare-and-set — only one thread can
-        # match and update.
+        # Claim the scheduled slot and check for a competing database job
+        # atomically, including across scheduler processes. Leave a deferred
+        # job due, without starting its timeout or disturbing a live worker.
         cursor = conn.execute(
             """UPDATE scheduler_jobs SET running_since = ?
-            WHERE id = ? AND (
+            WHERE id = ? AND enabled = 1 AND (? IS NULL OR next_run_at = ?) AND (
                 running_since IS NULL
                 OR TRIM(running_since) = ''
                 OR running_since < ?
+            ) AND (
+                CASE WHEN json_valid(payload) THEN json_extract(payload, '$.kind')
+                    IN ('db_backup', 'db_maintenance') END IS NOT 1
+                OR NOT EXISTS (
+                    SELECT 1 FROM scheduler_jobs peer
+                    WHERE peer.id <> scheduler_jobs.id AND NULLIF(TRIM(peer.running_since), '') IS NOT NULL
+                      AND CASE WHEN json_valid(peer.payload) THEN json_extract(peer.payload, '$.kind')
+                          IN ('db_backup', 'db_maintenance') END
+                )
             )""",
-            (now_iso, job_id, stale_cutoff_iso),
+            (now_iso, job_id, expected_due, expected_due, stale_cutoff_iso),
         )
         acquired = int(cursor.rowcount or 0) > 0
         if acquired:
@@ -1206,22 +1273,30 @@ def _update_job_state(
     next_run: str | None = None,
     *,
     keep_lock: bool = False,
-):
+    claimed_at: str | None = None,
+    claimed_due: str | None = None,
+    unclaimed_due: str | None = None,
+) -> bool:
     """Update job state after execution.
 
     ``keep_lock=True`` (B-30) records the outcome but does NOT clear
     ``running_since`` — used when a timed-out job's worker thread is still
     alive, so the next due tick cannot start a duplicate. The lock is released
-    by ``_reap_zombie_job_threads`` once the thread exits.
+    by ``_reap_zombie_job_threads`` once the thread exits. Completion belongs
+    to the original claim. Pre-claim skips can only advance an idle due row.
     """
     running_since_clause = "" if keep_lock else "running_since = NULL,"
     with get_db() as conn:
-        conn.execute(
+        updated = conn.execute(
             f"""UPDATE scheduler_jobs
             SET {running_since_clause} last_run_at = ?, last_status = ?, last_error = ?, next_run_at = ?
-            WHERE id = ?""",
-            (_now_iso(), status, error, next_run, job_id),
+            WHERE id = ? AND (? IS NULL OR running_since = ?)
+              AND (? IS NULL OR next_run_at = ?)
+              AND (? IS NULL OR (enabled = 1 AND next_run_at = ? AND COALESCE(TRIM(running_since), '') = ''))""",
+            (_now_iso(), status, error, next_run, job_id, claimed_at, claimed_at,
+             claimed_due, claimed_due, unclaimed_due, unclaimed_due),
         )
+        return updated.rowcount == 1
 
 
 def _skip_due_job(
@@ -1230,6 +1305,7 @@ def _skip_due_job(
     status: str,
     reason: str,
     next_run: str,
+    unclaimed_due: str | None = None,
 ) -> None:
     """Mark a due job as intentionally skipped and advance next_run.
 
@@ -1237,15 +1313,10 @@ def _skip_due_job(
     survive skip paths (pause/saturation/backpressure) too — clearing it here
     would re-open the double-execution window.
     """
-    keep_lock = _job_has_live_zombie_threads(str(job_id))
-    running_since_clause = "" if keep_lock else "running_since = NULL,"
-    with get_db() as conn:
-        conn.execute(
-            f"""UPDATE scheduler_jobs
-            SET {running_since_clause} last_run_at = ?, last_status = ?, last_error = ?, next_run_at = ?
-            WHERE id = ?""",
-            (_now_iso(), status, reason, next_run, job_id),
-        )
+    _update_job_state(
+        job_id, status, reason, next_run,
+        keep_lock=_job_has_live_zombie_threads(str(job_id)), unclaimed_due=unclaimed_due,
+    )
 
 
 def _coerce_timeout_seconds(value, default: float) -> float:
@@ -1302,7 +1373,7 @@ def _job_running_stale_seconds(job: dict) -> int:
         try:
             with get_db() as conn:
                 row = conn.execute(
-                    "SELECT COUNT(*) AS c FROM strategies WHERE LOWER(TRIM(stage)) IN ('quick_screen', 'gauntlet')"
+                    "SELECT COUNT(*) AS c FROM strategies WHERE LOWER(TRIM(COALESCE(stage, ''))) IN ('quick_screen', 'gauntlet')"
                 ).fetchone()
             candidate_count = int(row["c"]) if row else 0
             # ~45s per strategy with parallel backtests
@@ -1319,7 +1390,7 @@ def _job_running_stale_seconds(job: dict) -> int:
         )
     elif kind == "strategy_creation":
         timeout_seconds = _STRATEGY_CREATION_TIMEOUT_SECONDS
-    elif kind == "gauntlet_step_loop":
+    elif kind in {"gauntlet_step_loop", "live_engine_replay"}:
         timeout_seconds = 5 * 60
     elif kind in {
         "brain_invoke",
@@ -1538,9 +1609,49 @@ def _run_regime_update_job() -> int:
     return updated
 
 
+def _enqueue_brain_job(job: dict, payload: dict) -> tuple[str, str | None]:
+    """Commit the queue item and its due-slot receipt before returning to the scheduler."""
+    from forven.db import kv_write_scope
+
+    job_id = str(job["id"])
+    due = job.get("_scheduled_due")
+    message = {
+        "source": "scheduler",
+        "job_id": job_id,
+        "job_name": job["name"],
+        "message": payload.get("message", job["command"]),
+        "channel": payload.get("channel"),
+    }
+    with kv_write_scope() as conn:
+        if due:
+            # Only the current scheduler owner may dispatch this slot. Manual
+            # run-now invocations are independent, even with identical text.
+            owned = conn.execute(
+                "SELECT 1 FROM scheduler_jobs WHERE id=? AND enabled=1 AND next_run_at=? AND running_since=?",
+                (job_id, due, job["running_since"]),
+            ).fetchone()
+            if not owned:
+                return "error", "Scheduled Brain dispatch was superseded."
+            if is_autonomy_paused():
+                return "paused", "System in manual mode — autonomous jobs disabled"
+            # Only the current slot can be recovered. Keep one receipt per
+            # job, independent of task retention or a later cancellation.
+            key = f"scheduler:brain_slot:{job_id}"
+            scheduled = _parse_iso_datetime(due)
+            if scheduled is None:
+                return "error", "Scheduled Brain dispatch has no valid due instant."
+            instant = scheduled.astimezone(timezone.utc).isoformat()
+            if kv_get(key, {}).get("due_at") == instant:
+                return "ok", None
+            message["due_at"] = instant
+        task_id = create_pending_task(conn, "brain_invoke", message, priority=0, source="system")
+        if due:
+            kv_set(key, {"due_at": instant, "task_id": task_id})
+    return "ok", None
+
+
 async def run_job(job: dict) -> tuple[str, str | None]:
     """Execute a single job. Returns (status, error)."""
-    command = job["command"]
     job_id = job["id"]
     job_name = job["name"]
 
@@ -1553,24 +1664,7 @@ async def run_job(job: dict) -> tuple[str, str | None]:
 
         # Brain invocation — queue a task with a specific message
         if kind == "brain_invoke":
-            message = payload.get("message", command)
-            channel = payload.get("channel")
-
-            with get_db() as conn:
-                create_pending_task(
-                    conn,
-                    "brain_invoke",
-                    {
-                        "source": "scheduler",
-                        "job_id": job_id,
-                        "job_name": job_name,
-                        "message": message,
-                        "channel": channel,
-                    },
-                    priority=0,
-                    source="system",
-                )
-            return "ok", None
+            return _enqueue_brain_job(job, payload)
 
         # Scanner run — evaluate signals and optionally apply execution actions
         if kind == "scanner_run":
@@ -1640,7 +1734,7 @@ async def run_job(job: dict) -> tuple[str, str | None]:
             try:
                 with get_db() as conn:
                     _candidate_row = conn.execute(
-                        "SELECT COUNT(*) AS c FROM strategies WHERE LOWER(TRIM(stage)) IN ('quick_screen', 'gauntlet')"
+                        "SELECT COUNT(*) AS c FROM strategies WHERE LOWER(TRIM(COALESCE(stage, ''))) IN ('quick_screen', 'gauntlet')"
                     ).fetchone()
                 _candidate_count = int(_candidate_row["c"]) if _candidate_row else 0
                 dynamic_timeout = max(base_timeout, base_timeout + _candidate_count * 45)
@@ -1822,10 +1916,7 @@ async def run_job(job: dict) -> tuple[str, str | None]:
         # pre-migration or operator snapshots, and a global byte ceiling bounds
         # the snapshot directory across every reason.
         if kind == "db_backup":
-            from forven.backups import InsufficientBackupSpace, create_managed_db_backup
-            # 600s, not more: _SCHEDULER_TICK_WATCHDOG_SECONDS (900s) must stay
-            # above the largest in-tick job timeout or a legitimate heavy tick
-            # trips the circuit breaker.
+            from forven.backups import InsufficientBackupSpace, RemoteBackupError, create_managed_db_backup
             try:
                 target = await _run_sync_job(
                     create_managed_db_backup, "scheduled", timeout_seconds=600.0
@@ -1837,7 +1928,10 @@ async def run_job(job: dict) -> tuple[str, str | None]:
                 # here is how you discover a month later that you have no backups.
                 log.error("Scheduled DB backup skipped — %s", exc)
                 return "error", str(exc)
-            log.info("Scheduled DB backup written: %s", target)
+            except RemoteBackupError as exc:
+                log.error("Scheduled DB backup failed: %s", exc)
+                return "error", str(exc)
+            log.info("Scheduled DB backup verified: %s", os.path.basename(target))
             if _after_backup is not None:
                 _after_backup()
             return "ok", None
@@ -1897,10 +1991,10 @@ async def run_job(job: dict) -> tuple[str, str | None]:
             # One scheduler claim spans both workers, including a timed-out
             # thread. Never let the large paper pass hold the due-job drain.
             result = await _run_sync_job(check_live_records, timeout_seconds=_PROBATION_LIVE_TIMEOUT)
-            log.info("Probation live checks complete, starting paper readiness review")
+            log.info("Live checks complete, starting paper readiness review")
             await _run_sync_job(refresh_paper_candidates, result, timeout_seconds=_PROBATION_PAPER_TIMEOUT)
             parts = [f"{len(result.get(key) or [])} {key}" for key in ("started", "stepped", "graduated", "demoting", "demoted") if result.get(key)]
-            return "ok", (", ".join(parts) if parts else f"{len(result.get('ready') or [])} ready for probation")
+            return "ok", (", ".join(parts) if parts else f"{len(result.get('ready') or [])} ready for live review")
 
         # Read-only netted-cost verification for closed live probation trades.
         if kind == "probation_cost_verify":
@@ -1927,6 +2021,13 @@ async def run_job(job: dict) -> tuple[str, str | None]:
                     return ("error" if errors else "ok"), note
                 return "ok", f"{checked} checked, no changes"
             return "error", "Probation cost verification returned no summary"
+
+        if kind == "live_engine_replay":
+            replay = _replay_live_engine
+            if replay is None:
+                return "error", "Live engine replay is not registered in this runtime"
+            count = await _run_sync_job(replay, timeout_seconds=300)
+            return "ok", f"{count} live engine replays completed"
 
         if kind == "live_attribution":
             refresh = _refresh_live_attribution
@@ -1989,18 +2090,9 @@ async def run_job(job: dict) -> tuple[str, str | None]:
         # execution; no-ops in microseconds while the toggle/roster are off.
         if kind == "propr_mirror_tick":
             from forven.propr_mirror import mirror_tick
-            result = await _run_sync_job(mirror_tick)
-            if isinstance(result, dict):
-                if result.get("skipped"):
-                    return "ok", None
-                opened = result.get("opened", 0)
-                closed = result.get("closed", 0)
-                errors = result.get("errors", 0)
-                if opened or closed or errors:
-                    note = f"{opened} opened, {closed} closed, {errors} error(s)"
-                    log.info("Propr mirror tick: %s", note)
-                    return ("error" if errors and not (opened or closed) else "ok"), note
-            return "ok", None
+            from forven.propr_runs import scheduler_result
+
+            return scheduler_result(await _run_sync_job(mirror_tick))
 
         # Regime gate MTM follow-up — back-fill mark-to-market on gate ledger
         # events whose 48h horizon has passed (REGIME-GATE-1 prove-it loop).
@@ -2410,8 +2502,10 @@ def _brain_queue_soft_cap() -> int:
     return _BRAIN_QUEUE_MAX_PENDING
 
 
-def _expire_old_pending_tasks():
+def _expire_old_pending_tasks() -> None:
     """Cancel stale pending tasks and prune excess brain callbacks."""
+    from forven.db import agent_enabled
+
     cutoff = (datetime.now(timezone.utc) - timedelta(minutes=_PENDING_EXPIRY_MINUTES)).isoformat()
     try:
         soft_cap = _brain_queue_soft_cap()
@@ -2422,17 +2516,23 @@ def _expire_old_pending_tasks():
             # be reaped as "stuck", or long-backoff retries die at the 2h cutoff.
             result = conn.execute(
                 "UPDATE agent_tasks SET status='cancelled', error='Expired: pending too long', completed_at=? "
-                "WHERE status='pending' AND retry_at IS NULL AND datetime(created_at) < datetime(?)",
+                "WHERE status='pending' AND retry_at IS NULL AND datetime(created_at) < datetime(?) "
+                "AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.id=agent_tasks.agent_id AND a.enabled=0)",
                 (datetime.now(timezone.utc).isoformat(), cutoff),
             )
             expired_agents = max(int(result.rowcount or 0), 0)
 
-            # Expire old pending brain tasks (same managed-retry exemption).
+            # A paused Brain is not stuck. Leave its pending evidence intact
+            # until it is enabled again, including during queue pruning.
+            brain_active = agent_enabled(conn, "brain")
             result2 = conn.execute(
                 "UPDATE tasks SET status='cancelled', error='Expired: pending too long', completed_at=? "
-                "WHERE status='pending' AND retry_at IS NULL AND datetime(created_at) < datetime(?)",
-                (datetime.now(timezone.utc).isoformat(), cutoff),
+                "WHERE status='pending' AND retry_at IS NULL AND datetime(created_at) < datetime(?) "
+                "AND (? OR type<>'brain_invoke')",
+                (datetime.now(timezone.utc).isoformat(), cutoff, brain_active),
             )
+            if not brain_active:
+                return
             expired_brain = max(int(result2.rowcount or 0), 0)
 
             # Prune excess brain_invoke queue. A catch-up burst on app reopen can
@@ -2506,9 +2606,12 @@ async def _execute_claimed_scheduler_job(job: dict) -> bool:
     _per_job_timeout = _job_hard_timeout_seconds(job)
     context_token = _CURRENT_SCHEDULER_JOB_ID.set(job_id)
     try:
-        status, error = await asyncio.wait_for(
-            contain_process_exit(run_job(job)), timeout=_per_job_timeout,
-        )
+        if job.get("_scheduled_due") and is_autonomy_paused():
+            status, error = "paused", "System in manual mode — autonomous jobs disabled"
+        else:
+            status, error = await asyncio.wait_for(
+                contain_process_exit(run_job(job)), timeout=_per_job_timeout,
+            )
     except asyncio.TimeoutError:
         log.error(
             "Job %s exceeded per-job hard timeout (%.0fs) — marking error",
@@ -2525,7 +2628,8 @@ async def _execute_claimed_scheduler_job(job: dict) -> bool:
     # be running. Releasing running_since now would let the next due tick start
     # a duplicate (chronic double-execution of e.g. the gauntlet step loop).
     # Keep the lock; _reap_zombie_job_threads releases it when the thread exits.
-    zombie_held = status == "error" and _try_hold_zombie_job_lock(job_id)
+    claimed_at = job.get("running_since")
+    zombie_held = status == "error" and _try_hold_zombie_job_lock(job_id, claimed_at)
     if zombie_held:
         log.error(
             "Job %s timed out but its worker thread is still running — keeping "
@@ -2548,10 +2652,18 @@ async def _execute_claimed_scheduler_job(job: dict) -> bool:
             next_run_str = (datetime.now(timezone.utc) + timedelta(seconds=fallback_seconds)).isoformat()
         except Exception:
             next_run_str = (datetime.now(timezone.utc) + timedelta(seconds=3600)).isoformat()
-        _update_job_state(job_id, "error", f"scheduler next-run error: {e}", next_run_str, keep_lock=zombie_held)
+        _update_job_state(
+            job_id, "error", f"scheduler next-run error: {e}", next_run_str,
+            keep_lock=zombie_held, claimed_at=claimed_at, claimed_due=job.get("_scheduled_due"),
+        )
         return False
 
-    _update_job_state(job_id, status, error, next_run_str, keep_lock=zombie_held)
+    if not _update_job_state(
+        job_id, status, error, next_run_str, keep_lock=zombie_held,
+        claimed_at=claimed_at, claimed_due=job.get("_scheduled_due"),
+    ):
+        log.info("Discarding completion from a superseded scheduler claim for %s", job_id)
+        return False
     _record_scheduler_tick_progress()
     if job_id in _DEFERRABLE_JOBS:
         _clear_user_priority_defer(job_id)
@@ -2640,7 +2752,8 @@ async def tick(*, scanner_poll_seconds: float = 30.0) -> None:
     except Exception as exc:
         log.warning("Approval-expiry sweep failed: %s", exc)
     jobs = get_enabled_jobs()
-    # Keep foreground mutations (probation, paper pool, mirror, etc.) in order.
+    # Keep foreground mutations such as paper pool changes in order. The
+    # Propr mirror uses a separate profile lock for scheduled and manual runs.
     # While awaiting one, recheck the scanners and SLA collector. Fresh polls
     # supersede the original snapshot, even for disabled or completed jobs.
     refreshed = asyncio.Event()
@@ -2673,7 +2786,6 @@ async def _dispatch_due_jobs(
     jobs: list[dict], now: datetime, refreshed: asyncio.Event | None = None,
 ) -> None:
     user_active = is_user_active()
-    autonomy_paused = is_autonomy_paused()
     # Local to one dispatch. Never join a prior bar, a different cadence,
     # a manual scan or an execution job claimed by another scheduler.
     scans: dict[tuple[datetime, str], asyncio.Task[bool]] = {}
@@ -2684,7 +2796,9 @@ async def _dispatch_due_jobs(
         # A pause must not release an active background job's DB claim.
         if str(job.get("id")) in _SCHEDULER_BACKGROUND_JOB_IDS:
             continue
-        if autonomy_paused:
+        # Preserve the exact stored timestamp, including legacy ISO formatting.
+        due = job.get("next_run_at")
+        if is_autonomy_paused():
             try:
                 next_run_str = _compute_next_run(
                     job["schedule_type"],
@@ -2695,13 +2809,14 @@ async def _dispatch_due_jobs(
             except Exception as e:
                 msg = f"scheduler next-run error: {e}"
                 log.error("Scheduler schedule compute failed for %s: %s", job.get("id"), msg)
-                _job_error_state(job["id"], msg)
+                _job_error_state(job["id"], msg, unclaimed_due=due)
                 continue
             _skip_due_job(
                 str(job["id"]),
                 status="paused",
                 reason="System in manual mode — autonomous jobs disabled",
                 next_run=next_run_str,
+                unclaimed_due=due,
             )
             continue
         if job.get("id") in _GENERATION_JOB_IDS and is_generation_paused():
@@ -2715,13 +2830,14 @@ async def _dispatch_due_jobs(
             except Exception as e:
                 msg = f"scheduler next-run error: {e}"
                 log.error("Scheduler schedule compute failed for %s: %s", job.get("id"), msg)
-                _job_error_state(job["id"], msg)
+                _job_error_state(job["id"], msg, unclaimed_due=due)
                 continue
             _skip_due_job(
                 str(job["id"]),
                 status="paused",
                 reason="Strategy generation paused by operator",
                 next_run=next_run_str,
+                unclaimed_due=due,
             )
             log.info(
                 "Skipping generation job %s because strategy generation is paused",
@@ -2744,13 +2860,14 @@ async def _dispatch_due_jobs(
                     )
                 except Exception as e:
                     log.error("Scheduler schedule compute failed for %s: %s", job.get("id"), e)
-                    _job_error_state(job["id"], str(e))
+                    _job_error_state(job["id"], str(e), unclaimed_due=due)
                     continue
                 _skip_due_job(
                     str(job["id"]),
                     status="backpressure",
                     reason=backpressure_reason,
                     next_run=next_run_str,
+                    unclaimed_due=due,
                 )
                 log.warning(
                     "Skipping autonomous job %s — %s",
@@ -2775,13 +2892,14 @@ async def _dispatch_due_jobs(
                         )
                     except Exception as e:
                         log.error("Scheduler schedule compute failed for %s: %s", job.get("id"), e)
-                        _job_error_state(job["id"], str(e))
+                        _job_error_state(job["id"], str(e), unclaimed_due=due)
                         continue
                     _skip_due_job(
                         str(job["id"]),
                         status="saturated",
                         reason=sat_reason,
                         next_run=next_run_str,
+                        unclaimed_due=due,
                     )
                     log.warning(
                         "Skipping intake job %s — %s",
@@ -2817,8 +2935,10 @@ async def _dispatch_due_jobs(
             job["id"],
             now,
             stale_seconds=_job_running_stale_seconds(job),
+            expected_due=due,
         ):
             continue
+        job = {**job, "running_since": now.isoformat(), "_scheduled_due": due}
 
         if _should_run_scheduler_job_in_background(job):
             aligned = (job.get("schedule_type") == "interval" and job["id"] in _BAR_ALIGNED_JOB_IDS
@@ -2897,7 +3017,7 @@ _SCHEDULER_CIRCUIT_BREAKER_TERMINATE = 50
 # recovery — this no-bot deployment has nothing else to restart it. Bounding
 # each tick turns a hang into a TimeoutError that feeds the circuit breaker
 # (which escalates to reinit/terminate -> watchdog restart). Set above the
-# largest in-tick job timeout (db_maintenance = 600s) so legitimate heavy ticks
+# largest in-tick job timeout (600s) so legitimate heavy ticks
 # never trip it; only a genuine wedge does.
 _SCHEDULER_TICK_WATCHDOG_SECONDS = 900.0
 
@@ -3381,8 +3501,8 @@ def seed_forven_jobs():
     )
 
     # PROPR-1: the strategy-mirror observer exists only while the hidden Propr
-    # flag is on. The tick itself is a cheap no-op unless the mirror toggle is
-    # enabled AND the roster is non-empty, so a 60s cadence costs nothing idle.
+    # flag is on. An enabled mirror still checks outstanding positions and
+    # protective orders when the roster has been emptied.
     if _propr_on():
         add_job(
             job_id="forven-propr-mirror",
@@ -3472,6 +3592,7 @@ def seed_forven_jobs():
     # 5.5e. Read-only netted-cost verification for live probation trades — hourly.
     _add_probation_cost_verify_job()
     _ensure_live_attribution_job()
+    _ensure_live_replay_job()
 
     # 5.6. Adaptive regime recalibration — Every 30 minutes
     add_job(
@@ -3801,6 +3922,7 @@ def reconcile_forven_jobs() -> dict[str, int]:
     migrate_probation_watchdog()
     migrate_probation_cost_verify()
     _ensure_live_attribution_job()
+    _ensure_live_replay_job()
     # Expected ids are dynamic — the Propr mirror job counts as a default only
     # while its flag is on, so disabling it reaps the job here and re-enabling
     # restores it via the reseed below. Retired jobs (portfolio allocator,

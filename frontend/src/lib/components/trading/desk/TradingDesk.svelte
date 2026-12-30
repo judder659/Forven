@@ -37,17 +37,24 @@
 	import { ApiOutcomeUnknownError } from '$lib/api/core';
 	import { actionWarning, reconciliationWarning, type DeskAction } from '$lib/utils/tradingDesk/reconciliation';
 	import { getSchedulerJobs, type LiveFleet, type SchedulerJobSummary } from '$lib/api/dashboard';
-	import { getDeskFills, getFleet, getJournal, getMarketContext, type DeskFill, type DeskMode, type JournalEvent, type MarketContext } from '$lib/api/desk';
+	import { getDeskFills, getFleet, getMarketContext, type DeskFill, type DeskMode, type MarketContext } from '$lib/api/desk';
 	import { forvenDashboard, forvenRisk } from '$lib/stores/forven';
 	import { forvenLivePrices, forvenWsConnected } from '$lib/stores/forvenWebSocket';
 	import { getProbationOverview, type ProbationOverview } from '$lib/api/probation';
 	import { setPageContext } from '$lib/stores/pageContext';
 	import { buildAttention, type SideTab } from '$lib/utils/tradingDesk/attention';
-	import { cap1, fmtPct, fmtPx, fmtQty, fmtUsd, num, parseTs } from '$lib/utils/tradingDesk/format';
+	import { fmtTime, cap1, fmtPct, fmtPx, fmtQty, fmtUsd, num, parseTs } from '$lib/utils/tradingDesk/format';
 	import { exchangeLabel, liveNetwork } from '$lib/utils/liveDashboard';
 	import { accountPolicy, blockingGates, deskReviewScope, exchangeEquity, orderLimits, walletMargin } from '$lib/utils/tradingDesk/gates';
-	import { legAsset } from '$lib/utils/tradingDesk/position';
+	import { legAsset, stopPnlUsd } from '$lib/utils/tradingDesk/position';
 	import { buildRows, livePrice, sortRows, statsByStrategy, type DeskRow, type RailFilter } from '$lib/utils/tradingDesk/rows';
+	import { emptyJournal, journalNotice, readJournal, JOURNAL_DAYS } from '$lib/utils/tradingDesk/journal';
+	import type { FillHistory } from '$lib/utils/tradingDesk/stats';
+	import DeskPortfolioHistory from './DeskPortfolioHistory.svelte';
+	import DeskPortfolioRisk from './DeskPortfolioRisk.svelte';
+	import { exposureOf, realizedCurve } from '$lib/utils/tradingDesk/portfolio';
+	import DeskIcon from './DeskIcon.svelte';
+	import { reviewHalt } from '$lib/stores/operatorReview';
 	import DeskAccountStrip from './DeskAccountStrip.svelte';
 	import DeskArchivedPanel from './DeskArchivedPanel.svelte';
 	import DeskAttention from './DeskAttention.svelte';
@@ -63,24 +70,42 @@
 	import DeskStrategyRail from './DeskStrategyRail.svelte';
 	import DeskWhyPanel from './DeskWhyPanel.svelte';
 	import DeskProbation from '$lib/components/probation/DeskProbation.svelte';
+	import PortfolioBudgetStrip from '$lib/components/portfolio/PortfolioBudgetStrip.svelte';
 	import DeskSlots from './DeskSlots.svelte';
 
+	import type { Venue } from '$lib/api/exchangeAccount';
+	import ExchangeAccount from '$lib/components/portfolio/ExchangeAccount.svelte';
+
 	export let mode: DeskMode;
+	// The disarmed pool can show history and market data without giving this
+	// desk any ability to trade, change position caps or manage old legs.
+	export let observerNetwork: Venue | null = null;
+	$: readOnly = mode === 'live' && observerNetwork !== null;
 
 	const STORAGE_KEY = mode === 'live' ? 'forven.live.selectedSessionId' : 'forven.paper.selectedSessionId';
 	const SIDE_TABS: Array<[SideTab, string]> = [['position', 'Position'], ['why', 'Why'], ['expect', 'Performance'], ['details', 'Details']];
-	const BLOT_TABS: BlotTab[] = ['positions', 'orders', 'fills', 'decisions', 'performance', 'risk'];
+	const BLOT_TABS: BlotTab[] = ['positions', 'orders', 'strategies', 'decisions', 'fills', 'performance', 'risk'];
 
 	let sessions: PaperTradingSession[] = [];
 	let fleet: LiveFleet | null = null;
 	let probation: ProbationOverview | null = null;
-	$: probationById = new Map((probation?.strategies ?? []).map((row) => [row.strategy_id, row]));
-	let journal: JournalEvent[] = [];
-	let journalDays = 30;
+	$: sharedPoolActive = mode === 'live' && (risk?.portfolio_budget_live?.allocator === 'pool' || probation?.shared_pool_active === true);
+	$: probationById = sharedPoolActive ? new Map() : new Map((probation?.strategies ?? []).map((row) => [row.strategy_id, row]));
+	let globalJournal = emptyJournal();
+	let strategyJournal = emptyJournal();
+	let globalJournalRequest = 0;
+	let strategyJournalRequest = 0;
+	$: journal = globalJournal.events;
+	$: journalNote = journalNotice(globalJournal, clock);
+	$: strategyNote = journalStrategy ? journalNotice(strategyJournal, clock) : 'Journal unavailable without a strategy ID.';
 	let fills: DeskFill[] = [];
+	let fillHistory: FillHistory = 'loading';
+	let fillRequest = 0;
 	let market: MarketContext | null = null;
 	let jobs: SchedulerJobSummary[] = [];
 	let equity: ForvenEquityHistory | null = null;
+	let equityRequest = 0;
+	let equityScope: string | null = null;
 	let archived: LifecycleStrategy[] = [];
 	let archivedLoaded = false;
 	let archivedLoading = false;
@@ -93,7 +118,27 @@
 	let chosenId: string | null = null;
 	let railFilter: RailFilter = 'all';
 	let sideTab: SideTab = 'position';
-	let blotTab: BlotTab = 'fills';
+	let blotTab: BlotTab = 'strategies';
+	let portfolioView = false;
+	let controls = false;
+	let filters = false;
+	let riskPane: HTMLElement;
+	let diagnostics: HTMLElement;
+	let historyPane: HTMLElement;
+
+	async function showSummary(view: 'portfolio' | 'positions' | 'risk' | 'execution'): Promise<void> {
+		if (view === 'portfolio') portfolioView = true;
+		if (view === 'positions') {
+			blotTab = 'positions';
+			blotScope = 'all';
+		}
+		if (view === 'execution') controls = true;
+		await tick();
+		const target = view === 'positions' ? blotter : view === 'risk' ? riskPane : view === 'portfolio' ? historyPane : diagnostics;
+		target?.scrollIntoView?.({ block: 'nearest' });
+	}
+	let workspace: HTMLElement;
+	let blotter: HTMLElement;
 	let blotScope: BlotScope = 'all';
 	let busy = false;
 	let confirmSpec: (ConfirmSpec & { expiresAt: number; target: string; increasesExposure?: boolean }) | null = null;
@@ -123,15 +168,17 @@
 	let unsubscribePrices: (() => void) | null = null;
 
 	$: fresh = statusAt > 0 && clock - statusAt < 45_000;
-	$: dash = mode === 'paper' ? $forvenDashboard : fresh ? verifiedDashboard : null;
-	$: risk = mode === 'paper' ? $forvenRisk : fresh ? verifiedRisk : null;
+	$: observerMismatch = readOnly && fresh && !!verifiedDashboard &&
+		(liveNetwork(verifiedDashboard) !== observerNetwork || verifiedDashboard.account?.source !== 'exchange');
+	$: dash = mode === 'paper' ? $forvenDashboard : fresh && !observerMismatch ? verifiedDashboard : null;
+	$: risk = mode === 'paper' ? $forvenRisk : fresh && !observerMismatch ? verifiedRisk : null;
 	$: network = liveNetwork(dash);
-	$: networkLabel = exchangeLabel(network);
+	$: networkLabel = exchangeLabel(observerNetwork ?? network);
 	$: sessionStale = sessionsLoaded && clock - sessionsAt >= 45_000;
 	$: unavailable = !!loadError || sessionStale || !sessionsLoaded ||
 		(mode === 'live' && (!network || !risk || !dash));
 	$: statsMap = statsByStrategy(fills);
-	$: rows = sortRows(buildRows({ mode, sessions, fleet, stats: statsMap, prices, sliceUsd, now: rowsNow }));
+	$: rows = sortRows(buildRows({ mode, sessions, fleet, stats: statsMap, fillHistory, prices, sliceUsd, now: rowsNow }));
 	// A link is an identity constraint on every refresh, including same-route navigation.
 	// Never resolve duplicates by the changing scorecard order or by a display name.
 	$: requested = linkTarget($page.url);
@@ -146,6 +193,7 @@
 		? rows.find((row) => row.session.id === chosenId) ?? null
 		: matches.length === 1 ? matches[0] : null;
 	$: selectedId = selected?.session.id ?? null;
+	$: showPortfolioRisk = mode === 'live' || rows.length > 0 || portfolioView;
 	$: selectedSid = selected?.sid ?? null;
 	$: expectations = Object.fromEntries(rows.map((row) => [row.sid, row.expectation]));
 	$: sessionBlocks = Object.fromEntries(
@@ -154,31 +202,42 @@
 	$: rechecks = Object.fromEntries(rows.flatMap(({ sid, session }) =>
 		mode === 'paper' && session.paper_revalidation ? [[sid, session.paper_revalidation] as const] : []
 	));
-	$: attention = buildAttention({ mode, dashboard: dash, risk, fleet, journal, expectations, sessionBlocks, rechecks, now: rowsNow });
+	$: attention = buildAttention({ mode, readOnly, dashboard: dash, risk, fleet, journal, expectations, sessionBlocks, rechecks, now: rowsNow })
+		// The desk notice and expanded status line already show the trading block.
+		.filter(item => item.id !== 'trading');
+	// A session name is a display fallback, never a verified journal identity.
+	$: journalId = selected?.session.strategy_id || (selected?.session.id.startsWith('compat:strategy:') ? selectedSid : null);
+	$: journalStrategy = (sideTab === 'why' && !portfolioView) || (blotTab === 'decisions' && blotScope === 'strategy') ? journalId : null;
+	$: void changeJournalStrategy(journalStrategy);
 	$: selectedRefusals = selectedSid ? journal.filter((event) => event.strategy_id === selectedSid && (event.kind === 'entry_refused' || event.kind === 'exit_refused')) : [];
 	$: allLegs = rows.flatMap((row) => row.legs.map((leg, index) => ({ leg, math: row.legMath[index] })));
 	$: openPnl = rows.some(row => row.openPnl === null) ? null : rows.reduce((sum, row) => sum + (row.openPnl ?? 0), 0);
 	$: confirmedLegs = allLegs.filter(entry => !entry.leg.entryUnconfirmed);
 	$: openLong = confirmedLegs.filter(entry => entry.leg.side === 'long').length;
 	$: openShort = confirmedLegs.filter(entry => entry.leg.side === 'short').length;
-	$: riskAtStops = allLegs.some(entry => entry.math?.risk == null) ? null
-		: allLegs.reduce((sum, entry) => sum + (entry.math?.risk ?? 0), 0);
+	$: accountMismatch = mode === 'live' && sessions.some(s =>
+		(s.account_network && s.account_network !== network) ||
+		(s.account_scope && dash?.account?.account_scope && s.account_scope !== dash.account.account_scope));
+	$: realized = realizedCurve(rows);
+	$: exposure = unavailable || accountMismatch ? null : exposureOf(rows);
+	$: riskAtStops = exposure?.toStops ?? null;
 	$: selectedWarning = selected ? reconciliationWarning(selected.session) : null;
-	$: maxBookRiskPct = rows.reduce<number | null>((max, row) => {
+	$: maxBookRiskPct = mode !== 'paper' || !portfolioView || !exposure ? null : rows.reduce<number | null>((max, row) => {
 		const capital = num(row.session.capital);
 		if (!capital || !row.legs.length) return max;
-		if (row.legMath.some(math => math?.risk == null)) return max;
-		const pct = (row.legMath.reduce((sum, math) => sum + (math?.risk ?? 0), 0) / capital) * 100;
+		const atStops = exposureOf([row])?.toStops;
+		if (atStops == null) return max;
+		const pct = (atStops / capital) * 100;
 		return max === null || pct > max ? pct : max;
 	}, null);
 	$: selectedMarket = selected ? market?.assets?.[selected.asset] ?? null : null;
 	$: selectedLivePrice = selected ? livePrice(prices, selected.session.symbol) : null;
 	$: budget = risk?.portfolio_budget_live ?? null;
-	$: sliceUsd = num(budget?.capital_slice?.slice_usd);
+	$: sliceUsd = readOnly ? null : num(budget?.capital_slice?.slice_usd);
 	$: profile = (selected?.session.decision_params ?? selected?.session.params ?? {}).execution_profile as Record<string, unknown> | undefined;
 	$: ticketEquity = mode === 'live' ? exchangeEquity(dash, clock) : num(selected?.session.capital);
 	$: ticketLimits = mode === 'live' ? orderLimits(risk) : undefined;
-	$: policy = accountPolicy(dash, risk);
+	$: policy = readOnly ? false : accountPolicy(dash, risk);
 	$: mainWallet = dash?.account?.source === 'exchange';
 	$: walletFree = {
 		long: walletMargin(dash, risk, 'long'),
@@ -260,20 +319,38 @@
 		}
 	}
 
+	async function changeJournalStrategy(sid: string | null): Promise<void> {
+		strategyJournal = emptyJournal();
+		strategyJournalRequest++;
+		if (sid) await loadStrategyJournal(sid);
+	}
+
+	async function loadStrategyJournal(sid: string): Promise<void> {
+		const request = ++strategyJournalRequest;
+		const next = await readJournal(mode, sid, strategyJournal);
+		if (request === strategyJournalRequest) strategyJournal = next;
+	}
+
+	async function loadGlobalJournal(): Promise<void> {
+		const request = ++globalJournalRequest;
+		const next = await readJournal(mode, null, globalJournal);
+		if (request === globalJournalRequest) globalJournal = next;
+	}
+
 	async function loadJournal(): Promise<void> {
-		try {
-			const result = await getJournal(mode, { days: journalDays, limit: 600 });
-			journal = result.events;
-		} catch {
-			/* keep the previous journal */
-		}
+		await Promise.all([loadGlobalJournal(), journalStrategy ? loadStrategyJournal(journalStrategy) : null]);
 	}
 
 	async function loadFills(): Promise<void> {
+		const request = ++fillRequest;
 		try {
-			fills = (await getDeskFills(mode, 1000)).fills;
+			const result = await getDeskFills(mode, 1000);
+			if (request !== fillRequest) return;
+			fills = result.fills;
+			fillHistory = result.truncated ? 'truncated' : 'complete';
 		} catch {
-			/* keep the previous fills */
+			// Keep the last records visible while suspending current performance claims.
+			if (request === fillRequest) fillHistory = 'unavailable';
 		}
 	}
 
@@ -290,16 +367,28 @@
 	async function loadSlow(): Promise<void> {
 		const tasks: Array<Promise<unknown>> = [loadJournal(), loadFills(), loadMarket()];
 		tasks.push(getSchedulerJobs().then((result) => { jobs = result; }).catch(() => undefined));
-		if (mode === 'live' && blotTab === 'performance') tasks.push(loadEquity());
+		if (mode === 'live' && (portfolioView || blotTab === 'performance')) tasks.push(loadEquity());
 		if (mode === 'live') tasks.push(getProbationOverview().then((result) => { probation = result; }).catch(() => undefined));
 		await Promise.allSettled(tasks);
 	}
 
+	$: accountKey = mode === 'live' && network && dash && !accountMismatch && !unavailable
+		? JSON.stringify([network, dash.account?.account_scope, dash.account?.source]) : null;
+	$: if (accountKey !== equityScope) {
+		equityScope = accountKey;
+		equityRequest++;
+		equity = null;
+	}
+	$: if (accountKey && (portfolioView || blotTab === 'performance')) void loadEquity();
+
 	async function loadEquity(): Promise<void> {
+		if (!accountKey) return;
+		const request = ++equityRequest;
 		try {
-			equity = await getForvenEquityHistory();
+			const history = await getForvenEquityHistory();
+			if (request === equityRequest) equity = history;
 		} catch {
-			/* optional */
+			if (request === equityRequest) equity = null;
 		}
 	}
 
@@ -318,6 +407,7 @@
 	}
 
 	async function openArchived(strategy: LifecycleStrategy): Promise<void> {
+		portfolioView = false;
 		leaveLink();
 		archivedDetail = { strategy, events: [] };
 		archivedDetailLoading = true;
@@ -337,9 +427,7 @@
 	$: if (!initialPicked && sessionsLoaded && fleetAttempted && rows.length) {
 		initialPicked = true;
 		chosenId = defaultSession(rows.map((row) => row.session.id));
-		if (rows.some((row) => row.legs.length)) blotTab = 'positions';
 	}
-	$: if (blotTab === 'performance' && mode === 'live' && !equity) void loadEquity();
 
 	function linkTarget(url: URL): string | null {
 		const targets = url.searchParams.getAll('select');
@@ -377,22 +465,45 @@
 		}
 	}
 
-	function selectSession(id: string, tab?: SideTab): void {
+	async function selectSession(id: string, tab?: SideTab): Promise<void> {
 		const candidates = sessions.filter((session) => session.id === id);
 		if (candidates.length !== 1 || !id.trim()) return;
 		// A deliberate choice must survive history navigation and reload even
 		// if the session later disappears or its id is reused by another strategy.
 		const url = new URL($page.url);
+		if (tab) sideTab = tab;
 		url.searchParams.set('select', id);
 		url.searchParams.set('deskStrategy', candidates[0].strategy_id ?? '');
 		if (url.href !== $page.url.href) {
 			if (!confirmBusy && selectedId !== id) confirmSpec = null;
-			void goto(url, { noScroll: true, keepFocus: true, state: $page.state });
+			await goto(url, { noScroll: true, keepFocus: true, state: $page.state });
 		}
 		archivedDetail = null;
+		portfolioView = false;
 		if (railFilter === 'archived') railFilter = 'all';
-		if (tab) sideTab = tab;
 		writeStored(id);
+	}
+
+	async function reviewBlotterClose(id: string): Promise<void> {
+		const before = rows.find(row => row.session.id === id);
+		if (!before) return;
+		const target = actionTarget(before);
+		await selectSession(id, 'position');
+		await tick();
+		if (selectedId === id && actionTarget(selected) === target) positionAction(id, { kind: 'close' });
+	}
+
+	async function chooseSession(id: string): Promise<void> {
+		await selectSession(id, 'position');
+		await tick();
+		workspace?.scrollIntoView?.({ block: 'nearest' });
+	}
+
+	async function openLog(): Promise<void> {
+		blotTab = 'decisions';
+		blotScope = 'strategy';
+		await tick();
+		blotter?.scrollIntoView?.({ block: 'start' });
 	}
 
 	let attentionTarget: string | null = null;
@@ -442,7 +553,7 @@
 	}
 
 	async function runAction(label: DeskAction, fn: () => Promise<PaperTradingSession>, notice: string): Promise<void> {
-		if (busy || !selected) return;
+		if (readOnly || busy || !selected) return;
 		const before = selected.session;
 		++sessionRequest;
 		busy = true;
@@ -492,7 +603,7 @@
 	}
 
 	function openConfirm(row: DeskRow, spec: ConfirmSpec & { increasesExposure?: boolean }): void {
-		if (unavailable || !reviewScope || row.session.id !== selected?.session.id || (mode === 'live' && row.session.account_network && row.session.account_network !== network)
+		if (readOnly || unavailable || !reviewScope || row.session.id !== selected?.session.id || (mode === 'live' && row.session.account_network && row.session.account_network !== network)
 			|| (spec.increasesExposure && gatesBlocking.length)) {
 			actionError = 'Refresh account status before reviewing this action.';
 			return;
@@ -505,7 +616,7 @@
 	}
 
 	async function confirmNow(): Promise<void> {
-		if (!confirmSpec || confirmBusy || archivedDetail || actionTarget(selected) !== confirmSpec.target) return;
+		if (readOnly || !confirmSpec || confirmBusy || archivedDetail || actionTarget(selected) !== confirmSpec.target) return;
 		if (Date.now() >= confirmSpec.expiresAt) return expireReview();
 		if (unavailable || confirmScope !== reviewScope || (mode === 'live' && (network !== confirmNetwork || Date.now() - statusAt >= 45_000))
 			|| Date.now() - sessionsAt >= 45_000
@@ -571,15 +682,6 @@
 				});
 				break;
 			}
-			case 'breakeven':
-				openConfirm(row, {
-					title: 'Move the stop to entry',
-					warn: liveWarn(mode === 'live' ? 'This replaces the resting stop order on Hyperliquid.' : 'the simulated stop moves.'),
-					rows: [['Stop', `${fmtPx(leg.stop)} → ${fmtPx(leg.entry)}`], ['Loss if it fills', `${math?.risk != null ? fmtUsd(-math.risk) : 'no stop'} → about $0 before fees`]],
-					cta: 'Move stop',
-					run: () => runAction('Stop move', () => adjustPaperStopLoss(sessionId, leg.entry, confirmScope, review), `Stop moved to entry on ${row.sid}.`),
-				});
-				break;
 			case 'flip': {
 				const opposite = leg.side === 'long' ? 'short' : 'long';
 				if (mode === 'live' && !walletFree[opposite]) {
@@ -609,13 +711,23 @@
 				});
 				break;
 			}
+			case 'breakeven':
 			case 'setStop':
 			case 'clearStop': {
-				const price = action.kind === 'setStop' ? action.price ?? null : null;
+				const price = action.kind === 'breakeven' ? leg.entry : action.kind === 'setStop' ? action.price : null;
+				if (price === undefined || (price === null && mode === 'live')) return;
+				const signed = (stop: number | null) => stop === null ? 'No stop' : fmtUsd(stopPnlUsd(leg, math ?? null, stop), { signed: true });
 				openConfirm(row, {
-					title: price !== null ? 'Move the stop' : 'Remove the stop',
-					warn: liveWarn(mode === 'live' ? 'This replaces the resting stop order on Hyperliquid.' : 'the simulated stop changes.'),
-					rows: [['Stop', `${fmtPx(leg.stop)} → ${price !== null ? fmtPx(price) : 'none'}`], ['Loss if it fills', price !== null ? fmtUsd(-Math.abs(leg.entry - price) * leg.size) : 'unbounded']],
+					title: price === null ? 'Remove the stop' : action.kind === 'breakeven' ? 'Move the stop to entry' : 'Move the stop',
+					warn: liveWarn(mode === 'live' ? 'This replaces the resting stop order on Hyperliquid.'
+						: price === null ? 'The simulated position will have no protective stop.' : 'The simulated stop changes.'),
+					rows: [
+						['Strategy', `${row.sid} · ${row.name}`],
+						['Position', `${cap1(mode)} · ${label}`],
+						['Stop', `${leg.stop === null ? 'None' : fmtPx(leg.stop)} → ${price === null ? 'None' : fmtPx(price)}`],
+						['Estimated P&L at stop', `${signed(leg.stop)} → ${signed(price)}`],
+						['Estimate basis', mode === 'live' ? 'From entry, before fees, funding and slippage.' : 'Includes costs already in paper P&L. Excludes exit fees and slippage.'],
+					],
 					cta: price !== null ? 'Move stop' : 'Remove stop',
 					danger: price === null,
 					run: () => runAction('Stop change', () => adjustPaperStopLoss(sessionId, price, confirmScope, review), price !== null ? `Stop set to ${fmtPx(price)} on ${row.sid}.` : `Stop removed on ${row.sid}.`),
@@ -684,27 +796,28 @@
 
 	// ---- keyboard ----
 
-	function onKey(event: KeyboardEvent): void {
-		if (confirmSpec) return;
-		const target = event.target as HTMLElement | null;
-		const tag = (target?.tagName ?? '').toLowerCase();
-		if (tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable || event.metaKey || event.ctrlKey || event.altKey) return;
-		const visible = rows;
-		const index = visible.findIndex((row) => row.session.id === selectedId);
-		if (event.key === 'ArrowDown' || event.key === 'j') {
-			const next = visible[Math.min(visible.length - 1, index + 1)];
-			if (next) { event.preventDefault(); selectSession(next.session.id); }
-		} else if (event.key === 'ArrowUp' || event.key === 'k') {
-			const next = visible[Math.max(0, index - 1)];
-			if (next) { event.preventDefault(); selectSession(next.session.id); }
-		} else if (['1', '2', '3', '4'].includes(event.key)) {
+	function onShortcut(event: KeyboardEvent): void {
+		if (confirmSpec || event.defaultPrevented || event.isComposing || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+		if (event.target !== document.activeElement || !(event.target instanceof HTMLElement) || !blotter?.contains(event.target)) return;
+		const row = event.target;
+		const inRow = row.hasAttribute('data-session-id');
+		if (!inRow && row.getAttribute('role') !== 'tab') return;
+		if (inRow && ['ArrowDown', 'j', 'ArrowUp', 'k'].includes(event.key)) {
+			const next = event.key === 'ArrowDown' || event.key === 'j' ? row.nextElementSibling : row.previousElementSibling;
+			if (next instanceof HTMLElement && next.dataset.sessionId) {
+				next.focus();
+				void selectSession(next.dataset.sessionId);
+			}
+		} else if (inRow && ['1', '2', '3', '4'].includes(event.key)) {
 			sideTab = SIDE_TABS[Number(event.key) - 1][0];
-		} else if (event.key === ']' || event.key === '[') {
-			const at = BLOT_TABS.indexOf(blotTab);
-			blotTab = BLOT_TABS[(at + (event.key === ']' ? 1 : BLOT_TABS.length - 1)) % BLOT_TABS.length];
-		} else if (event.key === 'a') {
+		} else if (event.key === ']' || event.key === '[' || (!inRow && ['ArrowRight', 'ArrowLeft'].includes(event.key))) {
+			const at = BLOT_TABS.indexOf((row.dataset.tab as BlotTab) ?? blotTab);
+			blotTab = BLOT_TABS[(at + (event.key === ']' || event.key === 'ArrowRight' ? 1 : BLOT_TABS.length - 1)) % BLOT_TABS.length];
+			void tick().then(() => blotter?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus());
+		} else if (event.key === 'a' && selectedId) {
 			blotScope = blotScope === 'all' ? 'strategy' : 'all';
-		}
+		} else return;
+		event.preventDefault();
 	}
 
 	// ---- lifecycle ----
@@ -745,10 +858,12 @@
 	function onVisible(): void {
 		if (document.hidden) return;
 		clock = Date.now();
-		void Promise.allSettled([loadFast(), loadFleet()]);
+		void Promise.allSettled([loadFast(), loadFleet(), loadJournal()]);
 	}
 
 	onDestroy(() => {
+		globalJournalRequest++;
+		strategyJournalRequest++;
 		statusSeq++;
 		sessionRequest++;
 		fleetSeq++;
@@ -764,22 +879,30 @@
 		}
 	});
 
-	const tabClass = (on: boolean) => `whitespace-nowrap border-b-2 px-2.5 pb-2.5 pt-2 text-[13px] ${on ? 'border-sc-ink text-sc-ink' : 'border-transparent text-sc-ink3 hover:text-sc-ink2'}`;
+	const panelTabs: Array<[SideTab, string]> = [['position', 'Position'], ['why', 'Strategy'], ['details', 'Execution']];
 </script>
 
-<svelte:window on:keydown={onKey} />
-
 <div class="flex h-full min-h-0 flex-col overflow-hidden bg-sc-bg" data-testid={`trading-desk-${mode}`}>
-	<div class="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-4 py-3">
-		<div class="mx-auto grid max-w-[1680px] gap-2.5">
-			<header class="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
-				<div class="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
-					<h1 class="text-[22px] font-semibold text-sc-ink">{mode === 'live' ? 'Live trades' : 'Paper trades'}</h1>
-					<span class="text-[12.5px] text-sc-ink3">{mode === 'live' ? networkLabel : 'Simulated trades at live market prices. No real orders are sent.'}</span>
+	<div class="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-2 py-3 sm:px-4">
+		<div class="desk mx-auto grid max-w-[1376px] grid-cols-1 gap-3 text-sc-ink">
+			<header class="heading">
+				<div class="brand">
+					<DeskIcon name="logo" size={29} />
+					<h1>{mode === 'live' ? 'Live trades' : 'Paper trades'}</h1>
+					<span class="environment">{mode === 'live' ? networkLabel : 'Simulation'}{readOnly ? ' · Read only' : ''}</span>
 				</div>
-				<div class="flex items-center gap-4 text-sc-accent">
-					<a href={`/risk?scope=${mode}`} class="hover:underline">Review {mode} risk</a>
-					<a href="/all-trades" data-sveltekit-preload-data="hover" class="hover:underline">All trades →</a>
+				<div class="tools">
+					<button type="button" class="switcher" aria-pressed={portfolioView} on:click={() => portfolioView = !portfolioView}>
+						<DeskIcon name={portfolioView ? 'back' : 'pulse'} /> {portfolioView ? 'Trading desk' : 'Portfolio'}
+					</button>
+					<button type="button" class="desk-outline" aria-controls="desk-controls" aria-expanded={controls} on:click={() => controls = !controls}>
+						<DeskIcon name="filter" size={15} /> Desk controls
+					</button>
+					{#if mode === 'live' && !readOnly}
+						<button type="button" class="desk-outline power" aria-label="Review emergency halt" title="Review emergency halt" on:click={() => reviewHalt(dash)}><DeskIcon name="power" size={17} /></button>
+					{:else}
+						<a class="desk-outline" aria-label="Review {mode} risk" title="Review {mode} risk" href={`/risk?scope=${mode}`}><DeskIcon name="shield" size={17} /></a>
+					{/if}
 				</div>
 			</header>
 
@@ -795,14 +918,12 @@
 				</div>
 			{/if}
 
-			{#if budget?.ceiling_error || selected?.session.ceiling_error}
+			{#if !readOnly && (budget?.ceiling_error || selected?.session.ceiling_error)}
 				<p role="alert" class="rounded border border-red-800 bg-red-950/20 p-3 text-red-300">
 					{budget?.ceiling_error || selected?.session.ceiling_error} <a class="underline" href="/risk?scope=live">Review Risk</a>
 				</p>
 			{/if}
-			<DeskStatusLine {mode} dashboard={dash} {policy} accountBlocked={gatesBlocking.length > 0} {jobs} wsConnected={$forvenWsConnected} now={clock} />
-			{#if mode === 'live'}
-				<DeskSlots />
+			{#if mode === 'live' && !readOnly}
 				{#if sessionNetworkMismatch && !unavailable}
 					<div role="status" class="text-sm text-amber-300">The strategy and dashboard report different networks. <button class="underline" on:click={() => void loadFast()}>Refresh</button></div>
 				{:else if selected && !reviewScope && !unavailable}
@@ -811,181 +932,397 @@
 					<div role="status" class="text-sm text-amber-300">Wallet data is incomplete. New orders need a current balance.</div>
 				{/if}
 			{/if}
+			{#if accountMismatch && !unavailable && !sessionNetworkMismatch}
+				<div role="status" class="text-sm text-amber-300">Portfolio totals unavailable. Some strategies report a different network or wallet.</div>
+			{/if}
 			{#if unavailable || fleetFailed}
-				<div role="status" class="text-sm text-amber-300">{#if !statusAt && !loadError && !fleetFailed}Checking account and strategy data…{:else}Some account or strategy data is unavailable.{/if}
+				<div role="status" class="text-sm text-amber-300">{#if observerMismatch}Account metrics hidden. The dashboard could not verify the exchange network and wallet source.{:else if !statusAt && !loadError && !fleetFailed}Checking account and strategy data…{:else}Some account or strategy data is unavailable.{/if}
 					{#if mode === 'live' && statusAt && !fresh}Account data last requested at {new Date(statusAt).toLocaleTimeString()}. {/if}
 					{#if (sessionStale || loadError) && sessionsAt}Sessions last checked at {new Date(sessionsAt).toLocaleTimeString()}. {/if}
 					{#if fleetFailed && lastFleetAt}Strategy scores last updated {new Date(lastFleetAt).toLocaleTimeString()}.{/if} <button class="underline" on:click={() => { void loadFast(); void loadFleet(); }}>Retry</button></div>
-			{:else if sessionsLoaded}
-			<DeskAccountStrip {mode} dashboard={dash} {risk} {fleet} {sessions} {openPnl} openLegs={confirmedLegs.length} pendingEntries={allLegs.length - confirmedLegs.length} {openLong} {openShort} {riskAtStops} {maxBookRiskPct} now={clock} />
-			{#if rows.length || attention.length}
-			<DeskAttention {mode} items={attention} on:show={(event) => showAttention(event.detail.strategyId, event.detail.tab)} />
 			{/if}
-			{/if}
-			{#if mode === 'live'}<DeskProbation overview={probation} />{/if}
-
-			<div class="grid gap-2.5 lg:grid-cols-[272px_minmax(0,1fr)] 2xl:grid-cols-[292px_minmax(0,1fr)_372px]">
-				<DeskStrategyRail
-					{mode}
-					{rows}
-					selectedId={archivedDetail ? null : selectedId}
-					filter={railFilter}
-					{archived}
-					{archivedLoading}
-					probation={probationById}
-					selectedArchivedId={archivedDetail?.strategy.id ?? null}
-					now={clock}
-					on:select={(event) => selectSession(event.detail)}
-					on:filter={(event) => (railFilter = event.detail)}
-					on:selectArchived={(event) => void openArchived(event.detail)}
+			{#if !portfolioView && showPortfolioRisk && sessionsLoaded && ((!unavailable && !fleetFailed) || (readOnly && !sessionStale && !loadError && dash && !observerMismatch))}
+				<DeskAccountStrip
+					compact
+					on:inspect={event => showSummary(event.detail)}
+					stops={exposure?.stops ?? null}
+					history={fillHistory === 'complete' && !fleetFailed && !accountMismatch ? realized : []}
+					{mode} {readOnly} dashboard={dash} {risk} fleet={fleetFailed ? null : fleet}
+					{sessions} incompleteBooks={rows.some((row) => row.stats.net === null)}
+					openPnl={exposure ? openPnl : null}
+					openLegs={confirmedLegs.length}
+					pendingEntries={allLegs.length - confirmedLegs.length}
+					{openLong} {openShort} {riskAtStops} {maxBookRiskPct} now={clock}
 				/>
-
-				{#if archivedDetail}
-					<section class="grid min-h-[440px] place-items-center rounded-md border border-sc-line bg-sc-panel px-6 text-center text-[12.5px] text-sc-ink3">
-						Archived strategies have no live chart. Their history is in the panel{archivedDetail ? ` for ${archivedDetail.strategy.display_id || archivedDetail.strategy.id}` : ''}.
+			{/if}
+			{#if !controls && (attention.length || (mode === 'live' && !unavailable && gatesBlocking.length))}
+				<button type="button" class="notice" on:click={() => controls = true}>
+					{#if mode === 'live' && !unavailable && gatesBlocking.length}
+						{#if readOnly}Order submission disabled{#if dash?.trading_reason} · {dash.trading_reason}{/if}
+						{:else if policy === false}{dash?.trading_reason || 'Trading blocked'}
+						{:else}{policy === null ? 'Account checks incomplete' : gatesBlocking[0]}{/if}
+					{/if}
+					{#if attention.length}<span>{attention.length} need attention · {attention[0].title}</span>{/if}
+					<DeskIcon name="right" size={14} />
+				</button>
+			{/if}
+			<div id="desk-controls" bind:this={diagnostics} class="diagnostics" class:open={controls}>
+				<div hidden={!controls && !(mode === 'live' && unavailable)}>
+					<DeskStatusLine {mode} {readOnly} dashboard={dash} {policy} accountBlocked={gatesBlocking.length > 0} {jobs} wsConnected={$forvenWsConnected} now={clock} />
+				</div>
+				{#if readOnly && observerNetwork}
+					<section class={controls ? 'grid min-w-0 gap-3 rounded-md border border-sc-line bg-sc-panel px-3 py-2 text-[13px] text-sc-ink2' : 'contents'} data-testid="pilot-monitor" aria-label="Exchange account">
+						<ExchangeAccount network={observerNetwork} desk compact alertsOnly={!controls} />
 					</section>
-				{:else if selected}
-					<DeskChart
-						session={selected.session}
-						name={selected.name}
-						legs={selected.legs.filter(leg => !leg.entryUnconfirmed)}
-						refusals={selectedRefusals}
-						market={selectedMarket}
-						asset={selected.asset}
-						livePrice={selectedLivePrice}
-						refreshToken={chartRefresh}
-						now={clock}
-						bind:atr={chartAtr}
-					/>
-				{:else}
-					<section class="grid min-h-[440px] place-items-center rounded-md border border-sc-line bg-sc-panel px-6 text-center text-[12.5px] text-sc-ink3">
-						{#if loadError}
-							Could not load the strategies: {loadError}
-						{:else if !sessionsLoaded}
-							Loading {mode === 'live' ? 'live' : 'paper'} strategies…
-						{:else if requested !== null}
-							<div class="grid max-w-sm gap-2 break-words" role="status" data-testid="desk-target-unavailable">
-								<strong class="text-sc-ink">{requested || 'This link'} · no unique active session</strong>
-								<p>{matches.length > 1 ? 'Multiple sessions match. Choose one from the list.' : 'This strategy may have been archived or moved to another desk.'} No strategy is selected.</p>
-								<a class="text-sc-ink underline" href="/all-trades">Return to All Trades</a>
-							</div>
-						{:else if chosenId && rows.length}
-							The selected session is no longer available. Select a strategy from the list.
-						{:else}
-							{mode === 'live' ? 'No deployed strategies.' : 'No paper strategies yet.'}
-							<a class="underline" href={mode === 'live' ? '/paper-trades' : '/lab'}>{mode === 'live' ? 'Review paper strategies' : 'Review strategies in The Forge'}</a>
-						{/if}
-					</section>
+				{:else if mode === 'live'}
+					<PortfolioBudgetStrip compact {network} shared={sharedPoolActive} alertsOnly={!controls} />
 				{/if}
-
-				<aside bind:this={strategyPanel} class="flex min-w-0 scroll-mt-16 flex-col overflow-hidden rounded-md border border-sc-line bg-sc-panel lg:col-span-2 2xl:col-span-1" aria-label="Strategy panel">
-					{#if archivedDetail}
-						<div class="border-b border-sc-line px-3 py-2 text-[13px] font-semibold text-sc-ink">Archived</div>
-						<div class="grid content-start gap-3 overflow-y-auto p-3 2xl:max-h-[820px]">
-							<DeskArchivedPanel strategy={archivedDetail.strategy} events={archivedDetail.events} loading={archivedDetailLoading} />
-						</div>
-					{:else}
-						<div class="flex gap-0.5 overflow-x-auto border-b border-sc-line px-1.5" role="tablist" aria-label="Strategy panel">
-							{#each SIDE_TABS as [key, text]}
-								<button type="button" role="tab" class={tabClass(sideTab === key)} aria-selected={sideTab === key} on:click={() => (sideTab = key)}>{text}</button>
-							{/each}
-						</div>
-						<div class="grid content-start gap-3 overflow-y-auto p-3 2xl:max-h-[820px]">
-							{#if !selected}
-								<p class="py-6 text-center text-[12.5px] text-sc-ink3">Select a strategy.</p>
-							{:else if sideTab === 'position'}
-								{#if selected.legs.length}
-									{#each selected.legs as leg, index (leg.id || index)}
-										<DeskPositionCard
-											{mode}
-											{leg}
-											math={selected.legMath[index]}
-											sessionWarning={leg.primary ? selectedWarning : null}
-											exitPending={leg.primary && selected.session.pending_close_reconcile === true}
-											asset={legAsset(leg, selected.asset)}
-											timeframe={selected.timeframe}
-											leverage={num(selected.session.leverage) ?? 1}
-											market={market?.assets?.[legAsset(leg, selected.asset)] ?? null}
-											busy={busy || unavailable || sessionNetworkMismatch}
-											legIndex={index}
-											legCount={selected.legs.length}
-											on:action={(event) => selected && positionAction(selected.session.id, event.detail)}
-										/>
-									{/each}
-								{:else if selectedWarning || selected.session.position || selected.session.positions?.length}
-									<p role="alert" class="rounded-md border border-amber-700 p-3 text-amber-300">
-										{selectedWarning || 'Incomplete position. Refresh the desk and verify exposure before trading.'}
-									</p>
-								{:else}
-									<div class="grid gap-1 rounded-md border border-sc-line bg-sc-panel2 px-3 py-2.5">
-										<span class="font-semibold text-sc-ink">Flat · no {mode} position</span>
-										<span class="text-[12px] text-sc-ink3">Watching for {selected.session.trade_mode === 'short_only' ? 'a short' : selected.session.trade_mode === 'long_only' ? 'a long' : 'a long or short'}. The strategy acts on {selected.timeframe} bar closes.</span>
-									</div>
-									<DeskOrderTicket
-										{mode}
-										strategyId={selected.sid}
-										asset={selected.asset}
-										tradeMode={selected.session.trade_mode}
-										price={selectedLivePrice ?? (num(selected.session.current_price) || null)}
-										equity={ticketEquity}
-										takerBps={num(selected.session.taker_fee_bps) ?? 4.5}
-										validatedLeverage={num(selected.session.leverage) ?? 1}
-										riskPerTrade={num(profile?.risk_per_trade)}
-										{sliceUsd}
-										atr={chartAtr}
-										atrMultiplier={num(profile?.atr_stop_multiplier) ?? 2}
-										ceilingUsd={num(selected.session.live_notional_ceiling_usd)}
-										{walletFree} {mainWallet}
-										limits={ticketLimits}
-										{gatesBlocking}
-										{network}
-										busy={busy || unavailable || sessionNetworkMismatch}
-										on:review={(event) => reviewOrder(event.detail)}
-									/>
-								{/if}
-							{:else if sideTab === 'why'}
-								<DeskWhyPanel {mode} row={selected} dashboard={dash} {risk} {fleet} refusals={selectedRefusals} now={rowsNow} />
-							{:else if sideTab === 'expect'}
-								<DeskStrategyPerformance {mode} row={selected} />
-								<div class="mt-4 grid gap-2 border-t border-sc-line pt-3">
-									<h4 class="text-[12.5px] font-semibold text-sc-ink">Against the backtest</h4>
-									<DeskExpectationPanel {mode} row={selected} />
-								</div>
-							{:else}
-								<DeskDetailsPanel {mode} row={selected} {sliceUsd} busy={busy || unavailable || sessionNetworkMismatch} on:saveCeiling={(event) => saveCeiling(event.detail)} />
-							{/if}
+				<div class="control-details" hidden={!controls}>
+					{#if mode === 'live' && !readOnly}
+						<div class="flex flex-wrap items-center gap-x-3 text-xs">
+							<div class="min-w-0 flex-1 basis-96"><DeskSlots accountPool={sharedPoolActive ? (budget?.available === false ? null : budget?.shared_pool ?? null) : undefined} /></div>
+							<a class="inline-flex min-h-10 items-center text-sc-accent hover:underline" href="/risk?scope=live&portfolio=pool#portfolio">Check shared capital →</a>
 						</div>
 					{/if}
-				</aside>
+					{#if !sharedPoolActive && readOnly && probation?.strategies.length}
+						<details class="min-w-0 rounded-md border border-sc-line bg-sc-panel px-3 text-[12.5px]">
+							<summary class="cursor-pointer py-2 text-sc-ink2">
+								<b class="text-sc-ink">Probation history</b> · {probation.strategies.length} strategies
+								{#if probation.strategies.some(p => p.verdict==='failed')}
+									<span class="ml-2 text-orange-300">{probation.strategies.filter(p => p.verdict==='failed').length} failed</span>
+								{/if}
+							</summary>
+							<DeskProbation overview={probation} historical />
+						</details>
+					{:else if mode === 'live' && !readOnly && !sharedPoolActive}
+						<DeskProbation overview={probation} />
+					{/if}
+
+					{#if attention.length}
+						<DeskAttention {mode} items={attention} on:show={(event) => showAttention(event.detail.strategyId, event.detail.tab)} />
+					{/if}
+					{#if portfolioView && sessionsLoaded && !unavailable && !fleetFailed}
+						<DeskAccountStrip {mode} {readOnly} dashboard={dash} {risk} {fleet} {sessions}
+							incompleteBooks={rows.some(row => row.stats.net === null)} openPnl={exposure ? openPnl : null}
+							openLegs={confirmedLegs.length} pendingEntries={allLegs.length - confirmedLegs.length}
+							{openLong} {openShort} {riskAtStops} {maxBookRiskPct} now={clock} />
+					{/if}
+					<div class="flex flex-wrap gap-4 text-xs text-sc-ink3">
+						<a href="/all-trades">All trades →</a>
+						<a href={`/risk?scope=${mode}`}>Risk settings →</a>
+						{#if mode === 'paper'}<a href="/risk?scope=live&portfolio=pool#pool-paper">Paper requirements and sizing →</a>{/if}
+						<span>On strategy rows · ↑ ↓ or J K to select · 1–4 details · [ ] tabs · A scope</span>
+					</div>
+				</div>
 			</div>
+			{#if !portfolioView}
+				<div class="workspace focus" class:single={!selected || !!archivedDetail} bind:this={workspace}>
+					{#if selected && !archivedDetail}
+						<DeskChart
+							session={selected.session}
+							{rows}
+							on:select={(event) => chooseSession(event.detail)}
+							on:log={openLog}
+							name={selected.name}
+							latest={journal.find(event => event.strategy_id === selectedSid)}
+							legs={selected.legs.filter(leg => !leg.entryUnconfirmed && legAsset(leg, selected.asset) === selected.asset)}
+							refusals={selectedRefusals}
+							market={selectedMarket}
+							asset={selected.asset}
+							livePrice={selectedLivePrice}
+							refreshToken={chartRefresh}
+							now={clock}
+							bind:atr={chartAtr}
+						/>
+					{:else if !archivedDetail}
+						<section class="grid justify-items-center gap-2 rounded-xl border border-sc-line bg-sc-panel px-4 py-6 text-center text-[13px] text-sc-ink2 [overflow-wrap:anywhere]">
+							{#if loadError}
+								Could not load the strategies: {loadError}
+							{:else if !sessionsLoaded}
+								Loading {mode === 'live' ? 'live' : 'paper'} strategies…
+							{:else if requested !== null}
+								<div class="grid max-w-sm gap-2 break-words" role="status" data-testid="desk-target-unavailable">
+									<strong class="text-sc-ink">{requested || 'This link'} · no unique active session</strong>
+									<p>{matches.length > 1 ? 'Multiple sessions match. Choose one from the list.' : 'This strategy may have been archived or moved to another desk.'} No strategy is selected.</p>
+									<a class="text-sc-ink underline" href="/all-trades">Return to All Trades</a>
+								</div>
+							{:else if rows.length && !initialPicked}
+								<span role="status">Loading strategy scores…</span>
+							{:else if rows.length}
+								The selected session is no longer available. Select a strategy from the list.
+							{:else}
+								<h2 class="text-base font-semibold text-sc-ink">{mode === 'live' ? 'No deployed strategies.' : 'No paper strategies yet.'}</h2>
+								<p class="max-w-sm">{mode === 'live' ? 'Strategies appear here once deployed. Check the account separately for exchange exposure.' : 'Strategies appear here when they reach paper trading after validation.'}</p>
+								<a class="inline-flex min-h-10 items-center font-semibold text-sc-accent underline underline-offset-2" href={mode === 'live' ? '/paper-trades' : '/lab'}>{mode === 'live' ? 'Review paper strategies' : 'Review strategies in The Forge'}</a>
+							{/if}
+						</section>
+					{/if}
 
-			<DeskBlotter
-				{mode}
-				{network}
-				{rows}
-				{fills}
-				{journal}
-				{journalDays}
-				{fleet}
-				{risk}
-				{equity}
-				{selectedSid}
-				selectedSessionId={selectedId}
-				tab={blotTab}
-				scope={blotScope}
-				busy={busy || unavailable}
-				now={rowsNow}
-				on:tab={(event) => (blotTab = event.detail)}
-				on:scope={(event) => (blotScope = event.detail)}
-				on:select={(event) => selectSession(event.detail)}
-				on:close={(event) => { selectSession(event.detail, 'position'); positionAction(event.detail, { kind: 'close' }); }}
-			/>
+					{#if archivedDetail || selected}
+					<aside bind:this={strategyPanel} class="manager flex min-w-0 flex-col overflow-hidden rounded-xl border border-sc-line bg-sc-panel" aria-label="Strategy panel">
+						{#if archivedDetail}
+							<div class="border-b border-sc-line px-3 py-2 text-[13px] font-semibold text-sc-ink">Archived</div>
+							<div class="manager-body grid content-start gap-3 overflow-y-auto p-3">
+								<DeskArchivedPanel strategy={archivedDetail.strategy} events={archivedDetail.events} loading={archivedDetailLoading} />
+							</div>
+						{:else if selected}
+							<div class="panel-tabs" role="tablist" aria-label="Strategy panel">
+								{#each panelTabs as [key, text]}
+									<button type="button" role="tab" aria-selected={sideTab === key || (sideTab === 'expect' && key === 'why')} on:click={() => sideTab = key}>{text}</button>
+								{/each}
+							</div>
+							<div class="manager-body grid content-start gap-3 overflow-y-auto">
+								{#if sideTab === 'why' || sideTab === 'expect'}
+									<div class="flex gap-4 text-[13px] text-sc-ink3">
+										<button type="button" aria-pressed={sideTab === 'why'} class="aria-pressed:text-sc-accent" on:click={() => sideTab = 'why'}>Why</button>
+										<button type="button" aria-pressed={sideTab === 'expect'} class="aria-pressed:text-sc-accent" on:click={() => sideTab = 'expect'}>Performance</button>
+									</div>
+								{/if}
+								{#if sideTab === 'position'}
+									{#if selected.legs.length}
+										{#each selected.legs as leg, index (`${selectedId}:${leg.id || index}`)}
+											<DeskPositionCard
+												{readOnly}
+												{mode}
+												{leg}
+												math={selected.legMath[index]}
+												sessionWarning={leg.primary ? selectedWarning : null}
+												exitPending={leg.primary && selected.session.pending_close_reconcile === true}
+												asset={legAsset(leg, selected.asset)}
+												timeframe={selected.timeframe}
+												leverage={num(selected.session.leverage) ?? 1}
+												market={market?.assets?.[legAsset(leg, selected.asset)] ?? null}
+												busy={readOnly || busy || unavailable || sessionNetworkMismatch}
+												legIndex={index}
+												legCount={selected.legs.length}
+												on:action={(event) => selected && positionAction(selected.session.id, event.detail)}
+											/>
+										{/each}
+									{:else if selectedWarning || selected.session.position || selected.session.positions?.length}
+										<p role="alert" class="rounded-md border border-amber-700 p-3 text-amber-300">
+											{selectedWarning || 'Incomplete position. Refresh the desk and verify exposure before trading.'}
+										</p>
+									{:else if readOnly}
+										<div class="grid gap-1 rounded-md border border-sc-line bg-sc-panel2 px-3 py-2.5">
+											<span class="font-semibold text-sc-ink">{selected.sid} · {unavailable || sessionNetworkMismatch ? 'Position unverified' : 'No open strategy position'}</span>
+											<span class="text-[12px] text-sc-ink3">{selected.session.symbol} · {selected.timeframe} · Read only</span>
+										</div>
+										<DeskStrategyPerformance {mode} {readOnly} row={selected} />
+									{:else}
+										<div class="grid gap-2 py-6 text-center">
+											<h2 class="text-base font-semibold">No open position</h2>
+											<b class="text-xs text-sc-ink2">{selected.name} · {selected.sid}</b>
+											<span class="text-[12px] text-sc-ink3">Watching for {selected.session.trade_mode === 'short_only' ? 'a short' : selected.session.trade_mode === 'long_only' ? 'a long' : 'a long or short'}. The strategy acts on {selected.timeframe} bar closes.</span>
+										</div>
+										{#key selected.session.id}
+											<details class="ticket">
+												<summary>Preview manual entry</summary>
+											<DeskOrderTicket
+												{mode}
+												strategyId={selected.sid}
+												asset={selected.asset}
+												tradeMode={selected.session.trade_mode}
+												price={selectedLivePrice ?? (num(selected.session.current_price) || null)}
+												equity={ticketEquity}
+												takerBps={num(selected.session.taker_fee_bps) ?? 4.5}
+												validatedLeverage={num(selected.session.leverage) ?? 1}
+												riskPerTrade={num(profile?.risk_per_trade)}
+												{sliceUsd}
+												atr={chartAtr}
+												atrMultiplier={num(profile?.atr_stop_multiplier) ?? 2}
+												ceilingUsd={num(selected.session.live_notional_ceiling_usd)}
+												{walletFree} {mainWallet}
+												limits={ticketLimits}
+												{gatesBlocking}
+												{network}
+												busy={readOnly || busy || unavailable || sessionNetworkMismatch}
+												on:review={(event) => reviewOrder(event.detail)}
+											/>
+											</details>
+										{/key}
+									{/if}
+								{:else if sideTab === 'why'}
+									<DeskWhyPanel {mode} {readOnly} row={selected} dashboard={dash} {risk} fleet={fleetFailed ? null : fleet}
+										refusals={strategyJournal.events} journalNote={strategyNote} canRetry={!!journalStrategy && strategyJournal.state !== 'loading'} now={clock}
+										on:retry={() => journalStrategy && loadStrategyJournal(journalStrategy)} />
+								{:else if sideTab === 'expect'}
+									<DeskStrategyPerformance {mode} {readOnly} row={selected} />
+									<div class="mt-4 grid gap-2 border-t border-sc-line pt-3">
+										<h4 class="text-[12.5px] font-semibold text-sc-ink">Against the backtest</h4>
+										<DeskExpectationPanel {mode} {readOnly} row={selected} />
+									</div>
+								{:else}
+									<DeskDetailsPanel {mode} {readOnly} row={selected} {sliceUsd} busy={readOnly || busy || unavailable || sessionNetworkMismatch} on:saveCeiling={(event) => saveCeiling(event.detail)} />
+								{/if}
+							</div>
+						{/if}
+					</aside>
+					{/if}
+				</div>
 
-			<p class="pb-2 text-[11.5px] text-sc-ink3">Keys: ↑ ↓ strategies · 1–4 panel tabs · [ ] blotter tabs · A blotter scope.</p>
+			{/if}
+
+			<div class="workspace lower" class:single={!showPortfolioRisk} class:portfolio={portfolioView} bind:this={blotter}>
+				<div class="book-stack">
+					{#if portfolioView}
+						<div class="min-w-0" bind:this={historyPane}>
+							<DeskPortfolioHistory {mode} {exposure} openPnl={exposure ? openPnl : null} {realized} {equity} {fillHistory} unavailable={unavailable || accountMismatch || fleetFailed} now={rowsNow} />
+						</div>
+					{/if}
+					<DeskBlotter
+						{readOnly}
+						{mode}
+						{network}
+						{rows}
+						{fills}
+						{fillHistory}
+						sessionsVerified={sessionsLoaded && !loadError && !sessionStale}
+						journal={blotScope === 'strategy' ? strategyJournal.events : journal}
+						journalNote={blotScope === 'strategy' ? strategyNote : journalNote}
+						journalDays={JOURNAL_DAYS}
+						canRetryJournal={blotScope === 'strategy' ? !!journalStrategy && strategyJournal.state !== 'loading' : globalJournal.state !== 'loading'}
+						on:retryJournal={() => blotScope === 'strategy' && journalStrategy ? loadStrategyJournal(journalStrategy) : loadGlobalJournal()}
+						fleet={fleetFailed ? null : fleet}
+						{risk}
+						{equity}
+						{selectedSid}
+						selectedSessionId={selectedId}
+						bind:filters
+						on:shortcut={(event) => onShortcut(event.detail)}
+						tab={blotTab}
+						scope={blotScope}
+						busy={readOnly || busy || unavailable}
+						now={rowsNow}
+						on:tab={(event) => (blotTab = event.detail)}
+						on:scope={(event) => (blotScope = event.detail)}
+						on:select={(event) => chooseSession(event.detail)}
+						on:close={(event) => void reviewBlotterClose(event.detail)}
+					>
+						<DeskStrategyRail
+							{readOnly}
+							{mode}
+							{rows}
+							selectedId={archivedDetail ? null : selectedId}
+							showFilters={filters}
+							on:shortcut={(event) => onShortcut(event.detail)}
+							filter={railFilter}
+							{archived}
+							{archivedLoading}
+							probation={probationById}
+							selectedArchivedId={archivedDetail?.strategy.id ?? null}
+							now={clock}
+							on:select={(event) => chooseSession(event.detail)}
+							on:filter={(event) => (railFilter = event.detail)}
+							on:selectArchived={(event) => void openArchived(event.detail)}
+						/>
+					</DeskBlotter>
+				</div>
+				{#if showPortfolioRisk}
+				<div class="book-stack" bind:this={riskPane}>
+					<DeskPortfolioRisk {mode} book={exposure} {risk} {readOnly} />
+					{#if portfolioView}
+						<section class="activity rounded-xl border border-sc-line bg-sc-panel" aria-label="Recent activity">
+							<div class="flex items-center justify-between">
+								<h2 class="text-base font-semibold">Recent activity</h2>
+								<button type="button" class="text-[13px] font-semibold text-sc-accent" on:click={() => { blotScope = 'all'; blotTab = 'decisions'; blotter?.querySelector('section[aria-label=Blotter]')?.scrollIntoView({block:'nearest'}); }}>View all</button>
+							</div>
+							{#if journalNote}
+								<p role="status" class="mt-2 text-xs text-amber-300">{journalNote}
+									{#if globalJournal.state !== 'loading'}<button type="button" class="underline" on:click={loadGlobalJournal}>Retry</button>{/if}
+								</p>
+							{/if}
+							{#each journal.slice(0,5) as event}
+								{@const targets = rows.filter(row => row.sid === event.strategy_id)}
+								<button class="event" type="button" disabled={targets.length !== 1} on:click={() => chooseSession(targets[0].session.id)}>
+									<DeskIcon name={event.kind.includes('refused') ? 'blocked' : event.kind === 'opened' ? 'rise' : 'clock'} />
+									<span><b>{event.asset || event.strategy_id} · {cap1(event.kind.replace(/_/g,' '))}</b><small>{targets[0]?.name || event.strategy_id}</small></span>
+									<small>{fmtTime(event.at)}</small>
+								</button>
+							{:else}
+								{#if !journalNote}<p class="mt-5 text-sm text-sc-ink3">No recent events.</p>{/if}
+							{/each}
+						</section>
+					{/if}
+				</div>
+				{/if}
+			</div>
+			<footer>
+				<button type="button" on:click={() => showSummary('execution')}><DeskIcon name="bars" size={14} /> {mode === 'paper' ? 'Paper books' : 'Hyperliquid'} · {readOnly ? 'Read only' : mode === 'paper' ? 'Simulation' : sharedPoolActive ? 'Shared pool' : networkLabel} · {$forvenWsConnected ? 'Streaming' : 'Polling'}</button>
+				<a href="/all-trades">All trades</a>
+				<a href={`/risk?scope=${mode}`}><DeskIcon name="shield" size={14} /> Risk</a>
+			</footer>
 		</div>
 	</div>
 </div>
 
-{#if confirmSpec}
+{#if confirmSpec && !readOnly}
 	<DeskConfirmDialog spec={confirmSpec} busy={confirmBusy} live={mode === 'live'} on:cancel={() => { if (!confirmBusy) confirmSpec = null; }} on:confirm={confirmNow} />
 {/if}
+
+<style>
+	.desk {
+		container-type:inline-size;
+		--pad:clamp(16px,1.4vw,21px);
+		--line:var(--border-color);
+		--desk-accent:theme('colors.sc.accent');
+		--desk-selected:theme('colors.sc.accent / 8%');
+		--gain:#4edbb0;
+		--loss:#ff8190;
+		--muted:theme('colors.sc.ink3');
+		font:14px/1.45 Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-serif;
+		color:var(--text-primary);
+		font-variant-numeric:tabular-nums;
+	}
+	.heading,.brand,.tools,.tools>* ,footer,footer>* ,.notice {display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+	.heading {justify-content:space-between;padding:2px 0 5px}
+	.brand,.switcher {color:var(--desk-accent)}
+	h1 {color:var(--text-primary);font-size:21px;letter-spacing:-.8px;font-weight:650}
+	.environment {font-size:11.5px;background:var(--desk-selected);border-radius:6px;padding:3px 7px}
+	.environment::before {content:'';display:inline-block;width:6px;height:6px;border-radius:50%;background:currentColor;margin:0 6px 1px 0}
+	.tools>* {height:34px;padding:0 9px;gap:7px;font-weight:600;font-size:13px;border-radius:8px}
+	.desk-outline {border:1px solid var(--line)}
+	.tools>*:hover,.tools [aria-expanded=true] {background:#ffffff0d}
+	.power {color:var(--loss)}
+	.diagnostics {display:contents}
+	.diagnostics.open,.control-details:not([hidden]) {display:grid;gap:10px;min-width:0}
+	.notice {color:#f3bf6a;font-size:12px;text-align:left}
+	.notice span {overflow-wrap:anywhere}
+	footer {color:var(--muted);font-size:12px;padding:5px 0 8px}
+	footer button {margin-right:auto}
+	footer a:hover,footer button:hover {color:var(--desk-accent)}
+	.ticket summary {cursor:pointer;list-style:none;background:var(--desk-accent);color:var(--bg-primary);font-weight:600;text-align:center;border-radius:8px;padding:10px;margin-bottom:10px}
+	.ticket[open] summary {background:var(--desk-selected);color:var(--desk-accent)}
+	.panel-tabs {display:flex;justify-content:space-between;border-bottom:1px solid var(--line)}
+	.panel-tabs button {min-height:50px;border-bottom:2px solid transparent;margin-bottom:-1px;font-size:13px;font-weight:600;color:var(--muted)}
+	.panel-tabs button[aria-selected=true]{border-color:var(--desk-accent);color:var(--text-primary)}
+	.manager {padding:2px var(--pad) var(--pad);gap:16px}
+	.desk :global(.rounded-xl) {border-radius:14px}
+	.desk :global([class~="text-[#5ccac4]"]){color:var(--gain)}
+	.desk :global([class~="text-[#f2956f]"]){color:var(--loss)}
+	.workspace{display:grid;grid-template-columns:minmax(0,1fr) minmax(318px,27%);gap:12px;min-width:0}
+	.workspace.single {grid-template-columns:minmax(0,1fr)}
+	.lower {align-items:start}
+	.book-stack {display:grid;grid-template-columns:minmax(0,1fr);gap:12px;min-width:0}
+	.activity {padding:var(--pad)}
+	.event {width:100%;display:flex;gap:12px;padding:14px 0;align-items:center;text-align:left;font-size:13px}
+	.event b,.event small {display:block}
+	.event small {color:var(--muted);font-size:12px}
+	.event>small {margin-left:auto}
+	.event:hover {color:var(--desk-accent)}
+	.event+.event {border-top:1px solid var(--line)}
+	.manager-body{max-height:372px;flex:1}
+	@container (max-width:650px) {
+		.heading {gap:5px}
+		.tools>* {font-size:12px;height:31px}
+		.desk .manager {padding-inline:14px}
+	}
+	@container (max-width:939px){
+		.workspace{grid-template-columns:minmax(0,1fr)}
+		.lower:not(.portfolio):not(.single)>div:last-child{order:-1}
+		.lower .activity{display:none}
+		.focus {gap:0}
+		.focus:not(.single) .manager {border-radius:0 0 14px 14px;border-top:0}
+		.focus :global([data-testid=desk-chart]){border-radius:14px 14px 0 0}
+		.manager-body{max-height:none}
+	}
+</style>

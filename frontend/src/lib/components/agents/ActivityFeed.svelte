@@ -1,6 +1,6 @@
 <script lang="ts">
 	import type { ActivityRun } from '$lib/api/agentsHub';
-	import { fmtCost, fmtSeconds, fmtTokens } from '$lib/utils/agentsHub/format';
+	import { fmtCost, fmtSpend, fmtSeconds, fmtTokens } from '$lib/utils/agentsHub/format';
 	import { TONE_TEXT, type Tone } from '$lib/utils/forge/status';
 	import { ago, shortDateTime } from '$lib/utils/forge/time';
 
@@ -52,7 +52,7 @@
 								<a class="block truncate text-[12px] leading-5 text-sc-ink hover:underline" href={runHref(run)} title={run.title}>{run.title}</a>
 							{/if}
 							<span class="block truncate text-[11px] text-sc-ink3" title={run.error ?? run.summary ?? ''}>
-								{names[run.agent_id] ?? run.agent_id}{run.seconds !== null ? ` · ${fmtSeconds(run.seconds)}` : ''}{run.tokens > 0 ? ` · ${fmtTokens(run.tokens)} tok` : ''}{run.cost_usd !== null && run.cost_usd > 0 ? ` · ${fmtCost(run.cost_usd)}` : ''}{#if run.error}<span class="text-[#f2956f]">{` · ${run.error}`}</span>{:else if run.summary}{` · ${run.summary}`}{/if}
+								{names[run.agent_id] ?? run.agent_id}{run.seconds !== null ? ` · ${fmtSeconds(run.seconds)}` : ''}{run.tokens > 0 ? ` · ${fmtTokens(run.tokens)} tok` : ''}{run.spend_details ? ` · ${fmtSpend(run.spend_details)}` : run.cost_usd !== null && run.cost_usd > 0 ? ` · ${fmtCost(run.cost_usd)}` : ''}{#if run.error}<span class="text-[#f2956f]">{` · ${run.error}`}</span>{:else if run.summary}{` · ${run.summary}`}{/if}
 							</span>
 						</div>
 						<span class="whitespace-nowrap pt-0.5 text-[11px] text-sc-ink3" title={shortDateTime(run.completed_at)}>{ago(run.completed_at, now)}</span>

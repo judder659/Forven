@@ -1,35 +1,36 @@
 <script lang="ts">
 	import { CHART_THEME } from '$lib/utils/chartTheme';
-	/**
-	 * Cumulative realized P&L from closed live trades, net of recorded fees and
-	 * funding, over a trailing window. Steps at each close; green above zero,
-	 * red below.
-	 */
+	/** Wallet cash flows use calendar days. Strategy closes use rolling windows. */
 	import { onDestroy, onMount } from 'svelte';
 	import type { IChartApi, ISeriesApi, UTCTimestamp } from 'lightweight-charts';
 	import type { ForvenEquityHistory } from '$lib/api';
-	import { cumulativePnlSeries, formatUsd, pnlTone, type PnlPoint } from '$lib/utils/liveDashboard';
+	import type { LiveFleet, WalletWindow } from '$lib/api/dashboard';
+	import { formatUsd, pnlTone, realizedChart, realizedSummary, type PnlPoint, type PnlRange } from '$lib/utils/liveDashboard';
 
-	export let history: ForvenEquityHistory | null = null;
+	export let history: ForvenEquityHistory | null;
+	export let wallet: WalletWindow | null = null;
+	export let showCloses = false;
+	export let fleet: LiveFleet | null;
+	export let range: PnlRange = '30d';
 
-	type Range = '7d' | '30d' | 'all';
-	const RANGES: Array<{ key: Range; label: string; ms: number | null }> = [
-		{ key: '7d', label: '7D', ms: 7 * 86_400_000 },
-		{ key: '30d', label: '30D', ms: 30 * 86_400_000 },
-		{ key: 'all', label: 'All', ms: null },
+	const RANGES: Array<{ key: PnlRange; label: string }> = [
+		{ key: '7d', label: '7D' },
+		{ key: '30d', label: '30D' },
+		{ key: 'all', label: 'All' },
 	];
 
-	let range: Range = '30d';
 	let container: HTMLDivElement;
 	let chart: IChartApi | null = null;
 	let series: ISeriesApi<'Baseline'> | null = null;
 	let observer: ResizeObserver | null = null;
+	const utcDate = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' });
 
-	$: curve = Array.isArray(history?.curve) ? history.curve : [];
-	$: hasTrades = curve.some((point) => !point.is_current);
-	$: windowMs = RANGES.find((option) => option.key === range)?.ms ?? null;
-	$: points = cumulativePnlSeries(curve, Number(history?.base ?? 0), windowMs);
-	$: total = points.length > 0 ? points[points.length - 1].value : null;
+	$: result = realizedSummary(fleet?.realized?.[range]);
+	$: active = showCloses ? null : wallet;
+	$: amount = active ? active.net : result.amount;
+	$: points = active
+		? active.curve.map(p => ({ timestamp: new Date(p.time).toISOString(), value: p.value }))
+		: history ? realizedChart(history, fleet, range) : [];
 	$: if (series) render(points);
 
 	function render(data: PnlPoint[]) {
@@ -89,10 +90,10 @@
 
 <div class="min-w-0" data-testid="live-pnl">
 	<div class="flex flex-wrap items-center justify-between gap-2 pb-2">
-		<h2 class="text-[15px] font-semibold text-sc-ink" title="Closed live trades, net of recorded fees and funding">
-			Realized P&amp;L
-			{#if hasTrades && total !== null}
-				<span class="ml-1 font-mono normal-case {pnlTone(total)}">{formatUsd(total, true)}</span>
+		<h2 class="text-[15px] font-semibold text-sc-ink">
+			{active ? 'Wallet realized P&L' : result.partial ? 'Measured closes only' : 'Closed trade P&L'}
+			{#if amount !== null}
+				<span class="ml-1 font-mono normal-case {pnlTone(amount)}">{formatUsd(amount, true)}</span>
 			{/if}
 		</h2>
 		<div class="flex items-center gap-1" role="group" aria-label="P&L window">
@@ -105,16 +106,36 @@
 					aria-pressed={range === option.key}
 					on:click={() => (range = option.key)}
 				>
-					{option.label}
+					{active && option.key === 'all' ? 'All closes' : option.label}
 				</button>
 			{/each}
 		</div>
 	</div>
+	<div class="flex flex-wrap justify-between gap-x-2 gap-y-1 text-xs">
+		{#if active}
+			<span class="text-sc-ink2" title="All perpetual fills in the main wallet, including entry fees and signed funding. Excludes open P&L and transfers.">
+				{utcDate.format(active.curve[0].time)} – {utcDate.format(active.curve[active.curve.length - 1].time)}
+				{new Date(active.curve[active.curve.length - 1].time).toISOString().slice(11, 16)} UTC · {active.fills} fills · after fees and funding
+			</span>
+		{:else if result.partial}
+			<span class="text-amber-300">{result.coverage}{range !== 'all' ? ' in the last ' + range : ' all time'}. Full strategy net is unavailable.</span>
+		{:else}
+			<span class="text-sc-ink3">{result.coverage}</span>
+		{/if}
+		{#if wallet}
+			<button class="text-sc-accent hover:underline" type="button" on:click={() => showCloses = !showCloses}>
+				{active ? 'View strategy closes' : 'View wallet P&L'} →
+			</button>
+		{/if}
+	</div>
 	<div class="relative px-1 py-1">
 		<div bind:this={container} class="h-[180px] w-full"></div>
-		{#if !hasTrades}
+		{#if !points.length}
 			<div class="absolute inset-0 flex items-center justify-center bg-sc-panel text-xs text-sc-ink3">
-				No closed live trades yet.
+				{#if result.closed === 0}No closes in this period.
+				{:else if result.measured === 0}No measured closes to plot.
+				{:else if result.amount === null}Realized P&amp;L unavailable.
+				{:else}Chart and close records are out of sync. Waiting for a refresh.{/if}
 			</div>
 		{/if}
 	</div>

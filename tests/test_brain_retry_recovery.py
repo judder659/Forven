@@ -121,6 +121,11 @@ def test_headless_brain_agent_callback_timeout_suppresses_retry_and_reviews_task
     now = datetime.now(timezone.utc).isoformat()
     with get_db() as conn:
         conn.execute(
+            "INSERT INTO agents(id,name,role,enabled,created_at) "
+            "VALUES('strategy-developer','Developer','strategy-developer',1,?)",
+            (now,),
+        )
+        conn.execute(
             """
             INSERT INTO agent_tasks
                 (id, agent_id, type, title, description, status, created_at, completed_at, output_data)

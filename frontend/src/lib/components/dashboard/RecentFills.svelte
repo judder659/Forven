@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { measuredNet } from '$lib/utils/netMeasurement';
 	/** Latest live trade activity, including orders the exchange rejected. */
 	import type { LiveFill } from '$lib/api/dashboard';
 	import { formatAge, formatUsd, pnlTone } from '$lib/utils/liveDashboard';
@@ -41,8 +42,8 @@
 							<span class="border px-1 text-[10px] font-bold uppercase {STATUS_TONE[fill.status] ?? STATUS_TONE.CLOSED}">{fill.status}</span>
 						</td>
 						<td class="max-w-[180px] truncate px-2 py-1.5 text-sc-ink3" title={reasonLabel(fill)}>{reasonLabel(fill)}</td>
-						<td class="px-3 py-1.5 text-right font-mono font-bold {pnlTone(fill.net_pnl_usd)}">
-							{fill.net_pnl_usd === null ? '' : formatUsd(fill.net_pnl_usd, true)}
+						<td class="px-3 py-1.5 text-right font-mono font-bold {pnlTone(measuredNet(fill))}">
+							{fill.status !== 'CLOSED' ? '' : measuredNet(fill) === null ? 'Unavailable' : formatUsd(measuredNet(fill), true)}
 						</td>
 					</tr>
 				{/each}

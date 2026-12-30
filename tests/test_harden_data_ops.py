@@ -886,4 +886,4 @@ def test_full_save_shares_the_revision_capture_read(lake: object, monkeypatch: p
     reader = Mock(wraps=data_mod.read_lake_frame)
     monkeypatch.setattr(data_mod, "read_lake_frame", reader)
     data_mod.save_parquet(_bars(start, 12), SYMBOL, TF)
-    reader.assert_called_once_with(SYMBOL, TF)
+    reader.assert_called_once_with(SYMBOL, TF, with_membership=True)

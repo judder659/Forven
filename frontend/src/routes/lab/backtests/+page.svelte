@@ -1,4 +1,5 @@
 <script lang="ts">
+	import HistoryStatus from '$lib/components/ui/HistoryStatus.svelte';
 	import { onMount, tick } from 'svelte';
 	import { getResultsPage } from '$lib/api';
 	import StrategyLink from '$lib/components/ui/StrategyLink.svelte';
@@ -99,6 +100,11 @@
 				offset, limit: pageSize
 			});
 			if (id !== revision) return;
+			if (!page.items.length && page.total > 0) {
+				if (!offset) throw new Error('Backtest history is incomplete.');
+				offset = 0;
+				return loadResults();
+			}
 			sortedResults = page.items;
 			currentEngine = page.current_engine_version;
 			total = page.total;
@@ -196,6 +202,11 @@
 		return 'border-sc-line2 bg-sc-panel2 text-sc-ink2';
 	}
 
+	function clearFilters() {
+		search = '';
+		symbolFilter = typeFilter = 'all';
+	}
+
 	function toggleSort(field: SortField): void {
 		if (sortBy === field) {
 			sortDirection = sortDirection === 'desc' ? 'asc' : 'desc';
@@ -224,7 +235,7 @@
 				{#if remoteCapped}<p class="text-xs text-amber-300">Remote history is limited to the latest 5,000 remote results.</p>{/if}
 			</div>
 			<div class="flex flex-wrap items-center gap-2 self-start md:self-auto">
-				<a href="/backtest/new" class="terminal-button-primary">New backtest</a>
+				{#if !error}<a href="/backtest/new" class="terminal-button-primary">New backtest</a>{/if}
 				<a
 					href="/lab"
 					class="terminal-button"
@@ -243,7 +254,7 @@
 		</div>
 	</div>
 
-	<section class="flex-1 flex flex-col overflow-hidden min-h-[500px]">
+	<section class="flex-1 flex flex-col min-h-0">
 		<div class="border-b border-sc-line px-4 py-2 flex items-center gap-2 flex-wrap bg-sc-panel">
 			<input
 				type="text"
@@ -269,20 +280,21 @@
 					<option value={type}>{type === 'all' ? 'All types' : type}</option>
 				{/each}
 			</select>
-			{#if filtered}
-				<button class="terminal-button" on:click={() => { search = ''; symbolFilter = typeFilter = 'all'; }}>Clear filters</button>
+			{#if filtered && (loading || error || sortedResults.length)}
+				<button class="terminal-button" on:click={clearFilters}>Clear filters</button>
 			{/if}
+			{#if total > pageSize}
 			<div class="ml-auto flex gap-2">
 				<button class="terminal-button" disabled={loading || offset === 0} on:click={() => { offset -= pageSize; void loadResults(); }}>Previous</button>
 				<button class="terminal-button" disabled={loading || !!error || offset + pageSize >= total} on:click={() => { offset += pageSize; void loadResults(); }}>Next</button>
 			</div>
+			{/if}
 		</div>
 
-		{#if error}
-			<div class="border-b border-red-900 bg-red-500/5 px-4 py-2 text-xs text-red-400">{error}</div>
-		{/if}
-
-		<div bind:this={list} class="flex-1 overflow-auto bg-sc-bg">
+		<div bind:this={list} class="flex-1 overflow-auto bg-sc-bg min-h-48">
+			{#if error || !sortedResults.length}
+				<HistoryStatus kind="backtests" {loading} {error} {filtered} clear={clearFilters} retry={loadResults} />
+			{:else}
 			<table class="w-full min-w-[1280px] text-xs">
 				<thead class="sticky top-0 z-10 bg-sc-panel2">
 					<tr class="border-b border-sc-line text-sc-ink3">
@@ -305,15 +317,7 @@
 					</tr>
 				</thead>
 				<tbody>
-					{#if loading}
-						<tr><td colspan="16" class="py-8 text-center text-sc-ink3">Loading backtests...</td></tr>
-					{:else if error}
-						<tr><td colspan="16" class="p-4">Refresh to try again.</td></tr>
-					{:else if !total && !filtered}
-						<tr><td colspan="16" class="p-4">No backtests yet. <a class="underline" href="/backtest/new?example=1">Try an example</a></td></tr>
-					{:else if sortedResults.length === 0}
-						<tr><td colspan="16" class="py-8 text-center text-sc-ink3">No backtests match this view.</td></tr>
-					{:else}
+					{#if !loading}
 						{#each sortedResults as result (result.id)}
 							{@const strategyId = resultStrategyId(result)}
 							{@const stamped = Number.isSafeInteger(result.engine_version) && (result.engine_version ?? 0) > 0}
@@ -368,6 +372,7 @@
 					{/if}
 				</tbody>
 			</table>
+			{/if}
 		</div>
 	</section>
 </div>

@@ -17,7 +17,7 @@
 	export let focusId: number | null = null;
 	export let showEmpty = false;
 
-	const dispatch = createEventDispatcher<{ count: number }>();
+	const dispatch = createEventDispatcher<{ count: number | null }>();
 
 	let approvals: ApprovalRecord[] = [];
 	let loaded = false;
@@ -66,6 +66,7 @@
 			dispatch('count', approvals.filter((row) => !expired(row, checkedAt)).length);
 		} catch (e) {
 			if (request !== revision) return;
+			dispatch('count', null);
 			loadError = e instanceof Error ? e.message : 'Could not load decisions.';
 		} finally {
 			if (request === revision) {

@@ -7,6 +7,8 @@ export const originalValues = writable<Record<string, unknown>>({});
 // Sections derive their display `currentValues` from originals + pending.
 export const pendingValues = writable<Record<string, unknown>>({});
 export const savingSettings = writable(false);
+// Only flags leave the local panel. Provider credentials stay inside its draft.
+export const researchGuard = writable({ dirty: false, saving: false });
 
 // An older preset may still include an obsolete switch for a mandatory rule.
 const requirements = new Set(SETTINGS_MANIFEST.filter((entry) => entry.type === 'requirement').map((entry) => entry.id));

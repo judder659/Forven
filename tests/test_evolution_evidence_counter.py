@@ -142,7 +142,7 @@ def test_fallback_checks_ownership_before_any_side_effectful_work(
             conn.execute("UPDATE strategies SET status='deployed' WHERE id=?", (_SID,))
     else:
         candidates = db.get_strategies()
-        monkeypatch.setattr(evolution, "get_strategies", lambda: candidates)
+        monkeypatch.setattr(evolution, "_testing_candidates", lambda: candidates)
         with db.get_db() as conn:
             conn.execute("UPDATE strategies SET stage='paper',status='paper' WHERE id=?", (_SID,))
     outcome = evolution.run_testing_step(code_first=True)

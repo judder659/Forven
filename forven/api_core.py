@@ -229,6 +229,7 @@ from forven.settings_apply import (  # noqa: F401
     _normalize_graveyard_strategy_limit_mode,
     _normalize_graveyard_strategy_limit_payload,
     _normalize_graveyard_strategy_limit_value,
+    _resolve_legacy_risk_limits,
     _validate_settings_section_payload,
 )
 
@@ -290,6 +291,7 @@ from forven.backtest_api import (  # noqa: F401
     _normalize_trade_rows,
     _parse_json_blob,
     _persist_backtest_result_row,
+    _primary_result_artifact_name,
     _record_backtest_sort_time,
     _result_artifact_candidate_ids,
     _result_data_dirs,
@@ -303,6 +305,7 @@ from forven.backtest_api import (  # noqa: F401
     _history_percent,
     _summarize_rows,
     _update_optimization_result_row,
+    _verify_pinned_inputs,
     _write_backtest_chart_artifacts,
     _write_backtest_result_artifacts,
     calculate_backtest_verdict,
@@ -613,7 +616,7 @@ async def _on_startup():
         # import, which spawn-context pool workers re-execute against the live
         # job table, failing genuinely-running jobs mid-flight (see
         # _cleanup_orphaned_running_jobs).
-        from forven.routers.robustness import _cleanup_orphaned_running_jobs
+        from forven.robustness.engine import _cleanup_orphaned_running_jobs
 
         _cleanup_orphaned_running_jobs()
     except Exception as exc:
@@ -1309,11 +1312,16 @@ def _load_settings_payload() -> dict:
     raw = kv_get(_SETTINGS_STORAGE_KEY, {})
     payload = _default_settings_payload()
     if isinstance(raw, dict):
-        payload.update(raw)
+        payload.update(_resolve_legacy_risk_limits(raw))
+    else:
+        # Never turn an unreadable profile into an apparently valid seal on
+        # the next unrelated settings write.
+        payload["research_settings"] = None
 
     normalize_saved_gaps(payload)
     _normalize_paper_flags(payload)
-    payload["research_settings"] = _merge_research_settings_payload(payload.get("research_settings"))
+    if isinstance(payload.get("research_settings"), dict):
+        payload["research_settings"] = _merge_research_settings_payload(payload["research_settings"])
     payload["data_engine_settings"] = _merge_data_engine_settings_payload(payload.get("data_engine_settings"))
 
     payload["hyperliquid_wallet"] = str(payload.get("hyperliquid_wallet") or "").strip()
@@ -1355,12 +1363,9 @@ def seed_default_research_settings() -> dict:
     with _SETTINGS_MUTATION_LOCK, kv_write_scope():
         raw = kv_get(_SETTINGS_STORAGE_KEY, {})
         payload = _load_settings_payload()
-        normalized_research_settings = _merge_research_settings_payload(
-            raw.get("research_settings") if isinstance(raw, dict) else None
-        )
-        should_persist = not isinstance(raw, dict) or raw.get("research_settings") != normalized_research_settings
-        if should_persist:
-            payload["research_settings"] = normalized_research_settings
+        if not isinstance(raw, dict) or not isinstance(payload.get("research_settings"), dict):
+            return payload
+        if raw.get("research_settings") != payload["research_settings"]:
             _save_settings_payload(payload)
         elif all(raw.get(key) == 0 for key in GAP_KEYS):
             # A gap-only migration must not reserialize unrelated profile settings.
@@ -1623,7 +1628,7 @@ def _apply_settings_section(section: str, payload: dict, actor: str = "ui") -> d
             updates["max_daily_loss"] = daily_usd
             capital = _coerce_float(updates.get("initial_capital"), 0.0)
             if "max_daily_loss_pct" not in payload and capital > 0:
-                updates["max_daily_loss_pct"] = round(daily_usd / capital * 100.0, 4)
+                updates["max_daily_loss_pct"] = daily_usd / capital * 100.0
         if "max_drawdown_pct" in payload:
             updates["max_drawdown_pct"] = _coerce_float(payload.get("max_drawdown_pct"), updates["max_drawdown_pct"])
         if "max_concurrent_positions" in payload:
@@ -2223,6 +2228,8 @@ def _apply_settings_section(section: str, payload: dict, actor: str = "ui") -> d
             )
 
     elif section == "research":
+        from forven.research_holdout import HoldoutConfigurationError, protected_cutoff, stamp_established
+
         raw_research_settings = payload.get("research_settings")
         if not isinstance(raw_research_settings, dict):
             raw_research_settings = payload
@@ -2233,11 +2240,20 @@ def _apply_settings_section(section: str, payload: dict, actor: str = "ui") -> d
         # the edited leaves). The previous shallow spread replaced whole nested
         # dicts, so editing e.g. research_holdout.min_trades would silently reset
         # its customized siblings back to defaults.
-        updates["research_settings"] = _merge_research_settings_payload(
-            _deep_merge_dicts(stored_research_settings, dict(raw_research_settings or {}))
-        )
-        from forven.research_holdout import stamp_established
-
+        merged = _deep_merge_dicts(stored_research_settings, raw_research_settings)
+        holdout = merged.get("research_holdout")
+        if not isinstance(holdout, dict):
+            raise HTTPException(status_code=422, detail="research_holdout must be an object")
+        # The establishment date is owned by the installation. A stale form
+        # must never move the exemption boundary when updating another field.
+        stored_holdout = stored_research_settings.get("research_holdout")
+        if isinstance(stored_holdout, dict):
+            holdout["established_at"] = stored_holdout.get("established_at", "")
+        try:
+            protected_cutoff(holdout)
+        except HoldoutConfigurationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        updates["research_settings"] = _merge_research_settings_payload(merged)
         stamp_established(updates["research_settings"])
 
     elif section in {"data-engine", "data_engine"}:
@@ -3458,13 +3474,8 @@ async def post_brain_chat_direct(body: BrainChatBody):
     if not message:
         raise HTTPException(status_code=400, detail="message is required")
 
-    from forven.agents.runner import (
-        AGENT_TOOLS,
-        BACKTESTING_TOOLS,
-        BRAIN_TOOLS,
-        _call_with_tools,
-    )
-    from forven.agents.tool_definitions import CHAT_ASK_TOOL_NAMES
+    from forven.agents.runner import _call_with_tools, reset_tool_context, set_tool_context
+    from forven.agents.tool_definitions import brain_chat_tools
     from forven.brain import resolve_brain_provider_model
     from forven.context import build_chat_context
 
@@ -3473,15 +3484,7 @@ async def post_brain_chat_direct(body: BrainChatBody):
         str(body.model or "").strip() or None,
     )
 
-    # Chat mode is read-only-but-grounded: give the Brain the curated read-only
-    # tool set so it can answer from LIVE data (e.g. "how is S00719 doing?")
-    # while remaining unable to mutate state. Single source of truth lives in
-    # tool_definitions.CHAT_ASK_TOOL_NAMES.
-    chat_tools = [
-        tool
-        for tool in list(AGENT_TOOLS) + list(BRAIN_TOOLS) + list(BACKTESTING_TOOLS)
-        if tool["name"] in CHAT_ASK_TOOL_NAMES
-    ]
+    chat_tools = brain_chat_tools(actions=False)
 
     context = build_chat_context()
     if chat_tools:
@@ -3513,8 +3516,9 @@ async def post_brain_chat_direct(body: BrainChatBody):
                 messages.append({"role": role, "content": content})
     messages.append({"role": "user", "content": message})
 
+    tool_tokens = set_tool_context("brain", tools_context="interactive")
     try:
-        result = await _call_with_tools(provider, model, messages, context, tools=chat_tools or None)
+        result = await _call_with_tools(provider, model, messages, context, tools=chat_tools)
     except Exception as exc:
         from forven.ai import _is_rate_limit_exception
 
@@ -3543,6 +3547,8 @@ async def post_brain_chat_direct(body: BrainChatBody):
             }
         log.exception("Direct brain chat failed")
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "mode": "direct"}
+    finally:
+        reset_tool_context(tool_tokens)
 
     if isinstance(result, tuple) and result:
         response_text = str(result[0])
@@ -3629,9 +3635,9 @@ def put_pipeline_settings(body: PipelineSettingsUpdateBody):
         try:
             flat_updates.update(storage_settings(flat_updates, strict=True))
             if threshold_updates:
-                from forven.policy import load_pipeline_config, merge_pipeline_patch
+                from forven.policy import pipeline_storage_patch
 
-                writes["forven:pipeline_thresholds"] = merge_pipeline_patch(load_pipeline_config(), threshold_updates)
+                writes["forven:pipeline_thresholds"] = pipeline_storage_patch(threshold_updates)
         except (TypeError, ValueError, OverflowError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         payload.update(flat_updates)
@@ -3963,14 +3969,14 @@ def get_pipeline_config():
 
 def update_pipeline_config(config: dict) -> dict:
     """The lifecycle and Settings entry points apply the same threshold patch."""
-    from forven.policy import load_pipeline_config, merge_pipeline_patch, save_pipeline_config
+    from forven.policy import pipeline_storage_patch
 
-    with _SETTINGS_MUTATION_LOCK:
+    with _SETTINGS_MUTATION_LOCK, kv_write_scope():
         try:
-            merged = merge_pipeline_patch(load_pipeline_config(), config)
+            merged = pipeline_storage_patch(config)
         except (TypeError, ValueError, OverflowError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        save_pipeline_config(merged)
+        kv_set("forven:pipeline_thresholds", merged)
     return {"ok": True}
 
 
@@ -5273,6 +5279,8 @@ def get_agent_terminal(agent_id: str):
     into every run; ``memory_today`` is today's log beside it. Runs are listed
     without their output blobs: the run page (/tasks/<id>) carries the transcript.
     """
+    from forven.agent_spend import attach_task_usage
+
     if not _lookup_agent(agent_id):
         raise HTTPException(status_code=404, detail=f"agent not found: {agent_id}")
     docs = _build_agent_documents(agent_id)
@@ -5280,6 +5288,7 @@ def get_agent_terminal(agent_id: str):
     memory = read_workspace(f"agents/{agent_id}/memory/MEMORY.md", optional=True) or ""
     memory_today = read_workspace(f"agents/{agent_id}/memory/{today}.md", optional=True) or ""
     with get_db() as conn:
+        conn.execute("BEGIN")
         source_prefix = f"agent:{agent_id}"
         logs = conn.execute(
             "SELECT id, level, source, message, created_at FROM activity_log "
@@ -5287,12 +5296,14 @@ def get_agent_terminal(agent_id: str):
             "ORDER BY id DESC LIMIT 80",
             (source_prefix, f"{source_prefix}:", f"{source_prefix}:"),
         ).fetchall()
-        runs = conn.execute(
+        runs = [dict(row) for row in conn.execute(
             "SELECT id, display_id, type, title, status, provider, model_id, started_at, completed_at, "
-            "created_at, total_tokens, cost_usd, strategy_id, substr(COALESCE(error, ''), 1, 400) AS error "
+            "created_at, input_tokens, output_tokens, total_tokens, cost_usd, strategy_id, "
+            "substr(COALESCE(error, ''), 1, 400) AS error "
             "FROM agent_tasks WHERE agent_id = ? ORDER BY id DESC LIMIT 60",
             (agent_id,),
-        ).fetchall()
+        )]
+        attach_task_usage(conn, runs)
     # No raw agent row here: it carries the Discord bot token.
     return {
         "memory": log_view(memory),
@@ -5300,7 +5311,7 @@ def get_agent_terminal(agent_id: str):
         "memory_day": today,
         "documents": docs,
         "logs": [log_view(dict(row)) for row in logs],
-        "runs": [log_view(dict(row)) for row in runs],
+        "runs": [log_view(row) for row in runs],
     }
 
 
@@ -5748,8 +5759,9 @@ def get_backtest_result(result_id: str, remote_skip: bool = False, *, trades_onl
 def get_backtest_chart_context(result_id: str, remote_skip: bool = False):
     sqlite_detail = _build_sqlite_backtest_detail(result_id)
     if sqlite_detail:
+        canonical_id = str(sqlite_detail.get("result_id") or result_id)
         sqlite_artifact = _load_backtest_chart_artifact(
-            result_id,
+            canonical_id,
             sqlite_detail.get("config", {}) if isinstance(sqlite_detail.get("config"), dict) else {},
             str(sqlite_detail.get("result_type") or "backtest"),
         )
@@ -6768,6 +6780,7 @@ def _persist_completed_backtest_run(
         "leverage": leverage,
         "job_id": job_id,
         "dropzone_session_id": (str(session_id).strip() or None) if session_id else None,
+        "as_of": as_of,
         "data_venue": data_venue,
         # A creator may try a different timeframe or parameters on a saved
         # strategy. Never let that preview compete with the frozen baseline.
@@ -6781,7 +6794,7 @@ def _persist_completed_backtest_run(
     try:
         from forven.dataeng.quality_gate import dataset_fingerprint
 
-        identity = dataset_fingerprint(asset, timeframe, as_of=as_of)
+        identity = dataset_fingerprint(asset, timeframe, as_of=as_of, stored_symbol=run.get("candle_symbol"))
         try:
             # Per-month hashes of the bar VALUES in the scored window, so a
             # later restatement or rebuild of those months is detectable
@@ -6878,13 +6891,15 @@ def _persist_completed_backtest_run(
             strategy_params=params if isinstance(params, dict) else {},
             trades=run.get("trades"),
             warnings=run.get("warnings") if isinstance(run.get("warnings"), list) else None,
+            as_of=as_of,
+            data_venue=data_venue,
         )
         if chart_context is not None:
             _write_backtest_chart_artifacts(result_id, job_id, chart_context)
     except Exception:
         pass
 
-    if not generation_preview:
+    if not generation_preview and not as_of:
         try:
             auto_assign_best_symbol(strategy_id)
         except Exception:
@@ -7979,6 +7994,7 @@ def post_strategy_markets(body: StrategyMarketsBody) -> dict:
 def post_backtest_submit(
     body: BacktestSubmitBody, *, skip_auto_trash: bool = False,
     job_id: str | None = None, result_id: str | None = None, timeframe_coverage: bool = False,
+    live_replay: bool = False, widen_from_days: int | None = None,
 ) -> dict:
     from forven.backtest_publication import strategy_snapshot
     from forven.gauntlet.worker import current_attempt
@@ -7988,7 +8004,7 @@ def post_backtest_submit(
     claim = current_attempt()
     if timeframe_coverage and (not claim or background_job or body.offline_example):
         raise HTTPException(409, "Interval diagnostics require the active Gauntlet workflow.")
-    resolved = _resolve_backtest_submit(body)
+    resolved = _resolve_backtest_submit(body, backfill=False) if live_replay else _resolve_backtest_submit(body)
     strategy_row = resolved["strategy_row"]
     strategy_id = resolved["strategy_id"]
     strategy_name = resolved["strategy_name"]
@@ -8005,7 +8021,9 @@ def post_backtest_submit(
     risk_parity_warning = resolved["risk_parity_warning"]
     manual_execution_controls = resolved["manual_execution_controls"]
 
-    from forven.strategies.backtest import backtest_strategy
+    from forven.strategies.backtest import _resolve_point_in_time_as_of, backtest_strategy
+
+    as_of = str(body.as_of or "").strip() or _resolve_point_in_time_as_of()
 
     # B-6: only canonical reruns (the strategy's own params/symbol/timeframe on
     # ~the default window) may refresh stored strategy metrics or auto-promote.
@@ -8023,7 +8041,7 @@ def post_backtest_submit(
     data_venue = (str(body.data_venue).strip().lower() or None) if body.data_venue else None
     if data_venue == "canonical":
         data_venue = None
-    if data_venue is not None or body.offline_example or claim:
+    if data_venue is not None or body.offline_example or claim or live_replay or as_of:
         # Examples and non-canonical venues cannot promote. A workflow owns
         # its own winner selection only after the complete sweep is committed.
         sync_strategy_state = False
@@ -8064,7 +8082,7 @@ def post_backtest_submit(
             slippage_bps=body.slippage_bps,
             initial_capital=body.initial_capital,
             execution_controls=manual_execution_controls or None,
-            as_of=(str(body.as_of).strip() or None) if body.as_of else None,
+            as_of=as_of,
             data_venue=data_venue,
             whole_window=bool(body.whole_window),
             offline_example=body.offline_example,
@@ -8151,18 +8169,27 @@ def post_backtest_submit(
         "leverage": leverage_value,
         "job_id": job_id,
         "preserve_result": bool(body.preserve_result),
-        "as_of": (str(body.as_of).strip() or None) if body.as_of else None,
+        "as_of": as_of,
         "data_venue": data_venue,
         # Read by policy.resolve_best_symbol_timeframe: a variant's rows never
         # choose the stored strategy's market.
         "what_if": True if what_if else None,
         "coverage_snapshot": submitted_snapshot if claim else None,
-        "strategy_snapshot": submitted_snapshot if not what_if and not claim else None,
+        "strategy_snapshot": submitted_snapshot if not what_if and not claim and not as_of else None,
         "sync_strategy_state": True if sync_strategy_state else None,
         "offline_example": True if body.offline_example else None,
         # Robustness reruns over this result's window score it the same way.
         "whole_window": True if body.whole_window else None,
+        "live_engine_replay": True if live_replay else None,
     }
+    if as_of and claim:
+        # Actual result boundaries can themselves drift when an input disappears.
+        # Compare attempts by the requested window, including widened screens.
+        config_payload["pinned_request"] = {
+            "step_id": claim["step_id"], "start": body.start, "end": body.end,
+            "duration_days": body.duration_days, "bars": bars, "whole_window": bool(body.whole_window),
+            **({"widen_from_days": widen_from_days} if widen_from_days is not None else {}),
+        }
     if background_job:
         # Keep the job running until trades and chart artifacts are saved too.
         from forven.gauntlet.worker import process_owner
@@ -8174,7 +8201,9 @@ def post_backtest_submit(
     try:
         from forven.dataeng.quality_gate import dataset_fingerprint
 
-        config_payload["data_identity"] = dataset_fingerprint(asset, timeframe, as_of=body.as_of)
+        config_payload["data_identity"] = dataset_fingerprint(
+            asset, timeframe, as_of=as_of, stored_symbol=run.get("candle_symbol"),
+        )
     except Exception:
         pass
     compact_config = {k: v for k, v in config_payload.items() if v is not None}
@@ -8228,7 +8257,7 @@ def post_backtest_submit(
     # A legacy replay may use a split window too. Identify the stage by the
     # active workflow claim, never by the presence of a whole-window flag.
     training_stage = not claim or claim.get("step_key") in {"quick_screen", "quick_screen_gate", "timeframe_sweep"}
-    if not body.offline_example and not timeframe_coverage and training_stage:
+    if not body.offline_example and not timeframe_coverage and training_stage and not live_replay:
         try:
             from forven.quant_skills_extractor import record_backtest_for_learning
 
@@ -8265,6 +8294,8 @@ def post_backtest_submit(
             trades=run.get("trades"),
             warnings=run.get("warnings") if isinstance(run.get("warnings"), list) else None,
             allow_remote_fallback=not body.offline_example,
+            as_of=as_of,
+            data_venue=data_venue,
         )
         if chart_context is not None:
             _write_backtest_chart_artifacts(result_id, job_id, chart_context)
@@ -8302,7 +8333,7 @@ def post_backtest_submit(
         f"Backtest submitted for {strategy_id} ({asset} {timeframe})",
         {"job_id": job_id, "result_id": result_id, "bars": bars},
     )
-    if not what_if and not claim and not background_job:
+    if not what_if and not claim and not background_job and not live_replay and not as_of:
         publish_committed_result(strategy_id, result_id, job_id)
     response: dict = {"job_id": job_id, "status": "succeeded", "result_id": result_id}
     if risk_parity_warning:
@@ -8441,7 +8472,7 @@ def _enqueue_optimization(
     # Persist a placeholder row so the UI can see a "running" optimization.
     placeholder_config: dict[str, object] = {
         "strategy_id": strategy_id,
-        "discovery": discovery_provenance(strategy_row.get("origin_task_id")),
+        "discovery": discovery_provenance(strategy_row.get("origin_task_id"), strategy_id=strategy_id),
         "strategy_name": strategy_name,
         "strategy": strategy_id,
         "symbol": asset,
@@ -9021,9 +9052,15 @@ def post_backtesting_run(body: dict):
                 if creation_time and is_remote:
                     return {"ok": False, "error": "Use run_backtest for a dated local preview during strategy creation."}
 
-            if not is_remote:
+            from forven.strategies.backtest import _resolve_point_in_time_as_of
+
+            pin = str(body.get("as_of") or "").strip() or _resolve_point_in_time_as_of()
+            # The remote run contract cannot carry a local history pin.
+            if not is_remote or pin:
                 # Fallback to local backtest execution
                 from forven.strategies.backtest import backtest_strategy
+
+                body = {**body, "as_of": pin}
                 
                 requested_strategy_id = str(body["strategy_id"]).strip()
                 strategy_row = _get_strategy_row_by_id(requested_strategy_id)

@@ -261,9 +261,9 @@
 	<div class="grid gap-3 xl:grid-cols-[minmax(0,1fr)_380px]">
 		<!-- Needs attention -->
 		<section class="rounded-md min-w-0 border border-sc-line bg-sc-panel" aria-labelledby="dm-attention">
-			<header class="flex items-center gap-2 border-b border-sc-line px-3 py-1.5">
+			<header class="flex flex-wrap items-center gap-2 border-b border-sc-line px-3 py-1.5">
 				<h2 id="dm-attention" class="text-[14px] font-semibold text-sc-ink">Needs attention</h2>
-				<span class="text-[10px] text-sc-ink3">most important first · live, then paper, pipeline, research</span>
+				<span class="order-last basis-full text-[10px] text-sc-ink3 sm:order-none sm:basis-auto">most important first · live, then paper, pipeline, research</span>
 				<a href={catalogHref({ state: ['late', 'breach', 'missing'] })} class="ml-auto text-[10px] text-sc-ink2 hover:text-sc-ink">All problems →</a>
 			</header>
 			<SectionState state={$slaCensus} what="The attention list" endpoint="GET /api/data/sla" rows={6} on:retry={() => loadSlaCensus({ force: true })}>
@@ -285,19 +285,19 @@
 							{/if}
 							{#each group.rows as row (idOf(row))}
 								{@const id = idOf(row)}
-								<div class="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2 hover:bg-sc-ink/[0.02]">
+								<div class="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-3 gap-y-1.5 px-3 py-2 hover:bg-sc-ink/[0.02] sm:flex">
 									<StateChip state={row.sla.state} sla={row.sla} />
-									<div class="min-w-0 flex-1">
-										<div class="flex flex-wrap items-baseline gap-x-2">
+									<div class="contents sm:block sm:min-w-0 sm:flex-1">
+										<div class="flex min-w-0 flex-wrap items-baseline gap-x-2 [overflow-wrap:anywhere]">
 											<a href={seriesHref(row)} class="text-[12px] font-bold text-sc-ink hover:underline">{row.display_symbol}</a>
 											<span class="font-mono text-[11px] text-sc-ink2">{row.timeframe}</span>
 											<span class="text-[10px] text-sc-ink3">{streamLabel(row.stream).toLowerCase()}{row.venue !== 'canonical' ? ` · ${row.venue}` : ''}</span>
 										</div>
-										<div class="text-[11px] text-sc-ink2">{whyText(row)}</div>
+										<div class="col-span-full text-[11px] text-sc-ink2 [overflow-wrap:anywhere]">{whyText(row)}</div>
 									</div>
-									<div class="flex shrink-0 items-center gap-1.5">
+									<div class="col-span-full flex min-w-0 flex-wrap items-center gap-1.5 sm:max-w-[46%] sm:justify-end">
 										{#if row.refreshable === false}
-											<span class="max-w-[280px] text-right text-[10px] leading-tight text-sc-ink3">{row.refresh_note ?? 'A refresh can’t fetch this series'}</span>
+											<span class="max-w-full text-[10px] leading-tight text-sc-ink3 [overflow-wrap:anywhere] sm:max-w-[280px] sm:text-right">{row.refresh_note ?? 'A refresh can’t fetch this series'}</span>
 										{:else if pending[id] === 'queued'}
 											<span class="font-plex-cond text-[11px] font-medium uppercase tracking-[0.08em] text-sky-300">Queued ✓</span>
 										{:else}

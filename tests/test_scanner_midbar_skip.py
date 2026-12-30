@@ -354,3 +354,26 @@ def test_retention_and_midbar_setting_defaults() -> None:
     assert maintenance._resolve_retention({})["retention_scanner_results_days"] == 7
     assert maintenance._resolve_retention({"retention_scanner_results_days": 14})["retention_scanner_results_days"] == 14
     assert settings_apply._DEFAULT_SETTINGS_PAYLOAD["scanner_skip_flat_paper_midbar"] is True
+
+
+def test_same_bar_is_a_wait_without_overwriting_a_real_hold(monkeypatch: pytest.MonkeyPatch) -> None:
+    from forven.api_domains.paper import _session_runtime_is_blocked
+    from forven.execution_observations import SAME_BAR_WAIT, normalize_scan_diagnostic
+
+    saved = {}
+    clock = [1_700_006_400.0 + 300.0]
+    strategies = {"P": {"asset": "BTC", "stage": "paper", "timeframe": "4h"}}
+    _install_scan_stubs(monkeypatch, strategies=strategies, clock_ts=clock)
+    monkeypatch.setattr(sc, "kv_set", lambda key, value: saved.update({key: value}))
+    sc._run_scan_impl(execute_positions=True)
+    clock[0] += 300
+    sc._run_scan_impl(execute_positions=True)
+    d = saved["scanner_state"]["diagnostics"]["P"]
+    assert d["blocked_reason"] is None and d["skip_reason"] == SAME_BAR_WAIT
+    assert d["execution_decision"] == "skipped"
+    legacy = {"execution_decision": "skipped", "blocked_reason": SAME_BAR_WAIT}
+    assert normalize_scan_diagnostic(legacy)["skip_reason"] == SAME_BAR_WAIT
+    assert not _session_runtime_is_blocked({"runtime_diagnostics": legacy})
+    assert legacy["blocked_reason"] == SAME_BAR_WAIT
+    assert _session_runtime_is_blocked({"runtime_diagnostics": {"execution_decision": "blocked",
+                                                                "blocked_reason": "Missing validation"}})

@@ -34,6 +34,28 @@ def normalize_generated_strategy_code(code: str) -> str:
     return "\n".join([*future_imports, "", body]).rstrip() + "\n"
 
 
+def _validation_hint(output: str) -> str:
+    """Return only a known diagnostic label. Sandbox output is untrusted."""
+    labels = (
+        ("No BaseStrategy subclass", "missing_strategy_class"),
+        ("Missing required attribute", "missing_strategy_attribute"),
+        ("Could not instantiate", "strategy_construction"),
+        ("generate_signal failed", "signal_exception"),
+        ("generate_signal returned invalid type", "signal_type"),
+        ("Missing signal keys", "signal_keys"),
+        ("generate_signals(df) raised", "vector_exception"),
+        ("generate_signals(df) for", "vector_shape"),
+    )
+    for line in reversed(output.splitlines()):
+        if line.startswith("ERROR: "):
+            for prefix, label in labels:
+                if line.startswith("ERROR: " + prefix):
+                    return label
+            if "must be a scalar value from generate_signal()" in line:
+                return "signal_scalar"
+    return "unclassified"
+
+
 def validate_strategy_code(code: str) -> dict:
     """Validate agent-generated strategy code through lint + sandbox."""
     current_code = normalize_generated_strategy_code(code)
@@ -105,8 +127,8 @@ def validate_strategy_code(code: str) -> dict:
             reasons.append(f"exec: exit code {exec_result['returncode']}")
         if exec_result["timed_out"]:
             reasons.append("exec: timed out")
-        if exec_result["stderr"]:
-            reasons.append(f"stderr: {exec_result['stderr'][:200]}")
+        elif exec_result["returncode"] != 0:
+            reasons.append(f"harness={_validation_hint(exec_result['stdout'] or '')}")
         log.warning("Self-heal validation failed: %s", "; ".join(reasons))
 
     return {

@@ -29,7 +29,6 @@ each has a test below that FAILS against that first cut:
 """
 from __future__ import annotations
 
-import contextlib
 import sys
 
 import pytest
@@ -555,34 +554,19 @@ def test_credentialed_chain_degrades_to_the_requested_entry(monkeypatch) -> None
 # --------------------------------------------------------------------------- #
 # AI-04 — the daily spend ceiling must bind for unpriced providers
 # --------------------------------------------------------------------------- #
-class _FakeCursor:
-    def __init__(self, rows):
-        self._rows = list(rows)
+def _wire_billing(monkeypatch: pytest.MonkeyPatch, *, cap: float, spent: float, usage_rows: list[dict]) -> None:
+    """Use real accounting queries so guard changes cannot invalidate SQL stubs."""
+    from forven.agent_spend import utc_now
+    from forven.db import get_db
 
-    def fetchone(self):
-        return self._rows[0] if self._rows else None
-
-    def fetchall(self):
-        return list(self._rows)
-
-
-class _FakeConn:
-    def __init__(self, spent, usage_rows):
-        self.spent = spent
-        self.usage_rows = usage_rows
-
-    def execute(self, sql, params=()):
-        if "SUM(cost_usd)" in sql:
-            return _FakeCursor([{"spent": self.spent}])
-        return _FakeCursor(self.usage_rows)
-
-
-def _wire_billing(monkeypatch, *, cap, spent, usage_rows):
-    @contextlib.contextmanager
-    def _fake_db(*_a, **_k):
-        yield _FakeConn(spent, usage_rows)
-
-    monkeypatch.setattr(billing_guard, "get_db", _fake_db)
+    with get_db() as conn:
+        for i, row in enumerate(usage_rows):
+            conn.execute(
+                "INSERT INTO agent_tasks (agent_id,type,title,status,created_at,provider,model_id,"
+                "input_tokens,output_tokens,cost_usd) VALUES ('a','research','example','done',?,?,?,?,?,?)",
+                (utc_now().isoformat(), row["provider"], row["model_id"], row["in_tokens"],
+                 row["out_tokens"], spent if i == 0 else 0.0),
+            )
     monkeypatch.setattr(
         billing_guard, "kv_get", lambda _k, _d=None: {"agent_daily_cost_cap_usd": cap}
     )
@@ -597,7 +581,7 @@ def _usage(provider, model_id, in_tokens, out_tokens):
     }
 
 
-def test_cap_binds_for_a_provider_with_no_pricing_row(monkeypatch) -> None:
+def test_cap_binds_for_a_provider_with_no_pricing_row(forven_db, monkeypatch) -> None:
     """A provider with no rows at all still has to accrue against the cap.
 
     ``nvidia`` is routable (model_routing._SUPPORTED_PROVIDERS) and carries no
@@ -625,7 +609,7 @@ def test_cap_binds_for_a_provider_with_no_pricing_row(monkeypatch) -> None:
     assert "unpriced models" in reason
 
 
-def test_anthropic_is_now_priced_for_real(monkeypatch) -> None:
+def test_anthropic_is_now_priced_for_real(forven_db, monkeypatch) -> None:
     """The ROOT fix: real rows mean real cost_usd, not a blanket over-estimate.
 
     ``claude-sonnet-4-6`` is the shipped anthropic default in model_routing.
@@ -645,7 +629,7 @@ def test_anthropic_is_now_priced_for_real(monkeypatch) -> None:
     assert billing_guard.get_unpriced_spend_today() == 0.0
 
 
-def test_unknown_model_on_a_known_provider_uses_that_providers_ceiling(monkeypatch) -> None:
+def test_unknown_model_on_a_known_provider_uses_that_providers_ceiling(forven_db, monkeypatch) -> None:
     """A model id we don't recognise is charged its OWN provider's top rate.
 
     The first cut charged $15/$60 (openai o1) for every unpriced pair, so an
@@ -663,7 +647,7 @@ def test_unknown_model_on_a_known_provider_uses_that_providers_ceiling(monkeypat
     assert billing_guard.get_unpriced_spend_today() == pytest.approx(3.00 + 15.00)
 
 
-def test_priced_provider_is_not_double_counted(monkeypatch) -> None:
+def test_priced_provider_is_not_double_counted(forven_db, monkeypatch) -> None:
     _wire_billing(
         monkeypatch,
         cap=25.0,
@@ -691,7 +675,7 @@ def test_priced_provider_is_not_double_counted(monkeypatch) -> None:
         ("openrouter", "google/gemma-3-27b-it:free"),
     ],
 )
-def test_genuinely_free_routes_are_never_charged(monkeypatch, provider, model_id) -> None:
+def test_genuinely_free_routes_are_never_charged(forven_db, monkeypatch, provider, model_id) -> None:
     """Charging a free route can pause the whole agent loop on $0.00 of spend.
 
     Every pair here returned False from the first cut's ``_pair_is_priced`` and
@@ -721,7 +705,7 @@ def test_openrouter_paid_variant_still_prices_off_the_base_model() -> None:
     assert cost_pricing.resolve_rate("openrouter", "anthropic/claude-sonnet-4-5") == (3.00, 15.00)
 
 
-def test_unknown_pair_fails_closed_when_the_pricing_probe_breaks(monkeypatch) -> None:
+def test_unknown_pair_fails_closed_when_the_pricing_probe_breaks(forven_db, monkeypatch) -> None:
     """If cost_pricing internals move, unpriced-by-default keeps the cap alive."""
     monkeypatch.setitem(sys.modules, "forven.cost_pricing", object())
     _wire_billing(
@@ -736,7 +720,7 @@ def test_unknown_pair_fails_closed_when_the_pricing_probe_breaks(monkeypatch) ->
     )
 
 
-def test_disabled_cap_short_circuits_before_any_estimate(monkeypatch) -> None:
+def test_disabled_cap_short_circuits_before_any_estimate(forven_db, monkeypatch) -> None:
     """The default-off product decision (billing_guard.py:36-40) is preserved."""
     _wire_billing(
         monkeypatch,

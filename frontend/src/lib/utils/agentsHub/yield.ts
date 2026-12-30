@@ -2,7 +2,7 @@
 // got through the pipeline, and why the rest stopped. Causes come from the
 // Forge's classifier so the graveyard and this page never disagree.
 
-import type { AgentYield, YieldStrategy } from '$lib/api/agentsHub';
+import type { AgentYield, SpendDetails, YieldStrategy } from '$lib/api/agentsHub';
 import { CAUSES, archivedFromStage, classifyArchive, tallyCauses, type Cause, type CauseCount } from '$lib/utils/forge/causes';
 import { normalizeStage } from '$lib/utils/strategy';
 
@@ -21,7 +21,8 @@ export interface AgentYieldSummary {
 	created: number;
 	ideas: number;
 	spend: number | null;
-	costPerStrategy: number | null;
+	/** All work in the window. No receipt ties this total to creation alone. */
+	spendDetails?: SpendDetails;
 	/** Strategies that got at least this far (a strategy on paper also reached the gauntlet). */
 	reached: Record<Reach, number>;
 	/** Where they are now. */
@@ -99,7 +100,7 @@ export function summarizeYield(data: AgentYield): AgentYieldSummary[] {
 			created: strategies.length,
 			ideas: data.ideas[agentId] ?? 0,
 			spend,
-			costPerStrategy: spend !== null && strategies.length > 0 ? spend / strategies.length : null,
+			spendDetails: data.spend_details?.[agentId],
 			reached,
 			active,
 			graveyard: causes.length,

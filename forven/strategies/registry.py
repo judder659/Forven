@@ -19,7 +19,11 @@ from pathlib import Path
 from types import CodeType, ModuleType
 
 from forven.strategies.base import BaseStrategy
-from forven.strategies.custom_catalog import custom_strategy_status, include_archived_custom_strategies
+from forven.strategies.custom_catalog import (
+    IMPORTED_TYPE_PREFIX,
+    custom_strategy_status,
+    include_archived_custom_strategies,
+)
 from forven.strategies.identity import source_ref_stem
 from forven.strategies.params import canonicalize_params_with_metadata, resolve_strategy_family
 
@@ -32,12 +36,6 @@ _registry: dict[str, BaseStrategy] = {}
 _TYPE_MAP: dict[str, type[BaseStrategy]] = {}
 _DYNAMIC_REGIME_CLASS: dict[type, type] = {}
 _ARCHIVED_CUSTOM_MODULES: dict[str, str] = {}
-
-# Reserved runtime-type prefix for untrusted-origin (imported, sandbox-only)
-# strategies. Their runtime type is ``imported__<module>`` — keyed by MODULE NAME,
-# never the module's self-declared TYPE_NAME — so an import can never shadow a real
-# builtin/custom type. Only the worker's _TYPE_MAP ever holds these keys.
-IMPORTED_TYPE_PREFIX = "imported__"
 
 # Custom modules that failed to import — memoized so repeated discover() calls
 # (after a reset, or across the many backtests in a long-lived process) do not

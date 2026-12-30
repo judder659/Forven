@@ -1,7 +1,7 @@
 <script lang="ts">
 	import type { NettingStatus } from '$lib/api/liveNetting';
 
-	let { report }: { report: NettingStatus['entry_holds'] } = $props();
+	let { report, pool = false }: { report: NettingStatus['entry_holds']; pool?: boolean } = $props();
 	const held = $derived(report?.strategies ?? []);
 	const changed = $derived(held.filter((item) => item.engine_changed).length);
 	const unprotected = $derived(held.filter((item) => item.protective_stop_missing).length);
@@ -18,7 +18,7 @@
 			Existing positions can still be managed. Free slots cannot clear these restrictions.
 		</p>
 		{#if changed}
-			<p>{changed} needed revalidation after an engine change. If you already approved a report, this list updates after the next execution scan finishes.</p>
+			<p>{changed} needed revalidation after an engine change. {#if pool}<a class="underline" href="/pipeline#live-engine-review">Review shared-pool replays in Operations</a>. {/if} This list updates after the next execution scan finishes.</p>
 		{/if}
 		{#if unprotected}
 			<p>{unprotected} {unprotected === 1 ? 'strategy needs' : 'strategies need'} a validated protective stop price before opening a live position.</p>

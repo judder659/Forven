@@ -9,7 +9,7 @@
 	import '@fontsource/ibm-plex-mono/latin-400.css';
 	import '@fontsource/ibm-plex-mono/latin-500.css';
 	import { page } from '$app/stores';
-	import { onMount, onDestroy } from 'svelte';
+	import { onMount, onDestroy, tick } from 'svelte';
 	import { get } from 'svelte/store';
 	import { checkHealth } from '$lib/api';
 	import DashboardAccess from '$lib/components/DashboardAccess.svelte';
@@ -35,7 +35,7 @@
 	import AfterUpdateCard from '$lib/components/updates/AfterUpdateCard.svelte';
 	import AIChatPanel from '$lib/components/AIChatPanel.svelte';
 	import { chatUnreadCount } from '$lib/stores/chatStore';
-	import { assistantUI, toggleAssistant } from '$lib/stores/assistantUI';
+	import { assistantUI, closeAssistant, toggleAssistant } from '$lib/stores/assistantUI';
 	import { setRoute } from '$lib/stores/pageContext';
 	import SetupWizardModal from '$lib/components/wizard/SetupWizardModal.svelte';
 	import { wizardOpen, openWizard } from '$lib/stores/setupWizard';
@@ -109,7 +109,7 @@
 		'/': 'Live trading command center with telemetry, strategy health, and portfolio signals.',
 		'/data': 'Market data health, every stored series, downloads, jobs and storage.',
 		'/all-trades': 'Full trade ledger across all statuses (open, closed, failed) with filtering and manual cleanup of phantom trades.',
-		'/pnl-calendar': 'Monthly calendar of realized daily P&L (net of fees and funding) with weekly totals and day-level trade inspection.',
+		'/pnl-calendar': 'Review daily and weekly P&L before or after fees and funding. Select a day to inspect its closed trades.',
 		'/paper-trades': 'Monitor paper trading sessions with manual controls, chart overlays, signals, and execution history — simulated fills only.',
 		'/live-trades': 'Check exchange status and manage deployed positions on the verified network.',
 		'/risk': 'Monitor drawdown, kill-switch state, and live portfolio risk guardrails.',
@@ -175,6 +175,40 @@
 	$: unreadChatCountLabel = $chatUnreadCount > 9 ? '9+' : String($chatUnreadCount);
 	let viewport = 1440;
 	let toolbarHeight = 0;
+	let routeContent: HTMLDivElement;
+	let helperTrigger: HTMLButtonElement;
+	let helperOpener: HTMLElement | null = null;
+	let wasOpen = false;
+	$: if (typeof document !== 'undefined' && wasOpen !== $assistantUI.open) {
+		wasOpen = $assistantUI.open;
+		if (wasOpen) helperOpener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+		else void restoreHelperFocus();
+	}
+
+	async function restoreHelperFocus() {
+		await tick();
+		const current = document.activeElement;
+		if (current && current !== document.body && !current.closest('[data-helper-panel]')) return;
+		const opener = helperOpener?.isConnected && helperOpener !== document.body ? helperOpener : helperTrigger;
+		opener?.focus({ preventScroll: true });
+	}
+
+	async function skipToContent() {
+		if (overlay) closeAssistant();
+		await tick();
+		routeContent?.focus();
+	}
+
+	function keepToolbarAccessible(toolbar: HTMLElement) {
+		const pick = (event: MouseEvent) => {
+			if (overlay && event.target instanceof Element && event.target.closest('button, a') && !helperTrigger?.contains(event.target)) {
+				closeAssistant();
+			}
+		};
+		toolbar.addEventListener('click', pick, true);
+		return { destroy: () => toolbar.removeEventListener('click', pick, true) };
+	}
+
 	let menu: HTMLDialogElement;
 	$: compact = viewport - ($assistantUI.open ? $assistantUI.width : 0) < 960;
 	$: overlay = $assistantUI.open && viewport - $assistantUI.width < 580;
@@ -330,6 +364,10 @@
 {#if !data.access?.granted}
 	<DashboardAccess access={data.access} />
 {:else}
+<a href="#page-content" on:click|preventDefault={skipToContent}
+	class="sr-only focus:not-sr-only focus:fixed focus:left-2 focus:top-2 focus:z-[10001] focus:rounded-md focus:bg-sc-ink focus:p-3 focus:text-sc-bg">
+	Skip to page content
+</a>
 <!-- When the assistant is open, the app shell pads right by the panel width so
      the page pushes over and stays usable next to the chat (no dimming overlay).
      assistantWidthCss mirrors the panel's resizable width capped at 92vw. -->
@@ -353,7 +391,7 @@
 	     fixed chrome after it (toasts, assistant, wizard, save bar).
 	     The sidebar has no z-index and comes first, so page overlays cover it. -->
 	<main class="flex-1 min-w-0 bg-sc-bg flex flex-col relative z-0">
-		<div class="shrink-0" bind:clientHeight={toolbarHeight}>
+		<div class="shrink-0" use:keepToolbarAccessible bind:clientHeight={toolbarHeight}>
 			<div class="max-h-[25dvh] overflow-auto">
 				{#if supervisedPaper}
 					<div use:labelPaperTab class="flex flex-wrap items-center gap-x-3 border-b border-sc-line2 bg-sc-panel2 px-3 py-1.5 text-xs text-sc-ink2" data-testid="supervised-paper">
@@ -369,7 +407,7 @@
 				{/if}
 				<RiskDisclaimerBanner armed={!settingsReadFailed && typeof wizardSettings?.mainnet_armed === 'boolean' ? wizardSettings.mainnet_armed : null} />
 				<UpdateBanner />
-				{#if ['/', '/agents', '/brain'].includes($page.url.pathname) && $page.url.searchParams.get('tab') !== 'providers'}
+				{#if ['/agents', '/brain'].includes($page.url.pathname) && $page.url.searchParams.get('tab') !== 'providers'}
 					<AgentProviderBanner />
 				{/if}
 				<ThroughputSuggestionBanner />
@@ -394,6 +432,7 @@
 					{/if}
 				</svelte:fragment>
 				<button
+					bind:this={helperTrigger}
 					on:click={toggleAssistant}
 					class:hidden={overlay}
 					class="relative flex h-7 w-7 items-center justify-center rounded-md border border-sc-line2 text-sc-accent hover:bg-sc-raise"
@@ -421,7 +460,8 @@
 				</button>
 			</GlobalControlStrip>
 		</div>
-		<div class="flex-1 min-h-0 overflow-auto">
+		<div id="page-content" bind:this={routeContent} tabindex="-1" inert={overlay}
+			class="flex-1 min-h-0 overflow-auto focus-visible:outline focus-visible:outline-1 focus-visible:outline-sc-accent">
 			<slot />
 		</div>
 	</main>
@@ -441,7 +481,7 @@
 	z-[100]) doesn't hide it. Wrapped in a z-[110] shim so the internal fixed
 	bar beats the scrim. Invisible when dirtyFields is empty.
 -->
-<div class="relative z-[110]">
+<div class="relative z-[110]" inert={overlay} style:--helper-space={$assistantUI.open && !overlay ? assistantWidthCss : '0px'}>
 	<SettingsSaveBar currentValues={saveBarValues} />
 </div>
 {/if}

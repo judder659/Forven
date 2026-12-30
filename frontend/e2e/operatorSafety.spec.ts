@@ -112,7 +112,7 @@ for (const width of [390, 1440]) {
 			await expect(dialog).toHaveCount(0);
 			await expect(button).toBeFocused();
 			expect(submits).toBe(0);
-			await page.getByTitle('Pause new entries and request exits for live positions in all wallets').click();
+			await button.click();
 			await expect(dialog).toContainText(/paper positions/i);
 			await dialog.getByRole('button', { name: /pause.*close/i }).click();
 			await expect.poll(() => submits).toBe(1);
@@ -179,6 +179,7 @@ test('changing a position cap requires exact cents, a second review and the orig
 		return r.fulfill({ json: { ok: true, strategy_id: 'S100', ceiling: body.ceiling_usd === null ? null : body } });
 	});
 	await page.goto('/risk?scope=live');
+	await page.getByRole('navigation', { name: 'Risk sections' }).getByText('Positions & Caps').click();
 	await page.getByRole('button', { name: 'Edit', exact: true }).click();
 	const dialog = page.getByRole('dialog', { name: 'Set a position cap' });
 	const input = dialog.getByLabel('Maximum position per asset (USD)');

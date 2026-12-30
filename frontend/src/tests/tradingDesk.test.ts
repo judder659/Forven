@@ -8,7 +8,7 @@ import { executionSummary, fillRows } from '$lib/utils/tradingDesk/fills';
 import { ago, dur, fmtCompactUsd, fmtPx, fmtQty, fmtRateHourly, fmtUsd, nextBarClose } from '$lib/utils/tradingDesk/format';
 import { fundingDirection, positionFundingPerHour } from '$lib/utils/tradingDesk/market';
 import { drawdown, inception, strategyPerformance } from '$lib/utils/tradingDesk/performance';
-import { ladder, legAsset, legMath, legsOf, type Leg } from '$lib/utils/tradingDesk/position';
+import { ladder, legAsset, legMath, legsOf, stopPnlUsd, type Leg } from '$lib/utils/tradingDesk/position';
 import { binomCdf, expectation, poissonCdf, statsFor } from '$lib/utils/tradingDesk/stats';
 import { defaultRiskPct, ticketCalc, type TicketInput } from '$lib/utils/tradingDesk/ticket';
 
@@ -226,14 +226,27 @@ describe('positions', () => {
 		expect(legs.map((leg) => [leg.id, leg.primary])).toEqual([['E7', true], ['E8', false]]);
 	});
 
-	it('moves the server P&L with the mark and measures R and the stop distance', () => {
+	it('moves paper book P&L with the mark and measures R and the stop distance', () => {
 		const [leg] = legsOf(session);
-		const math = legMath(leg, 117, 2, '4h', NOW);
+		const math = legMath(leg, 117, 2, '4h', NOW, 'paper');
 		expect(math.pnl).toBeCloseTo(29.5); // 19.5 + (117 - 118) * 10 * -1
 		expect(math.risk).toBeCloseTo(50);
 		expect(math.r).toBeCloseTo(0.59);
 		expect(math.stopDistPct).toBeCloseTo(((125 - 117) / 117) * 100);
 		expect(math.inProfit).toBe(true);
+	});
+
+	it.each(['paper', 'live'] as const)('preserves signed stop outcomes for long and short legs in %s', mode => {
+		for (const leg of legsOf(session)) {
+			const math = legMath(leg, 117, 2, '4h', NOW, mode);
+			const offset = mode === 'paper' && leg.side === 'short' ? -0.5 : 0;
+			const direction = leg.side === 'long' ? 1 : -1;
+			expect(stopPnlUsd(leg, math, leg.entry)).toBe(offset);
+			expect(stopPnlUsd(leg, math, leg.entry + direction)).toBe(leg.size + offset);
+			expect(stopPnlUsd(leg, math, leg.entry - direction)).toBe(-leg.size + offset);
+			expect(stopPnlUsd(leg, null, leg.entry)).toBeNull();
+			expect(stopPnlUsd(leg, math, null)).toBeNull();
+		}
 	});
 
 	it('moves or hides a mark label that would collide with the entry label', () => {
@@ -362,14 +375,15 @@ describe('performance since inception', () => {
 	it('counts a paper position once: the book already holds the server open P&L', () => {
 		const stats = statsFor(paperFills);
 		const open = leg();
-		const math = legMath(open, 82_628.9, 1, '4h', NOW); // the live mark moved since the server refresh
+		const math = legMath(open, 82_628.9, 1, '4h', NOW, 'paper'); // the live mark moved since the server refresh
 		const perf = strategyPerformance({ mode: 'paper', session: paperSession(10_061.26), stats, legs: [open], legMath: [math], stageSince: '2026-09-15T00:00:00Z', now: NOW });
 		expect(perf.realized).toBeCloseTo(-215.59, 2);
 		expect(perf.open).toBeCloseTo(math.pnl, 6);
-		expect(perf.total).toBeCloseTo(10_061.26 - 276.85 - 10_000 + math.pnl, 6);
+		const total = 10_061.26 - 276.85 - 10_000 + math.pnl;
+		expect(perf.total).toBeCloseTo(total, 6);
 		expect(perf.openCosts).toBeCloseTo(0, 6);
-		expect(perf.balance).toBeCloseTo(10_000 + perf.total, 6);
-		expect(perf.returnPct).toBeCloseTo(perf.total / 100, 6);
+		expect(perf.balance).toBeCloseTo(10_000 + total, 6);
+		expect(perf.returnPct).toBeCloseTo(total / 100, 6);
 	});
 
 	it('starts the paper curve at the book at inception and ends it at the book now', () => {

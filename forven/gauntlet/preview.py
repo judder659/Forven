@@ -56,10 +56,32 @@ def generation_calendar(
     """Allow interval comparisons only before the earliest viable confirmation reserve."""
     if issue := unsupported_quote_reason(symbol):
         raise ValueError(issue)
-    return selection_calendar(
+    calendar = selection_calendar(
         symbol, timeframe, created_at=created_at, settings=settings, screen_days=screen_days, include_sweep=True,
         stage_days=stage_days,
     )
+    # Clamp previews inside a paired creation task to the earliest confirmation
+    # boundary across all assigned markets so a younger peer (e.g. SUI) cannot
+    # advance the shared creation_selection_end past the target market's screen.
+    try:
+        from forven.strategy_creation import active_creation_pair_symbols
+
+        peers = active_creation_pair_symbols(symbol)
+    except Exception:
+        peers = ()
+    for peer in peers:
+        if unsupported_quote_reason(peer):
+            continue
+        try:
+            peer_cal = selection_calendar(
+                peer, timeframe, created_at=created_at, settings=settings, screen_days=screen_days,
+                include_sweep=True, stage_days=stage_days,
+            )
+        except Exception:
+            continue
+        if peer_cal.validation_not_before < calendar.validation_not_before:
+            calendar = peer_cal
+    return calendar
 
 
 def preview_window(

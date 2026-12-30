@@ -119,6 +119,16 @@ def _has_existing_encrypted_data() -> bool:
     """Check every credential store before first use, without generating a key."""
     auth = Path(cfg.AUTH_FILE)
     try:
+        from forven.result_artifacts import open_result_file
+
+        archive = cfg.FORVEN_HOME / "storage-archive/settings.json"
+        try:
+            archive.parent.lstat()
+            with open(archive, "rb", opener=open_result_file) as settings:
+                if _ENCRYPTION_PREFIX.encode() in settings.read():
+                    return True
+        except FileNotFoundError:
+            pass
         for path in (auth, Path(cfg.CONFIG_FILE), *auth.parent.glob(auth.name + ".bak.*")):
             try:
                 if _ENCRYPTION_PREFIX.encode() in path.read_bytes():

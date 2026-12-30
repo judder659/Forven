@@ -14,11 +14,11 @@ from forven.db import _now, get_db, kv_get, kv_read_scope
 from forven.circuit_breaker import hl_account_breaker, hl_price_breaker, hl_trade_breaker
 from forven.exchange.risk import get_risk_status, is_trading_allowed
 from forven.price_snapshot import finite_number, fresh_prices
-from forven.runtime_health import compute_runtime_code_fingerprint, normalize_daemon_state
+from forven.runtime_health import STARTUP_CODE, compute_runtime_code_fingerprint, normalize_daemon_state
 from forven.system_mode_policy import get_paused_manual_counts
 from forven.system_pause import get_system_pause_state
 
-_API_RUNTIME_CODE = compute_runtime_code_fingerprint()
+_API_RUNTIME_CODE = STARTUP_CODE
 
 
 def root() -> dict[str, str]:
@@ -585,12 +585,13 @@ def _extract_runtime_code_payload(daemon: dict[str, Any]) -> dict[str, object]:
         "current_disk_fingerprint": str(current_disk.get("fingerprint") or ""),
         "current_disk_checked_at": current_disk.get("generated_at"),
         "tracked_files": list(current_disk.get("files") or []),
-        "api_matches_disk": str(_API_RUNTIME_CODE.get("fingerprint") or "") == str(current_disk.get("fingerprint") or ""),
+        "api_matches_disk": (_API_RUNTIME_CODE["fingerprint"] == current_disk["fingerprint"]
+                             if _API_RUNTIME_CODE.get("fingerprint") and current_disk.get("fingerprint") else None),
         "daemon_runtime_fingerprint": daemon_runtime_fingerprint,
         "daemon_runtime_captured_at": daemon.get("runtime_code_captured_at"),
         "daemon_matches_disk": (
             daemon_runtime_fingerprint == str(current_disk.get("fingerprint") or "")
-            if daemon_runtime_fingerprint
+            if daemon_runtime_fingerprint and current_disk.get("fingerprint")
             else None
         ),
     }
@@ -1045,22 +1046,24 @@ def get_sentiment() -> dict[str, object]:
 
 
 def get_equity_history() -> dict[str, object]:
-    from forven.trade_accounting import net_pnl_sql
+    from forven.trade_accounting import install_report_clock, report_totals, reported_trades_sql
 
-    # Live pnl_usd is gross of fees and funding; net_pnl_sql applies the recorded costs.
+    reports = reported_trades_sql(
+        "id, closed_at",
+        "WHERE UPPER(status)='CLOSED' AND LOWER(execution_type)='live' AND report_utc(closed_at)<report_utc(?)",
+    )
     with get_db() as conn:
-        rows = conn.execute(
-            f"SELECT closed_at, {net_pnl_sql()} AS pnl_usd FROM trades "
-            "WHERE status = 'CLOSED' AND closed_at IS NOT NULL "
-            "AND execution_type = 'live' "
-            "ORDER BY closed_at"
+        install_report_clock(conn)
+        closes = conn.execute(
+            f"SELECT closed_at, net AS pnl_usd FROM ({reports}) ORDER BY report_utc(closed_at), id",
+            (datetime.now(timezone.utc).isoformat(),),
         ).fetchall()
 
+    rows = [row for row in closes if row["pnl_usd"] is not None]
+    total_pnl = math.fsum(row["pnl_usd"] for row in rows)
+    coverage = report_totals(len(closes), len(rows), total_pnl, digits=2)
     if not rows:
-        return {"base": 0, "curve": []}
-
-    # Compute total cumulative PnL first so we can anchor to real account equity.
-    total_pnl = sum((r["pnl_usd"] or 0) for r in rows)
+        return {"base": 0, "curve": [], **coverage}
 
     # Prefer the live account equity to derive the base so the curve's
     # endpoint matches the actual exchange balance.
@@ -1083,7 +1086,7 @@ def get_equity_history() -> dict[str, object]:
     curve = []
     cumulative = 0.0
     for row in rows:
-        pnl = row["pnl_usd"] or 0
+        pnl = row["pnl_usd"]
         cumulative += pnl
         curve.append(
             {
@@ -1103,7 +1106,7 @@ def get_equity_history() -> dict[str, object]:
             }
         )
 
-    return {"base": base, "curve": curve}
+    return {"base": base, "curve": curve, **coverage}
 
 
 def get_scanner_state() -> dict[str, object]:

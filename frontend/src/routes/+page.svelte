@@ -22,6 +22,7 @@
 		getPaperSummary,
 		getSchedulerJobs,
 		getTaskHealth,
+		getWalletPnl,
 	} from '$lib/api/dashboard';
 	import type {
 		DashboardFunnelStage,
@@ -29,13 +30,16 @@
 		PaperSummary,
 		SchedulerJobSummary,
 		TaskHealth,
+		WalletPnl,
 	} from '$lib/api/dashboard';
+	import { dashboardExposure, exposure, publishFleet } from '$lib/stores/exposure';
 	import { forvenDashboard, forvenOpenTrades, forvenRisk } from '$lib/stores/forven';
 	import { forvenLivePrices, forvenWsConnected } from '$lib/stores/forvenWebSocket';
 	import { navIndicators } from '$lib/stores/navMetrics';
 	import { createRealtimeRefresh, type RealtimeRefreshController } from '$lib/utils/realtime';
 	import { resumeBacktestHref } from '$lib/utils/manualSession';
-	import { buildAttentionItems, dashboardMarks, formatAge, isLiveTrade, liveActivity } from '$lib/utils/liveDashboard';
+	import { buildAttentionItems, dashboardMarks, formatAge, isLiveTrade, walletWindow, type PnlRange } from '$lib/utils/liveDashboard';
+	import AgentProviderBanner from '$lib/components/AgentProviderBanner.svelte';
 	import CriticalAlertsBanner from '$lib/components/dashboard/CriticalAlertsBanner.svelte';
 	import LiveStatusBar from '$lib/components/dashboard/LiveStatusBar.svelte';
 	import AccountTiles from '$lib/components/dashboard/AccountTiles.svelte';
@@ -51,6 +55,10 @@
 
 	let fleet: LiveFleet | null = data.fleet instanceof Promise ? null : data.fleet;
 	let equityHistory: ForvenEquityHistory | null = null;
+	let pnlRange: PnlRange = '30d';
+	let walletReport: WalletPnl | null = null;
+	let showCloses = false;
+	let loadingScope: string | null = null;
 	let schedulerJobs: SchedulerJobSummary[] = [];
 	let paper: PaperSummary | null = null;
 	let funnel: DashboardFunnelStage[] = [];
@@ -71,6 +79,20 @@
 	const primary = ['account', 'risk', 'positions', 'strategies'];
 	let waiting = [...primary];
 
+	// Venue history can take several seconds. Keep account and risk polling independent.
+	async function refreshWallet(scope: string) {
+		if (loadingScope === scope) return;
+		loadingScope = scope;
+		try {
+			const report = await getWalletPnl();
+			if (!disposed && loadingScope === scope) walletReport = report?.account_scope === scope ? report : null;
+		} catch {
+			if (!disposed && loadingScope === scope) walletReport = null;
+		} finally {
+			if (loadingScope === scope) loadingScope = null;
+		}
+	}
+
 	// Update independent panels as each read settles. A response from a page we
 	// have left must not overwrite a newer heartbeat in the shared stores.
 	async function read<T>(label: string, request: Promise<T>, apply: (value: NonNullable<T>) => void) {
@@ -81,6 +103,7 @@
 			apply(value);
 			if (missing.includes(label)) missing = missing.filter(item => item !== label);
 		} catch {
+			if (!disposed && label === 'strategies') publishFleet(null);
 			if (!disposed && !missing.includes(label)) missing = [...missing, label];
 		} finally {
 			if (!disposed && waiting.includes(label)) waiting = waiting.filter(item => item !== label);
@@ -107,6 +130,7 @@
 			read('strategies', fleetRead, value => {
 				if (!Array.isArray(value.strategies)) throw new Error('Missing live strategies');
 				fleet = value;
+				publishFleet(value);
 			}),
 			read('equity history', getForvenEquityHistory(), value => equityHistory = value),
 			read('schedules', getSchedulerJobs(), value => schedulerJobs = value),
@@ -119,6 +143,10 @@
 		]);
 		if (disposed) return;
 		refreshing = false;
+		const account = $forvenDashboard?.account;
+		if (hasLive && !missing.includes('account') && account?.source === 'exchange'
+			&& !account.degraded && account.account_scope) void refreshWallet(account.account_scope);
+		else walletReport = null;
 		completed = true;
 		healthUnreachable = missing.includes('health');
 		if (!missing.length) refreshedAt = Date.now();
@@ -126,12 +154,13 @@
 
 	$: dashboard = missing.includes('account') ? null : $forvenDashboard;
 	$: risk = missing.includes('risk') ? null : $forvenRisk;
+	$: currentFleet = missing.includes('strategies') ? null : fleet;
+	$: wallet = walletWindow(walletReport, dashboard?.account, pnlRange, now);
 	$: positionsKnown = !waiting.includes('positions') && !missing.includes('positions');
 	$: liveTrades = $forvenOpenTrades.filter(isLiveTrade);
 	$: prices = dashboardMarks(dashboard, $forvenLivePrices, $forvenWsConnected, now);
-	$: activity = liveActivity(dashboard, risk, positionsKnown ? $forvenOpenTrades : null,
-		missing.includes('strategies') ? null : fleet);
-	$: hasLive = waiting.length > 0 || !activity.paperOnly;
+	$: dashboardExposure.set(waiting.length ? 'checking' : missing.some(label => primary.includes(label)) ? 'stale' : 'ready');
+	$: hasLive = !$exposure.paperOnly;
 	$: attention = buildAttentionItems({
 		dashboard,
 		risk,
@@ -156,6 +185,7 @@
 
 	onDestroy(() => {
 		disposed = true;
+		dashboardExposure.set(null);
 		realtime?.stop();
 		realtime = null;
 		if (clock) clearInterval(clock);
@@ -185,9 +215,9 @@
 					{missing.length ? 'Partial update' : refreshedAt ? `updated ${formatAge(new Date(refreshedAt).toISOString(), now)} ago` : 'loading…'}
 				</span>
 				<div class="sm:ml-auto">
-					<LiveStatusBar {dashboard} {risk} {fleet} {activity} loading={!!waiting.length} {now} />
+					<LiveStatusBar {dashboard} {risk} {fleet} {now} />
 				</div>
-				{#if hasLive && !waiting.length}
+				{#if hasLive && !$exposure.checking}
 					<a href="/live-trades" class="terminal-button">View live trades →</a>
 				{/if}
 			</div>
@@ -199,10 +229,16 @@
 				</div>
 			{/if}
 
-			{#if hasLive}
-				<AccountTiles {dashboard} {risk} {fleet} {now}>
-					{#if equityHistory}
-						<LivePnlPanel history={equityHistory} />
+			{#if $exposure.checking}
+				<section role="status" class="rounded-lg border border-sc-line bg-sc-panel p-5 text-sm text-sc-ink2">
+					Checking account and open positions…
+				</section>
+				<AttentionPanel items={attention} incomplete={!!missing.length} />
+			{:else if hasLive}
+				<AccountTiles {dashboard} {risk} fleet={currentFleet} {now} {pnlRange} wallet={showCloses ? null : wallet}>
+					{#if wallet || (equityHistory && !missing.includes('equity history'))}
+						<LivePnlPanel history={missing.includes('equity history') ? null : equityHistory} {wallet}
+							fleet={currentFleet} bind:range={pnlRange} bind:showCloses />
 					{:else}
 						<p class="terminal-card grid min-h-24 place-items-center text-sm text-sc-ink3">
 							{completed ? 'Performance history unavailable' : 'Loading performance…'}
@@ -210,9 +246,7 @@
 					{/if}
 				</AccountTiles>
 				<AttentionPanel items={attention} incomplete={!completed || !!missing.length} />
-				{#if waiting.includes('strategies')}
-					<p class="text-sm" role="status">Loading live strategies…</p>
-				{:else if missing.includes('strategies') && !fleet}
+				{#if missing.includes('strategies') && !fleet}
 					<p class="text-sm text-amber-300">Live strategy data is unavailable right now. Retrying.</p>
 				{/if}
 				<div role="group" aria-label="Dashboard view" class="flex flex-wrap gap-x-5 border-b border-sc-line">
@@ -270,6 +304,8 @@
 					<AttentionPanel items={attention} incomplete={!completed || !!missing.length} />
 				</div>
 			{/if}
+
+			{#if !$exposure.checking}<AgentProviderBanner />{/if}
 
 			<div hidden={view !== 'Operations' && hasLive}>
 				<OpsFooter {hasFunnel} {paper} {funnel} {health} {healthUnreachable} />

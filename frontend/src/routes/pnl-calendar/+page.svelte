@@ -1,11 +1,14 @@
 <script lang="ts">
+	import { coverageNote, measuredNet } from '$lib/utils/netMeasurement';
 	/**
-	 * Dedicated daily P&L calendar page: realized net P&L per UTC calendar day,
+	 * Dedicated daily P&L calendar page: realized P&L per UTC calendar day,
 	 * weekly rollups, month summary stats, mode/asset/strategy/side filtering,
 	 * and a per-day closed-trade drill-down.
 	 */
 	import { onMount } from 'svelte';
 	import { page } from '$app/stores';
+	import { goto } from '$app/navigation';
+	import { calendarScope, type CalendarScope } from '$lib/utils/monitoringScope';
 	import { getForvenDailyPnl, getForvenDailyPnlTrades } from '$lib/api';
 	import type {
 		ForvenDailyPnlResponse,
@@ -14,6 +17,7 @@
 	import PnlCalendar from '$lib/components/trading/PnlCalendar.svelte';
 	import {
 		dateKeyUtc,
+		calendarAmount,
 		formatCalendarUsd,
 		formatDayLabel,
 		monthKeyUtc,
@@ -21,8 +25,7 @@
 	} from '$lib/utils/pnlCalendar';
 	import { cap1, fmtPx, fmtUsd, parseTs } from '$lib/utils/tradingDesk/format';
 
-	type ModeFilter = 'paper' | 'live' | 'all';
-	const MODES: Array<{ key: ModeFilter; label: string }> = [
+	const MODES: Array<{ key: CalendarScope; label: string }> = [
 		{ key: 'paper', label: 'Paper' },
 		{ key: 'live', label: 'Live' },
 		{ key: 'all', label: 'All' },
@@ -30,7 +33,7 @@
 
 	const todayKey = dateKeyUtc();
 	let month = monthKeyUtc();
-	let mode: ModeFilter = 'paper';
+	let mode: CalendarScope = calendarScope($page.url);
 	let asset = '';
 	let strategy = '';
 	let direction = '';
@@ -53,10 +56,10 @@
 		: null;
 	$: subtitle =
 		mode === 'live'
-			? 'Live closed trades · net of fees & funding · UTC'
+			? 'Live closed trades · UTC'
 			: mode === 'paper'
-				? 'Simulated paper trades · net of fees & funding · UTC'
-				: 'Paper and live combined · net of fees & funding · UTC';
+				? 'Simulated paper trades · UTC'
+				: 'Paper and live combined · UTC';
 
 	function activeFilters() {
 		return {
@@ -109,17 +112,20 @@
 		}
 	}
 
-	function setMode(next: ModeFilter): void {
+	function setMode(next: CalendarScope): void {
 		if (mode === next) return;
-		mode = next;
-		selectedDate = null;
-		dayTrades = [];
-		void loadMonth();
+		const url = new URL($page.url);
+		url.searchParams.delete('mode');
+		url.searchParams.set('scope', next);
+		url.searchParams.set('month', month);
+		void goto(url, { replaceState: true, keepFocus: true, noScroll: true });
 	}
 
 	function applyFilters(): void {
+		daySeq++;
 		selectedDate = null;
 		dayTrades = [];
+		calendarData = null;
 		void loadMonth();
 	}
 
@@ -132,9 +138,7 @@
 
 	function onMonthChange(event: CustomEvent<string>): void {
 		month = event.detail;
-		selectedDate = null;
-		dayTrades = [];
-		void loadMonth();
+		applyFilters();
 	}
 
 	function onSelectDay(event: CustomEvent<string | null>): void {
@@ -179,17 +183,17 @@
 		return Math.abs(trade.size * trade.entry_price);
 	}
 
-	onMount(() => {
-		const qMode = ($page.url.searchParams.get('mode') ?? '').trim().toLowerCase();
-		if (qMode === 'live' || qMode === 'paper' || qMode === 'all') {
-			mode = qMode;
-		}
-		const qMonth = ($page.url.searchParams.get('month') ?? '').trim();
-		if (/^\d{4}-\d{2}$/.test(qMonth)) {
-			month = qMonth;
-		}
-		void loadMonth();
-	});
+	let mounted = false;
+	onMount(() => { mounted = true; });
+
+	// Navigating between scope links can reuse this route component.
+	$: if (mounted) readCalendarUrl($page.url);
+	function readCalendarUrl(url: URL): void {
+		mode = calendarScope(url);
+		const selectedMonth = url.searchParams.get('month')?.trim() ?? '';
+		month = /^\d{4}-(0[1-9]|1[0-2])$/.test(selectedMonth) ? selectedMonth : monthKeyUtc();
+		applyFilters();
+	}
 
 	const th = 'whitespace-nowrap border-b border-sc-line bg-sc-panel2/60 px-2.5 py-2 font-plex-cond text-[11px] font-medium uppercase tracking-[0.06em] text-sc-ink3';
 	const td = 'whitespace-nowrap border-b border-sc-line px-2.5 py-1.5 text-xs';
@@ -289,11 +293,15 @@
 						<div class="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
 							<h3 class="text-sm font-semibold text-sc-ink">{formatDayLabel(selectedDate)}</h3>
 							{#if selectedEntry}
-								<span class={`font-plex-mono text-sm font-semibold tabular-nums ${pnlTextClass(selectedEntry.net_pnl)}`}>
-									{formatCalendarUsd(selectedEntry.net_pnl)}
+								{@const net = calendarAmount(selectedEntry, 'net')}
+								<span class={`font-plex-mono text-sm font-semibold tabular-nums ${pnlTextClass(selectedEntry.gross_pnl)}`}>
+									Gross {formatCalendarUsd(selectedEntry.gross_pnl)}
+								</span>
+								<span class={`font-plex-mono text-sm font-semibold tabular-nums ${pnlTextClass(net)}`}>
+									Net {formatCalendarUsd(net)}
 								</span>
 								<span class="text-xs text-sc-ink3">
-									{selectedEntry.trades} closed · {selectedEntry.wins}W / {selectedEntry.losses}L
+									{coverageNote(selectedEntry) || `${selectedEntry.trades} closed · ${selectedEntry.wins}W / ${selectedEntry.losses}L net`}
 								</span>
 							{/if}
 						</div>
@@ -324,6 +332,9 @@
 										<th class={`${th} text-left`}>Mode</th>
 										<th class={`${th} text-right`}>Entry → Exit</th>
 										<th class={`${th} text-right`}>Notional</th>
+										<th class={`${th} text-right`}>Gross P&amp;L</th>
+										<th class={`${th} text-right`} title="Negative fees are rebates">Fees</th>
+										<th class={`${th} text-right`} title="Negative funding costs are credits">Funding cost</th>
 										<th class={`${th} text-right`}>Net P&amp;L</th>
 										<th class={`${th} text-left`}>Close reason</th>
 									</tr>
@@ -353,8 +364,13 @@
 												{fmtPx(trade.entry_price)} → {fmtPx(trade.exit_price)}
 											</td>
 											<td class={`${td} text-right text-sc-ink2`}>{fmtUsd(notional(trade), { digits: 0 })}</td>
-											<td class={`${td} text-right font-medium ${pnlTextClass(trade.net_pnl_usd)}`}>
-												{fmtUsd(trade.net_pnl_usd, { signed: true })}
+											<td class={`${td} text-right font-medium ${pnlTextClass(trade.gross_pnl_usd)}`}>
+												{fmtUsd(trade.gross_pnl_usd, { signed: true })}
+											</td>
+											<td class={`${td} text-right text-sc-ink2`}>{fmtUsd(trade.fees_usd, { digits: 4 })}</td>
+											<td class={`${td} text-right text-sc-ink2`}>{fmtUsd(trade.funding_usd, { digits: 4 })}</td>
+											<td class={`${td} text-right font-medium ${pnlTextClass(measuredNet(trade))}`}>
+												{measuredNet(trade) === null ? 'Unavailable' : fmtUsd(measuredNet(trade), { signed: true })}
 											</td>
 											<td class={`${td} max-w-[14rem] truncate font-sans text-sc-ink3`} title={trade.close_reason ?? ''}>
 												{trade.close_reason ?? '—'}
