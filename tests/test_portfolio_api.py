@@ -219,7 +219,7 @@ def test_statement_compares_only_positive_wallet_and_network_matches(
 
     with get_db() as conn:
         _insert_strategy(conn, "A")
-        for key, account, network in (
+        for key, netting_account, network in (
             ("one", "hidden-original", "mainnet"),
             ("other", "other-wallet", "mainnet"),
             ("different", "hidden-original", "testnet"),
@@ -230,7 +230,7 @@ def test_statement_compares_only_positive_wallet_and_network_matches(
                 key,
                 "A",
                 extra_signal_data={
-                    "netting_account": account,
+                    "netting_account": netting_account,
                     "portfolio_network": network,
                 },
             )

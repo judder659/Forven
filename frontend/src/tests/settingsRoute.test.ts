@@ -325,7 +325,7 @@ describe('Settings network choice on upgrade', () => {
 
 	it.each([
 		{ hyperliquid_has_key: true },
-		{ hyperliquid_api_address: '0x1234567890abcdef1234' },
+		{ hyperliquid_api_address: '0x' + 'a'.repeat(40) },
 	])('allows explicit Settings confirmation when there is a saved credential without a wallet address %j', async (credential) => {
 		await openExchange(null, { ...emptyCredentials, ...credential, risk_effective: { on_mainnet: null } });
 		expect(control()).toBeInstanceOf(HTMLSelectElement);
